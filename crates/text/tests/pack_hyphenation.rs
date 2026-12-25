@@ -97,20 +97,20 @@ fn a_language_that_only_a_pack_hyphenates_breaks_while_it_is_installed() {
     let _turn = serial();
     let packs = Packs::new("only");
     let mut inputs = vec![vectorcraft_text::layout_inputs()];
-    assert!(points("huizenblok", "nl").is_empty(), "no pack");
-    packs.install("nl", None);
+    assert!(points("huizenblok", "sv").is_empty(), "no pack");
+    packs.install("sv", None);
     inputs.push(vectorcraft_text::layout_inputs());
-    assert!(points("huizenblok", "nl").is_empty(), "a pack without patterns");
-    packs.install("nl", Some("hui1zen1blok"));
+    assert!(points("huizenblok", "sv").is_empty(), "a pack without patterns");
+    packs.install("sv", Some("hui1zen1blok"));
     inputs.push(vectorcraft_text::layout_inputs());
-    for language in ["nl", "nl-BE", "nl_NL"] {
+    for language in ["sv", "sv-FI", "sv_SE"] {
         assert_eq!(points("huizenblok", language), [3, 6], "{language}");
         assert_eq!(points("Huizenblok", language), [3, 6], "{language}: capitalized");
     }
-    assert!(points("huizenvrouw", "nl").is_empty(), "letters the pack doesn't know, and no English points");
-    packs.remove("nl");
+    assert!(points("huizenvrouw", "sv").is_empty(), "letters the pack doesn't know, and no English points");
+    packs.remove("sv");
     inputs.push(vectorcraft_text::layout_inputs());
-    assert!(points("huizenblok", "nl").is_empty(), "the pack removed");
+    assert!(points("huizenblok", "sv").is_empty(), "the pack removed");
     let before = inputs.len();
     inputs.dedup();
     assert_eq!(inputs.len(), before, "each change is seen");
@@ -136,13 +136,19 @@ fn a_tag_with_a_region_or_a_script_finds_its_pack() {
 /// Languages with break points bundled in VectorCraft keep them with a pack installed, and a pack's
 /// patterns add none in a language that craft-proof breaks between aksharas.
 #[test]
-fn indian_languages_do_not_read_a_packs_patterns() {
+fn bundled_and_akshara_languages_do_not_read_a_packs_patterns() {
     let _turn = serial();
-    let packs = Packs::new("aksharas");
-    let word = "किकिकिकि";
-    for (language, own) in [("hi", vec![2, 4, 6]), ("kok", vec![]), ("sa", vec![])] {
+    let packs = Packs::new("bundled");
+    let (aksharas, one_break) = ("किकिकिकि", "कि1किकिकि");
+    for (language, word, own, patterns) in [
+        ("hi", aksharas, vec![2, 4, 6], one_break),
+        ("kok", aksharas, vec![], one_break),
+        ("sa", aksharas, vec![], one_break),
+        ("nl", "boekhandel", vec![4, 7], "boekha1ndel"),
+        ("fr", "typographie", vec![2, 4, 7], "typogr1aphie"),
+    ] {
         assert_eq!(points(word, language), own, "{language}: no pack");
-        packs.install(language, Some("कि1किकिकि"));
+        packs.install(language, Some(patterns));
         assert_eq!(points(word, language), own, "{language}: with a pack");
     }
 }
@@ -153,16 +159,16 @@ fn indian_languages_do_not_read_a_packs_patterns() {
 fn limits_exceptions_and_apostrophes_apply_to_a_packs_points() {
     let _turn = serial();
     let packs = Packs::new("limits");
-    packs.install("nl", Some("h1ui1zenblo1k"));
-    packs.install("fr", Some("é1co1le"));
-    let limited = |options: &HyphenationOptions| hyphen_points_for_language("huizenblok", options, Some("nl"));
+    packs.install("sv", Some("h1ui1zenblo1k"));
+    packs.install("ca", Some("é1co1le"));
+    let limited = |options: &HyphenationOptions| hyphen_points_for_language("huizenblok", options, Some("sv"));
     let default = HyphenationOptions::default();
-    assert_eq!(points("huizenblok", "nl"), [1, 3, 9]);
+    assert_eq!(points("huizenblok", "sv"), [1, 3, 9]);
     assert_eq!(limited(&default), [3], "three letters on each side");
     assert!(limited(&HyphenationOptions { words_longer_than: 10, ..default.clone() }).is_empty());
-    assert!(points("HUIZENBLOK", "nl").is_empty(), "all capitals");
+    assert!(points("HUIZENBLOK", "sv").is_empty(), "all capitals");
     for word in ["l'école", "l’école"] {
-        assert_eq!(points(word, "fr"), [3, 5], "{word}");
+        assert_eq!(points(word, "ca"), [3, 5], "{word}");
     }
     packs.install("it", Some("uni1ver1sità"));
     packs.install("ru", Some("арт1аньян"));
@@ -171,15 +177,17 @@ fn limits_exceptions_and_apostrophes_apply_to_a_packs_points() {
     }
     assert_eq!(points("д’артаньян", "ru"), [5]);
     for word in ["L’ÉCOLE", "l’ÉCOLE"] {
-        assert!(points(word, "fr").is_empty(), "{word}: all capitals");
+        assert!(points(word, "ca").is_empty(), "{word}: all capitals");
     }
-    assert_eq!(points("l’École", "fr"), [3, 5]);
+    assert_eq!(points("l’École", "ca"), [3, 5]);
     let lowercase = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, capitalized: false, ..Default::default() };
-    assert!(hyphen_points_for_language("l’École", &lowercase, Some("fr")).is_empty(), "a capitalized word");
-    assert_eq!(hyphen_points_for_language("l’école", &lowercase, Some("fr")), [3, 5]);
+    assert!(hyphen_points_for_language("l’École", &lowercase, Some("ca")).is_empty(), "a capitalized word");
+    assert_eq!(hyphen_points_for_language("l’école", &lowercase, Some("ca")), [3, 5]);
     set_hyphenation_exceptions("huizen-blok, école");
     assert_eq!(limited(&default), [6], "the exception's own break");
-    assert!(points("école", "fr").is_empty(), "an exception that never breaks");
+    for word in ["école", "l’école"] {
+        assert!(points(word, "ca").is_empty(), "{word}: an exception that never breaks");
+    }
 }
 
 /// Area type breaks a line at a pack's point.
@@ -194,7 +202,7 @@ fn a_line_breaks_at_a_packs_point() {
     let _turn = serial();
     let packs = Packs::new("lines");
     let db = FontDb::with_font_dirs(vec![]);
-    let type_of = |text: &str| TextObject::point(Point::ZERO, text, CharStyle { size: 12.0, language: Some("nl".into()), ..CharStyle::default() });
+    let type_of = |text: &str| TextObject::point(Point::ZERO, text, CharStyle { size: 12.0, language: Some("sv".into()), ..CharStyle::default() });
     let width = |text: &str| layout(&db, &type_of(text)).glyphs.iter().map(|g| g.advance).sum::<f64>();
     let text = "Het huizenblok";
     let frame = width("Het huizen-").max(width("huizenblok")) + 1.0;
@@ -207,8 +215,8 @@ fn a_line_breaks_at_a_packs_point() {
     t.para.composer = Composer::SingleLine;
     let lines = || layout(&db, &t).lines.iter().map(|l| text[l.start..l.end].trim_end().to_string()).collect::<Vec<_>>();
     assert_eq!(lines(), ["Het", "huizenblok"], "no pack");
-    packs.install("nl", Some("hui1zen1blok"));
+    packs.install("sv", Some("hui1zen1blok"));
     assert_eq!(lines(), ["Het huizen", "blok"]);
-    packs.remove("nl");
+    packs.remove("sv");
     assert_eq!(lines(), ["Het", "huizenblok"], "the pack removed");
 }

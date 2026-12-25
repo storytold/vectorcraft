@@ -12,8 +12,8 @@ use super::marks;
 use super::outline::{hit_with, selection_hit_at};
 use crate::VectorcraftApp;
 
-/// A request for the canvas menu at `at` (screen points): a secondary click at the pointer, or the Menu key or
-/// Shift+F10 (`key`), which the canvas reports at the view centre.
+/// A request for the canvas menu at `at` (screen points): a secondary click at the pointer, a touch held still there
+/// ([`super::context_widget`]), or the Menu key or Shift+F10 (`key`), which the canvas reports at the view centre.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Request {
     pub(crate) at: Pos2,
@@ -128,15 +128,17 @@ fn prepare(app: &mut VectorcraftApp, space: &CanvasSpace, at: Pos2) {
     if on_artboards {
         crate::panels::artboards::right_click(app, p);
     }
-    if !on_artboards
-        && app.ui.context_intertwine.is_none()
-        && let Some(st) = app.session.active()
-        && let Some(top) = selection_hit_at(app, p, zoom).map(|h| h.top_object(st.isolation))
-        && !st.selection.contains(top)
-    {
+    if !on_artboards && app.ui.context_intertwine.is_none() {
         // A locked or hidden object can't be selected; the menu is then for the selection as is.
-        let _ = app.run("select.set", json!({ "ids": [top.0] }));
+        select_at(app, p, zoom);
     }
+}
+
+/// Selects the object at document point `p` unless it already is. Whether there is one and it is selected now.
+pub(super) fn select_at(app: &mut VectorcraftApp, p: Point, zoom: f64) -> bool {
+    let Some(top) = app.session.active().and_then(|st| selection_hit_at(app, p, zoom).map(|h| h.top_object(st.isolation))) else { return false };
+    let selected = |app: &VectorcraftApp| app.session.active().is_some_and(|st| st.selection.contains(top));
+    selected(app) || app.run("select.set", json!({ "ids": [top.0] })).is_ok() && selected(app)
 }
 
 /// The one-shot work of a key request: the menu is for the selection as it is (the selected artboards with the

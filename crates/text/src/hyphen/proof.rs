@@ -1,10 +1,10 @@
-//! Break points from craft-proof, for every language but English and those [`super::indic`] has
-//! patterns for. The break points of an installed Language pack come first. Seven languages also have
-//! rules or patterns of their own: German, Polish, Portuguese and Italian (hyph-utf8's TeX patterns,
-//! embedded only when craft-proof is built with `CRAFT_I18N_DIR`), Bulgarian and Turkish (syllable
-//! rules) and Russian (word-division rules). craft-proof hyphenates any other word as English; those
-//! points are dropped here, so a word outside its language's script, or one that neither a pack nor
-//! these rules cover, stays whole.
+//! Break points from craft-proof, for every language but English and those [`super::indic`] and
+//! [`super::bundled`] have patterns for. The break points of an installed Language pack come first.
+//! Seven languages also have rules or patterns of their own: German, Polish, Portuguese and Italian
+//! (hyph-utf8's TeX patterns, embedded only when craft-proof is built with `CRAFT_I18N_DIR`),
+//! Bulgarian and Turkish (syllable rules) and Russian (word-division rules). craft-proof hyphenates
+//! any other word as English; those points are dropped here, so a word outside its language's
+//! script, or one that neither a pack nor these rules cover, stays whole.
 //!
 //! craft-proof keeps the patterns of a pack in memory until the installed packs change. It reads no
 //! pattern file over 64 MB, and gives no break points for a word of more than 4,096 characters.
@@ -83,11 +83,9 @@ fn fits(lang: ProofLang, word: &str) -> Option<&'static [Source]> {
 
 /// Character-index candidates for one language, before the paragraph's limits; empty when the
 /// word isn't in the language's script, or when neither an installed pack nor the language's own
-/// rules give it any. The letters on each side of an apostrophe hyphenate by themselves: those in
-/// capitals only stay whole ("l’UNESCO"), and so do those that start with a capital unless
-/// `capitalized` ("l’Allemagne"). Letters that the pack's patterns don't cover are left to the
-/// language's own rules.
-pub(super) fn points(word: &str, lang: ProofLang, capitalized: bool) -> Vec<usize> {
+/// rules give it any. The letters on each side of an apostrophe hyphenate by themselves. Letters
+/// that the pack's patterns don't cover are left to the language's own rules.
+pub(super) fn points(word: &str, lang: ProofLang) -> Vec<usize> {
     if !reads_pack_patterns(lang) {
         return vec![];
     }
@@ -95,11 +93,8 @@ pub(super) fn points(word: &str, lang: ProofLang, capitalized: bool) -> Vec<usiz
     let mut out = vec![];
     let mut start = 0;
     for part in word.split(super::is_apostrophe) {
-        let whole = super::all_capitals(part) || (!capitalized && part.starts_with(char::is_uppercase));
-        if !whole {
-            let points = installed_run_breaks(part, lang).unwrap_or_else(|| own_points(part, lang, own));
-            out.extend(points.into_iter().map(|p| start + p));
-        }
+        let points = installed_run_breaks(part, lang).unwrap_or_else(|| own_points(part, lang, own));
+        out.extend(points.into_iter().map(|p| start + p));
         start += part.chars().count() + 1;
     }
     out

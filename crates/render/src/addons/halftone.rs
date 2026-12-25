@@ -6,11 +6,12 @@
 //! patterns, fonts and colour settings, as the live cache finds them, and its brushes): drawing, measuring or
 //! exporting an object that hasn't changed takes the dots made before instead of sampling it again.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use craft_geom::{BezPath, FillRule, PathData, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Rect, Shape};
 use vectorcraft_brush::serde_json::Value;
 use vectorcraft_brush::{BrushKind, BrushLookup, Colorization};
 use vectorcraft_color::{BlendMode, Color, Paint};
@@ -84,6 +85,8 @@ pub(crate) fn add_uncut_strokes(n: u64) {
 thread_local! {
     /// How many times this thread sampled art for the live effect.
     pub(crate) static SAMPLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread measured the area that art is sampled over ([`source_bounds`]).
+    pub(crate) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `nodes` from `doc` drawn over `region` at `scale` pixels per point, as the dots read them: on
@@ -136,13 +139,52 @@ impl Read {
 /// ([`sample`]), and with Clip to Art, the paper taken out of the pixels on its outline
 /// ([`Samples::within`]). `draft` samples 3D effects at Low quality.
 pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale: f64, draft: bool) -> Option<Read> {
-    // Taking the white strokes out of a live object replaces the placed documents in it with the
-    // art of their files, which draws with the files' images, patterns and symbols.
-    let placed = {
-        let symbols = doc.symbol_boxes();
-        nodes.iter().find_map(|n| crate::placed_document::shown_resources(&symbols, n))
-    };
+    let placed = shown_resources(doc, &nodes);
     let doc = placed.as_deref().unwrap_or(doc);
+    let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht);
+    let only_strokes = art.is_empty();
+    let paints = if outline.is_some() { paint_bounds(doc, &art) } else { vec![] };
+    let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
+    if let Some(outline) = &outline {
+        samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
+    }
+    Some(Read { samples, outline, below, above, only_strokes, uncut })
+}
+
+/// The document whose resources `nodes` are read with, when they show a placed document. Taking the
+/// white strokes out of a live object replaces the placed documents in it with the art of their
+/// files, which draws with the files' images, patterns and symbols.
+fn shown_resources(doc: &Document, nodes: &[Node]) -> Option<Arc<Document>> {
+    let symbols = doc.symbol_boxes();
+    nodes.iter().find_map(|n| crate::placed_document::shown_resources(&symbols, n))
+}
+
+/// Where the inverted dots of a halftone lie ([`inverted_paper`]).
+pub(crate) enum InvertedPaper {
+    /// Over the area the art is sampled over and as far as the dots reach past it.
+    Unclipped,
+    /// In the outline of the art, whose box this is.
+    Clipped(Rect),
+}
+
+/// Where the inverted halftone `ht` of `object`, an object without its Vector Halftone effect, puts
+/// its dots. `None` when it makes none: the art is only white strokes, or its outline has no area.
+pub(crate) fn inverted_paper(doc: &Document, object: Node, ht: &Halftone) -> Option<InvertedPaper> {
+    let nodes = vec![object];
+    let placed = shown_resources(doc, &nodes);
+    let (Unstroked { art, .. }, outline) = separated(placed.as_deref().unwrap_or(doc), nodes, ht);
+    if art.is_empty() {
+        return None;
+    }
+    let Some((outline, _)) = outline else { return Some(InvertedPaper::Unclipped) };
+    // The box of an outline without a segment is one point at the origin.
+    let area = outline.bounding_box();
+    (area.width() > 0.0 && area.height() > 0.0).then_some(InvertedPaper::Clipped(area))
+}
+
+/// `nodes` with their white strokes apart for the halftone `ht` ([`without_white_strokes`]), and the
+/// outline Clip to Art clips the dots to. Without one, the dots are not clipped.
+fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> (Unstroked, Option<(BezPath, FillRule)>) {
     // Inverted dots that are not clipped fill the paper too, so no stroke can go below them.
     let brushes = BrushLookup::default();
     let rules = Rules {
@@ -163,14 +205,7 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
         let unclipped = Rules { below: !ht.invert, dot_reach: ht.unclipped_dot_reach(), shadows: true, ..rules };
         separated = without_white_strokes(doc, nodes, &unclipped);
     }
-    let Unstroked { art, below, above, uncut, .. } = separated;
-    let only_strokes = art.is_empty();
-    let paints = if outline.is_some() { paint_bounds(doc, &art) } else { vec![] };
-    let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
-    if let Some(outline) = &outline {
-        samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
-    }
-    Some(Read { samples, outline, below, above, only_strokes, uncut })
+    (separated, outline)
 }
 
 /// Whether stroke `s` paints all it draws in its own color: a brush, with the settings the stroke
@@ -310,12 +345,83 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     art
 }
 
-/// [`drafted_art`] made: `n` sampled, its dots built and its white strokes put around them.
+/// The painted bounds that `object`, an object without its Vector Halftone effect, is sampled over:
+/// [`read`] samples it as an export draws it, so it is measured that way on screen too. The guides
+/// and template layers in it count in every view: the cells of the dots are laid out over the same
+/// area whether or not the view hides them. Brush art counts too in a measurement that leaves it out
+/// ([`crate::brush_fx::without_brush_art`]), as the dots are made from it.
+pub(crate) fn source_bounds(doc: &Document, object: &Node) -> Option<Rect> {
+    let at = std::ptr::from_ref(doc) as usize;
+    let kept = SOURCES.with_borrow(|s| s.kept.iter().find(|(d, n, _)| *d == at && n.id == object.id && n == object).map(|(.., b)| *b));
+    if let Some(b) = kept {
+        return b;
+    }
+    let _within = WithinSource::enter();
+    #[cfg(test)]
+    MEASURED.with(|c| c.set(c.get() + 1));
+    let _export = crate::placed_document::LayerMode::EXPORT.enter();
+    let _all = crate::view_items::ViewItems::measure_all();
+    let b = crate::brush_fx::with_brush_art(|| crate::drawn_bounds(doc, object));
+    SOURCES.with_borrow_mut(|s| {
+        if s.kept.len() == MOST_SOURCES {
+            s.kept.pop_front();
+        }
+        s.kept.push_back((at, object.clone(), b));
+    });
+    b
+}
+
+/// The most sources [`Sources`] keeps, the ones measured last.
+const MOST_SOURCES: usize = 1024;
+
+/// The sources measured inside a [`source_bounds`] that has not returned: the halftones nested in its
+/// object ask for each other's sources again. Nothing is kept once the outermost one returns.
+#[derive(Default)]
+struct Sources {
+    /// How many calls of [`source_bounds`] are running.
+    running: usize,
+    /// The address of the document, the object without its Vector Halftone effect, and its bounds. The
+    /// documents made inside one measurement all have the symbols of its document, so an address that
+    /// is used again stands for the same art.
+    kept: VecDeque<(usize, Node, Option<Rect>)>,
+}
+
+thread_local! {
+    static SOURCES: RefCell<Sources> = RefCell::default();
+}
+
+/// While alive: a [`source_bounds`] is running on this thread.
+struct WithinSource;
+
+impl WithinSource {
+    fn enter() -> Self {
+        SOURCES.with_borrow_mut(|s| s.running += 1);
+        Self
+    }
+}
+
+impl Drop for WithinSource {
+    fn drop(&mut self) {
+        SOURCES.with_borrow_mut(|s| {
+            s.running -= 1;
+            if s.running == 0 {
+                s.kept.clear();
+            }
+        });
+    }
+}
+
+/// [`drafted_art`] made: `n` sampled, its dots built and its white strokes put around them. The dots
+/// are of all `n` draws, for a measurement without brush art too: the art is kept.
 fn make(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
+    crate::brush_fx::with_brush_art(|| make_dots(doc, n, ht, draft))
+}
+
+fn make_dots(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
     #[cfg(test)]
     SAMPLED.with(|c| c.set(c.get() + 1));
     let (object, mut group) = split(n);
-    let bounds = crate::drawn_bounds(doc, &object)?;
+    let bounds = source_bounds(doc, &object)?;
     let (region, scale) = ht.plan(bounds)?;
     let read = read(doc, vec![object], ht, region, scale, draft)?;
     if read.uncut {

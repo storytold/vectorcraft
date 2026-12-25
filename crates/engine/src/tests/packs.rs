@@ -60,6 +60,18 @@ fn write_dutch_pack(packs: &Path) {
     std::fs::write(dir.join("spelling.dic"), "5\nhet\nhuis\nen\nde\nfiets\n").unwrap();
 }
 
+/// Writes a small Swedish pack with patterns into `packs/sv`. Its words are made up: VectorCraft has
+/// no break points of its own in Swedish, so any it uses come from the pack.
+fn write_swedish_pack(packs: &Path) {
+    let dir = packs.join("sv");
+    std::fs::create_dir_all(dir.join("LICENCES")).unwrap();
+    std::fs::write(dir.join("pack.toml"), "locale = \"sv\"\nname = \"Svenska (test)\"\nlicence = \"MIT\"\n").unwrap();
+    std::fs::write(dir.join("LICENCES").join("COPYING"), "Test licence text.").unwrap();
+    std::fs::write(dir.join("spelling.aff"), "SET UTF-8\n").unwrap();
+    std::fs::write(dir.join("spelling.dic"), "1\nhuizenblok\n").unwrap();
+    std::fs::write(dir.join("hyphenation.pat"), "hui1zen1blok\n").unwrap();
+}
+
 /// A session with a new document holding Dutch point type with one misspelt word, `fietz`.
 fn dutch_session() -> Session {
     let mut s = Session::new();
@@ -103,7 +115,7 @@ fn a_pack_in_the_font_store_checks_its_language_until_it_is_removed() {
     assert!(s.execute("proof.removePack", &json!({"locale": "nl"})).is_err(), "no longer installed");
 }
 
-/// Dutch area type on screen breaks a line at the pack's point once the pack is installed, and stops
+/// Swedish area type on screen breaks a line at the pack's point once the pack is installed, and stops
 /// once it is removed: a renderer that drew it before draws what a new one does, both times.
 #[test]
 fn hyphenated_type_is_laid_out_again_when_its_pack_changes() {
@@ -115,7 +127,7 @@ fn hyphenated_type_is_laid_out_again_when_its_pack_changes() {
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let made = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Het huizenblok", "size": 24, "area": {"width": 128, "height": 150}}));
     let id = made.unwrap()["id"].clone();
-    s.execute("text.setFormat", &json!({"ids": [id], "language": "Dutch", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "language": "Swedish", "hyphenate": true, "composer": "singleLine"})).unwrap();
     let region = craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0);
     let fresh = |s: &Session| vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true).pixels;
     let store = packs::font_store_in(root.clone());
@@ -125,13 +137,12 @@ fn hyphenated_type_is_laid_out_again_when_its_pack_changes() {
     let without = drawn(&s);
     assert_eq!(without, fresh(&s));
     // A pack another Craft app installed.
-    write_dutch_pack(&store.packs_dir());
-    std::fs::write(store.packs_dir().join("nl").join("hyphenation.pat"), "hui1zen1blok\n").unwrap();
+    write_swedish_pack(&store.packs_dir());
     packs::set_backend(Some(store));
     let hyphenated = drawn(&s);
     assert_ne!(hyphenated, without, "the pack's break is on screen");
     assert_eq!(hyphenated, fresh(&s), "as a new renderer draws it");
-    s.execute("proof.removePack", &json!({"locale": "nl"})).unwrap();
+    s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
     assert_eq!(drawn(&s), without, "the word is whole again");
 }
 
@@ -150,17 +161,16 @@ fn a_word_at_a_frame_boundary_moves_when_its_pack_changes() {
     // One line of 24 pt type fits the first frame, and the whole word fits the second.
     let made = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Het huizenblok", "size": 24, "area": {"width": 128, "height": 40}}));
     let first = made.unwrap()["id"].as_u64().unwrap();
-    s.execute("text.setFormat", &json!({"ids": [first], "language": "Dutch", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [first], "language": "Swedish", "hyphenate": true, "composer": "singleLine"})).unwrap();
     let second = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 128, "height": 150})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
     s.execute("text.thread.create", &json!({})).unwrap();
     assert_eq!(frames(&s, [first, second]), ["Het", "huizenblok"], "no pack");
-    write_dutch_pack(&store.packs_dir());
-    std::fs::write(store.packs_dir().join("nl").join("hyphenation.pat"), "hui1zen1blok\n").unwrap();
+    write_swedish_pack(&store.packs_dir());
     packs::set_backend(Some(store));
     s.poll_language_packs();
     assert_eq!(frames(&s, [first, second]), ["Het huizen", "blok"]);
-    s.execute("proof.removePack", &json!({"locale": "nl"})).unwrap();
+    s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
     assert_eq!(frames(&s, [first, second]), ["Het", "huizenblok"], "the pack removed");
 }
 
@@ -187,7 +197,7 @@ fn a_story_in_linked_frames_flows_again_when_its_pack_changes() {
     let made =
         s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Het huizenblok en de fiets", "size": 24, "area": {"width": 128, "height": 68}}));
     let first = made.unwrap()["id"].as_u64().unwrap();
-    s.execute("text.setFormat", &json!({"ids": [first], "language": "Dutch", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [first], "language": "Swedish", "hyphenate": true, "composer": "singleLine"})).unwrap();
     let second = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 128, "height": 150})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
     s.execute("text.thread.create", &json!({})).unwrap();
@@ -195,12 +205,11 @@ fn a_story_in_linked_frames_flows_again_when_its_pack_changes() {
     s.doc_mut().unwrap().mark_saved();
     let steps = s.doc().unwrap().history.undo.len();
     // A pack another Craft app installed.
-    write_dutch_pack(&store.packs_dir());
-    std::fs::write(store.packs_dir().join("nl").join("hyphenation.pat"), "hui1zen1blok\n").unwrap();
+    write_swedish_pack(&store.packs_dir());
     packs::set_backend(Some(store));
     s.poll_language_packs();
     assert_eq!(frames(&s, [first, second]), ["Het huizenblok en de", "fiets"], "Het huizen-, blok en de");
-    s.execute("proof.removePack", &json!({"locale": "nl"})).unwrap();
+    s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
     assert_eq!(frames(&s, [first, second]), ["Het huizenblok", "en de fiets"], "the pack removed");
     let st = s.doc().unwrap();
     assert!(!st.is_dirty(), "a saved document stays saved");
@@ -491,13 +500,13 @@ fn hyphenation_needs_a_pack_only_where_the_pack_gives_it() {
         assert!(!spelling_only.hyphenates(), "{tag}: a pack without patterns");
         assert!(!packs::needs_pack_to_hyphenate(tag, Some(&spelling_only)), "{tag}: a pack without patterns");
     }
-    for tag in ["fr", "nl", "uk"] {
+    for tag in ["sv", "ca", "uk"] {
         assert!(pack(tag).hyphenates(), "{tag}: its patterns are read");
         assert!(packs::needs_pack_to_hyphenate(tag, Some(&pack(tag))), "{tag}");
         assert!(!packs::needs_pack_to_hyphenate(tag, Some(&Pack { hyphenation: false, ..pack(tag) })), "{tag}: a pack without patterns");
         assert!(!packs::needs_pack_to_hyphenate(tag, None), "{tag}: no index yet");
     }
-    for (tag, read) in [("hi", false), ("kok", false), ("bg", true), ("tr", true), ("ru", true)] {
+    for (tag, read) in [("hi", false), ("nl", false), ("fr", false), ("kok", false), ("bg", true), ("tr", true), ("ru", true)] {
         assert_eq!(pack(tag).hyphenates(), read, "{tag}: whether its patterns are read");
         assert!(!packs::needs_pack_to_hyphenate(tag, None), "{tag}: no index yet");
         assert!(!packs::needs_pack_to_hyphenate(tag, Some(&pack(tag))), "{tag}");

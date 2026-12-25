@@ -1050,6 +1050,20 @@ fn create_strokes_traces_again_and_keeps_one_kind_on() {
 }
 
 #[test]
+fn variable_width_traces_again_with_strokes_on_only() {
+    let mut panel = panel_over(traced_app());
+    let on = |panel: &Panel| param(&panel.app(), "variableWidth");
+    // It is an option of the strokes: dimmed without them.
+    panel.click("Variable Width");
+    assert_ne!(on(&panel), Some(json!(true)));
+    panel.click("Strokes");
+    panel.click("Variable Width");
+    assert_eq!(on(&panel), Some(json!(true)));
+    panel.click("Variable Width");
+    assert_eq!(on(&panel), Some(json!(false)));
+}
+
+#[test]
 fn manage_presets_saves_renames_and_deletes_a_preset_of_the_panel_settings() {
     let mut app = traced_app_with_ink(100);
     trace_and_open(&mut app, "Sketched Art");

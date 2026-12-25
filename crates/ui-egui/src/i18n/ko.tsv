@@ -1336,7 +1336,7 @@ antiAlias	Sharp	날카롭게
 	Built-in presets don't change: New… starts an editable copy.	기본 제공 프리셋은 변경되지 않습니다. 새로 만들기…를 누르면 편집 가능한 복사본이 만들어집니다.
 	Butt Cap	버트 캡
 	Byte Order:	바이트 순서:
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK 색상은 자체 값으로 인쇄되며, 끄면 색상 설정도 거칩니다.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK 색상은 자체 값으로 인쇄되며, 끄면 색상 설정도 거칩니다.
 	Can't print these settings: see the Summary	이 설정으로는 인쇄할 수 없습니다. 요약을 확인하세요
 	Cancel	취소
 	Cancel Key Object	키 개체 취소
@@ -1501,7 +1501,7 @@ antiAlias	Sharp	날카롭게
 	Compatible Gradient and Gradient Mesh Printing	호환 그레이디언트 및 그레이디언트 메시 인쇄
 	Complement	보색
 	Complexity:	복잡도:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	합성 색상은 이 프로필로 변환되며, CMYK 프로필이면 분판에도 사용됩니다.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	합성 색상은 이 프로필로 변환되며, CMYK 프로필이면 분판에도 사용됩니다.
 	Compress (RLE)	압축(RLE)
 	Compress text and line art	텍스트와 선화 압축
 	Compression:	압축:
@@ -2046,6 +2046,176 @@ antiAlias	Sharp	날카롭게
 	Font Preview Size	글꼴 미리 보기 크기
 	Font:	글꼴:
 	Fonts	글꼴
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} 적용
+	Available to all apps	모든 앱에서 사용 가능
+	Cancel the download	다운로드 취소
+	Cancel the download of {style}	{style} 다운로드 취소
+	Couldn't save where this family should be available: {error}	이 패밀리를 사용할 범위를 저장할 수 없습니다: {error}
+	Left in your system's fonts folder because the copies changed: {files}	복사본이 변경되어 시스템 글꼴 폴더에 그대로 두었습니다: {files}
+	Couldn't copy to your system's fonts folder: {error}	시스템 글꼴 폴더에 복사할 수 없습니다: {error}
+	Not copied to your system's fonts folder: {file} is in the way	시스템 글꼴 폴더에 복사하지 않았습니다: 이름이 같은 파일 {file}이(가) 이미 있습니다
+	Not copied to your system's fonts folder: {file} already has the font name {name}	시스템 글꼴 폴더에 복사하지 않았습니다: {file}에서 이미 글꼴 이름 {name}을(를) 사용하고 있습니다
+	Couldn't download	다운로드할 수 없음
+	Couldn't install	설치할 수 없음
+	Couldn't remove	제거할 수 없음
+	Couldn't update system fonts	시스템 글꼴을 업데이트할 수 없음
+	Designed by {designer}	디자인: {designer}
+	Downloading	다운로드 중
+	Install All	모두 설치
+	Install for All Apps	모든 앱용으로 설치
+	More Install All options	모두 설치 옵션 더 보기
+	Install for Craft Apps Only	Craft 앱 전용으로 설치
+	Install {style}	{style} 설치
+	Installed on this system	이 시스템에 설치됨
+	Installing	설치 중
+	Keep in Craft apps only	Craft 앱에서만 사용
+	Kept in Craft apps only	Craft 앱에서만 사용 중
+	Languages · {n}	언어 · {n}
+	{list} and {n} more	{list} 외 {n}개
+	License	라이선스
+	License text	라이선스 전문
+	Loading…	불러오는 중…
+	Make available to all apps	모든 앱에서 사용할 수 있게 하기
+	No styles	스타일 없음
+	Not curated	검토되지 않음
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	이 패밀리는 직접 추가한 소스({url})에서 제공됩니다. Craft는 이 소스의 글꼴이나 라이선스를 검토하지 않습니다.
+	Select a font to see its styles.	스타일을 보려면 글꼴을 선택하세요.
+	Notice	고지 사항
+	Only in Craft apps: {reason}	Craft 앱에서만 사용 가능: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	미리 보기는 이 글꼴({size})을 설치하지 않고 이번 세션 동안만 다운로드합니다.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	모두 제거
+	Remove {style}	{style} 제거
+	Removing	제거 중
+	Retry	다시 시도
+	Show License Text	라이선스 전문 표시
+	Show Notice	고지 사항 표시
+@plural	{n} style|{n} styles	스타일 {n}개
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	스타일 {n}개 설치됨
+	Some styles haven't been copied to your system's fonts folder yet	일부 스타일이 아직 시스템 글꼴 폴더에 복사되지 않았습니다
+	System fonts are removed with your system's own font tools.	시스템 글꼴은 시스템의 글꼴 도구로 제거합니다.
+	Remove it with your system's font tools	시스템의 글꼴 도구로 제거하세요
+	Updating system fonts	시스템 글꼴 업데이트 중
+	Upstream: {url}	원본 프로젝트: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	시스템 글꼴 폴더에서 복사본을 제거할 수 없습니다: {error}
+	Preview of {family} unavailable	{family} 미리 보기를 사용할 수 없음
+	Unavailable	사용할 수 없음
+	Add a source	소스 추가
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	직접 추가하는 소스는 검토를 거치지 않으므로 신뢰하는 색인만 추가하세요. 모든 글꼴은 사용하기 전에 해당 색인과 대조하여 확인합니다.
+	Added. It downloads once downloads are allowed.	추가했습니다. 다운로드를 허용하면 다운로드됩니다.
+	Allow downloads to update	업데이트하려면 다운로드를 허용하세요
+	Changed since added	추가한 후 변경됨
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	이 주소의 색인이 처음 다운로드한 색인과 다릅니다. 여기에서 설치하기 전에 소스를 확인하세요.
+	The source couldn't be added: {error}	소스를 추가할 수 없습니다: {error}
+	The source couldn't be removed: {error}	소스를 제거할 수 없습니다: {error}
+	Downloading the sources…	소스 다운로드 중…
+@plural	{n} family|{n} families	패밀리 {n}개
+	Index address	색인 주소
+	Font list from {date}	{date} 글꼴 목록
+	Remove {source}	{source} 제거
+	Font sources	글꼴 소스
+	Update sources	소스 업데이트
+	All categories	모든 범주
+	All sources	모든 소스
+	Allow Downloads	다운로드 허용
+	Allow font downloads	글꼴 다운로드 허용
+	Alphabet	알파벳
+	Answer the question about downloads first.	먼저 다운로드에 관한 질문에 답하세요.
+	Any language	모든 언어
+	Any script	모든 문자 체계
+	Apply {family}	{family} 적용
+	Cancel the download of {family}	{family} 다운로드 취소
+	Families	패밀리
+	Clear Filters	필터 지우기
+	Clear Search	검색 지우기
+	Keep fonts in Craft apps only	글꼴을 Craft 앱에서만 사용
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	끔: 글꼴을 설치하면 모든 앱에서 쓸 수 있도록 시스템 글꼴 폴더에도 복사합니다. 이미 설치된 글꼴은 각자의 설정을 유지합니다.
+	From each font's source, only when you install or preview a font.	글꼴을 설치하거나 미리 볼 때만 각 글꼴의 소스에서 다운로드합니다.
+	Downloads are off	다운로드가 꺼져 있습니다
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	설치되지 않은 글꼴은 미리 보기를 하면 견본이 표시됩니다. 허용하기 전에는 아무것도 다운로드하지 않습니다.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	필터 때문에 목록이 일부만 표시되고 있습니다. 모든 글꼴을 검색하려면 필터를 지우세요.
+@plural	Filters: {n} on|Filters: {n} on	필터: {n}개 켜짐
+	Hide installed fonts	설치된 글꼴 숨기기
+	The font indexes can't be read: {error}	글꼴 색인을 읽을 수 없습니다: {error}
+	Install {family}	{family} 설치
+	Fonts you install from Browse go here, for every Craft app.	‘찾아보기’에서 설치한 글꼴이 여기에 표시되며 모든 Craft 앱에서 사용할 수 있습니다.
+	Installed from {source}	{source}에서 설치됨
+	The {source} family of this name is installed. Install offers to replace it.	{source}에서 제공하는 같은 이름의 패밀리가 설치되어 있습니다. 설치를 누르면 바꿀지 묻습니다.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	모든 Craft 앱은 글꼴 저장소의 글꼴을 사용합니다. 시스템 글꼴은 시스템의 글꼴 도구로 추가하고 제거합니다.
+	Nothing is installed until you allow downloads.	다운로드를 허용하기 전에는 아무것도 설치되지 않습니다.
+	Can't open the font list	글꼴 목록을 열 수 없음
+	The list on this computer is damaged. Your installed fonts still work.	이 컴퓨터에 있는 목록이 손상되었습니다. 설치된 글꼴은 계속 사용할 수 있습니다.
+	A newer font list couldn't be used in full, so the list in use stays.	새 글꼴 목록의 일부를 사용할 수 없어 현재 목록을 계속 사용합니다.
+	A newer font list needs an app update.	새 글꼴 목록을 사용하려면 앱을 업데이트해야 합니다.
+	A newer font list failed its check, so it wasn't used.	새 글꼴 목록이 검사를 통과하지 못해 사용하지 않았습니다.
+	The font list offered is older than the one in use, so it wasn't used.	제공된 글꼴 목록이 현재 사용 중인 목록보다 오래되어 사용하지 않았습니다.
+	Couldn't check for a newer font list. Showing the built-in list.	새 글꼴 목록을 확인할 수 없습니다. 기본 제공 목록을 표시합니다.
+	Couldn't check for a newer font list. Showing the list from {date}.	새 글꼴 목록을 확인할 수 없습니다. {date} 목록을 표시합니다.
+	Loading fonts…	글꼴 불러오는 중…
+	Looking for installed fonts…	설치된 글꼴 찾는 중…
+	More options for {family}	{family} 옵션 더 보기
+	{shown} of {total} families	패밀리 {total}개 중 {shown}개
+	No installed fonts match	일치하는 설치된 글꼴 없음
+	No fonts match	일치하는 글꼴 없음
+	No fonts match “{text}”	“{text}”와(과) 일치하는 글꼴 없음
+	This family comes from a source you added. Craft doesn't review it.	이 패밀리는 직접 추가한 소스에서 제공됩니다. Craft는 이 패밀리를 검토하지 않습니다.
+	You're offline	오프라인 상태입니다
+	Samples load when you reconnect.	다시 연결되면 견본을 불러옵니다.
+	Font previews are unavailable	글꼴 미리 보기를 사용할 수 없습니다
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	미리 보기 서버 {server}에 연결할 수 없습니다: {error}. ‘설정 → 고급’에서 주소를 확인하세요.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {size} 중 {percent}%
+	Remove…	제거…
+	Try {family} again	{family} 다시 시도
+	Same name installed	같은 이름이 설치됨
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	글꼴 저장소 밖에서 설치된 글꼴이 이 이름을 사용하고 있습니다. 이 글꼴을 설치하려면 시스템의 글꼴 도구로 그 글꼴을 제거하세요.
+	Sample Text	견본 텍스트
+@id	fontsBrowse.script	문자 체계
+	Search fonts	글꼴 검색
+	Search installed fonts	설치된 글꼴 검색
+	Selected text	선택한 텍스트
+	Sentence	문장
+	Show Details	세부 정보 표시
+	Show Installed	설치된 글꼴 표시
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	글꼴 소스 {n}개를 불러올 수 없습니다
+	Try Again	다시 시도
+	Try another name.	다른 이름으로 검색해 보세요.
+	Your text	직접 입력할 텍스트
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family}({size})을(를) {source}에서 다운로드합니다. 선택한 내용은 모든 ArtCraft 앱에 적용됩니다.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family}({size})을(를) 직접 추가한 소스 {source}의 서버 {host}에서 다운로드합니다. 선택한 내용은 모든 ArtCraft 앱에 적용됩니다.
+	Allow font downloads?	글꼴 다운로드를 허용할까요?
+	Downloads stay allowed until you turn them off.	다운로드는 직접 끌 때까지 계속 허용됩니다.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager가 {source}에서 {family}({size})을(를) 다운로드하고, 사용하기 전에 모든 파일을 확인합니다.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager가 직접 추가한 소스 {source}의 서버 {host}에서 {family}({size})을(를) 다운로드하고, 사용하기 전에 모든 파일을 확인합니다.
+	Download from {source}?	{source}에서 다운로드할까요?
+	The Craft apps only setting couldn't be applied: {error}	‘Craft 앱에서만 사용’ 설정을 적용할 수 없습니다: {error}
+	Download canceled.	다운로드를 취소했습니다.
+	{family} is installed.	{family}을(를) 설치했습니다.
+	Font store	글꼴 저장소
+	Handwriting	손글씨
+	Monospace	고정폭
+	There are no font files to remove.	제거할 글꼴 파일이 없습니다.
+	Not Now	나중에
+	Only you can make this change, with your own click or key press. An automation client can't.	이 변경은 사용자가 직접 클릭하거나 키를 눌러야만 할 수 있습니다. 자동화 클라이언트는 할 수 없습니다.
+	{family} couldn't be removed: {error}	{family}을(를) 제거할 수 없습니다: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft 앱에서 이 글꼴을 더 이상 사용하지 않습니다. 이 글꼴을 사용하는 문서는 대신 다른 글꼴로 표시됩니다.
+	Remove {family}?	{family}을(를) 제거할까요?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family}이(가) 이미 {installed}에서 설치되어 있습니다. {source} 버전으로 바꿀까요?
+	Replace {family}?	{family}을(를) 바꿀까요?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{installed}의 {family}을(를) 설치하는 중입니다. 완료되면 {source} 버전으로 바꿀 수 있습니다.
+	A font from {installed} is being removed. Try again when that finishes.	{installed}의 글꼴을 제거하는 중입니다. 완료된 후 다시 시도하세요.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	글꼴 저장소 밖에서 설치된 글꼴이 이미 {family} 또는 그 스타일 중 하나의 이름을 사용하고 있으며, 글꼴 저장소에서는 이 글꼴을 바꿀 수 없습니다. {source} 버전을 설치하려면 먼저 시스템의 글꼴 도구로 그 글꼴을 제거하세요.
+	{family} can't be installed	{family}을(를) 설치할 수 없음
+	Sans serif	산세리프
+	Serif	세리프
+	The download setting couldn't be saved: {error}	다운로드 설정을 저장할 수 없습니다: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	시스템 글꼴 폴더에서 다음 패밀리의 글꼴을 업데이트할 수 없습니다: {families}. 이유를 보려면 패밀리를 여세요.
+	Your system's fonts folder couldn't be updated: {error}	시스템 글꼴 폴더를 업데이트할 수 없습니다: {error}
 	Fonts in Document	문서의 글꼴
 	Fonts in Document: {count}	문서의 글꼴: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	라이선스상 포함이 허용되지 않는 글꼴은 복사되지 않습니다.
@@ -2275,7 +2445,7 @@ antiAlias	Sharp	날카롭게
 	Horizontal Plane	수평면
 	Horizontal Scale %	가로 비율 %
 	Horizontal:	가로:
-	How colours outside the press's gamut are separated.	프레스의 색상 영역을 벗어난 색상을 분리하는 방식입니다.
+	How colors outside the press's gamut are separated.	프레스의 색상 영역을 벗어난 색상을 분리하는 방식입니다.
 	Hue	색조
 	Hyphenate	하이픈 넣기
 	Hyphenation	하이픈 넣기
