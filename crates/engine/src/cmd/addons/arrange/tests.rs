@@ -773,9 +773,13 @@ fn transform_patterns_is_a_param_of_each_command_that_moves_objects() {
         s.execute("paint.setFill", &json!({"ids": [a.0, b.0], "swatch": "Dots"})).unwrap();
         s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": true})).unwrap();
         select(&mut s, &[a, b]);
-        refuses(&mut s, cmd, &[json!({"patterns": 0}), json!({"patterns": "no"})]);
-        let mut given = p.clone();
-        given["patterns"] = json!(false);
+        let with = |patterns: Value| {
+            let mut given = p.clone();
+            given["patterns"] = patterns;
+            given
+        };
+        refuses(&mut s, cmd, &[with(json!(0)), with(json!("no"))]);
+        let given = with(json!(false));
         s.execute(cmd, &given).unwrap();
         let (id, q) = s.journal.last().unwrap().clone();
         assert_eq!((id.as_str(), &q["patterns"]), (cmd, &json!(false)), "the journal keeps the choice");
