@@ -16,15 +16,13 @@ use crate::VectorcraftApp;
 /// The dialog kind of Snap to Glyph Options.
 pub const KIND: &str = "glyphSnapOptions";
 
-/// Open the dialog with the current options.
-pub fn open(app: &mut VectorcraftApp) {
+/// Open the dialog with the current options; an error without a window.
+pub fn open(app: &mut VectorcraftApp) -> Result<(), String> {
     let opened = app.ui_ctx.clone().and_then(|ctx| {
         let (dialog, ok) = dialog(app, &ctx);
         host::open_held(app, dialog, ok)
     });
-    if opened.is_none() {
-        app.status(tl!("No window to show the dialog in.").to_string());
-    }
+    opened.map(|_| ()).ok_or_else(|| tl!("No window to show the dialog in.").to_string())
 }
 
 /// The dialog with the current options, and what its OK runs.

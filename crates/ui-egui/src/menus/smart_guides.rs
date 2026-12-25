@@ -108,6 +108,11 @@ pub(super) fn off_reason(prefs: &Prefs, id: &str) -> Option<&'static str> {
     (id == ANGLES && !prefs.construction_guides).then_some("turn on Construction Guides first")
 }
 
+/// Whether the submenu with the rows `children` is the one of [`ANGLES`] and its rows are dimmed ([`off_reason`]).
+pub(super) fn dims_submenu(prefs: &Prefs, children: &[Node]) -> bool {
+    matches!(children.first(), Some(Node::Item(it)) if off_reason(prefs, &it.command.id).is_some())
+}
+
 /// The place in [`ANGLE_SETS`] of the set in use. A name that is none of them, as a hand-edited preferences file can
 /// hold, stands for the default, as it does for the guides ([`vectorcraft_tools::guides::construction_angles`]).
 pub(crate) fn angle_set(prefs: &Prefs) -> usize {

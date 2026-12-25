@@ -1666,6 +1666,11 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
     if !params.as_object().is_some_and(serde_json::Map::is_empty) {
         return None;
     }
+    // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs; with params, and from
+    // `engine.execute`, the commands set or read the options.
+    if let Some(opened) = crate::menus::open_snapping_options(app, id) {
+        return Some(wrap(opened.map(|()| Value::Null)));
+    }
     if let Some(edited) = crate::canvas::value_box::menu_edit(app, ctx, id) {
         return Some(edited.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))));
     }

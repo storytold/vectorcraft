@@ -1582,6 +1582,39 @@ fn requests_refuse_params_that_are_not_an_object() {
     assert_eq!(app.ui.image_trace_preview, !preview);
 }
 
+/// `ui.menu.invoke` of the two options rows of View › Snapping opens their dialogs, as a click on them does, and OK
+/// sets the options. With params it sets them at once, and `engine.execute` reads them; neither opens a dialog.
+#[test]
+fn invoking_a_snapping_options_row_opens_its_dialog() {
+    let new_app = || crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    for (id, kind, field) in [
+        ("view.snapToPixel.options", crate::dialogs::pixel_snap_options::KIND, "moving"),
+        ("view.snapToGlyph.options", crate::dialogs::glyph_snap_options::KIND, "bounds"),
+    ] {
+        for request in [json!({"command": id}), json!({"command": id, "params": null}), json!({"command": id, "params": {}})] {
+            let mut app = new_app();
+            let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", request.clone());
+            assert_eq!((&r["ok"], &r["result"]), (&json!(true), &Value::Null), "{request}: {r}");
+            let dialog = crate::tests::picks::open_dialogs(&app).pop().unwrap_or_else(|| panic!("{request} opens a dialog"));
+            assert_eq!(dialog.key.as_deref(), Some(kind), "{request}");
+            crate::tests::picks::answer_dialog(&mut app, dialog.id, &[(field, json!(false))], true);
+            assert!(!dialog_open(&app), "{request}");
+            assert_eq!(app.session.execute(id, &json!({})).unwrap()[field], json!(false), "{request}");
+        }
+
+        let mut app = new_app();
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": id, "params": {field: false}}));
+        assert_eq!(r["result"][field], json!(false), "{id}: {r}");
+        let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": id, "params": {}}));
+        assert_eq!(r["result"][field], json!(false), "{id}: {r}");
+        assert!(!dialog_open(&app), "{id}");
+
+        app.ui_ctx = None;
+        let r = input_request(&mut app, "ui.menu.invoke", json!({"command": id}));
+        assert_eq!(r["ok"], false, "{id} without a window is an error: {r}");
+    }
+}
+
 /// `ui.inspect` gives the measured density of the main window's display and the points an inch
 /// takes at 100% while Display Print Size at 100% Zoom is on, and neither with it off (#9051).
 #[test]

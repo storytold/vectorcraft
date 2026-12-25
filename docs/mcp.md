@@ -17718,7 +17718,8 @@ and the Snapping menus › Snap to Glyph Options…; View › Snap to Glyph is t
 `prefs.get`/`prefs.set` with key `glyphSnap`, a partial object) reads and sets which guides Snap to Glyph gives, all on
 by default: the baseline and the x-height of a single line of type, the glyph bounds (each glyph's edges and corners, turning with rotated type), the
 proximity guides at both edges of each character's width, the angular guides (along a glyph's slanted strokes, and
-every guide of rotated type, which runs at its angle) and the glyphs' anchor points. `{}` reads them; a key it doesn't
+every guide of rotated type, which runs at its angle) and the glyphs' anchor points. `{}` reads them, except through
+`invoke_menu` in the desktop app, which opens the Snap to Glyph Options dialog; a key it doesn't
 know or a value that isn't a boolean is refused and changes nothing.
 
 ```json
@@ -17743,7 +17744,8 @@ Quick Pen tools label an anchor that a click would take instead of a whole pixel
 moved selection, which goes to the nearest whole pixels from where they pull it. A move that Shift constrains stays on
 its line, so on a diagonal its top-left can reach a whole pixel on one axis only.
 `{}` reads
-them; a key it doesn't know or a value that isn't a boolean is refused and changes nothing. Align New Objects to Pixel
+them, except through `invoke_menu` in the desktop app, which opens the Pixel Snapping Options dialog; a key it doesn't
+know or a value that isn't a boolean is refused and changes nothing. Align New Objects to Pixel
 Grid and the objects' pixel-aligned property (see Align to Pixel Grid) do not depend on these options.
 
 ```json

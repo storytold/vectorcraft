@@ -319,8 +319,18 @@ fn story_place(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, at:
     last.filter(|_| at == start)
 }
 
-/// The dialogs the Envelope, Variables, Pathfinder, Pixel Snapping, type, graph and View commands open when invoked without
-/// params; whether `id` was one of them.
+/// Opens the options dialog of View › Snapping that command `id` stands for, Pixel Snapping Options or Snap to Glyph
+/// Options, with the current options; `None` when `id` is neither.
+pub(crate) fn open_snapping_options(app: &mut VectorcraftApp, id: &str) -> Option<Result<(), String>> {
+    match id {
+        "view.snapToPixel.options" => Some(crate::dialogs::pixel_snap_options::open(app)),
+        "view.snapToGlyph.options" => Some(crate::dialogs::glyph_snap_options::open(app)),
+        _ => None,
+    }
+}
+
+/// The dialogs the Envelope, Variables, Pathfinder, snapping options, type, graph and View commands open when invoked
+/// without params; whether `id` was one of them.
 fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Envelope Distort: Warp Options, Envelope Mesh and Envelope Options, from the selection.
     if crate::dialogs::envelope::opens(id) && p.as_object().is_none_or(|o| o.is_empty()) {
@@ -339,14 +349,13 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         crate::dialogs::pathfinder_options::open(app);
         return true;
     }
-    // Pixel Snapping Options: a dialog with the current options.
-    if id == "view.snapToPixel.options" && p.as_object().is_none_or(|o| o.is_empty()) {
-        crate::dialogs::pixel_snap_options::open(app);
-        return true;
-    }
-    // Snap to Glyph Options: a dialog with the current options.
-    if id == "view.snapToGlyph.options" && p.as_object().is_none_or(|o| o.is_empty()) {
-        crate::dialogs::glyph_snap_options::open(app);
+    // Pixel Snapping Options and Snap to Glyph Options: dialogs with the current options.
+    if p.as_object().is_none_or(|o| o.is_empty())
+        && let Some(opened) = open_snapping_options(app, id)
+    {
+        if let Err(e) = opened {
+            app.status(e);
+        }
         return true;
     }
     // Area Type Options and Type on a Path Options: dialogs with the selected type's current
