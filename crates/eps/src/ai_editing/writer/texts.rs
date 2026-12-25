@@ -334,6 +334,28 @@ fn story_scale(t: &TextObject) -> f64 {
     1.0 / t.xf.determinant().abs().sqrt()
 }
 
+/// The space of type `t`, whose object is moved by `xf` before it is written → the space of what it
+/// is read back as. Point type comes back at the size it is drawn at, its matrix without the scale
+/// ([`story_scale`]). Area type and type on a path come back with their frame or path where it lies,
+/// and type the text document can't hold ([`holds_type`]) as its outlines there.
+pub(super) fn read_space(t: &TextObject, xf: Affine) -> Affine {
+    let mut placed = t.clone();
+    placed.transform(xf);
+    if matches!(t.kind, TextKind::Point) && holds_type(&placed, true) { Affine::scale(1.0 / story_scale(&placed)) } else { placed.xf }
+}
+
+/// Is a stroke that a dynamic symbol's instance gives type `t`, whose object is moved by `xf` before
+/// it is written, as wide once it is read back? Type that no stroke paints is read back without a
+/// stroke weight, so the change gives its characters 1 pt in the space it is read back in
+/// ([`read_space`]), while the canvas gives them their own weight, or 1 pt without one, in the type's
+/// space. A stroke without a weight that is painted gets 1 pt in both.
+pub(super) fn keeps_given_stroke(t: &TextObject, xf: Affine) -> bool {
+    let [a, b, c, d, ..] = read_space(t, xf).as_coeffs();
+    let kept = |width: f64| (width * a.hypot(b) - 1.0).abs() < 1e-9 && (width * c.hypot(d) - 1.0).abs() < 1e-9;
+    let given = |s: &CharStyle| if s.stroke_width == 0.0 { Some(1.0) } else { s.stroke.is_none().then_some(s.stroke_width) };
+    t.runs.iter().filter(|r| !r.text.is_empty()).filter_map(|r| given(&r.style)).all(kept)
+}
+
 /// The reader takes a length of type this long, or longer, as 0.
 const MAX_LENGTH: f64 = 1e5;
 
@@ -510,7 +532,7 @@ fn shape(t: &TextObject) -> Option<PathData> {
 }
 
 /// Has text object `n` no fills, strokes or effects of its own that paint or show?
-fn plain(n: &Node) -> bool {
+pub(super) fn plain(n: &Node) -> bool {
     n.appearance.items.iter().all(|i| !i.visible() || (i.paint().is_none() && !i.effects().iter().any(|e| e.visible)))
         && !n.appearance.effects.iter().any(|e| e.visible)
 }

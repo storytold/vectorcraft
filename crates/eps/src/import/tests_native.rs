@@ -2177,6 +2177,59 @@ fn an_ai_symbol_library_without_layers_keeps_its_symbols() {
     assert!(d.symbols.is_empty(), "{warnings:?}");
 }
 
+/// The export type (1 Graphic, any other number Movie Clip) and 9-slice guides of each symbol, in
+/// a file with layers and in a library: guides that are off are left out even with a grid, and
+/// guides that are on without a usable grid are left out with a warning, a grid with text in place
+/// of a guide included, whose other numbers make usable guides. A 4 pt wide symbol's guides 1 pt in
+/// from its edges are a quarter in.
+#[test]
+fn the_export_type_and_nine_slice_guides_of_symbols_are_read() {
+    use vectorcraft_doc::{SymbolExportType, SymbolNineSlice};
+    let grid = |numbers: &str| format!("%_{numbers} /RealMatrix\n%_ (AI13Pattern9SliceScalingGridKey) ,\n");
+    let on = "%_1 /Bool (AI13PatternEnableGuides) ,\n";
+    let off = "%_0 /Bool (AI13PatternEnableGuides) ,\n";
+    let kind = |number: u32| format!("%_{number} /Int (AI13PatternExportType) ,\n");
+    let cases = [
+        ("On", format!("{on}{}{}", kind(1), grid("1 3 3 1 0 0")), SymbolExportType::Graphic, Some(SymbolNineSlice::default())),
+        ("Off", format!("{off}{}{}", kind(2), grid("1 3 3 1 0 0")), SymbolExportType::MovieClip, None),
+        ("Unknown", kind(3), SymbolExportType::MovieClip, None),
+        ("Bare", String::new(), SymbolExportType::MovieClip, None),
+    ];
+    let bad = [
+        ("Missing", on.to_string()),
+        ("Short", format!("{on}{}", grid("1 3 3"))),
+        ("Crossed", format!("{on}{}", grid("3 1 1 3 0 0"))),
+        ("Worded", format!("{on}{}", grid("1 (x) 3 3 1 0"))),
+    ];
+    let define =
+        |name: &str, options: &str| symbol_def(name, &symbol_square(-2.0, -2.0, 2.0, 2.0), 5).replacen("%_;\n", &format!("{options}%_;\n"), 1);
+    let good: String = cases.iter().map(|(name, options, ..)| define(name, options)).collect();
+    let unusable: String = bad.iter().map(|(name, options)| define(name, options)).collect();
+    for (library, defs, warns) in [
+        (true, good.clone(), false),
+        (false, good.clone(), false),
+        (true, format!("{good}{unusable}"), true),
+        (false, format!("{good}{unusable}"), true),
+    ] {
+        let setup = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n");
+        let text = if library {
+            symbol_library().replace(&symbol_defs(), &setup)
+        } else {
+            native(&format!("{setup}{}", layer("Art", true, &square(10, 10))))
+        };
+        let (d, warnings, read) = crate::layered_ai(&private(&text), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
+        assert_eq!(read, !library, "{warnings:?}");
+        for (name, _, export_type, guides) in &cases {
+            assert!(symbol_names(&d).contains(name), "{name}: {warnings:?}");
+            assert_eq!((d.symbol_export_type(name), d.symbol_nine_slice(name)), (*export_type, *guides), "{name}, library: {library}");
+        }
+        for (name, _) in &bad {
+            assert_eq!(d.symbol_nine_slice(name), None, "{name}, library: {library}");
+        }
+        assert_eq!(warnings.iter().any(|w| w == crate::symbol_guides::UNREAD), warns, "library: {library}, {warnings:?}");
+    }
+}
+
 /// An EPS whose editing copy has symbols and no layers comes in as its page with those symbols.
 #[test]
 fn an_eps_without_layers_keeps_its_symbols() {
@@ -4251,6 +4304,19 @@ fn a_large_canvas_eps_keeps_its_symbols_at_the_pages_size() {
     let r = import(&eps(&page_square(50, 50), &art)).unwrap();
     assert_eq!(names(&r.document), ["Art", "Box"], "{:?}", r.warnings);
     box_symbol_at_ten_times(&r.document, (50.0, 50.0), &r.warnings);
+}
+
+/// The 9-slice guides of a symbol of a Large Canvas editing copy are at its art's scale: those a
+/// quarter in from the edges of the 2 × 1 box, whose stroke reaches 0.2 past them, are a quarter in
+/// once the art is ten times as large.
+#[test]
+fn a_large_canvas_eps_keeps_its_symbols_nine_slice_guides() {
+    let guides = "%_1 /Bool (AI13PatternEnableGuides) ,\n%_0.7 1.7 0.95 0.45 0 0 /RealMatrix\n%_ (AI13Pattern9SliceScalingGridKey) ,\n%_;\n";
+    let symbol = stroked_box_symbol().replacen("%_;\n", guides, 1);
+    let art = native_large_canvas(10.0, 10.0, &format!("{symbol}{}", layer("Art", true, "0 0 1 0 k\n5 5 m\n5.4 5 L\n5.4 5.4 L\n5 5.4 L\nf")));
+    let r = import(&eps(&page_square(50, 50), &art)).unwrap();
+    let g = r.document.symbol_nine_slice("Box").unwrap_or_else(|| panic!("{:?}", r.warnings));
+    assert!([g.left, g.top, g.right, g.bottom].iter().all(|v| (v - 0.25).abs() < 1e-6), "{g:?}");
 }
 
 /// A large canvas `.ai` 100 units square at a scale of 10, with the symbol Box

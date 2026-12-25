@@ -498,6 +498,10 @@ pub(super) struct PatternHead {
 pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
+    /// Its export type is Graphic ([`crate::symbol_guides`]).
+    pub(super) graphic: bool,
+    /// Its 9-slice guides are on: their grid, when the dictionary has a whole one.
+    pub(super) guides: Option<Option<crate::symbol_guides::Grid>>,
     pub(super) dynamic: bool,
     /// The base symbol and the replacements that make it a variant, by their names in the file.
     pub(super) variant: Option<vectorcraft_doc::SymbolVariant>,
