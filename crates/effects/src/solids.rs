@@ -768,18 +768,25 @@ pub(crate) struct Profile {
     pub(crate) scopes: Vec<Scope>,
     /// The paints of `items` that the geometry effects moved where the outline does not tell.
     pub(crate) adrift: Adrift,
+    /// For a piece that a clipping path left of a shape, the paints that its meshes show in one
+    /// color ([`vectorcraft_doc::NodeExtras::mesh_one_color`]). The copies of a Transform effect are
+    /// shapes of their own for them too, as they are on the canvas.
+    pub(crate) one_color: Adrift,
     /// For type whose fills and strokes hold gradients, the box of its layout, which they fit, until
     /// a geometry effect moves them.
     pub(crate) layout: Option<Rect>,
     /// How many shapes the copies of its object make, itself included. They share the budget of
     /// geometry effects.
     pub(crate) share: usize,
+    /// Did a Transform effect make it beside the shape of its object?
+    pub(crate) is_copy: bool,
 }
 
 impl Profile {
     /// The outline `path` of an object of its own, filled under `rule` and painted with `items`.
     pub(crate) fn new(path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Self {
-        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift: Adrift::default(), layout: None, share: 1 }
+        let (adrift, one_color) = (Adrift::default(), Adrift::default());
+        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, layout: None, share: 1, is_copy: false }
     }
 }
 
@@ -3784,7 +3791,8 @@ fn meshes_for(
             // With Invisible Geometry a wall shows its mapped art alone, on no paint.
             let bare = maps.as_ref().is_some_and(|m| m.bare) && part.graphics.as_ref().is_some_and(|g| g.unrolled);
             let shown = surface.is_none() && !bare;
-            let paint = if shown { MeshPaint::of(item, shape.path.bounds(), shape.adrift, opacity, || art_of(&part.mesh, bounds)) } else { None };
+            let paint =
+                if shown { MeshPaint::of(item, shape.path.bounds(), shape.in_one_color(), opacity, || art_of(&part.mesh, bounds)) } else { None };
             let averaged = shown && paint.is_none() && is_picture(item.paint());
             // On an end the picture draws the paint itself, with the opacity of its own stops.
             if let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && !g.unrolled && paint.is_some()) {

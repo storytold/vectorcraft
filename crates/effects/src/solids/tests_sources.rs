@@ -362,6 +362,97 @@ fn overlapping_copies_past_the_face_limit_stay_one_solid() {
     assert_eq!(made.iter().filter(|m| m.paint.is_some()).count(), 6);
 }
 
+/// The copies of a Transform effect inside a clipping path count beside the shape they copy, which
+/// counts once: they are shapes of their own up to the most objects an effect takes, and one outline
+/// past it. The Transform is on the object, on its group and on both.
+#[test]
+fn copies_in_a_clipping_path_count_beside_the_shape_they_copy() {
+    let copied = |n: Node, way: &str| with(n, "distort.transform", json!({way: 150.0, "copies": 1}));
+    let grouped = |n: Node| plain_group(20, vec![n]);
+    let square = || filled_square(red_to_blue());
+    let cases = [
+        ("object", copied(square(), "moveH"), 2),
+        ("group", copied(grouped(square()), "moveH"), 2),
+        ("both", copied(grouped(copied(square(), "moveH")), "moveV"), 4),
+    ];
+    // Without a fill or stroke it leaves no piece, and counts as an object.
+    let mut unpainted = square();
+    unpainted.appearance = Appearance::default().into();
+    for (what, art, shapes) in cases {
+        for (others, want) in [(MAX_MEMBERS - shapes, shapes), (MAX_MEMBERS - shapes + 1, 1)] {
+            let mut art = vec![art.clone()];
+            art.resize(others + 1, unpainted.clone());
+            let n = clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), plain_group(90, art));
+            let resolved = resolve_for(None, &n, "", None).unwrap();
+            assert_eq!(members(&resolved, "").unwrap().len(), want, "{what} with {others} others");
+        }
+    }
+}
+
+/// A Transform effect with copies on a clipping group makes as many shapes for the canvas as for the
+/// meshes, also when the meshes show the gradient or pattern in one color: a gradient on merged
+/// copies inside the clipping path or along a stroke there, and a pattern that moved with merged
+/// copies.
+#[test]
+fn copies_of_clipped_art_are_as_many_on_the_canvas_as_in_the_meshes() {
+    let tiles = || Paint::Pattern { pattern: "x".into(), xf: Affine::IDENTITY };
+    // More copies than are shapes of their own, so they are one outline.
+    let merged = |n: Node, patterns: bool| with(n, "distort.transform", json!({"moveH": 1.0, "copies": carried::MAX_APART, "patterns": patterns}));
+    let grouped = |n: Node| plain_group(20, vec![n]);
+    let mut along = filled_square(Paint::None);
+    along.appearance = Appearance::basic(Paint::None, red_to_blue(), 4.0).into();
+    let stroked = along.clone();
+    for item in &mut along.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.gradient_mode = StrokeGradientMode::Along;
+        }
+    }
+    let mut freeform = red_to_blue();
+    if let Paint::Gradient(g) = &mut freeform {
+        g.gradient.kind = GradientKind::Freeform;
+    }
+    for (what, art, want, one_color) in [
+        ("solid color", filled_square(Paint::solid(Color::BLACK)), 1, false),
+        ("gradient", filled_square(red_to_blue()), 2, false),
+        ("gradient of merged copies", merged(filled_square(red_to_blue()), false), 2, true),
+        ("gradient of a group's merged copies", merged(grouped(filled_square(red_to_blue())), false), 2, true),
+        ("gradient on a stroke", stroked, 2, false),
+        ("gradient along a stroke", along, 2, true),
+        ("freeform gradient", filled_square(freeform), 1, true),
+        ("pattern that stays under merged copies", merged(filled_square(tiles()), false), 2, false),
+        ("pattern of merged copies", merged(filled_square(tiles()), true), 2, true),
+        ("pattern of a group's merged copies", merged(grouped(filled_square(tiles())), true), 2, true),
+    ] {
+        let clipped = clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), art);
+        let copied = with(clipped, "distort.transform", json!({"moveV": 150.0, "copies": 1, "patterns": true}));
+        let n = plain_group(30, vec![copied]);
+        let count = |resolved: std::borrow::Cow<Node>| members(&resolved, "").unwrap().len();
+        let canvas = count(resolve(None, &n, "").unwrap());
+        let meshes = count(source::resolve_placed(None, &n, "").unwrap());
+        assert_eq!((canvas, meshes), (want, want), "{what}");
+        let made = three_d_meshes(&with(n, ROTATE, json!({}))).unwrap();
+        assert_eq!((made.len(), made.iter().filter(|m| m.averaged).count()), (want, if one_color { want } else { 0 }), "{what}");
+    }
+}
+
+/// Copies that are one outline because one of them is too far off to draw take nothing from a
+/// placement limit, also one that has no room for them as shapes of their own.
+#[test]
+fn copies_too_far_off_take_nothing_from_a_placement_limit() {
+    let x = crate::distort::MAX_REACH - 300.0;
+    let mut n = rect(12, x, 100.0, x + 100.0, 200.0, 0.0);
+    n.appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0).into();
+    // The square ends 200 pt from the reach: the first copy ends 50 pt from it, the second past it.
+    let n = with(n, "distort.transform", json!({"moveH": 150.0, "copies": carried::MAX_APART - 1}));
+    let (path, rule) = profile(&n).unwrap();
+    let mut left = 10;
+    let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        let shapes = solid_shapes(&n, (path, rule), solid_paints(&n), &n.appearance.effects, (EXTRUDE, &json!({})));
+        (shapes.len(), 0)
+    });
+    assert_eq!((made, left), (Some((1, 0)), 10));
+}
+
 /// A gradient fill under another fill splits the copies only for Rotate, which draws every fill:
 /// the solids of the other effects take the top one, a solid color here.
 #[test]

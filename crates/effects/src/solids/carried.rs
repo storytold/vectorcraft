@@ -93,6 +93,38 @@ impl Adrift {
             _ => false,
         }
     }
+
+    /// Those that the meshes of the piece `n` of a shape in a clipping path show in one color
+    /// ([`Self::on`]).
+    fn of(n: &Node) -> Self {
+        let [gradients, freeform, patterns] = n.extras().mesh_one_color;
+        Self { gradients, freeform, patterns }
+    }
+
+    /// These and those of `other`.
+    fn and(self, other: Self) -> Self {
+        Self { gradients: self.gradients || other.gradients, freeform: self.freeform || other.freeform, patterns: self.patterns || other.patterns }
+    }
+
+    /// It with every gradient but the freeform ones.
+    pub(super) fn with_gradients(self) -> Self {
+        Self { gradients: true, ..self }
+    }
+
+    /// It with the freeform gradients.
+    pub(super) fn with_freeform(self) -> Self {
+        Self { freeform: true, ..self }
+    }
+
+    /// `piece`, a part of a shape in a clipping path, marked to show its paints among these in one
+    /// color in its meshes ([`vectorcraft_doc::NodeExtras::mesh_one_color`]).
+    pub(super) fn on(self, mut piece: Node) -> Node {
+        let Self { gradients, freeform, patterns } = self;
+        if gradients || freeform || patterns {
+            piece.extras_mut().mesh_one_color = [gradients, freeform, patterns];
+        }
+        piece
+    }
 }
 
 /// What a Transform effect does to patterns, and its copies.
@@ -125,7 +157,7 @@ pub(super) fn profile_of(n: &Node, path: PathData, rule: FillRule, items: Vec<Ap
         NodeKind::Text(t) if items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) => Some(super::mesh_paint::layout_bounds(t)),
         _ => None,
     };
-    Profile { layout, ..Profile::new(path, rule, items) }
+    Profile { one_color: Adrift::of(n), layout, ..Profile::new(path, rule, items) }
 }
 
 /// The shapes Revolve on object `n` itself builds from its outline `path`, filled under `rule` and
@@ -212,6 +244,7 @@ impl Own<'_> {
     pub(crate) fn item(&self, item: &AppearanceItem, source: &AppearanceItem, before: &[Effect]) -> Option<Profile> {
         let mut shapes = vec![Profile {
             adrift: self.shape.adrift,
+            one_color: self.shape.one_color,
             layout: self.shape.layout,
             ..Profile::new(self.shape.path.clone(), self.shape.rule, vec![item.clone()])
         }];
@@ -284,6 +317,12 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
 }
 
 impl Profile {
+    /// The paints that its meshes show in one color: those the geometry effects left [`Adrift`], and
+    /// those that had no place already when a clipping path cut the shape ([`Self::one_color`]).
+    pub(crate) fn in_one_color(&self) -> Adrift {
+        self.adrift.and(self.one_color)
+    }
+
     /// Move its gradients along `carry`.
     fn carry(&mut self, carry: &Carry) {
         if carry.is_empty() {
@@ -372,7 +411,7 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
     }
     let times = step.copies.saturating_add(1);
     let count = times.saturating_mul(shapes.len());
-    if count > room.most || !vectorcraft_doc::live::reserve_placement_work(|| count) {
+    if count > room.most {
         return None;
     }
     let mut made = Budget { anchors: 0, lines: 0 };
@@ -388,10 +427,15 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
                 return None;
             }
             copy.share = s.share.saturating_mul(times);
+            copy.is_copy |= k > 0;
             layer.push(copy);
         }
         layers.push(layer);
         map = step.map * map;
+    }
+    // Only when every copy passed: copies that end up in one outline take nothing from the limit.
+    if !vectorcraft_doc::live::reserve_placement_work(|| count) {
+        return None;
     }
     layers.reverse();
     Some(layers.into_iter().flatten().collect())

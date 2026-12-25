@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use craft_geom::{Point, Rect};
-use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind, TextObject};
 
 use super::carried::Adrift;
-use super::{is_container, mesh_color};
+use super::is_container;
 
 /// `n`, the resolved object of a 3D effect ([`super::source::resolve`]) or a member of its group,
 /// with the gradients of its type as its meshes draw them ([`MeshPaint`]); `None` when nothing
@@ -73,35 +73,23 @@ fn settle_characters(n: &Node, t: &TextObject) -> Option<Node> {
     Some(out)
 }
 
-/// Give a gradient or a pattern a paint its mesh shows in the one color of [`mesh_color`]: a contour
-/// gradient, which has no place on the mesh ([`MeshPaint::of`]), of the gradient's stops or, for a
-/// pattern, of one gray stop. The opacity of its fill or stroke still applies to the graphics on its
-/// faces.
+/// Give a gradient a paint its mesh shows in the one color of [`super::mesh_color`]: a contour
+/// gradient of its stops, which has no place on the mesh ([`MeshPaint::of`]). The opacity of its fill
+/// or stroke still applies to the graphics on its faces.
 fn one_color(paint: &mut Paint) {
-    let color = mesh_color(paint, 1.0);
-    match paint {
-        Paint::Gradient(g) => g.gradient.kind = GradientKind::Contour,
-        paint => {
-            let gray = vec![GradientStop::new(0.0, Color::rgb(color[0], color[1], color[2]))];
-            *paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, gray))));
-        }
+    if let Paint::Gradient(g) = paint {
+        g.gradient.kind = GradientKind::Contour;
     }
 }
 
 /// The paints `items` of a shape whose outline has bounds `bounds`, before a clipping path cuts it:
-/// gradients fitted to the shape are placed on the whole of it. A paint becomes one color when it is
-/// `adrift`, when it is a gradient along or across a stroke, since the cut leaves an area to fill in
-/// place of the stroke, and when it is a freeform gradient, whose points spread by the size of the
-/// area it paints.
-pub(super) fn before_cut(items: &mut [AppearanceItem], bounds: Rect, adrift: Adrift) {
+/// gradients fitted to the shape are placed on the whole of it, but for those along or across a
+/// stroke.
+pub(super) fn before_cut(items: &mut [AppearanceItem], bounds: Rect) {
     for item in items {
-        let along = matches!(item, AppearanceItem::Stroke(s) if s.path_gradient().is_some());
-        if along || is_freeform(item.paint()) || adrift.takes(item.paint()) {
-            one_color(item.paint_mut());
-            continue;
-        }
         let fit = match item {
             AppearanceItem::Fill(_) => bounds,
+            AppearanceItem::Stroke(s) if s.path_gradient().is_some() => continue,
             AppearanceItem::Stroke(s) => s.paint_bounds(bounds),
         };
         if let Paint::Gradient(g) = item.paint_mut() {
