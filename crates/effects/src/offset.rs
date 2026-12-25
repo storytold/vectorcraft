@@ -2,6 +2,7 @@
 
 use craft_geom::{FillRule, PathData, SubPath};
 use craft_pathops::{DEFAULT_PRECISION, Join, PathOpsError, try_area, try_normalize, try_offset_path};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, StrokeAlign};
 
 /// [`try_offset_path`] of the area that `rule` fills on the page. That function fills the closed
 /// subpaths by the non-zero rule and insets from every one of their edges. Where that isn't what
@@ -62,6 +63,20 @@ pub(crate) fn fill_outline(path: &PathData, rule: FillRule, inset: bool) -> Opti
 /// the even-odd rule, so the path becomes one that the non-zero rule fills alike.
 pub(crate) fn area_to_copy(path: PathData, rule: FillRule) -> (PathData, FillRule) {
     (fill_outline(&path, rule, false).unwrap_or(path), FillRule::NonZero)
+}
+
+/// The rule that Offset Path fills the path of an object by once a Transform effect of the object made
+/// copies in it: [`area_to_copy`]'s, when `effects` make any.
+pub(crate) fn rule_after(effects: &[Effect], rule: FillRule) -> FillRule {
+    if rule == FillRule::EvenOdd && crate::geometry_makes_copies(effects) { FillRule::NonZero } else { rule }
+}
+
+/// The fill rule for the path of an object with appearance `a` and its geometry effects applied. It
+/// becomes [`rule_after`] when that changes nothing in how the path paints: strokes along its center
+/// don't look at the rule.
+pub(crate) fn applied_rule(a: &Appearance, rule: FillRule) -> FillRule {
+    let centered = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.align == StrokeAlign::Center);
+    if a.items.iter().filter(|i| crate::paints(i)).all(centered) { rule_after(&a.effects, rule) } else { rule }
 }
 
 /// Whether [`try_normalize`] leaves out the closed subpath `sp` because it is a line or too thin.

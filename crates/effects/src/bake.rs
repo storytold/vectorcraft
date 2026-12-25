@@ -1389,7 +1389,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
-    Some((g, rule, ctx.after(&carry), m))
+    Some((g, crate::offset::applied_rule(&n.appearance, rule), ctx.after(&carry), m))
 }
 
 fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {

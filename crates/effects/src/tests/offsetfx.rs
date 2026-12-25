@@ -99,13 +99,16 @@ fn a_path_whose_outline_is_too_complex_to_offset_is_offset_as_it_is() {
     // A star of 31 points, each joined to the 15th after it.
     let point = |i: u32| Point::new(50.0, 50.0) + 50.0 * kurbo::Vec2::from_angle(f64::from(i * 15 % 31) * std::f64::consts::TAU / 31.0);
     let star = PathData::single(craft_geom::SubPath::polyline(&(0..31).map(point).collect::<Vec<_>>(), true));
-    let out = offset_filled(&star, FillRule::EvenOdd, 3.0, Join::Miter, 4.0).unwrap();
-    assert!(out.bounds().unwrap().width() > star.bounds().unwrap().width() + 5.0);
+    let offset = |p: &PathData| craft_pathops::try_offset_path(p, 3.0, Join::Miter, 4.0);
+    let outline = crate::offset::fill_outline(&star, FillRule::EvenOdd, false).unwrap();
+    assert!(offset(&outline).is_err());
+    assert_eq!(offset_filled(&star, FillRule::EvenOdd, 3.0, Join::Miter, 4.0), Ok(offset(&star).unwrap()));
 }
 
 #[test]
 fn overlapping_transform_copies_are_offset_together() {
     use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
 
     let effects = [fx("distort.transform", json!({"moveH": 10, "copies": 1})), fx("path.offsetPath", json!({"offset": 2}))];
@@ -113,17 +116,21 @@ fn overlapping_transform_copies_are_offset_together() {
     let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
     let own = apply_geometry_with(&effects, &square, square.bounds().unwrap(), &ctx);
     // The effects of a group around it.
-    let mut leaf = Node::path(
-        NodeId(2),
-        square,
-        Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0),
-    );
+    let mut leaf = Node::path(NodeId(2), square.clone(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
     let NodeKind::Path { rule, .. } = &mut leaf.kind else { panic!("a path") };
     *rule = FillRule::EvenOdd;
     let mut group = Node::group(NodeId(1), vec![Arc::new(leaf)]);
     crate::reshape::reshape_leaves_within(&mut group, &effects.each_ref(), crate::geometry::Budget::EFFECTS, None);
     let (grouped, _) = crate::reshape::leaf_geometry(&group.children().unwrap()[0]).unwrap();
-    for (what, out) in [("own effects", own), ("effects of its group", grouped)] {
+    // Copies of the object, and Offset Path on its stroke.
+    let mut object = Node::path(NodeId(3), PathData::default(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    object.appearance.effects.push(effects[0].clone());
+    object.appearance.items[1].effects_mut().push(effects[1].clone());
+    let ctx_of = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::of(&object) };
+    let copied = apply_geometry_with(&object.appearance.effects, &square, square.bounds().unwrap(), &ctx_of);
+    let stroke = &object.appearance.items[1];
+    let on_stroke = apply_geometry_with(stroke.effects(), &copied, copied.bounds().unwrap(), &ctx_of.item(stroke));
+    for (what, out) in [("own effects", own), ("effects of its group", grouped), ("an effect of its stroke", on_stroke)] {
         assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), 34.0 * 24.0, 0.1), "{what}: {out:?}");
     }
     // Copies of a hole that don't overlap keep it.

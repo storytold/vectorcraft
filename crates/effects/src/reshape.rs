@@ -6093,6 +6093,8 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         AppearanceItem::Stroke(s) => Some(s),
         AppearanceItem::Fill(_) => None,
     };
+    // This runs one effect of the list, after the Transform effects before it made their copies.
+    let rule = if e.id == "path.offsetPath" { crate::offset::rule_after(item.effects().get(..at.j).unwrap_or_default(), rule) } else { rule };
     let ctx =
         GeomContext { stroke, rule, seed: at.seed, appearance: Some(appearance), item: Some(index), doc: at.doc, stage: Some(at.stage), ran: None };
     let mut carry = crate::Carry::default();

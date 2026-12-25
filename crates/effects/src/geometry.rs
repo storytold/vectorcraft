@@ -523,7 +523,8 @@ pub(crate) fn chain(
     // counts the raster effects as they are then drawn.
     let mut ran = Cow::Borrowed(effects);
     // The rule that Offset Path fills the path by.
-    let mut rule = ctx.rule;
+    let own = ctx.item.and(ctx.appearance).map(|a| a.effects.as_slice());
+    let mut rule = crate::offset::rule_after(own.unwrap_or_default(), ctx.rule);
     let last_offset = fx.iter().rposition(|e| e.id == "path.offsetPath");
     for (at, e) in fx.into_iter().enumerate() {
         if !first {

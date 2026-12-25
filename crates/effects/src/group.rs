@@ -371,6 +371,7 @@ fn reshaped(src: &Node, n: &Node, doc: Option<&Document>) -> Node {
         let bounds = path.bounds().unwrap_or_default();
         let (g, carry) =
             crate::apply_geometry_carrying(&n.appearance.effects, &path, bounds, &crate::GeomContext { doc, ..crate::GeomContext::of(n) });
+        let rule = crate::offset::applied_rule(&n.appearance, rule);
         m.kind = NodeKind::Path { path: g, rule, live: None, clipping: false, guide: false };
         // Its gradients move with the outline, as the canvas paints them.
         if carry.moves(&m.appearance) {
