@@ -6,8 +6,8 @@ use super::entry::{
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, paints, round3, same_stroke, stroke_layer,
-    touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, opacity_in_range, paints, round3, same_stroke,
+    stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
@@ -89,6 +89,7 @@ impl<'p> Builder<'p> {
             fill_pass: Default::default(),
             text_as,
             embedded_fonts: true,
+            strokes_in_range: true,
             actual: Default::default(),
             images: HashMap::new(),
             image_keys: HashMap::new(),
@@ -678,7 +679,7 @@ impl<'p> Builder<'p> {
                 ap.items.push(AppearanceItem::Fill(f));
             }
             Some(p) => {
-                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale);
+                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale, self.strokes_in_range);
                 st.overprint = run.overprint;
                 ap.items.push(AppearanceItem::Stroke(st));
             }
@@ -718,6 +719,9 @@ impl<'p> Builder<'p> {
     pub(super) fn end_text(&mut self) -> bool {
         self.settle_strokes();
         self.release_parked(usize::MAX);
+        // A path in a span, or its next glyph on another line, ends a line whose characters its
+        // glyphs may not have drawn yet: the file doesn't draw them here.
+        self.note_undrawn();
         let glyphs = std::mem::take(&mut self.text_glyphs);
         let Some(line) = self.text.take() else { return false };
         self.end_line(line, glyphs)
@@ -877,8 +881,10 @@ impl<'p> Builder<'p> {
     /// order they were filled: each stroke goes over the last glyph it may go over that is filled
     /// before the one the stroke after it goes over. So a `TJ` that draws a glyph twice at the
     /// same place strokes each where it filled it, and a glyph filled and stroked where one
-    /// filled before it stands strokes the one filled last (#8015, #8543).
+    /// filled before it stands strokes the one filled last (#8015, #8543). Glyphs of a span that
+    /// wait for its end are placed first ([`Self::place_span`]): something else is drawn after them.
     pub(super) fn settle_strokes(&mut self) {
+        self.place_span();
         self.settle(true);
     }
 
@@ -992,11 +998,8 @@ impl<'p> Builder<'p> {
     /// it was kept as them ([`Self::end_text`]).
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) -> bool {
         let held = std::mem::take(&mut line.held);
-        // A line ending inside a span whose replacement names characters its glyphs haven't drawn
-        // (a path in the span, or its next glyph on another line, ends it) shows them though the
-        // file doesn't draw them here (#13142).
         let line_file_font = line.file_font;
-        let line_conflict = line.file_conflict || (line_file_font && self.actual.undrawn());
+        let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
         let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
@@ -1113,7 +1116,7 @@ impl<'p> Builder<'p> {
         if !outlines_glyph(&bp, *ink, area) {
             return false;
         }
-        let mut st = stroke_layer(p, opacity, props, mean_scale(transform));
+        let mut st = stroke_layer(p, opacity, props, mean_scale(transform), self.strokes_in_range);
         // Every painted path takes its turn in the scan's overprint list, a held one too.
         st.overprint = self.path_overprint();
         let n = Node::path(self.id(), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
@@ -1138,13 +1141,14 @@ impl<'p> Builder<'p> {
                 Pattern::Shading(sp) => {
                     // The ink names outlive the walk's borrow of `self`.
                     let inks = inks.map(<[String]>::to_vec);
+                    let opacity = opacity_in_range(sp.opacity);
                     match self.function_shading(sp, inks.as_deref()) {
-                        Some(paint) => (paint, sp.opacity),
+                        Some(paint) => (paint, opacity),
                         None => match shading_gradient(sp, &mut self.colors, inks.as_deref()) {
-                            Some((g, _)) => (Paint::Gradient(Box::new(g)), sp.opacity),
+                            Some((g, _)) => (Paint::Gradient(Box::new(g)), opacity),
                             None => {
                                 self.warn("shadings that can't be read as a gradient or gradient mesh (such as very large meshes) are imported as a flat grey");
-                                (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), sp.opacity)
+                                (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), opacity)
                             }
                         },
                     }
@@ -1154,7 +1158,7 @@ impl<'p> Builder<'p> {
                         self.warn("tiling patterns nested too deeply are imported as a flat grey");
                         Paint::solid(Color::rgb(0.5, 0.5, 0.5))
                     });
-                    (paint, t.opacity)
+                    (paint, opacity_in_range(t.opacity))
                 }
             },
         }
@@ -1825,7 +1829,8 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_type3_glyph(font_key, at, look, opacity, advance);
+            self.actual_type3_glyph(font_key, at, look, opacity, advance, text);
+            return true;
         }
         let text = visual_glyph_text(text);
         let place = |line: &mut TextLine| !line.over_fill && line.push(&look, at, opacity, advance, &text);
@@ -1975,7 +1980,9 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: &text, drawn, scale, overprint, upright });
+            let stroke = drawn.and_then(|(_, stroke)| stroke);
+            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, scale, overprint, upright });
+            return true;
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         // A glyph set vertically is drawn from its origin, which the file puts the position

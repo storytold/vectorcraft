@@ -916,23 +916,63 @@ fn a_ppd_lists_its_paper_dimensions_by_name() {
     );
 }
 
+/// A paper size as craft-print lists it for a Windows driver, in micrometers.
+fn driver_size(name: &str, width: u32, height: u32) -> craft::print::WindowsPaperSize {
+    let mut size = craft::print::WindowsPaperSize::default();
+    size.name = name.into();
+    size.width = width;
+    size.height = height;
+    size
+}
+
+/// The driver sizes in `out`: a name, a width and a height in hundredths of an inch on each line, between tabs.
+fn driver_sizes(out: &str) -> Vec<craft::print::WindowsPaperSize> {
+    out.lines()
+        .map(|line| {
+            let [name, width, height] = line.split('\t').collect::<Vec<_>>()[..] else { panic!("not a name and two sides: {line:?}") };
+            let um = |side: &str| side.parse::<u32>().unwrap() * 254;
+            driver_size(name, um(width), um(height))
+        })
+        .collect()
+}
+
 #[test]
 fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
-    let out = "1\tLetter\t850\t1100\r\n\
-        256\tCard\t213\t338\r\n\
-        256\tBanner\t850\t2000\r\n\
-        256\t\t213\t338\r\nbroken line\r\n9\tTiny\t10\t10\r\n10\tSpeck\t4\t4\r\n";
-    let papers = crate::print::windows_papers(out);
+    let sizes = [
+        driver_size("Letter", 215_900, 279_400),
+        driver_size("Card", 54_000, 85_600),
+        driver_size("Banner", 215_900, 508_000),
+        driver_size(" ", 54_000, 85_600),
+        driver_size("Tiny", 2_540, 2_540),
+        driver_size("Speck", 1_016, 1_016),
+    ];
+    let papers = crate::print::windows_papers(&sizes);
     let got: Vec<(&str, &str, f64, f64)> = papers.iter().map(|p| (p.key.as_str(), p.label.as_str(), p.width, p.height)).collect();
-    assert_eq!(got.len(), 5, "{got:?}");
+    // The size with a blank name and Speck, under 3 pt, are left out.
+    assert_eq!(got.len(), 4, "{got:?}");
     assert_eq!((got[0].0, got[0].1), ("Letter", "Letter"));
     assert!((got[0].2 - 612.0).abs() < 1e-9 && (got[0].3 - 792.0).abs() < 1e-9);
     assert_eq!((got[1].0, got[1].1), ("Card", "Card"));
+    assert!((got[1].2 - 213.0 * 0.72).abs() < 1e-9 && (got[1].3 - 337.0 * 0.72).abs() < 1e-9, "{:?}", got[1]);
     assert_eq!((got[2].0, got[2].1), ("Banner", "Banner"));
-    assert_eq!((got[3].0, got[3].1), ("256", "256"), "no name: the number");
-    // A tenth of an inch (7.2 pt) is listed; Speck, under 3 pt, is left out.
-    assert_eq!((got[4].0, got[4].1), ("Tiny", "Tiny"));
-    assert!((got[4].2 - 7.2).abs() < 1e-9 && (got[4].3 - 7.2).abs() < 1e-9, "{:?}", got[4]);
+    // A tenth of an inch (7.2 pt) is listed.
+    assert_eq!((got[3].0, got[3].1), ("Tiny", "Tiny"));
+    assert!((got[3].2 - 7.2).abs() < 1e-9 && (got[3].3 - 7.2).abs() < 1e-9, "{:?}", got[3]);
+}
+
+#[test]
+fn a_windows_paper_side_is_cut_to_tenths_of_a_millimeter_before_it_is_rounded() {
+    // The key of a size whose name another size shares holds the size in hundredths of an inch.
+    // Rounding 104775 µm and 98425 µm without the cut gives 413 and 388.
+    let sizes = [
+        driver_size("Envelope", 104_775, 241_300),
+        driver_size("Envelope", 98_425, 190_500),
+        driver_size("Envelope", 210_000, 297_000),
+        driver_size("Envelope", 215_900, 279_400),
+    ];
+    let papers = crate::print::windows_papers(&sizes);
+    let keys: Vec<&str> = papers.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(keys, ["Envelope\t412x950", "Envelope\t387x750", "Envelope\t827x1169", "Envelope\t850x1100"]);
 }
 
 #[test]
@@ -1067,9 +1107,8 @@ impl PrintService for KeywordPrint {
 #[test]
 fn windows_paper_sizes_that_share_a_name_are_all_listed() {
     // A driver form whose name looks like a size suffix is a size of its own.
-    let out = "256\tCustom\t400\t600\r\n256\tCustom\t500\t1181\r\n256\tCustom\t400\t600\r\n256\tCustom 500x1181\t520\t720\r\n\
-        256\tCustom (4 x 6 in)\t300\t300\r\n";
-    let papers = crate::print::windows_papers(out);
+    let out = "Custom\t400\t600\nCustom\t500\t1181\nCustom\t400\t600\nCustom 500x1181\t520\t720\nCustom (4 x 6 in)\t300\t300\n";
+    let papers = crate::print::windows_papers(&driver_sizes(out));
     let labels: Vec<&str> = papers.iter().map(|p| p.label.as_str()).collect();
     // Both sizes named Custom are listed, with their sizes; the repeat of the first size is left out,
     // and a shown name another form already has gets a number.
@@ -1094,7 +1133,7 @@ impl PrintService for WindowsForms {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let out = if printer == "Reverse" { self.0.lines().rev().collect::<Vec<_>>().join("\n") } else { self.0.to_string() };
-        Papers::Ready(crate::print::windows_papers(&out))
+        Papers::Ready(crate::print::windows_papers(&driver_sizes(&out)))
     }
 }
 
@@ -1171,8 +1210,8 @@ impl PrintService for PendingKeywordPrint {
 
 #[test]
 fn distinct_windows_sizes_matching_one_built_in_size_are_selectable() {
-    let out = "11\tA5\t582\t827\n11\tA5\t583\t827\n";
-    let papers = crate::print::windows_papers(out);
+    let out = "A5\t582\t827\nA5\t583\t827\n";
+    let papers = crate::print::windows_papers(&driver_sizes(out));
     assert_eq!(papers.len(), 2);
     assert!(papers[0].width < papers[1].width);
     assert_eq!(papers[0].height, papers[1].height);
@@ -1228,9 +1267,9 @@ fn an_explicit_paper_is_refused_when_the_print_path_cannot_apply_it() {
 
 #[test]
 fn windows_forms_stay_selected_when_queue_enumeration_order_changes() {
-    for out in ["256\tCustom\t400\t600\n256\tCustom\t500\t700\n", "11\tA5\t582\t827\n11\tA5\t583\t827\n"] {
-        let papers = crate::print::windows_papers(out);
-        let reverse = crate::print::windows_papers(&out.lines().rev().collect::<Vec<_>>().join("\n"));
+    for out in ["Custom\t400\t600\nCustom\t500\t700\n", "A5\t582\t827\nA5\t583\t827\n"] {
+        let papers = crate::print::windows_papers(&driver_sizes(out));
+        let reverse = crate::print::windows_papers(&driver_sizes(&out.lines().rev().collect::<Vec<_>>().join("\n")));
         for paper in &papers {
             let other = reverse.iter().find(|p| (p.width, p.height) == (paper.width, paper.height)).unwrap();
             assert_eq!(paper.key, other.key);
@@ -1270,13 +1309,13 @@ impl PrintService for SharedNameForms {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let out = if printer == "Double" {
-            "256\tCustom\t400\t600\n256\tCustom\t500\t700\n1\tLetter\t850\t1100\n1\tLetter\t1100\t850\n"
+            "Custom\t400\t600\nCustom\t500\t700\nLetter\t850\t1100\nLetter\t1100\t850\n"
         } else if printer == "Sideways" {
-            "1\tLetter\t1100\t850\n"
+            "Letter\t1100\t850\n"
         } else {
-            "256\tCustom\t400\t600\n1\tLetter\t850\t1100\n"
+            "Custom\t400\t600\nLetter\t850\t1100\n"
         };
-        Papers::Ready(crate::print::windows_papers(out))
+        Papers::Ready(crate::print::windows_papers(&driver_sizes(out)))
     }
 }
 
@@ -1326,8 +1365,8 @@ fn long_windows_paper_labels_keep_dimensions_and_collision_numbers() {
     let suffix = " (4 x 6 in)";
     let prefix: String = name.chars().take(128 - suffix.chars().count()).collect();
     let collision = format!("{prefix}{suffix}");
-    let out = format!("256\t{name}\t400\t600\n256\t{name}\t500\t700\n256\t{collision}\t300\t300\n");
-    let papers = crate::print::windows_papers(&out);
+    let out = format!("{name}\t400\t600\n{name}\t500\t700\n{collision}\t300\t300\n");
+    let papers = crate::print::windows_papers(&driver_sizes(&out));
     assert_eq!(papers.len(), 3);
     assert!(papers.iter().all(|p| p.label.chars().count() <= 128));
     assert!(papers[0].label.ends_with(" (4 x 6 in) 2"), "{:?}", papers[0]);

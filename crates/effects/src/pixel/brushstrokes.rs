@@ -350,15 +350,23 @@ pub(super) fn angled_strokes(
     grid.paint(px);
 }
 
-/// Crosshatch: the object redrawn in strokes `len` long along both diagonals at once, brought out
-/// by `sharpness` (0..20), `passes` (1..3) times over: each pass makes the hatching stronger.
-pub(super) fn crosshatch(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, len: f64, sharpness: f64, passes: u32) {
+/// Crosshatch: the object redrawn in strokes `len` long along both diagonals, `right` and `left`,
+/// at once, brought out by `sharpness` (0..20), `passes` (1..3) times over: each pass makes the
+/// hatching stronger.
+pub(super) fn crosshatch(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    (len, sharpness, passes): (f64, f64, u32),
+    [right, left]: [Vec2; 2],
+) {
     let Some(place) = Place::new(space, w, h) else { return };
     let Some(mut grid) = Grid::new(px, w, h, &place) else { return };
     for pass in 0..passes.clamp(1, 3) {
-        let mut both = grid.stroked(&grid.rgb, RIGHT, len, 0.5);
+        let mut both = grid.stroked(&grid.rgb, right, len, 0.5);
         // A share of the object itself keeps the lines thinner than the strokes are long.
-        for ((a, b), own) in both.iter_mut().zip(grid.stroked(&grid.rgb, LEFT, len, 0.5)).zip(&grid.rgb) {
+        for ((a, b), own) in both.iter_mut().zip(grid.stroked(&grid.rgb, left, len, 0.5)).zip(&grid.rgb) {
             *a = std::array::from_fn(|c| blend(a[c].midpoint(b[c]), own[c], 0.15));
         }
         // Two cells make a stroke's width; every other pass takes the ones on the other side, so

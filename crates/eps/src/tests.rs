@@ -1894,6 +1894,77 @@ fn images_are_flate_with_masked_pixels_at_level_3_and_run_length_at_level_2() {
     assert!(l2.warnings.iter().any(|w| w.contains("written white at PostScript Level 2")), "{:?}", l2.warnings);
 }
 
+/// An image marked pixelated is written with `Interpolate false`, one that isn't without the entry,
+/// though both place the same pixels; opening the file again marks the same one. So are images
+/// colorized by an ink, one drawing for each ink of an overprinting color included.
+#[test]
+fn a_pixelated_image_comes_back_pixelated_from_eps() {
+    let marks = |d: &Document, level: Level| {
+        let ps = page_of(d, &EpsOptions { level, ..opts(d) });
+        let back = import(&export(d, &EpsOptions { level, ..opts(d) }, None, None).unwrap().bytes).unwrap();
+        let mut marks = vec![];
+        back.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                marks.push(n.extras().pixelated);
+            }
+        });
+        (ps.matches("/Interpolate false").count(), ps.matches("/Interpolate").count(), marks)
+    };
+    let tints = overprinting_colorized_doc(vec![0, 128, 255], Color::cmyk(0.4, 1.0, 0.0, 0.0), true);
+    for (what, mut d, inks) in [
+        ("image", png_doc(), 1),
+        ("stencil", colorized_doc(vec![0, 255, 0], Some(Paint::solid(Color::rgb8(255, 0, 0)))), 1),
+        ("tints of two inks", tints, 2),
+    ] {
+        // A second placement of the image, marked, over the first.
+        let first = d.layers[0].children().unwrap()[0].clone();
+        let mut second = (*first).clone();
+        second.id = d.alloc_id();
+        second.extras_mut().pixelated = true;
+        d.insert(d.default_layer(), 1, second).unwrap();
+        for level in [Level::Two, Level::Three] {
+            // Overprinting tints are one image an ink at Level 2, one image of both at Level 3.
+            let drawn = if level == Level::Two { inks } else { 1 };
+            let (hard, any, marks) = marks(&d, level);
+            assert_eq!((hard, any), (drawn, drawn), "{what}, {level:?}");
+            assert_eq!(marks, [vec![false; drawn], vec![true; drawn]].concat(), "{what}, {level:?}");
+        }
+    }
+}
+
+/// An image is written with its own pixels and marking whatever its key is: two images, one of them
+/// marked pixelated, are never taken for one another.
+#[test]
+fn an_image_key_never_stands_for_another_image_marked_pixelated() {
+    for key in ["\u{0}pixelated\u{0}pic", "pixelatedpic", "pic\u{0}pixelated"] {
+        let mut d = png_doc();
+        let other = image_doc(&image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 0, 0, 255])), 10.0);
+        let first = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(first).unwrap().extras_mut().pixelated = true;
+        d.images.insert(key.into(), other.images["pic"].clone());
+        let mut second = (*other.layers[0].children().unwrap()[0]).clone();
+        second.id = d.alloc_id();
+        let NodeKind::Image(im) = &mut second.kind else { panic!("an image") };
+        im.key = key.into();
+        d.insert(d.default_layer(), 1, second).unwrap();
+        for level in Level::ALL {
+            let o = EpsOptions { level, ..opts(&d) };
+            let (_, encodes) = crate::scene::Scene::new(&d, &o).run_counting_encodes();
+            assert_eq!(encodes, 2, "{key:?}, {level:?}");
+            let back = import(&export(&d, &o, None, None).unwrap().bytes).unwrap().document;
+            let mut drawn = vec![];
+            back.walk(|n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    let px = image::load_from_memory(&back.images[&im.key].bytes).unwrap().to_rgba8();
+                    drawn.push((n.extras().pixelated, px.get_pixel(0, 0)[0] > px.get_pixel(0, 0)[1]));
+                }
+            });
+            // The green image is marked, the red one over it isn't.
+            assert_eq!(drawn, [(true, false), (false, true)], "{key:?}, {level:?}");
+        }
+    }
+}
+
 /// Run-length data decoded up to its end marker.
 fn unpack(data: &[u8]) -> Vec<u8> {
     let mut out = vec![];
@@ -3981,4 +4052,42 @@ fn cmyk_images_keep_their_inks_or_the_colors_the_canvas_shows() {
         assert_eq!(rgb.len(), 3 * 8);
         assert!(rgb[..3].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{:?}, not {fill:?}", &rgb[..3]);
     });
+}
+
+/// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
+/// the canvas: its fitted dashes and its pattern stroke are outlined at the size they are shown at.
+/// A pattern whose art has strokes is stretched evenly here: the reader gives a stroke drawn under an
+/// uneven scale one weight.
+#[test]
+fn tiny_stretched_type_keeps_its_outlined_strokes() {
+    use vectorcraft_doc::{CharStyle, PatternDef, TextObject};
+    // The size the type is shown at, and whether the art of its pattern has a stroke, for a pattern.
+    let shown = |size: f64, (w, h): (f64, f64), stroked: Option<bool>| {
+        let patterned = stroked.is_some();
+        let mut d = doc_with(|d| {
+            let stroke =
+                if patterned { Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(size / 14.0) } } else { Paint::solid(Color::BLACK) };
+            let dash = Dash { pattern: vec![0.3 * size, 0.4 * size], offset: 0.0, align_corners: true };
+            let stroke_dash = (!patterned).then_some(dash);
+            let style = CharStyle { size, fill: Paint::None, stroke, stroke_width: 0.15 * size, stroke_dash, ..Default::default() };
+            let mut text = TextObject::point(Point::new(40.0, 120.0), "O", style);
+            text.xf *= Affine::scale_non_uniform(w / size, h / size);
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+        });
+        // A filled square whose stroke is as heavy for its size however large the tiles are.
+        let black = Paint::solid(Color::BLACK);
+        let line = if stroked == Some(true) { black.clone() } else { Paint::None };
+        let dot = path(&mut d, shapes::rectangle(Rect::new(0.5, 0.5, 2.5, 2.5)), black, line, 1.0);
+        let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+        dots.tile = Rect::new(0.0, 0.0, 6.0, 6.0);
+        d.patterns.push(dots);
+        d
+    };
+    for (at, stroked) in [((84.0, 42.0), None), ((84.0, 42.0), Some(false)), ((84.0, 84.0), Some(true))] {
+        let tiny = shown(0.014, at, stroked);
+        let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
+        let canvas = vectorcraft_testkit::raster::render_artboard(&shown(14.0, at, stroked));
+        assert!(canvas.ink() > 200, "the stroke shows on the canvas");
+        vectorcraft_testkit::raster::assert_similar(&canvas, &vectorcraft_testkit::raster::render_artboard(&back), 24.0, 0.003);
+    }
 }
