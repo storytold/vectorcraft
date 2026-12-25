@@ -3006,6 +3006,22 @@ fn a_skipped_transform_leaves_the_pathfinder_effect_off_an_instances_art() {
     assert!(close(drawn_shadow(&drawn), (10.0, 5.0, 4.0)), "drawn {:?}", drawn_shadow(&drawn));
 }
 
+/// The shadow of a group whose Transform effect is left out past the budget is drawn at its own
+/// offset when the group has a Pathfinder effect too, hidden or not, which its art does not carry.
+#[test]
+fn a_skipped_transform_keeps_the_shadow_of_a_group_with_a_pathfinder_effect() {
+    let add = |visible| Effect { visible, ..fx("pathfinder.add", json!({})) };
+    let with = |visible| group(46, vec![path_node(45, wavy(30_000), vec![])], vec![shadow(10.0, 5.0, 4.0), thousandfold(), add(visible)]);
+    let hidden = with(false);
+    let art = crate::evaluate_container(None, &hidden).unwrap();
+    let ids: Vec<&str> = art.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["stylize.dropShadow"]);
+    for (what, n) in [("hidden", hidden), ("visible", with(true))] {
+        let drawn = crate::drawn_outer_effects(&n, &art);
+        assert!(close(drawn_shadow(&drawn), (10.0, 5.0, 4.0)), "{what}: {:?}", drawn_shadow(&drawn));
+    }
+}
+
 /// A fill's own Transform effect left out past the budget, after a Transform effect of that fill
 /// that makes it a piece of its own (Transform Patterns), leaves the piece and the shadow before it
 /// as they were. One within the budget scales both.

@@ -8,7 +8,7 @@ use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
 mod id_styles;
-pub(super) use id_styles::root_geometry_style;
+pub(super) use id_styles::{MAX_STYLES, root_geometry_style};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -70,6 +70,10 @@ pub(crate) struct Edits {
     /// Declarations added to elements' `style`s, by element: (where they go, whether the element
     /// has a `style` attribute, the declarations, XML-escaped).
     styles: HashMap<roxmltree::NodeId, (usize, bool, String)>,
+    /// Where [`Edits::once`] has put a text, and what for.
+    placed: HashSet<(usize, String)>,
+    /// The bytes of the texts [`Edits::once`] left out.
+    again: usize,
 }
 
 #[cfg(test)]
@@ -137,6 +141,17 @@ impl Edits {
         self.list.push((range, text));
     }
 
+    /// Put `text` (XML-escaped already) in place of `range`, for `what` of the element or text at `at`,
+    /// where an entity may repeat it: only the first of the texts for one `what` at one place is written.
+    /// [`Edits::apply_counting`] counts the others.
+    pub(super) fn once(&mut self, at: usize, what: &str, range: std::ops::Range<usize>, text: String) {
+        if self.placed.insert((at, what.to_string())) {
+            self.list.push((range, text));
+        } else {
+            self.again += text.len();
+        }
+    }
+
     /// Set the value of attribute `a` to `value` (XML-escaped already).
     pub(crate) fn set_value(&mut self, a: roxmltree::Attribute, value: &str) {
         self.list.push((a.range_value(), value.to_string()));
@@ -163,28 +178,42 @@ impl Edits {
         self.list.iter().filter(|(r, _)| !r.is_empty()).any(|(r, text)| made.insert(r.start, text).is_some_and(|other| other != text))
     }
 
+    /// The bytes of the texts replaced and inserted, for edits that are given up.
+    pub(super) fn bytes(&self) -> usize {
+        self.list.iter().map(|(_, text)| text.len()).sum::<usize>() + self.again
+    }
+
     /// `svg` with the edits made; overlapping ones and ranges off character boundaries are
     /// skipped.
-    pub(super) fn apply(mut self, svg: &str) -> Cow<'_, str> {
+    pub(super) fn apply(self, svg: &str) -> Cow<'_, str> {
+        self.apply_counting(svg).0
+    }
+
+    /// [`Edits::apply`], with the bytes of the texts it doesn't write: those for an element an entity
+    /// repeats, past the first time.
+    pub(super) fn apply_counting(mut self, svg: &str) -> (Cow<'_, str>, usize) {
         self.list.append(&mut self.id_edits);
         for (at, has_style, decls) in std::mem::take(&mut self.styles).into_values() {
             self.insert(at, if has_style { decls } else { format!(" style=\"{}\"", decls.strip_prefix(';').unwrap_or(&decls)) });
         }
         if self.list.is_empty() {
-            return svg.into();
+            return (svg.into(), self.again);
         }
         // Stable: inserts at one place keep their order.
         self.list.sort_by_key(|(r, _)| (r.start, r.end));
         let mut out = String::with_capacity(svg.len() + self.list.iter().map(|(_, t)| t.len()).sum::<usize>());
-        let mut last = 0;
+        let (mut last, mut again) = (0, self.again);
         for (r, text) in self.list {
-            let (Some(part), Some(_)) = (svg.get(last..r.start), svg.get(r.clone())) else { continue };
+            let (Some(part), Some(_)) = (svg.get(last..r.start), svg.get(r.clone())) else {
+                again += text.len();
+                continue;
+            };
             out.push_str(part);
             out.push_str(&text);
             last = r.end;
         }
         out.push_str(svg.get(last..).unwrap_or(""));
-        out.into()
+        (out.into(), again)
     }
 }
 
@@ -326,7 +355,8 @@ pub(super) fn prepass<'s>(
         let css = css::Styles::new(xml);
         // First: an undisplayed object shown for usvg is shown after these.
         if not && css.has_not_rules() {
-            not_rules(svg, xml, &css, &mut edits);
+            let mut unlimited = usize::MAX;
+            not_rules(svg, xml, &css, &mut edits, &mut unlimited);
         }
         if display {
             hidden_objects(svg, xml, &css, &mut edits, &mut found.hidden);
@@ -467,14 +497,15 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
 }
 
 /// [`mixing`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep matching what
-/// they matched. `None` when that takes too much text.
-pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> Option<HashSet<String>> {
+/// they matched. The text that takes comes out of `room`, in bytes; `None`, with none left, when it is
+/// more.
+pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, room: &mut usize) -> Option<HashSet<String>> {
     if !svg.contains(crate::export::MIXES) {
         return Some(HashSet::new());
     }
     let ids = mixing(svg, xml, edits);
     if rules_reach_marks(xml, &ids) {
-        id_styles::preserve_matches(svg, xml, edits, &mut vec![]).ok()?;
+        id_styles::preserve_within(svg, xml, edits, &mut vec![], room).ok()?;
     }
     Some(ids)
 }
@@ -486,23 +517,32 @@ fn has_css_transform(markers: &str) -> bool {
 
 /// usvg's style sheets drop rules with a `:not()` or `:root` selector (#1557). The properties such rules set
 /// on an element go in its `style` attribute, with the value that wins the cascade there (which
-/// can be another rule's or the attribute's own), so usvg reads what CSS would.
-fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits) {
+/// can be another rule's or the attribute's own), so usvg reads what CSS would. The declarations written
+/// take their bytes from `room`: `None`, with none left, when there are too few.
+fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, room: &mut usize) -> Option<()> {
     for n in xml.descendants().filter(XNode::is_element) {
         for (name, value) in css.set_by_not_rules(n) {
             let value = if name == "transform" { css_transform::to_svg(&value).unwrap_or(value) } else { value };
-            edits.style(svg, n, &crate::xml_escape(&format!("{name}:{value}")));
+            let decl = crate::xml_escape(&format!("{name}:{value}"));
+            let left = room.checked_sub(decl.len());
+            *room = left.unwrap_or_default();
+            left?;
+            edits.style(svg, n, &decl);
         }
     }
+    Some(())
 }
 
 /// `svg` (its XML `xml`) with what its style sheets set in `style` attributes instead, so that attributes
-/// written later don't change what the selectors match. `None` when that is too much text.
-pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>) -> Option<String> {
+/// written later don't change what the selectors match. The text that takes comes out of `room`, in
+/// bytes; `None`, with none left, when it is more. With it, the bytes written again for elements an entity
+/// repeats ([`Edits::apply_counting`]).
+pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>, room: &mut usize) -> Option<(String, usize)> {
     let mut edits = Edits::default();
-    not_rules(svg, xml, &css::Styles::new(xml), &mut edits);
-    id_styles::preserve_matches(svg, xml, &mut edits, warnings).ok()?;
-    Some(edits.apply(svg).into_owned())
+    not_rules(svg, xml, &css::Styles::new(xml), &mut edits, room)?;
+    id_styles::preserve_within(svg, xml, &mut edits, warnings, room).ok()?;
+    let (text, repeated) = edits.apply_counting(svg);
+    Some((text.into_owned(), repeated))
 }
 
 /// The elements that are objects (what [`hidden_objects`] shows).
