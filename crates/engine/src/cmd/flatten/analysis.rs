@@ -1843,9 +1843,13 @@ impl LiveClipWork {
     }
 
     /// Whether type `id` of `d` is visible, draws at its opacity ([`type_unpainted`]) and is in the output.
+    /// Without output regions, a clipping path around the type can hide it too ([`clipped_away`]).
     pub(crate) fn shows(&self, d: &Document, id: NodeId) -> bool {
         let Some(n) = d.node(id) else { return false };
-        let reaches = || OutlineOutput::new(self.regions.as_deref(), d, id).reaches(|| vectorcraft_render::painted_bounds(d, n));
+        let reaches = || match self.regions.as_deref() {
+            Some(regions) => OutlineOutput::new(regions, d, id).reaches(|| vectorcraft_render::painted_bounds(d, n)),
+            None => !clipped_away(d, n),
+        };
         self.visible(d, id) && !type_unpainted(d, id) && reaches()
     }
 
@@ -2211,6 +2215,14 @@ fn type_unpainted(d: &Document, id: NodeId) -> bool {
     let outer = around.into_iter().find(|a| *a != id && d.node(*a).is_some_and(decides)).unwrap_or(id);
     let painted = |id: &NodeId| d.node(*id).is_some_and(|n| n.appearance.paints_members()) && !draws_nothing_at_opacity(d, *id);
     draws_nothing_at_opacity(d, outer) && !d.ancestry(outer).unwrap_or_default().iter().any(painted)
+}
+
+/// Whether the clipping paths around type `n` of `d` hide all it paints ([`OutlineOutput::misses`]). In a
+/// group or layer with a fill or stroke of its own it counts as shown: a stroke there can reach into
+/// the clip from the shapes of the type.
+fn clipped_away(d: &Document, n: &Node) -> bool {
+    let paints = |id: &NodeId| *id != n.id && d.node(*id).is_some_and(|n| n.appearance.paints_members());
+    !d.ancestry(n.id).unwrap_or_default().iter().any(paints) && OutlineOutput::new(None::<&[Rect]>, d, n.id).misses(d, n)
 }
 
 /// Whether object `id` of `d`, or a group or layer around it, is at 0% opacity and removes no art below
@@ -5209,6 +5221,33 @@ mod tests {
             }
             let shows = LiveClipWork::default().shows(&d, id);
             assert_eq!(shows, !shape, "in a group: {grouped}, page knockout: {on_page}, opacity shapes the knockout: {shape}");
+        }
+    }
+
+    /// Type that the clipping path of its group hides does not show, unless a stroke of a group around
+    /// it can reach into the clip.
+    #[test]
+    fn type_that_a_clipping_path_hides_does_not_show() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        let (over, beside) = (Rect::new(0.0, 0.0, 60.0, 60.0), Rect::new(70.0, 70.0, 90.0, 90.0));
+        for (what, region, stroked, shows) in
+            [("a clip over it", over, false, true), ("a clip beside it", beside, false, false), ("a stroke into the clip", beside, true, true)]
+        {
+            let mut d = Document::new(100.0, 100.0);
+            let text = TextObject::point(craft_geom::Point::new(10.0, 50.0), "A", CharStyle::default());
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            let id = text.id;
+            let mut art = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+            if stroked {
+                art.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 80.0).into();
+            }
+            let clip = black_square(&mut d, region);
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), usize::MAX, group).unwrap();
+            assert_eq!(LiveClipWork::default().shows(&d, id), shows, "{what}");
         }
     }
 
