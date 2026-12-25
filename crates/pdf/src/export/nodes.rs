@@ -350,6 +350,7 @@ impl Exporter<'_> {
         let search = || BrushSearch {
             overprints: self.overprint || self.darken_overprints,
             plate: self.brush_plate.is_some(),
+            pattern_depth: self.pattern_depth,
             ..BrushSearch::new(&self.symbols, &self.brushes)
         };
         let MaskedElements { above, mixes, mut objects } = match knockout_masks(search(), elements) {
@@ -1943,6 +1944,9 @@ struct BrushSearch<'a, 'd> {
     /// Whether something it looked through can blend with what is below the art, as [`Self::mixes`]
     /// but for overprinting: an object that isolates and is not a container opens a group only then.
     blends: bool,
+    /// The patterns the art looked through is drawn under, which decides how a pattern is written
+    /// ([`super::paint::writes_tiling`]).
+    pattern_depth: u32,
     /// Whether overprinting fills, strokes and characters mix with what is below them in the file.
     overprints: bool,
     /// Whether a plate is drawn, where Discard White Overprint was applied to characters before.
@@ -1965,6 +1969,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             seen: HashMap::new(),
             mixes: false,
             blends: false,
+            pattern_depth: 0,
             overprints: false,
             plate: false,
             discard_white: None,
@@ -2057,8 +2062,18 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             let others = self.mixes;
             self.blends |= item.blend() != BlendMode::Normal;
             self.mixes |= item.blend() != BlendMode::Normal || (item.overprint() && self.overprinted(paint));
+            let blends = self.blends;
             if self.paint(paint, depth) {
                 return true;
+            }
+            // Tiles written one by one keep their blending to themselves when the paint is
+            // translucent, and draw nothing under a transform without an inverse. Neither opens a
+            // group.
+            if let Paint::Pattern { pattern, xf } = paint
+                && (item.opacity() < 1.0 || !xf.inverse().is_finite())
+                && self.doc.pattern(pattern).is_some_and(|def| !super::paint::writes_tiling(def, *xf, self.pattern_depth))
+            {
+                self.blends = blends;
             }
             if item.opacity() <= 0.0 {
                 self.mixes = others;
@@ -2148,7 +2163,10 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         let Paint::Pattern { pattern, .. } = paint else { return false };
         let doc = self.doc;
         let Some(def) = doc.pattern(pattern) else { return false };
-        self.shared(SharedArt::Pattern, pattern, |search| def.art.iter().filter(|c| c.visible).any(|c| search.node(c, true, depth)))
+        self.pattern_depth += 1;
+        let found = self.shared(SharedArt::Pattern, pattern, |search| def.art.iter().filter(|c| c.visible).any(|c| search.node(c, true, depth)));
+        self.pattern_depth -= 1;
+        found
     }
 
     /// The answer of `search` for the shared art `kind` named `name`, found once.
@@ -2515,9 +2533,28 @@ mod tests {
         };
         d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(BlendMode::Multiply, false)) });
         d.symbols.push(Symbol { dynamic: false, name: "Inks".into(), art: Arc::new(square(BlendMode::Normal, true)) });
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(square(BlendMode::Multiply, false))]));
         let instance = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        // The blend mode of the fill that stains an instance is not drawn.
+        let mut stained = instance("Inks");
+        stained.appearance = square(BlendMode::Multiply, false).appearance;
+        // An overprinting fill under tiles that blend, `x` to the right. Placed too far away for a
+        // tiling pattern, they are written one by one.
+        let far = 2.0 * super::super::exporter::MAX_COORD;
+        let tiled = |x: f64, opacity: f32| {
+            let mut n = square(BlendMode::Normal, true);
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::Pattern { pattern: "Tile".into(), xf: Affine::translate((x, 0.0)) });
+            fill.opacity = opacity;
+            n.appearance.items.push(AppearanceItem::Fill(fill));
+            n
+        };
         // What the object draws, and whether it opens a group when it isolates blending.
         let cases = [
+            ("a stained symbol that overprints", stained, false),
+            ("tiles that blend", tiled(0.0, 1.0), true),
+            ("translucent tiles that blend", tiled(0.0, 0.5), true),
+            ("tiles that blend, one by one", tiled(far, 1.0), true),
+            ("translucent tiles that blend, one by one", tiled(far, 0.5), false),
             ("a blending fill", square(BlendMode::Multiply, false), true),
             ("an overprinting fill", square(BlendMode::Normal, true), false),
             ("a blending fill that overprints", square(BlendMode::Multiply, true), true),

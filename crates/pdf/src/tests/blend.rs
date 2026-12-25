@@ -313,12 +313,13 @@ fn an_isolating_object_keeps_its_blending_wherever_it_is_drawn() {
 }
 
 /// Isolate Blending on an object in which nothing blends opens no isolated group: a path, one that
-/// overprints, one whose fill has a blend mode and no paint, and a symbol instance.
+/// overprints, one whose fill has a blend mode and no paint, and a symbol instance, also with a fill in
+/// a blend mode, which only stains the symbol's art.
 #[test]
 fn an_isolating_object_without_blending_inside_opens_no_group() {
     use std::sync::Arc;
 
-    for case in ["path", "overprint", "clear paint", "symbol"] {
+    for case in ["path", "overprint", "clear paint", "symbol", "stained symbol"] {
         let mut d = orange();
         let mut n = multiplied(&mut d, true);
         let fill = n.appearance.fill_mut().unwrap();
@@ -326,11 +327,16 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
         match case {
             "overprint" => fill.overprint = true,
             "clear paint" => (fill.blend, fill.paint) = (BlendMode::Multiply, Paint::None),
-            "symbol" => {
+            "symbol" | "stained symbol" => {
+                let mut stain = n.appearance.clone();
+                stain.fill_mut().unwrap().blend = BlendMode::Multiply;
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n) });
                 let xf = craft_geom::Affine::IDENTITY;
                 n = Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Art".into(), xf });
                 n.isolate = true;
+                if case == "stained symbol" {
+                    n.appearance = stain;
+                }
             }
             _ => {}
         }

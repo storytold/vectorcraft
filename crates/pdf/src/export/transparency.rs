@@ -71,11 +71,21 @@ impl Exporter<'_> {
         if !n.isolate || n.opacity < 1.0 || draws_members(n) {
             return false;
         }
-        if n.blends_through() || !draws_art(n) {
+        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+        if !instance && (n.blends_through() || !draws_art(n)) {
             return n.blends_through();
         }
         let mut open = n.clone();
         (open.isolate, open.blend, open.visible) = (false, BlendMode::Normal, true);
+        if instance {
+            // The fill of an instance stains the symbol's art and is not drawn, so it does not blend.
+            for item in &mut open.appearance.items {
+                match item {
+                    AppearanceItem::Fill(f) => f.blend = BlendMode::Normal,
+                    AppearanceItem::Stroke(st) => st.blend = BlendMode::Normal,
+                }
+            }
+        }
         let mut search = Search::new(self, Sought::Blending, self.symbol_limit.saturating_sub(self.symbol_nodes));
         search.pattern_depth = self.pattern_depth;
         search.node(&open, Some(TILE_PAGE), At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
