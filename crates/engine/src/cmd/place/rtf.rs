@@ -1067,7 +1067,7 @@ impl Reader {
         if self.nested_notes {
             warnings.push(format!("the RTF file's notes in other notes or in groups nested more than {MAX_GROUPS} deep were left out"));
         }
-        Ok((Story { runs, paras, right_markers: vec![] }, warnings))
+        Ok((Story { runs, paras, right_markers: vec![], pictures: Default::default() }, warnings))
     }
 }
 
