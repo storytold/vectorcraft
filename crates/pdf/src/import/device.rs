@@ -15,7 +15,16 @@ use super::{
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
 /// differently.
-const BOX_ROUNDING: f64 = 1.0;
+pub(super) const BOX_ROUNDING: f64 = 1.0;
+
+/// How far inside the artboard a clip that covers it can end, in points.
+pub(super) const PAGE_ROUNDING: f64 = 0.01;
+
+/// Does `path`, one convex polygon, cover the artboard `page`? A `.ai` page's clip to one of its boxes
+/// is left out only when it does.
+pub(super) fn covers_page(path: &BezPath, page: craft_geom::Rect) -> bool {
+    page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, page, PAGE_ROUNDING)
+}
 
 /// How far past the artboard a form's box bounds an `sh`, in points. A form with no extent of its
 /// own has a ±32767 box, which stays far larger than the artboard when the form is scaled down.
@@ -355,7 +364,7 @@ impl<'a> Device<'a> for Builder<'_> {
         // as its bounding box but cuts its corners away (#1542). In a `.ai`, whose art past the
         // artboard opens, only a clip to a box of the page does nothing: another one is kept
         // where it cuts art (#14127).
-        let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
+        let covers = path.elements().len() <= 6 && covers_page(path, self.page);
         let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), BOX_ROUNDING));
         let area = self.clipped_view().intersect(path.bounding_box());
         let around = self.frame_len();
