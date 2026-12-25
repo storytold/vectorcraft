@@ -21,7 +21,7 @@ use vectorcraft_doc::{
 };
 
 use crate::import_color::{Colors, Native};
-use crate::import_mask::{MaskSpec, contains, gray_backdrop, hides_backdrop, is_rectangle, luminance, mask_spec, white_cover};
+use crate::import_mask::{BottomCover, MaskSpec, contains, gray_backdrop, hides_backdrop, is_rectangle, luminance, mask_spec, white_cover};
 use crate::import_scan::{
     FontNames, MAX_NESTING, Ocgs, Scan, TextKnockout, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key,
 };

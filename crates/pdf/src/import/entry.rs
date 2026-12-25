@@ -476,6 +476,7 @@ fn read_opened(
     b.unsure = route && ocgs.list.iter().any(|g| (all_on && !g.on) || !g.print);
     b.warnings = notes;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
+    b.written_here = crate::file_info::written_here(original);
     b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
     let cache = InterpreterCache::new();
     let mut x = 0.0;

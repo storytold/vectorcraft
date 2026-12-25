@@ -10,11 +10,11 @@ use super::state::{
     may_overlap, mean_scale, paints, round3, stroke_layer, touches, type_stroke,
 };
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
-    FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
-    PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextKnockout, TextLine, TextOverprint,
-    TilingPattern, Upright, Walked, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape, gray_backdrop, hides_backdrop,
-    is_rectangle, luminance, mask_spec, mesh_shading, shading_gradient,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, Color, Colors, Families, FillLayer, FillRule,
+    FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind,
+    OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextKnockout,
+    TextLine, TextOverprint, TilingPattern, Upright, Walked, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape,
+    gray_backdrop, hides_backdrop, is_rectangle, luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::{in_reading_order, outlines_glyph};
@@ -114,6 +114,7 @@ impl<'p> Builder<'p> {
             cmyk_keys: HashSet::new(),
             jpeg_keys: HashSet::new(),
             intent_cmyk: None,
+            written_here: false,
             separation_paints: HashMap::new(),
             mixed_raster_declines: HashSet::new(),
             fill_overprint: (false, 0),
@@ -1778,7 +1779,13 @@ impl<'p> Builder<'p> {
         let spec = match art {
             Some(mut art) => {
                 // A cover the file blends is art, not the Clip option: what is above may blend with it.
-                let keep_bottom = art.first().is_some_and(|n| n.blend != BlendMode::Normal);
+                let bottom = if art.first().is_some_and(|n| n.blend != BlendMode::Normal) {
+                    BottomCover::Art
+                } else if self.written_here {
+                    BottomCover::Backdrop
+                } else {
+                    BottomCover::Told
+                };
                 unblend_bottom(&mut art);
                 let backdrop = luminance(&crate::import_color::backdrop_color(&m.background_color()));
                 let gray = gray_backdrop(m);
@@ -1801,7 +1808,7 @@ impl<'p> Builder<'p> {
                     inverts
                 });
                 let id = self.id();
-                mask_spec(art, keep_bottom, m.mask_type() == MaskType::Alpha, backdrop, inverted, page, |all| Node::group(id, all))
+                mask_spec(art, bottom, m.mask_type() == MaskType::Alpha, backdrop, inverted, page, |all| Node::group(id, all))
             }
             None => {
                 self.warn("soft masks nested too deeply were left out (content drawn unmasked)");

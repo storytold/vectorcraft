@@ -397,6 +397,235 @@ fn a_background_of_a_soft_mask_with_a_blend_mode_stays_below_the_art_that_blends
     }
 }
 
+/// A page filling a red square through a luminosity mask that draws `mask`, with the graphics states
+/// `/Normal`, `/Multiply`, `/Screen`, `/Exclusion` and `/Difference`, and `/X0` and `/X1`, the forms of
+/// `more`.
+fn blended_mask(mask: &str, more: &[&str]) -> Vec<u8> {
+    let g = first_extra(1);
+    let modes: String =
+        ["Normal", "Multiply", "Screen", "Exclusion", "Difference"].iter().map(|mode| format!("/{mode} << /BM /{mode} >> ")).collect();
+    let forms: String = (0..more.len()).map(|i| format!("/X{i} {} 0 R ", g + 1 + i)).collect();
+    let group = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> \
+             /Resources << /ExtGState << {modes} >> /XObject << {forms} >> >>"
+        ),
+        mask,
+    );
+    let mut extra = vec![group.as_str()];
+    extra.extend(more);
+    let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
+    one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &extra)
+}
+
+/// Asserts that the red page of `d` shows as much at (10, 50) and at (50, 50) as the mask lets through:
+/// `outside` and `inside`, from 0 to 1.
+fn assert_lets_through(d: &Document, outside: f32, inside: f32) {
+    let drawn = vectorcraft_testkit::raster::render_artboard(d);
+    for (at, through) in [(10, outside), (50, inside)] {
+        let other = ((1.0 - through) * 255.0).round() as u8;
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, [255, other, other], 4);
+    }
+}
+
+fn percent(v: f32) -> i32 {
+    (v * 100.0).round() as i32
+}
+
+/// The blend mode and the luminance, in percent, of each filled object of the mask art of `d`, from the
+/// bottom up.
+fn mask_layers(d: &Document) -> Vec<(BlendMode, i32)> {
+    let mut out = vec![];
+    the_mask(d).1.art.walk(&mut |n| out.extend(fill_color(n).map(|c| (n.blend, percent(crate::import_mask::luminance(&c))))));
+    out
+}
+
+/// A black or white rectangle at the bottom of a soft mask is art where what is above it blends with
+/// it, also after two round trips. It is the Clip option where the mode gives the color drawn.
+#[test]
+fn a_background_of_a_soft_mask_that_art_blends_with_stays_in_its_art() {
+    for (mode, cover, square, kept, inside) in [
+        (BlendMode::Normal, 0.0, 0.5, false, 0.5),
+        // 0 * 1 = 0, and 1 * 0.5 = 0.5.
+        (BlendMode::Multiply, 0.0, 1.0, true, 0.0),
+        (BlendMode::Multiply, 1.0, 0.5, false, 0.5),
+        // 1 + 0.5 - 1 * 0.5 = 1, and 0 + 0.5 - 0 = 0.5.
+        (BlendMode::Screen, 1.0, 0.5, true, 1.0),
+        (BlendMode::Screen, 0.0, 0.5, false, 0.5),
+        // 1 + 0.5 - 2 * 0.5 = 0.5, and 0 + 0.5 - 0 = 0.5.
+        (BlendMode::Exclusion, 1.0, 0.5, true, 0.5),
+        (BlendMode::Exclusion, 0.0, 0.5, false, 0.5),
+        // |1 - 1| = 0.
+        (BlendMode::Difference, 1.0, 1.0, true, 0.0),
+    ] {
+        for inverted in [false, true] {
+            let case = format!("{mode:?} of {square} on {cover}, inverted {inverted}");
+            let invert = if inverted { " /Difference gs 1 g 0 0 100 100 re f" } else { "" };
+            let mut d = open(&blended_mask(&format!("{cover} g 0 0 100 100 re f /{mode:?} gs {square} g 40 40 20 20 re f{invert}"), &[]));
+            let through = |v: f32| if inverted { 1.0 - v } else { v };
+            for round in 0..3 {
+                let (_, m) = the_mask(&d);
+                assert_eq!(m.invert, inverted, "{case}, round {round}");
+                let layers = mask_layers(&d);
+                if kept {
+                    assert_eq!(layers, [(BlendMode::Normal, percent(cover)), (mode, percent(square))], "{case}, round {round}");
+                } else {
+                    assert_eq!((layers.len(), m.clip), (1, cover == 0.0), "{case}, round {round}: {layers:?}");
+                }
+                assert_lets_through(&d, through(cover), through(inside));
+                d = roundtrip(&d);
+            }
+        }
+    }
+}
+
+/// Only art that can reach the background of a soft mask keeps it: not the art of an isolated group,
+/// nor what another background covers or blends with.
+#[test]
+fn only_art_that_blends_with_the_background_of_a_soft_mask_keeps_it() {
+    let form = |isolated: bool| {
+        let dict = format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I {isolated} >> \
+             /Resources << /ExtGState << /B << /BM /Multiply >> >> >>"
+        );
+        stream(&dict, "0.5 g 40 40 30 20 re f /B gs 1 g 40 40 20 20 re f")
+    };
+    let (apart, joined) = (form(true), form(false));
+    let forms = [apart.as_str(), joined.as_str()];
+    let (white, black) = ("1 g 0 0 100 100 re f", "0 g 0 0 100 100 re f");
+    for (case, mask, fills, clip, outside, inside) in [
+        // Multiply of 1 on 0.5 in the group.
+        ("isolated", format!("{black} /X0 Do"), 2, true, 0.0, 0.5),
+        ("not isolated", format!("{black} /X1 Do"), 3, true, 0.0, 0.5),
+        ("covered", format!("{black} /Difference gs 1 g 10 10 80 80 re f /Normal gs {white} 0.5 g 40 40 20 20 re f"), 3, true, 1.0, 0.5),
+        ("on another background", format!("{white} {black} /Multiply gs 1 g 40 40 20 20 re f"), 2, false, 0.0, 0.0),
+    ] {
+        let d = open(&blended_mask(&mask, &forms));
+        let (_, m) = the_mask(&d);
+        assert_eq!((mask_layers(&d).len(), m.clip), (fills, clip), "{case}: {:#?}", m.art);
+        for d in [roundtrip(&d), d] {
+            assert_lets_through(&d, outside, inside);
+        }
+    }
+}
+
+/// A background of full black ink that art blends with is black in the mask's art, in a group whose
+/// space has a profile too.
+#[test]
+fn a_black_ink_background_that_art_blends_with_is_black() {
+    let g = first_extra(1);
+    let profile = cmyk_profile_object(&made_up_cmyk_profile("Mask Test"));
+    let icc = format!("[/ICCBased {} 0 R]", g + 1);
+    for cs in ["/DeviceCMYK", icc.as_str()] {
+        let group = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS {cs} >> \
+                 /Resources << /ExtGState << /B << /BM /Multiply >> >> >>"
+            ),
+            "0 0 0 1 k 0 0 100 100 re f /B gs 0 0 0 0 k 40 40 20 20 re f",
+        );
+        let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>");
+        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[&group, &profile]));
+        let (_, m) = the_mask(&d);
+        let [below, _] = m.art.children().expect("the background and the square").as_slice() else { panic!("{cs}: {:#?}", m.art) };
+        assert_eq!(fill_color(below), Some(Color::BLACK), "{cs}");
+        assert_lets_through(&d, 0.0, 0.0);
+    }
+}
+
+/// `pdf` under another Producer.
+fn from_another_app(mut pdf: Vec<u8>) -> Vec<u8> {
+    let (ours, other) = (b"VectorCraft", b"Another App");
+    let at: Vec<usize> = pdf.windows(ours.len()).enumerate().filter_map(|(i, w)| (w == ours).then_some(i)).collect();
+    for i in at {
+        pdf[i..i + other.len()].copy_from_slice(other);
+    }
+    pdf
+}
+
+/// A file this app wrote is told by its Producer, which a PDF 2.0 file has in its XMP packet alone.
+#[test]
+fn a_file_written_here_is_told_by_its_producer() {
+    let written_here = |pdf: &[u8]| crate::file_info::written_here(&crate::pages::open(pdf, None).unwrap());
+    for compatibility in [Compatibility::Pdf14, Compatibility::Pdf17, Compatibility::Pdf20] {
+        let mut options = PdfOptions::uncompressed();
+        options.settings.compatibility = compatibility;
+        let pdf = export(&Document::new(100.0, 100.0), &options).unwrap();
+        assert!(written_here(&pdf), "{compatibility:?}");
+        assert!(!written_here(&from_another_app(pdf)), "{compatibility:?}");
+    }
+    assert!(!written_here(&one_page("", "", &[])));
+}
+
+/// Blending in the art of a mask doesn't reach the backdrop the export draws for Clip off or Invert:
+/// the art is in an isolated group of its own, and shows as before in a file read back under this
+/// app's name or another's.
+#[test]
+fn blended_mask_art_is_written_apart_from_the_backdrop() {
+    let mask_art = |mode: BlendMode, alone: bool| {
+        let below = rect(Rect::new(10.0, 10.0, 50.0, 90.0), Color::gray(0.25));
+        let mut above = rect(Rect::new(30.0, 10.0, 70.0, 90.0), Color::gray(0.5));
+        above.blend = mode;
+        if alone { above } else { Node::group(NodeId(0), vec![Arc::new(below), Arc::new(above)]) }
+    };
+    for (clip, invert) in [(true, false), (false, false), (true, true), (false, true)] {
+        for alone in [false, true] {
+            let document = |mode: BlendMode| {
+                let mut d = Document::new(100.0, 100.0);
+                let mut n = rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::rgb(1.0, 0.0, 0.0));
+                n.extras_mut().mask = Some(Box::new(OpacityMask { invert, ..OpacityMask::new(mask_art(mode, alone), clip) }));
+                add(&mut d, n);
+                d
+            };
+            let written = |d: &Document| export(d, &PdfOptions::uncompressed()).unwrap();
+            let isolated = |d: &Document| String::from_utf8_lossy(&written(d)).replace(' ', "").matches("/Itrue").count();
+            for mode in [BlendMode::Multiply, BlendMode::Screen] {
+                let case = format!("{mode:?}, clip {clip}, invert {invert}, alone {alone}");
+                let mut d = document(mode);
+                assert_eq!(isolated(&d), isolated(&document(BlendMode::Normal)) + 1, "{case}");
+                let before = vectorcraft_testkit::raster::render_artboard(&d);
+                let mut read = vec![];
+                for round in 0..2 {
+                    let bytes = written(&d);
+                    let other = open(&from_another_app(bytes.clone()));
+                    d = open(&bytes);
+                    assert_eq!(mask_layers(&other), mask_layers(&d), "{case}, round {round}");
+                    for d in [&other, &d] {
+                        let (_, m) = the_mask(d);
+                        assert_eq!((m.clip, m.invert), (clip, invert), "{case}, round {round}");
+                        // The group stays where the mask has a backdrop under its art.
+                        assert_eq!(m.art.isolate, !clip || invert, "{case}, round {round}");
+                        let drawn = vectorcraft_testkit::raster::render_artboard(d);
+                        // Outside the art, on the lower object, on both, and on the upper one.
+                        for x in [5, 20, 40, 60] {
+                            vectorcraft_testkit::raster::assert_rgb(&drawn, x, 50, before.over_white(x, 50), 4);
+                        }
+                    }
+                    read.push(mask_layers(&d));
+                }
+                assert_eq!(read[0].len(), if alone { 1 } else { 2 }, "{case}: {read:?}");
+                assert_eq!(read[0], read[1], "{case}");
+            }
+        }
+    }
+}
+
+/// VectorCraft files of earlier versions, those under the app's first name included, have blended mask
+/// art right on the backdrop, which is the Clip option there: the art takes no part in it.
+#[test]
+fn blended_mask_art_of_an_earlier_file_opens_apart_from_the_backdrop() {
+    let info = first_extra(1) + 1;
+    for (producer, here) in [("VectorCraft", true), ("DrawCraft", true), ("Another App", false)] {
+        let mask = "0 g 0 0 100 100 re f /Multiply gs 1 g 40 40 20 20 re f";
+        let pdf = blended_mask(mask, &[&format!("<< /Producer ({producer}) >>")]);
+        // The trailer follows the cross-reference table, so a longer trailer moves no object.
+        let pdf = String::from_utf8(pdf).unwrap().replacen("/Root 1 0 R", &format!("/Root 1 0 R /Info {info} 0 R"), 1);
+        let d = open(pdf.as_bytes());
+        assert_eq!((mask_layers(&d).len(), the_mask(&d).1.clip), (if here { 1 } else { 2 }, true), "{producer}");
+        assert_lets_through(&d, 0.0, if here { 1.0 } else { 0.0 });
+    }
+}
+
 /// A gray backdrop reaches as far as what is masked shows: past an artboard on the trim box, and
 /// over the whole cell of a pattern.
 #[test]

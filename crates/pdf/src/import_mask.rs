@@ -13,7 +13,7 @@ use kurbo::{Rect, Shape};
 use vectorcraft_color::blend::MASK_LUM;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::node::whiten;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind, OpacityMask};
+use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeExtras, NodeKind, OpacityMask};
 
 use crate::import_color::backdrop_color;
 
@@ -104,12 +104,72 @@ pub(crate) fn contains(outer: Rect, inner: Rect) -> bool {
     outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 && outer.y1 >= inner.y1
 }
 
+/// What an opaque black or white rectangle over everything at the bottom of a luminosity mask is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BottomCover {
+    /// Art.
+    Art,
+    /// The backdrop, which gives Clip. The PDF export draws one below the art and puts art that blends
+    /// in an isolated group. Files of earlier versions have such art right on the backdrop.
+    Backdrop,
+    /// The backdrop, or art when what is above blends with it ([`blends_with_bottom`]).
+    Told,
+}
+
+/// Does the art above the bottom object of `art`, a `black` or a white cover, change color by blending
+/// with it? Art below another opaque cover doesn't show, and the art above that one blends with that one.
+/// Multiply on white, and Screen and Exclusion on black, give the color drawn (ISO 32000-1, 11.3.5).
+fn blends_with_bottom(art: &[Arc<Node>], black: bool, page: Rect) -> bool {
+    let Some((_, above)) = art.split_first() else { return false };
+    if above.iter().any(|n| n.blend == BlendMode::Normal && hides_backdrop(std::slice::from_ref(n), page)) {
+        return false;
+    }
+    let same: &[BlendMode] =
+        if black { &[BlendMode::Normal, BlendMode::Screen, BlendMode::Exclusion] } else { &[BlendMode::Normal, BlendMode::Multiply] };
+    let mut left: Vec<&Arc<Node>> = above.iter().collect();
+    while let Some(n) = left.pop() {
+        if !n.visible {
+            continue;
+        }
+        if !same.contains(&n.blend) {
+            return true;
+        }
+        if n.isolate {
+            continue;
+        }
+        match n.children() {
+            Some(children) if !matches!(n.kind, NodeKind::Compound { .. }) => left.extend(children),
+            _ if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && !same.contains(&i.blend())) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `art`, or the members of the group that is all of it when the group does nothing but isolate them:
+/// the art of a mask with nothing drawn under it is a picture of its own already.
+fn unisolated(mut art: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    let [only] = art.as_mut_slice() else { return art };
+    let plain = matches!(only.kind, NodeKind::Group { clip: false, .. })
+        && only.isolate
+        && only.visible
+        && only.name.is_none()
+        && only.opacity >= 1.0
+        && only.blend == BlendMode::Normal
+        && only.knockout == Knockout::Neutral
+        && !only.knockout_shape
+        && only.appearance.items.is_empty()
+        && only.appearance.effects.is_empty()
+        && *only.extras() == NodeExtras::default();
+    if plain && let Some(members) = Arc::make_mut(only).children_mut().filter(|c| !c.is_empty()) { std::mem::take(members) } else { art }
+}
+
 /// How a soft mask drawing `art` acts: `alpha` for an alpha mask, `backdrop` the luminance outside
-/// the art, `inverted` when its transfer function inverts it. `page`: the area masks cover. The bottom
-/// object stays art with `keep_bottom`.
+/// the art, `inverted` when its transfer function inverts it. `page`: the area masks cover. `bottom`:
+/// what a cover at the bottom of the art is.
 pub(crate) fn mask_spec(
     mut art: Vec<Arc<Node>>,
-    keep_bottom: bool,
+    bottom: BottomCover,
     alpha: bool,
     backdrop: f32,
     inverted: bool,
@@ -127,7 +187,8 @@ pub(crate) fn mask_spec(
     let mut clip = alpha || backdrop < 0.5;
     let mut invert = inverted;
     // The PDF export's covers: a white Difference rectangle on top inverts, an opaque one at the
-    // bottom is the backdrop (white: no clip). A gray one is neither, so it stays art.
+    // bottom is the backdrop (white: no clip) unless `bottom` keeps it. A gray one is neither, so it
+    // stays art.
     if !alpha {
         if art.len() > 1
             && let Some(last) = art.last()
@@ -138,16 +199,31 @@ pub(crate) fn mask_spec(
             invert = !invert;
         }
         if art.len() > 1
-            && !keep_bottom
             && let Some(first) = art.first()
             && first.blend == BlendMode::Normal
             && let Some((c, a)) = cover(first, page)
             && a >= 0.999
             && !is_gray(&c)
         {
-            clip = luminance(&c) < 0.5;
-            art.remove(0);
+            let black = luminance(&c) < 0.5;
+            let keep = match bottom {
+                BottomCover::Art => true,
+                BottomCover::Backdrop => false,
+                BottomCover::Told => blends_with_bottom(&art, black, page),
+            };
+            if !keep {
+                clip = black;
+                art.remove(0);
+            } else if let Some(f) = art.first_mut().and_then(|n| Arc::make_mut(n).appearance.fill_mut()) {
+                // Full black ink counts as black here, also where its profile shows it lighter.
+                f.paint = Paint::solid(if black { Color::BLACK } else { Color::WHITE });
+            }
         }
+    }
+    // With a backdrop of its own under the art (Clip off or Invert), the group keeps the art apart from it
+    // in every format the mask is written to.
+    if clip && !invert {
+        art = unisolated(art);
     }
     let art = match <[Arc<Node>; 1]>::try_from(art) {
         Ok([one]) => Arc::unwrap_or_clone(one),

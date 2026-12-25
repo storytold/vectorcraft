@@ -539,6 +539,8 @@ pub(super) struct Builder<'p> {
     /// The file's PDF/X output intent profile of CMYK, which DeviceCMYK images are tagged with
     /// ([`crate::import_image::output_intent_cmyk`]).
     pub(super) intent_cmyk: Option<Vec<u8>>,
+    /// Whether this app wrote the file ([`crate::file_info::written_here`]).
+    pub(super) written_here: bool,
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
