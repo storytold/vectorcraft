@@ -4085,6 +4085,47 @@ fn one_piece(n: &Node) -> Node {
     Node::group(n.id, vec![Arc::new(one)])
 }
 
+/// For `n`, a path or compound path whose own effects list a Rasterize effect, Transform effects
+/// that move its image and then raster effects only ([`crate::raster::placed_image_end`]): a group
+/// with `n`'s id, name, transparency and opacity mask and those last raster effects, whose one
+/// member is `n` with the effects before them. The member's image keeps its pixel grid in each place
+/// the Transform effects put it ([`crate::rasterize_stage`]), and the group's effects paint around
+/// what the member paints. `None` for any other object, and for one drawn through other art: with a
+/// 3D effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints
+/// what it returns, or copies that each carry the raster effects listed before them
+/// ([`copied_raster_at`]).
+pub fn placed_image_group(n: &Node) -> Option<Node> {
+    if !matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) || n.projection().is_some() {
+        return None;
+    }
+    let end = crate::raster::placed_image_end(&n.appearance.effects, n.id.0)?;
+    if crate::has_solid(n)
+        || crate::has_revolve(n)
+        || crate::has_crop_marks(n)
+        || crate::addons::halftone::has_halftone(n)
+        || crate::has_adjustment(n)
+        || has_painted_effects(n)
+        || copied_raster_at(n).is_some()
+    {
+        return None;
+    }
+    let effects = crate::raster::within_image_limits(&n.appearance.effects, n.id.0);
+    let (placed, _) = effects.split_at(end);
+    // Transform effects that go into the member keep the reference point that the raster effects
+    // before them give them.
+    let later = crate::raster::pinned_in_image(&effects, end, n.id.0);
+    let (around, on_the_art): (Vec<Effect>, Vec<Effect>) = later.into_iter().filter(|e| e.visible).partition(|e| crate::is_raster(&e.id));
+    let mut group = one_piece(n);
+    for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {
+        (piece.name, piece.visible) = (None, true);
+        // A Transform effect with Transform Objects off can still scale the strokes and move the
+        // patterns of the art.
+        piece.appearance.effects = placed.iter().chain(&on_the_art).cloned().collect();
+    }
+    group.appearance.effects = around;
+    Some(dressed_keeping_effects(group, n))
+}
+
 /// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or
 /// stroke that paints, [`own_effects_art`] applies, an image with visible geometry effects of
 /// its own or with a fill or stroke that paints a shape, or a symbol instance with visible geometry
@@ -4530,8 +4571,10 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// object with effects of its own ([`live_member_art`]) itself.
 /// With `reserve`, live art is charged while it is evaluated, also that of live objects with
 /// effects, and outlined type and what effects add when they are made.
-/// The mask is painted art, also that of an object in a clipping path.
+/// The mask is painted art, also that of an object in a clipping path. Distorted Repeaters in it take
+/// nothing from what an export lets them generate ([`vectorcraft_doc::live::RepeatersInMask`]).
 pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
     crate::group::as_painted(|| outlined_painted_art(doc, art, reserve))
 }
 

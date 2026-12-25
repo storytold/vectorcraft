@@ -1129,6 +1129,12 @@ impl<'p> Builder<'p> {
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
+                // Told by its glyphs: art drawn since then has moved the walk on.
+                facts.knockout_object = glyphs
+                    .first()
+                    .and_then(|g| g.text.object)
+                    .filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object) && g.text.knockout != TextKnockout::Off));
+                facts.fill_stroke = !glyphs.is_empty() && glyphs.iter().all(|g| g.text.fill_stroke);
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
                 n.opacity = opacity;
                 self.lines.insert(n.id, facts);
