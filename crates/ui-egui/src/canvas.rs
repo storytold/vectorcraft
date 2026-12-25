@@ -40,6 +40,7 @@ pub(crate) mod marks;
 mod outline;
 mod overlays;
 pub(crate) mod panes;
+pub(crate) mod parametric;
 pub(crate) mod plugin_overlays;
 mod quick_pen_bar;
 mod quick_pen_wheel;
@@ -621,7 +622,7 @@ fn show_body(
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
             let comparing = font_comparison::active(app);
-            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging && !app.sketch.marking();
             let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
@@ -686,6 +687,9 @@ fn show_body(
         });
     });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
+    if live && !presenting {
+        parametric::show(app, ui, space);
+    }
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);
     out

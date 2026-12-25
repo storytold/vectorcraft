@@ -100,6 +100,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "openType"
                 | "paragraph"
                 | crate::panels::path_length::ID
+                | "parametric"
                 | "pathfinder"
                 | "patternOptions"
                 | crate::panels::properties::QUICK_ACTIONS_ID

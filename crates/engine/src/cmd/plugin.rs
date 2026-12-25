@@ -1209,6 +1209,8 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Edit"], "Preferences…"),
     (&["Edit", "Edit Colors"], "Recolor with Preset"),
     (&["Object"], "Transform"),
+    (&["Object"], "Relations"),
+    (&["Object"], "Dimensions"),
     (&["Object"], "Arrange"),
     (&["Object"], "Align"),
     (&["Object"], "Distribute"),

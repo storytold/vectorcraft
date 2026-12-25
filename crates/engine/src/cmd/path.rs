@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Anchor (Pen)",
             [],
             None,
-            "{id, x, y, in?: [x,y], out?: [x,y], subpath?: usize (the open subpath to extend, 0 included; an invalid or closed one is an error; default: the last open subpath), drawn?: bool (false; true: as in path.moveAnchor)} append to the end of an open subpath",
+            "{id, x, y, in?: [x,y], out?: [x,y], penRelation?: inferred relation, subpath?: usize (the open subpath to extend, 0 included; an invalid or closed one is an error; default: the last open subpath), drawn?: bool (false; true: as in path.moveAnchor)} append to the end of an open subpath",
             has_doc,
             |s, p| on_canvas(s, p, "path.appendAnchor", append_anchor)
         ),
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Close Path",
             [],
             None,
-            "{id, subpath?: usize (the open subpath to close, 0 included; default: the last open one), at?: [x,y] (move the first anchor there, its handles with it, before `in` and `out` are placed), in?: [x,y] (handle into the first anchor, placed as path.setHandle places it: a smooth first anchor keeps its outgoing handle in line at its own length, a corner keeps it where it is), out?: [x,y] (the first anchor's outgoing handle, placed after `in`; the anchor becomes a corner), independent?: bool (`in` makes the first anchor a corner and leaves its outgoing handle), drawn?: bool (false; true: as in path.moveAnchor)}",
+            "{id, penRelation?: inferred relation, subpath?: usize (the open subpath to close, 0 included; default: the last open one), at?: [x,y] (move the first anchor there, its handles with it, before `in` and `out` are placed), in?: [x,y] (handle into the first anchor, placed as path.setHandle places it: a smooth first anchor keeps its outgoing handle in line at its own length, a corner keeps it where it is), out?: [x,y] (the first anchor's outgoing handle, placed after `in`; the anchor becomes a corner), independent?: bool (`in` makes the first anchor a corner and leaves its outgoing handle), drawn?: bool (false; true: as in path.moveAnchor)}",
             has_doc,
             |s, p| on_canvas(s, p, "path.close", close)
         ),
@@ -352,6 +352,7 @@ fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             },
         };
         let ai = path.subpaths[si].anchors.len() - 1;
+        super::parametric::infer::placed(d, id, si, p.get("penRelation"))?;
         let top = compound_or_self(d, id);
         sel.set([top]);
         sel.anchors.insert(id, BTreeSet::from([(si, ai)]));
@@ -377,10 +378,9 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let independent = switch_or(p, "independent", false, "path.close")?;
     s.edit("Close Path", |d, sel| {
         let path = path_mut(d, id)?;
-        let sp = match subpath {
-            Some(si) => path.subpaths.get_mut(si).filter(|s| !s.closed).ok_or_else(|| EngineError::Other("path is already closed".into()))?,
-            None => path.subpaths.iter_mut().rev().find(|s| !s.closed).ok_or_else(|| EngineError::Other("path is already closed".into()))?,
-        };
+        let si =
+            subpath.or_else(|| path.subpaths.iter().rposition(|sp| !sp.closed)).ok_or_else(|| EngineError::Other("path is already closed".into()))?;
+        let sp = path.subpaths.get_mut(si).filter(|s| !s.closed).ok_or_else(|| EngineError::Other("path is already closed".into()))?;
         sp.closed = true;
         if let Some(first) = sp.anchors.first_mut() {
             if let Some(to) = at {
@@ -394,6 +394,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
                 first.kind = AnchorKind::Corner;
             }
         }
+        super::parametric::infer::placed(d, id, si, p.get("penRelation"))?;
         let top = compound_or_self(d, id);
         sel.set([top]);
         Ok(())
@@ -1466,6 +1467,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(path) = doc.node(*id).and_then(Node::path_data) {
                     reverse_selected_anchors(sel, *id, path, flip);
                 }
+                super::parametric::infer::reversed(doc, *id, flip)?;
             }
             Ok(())
         })?;
@@ -2115,6 +2117,7 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
             l.h_out = first.h_out;
         }
     }
+    let offset = x.anchors.len() - usize::from(y.anchors.len() < pb.subpaths[sb].anchors.len());
     x.anchors.extend(y.anchors);
     if let Some(smooth) = join_kind {
         join_point(&mut x, junction, smooth);
@@ -2136,7 +2139,7 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
             pb_mut.subpaths.remove(sb);
         }
     }
-    Ok(())
+    super::parametric::infer::joined(d, (a, sa, rx), (b, sb, ry), offset)
 }
 
 /// Join subpath `sa` of path `a` and subpath `sb` of path `b` oriented as [`join_two`] takes them

@@ -269,6 +269,122 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     assert_eq!(count(&h), before + 1);
 }
 
+#[test]
+fn parametric_pen_toggles_the_same_preference_as_the_menu() {
+    let mut h = Harness::new();
+    h.app.select_tool("pen");
+    h.frames(3);
+    let before = h.app.session.prefs.pen_auto_relations;
+    let toggle = h.named("Auto Relations", egui::accesskit::Role::CheckBox).expect("Auto Relations while the Pen is active");
+    h.click(toggle.center());
+    assert_eq!(h.app.session.prefs.pen_auto_relations, !before);
+    h.app.run("sketch.autoRelations", json!({})).unwrap();
+    assert_eq!(h.app.session.prefs.pen_auto_relations, before);
+}
+
+#[test]
+fn parametric_inline_field_takes_focus_from_the_panel_and_recovers_from_errors() {
+    use egui::{Key, Modifiers, accesskit::Role};
+    let mut h = Harness::new();
+    let line = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
+    h.app.select_tool("selection");
+    h.app.run("select.set", json!({"ids":[line]})).unwrap();
+    h.app.run("sketch.panel", json!({})).unwrap();
+    h.frames(4);
+    let at = h.app.canvas_view().unwrap().to_screen(craft_geom::Point::new(140., 165.));
+    let distance = h.icon("Distance").expect("distance choice");
+    h.click(distance.center());
+    h.frames(2);
+    h.click(at);
+    let field = h.named("Dimension value", Role::TextInput).expect("on-canvas input");
+    assert!(field.contains(at), "{field:?} should contain {at:?}");
+    let focused =
+        |h: &Harness| h.nodes.iter().any(|(id, n)| Some(*id) == h.focus && n.role() == Role::TextInput && n.label() == Some("Dimension value"));
+    assert!(focused(&h), "focus must move from the dock to the canvas");
+    h.frame(vec![Event::Text("2 *".into())]);
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(2);
+    assert!(focused(&h));
+    assert!(h.app.run("parametric.inspect", json!({})).unwrap()["sketch"]["rules"].as_array().unwrap().is_empty());
+    h.frame(vec![Event::Text("2 * 100 px".into())]);
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(2);
+    assert!(h.text_field("Dimension value").is_none());
+    let data = h.app.run("parametric.inspect", json!({})).unwrap();
+    assert_eq!(data["sketch"]["rules"][0]["expression"], "2 * 100 px");
+    assert!((data["measurements"][0].as_f64().unwrap() - 200.).abs() < 0.00001);
+    h.click(at);
+    h.frame(vec![Event::Text("500".into())]);
+    h.press(Key::Escape, Modifiers::NONE);
+    h.frames(2);
+    assert!(h.text_field("Dimension value").is_none());
+    assert_eq!(h.app.run("parametric.inspect", json!({})).unwrap()["sketch"], data["sketch"]);
+}
+
+#[test]
+fn parametric_click_existing_value_keeps_keyboard_focus_when_its_flyout_opens() {
+    use egui::{Key, Modifiers, accesskit::Role};
+    let mut h = Harness::new();
+    let id = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
+    h.app.select_tool("selection");
+    h.app.run("select.set", json!({"ids":[id]})).unwrap();
+    h.frames(3);
+    let at = h.app.canvas_view().unwrap().to_screen(craft_geom::Point::new(140., 165.));
+    h.app.run("sketch.choose", json!({"kind":"distance"})).unwrap();
+    h.click(at);
+    h.frame(vec![Event::Text("240 px".into())]);
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(4);
+    h.click(at);
+    h.frames(4);
+    assert!(
+        h.nodes.iter().any(|(id, n)| Some(*id) == h.focus && n.role() == Role::TextInput && n.label() == Some("Dimension value")),
+        "reopened field must be ready to type, got {:?}, location {:?}",
+        h.nodes.iter().find(|(id, _)| Some(*id) == h.focus).map(|(_, n)| (n.label(), n.role())),
+        h.text_field("Dimension value")
+    );
+    h.frame(vec![Event::Text("3 in".into())]);
+    h.press(Key::Enter, Modifiers::NONE);
+    h.frames(2);
+    let data = h.app.run("parametric.inspect", json!({})).unwrap();
+    assert_eq!(data["sketch"]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(data["sketch"]["rules"][0]["expression"], "3 in");
+    assert!((data["measurements"][0].as_f64().unwrap() - 216.).abs() < 0.00001);
+}
+
+#[test]
+fn parametric_dock_icon_shows_the_panel_and_its_focused_dimension_editor() {
+    use egui::accesskit::Role;
+    let mut h = Harness::new();
+    let line = h.app.run("path.create", json!({"d":"M60 80 L220 80"})).unwrap()["id"].clone();
+    h.app.run("select.set", json!({"ids":[line]})).unwrap();
+    h.frames(3);
+    let icon = h
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::Button && n.label() == Some("Parametric Relations"))
+        .filter_map(|(_, n)| n.bounds())
+        .find(|r| r.x0 >= h.canvas().right() as f64)
+        .expect("dock icon");
+    h.click(pos2(((icon.x0 + icon.x1) / 2.) as f32, ((icon.y0 + icon.y1) / 2.) as f32));
+    h.frames(3);
+    assert!(panel_body_shown(&h.app, "parametric"));
+    assert!(h.tab("Parametric Relations").is_some());
+    assert!(h.text_field("Name").is_some() && h.text_field("Formula").is_some());
+    let distance = h.icon("Distance").expect("line length button");
+    h.click(distance.center());
+    h.frames(2);
+    assert!(h.text_field("Value").is_some());
+    h.frame(vec![Event::Text("135 pt".into())]);
+    let apply = h.icon("Apply").expect("Apply in the dock");
+    h.click(apply.center());
+    let data = h.app.run("parametric.inspect", json!({})).unwrap();
+    assert!((data["measurements"][0].as_f64().unwrap() - 135.).abs() < 0.0001);
+    h.app.run("window.panel", json!({"panel":"parametric","toggle":true})).unwrap();
+    h.frames(2);
+    assert!(!panel_body_shown(&h.app, "parametric"));
+}
+
 /// In a window too short for every icon, the icon column scrolls: the Variables icon at its foot comes into the
 /// window and opens its panel.
 #[test]

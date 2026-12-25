@@ -330,7 +330,7 @@ pub(crate) fn menu_bar_escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// The Escape of [`escape`], after the press before it (`first_escape`) was read.
 fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Option<RotationEscape>) {
     // Cancel reads the same in either reading direction.
-    if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) {
+    if !keys::with_window_intents(ctx, false, |window| window.take(Intent::Cancel)) || app.sketch.cancel() {
         return;
     }
     if app.ui.screen_mode == 3 {

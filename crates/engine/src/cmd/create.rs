@@ -231,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Path",
             [],
             None,
-            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), closed?: bool, d?: SVG path data} → {id}",
+            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), closed?: bool, d?: SVG path data, penRelation?: inferred point relation} → {id}",
             has_doc,
             path_create
         ),
@@ -264,7 +264,7 @@ pub(crate) fn add_look(s: &mut Session, label: &str, kind: NodeKind, look: NewAr
 /// [`add_look`] that selects the new object only when `select` is set; otherwise the selection
 /// stays as it was.
 pub(crate) fn insert_look(s: &mut Session, label: &str, kind: NodeKind, look: NewArt, name: Option<String>, select: bool) -> Result<Value> {
-    insert_look_turned(s, label, kind, look, name, select, 0.0, true)
+    insert_look_turned(s, label, kind, look, name, select, 0.0, true, None)
 }
 
 /// Insert a new object at the top of the insertion parent with the current paint and new-art
@@ -273,7 +273,7 @@ pub(crate) fn insert_look(s: &mut Session, label: &str, kind: NodeKind, look: Ne
 /// Align New Objects to Pixel Grid setting.
 fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, align: bool, select: bool) -> Result<Value> {
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    insert_look_turned(s, label, kind, look, None, select, bbox_turn(rotation), align)
+    insert_look_turned(s, label, kind, look, None, select, bbox_turn(rotation), align, None)
 }
 
 /// [`add_art`] for an object whose geometry must stay where it was computed: it is not
@@ -316,6 +316,7 @@ fn insert_look_turned(
     select: bool,
     bbox_angle: f64,
     align: bool,
+    pen_relation: Option<&Value>,
 ) -> Result<Value> {
     let parent = s.doc()?.target_parent()?;
     let mode = s.draw_mode;
@@ -351,6 +352,9 @@ fn insert_look_turned(
             }
         }
         place_after_wrap(d, pre, id, &look);
+        if pen_relation.is_some() {
+            super::parametric::infer::placed(d, id, 0, pen_relation)?;
+        }
         if select {
             sel.set([id]);
         }
@@ -930,7 +934,7 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         if s.paint.stroke.is_none() { vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK) } else { s.paint.stroke.clone() },
         s.paint.stroke_width.max(0.1),
     );
-    insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, true)
+    insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, true, None)
 }
 
 /// General › Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
@@ -1037,7 +1041,7 @@ fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     // Not pixel-aligned: the ends stay on the given points.
-    let mut out = insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, 0.0, false)?;
+    let mut out = insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, 0.0, false, None)?;
     out["cx"] = json!(arc.center.x);
     out["cy"] = json!(arc.center.y);
     out["radius"] = json!(arc.radius);
@@ -1180,7 +1184,7 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     if !path.is_closed() && ap.stroke_paint().is_none() && ap.fill_paint().is_none() {
         ap.set_stroke(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
     }
-    add_look(s, "Pen", path_kind(path, None), look, None)
+    insert_look_turned(s, "Pen", path_kind(path, None), look, None, true, 0., true, p.get("penRelation"))
 }
 
 /// The shown, unlocked layer or group that command `cmd`'s `parent` names, if it names one.
@@ -1317,7 +1321,7 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let made = match parent {
         Some(parent) => insert_text_into(s, parent, NodeKind::Text(Box::new(t)), look, bbox_turn(rotation))?,
-        None => insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), look, None, true, bbox_turn(rotation), true)?,
+        None => insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), look, None, true, bbox_turn(rotation), true, None)?,
     };
     let id = made.get("id").and_then(Value::as_u64).map(NodeId);
     let made = super::typecmd::with_bounds(s, id, made);

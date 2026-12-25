@@ -13,6 +13,20 @@ fn within_group(label: &'static str, id: &'static str) -> Node {
     Node::Item(Item::new(CommandRef::with_params(id, serde_json::Value::Null), label).alternate(group))
 }
 
+fn sketch_menu(title: &'static str, dimensions: bool) -> Node {
+    use vectorcraft_engine::cmd::parametric::Kind;
+    let mut rows: Vec<_> =
+        Kind::ALL.iter().copied().filter(|k| k.dimension() == dimensions).map(|k| cp(k.label(), "sketch.choose", json!({"kind": k}))).collect();
+    if dimensions {
+        rows.splice(..0, [c("Parametric Dimension", "sketch.dimension"), Sep]);
+    } else {
+        rows.splice(..0, [c("Relation Wheel", "sketch.wheel"), Sep]);
+        rows.extend([Sep, c("Auto Relations", "sketch.autoRelations")]);
+    }
+    rows.extend([Sep, c("Parametric Relations…", "sketch.panel")]);
+    sub(title, rows)
+}
+
 /// The in-window and native menu tree. The in-window bar skips the VectorCraft menu (see
 /// `menu_bar`); the native Mac bar is composed from the whole tree (see `native_menu`).
 /// `english_names` is Preferences › Type › Show Font Names in English (the Type → Font labels
@@ -214,6 +228,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             vec![
                 sub("Transform", transform_items()),
                 sub("Arrange", arrange_items()),
+                sketch_menu("Relations", false),
+                sketch_menu("Dimensions", true),
                 sub(
                     "Align",
                     vec![
@@ -837,6 +853,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Magic Wand", "magicWand"),
                 panel("Navigator", "navigator"),
                 panel("Path Length", crate::panels::path_length::ID),
+                panel("Parametric Relations", "parametric"),
                 panel("Pathfinder", "pathfinder"),
                 panel("Pattern Options", "patternOptions"),
                 panel("Properties", "properties"),

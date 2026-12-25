@@ -319,6 +319,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Hide Corner Widget for Angles Greater Than",
         num(0.0, 180.0, "°")
     ),
+    p!("penAutoRelations", "Selection & Anchor Display", "Pen Tool", "Auto Relations", bool),
     p!("penRubberBand", "Selection & Anchor Display", "Enable Rubber Band for", "Pen Tool", bool),
     p!("curvatureRubberBand", "Selection & Anchor Display", "Enable Rubber Band for", "Curvature Tool", bool),
     // Type

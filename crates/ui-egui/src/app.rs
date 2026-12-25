@@ -125,6 +125,7 @@ impl VectorcraftApp {
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
         Self {
             session,
+            sketch: Default::default(),
             ui: UiState::default(),
             views,
             view_uids,

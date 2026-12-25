@@ -871,6 +871,18 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
 }
 
 fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
+    if app.sketch.dimensioning() {
+        return shown_segments(&[
+            ("Click", true),
+            (" a line or two points  |  ", false),
+            ("Click", true),
+            (" to place and type a value  |  ", false),
+            ("Return", true),
+            (" to apply and repeat  |  ", false),
+            ("Esc", true),
+            (" to exit", false),
+        ]);
+    }
     match crate::dialogs::three_d::hint(app) {
         Some(hint) => vec![(Cow::Borrowed(hint), false)],
         None => {

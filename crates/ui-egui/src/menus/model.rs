@@ -146,6 +146,8 @@ pub(crate) fn state_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
 fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let mut h = DefaultHasher::new();
     input.hash(&mut h);
+    app.sketch.menu_key(&mut h);
+    app.session.prefs.pen_auto_relations.hash(&mut h);
     app.run_count.hash(&mut h);
     // The user's shortcuts, which the catalog's rows are made from.
     std::sync::Arc::as_ptr(&app.shortcut_overrides).addr().hash(&mut h);

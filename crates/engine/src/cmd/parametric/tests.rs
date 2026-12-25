@@ -1,0 +1,350 @@
+use super::*;
+use crate::tooling::ViewInfo;
+use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind};
+
+fn pen_event(s: &mut Session, k: PointerKind, x: f64, y: f64, ctrl: bool) {
+    s.pointer(&PointerEvent::new(k, x, y).with_mods(Mods { ctrl, ..Default::default() }), ViewInfo { smart_guides: false, ..Default::default() })
+        .unwrap();
+}
+fn pen_click(s: &mut Session, x: f64, y: f64) {
+    for k in [PointerKind::Move, PointerKind::Down, PointerKind::Up] {
+        pen_event(s, k, x, y, false)
+    }
+}
+fn pen_start(s: &mut Session) {
+    s.execute("prefs.set", &json!({"key":"penAutoRelations","value":true})).unwrap();
+    s.select_tool("pen", ViewInfo::default()).unwrap();
+}
+fn kinds(s: &Session) -> Vec<Kind> {
+    Sketch::load(&s.active().unwrap().doc).unwrap().rules.iter().map(|r| r.kind).collect()
+}
+
+#[test]
+fn inferred_pen_path_previews_extends_closes_and_survives_history() {
+    for realtime in [true, false] {
+        let mut s = session();
+        s.prefs.real_time_drawing = realtime;
+        pen_start(&mut s);
+        pen_click(&mut s, 60., 100.);
+        pen_event(&mut s, PointerKind::Move, 220., 103., false);
+        assert!(s.overlays(ViewInfo::default()).iter().any(|o| matches!(o,Overlay::Measure{text,..} if text=="Horizontal")));
+        assert!(kinds(&s).is_empty());
+        pen_click(&mut s, 220., 103.);
+        let id = s.active().unwrap().selection.objects[0];
+        assert_eq!(kinds(&s), [Horizontal]);
+        pen_click(&mut s, 222., 240.);
+        pen_click(&mut s, 60., 241.);
+        pen_click(&mut s, 60., 100.);
+        assert_eq!(kinds(&s), [Horizontal, Vertical, Horizontal, Vertical]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(kinds(&s), [Horizontal, Vertical, Horizontal]);
+        s.execute("edit.redo", &json!({})).unwrap();
+        let mut other = Session::new();
+        other.add_document(load(&save_file(&s.doc().unwrap().doc)).unwrap(), None);
+        other.execute("path.moveAnchor", &json!({"id":id.0,"anchor":1,"x":250,"y":130})).unwrap();
+        let doc = &other.doc().unwrap().doc;
+        let a = &doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors;
+        assert_eq!(a.len(), 4);
+        near(a[0].p.y, a[1].p.y);
+        near(a[1].p.x, a[2].p.x);
+        assert_eq!(kinds(&other), [Horizontal, Vertical, Horizontal, Vertical]);
+    }
+}
+
+#[test]
+fn inferred_pen_suppression_curves_and_non_pen_commands() {
+    let mut s = session();
+    pen_start(&mut s);
+    path(&mut s, "M10 20L220 20");
+    pen_click(&mut s, 90., 100.);
+    for k in [PointerKind::Down, PointerKind::Up] {
+        pen_event(&mut s, k, 250., 103., true)
+    }
+    assert!(kinds(&s).is_empty());
+    pen_click(&mut s, 252., 260.);
+    assert_eq!(kinds(&s), [Vertical]);
+    s.execute("prefs.set", &json!({"key":"penAutoRelations","value":false})).unwrap();
+    pen_click(&mut s, 400., 262.);
+    assert_eq!(kinds(&s), [Vertical]);
+    let id = s.active().unwrap().selection.objects[0];
+    let a = &s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors;
+    near(a[1].p.y, 103.);
+    near(a[3].p.y, 262.);
+    pen_start(&mut s);
+    pen_click(&mut s, 410., 390.);
+    pen_event(&mut s, PointerKind::Down, 550., 392., false);
+    pen_event(&mut s, PointerKind::Drag, 570., 430., false);
+    pen_event(&mut s, PointerKind::Up, 570., 430., false);
+    assert_eq!(kinds(&s), [Vertical]);
+    let id = s.active().unwrap().selection.objects[0];
+    let sp = &s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0];
+    assert!(!sp.segment_is_line(0));
+}
+
+#[test]
+fn inferred_pen_uses_nearby_edges_and_real_point_targets() {
+    for (p, q, k) in [
+        ((80., 200.), (280., 302.), Parallel),
+        ((60., 340.), (161., 140.), Perpendicular),
+        ((70., 230.), (198., 151.), Midpoint),
+        ((200., 151.), (62., 353.), Midpoint),
+        ((60., 340.), (152., 124.), Coincident),
+    ] {
+        let mut s = session();
+        path(&mut s, "M100 100L300 200");
+        s.execute("select.none", &json!({})).unwrap();
+        pen_start(&mut s);
+        pen_click(&mut s, p.0, p.1);
+        pen_click(&mut s, q.0, q.1);
+        assert!(kinds(&s).contains(&k), "{k:?} {:?}", kinds(&s));
+    }
+    for (height, k) in [(80, PointOnCircle), (50, PointOnEllipse)] {
+        let mut s = session();
+        make(&mut s, "shape.ellipse", json!({"x":300,"y":200,"width":80,"height":height}));
+        s.execute("select.none", &json!({})).unwrap();
+        pen_start(&mut s);
+        pen_click(&mut s, 120., 105.);
+        pen_click(&mut s, 301., 200. + height as f64 / 2.);
+        assert_eq!(kinds(&s), [k]);
+    }
+}
+
+use vectorcraft_format::{load, save_file};
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":760,"height":500})).unwrap();
+    s
+}
+fn make(s: &mut Session, cmd: &str, args: Value) -> Pick {
+    Pick::object(NodeId(s.execute(cmd, &args).unwrap()["id"].as_u64().unwrap()))
+}
+fn path(s: &mut Session, d: &str) -> Pick {
+    make(s, "path.create", json!({"d":d}))
+}
+fn anchor(p: Pick, i: usize) -> Pick {
+    Pick { part: Part::Anchor(i), ..p }
+}
+fn rule(s: &mut Session, k: Kind, picks: &[Pick], expression: &str) {
+    let result = s.execute("parametric.edit", &json!({"action":"add","kind":k,"picks":picks,"expression":expression}));
+    assert!(result.is_ok(), "{k:?} {picks:?} {result:?}")
+}
+fn num(s: &Session, k: Kind, picks: &[Pick]) -> f64 {
+    measure(&s.doc().unwrap().doc, k, picks).unwrap()
+}
+fn near(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-4, "{a} != {b}")
+}
+
+#[test]
+fn drafting_guides_agree_with_solver_distances() {
+    use display::Guide;
+    let mut s = session();
+    let a = path(&mut s, "M80 200 L320 80");
+    let b = path(&mut s, "M160 320 L400 200");
+    let pt = anchor(b, 1);
+    let rect = make(&mut s, "shape.rectangle", json!({"x":90,"y":80,"width":260,"height":155}));
+    let c = make(&mut s, "shape.ellipse", json!({"x":450,"y":290,"width":110,"height":110}));
+    let d = make(&mut s, "shape.ellipse", json!({"x":620,"y":350,"width":80,"height":80}));
+    let curve = path(&mut s, "M60 160 C170 100 220 200 370 265");
+    let doc = &s.doc().unwrap().doc;
+    for (kind, picks) in [
+        (Distance, vec![a]),
+        (DistanceX, vec![a]),
+        (DistanceY, vec![a]),
+        (DistanceToLine, vec![a, b]),
+        (DistanceToLine, vec![a, pt]),
+        (DoubledDistance, vec![pt, a]),
+        (Clearance, vec![c, pt]),
+        (Clearance, vec![a, c]),
+        (Clearance, vec![c, d]),
+        (ProfileFirst, vec![rect]),
+        (ProfileSecond, vec![rect]),
+    ] {
+        let Some(Guide::Linear { a: from, b: to, axis }) = display::guide(doc, kind, &picks) else { panic!("{kind:?}") };
+        near(axis.hypot(), 1.);
+        near((to - from).dot(axis).abs(), num(&s, kind, &picks).abs());
+        if matches!(kind, DistanceToLine | DoubledDistance) {
+            near(axis.dot(craft_geom::Vec2::new(240., -120.)), 0.);
+        }
+    }
+    for kind in [Radius, Diameter] {
+        let Some(Guide::Radial { radius, diameter, .. }) = display::guide(doc, kind, &[c]) else { panic!("{kind:?}") };
+        near(radius * if diameter { 2. } else { 1. }, num(&s, kind, &[c]));
+    }
+    assert!(matches!(display::guide(doc, Angle, &[a, b]), Some(Guide::Angular { .. })));
+    assert!(matches!(display::guide(doc, ArcLength, &[curve]), Some(Guide::Along { .. })));
+    assert!(display::guide(doc, Angle, &[pt]).is_none());
+}
+
+#[test]
+fn distinct_point_line_and_line_line_choices() {
+    let mut s = session();
+    let a = path(&mut s, "M100 120 L240 145");
+    let b = path(&mut s, "M165 176 L300 220");
+    let doc = &s.doc().unwrap().doc;
+    let point = anchor(b, 0);
+    assert!(!choices(doc, &[a, b]).contains(&Coincident));
+    assert!(choices(doc, &[a, point]).contains(&Coincident));
+    assert_eq!(hit(doc, Point::new(165., 176.), 5., true, &[a]), Some(point));
+    rule(&mut s, Coincident, &[a, point], "");
+    near(num(&s, DistanceToLine, &[a, point]), 0.);
+    s.execute("object.move", &json!({"ids":[a.node.0],"dx":10,"dy":35})).unwrap();
+    near(num(&s, DistanceToLine, &[a, point]), 0.);
+}
+
+#[test]
+fn driving_and_reference_values_survive_reopen_undo_and_direct_edits() {
+    let mut s = session();
+    let a = path(&mut s, "M100 120 L260 120");
+    let b = path(&mut s, "M165 176 L300 220");
+    let param = |s: &mut Session, expr: &str| s.execute("parametric.edit", &json!({"action":"parameter","name":"width","expression":expr}));
+    param(&mut s, "2 in").unwrap();
+    rule(&mut s, Distance, &[a], "width / 2 + 8 pt");
+    rule(&mut s, Parallel, &[a, b], "");
+    rule(&mut s, Equal, &[a, b], "");
+    s.execute("parametric.edit", &json!({"action":"add","kind":Distance,"picks":[b],"reference":true})).unwrap();
+    near(num(&s, Distance, &[b]), 80.);
+    let mut other = Session::new();
+    other.add_document(load(&save_file(&s.doc().unwrap().doc)).unwrap(), None);
+    param(&mut other, "254 mm / 2").unwrap();
+    near(num(&other, Distance, &[b]), 188.);
+    other.execute("edit.undo", &json!({})).unwrap();
+    near(num(&other, Distance, &[b]), 80.);
+    other.execute("edit.redo", &json!({})).unwrap();
+    near(num(&other, Distance, &[b]), 188.);
+    other.execute("path.moveAnchor", &json!({"id":a.node.0,"anchor":1,"x":300,"y":180})).unwrap();
+    near(num(&other, Distance, &[a]), 188.);
+    near(num(&other, Angle, &[a, b]), 0.);
+    let inspect = other.execute("parametric.inspect", &json!({})).unwrap();
+    near(inspect["measurements"][3].as_f64().unwrap(), 188.);
+    assert!(param(&mut other, "width+1").is_err());
+    assert!(param(&mut other, "1/0").is_err());
+    assert!(param(&mut other, "missing").is_err());
+    near(num(&other, Distance, &[b]), 188.);
+}
+
+#[test]
+fn fixed_geometry_conflicts_roll_back() {
+    let mut s = session();
+    let a = path(&mut s, "M100 120 L260 140");
+    rule(&mut s, Fix, &[a], "");
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("parametric.edit", &json!({"action":"add","kind":Horizontal,"picks":[a]})).is_err());
+    assert_eq!(&before, &s.doc().unwrap().doc);
+    s.execute("object.move", &json!({"ids":[a.node.0],"dx":23,"dy":48})).unwrap();
+    near(num(&s, DistanceX, &[anchor(a, 0)]), 100.);
+    s.execute("parametric.edit", &json!({"action":"remove","index":0})).unwrap();
+    rule(&mut s, Horizontal, &[a], "");
+    near(num(&s, DistanceY, &[a]), 0.);
+}
+
+#[test]
+fn every_registered_relation_and_dimension_solves_on_real_artwork() {
+    let mut base = session();
+    let a = path(&mut base, "M100 100 L270 140");
+    let b = path(&mut base, "M150 240 L340 190");
+    let c = path(&mut base, "M110 90 L140 235");
+    let d = path(&mut base, "M265 135 L345 185");
+    let p = anchor(a, 0);
+    let q = anchor(b, 0);
+    let ell = |s: &mut Session, x, h| make(s, "shape.ellipse", json!({"x":x,"y":175,"width":80,"height":h}));
+    let e = ell(&mut base, 350, 80);
+    let f = ell(&mut base, 510, 80);
+    let oval = ell(&mut base, 420, 50);
+    let rect = make(&mut base, "shape.rectangle", json!({"x":222,"y":110,"width":90,"height":130}));
+    let spline = path(&mut base, "M100 300 C155 250 205 346 260 300");
+    let tail = path(&mut base, "M267 302 C301 265 357 360 421 285");
+    let saved = save_file(&base.doc().unwrap().doc);
+    let mut failures = vec![];
+    for &kind in Kind::ALL {
+        let (picks, value) = match kind {
+            Horizontal | Vertical | Fix => (vec![a], ""),
+            Perpendicular | Parallel | Collinear | Equal => (vec![a, b], ""),
+            Coincident => (vec![p, q], ""),
+            Midpoint => (vec![a, q], ""),
+            Concentric | Coradial => (vec![e, f], ""),
+            Tangent => (vec![a, e], ""),
+            PointOnCircle => (vec![e, q], ""),
+            PointOnEllipse => (vec![oval, q], ""),
+            PointOnSpline => (vec![spline, q], ""),
+            Symmetric => (vec![c, p, q], ""),
+            Parallelogram => (vec![a, c, b, d], ""),
+            SplineContact | Curvature => (vec![spline, tail], ""),
+            Distance | DistanceX | DistanceY => (vec![a], "73"),
+            Angle => (vec![a, b], "55"),
+            Radius | Diameter => (vec![e], "62"),
+            ArcLength => (vec![spline], "201"),
+            DistanceToLine | DoubledDistance => (vec![a, q], "84"),
+            Clearance => (vec![e, f], "17"),
+            ProfileFirst | ProfileSecond => (vec![rect], "115"),
+        };
+        let mut s = Session::new();
+        s.add_document(load(&saved).unwrap(), None);
+        let result = s.execute("parametric.edit", &json!({"action":"add","kind":kind,"picks":picks,"expression":value}));
+        if let Err(e) = result {
+            failures.push(format!("{kind:?} {e}"));
+            continue;
+        }
+        if kind.dimension() {
+            near(num(&s, kind, &picks), value.parse().unwrap())
+        }
+        let doc = &s.doc().unwrap().doc;
+        let rules = Sketch::load(doc).unwrap();
+        assert_eq!(rules.rules[0].kind, kind);
+        let g = features(doc, &picks).unwrap();
+        let mut errors = vec![];
+        solve::residual(&rules.rules[0], &g, value.parse().unwrap_or_default(), &mut errors).unwrap();
+        assert!(!errors.is_empty(), "{kind:?} produced no residuals");
+        assert!(errors.iter().all(|e| e.abs() < 1e-5), "{kind:?}: {errors:?}")
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn symmetric_lines_and_coincident_point_on_circle() {
+    let mut s = session();
+    let a = path(&mut s, "M80 80 L130 160");
+    let b = path(&mut s, "M265 90 L240 155");
+    let axis = path(&mut s, "M180 40 L180 300");
+    rule(&mut s, Symmetric, &[a, b, axis], "");
+    for i in 0..2 {
+        near(num(&s, DistanceY, &[anchor(a, i), anchor(b, i)]), 0.);
+        near(num(&s, DistanceX, &[anchor(a, i)]) + num(&s, DistanceX, &[anchor(b, i)]), 360.);
+    }
+    let circle = make(&mut s, "shape.ellipse", json!({"x":345,"y":175,"width":80,"height":80}));
+    let end = anchor(path(&mut s, "M410 175 L495 105"), 0);
+    rule(&mut s, Coincident, &[circle, end], "");
+    near(num(&s, Clearance, &[circle, end]), 0.);
+}
+#[test]
+fn placed_reference_conversion_and_rule_deletion() {
+    let mut s = session();
+    let a = path(&mut s, "M100 80 L170 90");
+    s.execute("parametric.edit", &json!({"action":"add","kind":Distance,"picks":[a],"expression":"100","offset":[38,18]})).unwrap();
+    assert_eq!(Sketch::load(&s.doc().unwrap().doc).unwrap().rules[0].offset, [38., 18.]);
+    s.execute("parametric.edit", &json!({"action":"update","index":0,"reference":true,"expression":""})).unwrap();
+    s.execute("path.moveAnchor", &json!({"id":a.node.0,"anchor":1,"x":255,"y":80})).unwrap();
+    assert!(num(&s, Distance, &[a]) > 150.);
+    s.execute("parametric.edit", &json!({"action":"update","index":0,"expression":"3 cm"})).unwrap();
+    near(num(&s, Distance, &[a]), 3. * 72. / 2.54);
+    s.execute("select.set", &json!({"ids":[a.node.0]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(!Sketch::present(&s.doc().unwrap().doc));
+    s.execute("edit.undo", &json!({})).unwrap();
+    near(num(&s, Distance, &[a]), 3. * 72. / 2.54);
+}
+
+#[test]
+fn turning_an_edge_by_a_quarter_turn_keeps_its_length() {
+    for k in [Horizontal, Vertical, Parallel, Perpendicular, Collinear, Angle] {
+        let mut s = session();
+        let a = path(&mut s, "M60 60 L160 60");
+        let b = path(&mut s, if matches!(k, Vertical | Perpendicular | Angle) { "M180 60 L280 60" } else { "M180 60 L180 160" });
+        let picks = if matches!(k, Horizontal | Vertical) { vec![b] } else { vec![a, b] };
+        rule(&mut s, k, &picks, if k == Angle { "90" } else { "" });
+        near(num(&s, Distance, &[a]), 100.);
+        near(num(&s, Distance, &[b]), 100.);
+        near(num(&s, Angle, &[a, b]), if matches!(k, Vertical | Perpendicular | Angle) { 90. } else { 0. });
+    }
+}

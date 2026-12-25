@@ -440,6 +440,8 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Enable Rubber Band for Pen Tool: the Pen previews the next
     /// segment to the pointer.
     pub pen_rubber_band: bool,
+    /// Optional document constraint provider for Pen placements.
+    pub infer_pen: Option<crate::pen::Infer>,
     /// Selection & Anchor Display → Enable Rubber Band for Curvature Tool.
     pub curvature_rubber_band: bool,
     /// Type → Fill New Type Objects With Placeholder Text: type the Type tools place starts with

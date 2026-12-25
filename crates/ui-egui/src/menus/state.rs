@@ -55,6 +55,8 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         found
     };
     Some(match id {
+        "sketch.dimension" => app.sketch.dimensioning(),
+        "sketch.autoRelations" => app.session.prefs.pen_auto_relations,
         "type.orientation.vertical" | "type.orientation.horizontal" => {
             crate::panels::character::shared_text_flag(app, |t| t.vertical) == Some(id == "type.orientation.vertical")
         }
@@ -207,6 +209,7 @@ pub(crate) fn shown_state_with(
     why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
 ) -> Option<(bool, Option<bool>)> {
     let en = why_off(id).is_none()
+        && (id != "sketch.choose" || crate::canvas::parametric::can_choose(app, p))
         && (id != "ui.menuDialog"
             || if p.get("command").and_then(Value::as_str) == Some("addon.arrange.artboardGuides") {
                 why_off("addon.arrange.artboardGuides").is_none()
@@ -488,6 +491,11 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
 /// before checking their other conditions. This also lets [`needs_document`] query the requirement.
 fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> bool) -> bool {
     match id {
+        "sketch.wheel" => app.ui.screen_mode < 3 && document_shown() && crate::canvas::parametric::can_open_wheel(app),
+        // Option+D can be text (e.g. ∂). Leave it to the Type tool, including
+        // the first frame before the host has registered its typing focus.
+        "sketch.dimension" => app.ui.screen_mode < 3 && document_shown() && !app.session.tool_wants_text(),
+        "sketch.panel" | "sketch.autoRelations" | "sketch.choose" => app.ui.screen_mode < 3 && document_shown(),
         // Presentation Mode shows no panel.
         "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.

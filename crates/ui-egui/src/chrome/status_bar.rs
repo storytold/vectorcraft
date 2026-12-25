@@ -720,6 +720,7 @@ pub fn set_status_bar_show(app: &mut VectorcraftApp, p: &serde_json::Value) -> R
 pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) -> (String, Option<u64>) {
     let st = app.session.active();
     match app.ui.status_bar_show {
+        StatusBarShow::CurrentTool if app.sketch.dimensioning() => (tl!("Parametric Dimension").to_string(), None),
         StatusBarShow::CurrentTool => {
             let tool = vectorcraft_tools::tool_info(app.session.shown_tool_id(held))
                 .map(|t| {
@@ -792,6 +793,9 @@ fn date_time_now(dates: &DateFormat) -> (String, u64) {
 /// ([`crate::state::UiState::status_kept`]), that text is shown as it is and only the words around
 /// it are translated.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
+    if let Some(hint) = app.sketch.dimension_hint() {
+        return hint;
+    }
     let status = app.ui.status.as_str();
     if let Some(shown) = reveal_status(&app.ui, status) {
         return shown;

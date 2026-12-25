@@ -4,6 +4,16 @@
 
 /// `(id, label, shortcut, params doc)` — same shape as the desktop `UI_COMMANDS` table.
 pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
+    ("sketch.wheel", "Relation Wheel", "", "{} open the relation wheel for the selected points or paths"),
+    (
+        "sketch.dimension",
+        "Parametric Dimension",
+        "Alt+D",
+        "{} repeatedly pick a line or two points, place a distance and enter its value until Escape",
+    ),
+    ("sketch.panel", "Parametric Relations", "", "{} show relationships, dimensions and named parameters for the active drawing"),
+    ("sketch.autoRelations", "Auto Relations", "", "{} toggle automatic constraints while drawing with the Pen"),
+    ("sketch.choose", "Apply Sketch Rule", "", "{kind} choose a parametric relation or dimension for the selected geometry"),
     ("addon.pathtools.cornerTool", "Corner Tool", "", "{} choose the Corner Tool and show the Anchor Inspector panel with its radius and kind"),
     (
         "addon.pathtools.sharedEdgeTool",

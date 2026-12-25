@@ -1,0 +1,321 @@
+//! Suggestions keep their document coordinates and target through the Pen
+//! preview. Only an exact, valid relation on the final geometry is stored.
+use super::{Document, Kind, NodeId, Part, Pick, Point, Result, Rule, Shape, Sketch, allowed, features, geometry, read, solve};
+use Kind::*;
+use craft_geom::{
+    Vec2,
+    kurbo::{ParamCurve, ParamCurveNearest},
+};
+use serde_json::{Value, json};
+use vectorcraft_doc::{LiveShape, NodeKind};
+use vectorcraft_tools::pen::Suggestion;
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    at: Point,
+    kind: Kind,
+    target: Option<Pick>,
+    score: f64,
+}
+
+fn prefer(best: &mut Option<Candidate>, next: Candidate) {
+    if best.is_none_or(|old| next.score < old.score) {
+        *best = Some(next);
+    }
+}
+
+fn aligned(start: Point, cursor: Point, axis: Vec2, tol: f64) -> Option<Point> {
+    let d = cursor - start;
+    let length = axis.hypot();
+    if d.hypot() < 2.0 * tol || length < 1e-7 {
+        return None;
+    }
+    let u = axis / length;
+    let gap = d.cross(u).abs();
+    (gap <= tol && gap <= d.hypot() * 0.05234).then(|| if gap < 1e-9 { cursor } else { start + u * d.dot(u) })
+}
+
+pub(crate) fn suggest(doc: &Document, path: Option<(NodeId, usize)>, mut at: Point, tol: f64) -> Option<Suggestion> {
+    if tol <= 0. || !tol.is_finite() {
+        return None;
+    }
+    let sub = path.and_then(|(id, si)| doc.node(id)?.path_data()?.subpaths.get(si));
+    let last = sub.and_then(|s| s.anchors.last());
+    if last.is_some_and(|p| p.p.distance(at) <= tol) {
+        return None;
+    }
+    let closing = sub.and_then(|s| s.anchors.first()).filter(|a| a.p.distance(at) <= tol);
+    if let Some(first) = closing {
+        at = first.p
+    }
+    let start = last.filter(|a| a.h_out == a.p).map(|a| a.p);
+    let mut best = None;
+    // Keep the closing anchor fixed. Closing can record an exact direction.
+    let angle_tol = if closing.is_some() { 1e-7 } else { tol };
+    if let Some(origin) = start {
+        for (axis, kind) in [(Vec2::new(1., 0.), Horizontal), (Vec2::new(0., 1.), Vertical)] {
+            if let Some(point) = aligned(origin, at, axis, angle_tol) {
+                prefer(&mut best, Candidate { at: point, kind, target: None, score: 3. + at.distance(point) / tol });
+            }
+        }
+    }
+    let editable = doc.editable();
+    doc.walk(|node| {
+        let Some(pd) = node.path_data() else { return };
+        if !editable(node.id) {
+            return;
+        }
+        let this_path = path.is_some_and(|(id, _)| id == node.id);
+        let object = Pick::object(node.id);
+        let mut point_candidate = |point: Point, kind: Kind, target: Pick, priority: f64| {
+            let gap = point.distance(at);
+            if gap <= tol && closing.is_none() && last.is_none_or(|p| p.p.distance(point) > tol) {
+                prefer(&mut best, Candidate { at: point, kind, target: Some(target), score: priority + gap / tol });
+            }
+        };
+        if let NodeKind::Path { live: Some(live), .. } = &node.kind
+            && let Some(center) = live.center()
+        {
+            point_candidate(center, Coincident, Pick { part: Part::Center, ..object }, 0.);
+            if matches!(**live, LiveShape::Ellipse { .. })
+                && let Ok(shape) = read(doc, object)
+            {
+                let v = at - center;
+                let u = shape.axis;
+                let normal = Vec2::new(-u.y, u.x);
+                let local = Vec2::new(v.dot(u) / shape.x, v.dot(normal) / shape.y);
+                if local.hypot() > 1e-9 && matches!(shape.shape, Shape::Circle | Shape::Ellipse) {
+                    let t = local / local.hypot();
+                    let edge = center + u * (t.x * shape.x) + normal * (t.y * shape.y);
+                    let kind = if shape.round() { PointOnCircle } else { PointOnEllipse };
+                    point_candidate(edge, kind, object, 1.);
+                }
+                if shape.shape == Shape::Circle
+                    && let Some(origin) = start
+                {
+                    let r = shape.x;
+                    let d = center - origin;
+                    let n = d.hypot2();
+                    if n >= r * r && n > 1e-9 {
+                        let tangent = Vec2::new(-d.y, d.x) * (r / n);
+                        let along = d * ((n - r * r).sqrt() / n);
+                        for axis in [along + tangent, along - tangent] {
+                            if let Some(point) = aligned(origin, at, axis, angle_tol) {
+                                let foot = d.dot(axis);
+                                if foot >= -tol && foot <= (point - origin).dot(axis) + tol {
+                                    prefer(
+                                        &mut best,
+                                        Candidate { at: point, kind: Tangent, target: Some(object), score: 2. + at.distance(point) / tol },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for (si, sp) in pd.subpaths.iter().enumerate() {
+            let base = Pick { sub: si, ..object };
+            if !this_path && closing.is_none() {
+                for (i, a) in sp.anchors.iter().enumerate() {
+                    let gap = at.distance(a.p);
+                    if gap <= tol && (sp.closed || (i != 0 && i + 1 != sp.anchors.len())) {
+                        prefer(
+                            &mut best,
+                            Candidate { at: a.p, kind: Coincident, target: Some(Pick { part: Part::Anchor(i), ..base }), score: gap / tol },
+                        );
+                    }
+                }
+            }
+            for i in 0..sp.segment_count() {
+                let c = sp.segment(i);
+                let target = Some(Pick { part: Part::Segment(i), ..base });
+                if sp.segment_is_line(i) {
+                    let v = c.p3 - c.p0;
+                    let len = v.hypot();
+                    if len < 1e-7 {
+                        continue;
+                    }
+                    let u = v / len;
+                    let t = (at - c.p0).dot(u);
+                    let foot = c.p0 + u * t;
+                    if !this_path && closing.is_none() && t > tol && t < len - tol {
+                        let mid = c.p0.midpoint(c.p3);
+                        if at.distance(mid) <= tol {
+                            prefer(&mut best, Candidate { at: mid, kind: Midpoint, target, score: at.distance(mid) / tol });
+                        } else if at.distance(foot) <= tol {
+                            prefer(&mut best, Candidate { at: foot, kind: Coincident, target, score: 1. + at.distance(foot) / tol });
+                        }
+                    }
+                    if let Some(origin) = start {
+                        let distance =
+                            at.distance(c.p0 + u * t.clamp(0., len)).min(origin.distance(c.p0 + u * (origin - c.p0).dot(u).clamp(0., len)));
+                        if !this_path && distance > tol * 72. {
+                            continue;
+                        }
+                        for (axis, kind) in [(u, Parallel), (Vec2::new(-u.y, u.x), Perpendicular)] {
+                            if let Some(point) = aligned(origin, at, axis, angle_tol) {
+                                if kind == Parallel && (origin - c.p0).cross(u).abs() < tol {
+                                    continue;
+                                }
+                                prefer(
+                                    &mut best,
+                                    Candidate { at: point, kind, target, score: 4. + at.distance(point) / tol + 0.001 * distance / tol },
+                                );
+                            }
+                        }
+                    }
+                } else if !this_path && closing.is_none() {
+                    let pts = [c.p0, c.p1, c.p2, c.p3];
+                    if pts.iter().all(|p| p.x < at.x - tol)
+                        || pts.iter().all(|p| p.x > at.x + tol)
+                        || pts.iter().all(|p| p.y < at.y - tol)
+                        || pts.iter().all(|p| p.y > at.y + tol)
+                    {
+                        continue;
+                    }
+                    let nearest = c.nearest(at, 1e-6);
+                    let point = c.eval(nearest.t);
+                    if point.distance(at) <= tol && point.distance(c.p0) > tol && point.distance(c.p3) > tol {
+                        prefer(&mut best, Candidate { at: point, kind: PointOnSpline, target, score: 1. + point.distance(at) / tol });
+                    }
+                }
+            }
+        }
+    });
+    let c = best?;
+    Some(Suggestion { at: c.at, label: c.kind.label(), relation: json!({"kind":c.kind,"target":c.target}), on_point: point_kind(c.kind) })
+}
+
+fn point_kind(kind: Kind) -> bool {
+    matches!(kind, Coincident | Midpoint | PointOnCircle | PointOnEllipse | PointOnSpline)
+}
+
+// The new pick is derived from the actual edit, never from a caller-supplied index.
+fn candidate(doc: &Document, id: NodeId, sub: usize, hint: &Value) -> Option<Rule> {
+    let kind: Kind = serde_json::from_value(hint.get("kind")?.clone()).ok()?;
+    let path = doc.node(id)?.path_data()?.subpaths.get(sub)?;
+    let part = if point_kind(kind) && !path.closed {
+        Part::Anchor(path.anchors.len().checked_sub(1)?)
+    } else if matches!(kind, Horizontal | Vertical | Parallel | Perpendicular | Tangent) {
+        Part::Segment(path.segment_count().checked_sub(1)?)
+    } else {
+        return None;
+    };
+    let mut picks = vec![Pick { node: id, sub, part }];
+    if let Some(target) = serde_json::from_value::<Option<Pick>>(hint.get("target")?.clone()).ok()? {
+        if target == picks[0] || !doc.is_editable(target.node) {
+            return None;
+        }
+        picks.push(target)
+    }
+    let g = features(doc, &picks).ok()?;
+    if !allowed(kind, &g) {
+        return None;
+    }
+    let topology = picks.iter().map(|p| geometry::topology(doc, *p)).collect::<Result<Vec<_>>>().ok()?;
+    let rule = Rule { kind, picks, topology, expression: String::new(), reference: false, fixed: vec![], offset: [0.; 2] };
+    let mut errors = vec![];
+    solve::residual(&rule, &g, 0., &mut errors).ok()?;
+    errors.iter().all(|x| x.abs() < 1e-6).then_some(rule)
+}
+
+// Keep references attached to the same physical features when the Pen
+// continues from the first endpoint or joins a second path.
+fn reverse_part(part: Part, stamp: usize) -> Part {
+    let n = stamp / 2;
+    match part {
+        Part::Anchor(i) if i < n => Part::Anchor(n - 1 - i),
+        Part::Segment(i) if stamp % 2 == 1 && i < n && n >= 2 => Part::Segment((2 * n - 2 - i) % n),
+        Part::Segment(i) if i < n.saturating_sub(1) => Part::Segment(n - 2 - i),
+        _ => part,
+    }
+}
+
+fn remap(doc: &mut Document, mut visit: impl FnMut(&mut Pick, usize) -> Result<()>) -> Result<()> {
+    if !Sketch::present(doc) {
+        return Ok(());
+    }
+    let mut sketch = Sketch::load(doc)?;
+    for r in &mut sketch.rules {
+        for (pick, stamp) in r.picks.iter_mut().zip(&mut r.topology) {
+            visit(pick, *stamp)?;
+            *stamp = geometry::topology(doc, *pick)?;
+        }
+    }
+    solve::apply(doc, &sketch, &sketch.values()?, None, None)?;
+    sketch.save(doc)
+}
+pub(crate) fn reversed(doc: &mut Document, id: NodeId, flip: &[bool]) -> Result<()> {
+    remap(doc, |p, stamp| {
+        if p.node == id && flip.get(p.sub) == Some(&true) {
+            p.part = reverse_part(p.part, stamp)
+        }
+        Ok(())
+    })
+}
+pub(crate) fn joined(doc: &mut Document, (a, sa, ra): (NodeId, usize, bool), (b, sb, rb): (NodeId, usize, bool), offset: usize) -> Result<()> {
+    remap(doc, |p, stamp| {
+        let (turn, shift) = if (p.node, p.sub) == (a, sa) {
+            (ra, 0)
+        } else if (p.node, p.sub) == (b, sb) {
+            (rb, offset)
+        } else {
+            if p.node == b && p.sub > sb {
+                p.sub -= 1;
+            }
+            return Ok(());
+        };
+        let part = if p.part == Part::Object && stamp == 4 { Part::Segment(0) } else { p.part };
+        p.part = match if turn { reverse_part(part, stamp) } else { part } {
+            Part::Anchor(i) => Part::Anchor(i + shift),
+            Part::Segment(i) => Part::Segment(i + shift),
+            _ => return Err(super::err("Release the whole-path relation before joining these paths.")),
+        };
+        p.node = a;
+        p.sub = sa;
+        Ok(())
+    })
+}
+
+/// Called inside the path edit. An append or close preserves all old segment
+/// and anchor indices. Other topology changes keep the normal solver guards.
+pub(crate) fn placed(doc: &mut Document, id: NodeId, sub: usize, hint: Option<&Value>) -> Result<()> {
+    if hint.is_none() && !Sketch::present(doc) {
+        return Ok(());
+    }
+    let mut sketch = Sketch::load(doc)?;
+    let mut changed = false;
+    for rule in &mut sketch.rules {
+        for (p, stamp) in rule.picks.iter_mut().zip(&mut rule.topology) {
+            if p.node != id || p.sub != sub {
+                continue;
+            }
+            let next = geometry::topology(doc, *p)?;
+            if *stamp == next {
+                continue;
+            }
+            if *stamp % 2 == 0 && (next == *stamp + 1 || next == *stamp + 2) {
+                if p.part == Part::Object && *stamp == 4 {
+                    p.part = Part::Segment(0)
+                }
+                if matches!(p.part, Part::Anchor(_) | Part::Segment(_)) {
+                    *stamp = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(rule) = hint.and_then(|h| candidate(doc, id, sub, h))
+        && sketch.rules.len() < 256
+    {
+        sketch.rules.push(rule);
+        changed = true;
+    }
+    if changed {
+        solve::apply(doc, &sketch, &sketch.values()?, None, None)?;
+        sketch.save(doc)?;
+    }
+    Ok(())
+}

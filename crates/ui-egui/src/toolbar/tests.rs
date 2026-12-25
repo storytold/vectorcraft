@@ -62,6 +62,17 @@ fn click(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, at: Pos2, hei
     frame(app, ctx, time + 0.1, vec![], height)
 }
 
+#[test]
+fn parametric_link_on_the_tool_rail_opens_the_panel() {
+    let mut app = app_with(500, 400);
+    let ctx = reader();
+    let nodes = settled(&mut app, &ctx, 0.0, 1200.);
+    let at = bounds(review_8758_button(&app, &ctx, &nodes, "Parametric Relations")).unwrap().center();
+    let _ = click(&mut app, &ctx, 1., at, 1200.);
+    let after = settled(&mut app, &ctx, 1.5, 1200.);
+    assert!(after.iter().any(|n| n.label() == Some("Pick on canvas")), "the rail button opens the picker");
+}
+
 /// One frame of the canvas alone over the view's rect: a fit or zoom a command asked for waits for the canvas (a view
 /// request, canvas-w10 note 3).
 fn canvas_pass(app: &mut VectorcraftApp) {
@@ -1383,6 +1394,11 @@ fn one_column_rail_shows_edit_toolbar_in_a_1000_point_window() {
         .expect("the Tools rail is drawn");
     let edit = bounds(review_8758_button(&app, &ctx, &nodes, "Edit Toolbar")).unwrap();
     let screen_mode = named_rect(&nodes, "Change Screen Mode (F)");
+    let link = bounds(review_8758_button(&app, &ctx, &nodes, "Parametric Relations")).unwrap();
+    assert!(
+        rail.contains_rect(link) && link.width() >= 18. && edit.width() >= 18. && link.bottom() <= edit.top(),
+        "link {link:?}, edit {edit:?}, rail {rail:?}"
+    );
     assert!(rail.contains_rect(edit), "Edit Toolbar shows inside the rail without scrolling: {edit:?} in {rail:?}");
     assert!(screen_mode.bottom() <= edit.top(), "Edit Toolbar stays the last control of the footer");
     assert!(

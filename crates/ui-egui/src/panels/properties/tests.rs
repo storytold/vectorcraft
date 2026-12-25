@@ -47,6 +47,45 @@ fn connect_selected_end_points_follows_join_availability() {
 }
 
 #[test]
+fn parametric_properties_icons_use_relation_names_for_access_and_hover() {
+    use craft::ui::contract::{Role, tooltip::DELAY};
+    let mut app = new_app();
+    let first = app.run("path.create", json!({"d":"M30 50 L200 50"})).unwrap()["id"].clone();
+    let second = app.run("path.create", json!({"d":"M45 130 L220 160"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids":[first]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(310., 1100.)).frame();
+    let names = ["Parallel", "Perpendicular", "Equal", "Collinear", "Horizontal", "Vertical", "Fix", "Distance", "All relations and dimensions"];
+    let mut previous = None;
+    for name in names {
+        let rect = panel.rect_role(name, Role::BUTTON);
+        assert!((rect.width() - rect.height()).abs() < 0.5 && rect.width() >= 24., "{name} needs a full icon target: {rect:?}");
+        assert!(panel.painted(name).is_empty(), "{name} should appear only on hover");
+        if let Some(right) = previous {
+            assert!(rect.left() >= right, "the default panel should fit a single row of icons");
+        }
+        previous = Some(rect.right());
+    }
+    panel.room(egui::vec2(270., 1100.)).frame();
+    panel.frame();
+    let last = panel.rect_role("Distance", Role::BUTTON);
+    let more = panel.rect_role("All relations and dimensions", Role::BUTTON);
+    assert_eq!(last.center().y, more.center().y);
+    assert!(last.right() <= more.left() && more.right() <= 270., "the trailing pair fits: {last:?}, {more:?}");
+    panel.hover("Perpendicular");
+    panel.advance(DELAY);
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.painted("Perpendicular").len(), 1);
+    panel.app().run("select.set", json!({"ids":[first,second]})).unwrap();
+    panel.frame();
+    panel.frame();
+    panel.click_role("Parallel", Role::BUTTON);
+    let data = panel.app().run("parametric.inspect", json!({})).unwrap();
+    assert_eq!(data["sketch"]["rules"][0]["kind"], "parallel");
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
