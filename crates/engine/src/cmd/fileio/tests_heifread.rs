@@ -34,10 +34,24 @@ fn centers(side: u32) -> [(u32, u32); 4] {
     [(a, a), (b, a), (a, b), (b, b)]
 }
 
+/// The numbers of the image `bytes` is stored as, without its profile.
 #[cfg(feature = "heif")]
 fn decoded(bytes: &[u8]) -> image::RgbaImage {
     let raster = load::raster_image(bytes).unwrap();
     image::load_from_memory(&raster.blob.bytes).unwrap().to_rgba8()
+}
+
+/// The image `bytes` is stored as, with the profile it carries.
+#[cfg(feature = "heif")]
+fn stored(bytes: &[u8]) -> craft_image_codecs::Image {
+    craft_image_codecs::decode(&load::raster_image(bytes).unwrap().blob.bytes).unwrap()
+}
+
+/// The colors the image `bytes` is stored as shows, in sRGB.
+#[cfg(feature = "heif")]
+fn shown(bytes: &[u8]) -> image::RgbaImage {
+    let img = stored(bytes);
+    image::RgbaImage::from_raw(img.width(), img.height(), vectorcraft_doc::source_icc::shown_rgba8(&img)).unwrap()
 }
 
 #[cfg(feature = "heif")]
@@ -221,13 +235,14 @@ fn exif_resolution_sizes_the_image_and_72_ppi_without_it() {
 
 #[cfg(feature = "heif")]
 #[test]
-fn display_p3_images_are_converted_to_srgb() {
+fn display_p3_images_are_shown_in_srgb() {
     use vectorcraft_color::cms::{DISPLAY_P3, Intent, icc::builtin_rgb};
     let p3 = builtin_rgb(DISPLAY_P3).unwrap();
     let plain = decoded(TONES);
+    assert_eq!(stored(TONES_P3_NCLX).icc, None, "converted pixels carry no profile");
     // The ICC-only file's samples are full-range BT.601, which only its HEVC stream says.
     for (what, bytes) in [("nclx", TONES_P3_NCLX), ("ICC", TONES_P3_ICC), ("ICC only", TONES_P3_ICC_ONLY)] {
-        let converted = decoded(bytes);
+        let converted = shown(bytes);
         for (x, y) in centers(32) {
             let [r, g, b, a] = plain.get_pixel(x, y).0;
             let rgb = p3.to_srgb_into(&[r, g, b].map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
@@ -238,6 +253,91 @@ fn display_p3_images_are_converted_to_srgb() {
     }
     // The orange quadrant changes, so the conversion ran.
     assert!(!close(decoded(TONES_P3_NCLX).get_pixel(8, 8).0, plain.get_pixel(8, 8).0, 4));
+}
+
+/// The profile in `file`'s ICC color box.
+#[cfg(feature = "heif")]
+fn embedded_icc(file: &[u8]) -> &[u8] {
+    let at = file.windows(8).position(|w| w == b"colrprof").unwrap();
+    let size = u32::from_be_bytes(file[at - 4..at].try_into().unwrap()) as usize;
+    &file[at + 8..at - 4 + size]
+}
+
+/// `file` with ICC profile `icc` in place of what its first color box says.
+#[cfg(feature = "heif")]
+fn with_icc(file: &[u8], icc: &[u8]) -> Vec<u8> {
+    let mut out = file.to_vec();
+    let start = |bytes: &[u8], name: &[u8; 4]| bytes.windows(4).position(|w| w == name).unwrap() - 4;
+    let size = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let at = start(&out, b"colr");
+    let old = size(&out, at);
+    let new = 12 + u32::try_from(icc.len()).unwrap();
+    let data = [&new.to_be_bytes()[..], b"colrprof", icc].concat();
+    out.splice(at..at + old as usize, data);
+    // The boxes around it grow by as much, and the items' offsets move with them.
+    for name in [b"ipco", b"iprp", b"meta"] {
+        let at = start(&out, name);
+        let grown = size(&out, at) + new - old;
+        out[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    let iloc = start(&out, b"iloc") + 8;
+    assert_eq!(&out[iloc..iloc + 6], &[0, 0, 0, 0, 0x44, 0x40], "iloc version 0 with 4-byte fields");
+    let items = u16::from_be_bytes([out[iloc + 6], out[iloc + 7]]);
+    let mut at = iloc + 8;
+    for _ in 0..items {
+        at += 4;
+        let offset = size(&out, at) + new - old;
+        out[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+        at += 4;
+        at += 2 + 8 * usize::from(u16::from_be_bytes([out[at], out[at + 1]]));
+    }
+    out
+}
+
+/// An embedded RGB profile is stored with the file's own numbers, which are the ones the file with
+/// no such profile gives.
+#[cfg(feature = "heif")]
+#[test]
+fn an_embedded_rgb_profile_is_stored_with_the_files_numbers() {
+    use vectorcraft_color::cms::{WIDE_GAMUT_RGB, icc_bytes};
+    for (what, file) in [("ICC", TONES_P3_ICC), ("ICC only", TONES_P3_ICC_ONLY)] {
+        assert_eq!(stored(file).icc.as_deref(), Some(embedded_icc(file)), "{what}");
+    }
+    let wide = icc_bytes(WIDE_GAMUT_RGB).unwrap();
+    for (what, file) in [("quadrants", QUADRANTS), ("tones", TONES), ("alpha", ALPHA)] {
+        let tagged = with_icc(file, &wide);
+        assert_eq!(stored(&tagged).icc.as_deref(), Some(&wide[..]), "{what}");
+        let (numbers, plain) = (decoded(&tagged), decoded(file));
+        for (x, y) in centers(32) {
+            let (got, want) = (numbers.get_pixel(x, y).0, plain.get_pixel(x, y).0);
+            assert!(close(got, want, 4), "{what} at ({x}, {y}): {got:?} != {want:?}");
+        }
+    }
+    // The orange quadrant shows as another color than its numbers name in sRGB.
+    let tones = with_icc(TONES, &wide);
+    let (got, numbers) = (shown(&tones).get_pixel(8, 8).0, decoded(&tones).get_pixel(8, 8).0);
+    assert!(!close(got, numbers, 4), "{got:?} and {numbers:?}");
+    // The alpha image is beside the profile: the left half opaque, the right half transparent.
+    let alpha = decoded(&with_icc(ALPHA, &wide));
+    assert!(alpha.get_pixel(8, 8).0[3] >= 247 && alpha.get_pixel(24, 8).0[3] <= 8, "{:?} {:?}", alpha.get_pixel(8, 8), alpha.get_pixel(24, 8));
+}
+
+/// A profile of another color space, or one past the color engine's 10 MiB, is left out, and the
+/// numbers are read as sRGB.
+#[cfg(feature = "heif")]
+#[test]
+fn a_profile_that_is_not_rgb_or_is_too_large_is_not_stored() {
+    let mut large = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    large.resize((10 << 20) + 4, 0);
+    large[..4].copy_from_slice(&((10u32 << 20) + 4).to_be_bytes());
+    let file = with_icc(QUADRANTS, &large);
+    assert_eq!(stored(&file).icc, None);
+    assert_quadrants(&decoded(&file), 32, "a profile past the limit");
+    let gray = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GRAY).unwrap();
+    let file = with_icc(QUADRANTS, &gray);
+    assert_eq!(stored(&file).icc, None);
+    assert_quadrants(&decoded(&file), 32, "a gray profile");
+    assert_eq!(stored(QUADRANTS).icc, None, "no ICC profile");
 }
 
 #[cfg(feature = "heif")]
@@ -344,7 +444,7 @@ fn damaged_unsupported_and_oversized_files_are_refused() {
     assert_eq!(&small[at..at + 8], b"\0\0\0\x40\0\0\0\x40");
     small[at..at + 4].copy_from_slice(&32u32.to_be_bytes());
     small[at + 4..at + 8].copy_from_slice(&32u32.to_be_bytes());
-    let refused = super::heifread::decode(&small, 64 * 64 * 17 - 1).map(|img| img.dimensions());
+    let refused = super::heifread::decode(&small, 64 * 64 * 17 - 1).map(|(img, _)| img.dimensions());
     assert!(refused.as_ref().is_err_and(|e| e.contains("too large to draw")), "{refused:?}");
     // A 128 × 128 grid of four 64 × 64 tiles adds its composed frame, 128 × 128 × 6.
     let grid = 128 * 128 * (8 + 6) + 4 * 64 * 64 * 9;

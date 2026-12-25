@@ -710,6 +710,39 @@ fn window_panels_peek_rejects_what_it_cannot_show_and_changes_nothing() {
     h.app.ui.screen_mode = 0;
 }
 
+/// In full screen Shift+Tab shows the docked panels on both sides of the canvas and leaves the Tools panel hidden, with
+/// its place kept. The Tools panel shows while its window edge is revealed, and Tab shows everything.
+#[test]
+fn shift_tab_in_full_screen_shows_the_panels_without_the_tools_panel() {
+    const TOOLS: &str = crate::toolbar::TOOLS;
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": "layers", "column": true, "side": "Start"})).unwrap();
+    h.app.run("view.screenMode", json!({"mode": 2})).unwrap();
+    h.frames(3);
+    let layout = h.layout();
+    let canvas = h.canvas();
+    let shown = |h: &Harness| ["layers", "properties", TOOLS].map(|panel| (column_rect(&h.app, panel).is_some(), panel_body_shown(&h.app, panel)));
+    let toggle = |h: &mut Harness, toggle: ChromeToggle| {
+        request_chrome_toggle(&h.ctx, ViewportId::ROOT, toggle);
+        h.frames(3);
+    };
+    assert_eq!(shown(&h), [(false, false); 3], "full screen shows the canvas alone");
+
+    toggle(&mut h, ChromeToggle::PanelsKeepTools);
+    assert_eq!(shown(&h), [(true, true), (true, true), (false, false)], "the panels show and the Tools panel does not");
+    assert_eq!(h.canvas(), canvas, "the panels lie over the canvas");
+    assert_eq!(h.layout(), layout, "the Tools panel keeps its place");
+    toggle(&mut h, ChromeToggle::Reveal(Some(craft::ui::runtime::env::RevealEdge::Start)));
+    assert_eq!(shown(&h), [(true, true); 3], "the revealed edge shows its Tools panel too");
+    toggle(&mut h, ChromeToggle::Reveal(None));
+    assert_eq!(shown(&h), [(true, true), (true, true), (false, false)], "the Tools panel hides again");
+    toggle(&mut h, ChromeToggle::PanelsKeepTools);
+    assert_eq!(shown(&h), [(false, false); 3], "the second Shift+Tab hides the panels");
+
+    toggle(&mut h, ChromeToggle::Panels);
+    assert_eq!(shown(&h), [(true, true); 3], "Tab shows the Tools panel with the others");
+}
+
 #[test]
 fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     let layout = default_workspace(&[]).layout().clone();

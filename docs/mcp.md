@@ -1281,7 +1281,7 @@ the suite) keep the agent to the folders you give it:
   pattern, graph design and brush, used or not. A stored brush entry that does not read as a brush is refused
   too, since its links cannot be checked. A file that also holds the art of placed documents is refused when a
   linked image in that art, in the art of their brushes, symbols and patterns included, is outside the read
-  roots: a `.ai` or `.ait` file unless `editingData` is `false` or `aiVersion` is 14, an EPS file with
+  roots: a `.ai` or `.ait` file unless `editingData` is `false` or `aiVersion` is 14, 15 or 16, an EPS file with
   `editableEps`, a PDF with Preserve Editing whose art reaches past the artboards, and a native file or template
   in a `version` before 4. Files that carry no native document are written as before, and the
   document keeps every link and data set.
@@ -2872,7 +2872,7 @@ Saving beyond `save_file` goes through `run_command`: `file.saveAs {path?, forma
 on the new file and format; for `format: "ait"`, or a `.ait` path without `format`, it fails with an error that names
 `file.saveAsTemplate`), `file.saveCopy` (the document keeps its path, title and modified state),
 `file.saveAsTemplate {path?, format?}` (it writes a `.vctemplate`, or, for `format: "ait"` or a `.ait` path, a
-PDF-compatible `.ait` written as a `.ai` file is, and with `aiVersion: "7"` or `"14"` it fails with an error; both open untitled;
+PDF-compatible `.ait` written as a `.ai` file is, and with `aiVersion: "7"`, `"14"`, `"15"` or `"16"` it fails with an error; both open untitled;
 a path whose extension names another format has
 it replaced by the template's extension, and any other path that does not end in that extension has it added, so
 `card.png` is saved as `card.vctemplate` and `card` as `card.vctemplate`; the suggested name and the Templates folder
@@ -3100,7 +3100,7 @@ A PDF of that page, from either command, carries no Preserve Editing data; when 
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
 apps (`editingData`), and always comes back with the warning `Preserve editing was left out: an .ai file of the art's
-bounds would replace the document's artboards when reopened`; with `pdfCompatible: false` or `aiVersion: "14"` it is refused, whatever
+bounds would replace the document's artboards when reopened`; with `pdfCompatible: false` or `aiVersion: "14"`, `"15"` or `"16"` it is refused, whatever
 `editingData` says. A legacy version 7 `.ai` (`aiVersion: "7"`) of the art's bounds is written as before.
 Export As PDF continues in the Save PDF dialog with Use Artboards on or off; with it off, the dialog has no
 Artboards section and the page is the bounds of the visible art. `document.exportSelection` run in the app with no
@@ -3428,7 +3428,7 @@ an EPS as its page, a `.ai` file from its PDF content (a `.ai` saved without PDF
 ```
 
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
-swatches, brushes, symbols, variables and data sets, and the text values of data sets) are read as Windows-1252 unless
+swatches, brushes, symbols, variables and data sets, and the text values and graph labels of data sets) are read as Windows-1252 unless
 `document.open` or `file.place` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
 unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest.
 `vectorcraft-cli convert --legacy-name-encoding ENC` passes it on.
@@ -3635,12 +3635,13 @@ The restored document opens on the artboard its editing copy names as active. A 
 no editing copy and opens on the first artboard.
 `document.export` / `serialize` to `.ai` (and the CLI's `run --export x.ai` and `convert in.svg out.ai`) write the same file
 without giving the document a path. An export and `serialize` take these options beside the format
-(`{format: "ai", aiVersion: "14"}`), and a save also takes them in `options`. `aiVersion: "14"` writes that file with its
-editing copy in the older form of version 14, for apps that don't read the newer one. Type, layers, groups, live blends,
-symbols and Calligraphic and Scatter brushes stay as they are in the newer form. Artboard names of your own are left out, linked images
-are embedded (one that can't be decoded or has more than 33,554,432 pixels is written as its outline filled mid gray),
-strokes with a gradient or a width profile are written as filled outlines, strokes with an Art brush as the brush's art,
-and gradient meshes with see-through points as their drawn look, each with a warning. It is refused with
+(`{format: "ai", aiVersion: "14"}`), and a save also takes them in `options`. `aiVersion: "16"`, `"15"` or `"14"` writes that file with its
+editing copy in the older form of that version, for apps that don't read the newer one. Type, layers, groups, live blends,
+symbols and Calligraphic and Scatter brushes stay as they are in the newer form. Linked images
+are embedded (one that can't be decoded or has more than 33,554,432 pixels is written as its outline filled mid gray).
+In `"15"` and `"14"`, strokes with a gradient are written as filled outlines. In `"14"`, artboard names of your own are
+left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art,
+and gradient meshes with see-through points as their drawn look. Each of these gives a warning. An older version is refused with
 `editingData: false`, for a `.ait` file, and for more than 100 artboards or artboards that don't fit together in
 16,381 pt by 16,381 pt. An export and `serialize` also refuse a choice that leaves artboards out; a save writes
 every artboard. VectorCraft opens the document it carries, which is unchanged.
@@ -3677,7 +3678,7 @@ characters)". An image that can't be decoded is left out of
 the file and does not show in art that is flattened or whose raster effects are expanded; `warnings` carries "an image
 couldn't be decoded and is missing from the picture" once for all such images. From the CLI: `vectorcraft-cli convert in.svg
 out.ai --ai-version 7 [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit] [--outline-text]
-[--range R]`, or `--ai-version 14`. `document.export`, `serialize`, `exportSelection` and `exportForScreens` refuse a `.ait` path or
+[--range R]`, or `--ai-version 14`, `15` or `16`. `document.export`, `serialize`, `exportSelection` and `exportForScreens` refuse a `.ait` path or
 `format: "ait"` with an error that names `file.saveAsTemplate`, which writes it. The CLI's `run --export x.ait` and
 `convert in.svg out.ait` write it as `file.saveAsTemplate` does, with every artboard; `convert` refuses `--artboard`
 and `--range` for a `.ait`.
@@ -4073,16 +4074,19 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
   `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
   file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
-  of a shape that comes in as a path, and the images stored without the profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
-  it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
+  of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
+  or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
+  image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
+  are converted to sRGB through it and the image is stored without a profile. A gray or CMYK JPEG 2000 file is converted
+  to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
   colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
   description names the Display P3 primaries with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
   can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
   numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
   is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
   A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
-  the SDR range. The policies leave all of these as they are, and also the images inside a vector file or a Word
-  document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
+  the SDR range. The policies leave all the images stored without a profile as they are, and also the images inside a
+  vector file or a Word document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. A linked image
   keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
   in force, also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
@@ -4631,6 +4635,17 @@ the data; any other value is refused with `` `axisMin` must be a number or null,
 lists of numbers and nulls; `graph.setData` also refuses a `transpose` or `switchXY` that is not true or false, and
 `graph.create` a `type` that is not a string or a `width` or `height` that is not a number. A null is read as a key
 left out.
+
+What a graph draws in its default colors (series, axis lines, tick marks, rings, labels, the outlines of Filled Lines
+bands, drop shadows and the white lines and labels of pies and stacked series) follows the document's color mode when
+the graph is drawn: RGB black, grays and white in an RGB document, and black ink alone, with no cyan, magenta or yellow,
+in a CMYK one. The grays are VectorCraft's own. `file.documentColorMode` converts a graph's colors like other art, and
+with `convert: false` it leaves them as they are. Either way the graph takes the defaults of the new mode when it is next
+drawn again, for example by `graph.setData`. A graph from a document of the other mode does the same after a paste or a
+placement, also inside a symbol. Labels that keep a size and lines and series that keep a weight keep a color with it. A
+kept color equal to the default that its part has in either mode counts as that default, whether it came with the graph
+or a command set it, and becomes the default of the document's mode. The exception is a fill set on legend labels, which
+stays the labels' own also when it is black. Other colors the graph keeps stay, converted unless `convert` is false.
 
 The transform, Align, Object Properties and Live Shape Properties commands refuse a string, a number or another value
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
@@ -5764,7 +5779,8 @@ through `$`:
   without options the name supplied by the script picks the format before symbolic links are resolved, and a name
   without a recognized extension uses the document's current format. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
   `exportFile` as `PNG24`, `JPEG` or `SVG` use the defaults a new options object of that class holds. `saveAs` maps `compressed`, `pdfCompatible`, `embedICCProfile` and
-  `compatibility` (`ILLUSTRATOR14` as `aiVersion: "14"`, `ILLUSTRATOR17` and `ILLUSTRATOR19` as `"pdf"`),
+  `compatibility` (`Compatibility.ILLUSTRATOR14`, `Compatibility.ILLUSTRATOR15` and `Compatibility.ILLUSTRATOR16` as `aiVersion: "14"`, `"15"` and `"16"`,
+  `Compatibility.ILLUSTRATOR17` and `Compatibility.ILLUSTRATOR19` as `"pdf"`),
   `saveMultipleArtboards` and `artboardRange` of `.ai`;
   `cmykPostScript`, `includeDocumentThumbnails`, `postScript`, `preview`, `overprint`, `compatibility`,
   `saveMultipleArtboards` and `artboardRange` of EPS; and `pDFPreset`, `compatibility` (`ACROBAT4` to
@@ -7065,7 +7081,8 @@ gives the default button's answer. Escape gives Cancel for a prompt, No for a co
 dialog also has Stop, which ends the run as `script.stop` does and puts back every document. A dialog can open only
 from the script's own code: called inside a callback of a built-in function such as `Array.prototype.forEach`, a
 getter, a `toString` conversion or a file `$.evalFile` runs, it throws an `Error`. The code of an `#include` file
-is part of the script's own code, and its dialogs open as the script's do. Quitting while a dialog waits asks whether to stop the
+is part of the script's own code, and its dialogs open as the script's do. So are the handlers and listeners of a
+ScriptUI window or control, unless one of those callbacks or a palette's `update()` started them. Quitting while a dialog waits asks whether to stop the
 script, and Cancel shows the dialog again with the text typed so far. In the app, `ui.dialog.confirm` answers the
 open dialog (kind `scriptDialog`) with its `answer` field (`ok`, `yes`, `no`, `cancel` or `stop`), or with the
 default button's answer when `answer` is left out. A prompt's `value` longer than 16 KiB is an error, and the
@@ -7155,8 +7172,8 @@ controls. `vc.api.has("scriptui")` is true. A script builds a modal dialog and s
   getter changes the list or container while `remove(text)` looks for a match, `remove` throws an `Error` and
   removes nothing. The dialog has `defaultElement`, `cancelElement`, `close([result])`, `hide()` and `update()`.
   `center()`, `layout.layout()` and `layout.resize()` do nothing.
-- `update()` on the showing dialog, or on a group or panel in it, runs without an error and does nothing more: a handler
-  runs to its end before the app draws again, so the dialog shows the handler's changes when the handler
+- `update()` on the showing dialog, or on a group or panel in it, runs without an error and does nothing more: the
+  dialog shows a handler's changes when the handler
   returns, and a progress bar that a handler moves shows only its last value. On a window that is not showing
   it throws an `Error`, and on a control that is not a container it throws a `TypeError`. It does not take the
   person's clicks or changes: the dialog takes them once the running handler returns, so a loop that waits for
@@ -7196,9 +7213,11 @@ capture do not keep it from closing (VectorCraft's own rule). `onClose` runs bef
 returning `false` keeps it open. The default button is `defaultElement`, else a button named or titled OK, and the
 cancel button is `cancelElement`, else a button named or titled Cancel, in any case; a button found by its name or
 title counts only while it is enabled and visible. A `show()` inside a handler while a dialog is showing, or of a
-dialog that is showing, throws an `Error`. In the app, a `show()` inside a callback of a built-in function, a handler
-that `notify` runs included, also throws an `Error`, and so do `alert`, `confirm`, `prompt` and the file dialogs called
-from a handler; in a run with nobody to ask, such a `show()` takes a `window` answer, and `alert`, `confirm` and
+dialog that is showing, throws an `Error`. A handler can call `alert`, `confirm`, `prompt`, `app.showColorPicker` and
+the file dialogs: in the app each opens over the dialog, which takes no event until the handler has returned
+(https://web.archive.org/web/20140717092236/http://wwwimages.adobe.com/content/dam/Adobe/en/devnet/scripting/pdfs/javascript_tools_guide.pdf,
+pages 74 and 75). In the app, a `show()` inside a callback of a built-in function such as `forEach` throws an `Error`;
+in a run with nobody to ask, it takes a `window` answer, and `alert`, `confirm` and
 `prompt` in a handler take their answers from `answers`. A shown dialog can be shown again after it closes.
 
 `show()` checks the dialog: at most 512 controls, nested at most 16 deep, 1,024 list items in all and 16 KiB of
@@ -7261,9 +7280,21 @@ The dialog and each control have a `graphics` object
 
 In the app, the dialog (kind `scriptWindow`) draws the controls where they were laid out and has a Stop button,
 which ends the run as `script.stop` does. It stays open while one of its handlers runs and closes when `show()`
-returns. Enter outside a field clicks the default button, also with the keyboard focus on a slider or another
-control that Enter does not click. Escape clicks the
-cancel button, or closes the dialog when it has none. Quitting while it waits, or while one of its handlers runs,
+returns. What the person does while a handler runs waits for the handler to return, and the controls show the new
+values meanwhile. Clicks on the same button with no other event between them wait as one click, such changes of the
+same control wait as the last one, and Escape and the close box used again right after each other wait as one. A
+click that waits gives the script the text typed in the fields before it; a text typed after it stays in its field.
+A typed text that the field gives while a handler runs or an event waits is given even when it is the text the field
+already shows, since a handler may change the field first. When no handler runs and no event waits by then, such a text
+is dropped without an `onChange`. A palette's fields do the same while a run of its engine goes on or an event waits for
+a palette of that engine.
+When a handler before that click has disabled or hidden a field, or made it read-only, the field keeps the text typed
+in it, and the click's handler reads the value the field had before that typing. The next waiting click or close that
+finds the field taking text again gives the script the kept text first. A text the person gave the same field after
+that click takes the kept text's place once its turn comes. A waiting click on a button that a handler has disabled or
+hidden since is dropped, with the error in the status bar, and each kept text stays in its field.
+Enter outside a field clicks the default button, also with the keyboard focus on a slider or another control that
+Enter does not click. Escape clicks the cancel button, or closes the dialog when it has none. Quitting while it waits, or while one of its handlers runs,
 asks whether to stop the script, and Cancel shows it again with the events it has not given the script yet. When a
 handler takes the run past the growth limit, the question to continue opens over the dialog, and Continue shows the
 dialog again with those events and the text typed in its fields. An event that waits for the script goes to the control
@@ -7297,12 +7328,17 @@ the same controls, handlers and limits:
 - A palette needs a named engine, which keeps its controls and handlers after the run. In a script without a
   `#targetengine` or `#engine` line, or whose line names `main`, `new Window("palette")` throws an `Error` that says to
   add a `#targetengine` line (see [Script engines](#script-engines)).
-- `show()` runs `onShow` and returns `undefined` at once. `hide()` hides the palette, and `show()` shows it again.
+- `show()` runs `onShow` and returns `undefined` when `onShow` returns, which waits for any dialog `onShow` opens. It
+  does not wait for the person to use the palette. `hide()` hides the palette, and `show()` shows it again.
   While a palette is hidden, `script.palettes` lists its controls as they were when it was hidden; `show()` gives
   the controls as they are then. `close()` runs `onClose` and closes the palette unless `onClose` returns `false`; the close box does the same.
   A palette also closes when `script.engine.drop` drops its engine, when its engine ends with an internal error,
   and when the session ends. The palette shows its controls as `show()`, `add()`, each event's handlers and each
-  run of its engine leave them; a run that a limit or `script.stop` ended can leave it showing them as they were.
+  run of its engine leave them, also a run that `script.stop` ended. A run that a limit ended can leave it showing
+  them as they were, and so can a stopped run whose getters on the controls throw or take more than 5,000,000
+  instructions (VectorCraft's own limit); the report does not name that error. After a run that failed or was stopped,
+  those getters may read files but write none, and make no folder: `Folder.temp` and `Folder.userData` are `null` in
+  them when the folder has not been made yet.
   `update()` on the palette, or on a group or panel in it, first runs the handlers of the clicks, changes and
   closes that wait for the palettes of the run's engine, oldest first, so a Cancel button's `onClick` can stop
   a loop that calls `update()` (https://extendscript.docsforadobe.dev/user-interface-tools/window-object/).
@@ -7312,10 +7348,10 @@ the same controls, handlers and limits:
   hands it to the engine under different automation roots. Each deferred event runs in its recorded scope within
   the scope in force when its run starts. Each one is checked against the palette as the script and the
   handlers before it left it, as an event's own run would be, so a click on a control that an earlier handler
-  disabled, hid or removed runs no handler. In the app, an `update()` in the script's own code then
-  pauses the run so the app draws the palette as it is, at most once every 16 ms of the run's time
+  disabled, hid or removed runs no handler. In the app, an `update()` in the script's own code, the handler of an
+  event that has a run of its own included, then pauses the run so the app draws the palette as it is, at most once every 16 ms of the run's time
   (VectorCraft's own interval); an `update()` within the same 16 ms does not pause the run, and the app draws
-  its changes at the next pause or when the run ends. An `update()` in a handler, in a callback of a built-in
+  its changes at the next pause or when the run ends. An `update()` in a handler that another `update()` runs, in a callback of a built-in
   function such as `forEach`, in a getter or in a conversion does not pause the run, since the run cannot
   pause there, and on the web `update()` does not pause the run; the app draws those changes when the run ends.
   On a palette that `hide()` hid, or that is not shown, it throws an `Error`; setting the palette's `visible`
@@ -7349,8 +7385,11 @@ the same controls, handlers and limits:
   plain value. A text typed in a palette's field that is longer than 16 KiB stays in the field with the error in the status bar, and the click or close
   given with it is dropped: correct the text, then click or close again. An error in a handler that ends its run fails that run like any failed run, puts the
   documents back, and leaves the palette open. A handler that a palette's `update()` runs throws its error from
-  that `update()` call: when the script catches it, the run goes on and keeps the handler's changes. In the app, `alert`, `confirm`, `prompt` and a dialog's `show()` throw inside a
-  handler; with nobody to ask, a handler's run has no `answers` and ends at the first of them.
+  that `update()` call: when the script catches it, the run goes on and keeps the handler's changes. In the app, a handler can open
+  `alert`, `confirm`, `prompt`, `app.showColorPicker`, a file dialog and a dialog's `show()`: its run waits for the
+  answer, and the events given to a palette meanwhile, a close included, wait until that run ends. The Stop button of
+  a dialog that has one, and `script.stop`, end the run and put its documents back. A handler that a palette's `update()` runs cannot wait, and those
+  calls throw an `Error` there. With nobody to ask, a handler's run has no `answers` and ends at the first dialog.
 - A session keeps at most 16 palettes, shown or hidden, past which `show()` throws a `RangeError`, and at most 64
   waiting events, past which an event is refused. Hiding or closing a palette drops its waiting events. These
   limits are VectorCraft's own.
@@ -7514,9 +7553,10 @@ VectorCraft writes files by these rules of its own:
   Always Allow This Script keeps the grant in `Script Grants.json` next to the settings for that script file with
   that text with the files it includes, by its SHA-256, so a changed or moved script, or a changed included file,
   asks again. It is offered only for a script run from a file. The grant also keeps the SHA-256 of each source the
-  run evaluated up to its end (a file `$.evalFile` ran, a string given to `eval` or `Function`, at most 256). A later
+  run evaluated up to its end (a file `$.evalFile` ran, a string given to `eval` or `Function`, at most 256), without
+  what a palette's getters evaluate after a stop. A later
   run loses the grant before it evaluates a source the grant does not list, and from the start when its
-  `#targetengine` engine holds code the grant does not list, such as another script's. A file opened under a
+  `#targetengine` engine holds code the grant does not list, such as another script's or a getter's after a stop. A file opened under a
   grant the run loses gives `Script file access denied` when it is read or `seek` is called after that. A kept grant stays on the
   real path that was allowed: when that path now leads elsewhere, through a link put in its place or in a folder
   above it, the grant is not used.
@@ -10204,10 +10244,12 @@ already walks Image Trace. Short agent entry points:
   does not return this ink-count warning, even with gradients on when no gradients are found.
   Within the canvas profile display dimension limit, unreadable CMYK alpha samples stop the trace.
   If other CMYK inks cannot be read, the trace uses the decoded RGB
-  and returns a warning that its colors may differ from the canvas. A library palette matches the swatches' RGB
-  whenever tracing uses decoded RGB. When tracing through a profile, it matches each swatch by the color it shows
-  as through the profile the image is shown with. The paths keep the
-  swatch's own paint. Ignore Color samples the same colors the CMYK trace uses and rejects fully transparent pixels.
+  and returns a warning that its colors may differ from the canvas. A gray or RGB image that embeds an ICC profile
+  is traced in the colors it shows on the canvas, converted from that profile; an RGB document keeps the numbers of
+  an image in its own RGB profile, and a library palette matches those with each swatch's numbers in that profile.
+  A library palette matches the swatches' RGB whenever tracing uses other decoded RGB. When tracing through a profile,
+  it matches each swatch by the color it shows as through the profile the image is shown with. The paths keep the
+  swatch's own paint. Ignore Color samples the same colors the trace uses and rejects fully transparent pixels.
   CMYK raster conversion preserves source alpha through fitting and excludes fully transparent pixels from source-ink
   matching. The canvas preserves the same alpha in display colors and ink planes, including reduced images.
   The Eyedropper continues to sample stored ink amounts; Image Trace samples straight inks when alpha is associated.
@@ -12194,10 +12236,13 @@ object `id` over the bytes `start`..`end` (one of them alone is a caret; without
 type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
 length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
 caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
-boundary of two frames it is the one the text was put into. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
+boundary of two frames it is the one the text was put into. Text put in at a caret in one frame while the Type tool edits another
+frame of the same threaded text moves the tool's caret with the characters around it, up to the end of the frame it edits. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
 Type tool's place as `selectedText` (`{id, start, end, clear?}`), which a replay reads and a recorded action leaves out.
 Each is one undo step. Any other `place` is an error. In the panel these are Place Copy, Place Without Styles and Place Inline (enabled while the Type tool
-edits type) in the item's context menu; a double click, or a drop on the canvas, places a copy. The name, the point type
+edits type) in the item's context menu; a double click places a copy. A drop on type the Type tool can edit puts the text
+into it at the character under the pointer, with `id` and `start`, and a drop elsewhere on the canvas places a copy. The canvas
+context menu of selected type has Add to Library, which runs `library.add {kind: "text"}`. The name, the point type
 made of selected characters, the threaded text and the default attributes are VectorCraft's own rules. A version of
 VectorCraft without text items shows a library's other items, and the file loses the text items when that version saves it.
 
@@ -13375,7 +13420,8 @@ and `layerRows`, the rows highlighted in the panel.
   recorded. When the isolated Live Paint group was drawn in another isolated Live Paint group, leaving both does this
   for each group, innermost first, one undo step each, so the inner group joins the outer one. Face and Edge are the names of a Live Paint group's faces and edges: `layer.setProps` and
   `object.setProps` return an error when they would give either name to another path directly in the group, and a
-  path pasted directly into the group under either name loses its name.
+  path pasted directly into the group under either name loses its name. A Live Paint group given another name, or
+  none, stays a Live Paint group.
 - **Dialogs and panel state** (control channel and the app's MCP): `ui.layerOptions {ids?}` and `ui.newLayer
   {sublayer?}` open Layer Options (dialog `ui.layerOptions`: name, color, template, locked, visible, printable, preview,
   dimImages, dimPercent; for existing rows, unchanged approval adds no undo step; an edit is one undo step.
@@ -16563,7 +16609,9 @@ straight open path does, the image is empty and later shadows, glows, blurs and 
 filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
 room on every side for the effects before it, also after a Create Clipping Mask cut the paint. An object's own
 effects are measured around what it paints, without its unpainted members, its fills and strokes at 0% opacity and
-the art outside its clipping path, and its editing box is added to that. A later Transform effect that moves the
+the art outside its clipping path, and its editing box is added to that. When a 3D effect draws a group, layer or
+Intertwine group as solids, its raster effects are measured around the solids, listed before or after the 3D effect,
+and the raster effects of its members, which the solids do not draw, are left out. A later Transform effect that moves the
 image also moves that outline. Each Transform copy is measured with the effects it carries. A clipping group or
 layer clips the effects of its own fills and strokes as well as those of its members. Objects at 0% opacity retain
 their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
@@ -19664,8 +19712,10 @@ password?, editingData?}` (the page's objects; with `editingData: true` the data
 object of its editing data comes in as `document.open` reads it, each layer's objects in stacking order and a hidden
 layer's objects hidden, or the page's objects when `document.open` would not use that copy; a `.ai` saved without PDF
 compatibility comes in from its editing data the same way with or without `editingData`), `clipboard.importEps
-{dataBase64}` (an EPS or other PostScript picture's objects, as `document.open` reads one, a hidden layer's objects
-hidden), `clipboard.importImage {dataBase64, mime?}` (an embedded image at 100% of its physical size) or
+{dataBase64}` (the objects of an EPS or other PostScript picture, or of a legacy `.ai` program, as `document.open`
+reads one, a hidden layer's objects hidden, without paths of one point that paint nothing; the reply has
+`preview: true` when only the file's preview picture could be read), `clipboard.importFreeHand {dataBase64}` (the objects of a FreeHand drawing: FreeHand clipboard data or a file),
+`clipboard.importImage {dataBase64, mime?}` (an embedded image at 100% of its physical size) or
 `clipboard.importText {text, table?}` (point text in the default type style; cells copied from a spreadsheet,
 tab-separated rows with the same number of cells, become a group `Table` of point type per cell over 0.5 pt
 `Gridlines`, unless `table: false`), each centred on `center`
@@ -19677,14 +19727,28 @@ older. An import in a script counts from when the script ends. `edit.paste` whil
 takes the import's text, or nothing when it is not all type; the paste keys there, and in text fields, paste the system
 clipboard's text. The desktop app also loads what other apps copied itself: Copy and
 Cut publish the formats to the system clipboard, and a Paste outside text editing first reads what another app
-copied (SVG, then PDF, EPS, EMF, text, then a bitmap; SVG markup in text counts as SVG; text that
-`clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, and one
+copied (FreeHand clipboard data, then SVG, PDF, EPS, EMF, legacy `.ai` paths, text, then a bitmap; SVG markup in text
+counts as SVG; text that
+`clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, unless
+FreeHand clipboard data is there too, and one
 row of cells leaves the picture; when the text is such a table and another app may have copied between the reads of the
 picture and the text, Paste reads both again and takes the table only when a PDF, EPS or EMF is still beside the same
 text). Otherwise Paste keeps the picture it read first, except after a copy that can't be decoded. Then Paste asks for the
-formats again and a worker reads the picture last: when the text was such a table, an SVG from a later copy pastes, and a
+formats again and a worker reads the picture last: when the text was such a table, an SVG, FreeHand clipboard data or
+legacy paths from a later copy paste, and a
 PDF, EPS or EMF from one fails the paste, unless the same table text is still beside it, which pastes as the table.
-A background thread makes the
+FreeHand clipboard data, EPS or legacy paths that can't be read give way to the formats after them. After
+FreeHand clipboard data that can't be read, the legacy paths come before the EPS. An EPS that gives only its preview
+picture gives way to an EMF or legacy paths, and pastes when neither can be read. When another app copies something
+else while Paste looks for the next format, Paste changes nothing and fails with "the system clipboard changed. Try
+pasting again.". When a picture pastes because the
+vector formats beside it can't be read, the status bar shows "Pasted as a picture: the copied vector art couldn't be
+read". When the reader of FreeHand clipboard data, an EPS or legacy paths left out or simplified something, the status bar
+shows the first note and how many there are, and hovering the message lists them. Copied files don't give way to one
+another: Paste takes the first one that is art, or reports why it can't be read. It skips a file of more than 64 MiB, and
+Paste in the app's window takes the first vector file ahead of an earlier bitmap file. An EPS with neither readable PostScript nor a preview, with no other readable vector format beside it, pastes
+nothing and reports why. FreeHand clipboard data is asked for by the Windows format names `FreeHand 8.0`, `FreeHand 9.0`,
+`FreeHand 10.0`, `FreeHand 11.0` and `FreeHand MX`. A background thread makes the
 formats and they are published when they are ready. While that thread has a save, an export, a print or a recovery
 copy to finish, Copy and Cut make and publish them at once. When another Copy or Cut, or a copy of text in
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,
@@ -23134,11 +23198,13 @@ read the installed packs; the web app has none, and no `proof.*` commands.
   failure of each locale (`errors`; `""` is the index fetch), whether downloading is on (`downloads`), a test index
   used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
   install into (`available`), and the languages of the front document's visible, unlocked type that have no
-  dictionary (`missing`: each `lang` with its pack's `locale`, `null` before the index is first fetched; a language the
-  fetched index has no pack for is left out). `refresh: true` fetches the index again.
+  dictionary (`missing`: each `lang` with the `locale` of the pack that has one, `null` before the index is first
+  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it; a
+  language the fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
-  doesn't list the locale). Every open document is laid out and checked again with it. `locale` is the pack's tag,
-  like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
+  doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
+  and German, Italian, Polish and Portuguese type hyphenates with its patterns, if it has any. In other languages it
+  adds no break points. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
 - `proof.removePack {locale}` removes an installed pack, not while it installs.
 
 Installs and index fetches need downloading on. Only the person using a Craft app turns it on, with their own click
@@ -26260,11 +26326,12 @@ and its strokes paint over it. With Distort Appearance, Expand gives a stroked c
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
 Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
 brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
-the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own. On clipping type,
-such an effect makes the type clip to the outline of its strokes (those of its characters and those added to the type
-object), or of a 1 pt stroke when it has no stroke or is scaled unevenly. In the envelope the
-effect outlines each character's fill by that character's own stroke, or a 1 pt stroke when the character has none, so
-the fill does not reach the edge of an area that a wider stroke of the type object gives.
+the path's own stroke, on the canvas, in exports and in Expand Appearance, with an envelope or without one, unless the
+effect has a `width` of its own. On clipping type, such an effect makes the type clip to the outline of its strokes
+(those of its characters and those added to the type object), or of a 1 pt stroke when it has no stroke or is scaled
+unevenly. With an envelope or without one, the effect outlines each character's fill by that character's own stroke, or
+a 1 pt stroke when the character has none or the type is scaled unevenly, so the fill does not reach the edge of an area
+that a wider stroke of the type object gives. Create Outlines keeps those stroke weights for the area and the fill.
 When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
 that path do not paint, and Expand does not separate them.
 There is one exception to Distort Pattern Fills, in clipping paths and in other art: the envelopes inside a symbol's
@@ -29006,9 +29073,16 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
 - Crop Image cuts what the mask shows together with the image's own pixels: the pixels that were hidden stay hidden and
   no others are hidden, also when only hidden pixels are left. The mask keeps its settings.
 - When the image's own pixels are replaced later (Update Link, Relink, or a linked file read again when the document
-  opens), the mask is made again for the new pixels. When the new pixels can't be masked (CMYK pixels, missing
-  pixels, an image too large to change, every pixel would be hidden, or the image is grayscale and colorized with a
-  process color and the mask would hide some of its pixels), the mask keeps its settings and hides nothing.
+  opens), the mask is made again for the new pixels. When either the old pixels or the
+  new ones carry an RGB profile other than sRGB and the others are in sRGB (tagged so, or without an RGB profile), the
+  mask's `colors` are converted between the two, so the mask hides the same shown color. A profile that has no
+  conversion from sRGB gives the numbers that show nearest to each color. Earlier versions read a linked JPEG 2000 or
+  HEIC image as sRGB, so a color outside sRGB was picked as the clipped one. The conversion can't bring the original
+  back, and the mask can hide another color than before once the image is read again: pick the color again then.
+  When the new pixels can't
+  be masked (CMYK pixels, missing pixels, an image too large to change, every pixel would be hidden, or the image is
+  grayscale and colorized with a process color and the mask would hide some of its pixels), the mask keeps its
+  settings and hides nothing.
 - After a recolor (Edit Colors, Recolor Artwork) the image shows its new colors, the pixels the mask hides stay hidden,
   and no others are hidden. When the recolor changes the image's pixels, each of the mask's `colors` is recolored on
   its own as well. They are used only when the

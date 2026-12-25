@@ -28,7 +28,9 @@
 //! and stroke, the members of unclipped groups, the strokes of clipping paths, the frames of area
 //! type and the paths of type on a path, the art that symbol instances place, and the pieces that
 //! blends, envelopes and repeats draw ([`Drawn::live_art`]). The measurement
-//! evaluates container appearance rows and Transform copies before measuring their effects. Rasterize with Create
+//! evaluates container appearance rows and Transform copies before measuring their effects. The
+//! effects of a group, layer or Intertwine group that a 3D effect draws as solids are measured around
+//! the solids ([`Drawn::paint_solids`]). Rasterize with Create
 //! Clipping Mask clips the effects before it to the outline, which moves with any later Transform
 //! placement, or to the image of an earlier Rasterize on white; an outline that fills nothing
 //! leaves no paint for later effects. A Rasterize on white paints the whole image, which has the room
@@ -55,7 +57,6 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
-use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::hit::placed_within;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendOrientation, Document, Effect, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Selection, StrokeLayer,
@@ -553,6 +554,20 @@ fn has_proportional_effect(n: &Node) -> bool {
     proportional(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| proportional(i.effects()))
         || type_path_with_effects(n).is_some_and(|path| has_proportional_effect(&path))
+}
+
+/// Most copies of one container whose solids [`Drawn`] keeps while it measures an object.
+const MAX_KEPT_SOLIDS: usize = 1024;
+
+/// Container `of` with its [`Drawn::projected_art`]: `None` when its 3D effect builds nothing.
+struct KeptSolids {
+    of: Node,
+    art: Option<Node>,
+}
+
+/// Whether `n` is a group, layer or Intertwine group, whose own 3D effect draws its members as solids.
+fn holds_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. })
 }
 
 /// Whether `n` is an Intertwine group with a visible geometry effect of its own.
@@ -1146,6 +1161,8 @@ struct Drawn<'s, 'd> {
     /// What the places of the image being measured share, by the address of the node it is about
     /// ([`Self::placing`]). Empty outside a placed image.
     placed: RefCell<HashMap<*const Node, Rc<PlacedNode>>>,
+    /// The containers with a 3D effect in the current object and their copies, by the id they share.
+    solids: RefCell<HashMap<NodeId, Vec<KeptSolids>>>,
     /// Whether [`Self::raster_extent`] is measuring the objects of a live object ([`Self::live_extent`]).
     in_live_object: Cell<bool>,
     /// Whether a live object around the art being measured draws the type in it as outlines
@@ -1173,6 +1190,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             ran_out: Cell::new(false),
             in_symbol_art: Cell::new(false),
             placed: RefCell::default(),
+            solids: RefCell::default(),
             in_live_object: Cell::new(false),
             outlined_type: Cell::new(false),
             bent: Cell::new(false),
@@ -1191,19 +1209,58 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self.three_d && (has_revolve(n) || has_solid(n))
     }
 
-    /// Whether a 3D effect that this measurement projects ([`Self::projects`]) builds art from `n`.
-    fn builds_3d(&self, n: &Node) -> bool {
+    /// The art that a 3D effect of `n` builds ([`Self::projects`]), after the geometry effects listed
+    /// after it. While an object is measured, the art of each container ([`holds_members`]) in it is
+    /// built once, and that of each of its copies, up to [`MAX_KEPT_SOLIDS`] of them.
+    fn projected_art(&self, n: &Node) -> Option<Node> {
+        if !self.projects(n) {
+            return None;
+        }
+        if !holds_members(n) {
+            return self.build_projected_art(n);
+        }
+        if let Some(kept) = self.solids.borrow().get(&n.id).and_then(|kept| kept.iter().find(|kept| kept.of == *n)) {
+            return kept.art.clone();
+        }
+        let art = self.build_projected_art(n);
+        let mut solids = self.solids.borrow_mut();
+        let kept = solids.entry(n.id).or_default();
+        if kept.len() < MAX_KEPT_SOLIDS {
+            kept.push(KeptSolids { of: n.clone(), art: art.clone() });
+        }
+        art
+    }
+
+    /// See [`Self::projected_art`].
+    fn build_projected_art(&self, n: &Node) -> Option<Node> {
+        #[cfg(test)]
+        SOLIDS_BUILT.set(SOLIDS_BUILT.get() + 1);
         let doc = Some(self.symbols.document());
-        self.projects(n) && revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n)).is_some()
+        let art = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))?;
+        // The builders retain later geometry on the projected group. Measure it after that
+        // geometry too; item-level effects are handled by the ordinary member traversal.
+        Some(self.own_art(&art).map_or(art, |(art, _)| art))
+    }
+
+    /// The [`Self::projected_art`] of a group, layer or Intertwine group as it is drawn before the
+    /// object's own raster stack. `None` for any other object and when the effect builds nothing.
+    fn solids_of(&self, n: &Node) -> Option<Node> {
+        let mut art = holds_members(n).then(|| self.projected_art(n)).flatten()?;
+        art.appearance.effects.clear();
+        art.visible = true;
+        art.opacity = 1.0;
+        Some(art)
     }
 
     /// Sets the counts of instances, objects and work left back to [`MAX_INSTANCES`],
-    /// [`MAX_LIVE_OBJECTS`] and [`MAX_WORK`], for the next object.
+    /// [`MAX_LIVE_OBJECTS`] and [`MAX_WORK`], for the next object, and lets go of the art kept for the
+    /// last one ([`Self::projected_art`]).
     fn next(&self) -> &Self {
         self.object.set(self.object.get() + 1);
         self.instances.set(InstanceCount::FULL);
         self.live_objects.set(MAX_LIVE_OBJECTS);
         self.work.set(MAX_WORK);
+        self.solids.borrow_mut().clear();
         self
     }
 
@@ -1450,6 +1507,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.paint(&art, a, &mut || measure(&art), &measure, whole);
         }
+        if (whole || self.has_raster_reach(n))
+            && let Some(solids) = self.solids_of(n)
+        {
+            return self.paint_solids(n, &solids, a, whole);
+        }
         // Raster effects after the Transform effects that place a Rasterize image paint around it.
         if leaf && let Some(group) = self.placed_group(n) {
             let measure = |c: &Node| self.bounds_in(c, a);
@@ -1476,7 +1538,6 @@ impl<'s, 'd> Drawn<'s, 'd> {
         } else if matches!(n.kind, NodeKind::Intertwine { .. })
             && reshapes(n)
             && (whole || self.has_raster_reach(n))
-            && !self.builds_3d(n)
             && let Some(mut art) = reshape(Some(doc), n, None)
         {
             // A Pathfinder effect draws nothing on an Intertwine group.
@@ -1489,17 +1550,36 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let own = own_raster(self.ran(n).as_deref().unwrap_or(n));
         let content = self.paint_before_stack(n, a, own_box, measure, &own, whole || !own.object.is_empty());
-        if own.object.is_empty() {
+        let on_page = || self.paint_before_stack(n, Affine::IDENTITY, &mut || self.visual_bounds(n), &|c| self.visual_bounds(c), &own, true).bounds;
+        self.paint_around(n, a, &own.object, content, on_page)
+    }
+
+    /// `content`, what `n` paints in the frame `a` before its own raster stack `fx`, with what that
+    /// stack paints around it. `on_page` gives the box of the content on the document's grid.
+    fn paint_around(&self, n: &Node, a: Affine, fx: &[RasterFx], content: Painted, on_page: impl FnOnce() -> Option<Rect>) -> Painted {
+        if fx.is_empty() {
             return content;
         }
         // The clip, the box on the page and the extent are on the document's grid, the same in every frame.
-        let clip = self.once(n, |p| &p.clip, || self.raster_clip(n, None, &own.object));
-        let on_page = || self.paint_before_stack(n, Affine::IDENTITY, &mut || self.visual_bounds(n), &|c| self.visual_bounds(c), &own, true).bounds;
-        let page = needs_raster_page(&own.object, a, clip.is_some()).then(|| self.once(n, |p| &p.page, || self.apart(on_page).flatten())).flatten();
-        let extent = needs_extent(&own.object).then(|| self.once(n, |p| &p.extent, || self.apart(|| self.raster_extent(n)).flatten())).flatten();
+        let clip = self.once(n, |p| &p.clip, || self.raster_clip(n, None, fx));
+        let page = needs_raster_page(fx, a, clip.is_some()).then(|| self.once(n, |p| &p.page, || self.apart(on_page).flatten())).flatten();
+        let extent = needs_extent(fx).then(|| self.once(n, |p| &p.extent, || self.apart(|| self.raster_extent(n)).flatten())).flatten();
         let Some(base) = RasterBounds::painted(content.bounds, page, extent, a) else { return Painted { bounds: None, raster: true } };
         let clip = clip.map(|g| outline_bounds(&g, a, base.page.is_some()));
-        Painted { bounds: spread_stack(&own.object, base, clip, a, doc.raster_ppi()).reach(), raster: true }
+        Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi()).reach(), raster: true }
+    }
+
+    /// [`Self::paint`] of `n`, which a 3D effect draws as `solids` ([`Self::solids_of`]). `n`'s own
+    /// raster effects paint around the solids, whichever side of the 3D effect they are listed on. The
+    /// raster effects of its members and those of its own fills and strokes are not drawn.
+    fn paint_solids(&self, n: &Node, solids: &Node, a: Affine, whole: bool) -> Painted {
+        let own = raster_effects_of(&n.appearance.effects, n.id.0);
+        let paint = |a: Affine, whole: bool| {
+            let measure = |c: &Node| self.bounds_in(c, a);
+            self.paint(solids, a, &mut || measure(solids), &measure, whole)
+        };
+        let content = paint(a, whole || !own.is_empty());
+        self.paint_around(n, a, &own, content, || paint(Affine::IDENTITY, true).bounds)
     }
 
     /// [`Self::paint`] before the object's own raster stack: its members, and its fills and strokes
@@ -1527,8 +1607,6 @@ impl<'s, 'd> Drawn<'s, 'd> {
             self.drawing_type(outlined, || self.paint(art, a, &mut || measure(art), &measure, whole))
         };
         match &n.kind {
-            // A 3D effect draws the members as one solid, which the object's box holds.
-            NodeKind::Intertwine { .. } if whole && self.builds_3d(n) => out.bounds = own_box(),
             _ if holds_effects => {
                 if let Some(art) = self.live_art(n) {
                     out.add(placed(&art));
@@ -2070,6 +2148,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some(art) = self.measure_symbol_art(n, Affine::IDENTITY, SymbolPass::Extent) {
             return art.bounds;
         }
+        if let Some(solids) = self.solids_of(n) {
+            return self.raster_extent(&solids);
+        }
         let evaluated = (reshapes(n) || has_own_paint(n)).then(|| evaluate_container(Some(self.symbols.document()), n)).flatten();
         let art = evaluated.as_ref().unwrap_or(n);
         let b = match &art.kind {
@@ -2585,12 +2666,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if counted {
             self.charge_instance()?;
         }
-        if self.three_d
-            && let Some(art) = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))
-        {
-            // The builders retain later geometry on the projected group. Measure it after that
-            // geometry too; item-level effects are handled by the ordinary member traversal.
-            return Some((self.own_art(&art).map_or(art, |(art, _)| art), false));
+        if let Some(art) = self.projected_art(n) {
+            return Some((art, false));
         }
         let inner = |trim| n.children().is_some_and(|ch| ch.iter().any(|c| self.needs_drawn_art(c, false, trim)));
         let required = |art: Option<Node>| art.map(|art| (art, false));
@@ -2700,7 +2777,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let background = background.or(paint.background).map(Arc::new);
         let strokes = strokes.or(paint.stroke).map(Arc::new);
-        Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(unstroked(clip)))).chain(strokes).collect()))
+        Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(clip.only_fills()))).chain(strokes).collect()))
     }
 }
 
@@ -2787,19 +2864,6 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
     Some(Node::group(n.id, pieces))
 }
 
-/// Clipping path `clip` without its strokes or its characters' strokes.
-fn unstroked(clip: &Node) -> Node {
-    let mut n = clip.clone();
-    n.appearance.items.retain(AppearanceItem::is_fill);
-    if let NodeKind::Text(t) = &mut n.kind {
-        t.type_path_paint = None;
-        for r in &mut t.runs {
-            r.style.stroke = Paint::None;
-        }
-    }
-    n
-}
-
 /// Intertwine group `n` of `children` as a plain group of its art with its visible geometry effects
 /// and every raised part under the ids of the member it is drawn from
 /// ([`vectorcraft_doc::intertwine::expand_keeping_ids`]). A Transform effect keeps the reference point
@@ -2877,6 +2941,8 @@ thread_local! {
     static STAGES_MADE: Cell<usize> = const { Cell::new(0) };
     /// How many extents of raster stacks this thread measured ([`Drawn::raster_extent`]).
     static EXTENTS_MEASURED: Cell<usize> = const { Cell::new(0) };
+    /// How many times this thread built the art of a 3D effect ([`Drawn::build_projected_art`]).
+    static SOLIDS_BUILT: Cell<usize> = const { Cell::new(0) };
     /// Whether each place is measured by itself, with nothing shared ([`Drawn::shared`]).
     static PLACES_ALONE: Cell<bool> = const { Cell::new(false) };
 }
@@ -2884,6 +2950,8 @@ thread_local! {
 /// Tests for measuring trimmed strokes and nested placed images.
 #[cfg(test)]
 mod tests {
+    use vectorcraft_doc::color::Paint;
+
     use super::*;
 
     /// The bounds of a 50 pt square with `effects`, given as ids with their params, with Use Preview
@@ -2906,6 +2974,146 @@ mod tests {
         let outline = Drawn::new(&symbols).image_outline(&n);
         let subpaths = outline.map_or(0, |g| g.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count());
         (bounds, measured, subpaths)
+    }
+
+    /// The box of `n` with `effects` as its own and Use Preview Bounds, and how many times the art of a
+    /// 3D effect was built to measure it.
+    fn measured_solids(n: &Node, effects: &[Effect]) -> (Rect, usize) {
+        let mut doc = Document::new(400.0, 300.0);
+        doc.raise_next_id(1000);
+        let mut n = n.clone();
+        n.appearance.effects = effects.to_vec();
+        let (id, layer) = (n.id, doc.layers[0].id);
+        doc.insert(Some(layer), 0, n).unwrap();
+        let before = SOLIDS_BUILT.get();
+        let bounds = bounds_of(&doc, &[id], true).unwrap();
+        (bounds, SOLIDS_BUILT.get() - before)
+    }
+
+    fn fx(id: &str, params: serde_json::Value) -> Effect {
+        Effect { id: id.into(), params, visible: true }
+    }
+
+    /// Extrude & Bevel with sides much wider than the squares of [`containers`].
+    fn deep() -> Effect {
+        fx("threeD.extrude", serde_json::json!({"depth": 100, "rotationX": 0, "rotationY": 45, "rotationZ": 0}))
+    }
+
+    fn drop_shadow(x: f64, y: f64, blur: f64) -> Effect {
+        fx("stylize.dropShadow", serde_json::json!({"x": x, "y": y, "blur": blur}))
+    }
+
+    /// Two black 20 pt squares at x 100 and 150 and y 100.
+    fn two_squares() -> Vec<Arc<Node>> {
+        use vectorcraft_doc::color::Color;
+
+        let square = |id: u64, x: f64| {
+            let path = craft_geom::shapes::rectangle(Rect::new(x, 100.0, x + 20.0, 120.0));
+            Arc::new(Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        };
+        vec![square(101, 100.0), square(102, 150.0)]
+    }
+
+    /// The [`two_squares`] in each kind of object whose 3D effect draws its members as solids.
+    fn containers() -> [(&'static str, Node); 5] {
+        let clip = Node::path(NodeId(103), craft_geom::shapes::rectangle(Rect::new(90.0, 90.0, 180.0, 130.0)), Appearance::default());
+        let mut clipped = Node::group(NodeId(100), std::iter::once(Arc::new(clip)).chain(two_squares()).collect());
+        clipped.set_clips(true);
+        let mut layer = Node::layer(NodeId(100), "Squares", vectorcraft_doc::LayerColor::Preset(0));
+        layer.children_mut().unwrap().extend(two_squares());
+        let mut shape = Node::group(NodeId(100), two_squares());
+        shape.extras_mut().compound_shape = true;
+        [
+            ("a group", Node::group(NodeId(100), two_squares())),
+            ("a clip group", clipped),
+            ("a layer", layer),
+            ("a compound shape", shape),
+            ("an Intertwine group", Node::new(NodeId(100), NodeKind::Intertwine { children: two_squares() })),
+        ]
+    }
+
+    /// Whether the sides of `a` and `b` are at the same places.
+    fn same_box(a: Rect, b: Rect) -> bool {
+        [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().fold(0.0, |far: f64, d| far.max(d.abs())) < 1e-6
+    }
+
+    /// The Drop Shadow of a container with a 3D effect falls from the solids, listed before or after
+    /// the 3D effect and with a Transform effect after it. The solids are built once with and without it.
+    #[test]
+    fn a_shadow_falls_from_the_solids_of_a_container() {
+        let moved = || fx("distort.transform", serde_json::json!({"moveV": 40}));
+        for (what, n) in containers() {
+            let (flat, none) = measured_solids(&n, &[]);
+            assert_eq!(none, 0, "{what}");
+            for (x, y, blur) in [(60.0, 60.0, 0.0), (-60.0, -60.0, 0.0), (60.0, 0.0, 4.0), (-60.0, 0.0, 4.0)] {
+                let shadow = || drop_shadow(x, y, blur);
+                let stacks = [
+                    ("after", vec![deep()], vec![deep(), shadow()]),
+                    ("before", vec![deep()], vec![shadow(), deep()]),
+                    ("before a Transform", vec![deep(), moved()], vec![deep(), shadow(), moved()]),
+                ];
+                for (order, plain, shadowed) in stacks {
+                    let (solids, alone) = measured_solids(&n, &plain);
+                    assert!(solids.width() > flat.width() + 20.0, "{what}: the solids are {solids:?}, the members {flat:?}");
+                    let (measured, built) = measured_solids(&n, &shadowed);
+                    let want = solids.union((solids + Vec2::new(x, y)).inflate(blur, blur));
+                    assert!(same_box(measured, want), "{what}, a shadow at {x}, {y} {order}: {measured:?}, not {want:?}");
+                    assert_eq!((alone, built), (1, 1), "{what}, a shadow {order}");
+                }
+            }
+        }
+    }
+
+    /// Copies of a container have its id. The solids of each are built once, also with a shadow.
+    #[test]
+    fn the_solids_of_each_copy_of_a_container_are_built_once() {
+        let copies = |effects: &[Effect]| {
+            let copy = |right: f64| {
+                let mut members = two_squares();
+                for m in &mut members {
+                    Arc::make_mut(m).transform(Affine::translate((right, 0.0)), true);
+                }
+                let mut copy = Node::group(NodeId(200), members);
+                copy.appearance.effects = effects.to_vec();
+                Arc::new(copy)
+            };
+            measured_solids(&Node::group(NodeId(100), vec![copy(0.0), copy(120.0), copy(-60.0)]), &[])
+        };
+        let ((solids, alone), (shadowed, built)) = (copies(&[deep()]), copies(&[deep(), drop_shadow(60.0, 60.0, 0.0)]));
+        let want = solids.union(solids + Vec2::new(60.0, 60.0));
+        assert!(same_box(shadowed, want), "{shadowed:?}, not {want:?}");
+        assert_eq!((alone, built), (3, 3));
+    }
+
+    /// An image on white around a container with a 3D effect covers its solids.
+    #[test]
+    fn an_image_on_white_covers_the_solids_of_a_container() {
+        let image = || fx("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 10}));
+        for (what, n) in containers() {
+            let (solids, _) = measured_solids(&n, &[deep()]);
+            let (measured, built) = measured_solids(&n, &[deep(), image()]);
+            // The image has whole pixels, 1 pt wide.
+            let (inside, outside) = (solids.inflate(10.0 - 1e-6, 10.0 - 1e-6), solids.inflate(12.0, 12.0));
+            assert!(measured.contains_rect(inside) && outside.contains_rect(measured), "{what}: {measured:?} around {solids:?}");
+            assert_eq!(built, 1, "{what}");
+        }
+    }
+
+    /// The solids of a container do not draw the shadows of its members, which the box leaves out. A
+    /// group without a 3D effect is measured with them and with its own shadow.
+    #[test]
+    fn a_members_shadow_is_measured_only_where_it_is_drawn() {
+        let mut members = two_squares();
+        Arc::make_mut(&mut members[1]).appearance.effects = vec![drop_shadow(200.0, 0.0, 0.0)];
+        let shaded = Node::group(NodeId(100), members);
+        let plain = Node::group(NodeId(100), two_squares());
+        for effects in [vec![deep()], vec![deep(), drop_shadow(0.0, 60.0, 0.0)]] {
+            let ((with, _), (without, _)) = (measured_solids(&shaded, &effects), measured_solids(&plain, &effects));
+            assert!(same_box(with, without), "{with:?}, and {without:?} without the member's shadow");
+        }
+        let flat = measured_solids(&shaded, &[drop_shadow(0.0, 60.0, 0.0)]);
+        assert!(same_box(flat.0, Rect::new(100.0, 100.0, 370.0, 180.0)), "{flat:?}");
+        assert_eq!(flat.1, 0);
     }
 
     /// Placed images inside the places of a later one are measured in every one of those places. The
