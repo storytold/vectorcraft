@@ -5029,9 +5029,9 @@ digits	Malayalam	მალაიალამური
 	Auto-Rotate (turn the paper to each artboard)	ავტომობრუნება (ქაღალდის მობრუნება თითო სამუშაო დაფაზე)
 	Automatic flatness	ავტომატური სიბრტყე
 	Can't print these settings: see the Summary	ამ პარამეტრებით ბეჭდვა შეუძლებელია: იხილეთ შეჯამება
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK ფერები იბეჭდება საკუთარი მნიშვნელობებით; გამორთვისას ისინიც ფერის პარამეტრებს გადიან.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK ფერები იბეჭდება საკუთარი მნიშვნელობებით; გამორთვისას ისინიც ფერის პარამეტრებს გადიან.
 	Collate	დაკომპლექტება
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	შედგენილი ფერები მასში გარდაიქმნება; სეპარაცია მისით ხდება, როცა ის CMYK პროფილია.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	შედგენილი ფერები მასში გარდაიქმნება; სეპარაცია მისით ხდება, როცა ის CMYK პროფილია.
 	Convert All Spot Colors to Process	ყველა სპოტ-ფერის პროცესულად გარდაქმნა
 	Convert {name} to process	პროცესულად გარდაქმნა: {name}
 	Keep {name} as spot	სპოტ-ფერად დატოვება: {name}
@@ -5046,7 +5046,7 @@ digits	Malayalam	მალაიალამური
 	Flatness:	სიბრტყე:
 	Frequencies and angles are the output device's to apply.	სიხშირეებსა და კუთხეებს გამოტანის მოწყობილობა იყენებს.
 	General › Placement › X	ზოგადი › განთავსება › X
-	How colours outside the press's gamut are separated.	როგორ სეპარირდება ფერები, რომლებიც საბეჭდი მანქანის გამის მიღმაა.
+	How colors outside the press's gamut are separated.	როგორ სეპარირდება ფერები, რომლებიც საბეჭდი მანქანის გამის მიღმაა.
 	Ignore Artboards (all the art as one page)	სამუშაო დაფების უგულებელყოფა (მთელი ნახატი ერთ გვერდად)
 	Image:	გამოსახულება:
 	Marks and Bleed	ნიშნები და ჭრისპირა არე
@@ -6345,6 +6345,176 @@ effect	Points	წერტილები
 	Difference	სხვაობა
 	Flatten Transparency	გამჭვირვალობის გაბრტყელება
 	Fonts	შრიფტები
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} სტილის გამოყენება
+	Available to all apps	ხელმისაწვდომია ყველა აპლიკაციისთვის
+	Cancel the download	ჩამოტვირთვის გაუქმება
+	Cancel the download of {style}	{style} სტილის ჩამოტვირთვის გაუქმება
+	Couldn't save where this family should be available: {error}	ვერ შეინახა, სად უნდა იყოს ხელმისაწვდომი ეს ოჯახი: {error}
+	Left in your system's fonts folder because the copies changed: {files}	დარჩა სისტემის შრიფტების საქაღალდეში, რადგან ასლები შეიცვალა: {files}
+	Couldn't copy to your system's fonts folder: {error}	სისტემის შრიფტების საქაღალდეში კოპირება ვერ მოხერხდა: {error}
+	Not copied to your system's fonts folder: {file} is in the way	სისტემის შრიფტების საქაღალდეში არ დაკოპირდა, რადგან იქ უკვე არის ამავე სახელის ფაილი: {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	სისტემის შრიფტების საქაღალდეში არ დაკოპირდა: ფაილში {file} შრიფტს უკვე ჰქვია {name}
+	Couldn't download	ჩამოტვირთვა ვერ მოხერხდა
+	Couldn't install	ინსტალაცია ვერ მოხერხდა
+	Couldn't remove	მოცილება ვერ მოხერხდა
+	Couldn't update system fonts	სისტემის შრიფტების განახლება ვერ მოხერხდა
+	Designed by {designer}	დიზაინი: {designer}
+	Downloading	ჩამოტვირთვა
+	Install All	ყველას ინსტალაცია
+	Install for All Apps	ინსტალაცია ყველა აპლიკაციისთვის
+	More Install All options	ყველას ინსტალაცია: მეტი პარამეტრი
+	Install for Craft Apps Only	ინსტალაცია მხოლოდ Craft აპლიკაციებისთვის
+	Install {style}	{style} სტილის ინსტალაცია
+	Installed on this system	დაინსტალირებულია ამ სისტემაში
+	Installing	ინსტალაცია
+	Keep in Craft apps only	მხოლოდ Craft აპლიკაციებში დატოვება
+	Kept in Craft apps only	ხელმისაწვდომია მხოლოდ Craft აპლიკაციებში
+	Languages · {n}	ენები · {n}
+	{list} and {n} more	{list} და კიდევ {n}
+	License	ლიცენზია
+	License text	ლიცენზიის ტექსტი
+	Loading…	იტვირთება…
+	Make available to all apps	ყველა აპლიკაციისთვის ხელმისაწვდომად გახდომა
+	No styles	სტილები არ არის
+	Not curated	არ არის განხილული
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	ეს ოჯახი თქვენ მიერ დამატებული წყაროდანაა ({url}). Craft არ განიხილავს მის შრიფტებს და მათ ლიცენზიებს.
+	Select a font to see its styles.	აირჩიეთ შრიფტი მისი სტილების სანახავად.
+	Notice	იურიდიული შენიშვნა
+	Only in Craft apps: {reason}	მხოლოდ Craft აპლიკაციებში: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	„წინასწარი ნახვა“ ამ შრიფტს ({size}) მხოლოდ ამ სესიისთვის ჩამოტვირთავს და არ დააინსტალირებს.
+	{what} {percent}	{what}: {percent}
+	{what}…	{what}…
+	Remove All	ყველას მოცილება
+	Remove {style}	{style} სტილის მოცილება
+	Removing	მოცილება
+	Retry	ხელახლა ცდა
+	Show License Text	ლიცენზიის ტექსტის ჩვენება
+	Show Notice	იურიდიული შენიშვნის ჩვენება
+@plural	{n} style|{n} styles	{n} სტილი|{n} სტილი
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	დაინსტალირებულია {n} სტილი|დაინსტალირებულია {n} სტილი
+	Some styles haven't been copied to your system's fonts folder yet	ზოგიერთი სტილი ჯერ არ დაკოპირებულა სისტემის შრიფტების საქაღალდეში
+	System fonts are removed with your system's own font tools.	სისტემის შრიფტების მოცილება ხდება სისტემის საკუთარი შრიფტების ხელსაწყოებით.
+	Remove it with your system's font tools	მოაცილეთ სისტემის შრიფტების ხელსაწყოებით
+	Updating system fonts	სისტემის შრიფტების განახლება
+	Upstream: {url}	საწყისი პროექტი: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	სისტემის შრიფტების საქაღალდიდან ასლების მოცილება ვერ მოხერხდა: {error}
+	Preview of {family} unavailable	{family}-ის წინასწარი ნახვა მიუწვდომელია
+	Unavailable	მიუწვდომელია
+	Add a source	წყაროს დამატება
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	თქვენ მიერ დამატებული წყარო განხილული არ არის: დაამატეთ მხოლოდ ის ინდექსები, რომლებსაც ენდობით. ყოველი შრიფტი გამოყენებამდე მაინც მოწმდება თავის ინდექსთან შედარებით.
+	Added. It downloads once downloads are allowed.	დაემატა. ჩამოიტვირთება, როცა ჩამოტვირთვები დაშვებული იქნება.
+	Allow downloads to update	განახლებისთვის დაუშვით ჩამოტვირთვები
+	Changed since added	შეიცვალა დამატების შემდეგ
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	ამ მისამართზე არსებული ინდექსი არ არის ის, რომელიც აქედან პირველად ჩამოიტვირთა. შეამოწმეთ წყარო, სანამ მისგან რამეს დააინსტალირებთ.
+	The source couldn't be added: {error}	წყაროს დამატება ვერ მოხერხდა: {error}
+	The source couldn't be removed: {error}	წყაროს მოცილება ვერ მოხერხდა: {error}
+	Downloading the sources…	წყაროების ჩამოტვირთვა…
+@plural	{n} family|{n} families	{n} ოჯახი|{n} ოჯახი
+	Index address	ინდექსის მისამართი
+	Font list from {date}	შრიფტების სიის თარიღი: {date}
+	Remove {source}	წყაროს მოცილება: {source}
+	Font sources	შრიფტების წყაროები
+	Update sources	წყაროების განახლება
+	All categories	ყველა კატეგორია
+	All sources	ყველა წყარო
+	Allow Downloads	ჩამოტვირთვების დაშვება
+	Allow font downloads	შრიფტების ჩამოტვირთვის დაშვება
+	Alphabet	ანბანი
+	Answer the question about downloads first.	ჯერ უპასუხეთ შეკითხვას ჩამოტვირთვების შესახებ.
+	Any language	ნებისმიერი ენა
+	Any script	ნებისმიერი დამწერლობა
+	Apply {family}	{family}-ის გამოყენება
+	Cancel the download of {family}	{family}-ის ჩამოტვირთვის გაუქმება
+	Families	შრიფტების ოჯახები
+	Clear Filters	ფილტრების გასუფთავება
+	Clear Search	ძიების გასუფთავება
+	Keep fonts in Craft apps only	შრიფტების მხოლოდ Craft აპლიკაციებში დატოვება
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	როცა გამორთულია, „ინსტალაცია“ შრიფტებს სისტემის შრიფტების საქაღალდეშიც აკოპირებს, ყველა აპლიკაციისთვის. უკვე დაინსტალირებული შრიფტები თავის პარამეტრს ინარჩუნებს.
+	From each font's source, only when you install or preview a font.	თითოეული შრიფტის წყაროდან და მხოლოდ მაშინ, როცა შრიფტს აინსტალირებთ ან წინასწარ ნახულობთ.
+	Downloads are off	ჩამოტვირთვები გამორთულია
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	დაუინსტალირებელი შრიფტების ნიმუში გამოჩნდება, როცა მათ წინასწარ ნახავთ. სანამ არ დაუშვებთ, არაფერი ჩამოიტვირთება.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	ფილტრები სიას ავიწროებს. გაასუფთავეთ ისინი, რომ ყველა შრიფტში მოძებნოთ.
+@plural	Filters: {n} on|Filters: {n} on	ფილტრები: ჩართულია {n}|ფილტრები: ჩართულია {n}
+	Hide installed fonts	დაინსტალირებული შრიფტების დამალვა
+	The font indexes can't be read: {error}	შრიფტების ინდექსების წაკითხვა ვერ ხერხდება: {error}
+	Install {family}	{family}-ის ინსტალაცია
+	Fonts you install from Browse go here, for every Craft app.	„არჩევის“ ჩანართიდან დაინსტალირებული შრიფტები აქ თავსდება, ყველა Craft აპლიკაციისთვის.
+	Installed from {source}	დაინსტალირებულია წყაროდან: {source}
+	The {source} family of this name is installed. Install offers to replace it.	ამავე სახელის ოჯახი უკვე დაინსტალირებულია წყაროდან {source}. „ინსტალაცია“ მის ჩანაცვლებას შემოგთავაზებთ.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	ყველა Craft აპლიკაცია შრიფტების საცავში არსებულ შრიფტებს იყენებს. სისტემის შრიფტების დამატება და მოცილება ხდება სისტემის საკუთარი შრიფტების ხელსაწყოებით.
+	Nothing is installed until you allow downloads.	სანამ ჩამოტვირთვებს არ დაუშვებთ, არაფერი დაინსტალირდება.
+	Can't open the font list	შრიფტების სია ვერ იხსნება
+	The list on this computer is damaged. Your installed fonts still work.	ამ კომპიუტერზე არსებული სია დაზიანებულია. თქვენი დაინსტალირებული შრიფტები კვლავ მუშაობს.
+	A newer font list couldn't be used in full, so the list in use stays.	შრიფტების უფრო ახალი სიის სრულად გამოყენება ვერ მოხერხდა, ამიტომ მიმდინარე სია რჩება.
+	A newer font list needs an app update.	შრიფტების უფრო ახალ სიას აპლიკაციის განახლება სჭირდება.
+	A newer font list failed its check, so it wasn't used.	შრიფტების უფრო ახალმა სიამ შემოწმება ვერ გაიარა, ამიტომ არ იქნა გამოყენებული.
+	The font list offered is older than the one in use, so it wasn't used.	შემოთავაზებული შრიფტების სია მიმდინარეზე ძველია, ამიტომ არ იქნა გამოყენებული.
+	Couldn't check for a newer font list. Showing the built-in list.	შრიფტების უფრო ახალი სიის შემოწმება ვერ მოხერხდა. ნაჩვენებია ჩაშენებული სია.
+	Couldn't check for a newer font list. Showing the list from {date}.	შრიფტების უფრო ახალი სიის შემოწმება ვერ მოხერხდა. ნაჩვენებია სია, რომლის თარიღია {date}.
+	Loading fonts…	შრიფტები იტვირთება…
+	Looking for installed fonts…	დაინსტალირებული შრიფტების ძებნა…
+	More options for {family}	მეტი პარამეტრი: {family}
+	{shown} of {total} families	ნაჩვენებია {shown} ოჯახი, სულ {total}
+	No installed fonts match	შესაბამისი დაინსტალირებული შრიფტი არ არის
+	No fonts match	შესაბამისი შრიფტი არ არის
+	No fonts match “{text}”	„{text}“: შესაბამისი შრიფტი არ არის
+	This family comes from a source you added. Craft doesn't review it.	ეს ოჯახი თქვენ მიერ დამატებული წყაროდანაა. Craft მას არ განიხილავს.
+	You're offline	ინტერნეტთან კავშირი არ არის
+	Samples load when you reconnect.	ნიმუშები ჩაიტვირთება, როცა კავშირი აღდგება.
+	Font previews are unavailable	შრიფტების წინასწარი ნახვა მიუწვდომელია
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	წინასწარი ნახვის სერვერთან დაკავშირება ვერ ხერხდება ({server}): {error}. შეამოწმეთ მისამართი აქ: პარამეტრები → დამატებითი.
+	{what} {percent} %	{what}: {percent}%
+	{what}, {percent}% of {size}	{what}: {percent}%, სულ {size}
+	Remove…	მოცილება…
+	Try {family} again	ხელახლა ცდა: {family}
+	Same name installed	ამავე სახელით უკვე დაინსტალირებულია
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	ეს სახელი აქვს შრიფტს, რომელიც შრიფტების საცავის გარეთ არის დაინსტალირებული. ამ შრიფტის დასაინსტალირებლად მოაცილეთ ის სისტემის შრიფტების ხელსაწყოებით.
+	Sample Text	ნიმუშის ტექსტი
+@id	fontsBrowse.script	დამწერლობა
+	Search fonts	შრიფტების ძიება
+	Search installed fonts	დაინსტალირებული შრიფტების ძიება
+	Selected text	მონიშნული ტექსტი
+	Sentence	წინადადება
+	Show Details	დეტალების ჩვენება
+	Show Installed	დაინსტალირებულის ჩვენება
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	შრიფტების {n} წყარო ვერ ჩაიტვირთა|შრიფტების {n} წყარო ვერ ჩაიტვირთა
+	Try Again	ხელახლა ცდა
+	Try another name.	სცადეთ სხვა სახელი.
+	Your text	თქვენი ტექსტი
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family}: ზომა {size}, წყარო {source}. თქვენი პასუხი ArtCraft-ის ყველა აპლიკაციაზე ვრცელდება.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family}: ზომა {size}, სერვერი {host}. ეს სერვერი ეკუთვნის თქვენ მიერ დამატებულ წყაროს ({source}). თქვენი პასუხი ArtCraft-ის ყველა აპლიკაციაზე ვრცელდება.
+	Allow font downloads?	დაუშვებთ შრიფტების ჩამოტვირთვას?
+	Downloads stay allowed until you turn them off.	ჩამოტვირთვები დაშვებული რჩება, სანამ არ გამორთავთ.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager ჩამოტვირთავს შრიფტს {family} ({size}) წყაროდან {source} და ყველა ფაილს გამოყენებამდე შეამოწმებს.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager ჩამოტვირთავს შრიფტს {family} ({size}) სერვერიდან {host}, რომელიც ეკუთვნის თქვენ მიერ დამატებულ წყაროს ({source}), და ყველა ფაილს გამოყენებამდე შეამოწმებს.
+	Download from {source}?	ჩამოიტვირთოს წყაროდან {source}?
+	The Craft apps only setting couldn't be applied: {error}	პარამეტრის „მხოლოდ Craft აპლიკაციებში“ გამოყენება ვერ მოხერხდა: {error}
+	Download canceled.	ჩამოტვირთვა გაუქმდა.
+	{family} is installed.	{family} დაინსტალირდა.
+	Font store	შრიფტების საცავი
+	Handwriting	ხელნაწერი
+	Monospace	მონოსიგანიანი
+	There are no font files to remove.	მოსაცილებელი შრიფტის ფაილები არ არის.
+	Not Now	ახლა არა
+	Only you can make this change, with your own click or key press. An automation client can't.	ამ ცვლილების შეტანა მხოლოდ თქვენ შეგიძლიათ, საკუთარი დაწკაპებით ან კლავიშის დაჭერით. ავტომატიზაციის კლიენტს ეს არ შეუძლია.
+	{family} couldn't be removed: {error}	{family}-ის მოცილება ვერ მოხერხდა: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft აპლიკაციები ამ შრიფტს აღარ გამოიყენებს. დოკუმენტებში, რომლებიც მას იყენებს, მის ნაცვლად სხვა შრიფტი გამოჩნდება.
+	Remove {family}?	მოსცილდეს {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} უკვე დაინსტალირებულია წყაროდან {installed}. ჩანაცვლდეს {source}-ის ვერსიით?
+	Replace {family}?	ჩანაცვლდეს {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	მიმდინარეობს {family}-ის ინსტალაცია წყაროდან {installed}. როცა დასრულდება, შეგიძლიათ ჩაანაცვლოთ ის {source}-ის ვერსიით.
+	A font from {installed} is being removed. Try again when that finishes.	მიმდინარეობს შრიფტის მოცილება, რომელიც დაინსტალირებულია წყაროდან {installed}. სცადეთ ხელახლა, როცა დასრულდება.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	შრიფტების საცავის გარეთ დაინსტალირებულ შრიფტს უკვე აქვს {family}-ის ან მისი ერთ-ერთი სტილის სახელი, და შრიფტების საცავი მას ვერ ჩაანაცვლებს. {source}-ის ვერსიის დასაინსტალირებლად ჯერ მოაცილეთ ის შრიფტი სისტემის შრიფტების ხელსაწყოებით.
+	{family} can't be installed	{family}-ის ინსტალაცია შეუძლებელია
+	Sans serif	უსერიფო
+	Serif	სერიფიანი
+	The download setting couldn't be saved: {error}	ჩამოტვირთვის პარამეტრის შენახვა ვერ მოხერხდა: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	სისტემის შრიფტების საქაღალდეში ვერ განახლდა ამ ოჯახების შრიფტები: {families}. მიზეზის სანახავად გახსენით ოჯახი.
+	Your system's fonts folder couldn't be updated: {error}	სისტემის შრიფტების საქაღალდის განახლება ვერ მოხერხდა: {error}
 	Off	გამორთული
 	above	ზემოთ
 	Square	კვადრატი

@@ -525,8 +525,7 @@ fn hidden_translucent_art_in_an_element_nests_no_knockout_masks() {
         assert!(kept.contains("display=\"none\"") && !left_out.contains("display=\"none\""), "in a symbol {in_symbol}: {kept}");
         assert!(!masks_nest(&kept), "in a symbol {in_symbol}: {kept}");
         assert!(!warnings.iter().any(|w| w.contains("many different opacities")), "in a symbol {in_symbol}: {warnings:?}");
-        assert!(left_out.contains("<mask "), "in a symbol {in_symbol}: {left_out}");
-        assert_eq!(kept.matches("<mask ").count(), left_out.matches("<mask ").count(), "in a symbol {in_symbol}: {kept}");
+        assert_eq!([&kept, &left_out].map(|svg| svg.matches("<mask ").count()), [10, 10], "in a symbol {in_symbol}: {kept}");
         let (a, b) = (resvg_render(&left_out, 60, 60), resvg_render(&kept, 60, 60));
         assert_eq!(a.over_white(30, 30), b.over_white(30, 30), "in a symbol {in_symbol}");
     }

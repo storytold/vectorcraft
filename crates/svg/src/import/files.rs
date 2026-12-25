@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::LinkInfo;
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::links::missing_placeholder;
 
 use super::circles::{Images, Usage};
@@ -41,7 +42,8 @@ pub const MAX_NESTED_SVG_IMAGES: usize = 256;
 /// parsed, and an image that fails is read again wherever it is shown.
 pub const MAX_NESTED_SVG_READS: usize = 1024;
 
-/// Most bytes of nested SVG image text an imported SVG may read, decoded or not, all reads together.
+/// Most bytes of nested SVG image text an imported SVG may read, decoded or not, all reads together,
+/// with what is written into the images' text before usvg reads it.
 pub const MAX_NESTED_SVG_TEXT: u64 = 512 << 20;
 
 /// Most bytes the image data URLs an imported SVG shows may decode to, those in its SVG images
@@ -85,7 +87,7 @@ pub(in crate::import) struct Files {
     too_many_svg_images: AtomicBool,
     /// How many nested SVG images were read so far, decoded or not.
     svg_reads: AtomicUsize,
-    /// The bytes of text those reads took.
+    /// The bytes of text those reads took, with what changing it before usvg reads it added.
     svg_text: AtomicU64,
     /// SVG images were left out for exceeding [`MAX_NESTED_SVG_READS`] or [`MAX_NESTED_SVG_TEXT`].
     too_much_svg_read: AtomicBool,
@@ -101,6 +103,8 @@ pub(in crate::import) struct Files {
     data_bytes: AtomicU64,
     /// Images were left out for their data URLs decoding past [`MAX_DATA_URL_BYTES`].
     too_much_data: AtomicBool,
+    /// Images were left out for want of the memory for their samples.
+    no_memory: AtomicBool,
     /// What usvg makes of the SVG and of the SVG images read so far, all together ([`budget`]):
     /// elements, bytes of copied style values, selector tests, and the elements made and read
     /// converting patterns, masks, clip paths, filters and markers.
@@ -461,11 +465,13 @@ impl Files {
             return None;
         }
         match self.source(bytes, link) {
-            Some(Source::Svg(svg)) => {
+            Ok(Some(Source::Svg(svg))) => {
                 let inside = *inside.get_or_insert_with(|| depth::height(xml, MAX_ELEMENT_DEPTH).unwrap_or(MAX_ELEMENT_DEPTH));
                 Some(self.svg_file(svg, file, inside, counted, reading))
             }
-            source => Some(source.map_or_else(|| Outcome::not_read("is not an image VectorCraft reads"), Outcome::shown)),
+            Ok(Some(source)) => Some(Outcome::shown(source)),
+            Ok(None) => Some(Outcome::not_read("is not an image VectorCraft reads")),
+            Err(TooLarge) => Some(Outcome::not_read("is too large for the available memory")),
         }
     }
 
@@ -524,16 +530,26 @@ impl Files {
 
     /// What usvg gets for a file read (`bytes`, linked by `link`): a raster as [`shown`] gives it
     /// (formats usvg doesn't read are stored as PNG) or an SVG, its own links not read yet; `None`
-    /// for anything else.
-    fn source(&mut self, bytes: Vec<u8>, link: LinkInfo) -> Option<Source> {
+    /// for anything else, and an error for an image there isn't enough memory for.
+    fn source(&mut self, bytes: Vec<u8>, link: LinkInfo) -> Result<Option<Source>, TooLarge> {
         let Ok(format) = image::guess_format(&bytes) else {
             // Unpacked once, here, within what the SVGZ images may unpack to.
-            let text = crate::text_within(&bytes, &self.unpacked).ok()?;
-            return text.contains("<svg").then(|| Source::Svg(Arc::new(SvgFile { text: Arc::from(text.as_ref()), sources: HashMap::new() })));
+            let Ok(text) = crate::text_within(&bytes, &self.unpacked) else { return Ok(None) };
+            let svg = || Source::Svg(Arc::new(SvgFile { text: Arc::from(text.as_ref()), sources: HashMap::new() }));
+            return Ok(text.contains("<svg").then(svg));
         };
-        let (kind, bytes) = self.keep(shown(Arc::new(bytes), format)?);
+        let Some(shown) = shown(Arc::new(bytes), format)? else { return Ok(None) };
+        let (kind, bytes) = self.keep(shown);
         self.links.insert(key(&bytes), Linked { link, missing: false });
-        Some(Source::Raster(kind, bytes))
+        Ok(Some(Source::Raster(kind, bytes)))
+    }
+
+    /// [`shown`] for a data URL's image, one there isn't enough memory for left out, noted.
+    fn shown(&self, bytes: Bytes, format: image::ImageFormat) -> Option<Shown> {
+        shown(bytes, format).unwrap_or_else(|TooLarge| {
+            self.no_memory.store(true, Ordering::Relaxed);
+            None
+        })
     }
 
     /// What usvg gets for `shown`, with its CMYK TIFF, when it has one, noted to store in its
@@ -622,6 +638,9 @@ impl Files {
         }
         if self.too_much_data.load(Ordering::Relaxed) {
             notes.push(format!("images were left out: together their data URLs decode to more than {} MB", MAX_DATA_URL_BYTES >> 20));
+        }
+        if self.no_memory.load(Ordering::Relaxed) {
+            notes.push("images were left out: they are too large for the available memory".into());
         }
         if let Ok(warnings) = self.changes.lock() {
             notes.extend(warnings.iter().cloned());
@@ -791,7 +810,7 @@ impl Files {
             },
             _ => return Decoded::Nothing,
         };
-        match shown(bytes, format) {
+        match self.shown(bytes, format) {
             Some(shown) => {
                 let (kind, bytes) = self.keep(shown);
                 Decoded::Raster(kind, bytes)
@@ -874,6 +893,26 @@ impl Files {
         }
     }
 
+    /// The room for changing `text`, an SVG image's whose own bytes are counted: those, what is left of
+    /// [`MAX_NESTED_SVG_TEXT`], and one byte more. Writing that comes to the limit leaves that byte, and
+    /// room used up is past the limit ([`Files::count_text`]).
+    fn room_for(&self, text: &str) -> usize {
+        let left = MAX_NESTED_SVG_TEXT.saturating_sub(self.svg_text.load(Ordering::Relaxed));
+        usize::try_from(left).unwrap_or(usize::MAX).saturating_add(text.len()).saturating_add(1)
+    }
+
+    /// The bytes of SVG image text read once `written` bytes are made of `text`, whose own are counted.
+    fn text_with(&self, text: &str, written: usize) -> u64 {
+        self.svg_text.load(Ordering::Relaxed).saturating_add(written.saturating_sub(text.len()) as u64)
+    }
+
+    /// The SVG images' text comes to `read` bytes now: is that within [`MAX_NESTED_SVG_TEXT`]? Past it
+    /// the text counts too, so that an image shown again isn't changed again.
+    fn count_text(&self, read: u64) -> bool {
+        self.svg_text.store(read, Ordering::Relaxed);
+        read <= MAX_NESTED_SVG_TEXT
+    }
+
     /// [`Files::svg`]'s image once it is counted.
     fn svg_tree(&self, text: &str, file: Option<Arc<SvgFile>>, opts: &usvg::Options) -> Option<ImageKind> {
         // The SVG holding it is refused already: no more images are read.
@@ -894,7 +933,12 @@ impl Files {
         // or not the image is shown.
         let (spent, cost) = self.measured(&xml, left)?;
         // The colors usvg can't read, as in the SVG holding it (`import`).
-        let (colored, unread) = colors::readable(text, &xml);
+        let (colored, unread, dropped) = colors::readable_counting(text, &xml);
+        // What changing them adds counts as text read, whether or not it is used, and each time where an
+        // entity repeats an element, though the text holds it once.
+        if !self.count_text(self.text_with(text, colored.as_ref().map_or(text.len(), String::len).saturating_add(dropped))) {
+            return leave_out(&self.too_much_svg_read, true);
+        }
         let note = |after: &roxmltree::Document| {
             if let Some(mut found) = self.unread_colors.lock().ok().filter(|_| unread) {
                 found.find(&xml, after);
@@ -920,7 +964,14 @@ impl Files {
             }
         };
         // Its text with the custom properties worked out, unless that can't be read or is past a limit.
-        let resolved = variables::resolve(text, text, &xml);
+        // What that adds counts as text read, as above.
+        let most = self.room_for(text);
+        let mut room = most;
+        let resolved = variables::resolve(text, text, &xml, &mut room);
+        let written = resolved.as_ref().map_or(0, |r| r.svg.len().saturating_add(r.dropped)).max(most - room);
+        if !self.count_text(self.text_with(text, written)) {
+            return leave_out(&self.too_much_svg_read, true);
+        }
         let read = resolved.as_ref().and_then(|r| {
             let xml = super::parse(&r.svg).ok()?;
             let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
@@ -951,16 +1002,20 @@ impl Files {
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
         let mut edits = Edits::default();
-        let groups = Groups { mixing: mixing_in_image(text, &xml, &mut edits)?, clip_paths: clip_path_ids(&xml) };
+        let most = self.room_for(text);
+        let mut room = most;
+        let Some(mixing) = mixing_in_image(text, &xml, &mut edits, &mut room) else {
+            self.count_text(self.text_with(text, most));
+            return leave_out(&self.too_much_svg_read, true);
+        };
+        let groups = Groups { mixing, clip_paths: clip_path_ids(&xml) };
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
-        let keyed = edits.apply(text);
-        // What the edits add counts as text read. They leave the elements measured above.
-        let read = self.svg_text.load(Ordering::Relaxed).saturating_add(keyed.len().saturating_sub(text.len()) as u64);
-        if read > MAX_NESTED_SVG_TEXT {
+        let (keyed, repeated) = edits.apply_counting(text);
+        // What the edits add counts as text read, as above. They leave the elements measured above.
+        if !self.count_text(self.text_with(text, keyed.len().saturating_add(repeated))) {
             return leave_out(&self.too_much_svg_read, true);
         }
-        self.svg_text.store(read, Ordering::Relaxed);
         // In the text usvg gets: the edits can write what a style sheet gives where usvg drops the rule.
         let edited = match &keyed {
             Cow::Owned(edited) => Some(super::parse(edited).ok()?),
@@ -1066,28 +1121,32 @@ fn raster(format: image::ImageFormat) -> Option<RasterKind> {
 /// keeps its inks as a CMYK TIFF ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]), and a CMYK JPEG
 /// or TIFF that is turned keeps them turned ([`vectorcraft_doc::cmyk::turned_cmyk`]). `None` when
 /// the pixels can't be read, and for a TIFF with more strips or tiles than the decoder can count
-/// ([`vectorcraft_doc::cmyk::oversized_tiff`]), before any decoder opens it.
-fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Option<Shown> {
+/// ([`vectorcraft_doc::cmyk::oversized_tiff`]), before any decoder opens it. An error when there
+/// isn't enough memory for the samples of a CMYK image, of a TIFF with extra samples or of a TIFF
+/// compressed with CCITT Group 3.
+fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown>, TooLarge> {
     use image::ImageFormat as F;
     if vectorcraft_doc::cmyk::oversized_tiff(&bytes).is_some() {
-        return None;
+        return Ok(None);
     }
     let orientation =
         matches!(format, F::Png | F::Jpeg | F::Gif | F::WebP | F::Tiff).then(|| vectorcraft_doc::cmyk::exif_orientation(&bytes)).flatten();
     if let Some(kind) = raster(format)
         && orientation.is_none()
     {
-        return Some(Shown { kind, bytes, cmyk: None });
+        return Ok(Some(Shown { kind, bytes, cmyk: None }));
     }
     let tiff = image::guess_format(&bytes).ok() == Some(F::Tiff);
-    let (mut img, icc) = if tiff { tiff_pixels(&bytes)? } else { decoded(&bytes, format)? };
+    let pixels = if tiff { tiff_pixels(&bytes)? } else { decoded(&bytes, format) };
+    let Some((mut img, icc)) = pixels else { return Ok(None) };
     let ppi = vectorcraft_doc::ppi::resolution(&bytes);
     // The resolution describes the stored pixels; a quarter turn swaps its axes.
     let quarter = orientation.is_some_and(|o| o.to_exif() >= 5);
     let shown_ppi = ppi.map(|(x, y)| if quarter { (y, x) } else { (x, y) });
+    // Without the memory for its inks a CMYK image is left out, not shown without them.
     let cmyk = match orientation {
-        Some(o) if matches!(format, F::Jpeg | F::Tiff) => vectorcraft_doc::cmyk::turned_cmyk(&bytes, o, shown_ppi).map(|(tiff, _)| tiff),
-        None if tiff => vectorcraft_doc::cmyk::stored_cmyk_tiff(&bytes, ppi),
+        Some(o) if matches!(format, F::Jpeg | F::Tiff) => vectorcraft_doc::cmyk::turned_cmyk(&bytes, o, shown_ppi)?.map(|(tiff, _)| tiff),
+        None if tiff => vectorcraft_doc::cmyk::stored_cmyk_tiff(&bytes, ppi)?,
         _ => None,
     };
     if let Some(orientation) = orientation {
@@ -1105,11 +1164,13 @@ fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Option<Shown> {
         // A profile the encoder doesn't take leaves the image without one.
         let _ = image::ImageEncoder::set_icc_profile(&mut encoder, icc);
     }
-    img.write_with_encoder(encoder).ok()?;
+    if img.write_with_encoder(encoder).is_err() {
+        return Ok(None);
+    }
     if let Some(ppi) = shown_ppi {
         png = vectorcraft_doc::ppi::with_png_resolution(&png, ppi);
     }
-    Some(Shown { kind: ImageKind::PNG, bytes: Arc::new(png), cmyk })
+    Ok(Some(Shown { kind: ImageKind::PNG, bytes: Arc::new(png), cmyk }))
 }
 
 /// Can a PNG of `img`'s samples carry ICC profile `icc`? Its color space must be the samples':
@@ -1119,12 +1180,15 @@ fn png_takes_icc(img: &image::DynamicImage, icc: &[u8]) -> bool {
     vectorcraft_doc::cmyk::icc_color_space(icc) == Some(want)
 }
 
+/// An image's pixels with the ICC profile their samples are in, when it has one.
+type Pixels = (image::DynamicImage, Option<Vec<u8>>);
+
 /// The pixels of encoded image `bytes` (`format` when their bytes don't say), as stored, decoded
 /// within [`vectorcraft_doc::MAX_RASTER_ALLOC`], counted as decoded and as RGBA, as Open and Place
 /// decode them, with the ICC profile their samples are in when the file carries one the decoder
 /// can read (a TIFF's read by [`vectorcraft_doc::cmyk::tiff_icc_profile`]); `None` when they
 /// can't be.
-fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
     let max = vectorcraft_doc::MAX_RASTER_ALLOC;
     let kind = craft_image_codecs::detect(bytes).or_else(|| format.extensions_str().iter().find_map(|e| craft_image_codecs::from_extension(e)))?;
     let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, kind)?;
@@ -1139,23 +1203,31 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<(image::DynamicIm
 }
 
 /// The pixels of TIFF `bytes`, as stored, read as Open and Place read them: a TIFF with extra
-/// samples (CMYK or gray with alpha) as RGBA, CMYK converted with the active color settings
-/// ([`vectorcraft_doc::cmyk::extra_samples_tiff_rgba`]); a 1-bit TIFF compressed with CCITT Group
-/// 3 as RGBA ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]); others by [`decoded`], a CMYK TIFF
+/// samples (CMYK or gray with alpha) as RGBA, CMYK converted through the CMYK profile it embeds or
+/// the active color settings ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]); a 1-bit TIFF
+/// compressed with CCITT Group 3 as RGBA ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]); others by [`decoded`], a CMYK TIFF
 /// that stores one plane per ink with its inks written together first
 /// ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]). Pixels the image decoder reads come with the
 /// TIFF's ICC profile; the other readers give sRGB pixels, without one. `None` when they can't be
-/// read.
-fn tiff_pixels(bytes: &[u8]) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+/// read, and an error when there isn't enough memory for extra samples, inks or a Group 3 image's
+/// pixels.
+fn tiff_pixels(bytes: &[u8]) -> Result<Option<Pixels>, TooLarge> {
     use image::DynamicImage::ImageRgba8;
-    let cms = vectorcraft_color::cms::active();
-    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false)) {
-        return Some((ImageRgba8(img), None));
+    use vectorcraft_doc::cmyk::Group3Error;
+    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes)? {
+        return Ok(Some((ImageRgba8(img), None)));
     }
     if let Some(read) = vectorcraft_doc::cmyk::group3_tiff_rgba(bytes) {
-        return read.ok().map(|img| (ImageRgba8(img), None));
+        return match read {
+            Ok(img) => Ok(Some((ImageRgba8(img), None))),
+            Err(Group3Error::TooLarge { .. }) => Err(TooLarge),
+            Err(Group3Error::Damaged(_)) => Ok(None),
+        };
     }
-    decoded(bytes, image::ImageFormat::Tiff).or_else(|| decoded(&vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, None)?, image::ImageFormat::Tiff))
+    if let Some(read) = decoded(bytes, image::ImageFormat::Tiff) {
+        return Ok(Some(read));
+    }
+    Ok(vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, None)?.and_then(|tiff| decoded(&tiff, image::ImageFormat::Tiff)))
 }
 
 /// No image: left out, noted in `why` when `noted`.
@@ -1285,7 +1357,7 @@ mod tests {
     fn a_linked_svgz_file_unpacks_once() {
         let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="1"/></svg>"#;
         let mut files = Files::default();
-        let source = files.source(crate::compress(inner), LinkInfo::new("a.svgz")).unwrap();
+        let source = files.source(crate::compress(inner), LinkInfo::new("a.svgz")).unwrap().unwrap();
         files.sources.insert("a.svgz".into(), source);
         assert_eq!(files.unpacked.load(Ordering::Relaxed), inner.len() as u64);
         let resolver = files.resolver(2);
@@ -1293,7 +1365,7 @@ mod tests {
         assert_eq!(files.unpacked.load(Ordering::Relaxed), inner.len() as u64);
         drop(resolver);
         files.unpacked.store(MAX_SVGZ, Ordering::Relaxed);
-        assert!(files.source(crate::compress(inner), LinkInfo::new("b.svgz")).is_none(), "past the cap");
+        assert!(files.source(crate::compress(inner), LinkInfo::new("b.svgz")).unwrap().is_none(), "past the cap");
     }
 
     /// An SVG image gets what the SVGs around it leave of the depth cap.
@@ -1808,6 +1880,139 @@ mod tests {
             assert_eq!(files.left_out().is_empty(), shown, "{room}");
             // The elements of an image left out leave room for others.
             assert_eq!(files.spent().elements > 0, shown, "{room}");
+        }
+    }
+
+    /// An SVG image whose text grows past the text cap before usvg reads it is left out, and isn't read
+    /// again where it is shown again. Style sheets stop being written in `style`s at the cap.
+    #[test]
+    fn an_svg_image_that_grows_past_the_text_cap_is_read_once() {
+        let long = "a".repeat(1000);
+        let rects = r#"<rect width="1" height="1"/>"#.repeat(50);
+        let set = r#"<rect width="1" height="1" font-family="var(--f)"/>"#.repeat(50);
+        let links = r##"<linearGradient href="#a"/>"##.repeat(200);
+        let mixes = crate::export::MIXES;
+        // The image, bytes it grows by at least, and whether its style sheet is what is written.
+        let images = [
+            (format!(r#"<style>rect{{font-family:{long}!important}}</style><g {mixes}="true">{rects}</g>"#), 45 * long.len(), true),
+            (format!(r#"<style>rect[style]{{stroke:red}}rect{{font-family:{long}}}</style><g style="--c:red">{rects}</g>"#), 45 * long.len(), true),
+            (format!(r#"<g style="--f:{long}">{set}</g>"#), 45 * long.len(), false),
+            (format!(r#"<linearGradient id="a" gradientTransform="scale(2)"/>{links}<rect width="1" height="1"/>"#), 200 * 40, false),
+            (format!("<style>g{{fill:unset!important;stroke:unset!important}}</style>{}{rects}", "<g/>".repeat(200)), 200 * 30, false),
+        ];
+        for (body, written, sheet) in images {
+            let svg = doc(&body);
+            let len = svg.len() as u64;
+            let read = |files: &Files| {
+                let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+                (matches!(kind, Some(ImageKind::SVG(_))), files.svg_reads.load(Ordering::Relaxed), files.svg_text.load(Ordering::Relaxed))
+            };
+            let files = Files::default();
+            let (shown, _, text) = read(&files);
+            assert!(shown && text >= len + written as u64, "{text}: {:?}", files.left_out());
+            assert!(files.left_out().is_empty());
+            // Room for its own text twice, and not for what is written.
+            assert!(len < written as u64);
+            let files = Files::default();
+            files.svg_text.store(MAX_NESTED_SVG_TEXT - 2 * len, Ordering::Relaxed);
+            let (shown, reads, text) = read(&files);
+            assert!(!shown && reads == 1, "{reads}");
+            assert!(if sheet { text == MAX_NESTED_SVG_TEXT + 1 } else { text > MAX_NESTED_SVG_TEXT }, "{text}");
+            assert_eq!(files.left_out().len(), 1, "{:?}", files.left_out());
+            assert_eq!(read(&files), (false, 1, text));
+        }
+    }
+
+    /// Styles written for an element an entity repeats count each time, though the text holds them once.
+    #[test]
+    fn styles_written_for_repeated_entities_count_toward_the_text_cap() {
+        let long = "a".repeat(1000);
+        let uses = "&r;".repeat(20);
+        let mixes = crate::export::MIXES;
+        let svg = format!(
+            r#"<!DOCTYPE svg [<!ENTITY r "<rect width='1' height='1' style='opacity:1'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><style>rect{{font-family:{long}!important}}</style><g {mixes}="true"/>{uses}</svg>"#
+        );
+        let files = Files::default();
+        let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+        assert!(matches!(kind, Some(ImageKind::SVG(_))), "{:?}", files.left_out());
+        assert!(files.svg_text.load(Ordering::Relaxed) >= 20 * long.len() as u64);
+    }
+
+    /// What each step writes for an element an entity repeats counts each time, with all else that is
+    /// written, and an image that comes to the text cap exactly is shown.
+    #[test]
+    fn text_written_for_repeated_entities_counts_up_to_the_text_cap() {
+        let long = "a".repeat(1000);
+        let links = format!(r#"<linearGradient id="a" gradientTransform="scale(2)"/>{}"#, r##"<linearGradient href="#a"/>"##.repeat(200));
+        let mixes = crate::export::MIXES;
+        // An image that shows the element with the attributes `repeated` 20 times after `before`. Its own
+        // text is longer than all that is written.
+        let image = |repeated: &str, before: &str| {
+            let (uses, own) = ("&r;".repeat(20), "x".repeat(40_000));
+            format!(
+                r#"<!DOCTYPE svg [<!ENTITY r "<rect width='1' height='1' {repeated}/>">]><svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><!--{own}-->{before}{uses}</g></svg>"#
+            )
+        };
+        // Whether the image is shown with `spent` bytes read before it, and the bytes read then.
+        let read = |svg: &str, spent: u64| {
+            let files = Files::default();
+            files.svg_text.store(spent, Ordering::Relaxed);
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.svg_text.load(Ordering::Relaxed))
+        };
+        let mixing = format!(r#"<style>rect{{font-family:{long}!important}}</style><g {mixes}="true"/><g>"#);
+        let images = [
+            ("a variable", image("font-family='var(--f)'", &format!(r#"<g style="--f:{long}">"#))),
+            (
+                "a style sheet with a variable",
+                image("style='opacity:1'", &format!(r#"<style>rect[style]{{stroke:red}}rect{{font-family:{long}}}</style><g style="--c:red">"#)),
+            ),
+            ("a style sheet with a mark", image("style='opacity:1'", &mixing)),
+        ];
+        // Those past the first, which takes the place of a style sheet or a custom property.
+        let again = 19 * (long.len() - "var(--f)".len()) as u64;
+        for (what, svg) in &images {
+            let (shown, text) = read(svg, 0);
+            assert!(shown && text >= svg.len() as u64 + again, "{what}: {text}");
+            assert_eq!(read(svg, MAX_NESTED_SVG_TEXT - text), (true, MAX_NESTED_SVG_TEXT), "{what}");
+            assert!(!read(svg, MAX_NESTED_SVG_TEXT - text + 1).0, "{what}");
+        }
+        // The transforms written count besides the repeated styles.
+        let grown = |svg: &str| read(svg, 0).1 - svg.len() as u64;
+        let transforms = grown(&doc(&links));
+        assert!(transforms > 200 * 20, "{transforms}");
+        assert!(grown(&image("style='opacity:1'", &format!("{links}{mixing}"))) >= again + transforms);
+        // Colors: 19 copies of `fill:inherit`, and the first in place of `fill:unset`.
+        assert_eq!(grown(&image("style='fill:unset'", "<g>")), 19 * 12 + 2);
+    }
+
+    /// The transforms written for what an entity repeats, and the names they get in style sheets, count as
+    /// they do where the file holds each copy.
+    #[test]
+    fn transforms_written_for_repeated_entities_count_as_those_of_copies() {
+        let grown = |svg: &str| {
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))), "{:?}", files.left_out());
+            files.svg_text.load(Ordering::Relaxed) - svg.len() as u64
+        };
+        let server = "<linearGradient id='a' gradientTransform='scale(2)'/>";
+        let sheet = "<style>[gradientTransform]{opacity:1}</style>";
+        for (before, repeated) in [
+            (server.to_string(), "<linearGradient href='#a'/>"),
+            // One that is empty is written over.
+            (server.to_string(), "<linearGradient href='#a' gradientTransform=''/>"),
+            // One with its own gets a copy under another name.
+            (format!("{sheet}{server}<linearGradient href='#a'/>"), "<linearGradient gradientTransform='scale(3)'/>"),
+            (format!("{server}<linearGradient href='#a'/>"), sheet),
+        ] {
+            let svg = |doctype: &str, copies: &str| {
+                format!(r#"{doctype}<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">{before}{copies}<rect width="1" height="1"/></svg>"#)
+            };
+            let entity = svg(&format!(r#"<!DOCTYPE svg [<!ENTITY r "{repeated}">]>"#), &"&r;".repeat(20));
+            let copies = svg("", &repeated.repeat(20));
+            assert!(grown(&copies) > grown(&svg("", repeated)), "{repeated}");
+            assert_eq!(grown(&entity), grown(&copies), "{repeated}");
         }
     }
 

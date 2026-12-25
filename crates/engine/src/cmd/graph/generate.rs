@@ -4,15 +4,17 @@ use super::axis::{LABEL_SIZE, MAX_CATEGORY_TICKS, MAX_TICK_MARKS, one_line, rada
 use super::columns::{Allowance, ColumnArt, column_art, column_designs};
 use super::data::fmt_value;
 use super::labels::{
-    Gen, Role, SHADOW_BUDGET, SHADOW_OPACITY, blank_label, filled_lines_on, label_extra_height, label_shift, label_size, label_width, polyline,
-    recolour_text, runs, shadow_of,
+    Gen, Role, SHADOW_BUDGET, SHADOW_OPACITY, blank_label, filled_lines_on, label_extra_height, label_shift, label_size, label_width, polyline, runs,
+    shadow_of, whiten_text,
 };
 use super::markers::{MARKER_BUDGET, marker_cost, marker_designs};
 use super::series::{
     picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_gradients, with_series_group_opacity, with_series_opacity,
+    with_series_overprint,
 };
 use super::{
-    Arc, BezPath, Color, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, shapes,
+    Arc, BezPath, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, default_white,
+    shapes,
 };
 
 /// Build the graph's children: with each series' column design (Object › Graph › Column) when the document has it,
@@ -394,15 +396,16 @@ impl<'a> Plot<'a> {
     }
 
     fn mark(&self, i: usize, series_fill: bool, stroke: Paint, width: f64) -> (Paint, Paint, f64) {
-        series_marks(self.g, i, series_fill, stroke, width)
+        series_marks(self.g, i, series_fill, stroke, width, self.b.d.color_mode)
     }
 
     /// The stroke paint and width series `s`'s filled marks and its legend swatch get when the series keeps no stroke
     /// of its own: a white line between stacked segments, area bands and pie wedges, none on other marks.
     fn mark_stroke(&self, s: usize) -> (Paint, f64) {
+        let white = Paint::solid(default_white(self.b.d.color_mode));
         match self.kind(s) {
-            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => (Paint::solid(Color::WHITE), 0.25),
-            GraphKind::Pie => (Paint::solid(Color::WHITE), 0.5),
+            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => (white, 0.25),
+            GraphKind::Pie => (white, 0.5),
             _ => (Paint::None, 0.0),
         }
     }
@@ -507,7 +510,8 @@ impl<'a> Plot<'a> {
         let at = ring.centre + dir(mid) * (ring.hole + (ring.rad - ring.hole) * 0.62);
         let t = self.b.label(Role::Legend, Point::new(at.x, at.y + self.ls * 0.35), &label, Justify::Center, true);
         // White on a dark wedge, unless the legend labels were given a colour of their own.
-        self.wedge_labels.push(if dark && picks_legend_fill(self.g) { recolour_text(&t, Color::WHITE) } else { t });
+        let mode = self.b.d.color_mode;
+        self.wedge_labels.push(if dark && picks_legend_fill(self.g) { whiten_text(&t, mode) } else { t });
     }
 
     /// The pie's category name.
@@ -1092,7 +1096,8 @@ impl<'a> Plot<'a> {
                 }
             }
             let name = g.series.get(s).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Series {}", s + 1));
-            let grp = with_series_group_opacity(g, s, self.b.series(&name, s, with_series_opacity(g, s, with_series_gradients(g, s, items))));
+            let marks = with_series_overprint(g, s, with_series_opacity(g, s, with_series_gradients(g, s, items)));
+            let grp = with_series_group_opacity(g, s, self.b.series(&name, s, marks));
             self.b.out.push(grp);
         }
         self.b.out.append(&mut self.on_top);

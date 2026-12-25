@@ -35,10 +35,13 @@ use std::io::Read as _;
 use super::lex::find;
 use crate::ps;
 
+pub(crate) use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, texts_in, type_as_read, wrapped_around};
 pub(crate) use blend::{MAX_BLEND_OBJECTS, MAX_KEYS as MAX_BLEND_KEYS, PLUGIN as BLEND_PLUGIN, blend_reads};
+#[cfg(test)]
+pub(crate) use brush::PAINTED_VISITS;
 pub(crate) use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, art_weight, brushes_kept, plugin_name as brush_plugin_name, read_brush_object,
     turn_over as turn_brush_art_over,
@@ -56,8 +59,8 @@ pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
+pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
-pub(crate) use read::TYPE_STYLE_UNREAD;
 #[cfg(test)]
 pub(crate) use read::objects_read;
 #[cfg(test)]
@@ -65,22 +68,24 @@ pub use read::read;
 #[cfg(test)]
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
-    BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_SYMBOLS, ParsedStyle,
-    join_and, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_over_page, read_parsed_style, read_program,
-    read_style_list, scale_perspective, slot_frame, slot_of, symbol_art_member, take_plane,
+    BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
+    MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, join_and, parse_art_style, parsed_moves_with, parsed_type_color,
+    parsed_type_pattern, read_over_page, read_parsed_style, read_program, read_style_list, scale_perspective, slot_frame, slot_of, symbol_art_member,
+    take_plane,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
     Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
+pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
-pub(crate) use read::{clip_by_type, is_look_slot};
+pub(crate) use read::{clip_by_type, is_look_slot, with_parts};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Least editing data read, decompressed (bytes), whatever the machine: 512 MiB on 64-bit builds (a
 /// 30 MB poker box template with embedded rasters unpacks to 322 MiB), 256 MiB in a 32-bit address

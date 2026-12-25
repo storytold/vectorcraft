@@ -230,6 +230,32 @@ fn anchors_taken_out_of_a_selected_group_stay_in_place() {
     }
 }
 
+/// An item of `select.anchorsMany` with mode replace takes `segments`, which it selects with their endpoints on a
+/// selected path. A segment the path does not have, a value that is not a list of pairs, and another mode are errors that
+/// change nothing.
+#[test]
+fn replacing_picked_anchors_takes_segments_too() {
+    let (mut s, a, b) = session();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let many = |s: &mut Session, segments: Value, mode: &str| {
+        let items = json!([{"id": a.0, "anchors": [[0, 0]], "segments": segments}, {"id": b.0, "anchors": [[0, 0]], "segments": [[0, 0]]}]);
+        s.execute("select.anchorsMany", &json!({"items": items, "mode": mode}))
+    };
+    many(&mut s, json!([[0, 1]]), "replace").unwrap();
+    let picked = s.active().unwrap().selection.clone();
+    assert_eq!(picked.objects, [a], "a path that is not selected stays so");
+    assert_eq!(picked.partial(a), Some(&[(0, 0), (0, 1), (0, 2)].into()));
+    assert_eq!(picked.segments, [(a, [(0, 1)].into())].into());
+    for (segments, mode) in [(json!([[0, 9]]), "replace"), (json!([0]), "replace"), (Value::Null, "replace"), (json!([[0, 1]]), "add")] {
+        let error = many(&mut s, segments.clone(), mode).unwrap_err();
+        assert!(matches!(error, EngineError::BadParams { .. }), "{segments} with {mode}: {error}");
+        assert_eq!(s.active().unwrap().selection, picked, "{segments} with {mode}");
+    }
+    many(&mut s, json!([]), "replace").unwrap();
+    let selection = &s.active().unwrap().selection;
+    assert_eq!((selection.partial(a), selection.segments.is_empty()), (Some(&[(0, 0)].into()), true), "the anchors alone");
+}
+
 #[test]
 fn subtracting_an_anchorless_path_takes_it_out_of_a_selected_group() {
     let (mut s, a, b) = session();

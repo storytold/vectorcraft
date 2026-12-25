@@ -92,7 +92,7 @@ pub(super) fn separation_ink(vals: &[V], names: &mut Names) -> Option<(Paint, Op
         return None;
     }
     let color = super::mesh::ink(a, names)?;
-    let name = names.text(name)?;
+    let name = names.swatch(name)?;
     if name == "None" {
         return None;
     }
@@ -147,7 +147,7 @@ fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Opt
         let [c, m, y, k] = before.get(from..from + 4)? else { return None };
         Color::cmyk(unit(*c), unit(*m), unit(*y), unit(*k))
     };
-    let name = names.text(name)?;
+    let name = names.swatch(name)?;
     let paint = Paint::Solid { color: color.tinted(tint), swatch: Some(name.clone()), tint };
     Some((paint, Some(Named { name, color, tint, spot: true })))
 }
