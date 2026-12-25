@@ -724,7 +724,7 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
     let again = match &mut p.ready {
         Some(Ok(Read::Paste(paste))) => match &mut paste.pasted {
             Ok(Some(Pasted::Copy(decoded))) => copy(&mut decoded.source),
-            Ok(Some(Pasted::Image(_, Ok(read)))) => read.imported().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
+            Ok(Some(Pasted::Image(_, Ok(read), _))) => read.imported().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
             Ok(None) => paste.clipboard.imported.as_ref().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
             _ => None,
         },
