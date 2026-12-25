@@ -1940,10 +1940,10 @@ impl Builder<'_> {
 }
 
 /// Is `e`, on the whole object, an effect any object is read with? Of the Distort & Transform
-/// effects: Transform without copies (Random is never read), Twist, a Tweak that moves nothing,
-/// Pucker & Bloat at 0, Free Distort when its corners make a parallelogram (an affine map), and Zig
-/// Zag (on objects other than type only where it draws its drawn look's outline: `read::ops`'
-/// `styled`). Which objects Transform, Twist and Free Distort are read on is
+/// effects: Transform without copies (Random is never read), Twist, a Tweak that moves nothing, Free
+/// Distort when its corners make a parallelogram (an affine map), and Pucker & Bloat and Zig Zag (on
+/// objects other than type only where they draw their drawn look's outlines, Pucker & Bloat at 0
+/// aside: `read::ops`' `styled`). Which objects Transform, Twist and Free Distort are read on is
 /// `read::ops`' `moves_with`.
 fn any_object_takes(e: &Effect) -> bool {
     match e.id.as_str() {
@@ -1959,13 +1959,13 @@ fn any_object_takes(e: &Effect) -> bool {
         | "path.offsetPath"
         | "path.outlineObject"
         | "path.outlineStroke"
+        | "distort.puckerBloat"
         | "distort.twist"
         | "distort.tweak"
         | "distort.zigZag" => true,
         // Copies are drawn as one path, its fills under all its strokes, where the file paints each
         // copy's fill and stroke in turn.
         "distort.transform" => e.params["copies"].as_i64() == Some(0),
-        "distort.puckerBloat" => e.params["amount"].as_f64() == Some(0.0),
         "distort.freeDistort" => affine(&e.params),
         id => is_pathfinder(id),
     }

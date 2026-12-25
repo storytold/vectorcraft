@@ -1598,14 +1598,32 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 
 #[test]
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
-    let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
-    let a = bloat.subpaths[0].anchors[0].p;
-    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
-    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
-    let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
-    let a = pucker.subpaths[0].anchors[0].p;
-    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
+    // The corner (0, 0) of the square around (50, 50), whose handles lie on it.
+    let corner = |amount: f64| {
+        let out = run("distort.puckerBloat", json!({"amount": amount}), &square());
+        assert_eq!(out.subpaths[0].anchors.len(), 4, "{amount}: no anchors are added");
+        out.subpaths[0].anchors[0]
+    };
+    let near = |p: Point, x: f64, y: f64| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+    // Where the anchor goes, on both axes; its handles go as far the other way.
+    for (amount, anchor) in [(50.0, 25.0), (-50.0, -25.0), (100.0, 50.0), (200.0, 100.0), (-200.0, -100.0)] {
+        let (a, handle) = (corner(amount), -anchor);
+        assert!(near(a.p, anchor, anchor), "{amount}: the anchor {a:?}");
+        assert!(near(a.h_in, handle, handle) && near(a.h_out, handle, handle), "{amount}: the handles {a:?}");
+    }
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
+}
+
+#[test]
+fn pucker_bloat_moves_a_curves_own_handles() {
+    use craft_geom::Anchor;
+    let (p, q) = (Point::new(0.0, 0.0), Point::new(100.0, 100.0));
+    let anchors = vec![Anchor::with_handles(p, p, Point::new(40.0, 0.0)), Anchor::with_handles(q, Point::new(100.0, 60.0), q)];
+    let path = PathData::single(SubPath::new(anchors, false));
+    let out = crate::distort::pucker_bloat(&path, Rect::new(0.0, 0.0, 100.0, 100.0), -50.0);
+    let [a, z] = [out.subpaths[0].anchors[0], out.subpaths[0].anchors[1]];
+    assert_eq!((a.p, a.h_out), (Point::new(-25.0, -25.0), Point::new(45.0, 25.0)));
+    assert_eq!((z.p, z.h_in), (Point::new(125.0, 125.0), Point::new(75.0, 55.0)));
 }
 
 #[test]
