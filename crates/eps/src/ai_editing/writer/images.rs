@@ -23,8 +23,8 @@ pub(in crate::ai_editing) const COLORIZED: &str =
 pub(in crate::ai_editing) const COLORIZED_OVERPRINT: &str =
     "the overprint of images written in the process color that colorizes them is left out of the editing data for other apps";
 pub(in crate::ai_editing) const COLORIZED_LINKS: &str = "linked colorized images are written without that color in the editing data for other apps";
-pub(in crate::ai_editing) const LINKS_EMBEDDED_14: &str =
-    "linked images are written as embedded images in the editing data for other apps: version 14 files hold no preview of a linked file";
+pub(in crate::ai_editing) const LINKS_EMBEDDED_OLDER: &str =
+    "linked images are written as embedded images in the editing data for other apps in the form of versions 14 to 16";
 pub(in crate::ai_editing) const LINKS_EMBEDDED: &str =
     "linked images in opacity masks, pattern tiles and symbols are written as embedded images in the editing data for other apps";
 
@@ -404,7 +404,7 @@ impl Writer<'_> {
     }
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
-    /// placed file with a preview ([`Self::placed_file`]), except in version 14 data, in a part of the
+    /// placed file with a preview ([`Self::placed_file`]), except in an older version's data, in a part of the
     /// data written on `%_` lines (other than a styled object's copy on the layers,
     /// [`Self::styled_object`]) and in a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
     /// cut to a clipping path, the image is in a clipping group of that path; a raster of pixels
@@ -421,7 +421,8 @@ impl Writer<'_> {
         let doc = self.doc;
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
-        let placed = im.link.is_some() && !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
+        let older = self.version.number().is_some();
+        let placed = im.link.is_some() && !older && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
@@ -498,7 +499,7 @@ impl Writer<'_> {
             }
             other => {
                 if other.is_some() {
-                    self.warn(if self.v14 { LINKS_EMBEDDED_14 } else { LINKS_EMBEDDED });
+                    self.warn(if older { LINKS_EMBEDDED_OLDER } else { LINKS_EMBEDDED });
                 }
                 match (window, &read) {
                     (Some(window), Some(read)) => {

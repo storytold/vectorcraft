@@ -377,8 +377,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   which); transparency, live effects and object names don't survive it (transparent images are flattened or
   omitted, hidden objects go to a hidden layer, are omitted or made visible), and type is set again in the
   reader's fonts. Legacy type in `.ai` files in PostScript form is read on open. It waits for testing by users
-  who hand files back. The open pull request [#14025](https://github.com/storytold/vectorcraft/pull/14025) writes the editing copy
-  in the form of version 14 too, which `main` does not do yet; the other versions between 7 and the current form are missing.
+  who hand files back. The PDF-compatible file can also have its editing copy in the older form of
+  version 14, 15 or 16; versions 8 to 13 and the Japanese version 3 are missing.
 - **Evidence:** the issues above; 28 of the 350 issues measured on 2026-10-10 are about `.ai`/EPS (about 22 people, the most common single
   format theme), 20 fixed, and the 8 open ones are about structure (layers, guides, speed, live objects), not missing
   art. No real-file `.ai` corpus (users' files may be used locally, never committed).

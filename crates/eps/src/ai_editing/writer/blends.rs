@@ -1,7 +1,7 @@
 //! Blends: a live blend as the `.ai` reader reads one ([`crate::import`]'s `.ai` reader, `blend.rs`
 //! and `read/containers.rs`' `end_blend`).
 //!
-//! The blend's own art on `%_` lines: `0 Ae` (not in version 14 data), a group of its key objects, each with an
+//! The blend's own art on `%_` lines: `0 Ae` (not in an older version's data), a group of its key objects, each with an
 //! `/ArtDictionary` naming it a key (`ShapeBlendPathType` `K`) and its id (`ShapeBlendPathID`, a
 //! letter or digit), and its spine as an unpainted path named the spine (`S`), written only when the
 //! blend has a spine of its own; then its steps drawn, a group on plain lines; then `0 Ae`,

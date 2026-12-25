@@ -108,17 +108,17 @@ impl OmissionFacts {
 }
 
 /// Has `n` a shown stroke that is written as its filled outline or its brush's art: one that a plain
-/// line can't draw, and in version 14 data (`v14`) one with a gradient ([`Writer::direct_stroke`])?
-/// A gradient along or across the stroke and one the data can't hold are written as their average
-/// color ([`Writer::items`]), which a plain line draws.
-fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
+/// line can't draw, and one with a gradient in the data of a version before 16 (`outlined`,
+/// [`Writer::direct_stroke`])? A gradient along or across the stroke and one the data can't hold are
+/// written as their average color ([`Writer::items`]), which a plain line draws.
+fn outlines_a_stroke(n: &Node, outlined: bool) -> bool {
     super::visible_items(n).into_iter().any(|i| {
         let AppearanceItem::Stroke(s) = i else { return false };
         if s.path_gradient().is_some() {
             let averaged = StrokeLayer { paint: Paint::solid(Color::BLACK), ..s.clone() };
             return !crate::ai_ops::plain_stroke(&averaged);
         }
-        !crate::ai_ops::plain_stroke(s) || (v14 && matches!(&s.paint, Paint::Gradient(g) if super::paints::writable_gradient(&g.gradient)))
+        !crate::ai_ops::plain_stroke(s) || (outlined && matches!(&s.paint, Paint::Gradient(g) if super::paints::writable_gradient(&g.gradient)))
     })
 }
 
@@ -127,18 +127,18 @@ fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
 /// object that isn't a path. When the clipping path can't paint its fills and strokes, they are paths
 /// of their own: its fills come before the other children and move them, and its strokes come after
 /// them. The clipping path itself is then unpainted.
-fn moved_in_clip(first: &Node, i: usize, count: usize, v14: bool) -> bool {
-    let apart = super::splits(first) || outlines_a_stroke(first, v14);
+fn moved_in_clip(first: &Node, i: usize, count: usize, outlined: bool) -> bool {
+    let apart = super::splits(first) || outlines_a_stroke(first, outlined);
     super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
 }
 
 /// Returns serialized changes within the reader's limit when their targets remain safe after import.
-/// `v14`: the data is version 14's.
+/// `outlined`: gradient strokes are written as their outlines, in the data of a version before 16.
 fn changes_kept(
     art: &Node,
     overrides: &[vectorcraft_doc::SymbolOverride],
     omissions: &mut HashMap<*const Node, OmissionFacts>,
-    v14: bool,
+    outlined: bool,
 ) -> Option<Vec<u8>> {
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
@@ -156,7 +156,7 @@ fn changes_kept(
         let mut n = art;
         for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
             let Some(kids) = group_kids(n) else { break };
-            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
+            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), outlined)) {
                 return None;
             }
             let Some(c) = kids.get(i as usize) else { break };
@@ -173,7 +173,7 @@ fn changes_kept(
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !o.is_empty() {
             let kept = match super::visible_items(n).as_slice() {
                 [one] if super::translucent(one) => false,
-                _ if super::splits(n) || outlines_a_stroke(n, v14) => {
+                _ if super::splits(n) || outlines_a_stroke(n, outlined) => {
                     o.fill.is_none() && o.stroke.is_none() && vectorcraft_doc::symbol_overrides::part(art, &o.path).is_some()
                 }
                 _ => true,
@@ -222,7 +222,8 @@ impl Writer<'_> {
             && self.keeps_scale(symbol, xf)
             && (overrides.is_empty()
                 || sym.is_some_and(|s| {
-                    let Some(json) = changes_kept(&s.art, overrides, &mut self.symbol_omissions, self.v14) else { return false };
+                    let outlined = !self.version.holds(16);
+                    let Some(json) = changes_kept(&s.art, overrides, &mut self.symbol_omissions, outlined) else { return false };
                     let e = format!("%_{} /String ({OVERRIDES_KEY}) ,\n", ps::bytes(hex_encode(&json).as_bytes()));
                     self.instance_entries = Some((n.id, e));
                     true
@@ -500,7 +501,7 @@ impl Writer<'_> {
             return false;
         }
         self.keep_since(before);
-        let ae = if self.v14 { "" } else { "0 Ae\n" };
+        let ae = if self.version.number().is_some() { "" } else { "0 Ae\n" };
         let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n{ae}{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
         self.defined_symbols.insert(name.to_string());
         self.symbol_defs.push(text);
@@ -531,12 +532,12 @@ impl Writer<'_> {
 
     /// The symbol list, after the palette: the names of the symbols defined in the document's order
     /// (the Symbols panel's), between `%AI24_BeginSymbolList` and `%AI24_EndSymbolList`
-    /// (`%AI10_BeginSymbolList` and `%AI10_EndSymbolList` in version 14 data) in a non-printing block.
+    /// (`%AI10_BeginSymbolList` and `%AI10_EndSymbolList` in an older version's data) in a non-printing block.
     pub(in crate::ai_editing) fn symbol_list(&self, s: &mut String) {
         if self.symbol_defs.is_empty() {
             return;
         }
-        let since = if self.v14 { 10 } else { 24 };
+        let since = if self.version.number().is_some() { 10 } else { 24 };
         let _ = writeln!(s, "%AI5_Begin_NonPrinting\nNp\n%AI{since}_BeginSymbolList");
         for sym in &self.symbol_doc.symbols {
             if self.defined_symbols.contains(&sym.name) {

@@ -206,12 +206,13 @@ const ART_SETTINGS: [(&str, &str); 14] = [
 ];
 
 /// An Art brush's parameters, its art the section `art`: `None` for options the reader doesn't read
-/// ([`art_settings`]).
-fn art_params(a: &ArtBrush, art: &str) -> Option<String> {
+/// ([`art_settings`]). The `newest` files have a field, `0 0`, that older versions' don't.
+fn art_params(a: &ArtBrush, art: &str, newest: bool) -> Option<String> {
     let settings = art_settings(a)?;
     let mut numbers = vec![1.0];
     numbers.extend(settings);
-    Some(format!("2 / {art}/ / / / / 0 0/ 5 0 0 0 /  {}", nums6(&numbers)))
+    let field = if newest { " 0 0/" } else { "" };
+    Some(format!("2 / {art}/ / / / /{field} 5 0 0 0 /  {}", nums6(&numbers)))
 }
 
 /// Most opacity masks in one another's art in a brush's art: a brush's art section writes its art
@@ -409,8 +410,8 @@ impl Writer<'_> {
         let (params, art) = match &b.kind {
             BrushKind::Calligraphic(c) => (calligraphic_params(c), None),
             BrushKind::Scatter(s) => (scatter_params(s, &section)?, Some((s.art.clone(), Affine::IDENTITY))),
-            BrushKind::Art(_) if self.v14 => return None,
-            BrushKind::Art(a) => (art_params(a, &section)?, Some((a.art.clone(), Affine::IDENTITY))),
+            BrushKind::Art(_) if !self.version.holds(15) => return None,
+            BrushKind::Art(a) => (art_params(a, &section, self.version.number().is_none())?, Some((a.art.clone(), Affine::IDENTITY))),
             BrushKind::Pattern(_) | BrushKind::Bristle(_) => return None,
         };
         let read_art = match &art {
