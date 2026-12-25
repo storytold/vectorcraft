@@ -2577,7 +2577,9 @@ takes; giving both is an error, as is a `paint` that gives no paint, and with ne
 where `swatch` names a global or spot swatch (a process color takes no tint), saves a tint swatch below 100% in
 `swatch.new` (without `mode`, `global` and `spot`), and gives its color alone in `swatch.edit`. Both refuse `paint`
 next to another param that names a paint, and a `tint` in a `paint` that names no swatch. In both
-commands a `keepModel` inside `paint` goes before the command's own; `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
+commands a `keepModel` inside `paint` goes before the command's own. `swatch.new` with `addToLibrary` (`true` for the
+current library, or a library's id or name) or `newLibrary: name` also adds each new swatch to that library of the
+Libraries panel (see Libraries). `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
 art's colours (by default as global swatches the art links to).
 `swatch.move {names, to?, group?}` reorders swatches or moves them into or out of a colour group (as dragging
 them in the Swatches panel does); give colour group names instead to reorder the groups. Dropping a swatch on art
@@ -3963,8 +3965,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
-  inks converted through the color settings and not through the profile the file embeds. An RGB PSD or
-  PSB file is read without its profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
+  inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
+  `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
+  file's profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
   it is read, and stored without a profile. A HEIC file whose ICC profile can't be read or is not of RGB colors is read
   as sRGB. One without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
   with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
@@ -6645,7 +6648,8 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 `text.rescanFonts`, `text.useDocumentFonts`, `document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
 `color.loadProfile`, `color.removeProfile`, `file.print`, `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
-`edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. Calling one of these throws
+`edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. It cannot ask `swatch.new`
+for a library with `addToLibrary` or `newLibrary`, since that changes the library. Calling one of these throws
 an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document
 has unsaved changes.
 
@@ -10557,6 +10561,24 @@ a hard shadow as a path and turns a blurred one into an image. Extrude & Bevel (
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"shadow":true,"shadowPosition":"below","shadowDistance":10,"shadowBounds":150}}}}
 ```
 
+## 3D environment
+
+Revolve, Extrude & Bevel, Inflate and Rotate take `environment` (`"studio"`, the default, `"studioSoft"`,
+`"studioContrast"`, `"overcast"`, `"sunset"`, `"warehouse"` or `"night"`), `environmentRotation` (degrees, -180..180,
+default 0; about the page's vertical axis, counterclockwise seen from above) and `environmentIntensity` (0..200%, default
+100), set with `effect.apply` or `effect.setParams` in one undo step. They set the surroundings the surface reflects while
+`shade` is on, scaled by `ambient`: at `ambient` 0 nothing is reflected. A material with a low `roughness` or a high `metallic`
+shows the most. With the three defaults only a material other than the default reflects the studio in the shaded faces;
+any other setting is reflected by every material while `ambient` and `environmentIntensity` are both above 0. A `"rendered"` image draws `studio` as even ambient light without
+reflections and reflects the other environments. Wireframe draws the same edges
+in every environment, `effect.lightingPreset` leaves it unchanged, and Export 3D Object does not write it. An unknown
+name, a value out of range or of another type, and any of the three on the Classic effects are refused before the document
+changes. The names, ranges and defaults are VectorCraft's own. See [three-d.md](three-d.md#environment).
+
+```json
+{"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"environment":"sunset","environmentRotation":45,"material":{"roughness":0.2,"metallic":1}}}}}
+```
+
 ## 3D render mode
 
 Revolve, Extrude & Bevel, Inflate and Rotate take `render`, an object whose `mode` is `"shaded"` (the default),
@@ -10633,7 +10655,7 @@ panel makes no document edit. The command is unavailable during Presentation Mod
 Revolve, Extrude & Bevel, Inflate and Rotate take `material`, an object with `roughness` (0..1, default 1) and
 `metallic` (0..1, default 0), the Roughness and Metallic of **Window › 3D and Materials** › Materials › Properties,
 set with `effect.apply` or `effect.setParams` in one undo step. A key left out takes its default. The default
-material draws the surface as it was drawn before materials existed; in shaded rendering (`shade` true, not
+material in the default [environment](#3d-environment) draws the surface as it was drawn before materials existed; in shaded rendering (`shade` true, not
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
 `inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). For
@@ -11737,6 +11759,24 @@ another color, it comes in under a numbered name ("Ink 2"), or as the document's
 the pattern links to it. A pattern the document holds with its art linked to the document's own color of that name is
 reused only under the item's name, the pattern's name in the item, or a numbered copy of one. `library.get` lists them as
 `gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
+
+`swatch.new` with `addToLibrary` or `newLibrary` adds the swatches it makes to a library too, as Add To My Library in the
+New Swatch dialog does ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
+`addToLibrary: true` takes the current library (a new "My Library" when there is none), and an id or a name takes that
+one; `newLibrary: name` makes a library and makes it the current one. `addToLibrary: false` and a null for either param
+ask for no library, as leaving the param out does. Asking for a library with both, or for one that isn't there, is an
+error. Each item is named after its swatch: a spot swatch and a tint of one keep the ink's name, a tint of a process
+color is added as the color it shows, a gradient has no placement, freeform points or swatch links, and a pattern
+brings the resources its art uses. The result's `library: {id, items: [{kind, name, existing}]}` lists them, `existing` marking an item with
+the same contents that was already there. An item's `name` is its name in the library, which can differ from the
+swatch's: an item already there keeps its name, and a new one is cut to 256 characters and gets a number when the library
+has another item of its kind with that name. The library is saved before the swatches are made: when it can't be saved, the
+command is an error, no swatch is made and there is no undo step for one. Typing in progress is kept as a step of its own
+before that, as before any other edit. The undo step of the swatches doesn't take the items
+out of the library, nor does a `command.batch` that rolls back after a later step fails. An action records and plays the
+swatches without the library, also those in a recorded Batch run; steps a client gives `command.batch` or `action.batch` itself use it, for `action.batch`
+on every file or data set. Scripts and plug-ins can't ask for a library with either param. The dialog's check box is off each time it
+opens, and its new library name starts as "My Library", with a number when a library has that name.
 
 A color theme is a color group of one to five colors ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
 `library.add {kind: "colorTheme", colorGroup, name?}` adds color group `colorGroup` of the document as one, named `name`,
@@ -16733,6 +16773,19 @@ are VectorCraft's own rules. A tap in Presentation Mode runs nothing. Under Vect
 while a modal dialog is open runs nothing, and fingers already down when it opens make no tap when they lift, during
 the dialog or after it closes.
 
+With the same setting on, holding a finger or a pen still on the canvas for 0.8 seconds opens the canvas context menu
+there. In the Touch workspace, holding an object selects it and opens the Context widget
+([the help page](https://helpx.adobe.com/illustrator/using/illustrator-touch-workspace.html)): a floating bar with Cut,
+Copy, Paste, Duplicate, Bring to Front, Send to Back, Group, Ungroup, Lock and Delete, and with More Options, which opens
+the context menu. The bar leaves out an action that does not fit the selection: one plain object shows neither Group
+(for several objects) nor Ungroup (for a group). A hold on a locked object, which can't be selected, opens the context
+menu, and so does a hold on a canvas too small for the bar. The tool drops the press, so a hold draws and moves nothing
+and adds no undo step. The actions in the bar, the length of the hold, and the context menu for the Artboard and
+Intertwine tools and while type is edited are VectorCraft's own rules. A tool at work keeps the press, and nothing opens: Twirl, Pucker and Bloat, the Zoom tool with
+Animated Zoom on, a tool that goes on from an earlier press, such as the Pen with a path it draws, and one whose press
+has already made an edit, such as Delete Anchor Point. Nothing opens for a finger once a pen has been seen, in
+Presentation Mode or under a dialog either.
+
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
 draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
 **Snap Keyboard Nudges to Grid** (`snapKeyboardNudgesToGrid`, off by default) makes plain arrow keys step to
@@ -17861,7 +17914,8 @@ Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web). Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
-its allocation limit. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
+its allocation limit; their inks convert through the CMYK profile the file embeds or, without a usable one, the
+active color settings. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
 for `document.open` below.
 Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
 the composite fonts its type and graph labels name, including those of the symbols, patterns and brushes it uses.
@@ -19421,12 +19475,20 @@ member's own fills and strokes, an image's fills and strokes that no Convert to 
 shape, and characters that draw nothing (spaces and line breaks without an underline or strikethrough) left out, with
 the patterns it uses, which the patterns category lists as Pattern Objects and `objects.patterns` counts; with `selectionOnly`, those in the selection),
 `patternNames` (the patterns those objects use), `gradientObjects` (`[{id, name, gradients, kinds}]`: every object filled or
-stroked with a gradient, by the same rules as `patternObjects` and leaving out a gradient whose stops (a freeform
-gradient's points) are all at an opacity of 0, with the gradients it uses: the name of the gradient
+stroked with a gradient, by the same rules as `patternObjects` and leaving out a gradient that draws nothing (a freeform
+gradient with points of its own, all at an opacity of 0, or any other gradient with stops of which none colors a part
+of it above opacity 0, such as an opaque stop out of order that colors no stretch of some width; a gradient with neither
+points nor stops is listed), with the gradients it uses: the name of the gradient
 swatch a gradient is linked to, else its kind's name, such as `Linear gradient`, `Radial gradient` or `Freeform gradient`;
 `kinds` gives, for each of `gradients`, the kind (`linear`, `radial`, `conic`, `diamond` or `freeform`) of a gradient
 named by its kind and null for a swatch's name; the gradients category
-lists them as Gradient Objects and `objects.gradients` counts them; gradient swatches no art uses are not listed; with
+lists them as Gradient Objects and `objects.gradients` counts them; an object is also listed with the gradients in its
+opacity mask, unless the mask is disabled, and with those in the art of each symbol it shows, as an instance or as an
+inline graphic in type, symbols nested in that art included; an instance of a dynamic symbol takes its own changes to
+the art; the masks and symbols of objects that do not draw them (those inside a compound path or compound shape, a
+clipping path without paint, a Repeater's boundary) add nothing, and neither do the fills and strokes of symbol art that
+a Repeater paints in a sampled color, though the opacity masks and the inline graphics of type in that art still do;
+gradient meshes, the gradients that effects draw and gradient swatches no art uses are not listed; with
 `selectionOnly`, those in the selection), `gradientNames` (the gradients those objects use), `spotObjects`
 (`[{id, name, spotColors}]`: every object filled or stroked with a spot color swatch, as a solid color or in the
 stops of a gradient that color a part of it above opacity 0 (a stop at opacity 0 counts only where it mixes with a
@@ -21003,7 +21065,7 @@ VectorCraft's own rules:
 
 PSD files (`.psd`, and `.psb`, the large document format) place as their merged image, the
 flattened picture every PSD file carries: Bitmap, Grayscale, Duotone, Indexed, RGB, CMYK
-(converted with the colour settings' CMYK) and Lab, at 1, 8, 16 and 32 bits per channel, sized by their resolution.
+and Lab, at 1, 8, 16 and 32 bits per channel, sized by their resolution.
 A document with transparency keeps it. `file.place {path}` links the file like any image (`links.update` reads it
 again when it changes).
 
@@ -21015,6 +21077,27 @@ the opened file needs `acknowledgeLoss: true`. The rest are VectorCraft's own ru
 ink from a color book shows in the plain color the file stores as its alternate, or in black when it stores none; a
 channel the file does not describe is a black ink; saved selections stay out, and a file that holds only those shows
 its first channel in gray.
+
+The merged image, and the image of each layer that comes in as RGB, of an RGB PSD or PSB file carries the RGB ICC
+profile the file embeds (image resource 1039 in the
+[published PSD file format specification](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/)), as does the
+merged image of an Indexed file. The color numbers stay in the profile's space, those of a 16-bit file rounded to 8
+bits per channel, and the image shows, exports and samples its colors through the profile, as a tagged PNG does. These
+are VectorCraft's own rules:
+
+- A profile that is damaged, not of RGB colors, of 10 MiB or more or that can't convert to sRGB is left out, and the
+  file opens as one without a profile. So is the profile of a 32-bit file, whose colors are stored as sRGB.
+- A solid color fill layer's CMYK, Lab or Grayscale color is converted into the file's profile. When the profile only
+  converts out of its space, the color keeps its sRGB numbers and the fill's image carries no profile. Layer masks
+  carry no profile.
+- Merged layers, blend modes and adjustments work on the file's color numbers. When a fill whose color
+  can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
+  image of that merge carries no profile. A fill that is hidden doesn't cause this: one at 0 opacity, one its layer mask
+  hides, one in a group that is merged at 0 opacity or whose mask hides the fill, and one clipped to a layer it doesn't
+  overlap or whose mask hides it. When a group or a layer that others are clipped to keeps its mask in the document, the
+  mask can be turned off there, and the fill's color is then only approximate.
+- The copies of the profile the layers of one file carry take at most the memory allowed for one image. The layers past
+  that are converted to sRGB and carry none.
 
 `file.place` with `layers: true` embeds a PSD or PSB file's layers as objects instead, and `hiddenLayers: true`
 brings the hidden layers in, hidden. The

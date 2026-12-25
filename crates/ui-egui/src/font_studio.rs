@@ -8,7 +8,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, announce,
+    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, WrapWidth,
+    announce,
 };
 use craft::ui::dialog::Dialog;
 use craft::ui::display::Text;
@@ -520,12 +521,12 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                     }
                 }
                 for (key, original) in colors {
-                    listed_row(ui, |ui, line| {
+                    list_row(ui, key, |ui| {
                         Text::new(format!("#{key}")).show(ui);
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
-                            updated |= listed_number(ui, view, line, &format!("{} #{key}", tr(name)), component, 0..=255);
+                            updated |= listed_number(ui, view, &format!("{} #{key}", tr(name)), component, 0..=255);
                         }
                         if updated {
                             palette.retain(|code, _| !code.eq_ignore_ascii_case(key));
@@ -1682,6 +1683,15 @@ fn control_list(ui: &mut egui::Ui, salt: &str, height: f32, rows: impl FnOnce(&m
     });
 }
 
+/// A row of a [`control_list`] whose controls continue on a new line. Each line is as high as its own tallest control, in
+/// the pass that measures the section around the list and in the pass that paints it, so the section shows the last line
+/// whole. In a line of `ui.horizontal_wrapped`, a control shorter than the line above takes its own height while it is
+/// measured and the height of the line above once it is painted. The ids of the controls belong to `key`, so a focused one
+/// keeps the focus when the rows above it change.
+fn list_row(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut controls: impl FnMut(&mut egui::Ui)) {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).id_salt(key).show(ui, |ui, _| controls(ui));
+}
+
 /// Scrolls the [`control_list`] around `control`, which shows its rows in `view`, when the control takes the focus outside of `view`.
 /// The dialog's body scrolls by itself to a control that the list shows ([`reveal_focused`]).
 fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
@@ -1691,32 +1701,18 @@ fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
     }
 }
 
-/// A [`captioned_number`] in a [`listed_row`] of a [`control_list`] that shows its rows in `view`. `line` grows to the
-/// field's height. → whether the value changed.
+/// A [`captioned_number`] in a [`control_list`] that shows its rows in `view`. → whether the value changed.
 fn listed_number<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     view: egui::Rect,
-    line: &mut f32,
     caption: &str,
     value: &mut N,
     range: std::ops::RangeInclusive<N>,
 ) -> bool {
     Text::new(caption.to_owned()).show(ui);
     let (field, changed) = number_field(ui, caption, value, range);
-    *line = line.max(field.rect.height());
     reveal_in_list(&field, view);
     changed
-}
-
-/// A wrapping row of number fields and lower controls in a [`control_list`]. `add` sets the height of the tallest one.
-/// A painted line is as tall as the lines above it, but a sizing pass gives a line of lower controls only their height.
-/// The section around the list takes its height from that pass, so the last line takes the full height in both.
-fn listed_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui, &mut f32)) {
-    ui.horizontal_wrapped(|ui| {
-        let mut line = 0.;
-        add(ui, &mut line);
-        ui.expand_to_include_y(ui.cursor().top() + line);
-    });
 }
 
 /// The least width a drag gives the dialog, in points; a narrower window still shows the dialog at the window's width.
@@ -5841,7 +5837,8 @@ mod tests {
         assert!(name.width() > family.width() * 0.75, "Style name is {} wide beside a {} wide Family", name.width(), family.width());
     }
 
-    /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog.
+    /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog, and the section shows their
+    /// last line whole.
     #[test]
     fn color_palette_rows_wrap_in_a_narrow_dialog() {
         use crate::tests::panel_harness::Panel;
@@ -5868,6 +5865,20 @@ mod tests {
             let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
             assert!(top(last) > top(first), "{last} wraps below {first}");
         }
+
+        // The last field is in the last line. The section around the list has no scroll that could show the rest of it.
+        let blue = "Blue #FF0000";
+        panel.focus(blue);
+        panel.frame();
+        assert!(panel.focused(blue), "{blue} receives focus");
+        assert!(focused_shows_whole(&panel), "the section shows the whole {blue} field in the last line of its row");
+
+        // A new color's row goes above the focused field's row.
+        panel.app().ui.font_studio.as_mut().unwrap().features.layers = "A=B#FF0000+B#0066FF".into();
+        panel.frame();
+        let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
+        assert!(top("Red #0066FF") < top("Red #FF0000"), "the new color's row is above");
+        assert!(panel.focused(blue), "{blue} keeps the focus when a row is added above its row");
     }
 
     /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
