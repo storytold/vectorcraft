@@ -1079,7 +1079,8 @@ impl Writer<'_> {
 
     /// Can the patterns of `ap`'s fills and strokes paint those of an art style: each can be defined
     /// ([`Self::pattern_writable`]) and placed ([`Self::pattern_matrix`]), and the definitions fit
-    /// ([`PatternDefs::fit`])? Defines nothing.
+    /// ([`PatternDefs::fit`]), none having fallen short with no more room now ([`Self::stays_short`])?
+    /// Defines nothing.
     pub(super) fn style_patterns_fit(&self, ap: &vectorcraft_doc::Appearance) -> bool {
         let mut names = BTreeSet::new();
         for item in &ap.items {
@@ -1090,7 +1091,8 @@ impl Writer<'_> {
                 names.insert(pattern.as_str());
             }
         }
-        self.patterns.fit(&names, self.objects, self.max_objects)
+        let short = |name: &&str| self.patterns.find(name).is_none() && self.short_patterns.get(*name).is_some_and(|short| self.stays_short(*short));
+        !names.iter().any(short) && self.patterns.fit(&names, self.objects, self.max_objects)
     }
 
     /// The patterns that the fills and strokes of `ap` paint with, as an art style names them, for the

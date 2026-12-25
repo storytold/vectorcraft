@@ -823,19 +823,21 @@ impl Writer<'_> {
 
     /// Whether a definition that fell short as `short` still can't fit: there is no more room than
     /// there was then, no other definition has been written since, and no symbol in it that was too deep
-    /// to be defined is less deep now (or its art was already written [`MAX_TRIES`] times). Its art then
-    /// counts as left out again, without being written.
+    /// to be defined is less deep now (or its art was already written [`MAX_TRIES`] times).
+    pub(super) fn stays_short(&self, short: Shortfall) -> bool {
+        let objects = short.objects.is_some_and(|room| self.object_room() <= room);
+        let anchors = short.anchors.is_some_and(|room| self.copied_anchor_room() <= room);
+        let changed = self.definition_objects != short.defined || short.deep.is_some_and(|deep| self.defining_symbols.len() < deep);
+        (objects || anchors) && (!changed || short.tries >= MAX_TRIES)
+    }
+
+    /// [`Self::stays_short`], for a definition that the art being written needs: its art then counts as
+    /// left out again, without being written.
     pub(super) fn still_short(&mut self, short: Option<Shortfall>) -> bool {
-        let Some(Shortfall { objects, anchors, defined, deep, tries }) = short else { return false };
-        let objects = objects.is_some_and(|room| self.object_room() <= room);
-        let anchors = anchors.is_some_and(|room| self.copied_anchor_room() <= room);
-        let changed = self.definition_objects != defined || deep.is_some_and(|deep| self.defining_symbols.len() < deep);
-        if (!objects && !anchors) || (changed && tries < MAX_TRIES) {
-            return false;
-        }
-        self.depth_refusals += usize::from(deep.is_some());
+        let Some(short) = short.filter(|short| self.stays_short(*short)) else { return false };
+        self.depth_refusals += usize::from(short.deep.is_some());
         let before = self.charges();
-        self.leave_out(!objects);
+        self.leave_out(short.objects.is_none_or(|room| self.object_room() > room));
         self.replaced_since(before);
         true
     }

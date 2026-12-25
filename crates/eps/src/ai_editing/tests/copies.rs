@@ -765,6 +765,34 @@ fn one_repeat_of_a_pattern_counts_the_copies_in_it() {
     }
 }
 
+/// Type with a pattern whose repeat has no room for its anchors has tiles written a few times in a save,
+/// not again for each type object: neither that repeat nor the tile of a hidden pattern under it.
+#[test]
+fn a_repeat_past_the_anchor_limit_isnt_written_for_each_type_object() {
+    let save = |count: usize| {
+        let mut doc = tiled_document(200.0, 40.0 + 20.0 * count as f64, &["Dots", "Rows"]);
+        let art = polygon(&mut doc, 50);
+        doc.patterns[1] = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 40.0, 40.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Rows", vec![Arc::new(art)])
+        };
+        for i in 0..count {
+            let mut n = label(&mut doc, 10.0, 20.0 + 20.0 * i as f64, "Rows");
+            let hidden = AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(patterned("Dots", Affine::IDENTITY)) });
+            n.appearance = Appearance { items: vec![hidden, tiled_fill("Rows", Affine::IDENTITY)], ..Appearance::default() }.into();
+            put(&mut doc, n);
+        }
+        writer::TILES_WRITTEN.set(0);
+        let out = with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap());
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+        writer::TILES_WRITTEN.get()
+    };
+    let few = save(2);
+    assert!((1..=4).contains(&few), "{few}");
+    assert_eq!(save(8), few);
+}
+
 /// The small members of a pattern's tiles go on being written, for as long as there is room for them,
 /// when a member of 40 squares in one path has no room: the dots take up most of the room.
 #[test]
