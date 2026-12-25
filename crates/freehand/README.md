@@ -75,6 +75,13 @@ FreeHand 1 (`acf3`), 2 (`FHD2`), 3 (`FH31`), 4 and 5 (`AGD1`), 7 (`AGD2`), the `
 files that begin `ALDUS LZW`. The error names the version and says VectorCraft opens FreeHand 8
 to MX (11). A `FreeHand10` or `FreeHand11` text with no `AGD` header is recognised and reported
 as cut off in the header. The optional `0x1C` chunk wrapper is followed until the `AGD` header.
+
+A drawing in a MacBinary file (a 128-byte header, the data fork, then the resource fork) opens
+from its data fork. The header must be valid: bytes 0, 74 and 82 are zero, the name has 1 to 63
+bytes, the data fork is not empty, and the MacBinary II checksum matches or, in a MacBinary I
+file, everything from byte 99 on is zero. The drawing or its chunk wrapper must start right after
+the header. The resource fork is not read.
+
 When a PICT frame is also present, the engine tries FreeHand first only for a supported
 block with a dictionary and a nonempty record list. If decoding fails within the input
 limit, it tries the PICT frame. Open and Place report the format that actually loaded.
@@ -137,6 +144,9 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
   collection of MX files their owners supplied for local testing. The record sizes of version 8 were
   checked against one drawing copied as clipboard data. Those files are not in this repository.
+* **MacBinary files.** The header is a public format, and nothing about it is specific to
+  FreeHand. It was checked against 16 MX files stored with MacBinary II headers. No drawing with a
+  MacBinary I header was available to check.
 * **Attribute lists in version 8.** `ElemPropLst` and `StylePropLst` start with the number of pairs
   there is room for, then the number of pairs, as in version 9. The reference leaves the first number
   out of version 8. It comes from a drawing copied as FreeHand 8 clipboard data, whose 79 records line up
