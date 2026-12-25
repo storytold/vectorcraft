@@ -22117,12 +22117,14 @@ entries list them with their params. A right-click on type also has Spelling ›
 
 ### Language packs
 
-Languages other than English are spell-checked, and hyphenated, from **Language packs**: one per language, with its
+Languages other than English are spell-checked from **Language packs**: one per language, with its
 Hunspell dictionary, hyphenation patterns and licence texts, published by storytold/craft-i18n (release
 `language-packs-2`, whose `index.json` VectorCraft pins by its sha256). They are installed into the font store folder
 the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
-in an installed pack, then in the system's Hunspell dictionaries. The desktop app and `vectorcraft-cli` read the
-installed packs; the web app has none, and no `proof.*` commands.
+in an installed pack, then in the system's Hunspell dictionaries. German, Polish, Portuguese and Italian text also
+hyphenates from its installed pack. French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with
+bundled patterns hyphenate without a pack and do not read a pack's patterns. The desktop app and `vectorcraft-cli`
+read the installed packs; the web app has none, and no `proof.*` commands.
 
 - `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
   bytes, `licence`, `class`, `spelling`, `hyphenation` and `installed`), the packs in use (`installed`), the installs
@@ -23924,8 +23926,7 @@ past 100 sets 0 or 100; an explicit 0 stays distinct from unset), Adjust Horizon
 `diacriticHorizontal` and `diacriticVertical` (thousandths of an em, with the Character panel's -200, -100, -50, 0, 50,
 100 and 200 in their menus; a value typed below -1000 or past 1000 sets -1000 or 1000) and `language` (a name or tag from Document
 Setup's languages; English: USA stores the explicit default `null`, and a tag not in the list that the style
-already has is kept). Language sets the language the characters are shaped in; it does not change hyphenation
-or spelling.
+already has is kept). Language sets the language the characters are shaped, hyphenated and spell-checked in.
 Character Color holds `fill` and `stroke` (a paint: `{"type": "none"}` or a solid color; the menu lists None and
 the document's solid swatches, a global swatch or a tint of one as a paint linked to it), `fill_tint` and
 `stroke_tint` (percent, 0 to 100, for a paint linked to a global swatch), `stroke_width` (points, 0 to 4000000)
