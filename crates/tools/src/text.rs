@@ -198,9 +198,23 @@ struct HistoryState {
     anchor: usize,
     goal_x: Option<f64>,
     known: Option<(NodeId, String)>,
+    look: Option<SeenLook>,
     edits: Vec<OwnEdit>,
     stepped: bool,
     preedit: Option<Preedit>,
+}
+
+/// A story's look ([`TypeTool::story_look`]) and the document revision it was taken at.
+type SeenLook = ((u64, u64), u64);
+
+/// Hashes what is written to it, so that a value's `Debug` text is hashed without being kept.
+struct HashWriter(std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for HashWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        std::hash::Hasher::write(&mut self.0, s.as_bytes());
+        Ok(())
+    }
 }
 
 /// How many undo steps [`TypeTool::edits`] keeps.
@@ -326,6 +340,9 @@ pub struct TypeTool {
     /// The edited object's plain text as the tool last left or saw it, so that after Undo or Redo
     /// the caret goes to the end of the span the step changed.
     known: Option<(NodeId, String)>,
+    /// How the edited story looked after the last Undo, Redo, command or paste into another frame, while
+    /// `followed` has a paste. `None` once the tool has edited the text after that.
+    look: Option<SeenLook>,
     /// The tool's own last undo steps, oldest first.
     edits: Vec<OwnEdit>,
     /// The command that ran was Undo or Redo ([`TypeTool::after_history_step`]).
@@ -348,6 +365,9 @@ const PASTE: &str = "text.paste";
 /// What the tool is told after [`PASTE`], once the engine has moved the edit to the frame that the
 /// pasted text ends in.
 const PASTE_FOLLOWED: &str = "text.pasteFollowed";
+
+/// What the tool is told right before [`PASTE`] runs, with what was typed before it in the document.
+const PASTE_STARTS: &str = "text.pasteStarts";
 
 /// Copied type on its way into the edited object through `text.paste`.
 struct Pasting {
@@ -710,7 +730,8 @@ impl TypeTool {
         let (start, end) = (edit::floor_char(&text, start), edit::floor_char(&text, end));
         let clear: Vec<u64> = self.story_others(cx).iter().map(|f| f.0).collect();
         let mut out = self.commit();
-        self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, look: Self::story_look(cx, id), end });
+        // What was typed before goes into the document first, and [`PASTE_STARTS`] takes the look then.
+        self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, look: 0, end });
         out.push(Action::Exec(PASTE.into(), json!({"id": id.0, "start": start, "end": end, "clear": clear})));
         out.push(Action::Notify(PASTE.into()));
         out
@@ -727,42 +748,52 @@ impl TypeTool {
         self.goal_x = None;
         self.pasted_from = Some(EditPlace { id, caret: paste.end, text: text_hash(&paste.text), look: paste.look });
         if text == paste.text {
-            self.known = Some((id, text));
+            (self.known, self.look) = (Some((id, text)), None);
         } else {
             self.note_edit(true, id, (&paste.text, paste.end), (&text, self.caret));
         }
     }
 
+    /// `text.paste` is about to run: the story looks now as Undo of it leaves it.
+    fn paste_starts(&mut self, cx: &ToolContext) {
+        if let Some(paste) = &mut self.pasting {
+            paste.look = Self::story_look(cx, paste.id);
+        }
+    }
+
     /// The edit is in the frame that the text pasted last ends in: when that is another frame than
-    /// the one pasted into, note it.
+    /// the one pasted into, note it. A paste that left the story as it was made no step to note.
     fn paste_followed(&mut self, cx: &ToolContext) {
         let (Some(from), Some(id)) = (self.pasted_from.take(), self.editing) else { return };
-        let Some(text) = Self::text(cx, id).filter(|_| id != from.id).map(|t| text_hash(&t.plain_text())) else { return };
-        if self.followed.len() >= OWN_EDITS_MAX {
-            self.followed.remove(0);
+        if id == from.id {
+            return self.note_look(cx);
         }
-        self.followed.push((from, EditPlace { id, caret: self.caret, text, look: Self::story_look(cx, id) }));
+        let Some(text) = Self::text(cx, id).map(|t| text_hash(&t.plain_text())) else { return };
+        let look = Self::story_look(cx, id);
+        if look != from.look {
+            if self.followed.len() >= OWN_EDITS_MAX {
+                self.followed.remove(0);
+            }
+            self.followed.push((from, EditPlace { id, caret: self.caret, text, look }));
+        }
         self.remember(cx);
     }
 
     /// After Undo of a paste whose caret followed the text into another frame, the edit goes back to
-    /// the frame pasted into, and after Redo to the other frame → whether it did. The texts of the
-    /// two frames before and after the step tell which paste it was, and the story's formatting tells
-    /// it for a paste of the same characters.
+    /// the frame pasted into, and after Redo to the other frame → whether it did. The text and the
+    /// formatting of the story before and after the step tell which paste it was, so another step, such
+    /// as a style given to the pasted text, leaves the edit where it is.
     fn follow_step(&mut self, cx: &ToolContext, undo: bool) -> bool {
-        let Some((id, known)) = &self.known else { return false };
-        let (id, was) = (*id, text_hash(known));
-        let now = |place: &EditPlace| Self::text(cx, place.id).is_some_and(|t| text_hash(&t.plain_text()) == place.text);
+        let Some(id) = self.editing.filter(|_| !self.followed.is_empty()) else { return false };
+        let Some((_, was)) = self.look else { return false };
+        let now = Self::story_look(cx, id);
         let step = self.followed.iter().rfind(|(from, to)| {
             let (left, entered) = if undo { (to, from) } else { (from, to) };
-            // The steps that leave the pasted text where it is (a style given to it) stay in the frame,
-            // unless they give the story back the look it had before the paste.
-            let looks_undone = || from.look != to.look && Self::story_look(cx, from.id) == from.look;
-            (left.id, left.text) == (id, was) && now(entered) && !(undo && now(to) && !looks_undone())
+            left.id == id && left.look == was && entered.look == now
         });
         let Some((from, to)) = step.copied() else { return false };
         let entered = if undo { from } else { to };
-        if self.editing != Some(id) || !Self::is_selected(cx, entered.id) {
+        if !Self::is_selected(cx, entered.id) {
             return false;
         }
         if let Some(e) = self.edits.iter_mut().rfind(|e| e.done == undo && e.id == from.id && e.before == from.text) {
@@ -776,8 +807,13 @@ impl TypeTool {
     /// The hash of the text and formatting of the story `id` belongs to: each frame's runs, ruby and
     /// paragraph styles.
     fn story_look(cx: &ToolContext, id: NodeId) -> u64 {
+        use std::fmt::Write as _;
+        use std::hash::Hasher as _;
         let frames: Vec<_> = cx.doc.story_of(id).into_iter().map(|f| Self::text(cx, f).map(|t| (&t.runs, &t.ruby, &t.para, &t.paras))).collect();
-        text_hash(&format!("{frames:?}"))
+        let mut out = HashWriter(Default::default());
+        // A `HashWriter` takes every write.
+        let _ = write!(out, "{frames:?}");
+        out.0.finish()
     }
 
     /// Whether `id` or a group or layer that holds it is selected.
@@ -895,7 +931,7 @@ impl TypeTool {
         self.editing = Some(id);
         self.fresh = None;
         self.listed = None;
-        self.known = None;
+        (self.known, self.look) = (None, None);
         self.caret = caret;
         self.anchor = caret;
         self.story.clear();
@@ -935,6 +971,18 @@ impl TypeTool {
     /// Note the edited object's text as it is in the document now.
     fn remember(&mut self, cx: &ToolContext) {
         self.known = self.editing.and_then(|id| Some((id, Self::text(cx, id)?.plain_text())));
+        self.note_look(cx);
+    }
+
+    /// Note how the edited story looks in the document now, while a paste is there to follow.
+    fn note_look(&mut self, cx: &ToolContext) {
+        let Some(id) = self.editing.filter(|_| !self.followed.is_empty()) else {
+            self.look = None;
+            return;
+        };
+        if self.look.is_none_or(|(revision, _)| revision != cx.revision) {
+            self.look = Some((cx.revision, Self::story_look(cx, id)));
+        }
     }
 
     /// After a command from outside the tool: unless it was Undo or Redo, a command that changed
@@ -973,6 +1021,7 @@ impl TypeTool {
             _ => self.push_edit(e),
         }
         self.known = Some((id, after.0.to_string()));
+        self.look = None;
     }
 
     fn push_edit(&mut self, e: OwnEdit) {
@@ -1027,6 +1076,7 @@ impl TypeTool {
             }
         }
         self.known = Some((id, text));
+        self.note_look(cx);
     }
 
     /// The edited text was laid out again in the fonts now, which is no undo step (a threaded story
@@ -1065,6 +1115,7 @@ impl TypeTool {
                 anchor: self.anchor,
                 goal_x: self.goal_x,
                 known: self.known.clone(),
+                look: self.look,
                 edits: self.edits.clone(),
                 stepped: self.stepped,
                 preedit: self.preedit.clone(),
@@ -1083,7 +1134,7 @@ impl TypeTool {
                         self.start_editing(id, s.caret);
                     }
                     (self.caret, self.anchor, self.goal_x) = (s.caret, s.anchor, s.goal_x);
-                    (self.known, self.edits, self.stepped, self.preedit) = (s.known, s.edits, s.stepped, s.preedit);
+                    (self.known, self.look, self.edits, self.stepped, self.preedit) = (s.known, s.look, s.edits, s.stepped, s.preedit);
                 }
             }
             _ => {}
