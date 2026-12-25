@@ -49,7 +49,7 @@ use vello_cpu::color::PremulRgba8;
 use crate::RenderOptions;
 use crate::blobs::lookup;
 use crate::images::{self, ImageKey};
-use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d};
+use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d, type_path_has_three_d};
 
 /// Whether overprinting shows: Overprint Preview, or Separations Preview (which implies it).
 pub(crate) fn overprints(opts: &RenderOptions) -> bool {
@@ -319,7 +319,7 @@ pub(crate) fn separate_generated(doc: &Document, opts: &RenderOptions, arts: &mu
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return };
     let c = cms::active();
     let discard_white = DiscardWhite::of(doc);
-    let how = How { generated: true, ..How::separating(doc, &discard_white, (&c, proof, visible)) };
+    let how = How::separating(doc, &discard_white, (&c, proof, visible));
     for art in arts {
         *art = prepare_node(art, None, &how);
     }
@@ -359,11 +359,12 @@ pub(crate) struct Separation {
 }
 
 impl Separation {
-    /// That of `doc` drawn with `opts`, or `None` without Separations Preview.
-    pub(crate) fn of(doc: &Document, opts: &RenderOptions) -> Option<Self> {
+    /// That of `doc` drawn with `opts`, whose images hash to what `images` gives, or `None` without
+    /// Separations Preview.
+    pub(crate) fn of(doc: &Document, opts: &RenderOptions, images: impl FnOnce() -> u64) -> Option<Self> {
         let proof = opts.proof.as_ref().filter(|p| p.separations.is_some())?;
         let plates = Plates::new(doc, proof, &cms::active());
-        Some(Self { plates, discard_white: doc.setup.discard_white_overprint, images: images_state(&doc.images) })
+        Some(Self { plates, discard_white: doc.setup.discard_white_overprint, images: images() })
     }
 }
 
@@ -439,12 +440,36 @@ fn restore_type_path_source(mapped: &mut Node, source: Option<&vectorcraft_doc::
     }
 }
 
-/// Give the fills and strokes of `placed` and of its members the colors that they have in `source`,
-/// the same object before it was placed and separated. Gradients and patterns stay where `placed`
-/// has them.
-pub(crate) fn take_source_colors(placed: &mut Node, source: &Node) {
-    for (item, source) in placed.appearance.items.iter_mut().zip(&source.appearance.items) {
-        match (item.paint_mut(), source.paint()) {
+/// Keep the paints of the type path of type `node` beside those the visible plates give them, when
+/// the type path has a 3D effect: the frame of type that clips makes its 3D art from its own colors
+/// ([`take_kept_colors`]).
+fn keep_type_path_paints(node: &mut Node) {
+    if !type_path_has_three_d(node) {
+        return;
+    }
+    let NodeKind::Text(t) = &mut node.kind else { return };
+    for item in t.type_path_paint.iter_mut().flat_map(|ap| &mut ap.items) {
+        let (paint, kept) = match item {
+            AppearanceItem::Fill(f) => (&f.paint, &mut f.plate_source),
+            AppearanceItem::Stroke(st) => (&st.paint, &mut st.plate_source),
+        };
+        if !paint.is_none() {
+            *kept = Some(Box::new(paint.clone()));
+        }
+    }
+}
+
+/// Give the fills and strokes of `node` and of its members the colors they had before the visible
+/// plates changed them, where they kept them ([`keep_type_path_paints`]). Gradients and patterns stay
+/// where they are.
+pub(crate) fn take_kept_colors(node: &mut Node) {
+    for item in &mut node.appearance.items {
+        let (paint, kept) = match item {
+            AppearanceItem::Fill(f) => (&mut f.paint, f.plate_source.take()),
+            AppearanceItem::Stroke(st) => (&mut st.paint, st.plate_source.take()),
+        };
+        let Some(kept) = kept else { continue };
+        match (paint, &*kept) {
             (Paint::Gradient(own), Paint::Gradient(source)) => {
                 own.gradient.clone_from(&source.gradient);
                 let points = own.freeform.iter_mut().flat_map(|f| &mut f.points);
@@ -457,8 +482,8 @@ pub(crate) fn take_source_colors(placed: &mut Node, source: &Node) {
             (own, source) => own.clone_from(source),
         }
     }
-    for (own, source) in placed.children_mut().into_iter().flatten().zip(source.children().into_iter().flatten()) {
-        take_source_colors(Arc::make_mut(own), source);
+    for child in node.children_mut().into_iter().flatten() {
+        take_kept_colors(Arc::make_mut(child));
     }
 }
 
@@ -828,7 +853,7 @@ struct SpotSwatches {
 /// A hash of `images`' keys and the address of each one's bytes and whether they are a preview
 /// ([`ImageBlob::is_proxy`]): it changes when an image is added, removed or given other bytes,
 /// without reading any pixels.
-fn images_state(images: &BTreeMap<String, ImageBlob>) -> u64 {
+pub(crate) fn images_state(images: &BTreeMap<String, ImageBlob>) -> u64 {
     let mut h = DefaultHasher::new();
     for (key, b) in images {
         (key, Arc::as_ptr(&b.bytes), b.is_proxy()).hash(&mut h);
@@ -892,7 +917,7 @@ struct How<'a> {
 impl<'a> How<'a> {
     /// What separates art made in the colors of `doc` for the visible plates of `plates`.
     fn separating(doc: &'a Document, discard_white: &'a DiscardWhite, plates: (&'a Cms, &'a ProofSetup, &'a [String])) -> Self {
-        Self { doc, discard_white, plates: Some(plates), three_d: OnceCell::new(), in_brushed_blend: Cell::new(false), generated: false }
+        Self { doc, discard_white, plates: Some(plates), three_d: OnceCell::new(), in_brushed_blend: Cell::new(false), generated: true }
     }
 }
 
@@ -976,6 +1001,7 @@ impl How<'_> {
         if let Some((c, proof, visible)) = self.plates {
             let node = Arc::make_mut(a);
             self.keep_brush_paints(node);
+            keep_type_path_paints(node);
             // Opaque images apply sample darkness before the plate conversion, in image_tint.
             let colorize = node.colorize_opaque().then(|| node.extras_mut().colorize.take()).flatten();
             map_node_inks(node, &mut |col, sw, plates| plate_color(self.doc, c, proof, visible, col, sw, plates));

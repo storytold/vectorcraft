@@ -64,6 +64,9 @@ pub(crate) struct LiveCache {
     three_d: FrameCache<usize, (Weak<Node>, Arc<HeldThreeD>)>,
     /// Art in its own colors, and that art on the visible plates ([`Renderer::separated_arts`]).
     separated: FrameCache<usize, Separated>,
+    /// The frame (`stamp`) and document (address) that [`Renderer::separation`] last read the images
+    /// of, and their hash.
+    pub(crate) images: Option<((u64, usize), u64)>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -82,6 +85,7 @@ impl Default for LiveCache {
             distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
             three_d: FrameCache::new(lru::WALK_BUDGET, 256),
             separated: FrameCache::new(lru::LIVE_BUDGET, 256),
+            images: None,
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]
@@ -610,11 +614,28 @@ impl Renderer {
         held.alone().unwrap_or_else(|| self.doc_inputs(f.doc).three_d(f.doc).held_by(&held))
     }
 
+    /// What the plates of art made in the inks of `doc` depend on in frame `f` ([`Separation::of`]).
+    /// The images of the frame's own document are read once a frame.
+    pub(crate) fn separation(&mut self, f: &Frame, doc: &Document) -> Option<Separation> {
+        Separation::of(doc, f.opts, || {
+            let state = || crate::proof::images_state(&doc.images);
+            if !std::ptr::eq(doc, f.doc) {
+                // Another document may be dropped, and its address used again, before the frame ends.
+                return state();
+            }
+            let at = (self.stamp, std::ptr::from_ref(doc) as usize);
+            match self.live.images {
+                Some((seen, images)) if seen == at => images,
+                _ => self.live.images.insert((at, state())).1,
+            }
+        })
+    }
+
     /// `arts`, made from an object in its own colors ([`Self::separates_art`]), on the visible plates
     /// of frame `f`, with the inks of `doc` ([`crate::proof::generated_three_d`]), and whether each
     /// was kept, with `cache`, for the next frames.
     pub(crate) fn separated_arts(&mut self, f: &Frame, doc: &Document, arts: &[Arc<Node>], cache: bool) -> (Vec<Arc<Node>>, bool) {
-        let Some(separation) = Separation::of(doc, f.opts).map(Arc::new) else { return (arts.to_vec(), cache) };
+        let Some(separation) = self.separation(f, doc).map(Arc::new) else { return (arts.to_vec(), cache) };
         let mut all = cache;
         let made = arts
             .iter()

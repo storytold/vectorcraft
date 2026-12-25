@@ -132,6 +132,41 @@ fn separations_preview_keeps_the_black_foreground_of_a_color_glyph_in_brush_art(
     assert!(ink(&image, |p| p[0] < 5).is_some(), "the foreground is solid black ink");
 }
 
+/// The foreground of a color glyph beside a 3D object is separated once in a blend's step, whose art
+/// the document does not hold.
+#[test]
+fn separations_preview_keeps_the_black_foreground_of_a_color_glyph_beside_3d_art_in_a_blend_step() {
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Effect, Scaling};
+
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(160.0, 160.0);
+    let style =
+        CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    let square = craft_geom::shapes::rectangle(Rect::new(125.0, 20.0, 145.0, 40.0));
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let mut solid = Node::path(doc.alloc_id(), square, Appearance::basic(yellow, Paint::None, 0.0));
+    let params = serde_json::json!({"depth": 2});
+    solid.appearance.effects.push(Effect { id: "threeD.extrude".into(), params, visible: true });
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(solid), Arc::new(text)]);
+    // The keys are outside the image, one on each side, and the step is where `group` is.
+    let keys = [-300.0, 300.0].map(|x| {
+        let mut key = group.clone();
+        key.transform(Affine::translate((x, 0.0)), Scaling::default());
+        Arc::new(key)
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+    doc.insert(doc.default_layer(), 0, blend).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), background: Some([255; 4]), ..Default::default() };
+    let image = Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    let glyph = ink(&image, |p| p[0] < 5).expect("the foreground is solid black ink");
+    assert!(glyph.0 < 100, "it is in the glyph: {glyph:?}");
+}
+
 #[test]
 fn the_foreground_layer_takes_the_fill() {
     let img = render(false, COLOUR_CHAR, 0.0, RenderOptions::default());

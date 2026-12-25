@@ -848,6 +848,22 @@ fn separations_preview_separates_the_3d_frame_of_clipping_type_once() {
     assert!(as_path[at] < 200, "the frame is drawn: {}", as_path[at]);
     assert_eq!(as_type[at], as_path[at]);
 
+    // The step halfway between two of them shows the ink of its keys, and so does the art of a brush.
+    let keys = [-30.0, 40.0].map(|x| {
+        let mut key = group.clone();
+        key.transform(Affine::translate((x, 0.0)), vectorcraft_doc::Scaling::default());
+        Arc::new(key)
+    });
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+    let in_blend = plate(&page_with(d.clone(), blend), "Magenta");
+    assert_eq!([at - 30, at + 5, at + 40].map(|i| in_blend[i]), [as_path[at]; 3], "a key, the step and the other key");
+    let mut brushed = d.clone();
+    let line = marked_line(&mut brushed, group.clone(), vectorcraft_brush::Colorization::None, 50.0, spot("Blue Ink"));
+    let in_brush = plate(&page_with(brushed, line), "Magenta");
+    let darkest = |page: &[u8]| page.iter().copied().min();
+    assert_eq!(darkest(&in_brush), darkest(&as_path), "the frame in brush art");
+
     // An instance of a symbol of it draws the frame where the instance is.
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Framed".into(), art: Arc::new(group) });
     let moved = Affine::translate((40.0, 0.0));

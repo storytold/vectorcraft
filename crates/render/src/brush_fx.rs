@@ -481,7 +481,7 @@ impl Renderer {
         let (brush, st) = self.stroke_brush(f, st)?;
         let st = st.as_ref();
         let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
-        let separation = Separation::of(f.doc, f.opts);
+        let separation = self.separation(f, f.doc);
         let definitions = &self.brushes.definitions[0];
         if let Some(e) = self.brushes.entries.get(&key, stamp)
             && Arc::ptr_eq(&e.brush, &brush)

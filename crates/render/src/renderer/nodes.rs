@@ -652,8 +652,9 @@ impl Renderer {
     }
 
     /// Cached background, fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
-    /// allocations between frames, so their own geometry stays cached.
-    fn clip_paint_of(&mut self, a: &Arc<Node>) -> ClipPaintParts {
+    /// allocations between frames, so their own geometry stays cached. In Separations Preview, a type
+    /// path with a 3D effect has its own colors, which frame `f` separates once the 3D art is made.
+    fn clip_paint_of(&mut self, f: &Frame, a: &Arc<Node>) -> ClipPaintParts {
         let key = Arc::as_ptr(a) as usize;
         if let Some((node, background, fill, stroke)) = self.clip_paints.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
@@ -661,7 +662,12 @@ impl Renderer {
             return (background.clone(), fill.clone(), stroke.clone());
         }
         let paint = a.clip_paint();
-        let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+        let (mut background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+        if let Some(part) = &mut background
+            && self.separates_art(f, part, false)
+        {
+            crate::proof::take_kept_colors(Arc::make_mut(part));
+        }
         let bytes =
             size_of::<ClipPaintEntry>() + [&background, &fill, &stroke].iter().filter_map(|p| p.as_deref()).map(lru::node_bytes).sum::<usize>();
         self.clip_paints.insert(key, (a.clone(), background.clone(), fill.clone(), stroke.clone()), bytes, self.stamp);
@@ -671,7 +677,7 @@ impl Renderer {
     /// The parts of clipping path `clip` ([`Self::clip_paint_of`]) that frame `f` draws: in
     /// Separations Preview, a part drawn through 3D art has its own colors until that art is made.
     fn clip_parts(&mut self, f: &Frame, clip: &Arc<Node>) -> ClipPaintParts {
-        let (mut background, mut fill, mut stroke) = self.clip_paint_of(clip);
+        let (mut background, mut fill, mut stroke) = self.clip_paint_of(f, clip);
         if self.separates_art(f, clip, true) {
             // The parts of a clipping path in its own colors: those without a 3D effect of their own
             // separate here.
@@ -680,13 +686,6 @@ impl Renderer {
                     *part = made;
                 }
             }
-        } else if let Some(part) = &mut background
-            && self.separates_art(f, part, true)
-            && let Some(source) = f.unseparated_node(clip.id).and_then(|source| source.clip_paint().background)
-        {
-            // A type path with a 3D effect that type clips with: its art separates once it is made,
-            // so it is made in the type path's own colors.
-            crate::proof::take_source_colors(Arc::make_mut(part), &source);
         }
         (background, fill, stroke)
     }

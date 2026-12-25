@@ -979,11 +979,11 @@ impl Renderer {
             mask_source: mask_source.as_ref().or(f.mask_source),
             ..*f
         };
-        let inputs = std::mem::take(&mut self.doc_inputs);
+        let (inputs, images) = (std::mem::take(&mut self.doc_inputs), self.live.images.take());
         draw(self, &frame);
         // What was found for these documents is found by their addresses, which other documents can
         // take once these are dropped.
-        self.doc_inputs = inputs;
+        (self.doc_inputs, self.live.images) = (inputs, images);
         self.brushes.forget_document();
     }
 
@@ -1080,7 +1080,11 @@ impl Renderer {
         let _inside = Inside::enter();
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
+        // The hash of the images of this file's document is found by its address, which another
+        // document can take once the file is drawn again.
+        let images = self.live.images.take();
         self.draw_arc(ctx, &inner, art);
+        self.live.images = images;
         self.host_outline_images = host;
     }
 
