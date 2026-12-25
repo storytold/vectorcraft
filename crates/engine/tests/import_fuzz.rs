@@ -837,6 +837,19 @@ proptest! {
     }
 
     #[test]
+    fn freehand_mutated_perspective_renders_and_exports(edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16)) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::perspective_envelope(8);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated perspective", &bytes)?, Some(0));
+    }
+
+    #[test]
     fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
         let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
         prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));

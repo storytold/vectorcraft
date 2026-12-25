@@ -842,6 +842,79 @@ fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
     }
 }
 
+/// The triangle is stored after the envelope, so it only comes back right when the reader took the
+/// whole envelope record.
+#[test]
+fn art_in_a_perspective_envelope_fills_its_corners() {
+    for version in 8..=11u8 {
+        let doc = read(&synth::perspective_envelope(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let [Item::Group(squares), Item::Path(triangle)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let corners: Vec<[[f64; 2]; 4]> = squares
+            .iter()
+            .map(|item| {
+                let Item::Path(path) = item else { panic!("v{version}: {item:?}") };
+                let sub = &path.subpaths[0];
+                [sub.start, sub.cubics[0][2], sub.cubics[1][2], sub.cubics[2][2]]
+            })
+            .collect();
+        let at =
+            |found: [f64; 2], wanted: [f64; 2]| assert!(near(found[0], wanted[0]) && near(found[1], wanted[1]), "v{version}: {found:?} {wanted:?}");
+        let [low, low_right, high, high_right] = corners.as_slice() else { panic!("v{version}: {corners:?}") };
+        at(low[0], [50.0, 90.0]);
+        at(low_right[1], [150.0, 70.0]);
+        at(high_right[2], [150.0, 30.0]);
+        at(high[3], [50.0, 10.0]);
+        // The squares meet where the lines between opposite corners of the envelope cross.
+        let middle = [50.0 + 200.0 / 3.0, 50.0];
+        for corner in [low[2], low_right[3], high[1], high_right[0]] {
+            at(corner, middle);
+        }
+        at(triangle.subpaths[0].start, [0.0, 100.0]);
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn an_envelope_that_cannot_be_used_shows_its_art_where_it_was_drawn() {
+    // Two sides of this outline cross.
+    let crossed = [[50.0, 10.0], [150.0, 70.0], [150.0, 30.0], [50.0, 90.0]];
+    let square = || ("Path", synth::perspective_test_square());
+    let doc = read(&synth::in_perspective(&[square()], crossed, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    let [Item::Path(path)] = kids.as_slice() else { panic!("{kids:?}") };
+    assert_eq!(path.subpaths[0].start, [5.0, 95.0]);
+    assert_eq!(path.subpaths[0].cubics[1][2], [25.0, 75.0]);
+    assert_eq!(doc.warnings, ["art was drawn without its perspective, because its envelope could not be used (1)"]);
+
+    let doc = read(&synth::in_perspective(&[], crossed, 9), Limits::default()).expect("a drawing");
+    assert!(matches!(doc.layers[0].items.as_slice(), [Item::Path(_)]), "{:?}", doc.layers);
+    assert_eq!(doc.warnings, ["perspective envelopes without art were left out (1)"]);
+}
+
+#[test]
+fn an_envelope_that_holds_itself_or_another_one_is_read_once() {
+    let inner = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let outer = [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]];
+    // Record 3 is a square, and record 4 an envelope around it. The outer envelope holds both.
+    let art = [("Path", synth::perspective_test_square()), ("PerspectiveEnvelope", synth::perspective(0, 3, &inner, [0, 1, 2, 3]))];
+    let doc = read(&synth::in_perspective(&art, outer, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    let [Item::Path(alone), Item::Path(nested)] = kids.as_slice() else { panic!("{kids:?}") };
+    let end = |path: &Path| path.subpaths[0].cubics[1][2];
+    // The inner envelope makes the square 100 pt wide, so it fills the outer one by itself.
+    assert!(near(nested.subpaths[0].start[0], 50.0) && near(nested.subpaths[0].start[1], 90.0), "{nested:?}");
+    assert!(near(end(nested)[0], 150.0) && near(end(nested)[1], 30.0), "{nested:?}");
+    assert!(end(alone)[0] < 150.0, "{alone:?}");
+    assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+
+    // Record 6 is the group the outer envelope holds, so this envelope holds its own group.
+    let cycle = [("Path", synth::perspective_test_square()), ("PerspectiveEnvelope", synth::perspective(0, 6, &inner, [0, 1, 2, 3]))];
+    let doc = read(&synth::in_perspective(&cycle, outer, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    assert!(matches!(kids.as_slice(), [Item::Path(_)]), "{kids:?}");
+    assert!(doc.warnings.iter().any(|w| w.contains("cyclic")), "{:?}", doc.warnings);
+}
+
 /// Path nodes have a limit of their own. A drawing can hold more of them than the reader may
 /// visit objects.
 #[test]
@@ -872,7 +945,7 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 18);
+    assert_eq!(seeds.len(), 19);
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }
