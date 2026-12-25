@@ -168,7 +168,7 @@ fn an_empty_style_definition_has_no_overrides_of_selected_type() {
     let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [id]})).unwrap();
     app.run("text.setFormat", json!({"kerning": 40, "composer": "singleLine"})).unwrap();
-    let empty = Map::new();
+    let empty = textstyles::StyleAttrs::default();
     for kind in [Kind::Char, Kind::Para] {
         assert!(!has_overrides(&app, kind, &empty), "an undefined attribute is not an override");
     }
@@ -192,6 +192,20 @@ fn auto_leading_style_marks_only_real_overrides() {
     }
     app.run("charStyle.apply", json!({"name": "Automatic", "clearOverrides": true})).unwrap();
     assert!(!overridden(&mut app, Kind::Char, "Automatic"), "no override after clearing");
+}
+
+/// Type in a style whose file stores a size as a whole number shows no override until its size
+/// changes.
+#[test]
+fn a_whole_number_in_a_style_is_no_override() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi", "size": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    for (size, expected) in [(20, false), (21, true)] {
+        let style = textstyles::StyleAttrs { attrs: json!({ "size": size }).as_object().unwrap().clone(), ..Default::default() };
+        assert_eq!(has_overrides(&app, Kind::Char, &style), expected, "{size}");
+    }
 }
 
 /// An imported style gives the PostScript name of its font, or null for none.
@@ -232,6 +246,110 @@ fn styles_made_from_type_mark_only_real_overrides() {
             assert_eq!(overridden(&mut app, kind, "Plain"), expected, "{} Styles", kind.what());
         }
     }
+}
+
+/// The Paragraph Styles panel marks a character attribute that differs from the paragraph style's,
+/// on the characters it acts on, but not one that the character's own style sets.
+#[test]
+fn a_character_that_differs_from_its_paragraph_style_marks_an_override() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"size": 18.0}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+    // The last four characters in their own size, then in a character style that sets it.
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 34})).unwrap();
+    assert!(overridden(&mut app, Kind::Para, "Lead"));
+    app.run("charStyle.apply", json!({"name": "Untouched", "id": id.0, "start": 2, "end": 6})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Lead"), "the character style sets the size");
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 0, "end": 2, "size": 40})).unwrap();
+    assert!(overridden(&mut app, Kind::Para, "Lead"));
+    select_type_range(&mut app, id, 3, 5);
+    assert!(!overridden(&mut app, Kind::Para, "Lead"), "the selected characters follow it");
+}
+
+/// The Character Styles panel marks the Normal style on a character that differs from what its
+/// paragraph style gives, also when Normal itself sets nothing.
+#[test]
+fn a_character_that_differs_from_its_paragraph_style_marks_the_normal_character_style() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"size": 24}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 40})).unwrap();
+    assert!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 24, "tracking": 80})).unwrap();
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR), "neither style sets the tracking");
+}
+
+/// Type with the look its styles give together overrides none of them: Normal under a paragraph
+/// style that sets a size, and a paragraph style's font settings under a character style's font.
+#[test]
+fn type_that_follows_its_styles_together_marks_no_override() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("charStyle.setAttrs", json!({"name": textstyles::NORMAL_CHAR, "attrs": {"size": 10}})).unwrap();
+    let chars = json!({"size": 24, "font_family": "Paragraph Sans", "fontAxes": {"wght": 500}});
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": chars})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 10})).unwrap();
+    assert!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR), "Normal's own size is an override here");
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "size": 24})).unwrap();
+    app.run("charStyle.new", json!({"name": "Emphasis", "attrs": {"font_family": "Emphasis Serif"}})).unwrap();
+    app.run("charStyle.apply", json!({"name": "Emphasis", "id": id.0})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Lead"), "the character style's font has no settings of the other font");
+    // A paragraph style without character attributes gives those of the Normal paragraph style.
+    app.run("paraStyle.new", json!({"name": "Plain", "attrs": {}})).unwrap();
+    app.run("paraStyle.setAttrs", json!({"name": textstyles::NORMAL_PARA, "charAttrs": {"tracking": 30}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Plain", "id": id.0, "clearOverrides": true})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Plain"));
+    app.run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "tracking": 80})).unwrap();
+    assert!(overridden(&mut app, Kind::Para, "Plain"));
+}
+
+/// A leading that differs from the style's only in its last bits, as Dynamic Text's Block can leave
+/// it, marks no override on a paragraph style, on the Normal character style over it or on a
+/// character style. A comparison of the exact numbers marks all three.
+#[test]
+fn a_leading_off_by_rounding_marks_no_override() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"leading": 30.0}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Lead", "id": id.0, "clearOverrides": true})).unwrap();
+    let set = |app: &mut VectorcraftApp, leading: f64| {
+        app.run("text.setStyle", json!({"leading": leading})).unwrap();
+        let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+        let mut leadings: Vec<_> = t.runs.iter().map(|r| r.style.leading).collect();
+        leadings.dedup();
+        assert_eq!(leadings, [Some(leading)], "{leading} is stored as given");
+    };
+    let rounded = 30.0_f64.next_up();
+    for (leading, expected) in [(rounded, false), (30.01, true)] {
+        set(&mut app, leading);
+        assert_eq!(overridden(&mut app, Kind::Para, "Lead"), expected, "Lead: {leading}");
+        assert_eq!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR), expected, "Normal: {leading}");
+    }
+    app.run("charStyle.new", json!({"name": "Open", "attrs": {"leading": 30.0}})).unwrap();
+    app.run("charStyle.apply", json!({"name": "Open", "id": id.0, "clearOverrides": true})).unwrap();
+    for (leading, expected) in [(rounded, false), (30.01, true)] {
+        set(&mut app, leading);
+        assert_eq!(overridden(&mut app, Kind::Char, "Open"), expected, "Open: {leading}");
+    }
+}
+
+/// New Paragraph Style from selected type makes a style that gives the type's character attributes,
+/// which the dialog's rows do not show.
+#[test]
+fn a_new_paragraph_style_takes_the_selected_types_character_attributes() {
+    let (mut app, id, _ctx) = capture_app();
+    select_type_range(&mut app, id, 3, 5);
+    act(&mut app, Kind::Para, TextStyleAction::new_style(false, true));
+    confirm_new(&mut app, "Lead");
+    let style = app.session.doc().unwrap().doc.para_styles.iter().find(|style| style.name == "Lead").unwrap();
+    assert_eq!(style.char_attrs.get("size").and_then(Value::as_f64), Some(34.0));
 }
 
 /// A document with type that both kinds' style `Body` is applied to, the type selected.
@@ -853,7 +971,7 @@ fn new_character_style_without_selection_uses_japanese_defaults() {
     assert_ne!(fields_of(&app, "newTextStyle").unwrap().get("charAlign"), Some(&json!("emBoxCenter")), "Reset Panel drops charAlign");
     answer(&mut app, "newTextStyle", &[], false);
 
-    let defaults = vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, true);
+    let defaults = vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, true).attrs;
     act(&mut app, Kind::Para, TextStyleAction::new_style(false, true));
     let edited = app.dialogs().unwrap().with(|host| host.get_mut::<crate::dialogs::new_text_style::NewTextStyle>().map(|d| d.edited()));
     assert_eq!(edited, Some(Ok(defaults.clone())), "the dialog opens with the paragraph defaults");

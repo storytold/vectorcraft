@@ -1,0 +1,1 @@
+SVG export writes CMYK images (JPEG and TIFF, embedded or beside the file) in sRGB with the colors the canvas shows: through the document's CMYK profile, or the image's own when the canvas uses it. It warns that they become RGB, and that CMYK files kept as links look different in browsers (#14640, `crates/svg/tests/it/cmyk_images.rs`).

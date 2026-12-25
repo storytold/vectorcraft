@@ -43,6 +43,8 @@ pub(crate) const MEASURED_BUDGET: usize = FX_ART_BUDGET;
 pub(crate) const PLACED_ART_BUDGET: usize = 64 << 20;
 /// Brush art per brushed stroke (`Renderer::draw_brush`).
 pub(crate) const BRUSH_BUDGET: usize = 64 << 20;
+/// Bounds and outlines of brush art, with the paths it is made along (`Renderer::brush_area`).
+pub(crate) const BRUSH_BOUNDS_BUDGET: usize = 16 << 20;
 /// Evaluated blends, envelopes and repeats (`Renderer::live_expanded`).
 pub(crate) const LIVE_BUDGET: usize = 64 << 20;
 /// What the walks of live objects and effect art found (`Renderer::live_found`).

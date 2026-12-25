@@ -1023,6 +1023,79 @@ fn drawn_points_snap_to_ruler_guides_with_smart_guides_on() {
     assert_eq!(snap.press(&off, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0));
 }
 
+/// `doc_with_rect` (a rectangle at 100–200) with a second one whose edges lie between pixels.
+fn doc_with_fractional_rect() -> vectorcraft_doc::Document {
+    let (mut d, _) = doc_with_rect();
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let r = craft_geom::shapes::rectangle(Rect::new(300.4, 300.4, 340.4, 340.4));
+    d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, r, vectorcraft_doc::Appearance::default_art())).unwrap();
+    d
+}
+
+/// With Snap to Pixel on, a drawn point goes to the nearest whole pixel, and Smart Guides show what
+/// it lines up with there: nothing for art between pixels, and nothing with Smart Guides or their
+/// display options off.
+#[test]
+fn a_point_on_a_whole_pixel_shows_the_guides_of_what_it_lines_up_with() {
+    let d = doc_with_fractional_rect();
+    let (s, p) = (Selection::default(), paint());
+    let on = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let snap = |c: &ToolContext, x: f64, y: f64| PointSnap::new(c, || Targets::for_drawing(&d, &[], None, None)).snap(c, Point::new(x, y));
+    let (q, ov) = snap(&on, 330.2, 100.3);
+    assert_eq!((q, labels(&ov)), (Point::new(330.0, 100.0), vec!["align"]), "in line with the top edge");
+    let guides = lines(&ov);
+    assert!(!guides.is_empty(), "{ov:?}");
+    for (a, b) in guides {
+        assert_eq!((a.y, b.y), (100.0, 100.0), "{ov:?}");
+    }
+    let (q, ov) = snap(&on, 99.8, 200.3);
+    assert_eq!((q, labels(&ov)), (Point::new(100.0, 200.0), vec!["anchor"]));
+    let (q, ov) = snap(&on, 103.0, 197.0);
+    assert_eq!((q, ov), (Point::new(103.0, 197.0), vec![]), "a target 3 pt away does not pull or show");
+    let (q, ov) = snap(&on, 360.2, 300.3);
+    assert_eq!((q, ov), (Point::new(360.0, 300.0), vec![]), "the edge at 300.4 is between pixels");
+    // A line from (300, 160) that meets the right side square, with a corner mark of the usual size.
+    let leave = Leave::segment(&on, Point::new(300.0, 160.0), false);
+    let (q, ov) = PointSnap::new(&on, || Targets::for_drawing(&d, &[], None, None)).snap_from(&on, Point::new(200.2, 160.1), Some(&leave));
+    assert_eq!((q, labels(&ov)), (Point::new(200.0, 160.0), vec!["perpendicular"]));
+    let mark = ov.iter().find_map(|o| if let Overlay::Path { path, .. } = o { Some(path.bounding_box()) } else { None });
+    assert!(mark.is_some_and(|b| b.width() > 1.0 && b.height() > 1.0), "{ov:?}");
+    let off = ToolContext { smart_guides: false, ..on };
+    assert_eq!(snap(&off, 330.2, 100.3), (Point::new(330.0, 100.0), vec![]));
+    let hidden = ToolContext { alignment_guides: false, anchor_path_labels: false, ..on };
+    assert_eq!(snap(&hidden, 330.2, 100.3), (Point::new(330.0, 100.0), vec![]));
+}
+
+/// With Snap to Pixel on, a resized side goes to a whole pixel, and Smart Guides show the edge it
+/// lines up with there, but not one between pixels.
+#[test]
+fn a_side_on_a_whole_pixel_shows_the_guide_of_the_edge_it_lines_up_with() {
+    use crate::bbox::scale_for_drag;
+    let d = doc_with_fractional_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let resize = |c: &ToolContext, r: Rect, x: f64| {
+        let a = scale_for_drag(r, Handle::Right, Point::new(x, r.center().y), false, false);
+        let snap = PointSnap::scaling(c, || Targets::collect(&d, &[], None));
+        let (a, ov) = snap.snap_scale(c, &OrientedBox::aligned(r), Handle::Right, a, false, false);
+        (a.transform_rect_bbox(r).x1, ov)
+    };
+    let (x, ov) = resize(&c, Rect::new(20.0, 210.0, 60.0, 230.0), 99.7);
+    assert!((x - 100.0).abs() < 1e-9, "{x}");
+    let guides = lines(&ov);
+    assert!(!guides.is_empty(), "{ov:?}");
+    for (a, b) in guides {
+        assert!((a.x - 100.0).abs() < 1e-9 && (b.x - 100.0).abs() < 1e-9, "{ov:?}");
+    }
+    let (x, ov) = resize(&c, Rect::new(210.0, 210.0, 230.0, 230.0), 300.3);
+    assert!((x - 300.0).abs() < 1e-9, "{x}");
+    assert_eq!(ov, vec![], "the edge at 300.4 is between pixels");
+    let off = ToolContext { smart_guides: false, ..c };
+    let (x, ov) = resize(&off, Rect::new(20.0, 210.0, 60.0, 230.0), 99.7);
+    assert!((x - 100.0).abs() < 1e-9, "{x}");
+    assert_eq!(ov, vec![]);
+}
+
 /// A drawing tool's snapper reuses its targets while hovering and pressing over the same document
 /// state, and gathers them again when it changes.
 #[test]
@@ -2916,6 +2989,285 @@ fn the_reference_point_lands_on_the_corners_and_side_middles_of_an_image() {
     }
 }
 
+/// `art` as the only art of a 500 × 500 pt document, in a clip group with the clipping path `mask`: the
+/// document and the id of the art.
+fn masked_doc(mask: Rect, art: NodeKind) -> (Document, NodeId) {
+    masked_by(craft_geom::shapes::rectangle(mask), art)
+}
+
+/// [`masked_doc`] with any path as the clipping path.
+pub(super) fn masked_by(mask: craft_geom::PathData, art: NodeKind) -> (Document, NodeId) {
+    let mut d = Document::new(500.0, 500.0);
+    let mask = Node::path(d.alloc_id(), mask, Default::default());
+    let art = Node::new(d.alloc_id(), art);
+    let id = art.id;
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    (d, id)
+}
+
+/// The hidden end, middle and stretch of a line that runs out of its clipping mask pull nothing: a drawn
+/// point, the end of a measurement, a dragged handle, a dragged anchor, a moved edge or the point near
+/// art. The end that shows pulls, and in Outline view, which shows the art whole, so does the hidden one.
+#[test]
+fn what_a_clipping_mask_hides_of_a_path_is_no_target() {
+    let (from, to) = (Point::new(130.0, 150.0), Point::new(300.0, 184.0));
+    let line = Node::path(NodeId(0), craft_geom::shapes::line(from, to), Default::default());
+    let (d, id) = masked_doc(Rect::new(100.0, 100.0, 210.0, 220.0), line.kind);
+    let near = |p: Point| p + Vec2::new(1.0, 1.0);
+    for outline in [false, true] {
+        let art = SnapArt { masks: HitOptions { outline, ..Default::default() }, ..SnapArt::from(&d) };
+        let page = Rect::new(0.0, 0.0, 500.0, 500.0);
+        let targets = [
+            ("moved edges", Targets::collect(art, &[], None)),
+            ("a drawn point", Targets::for_drawing(art, &[], None, None)),
+            ("a measurement", Targets::for_measure(art, None, None)),
+            ("a handle", Targets::for_handle(art, NodeId(u64::MAX))),
+            ("a dragged anchor", Targets::for_anchor_drag(art, &Selection::default())),
+            ("near art", Targets::near(art, &[id], page, true, false, false)),
+        ];
+        for (what, t) in &targets {
+            let landed = |p: Point| t.snap_point(near(p), 4.0).0;
+            assert!(landed(from).distance(from) < 1e-9, "{what}, outline {outline}: the end that shows");
+            let hidden = if outline { to } else { near(to) };
+            assert!(landed(to).distance(hidden) < 1e-9, "{what}, outline {outline}: the other end, {:?}", landed(to));
+        }
+        // In line with the hidden end, far below it.
+        let below = Point::new(to.x + 1.0, 330.0);
+        assert_eq!(targets[0].1.snap_point(below, 4.0).0.x, if outline { to.x } else { below.x }, "outline {outline}");
+    }
+}
+
+/// A path that a clipping mask cuts pulls where it shows alone, up to the mask, and the middle of the
+/// piece that shows is no midpoint: the middle of the whole segment is, when it shows.
+#[test]
+fn a_cut_segment_keeps_the_middle_of_the_whole() {
+    let (from, to) = (Point::new(130.0, 150.0), Point::new(300.0, 184.0));
+    // A second segment, hidden, puts the center of the path away from the middle of the first.
+    let bent = || craft_geom::PathData::single(SubPath::polyline(&[from, to, Point::new(300.0, 400.0)], false));
+    let line = || Node::path(NodeId(0), bent(), Default::default()).kind;
+    // Off the line at `t` along it by 1 pt, across it.
+    let across = (to - from).normalize();
+    let beside = |t: f64| from.lerp(to, t) + Vec2::new(-across.y, across.x);
+    // The mask cuts the line at x = 210, before its middle at x = 215, and at x = 270, after it.
+    for (right, middle_shows) in [(210.0, false), (270.0, true)] {
+        let (d, _) = masked_doc(Rect::new(100.0, 100.0, right, 220.0), line());
+        let shown = (right - from.x) / (to.x - from.x);
+        for (what, t) in
+            [("drawing", Targets::for_drawing(&d, &[], None, None)), ("anchor drag", Targets::for_anchor_drag(&d, &Selection::default()))]
+        {
+            let landed = |at: f64| t.snap_point(beside(at), 2.0);
+            let (q, ov) = landed(0.5 * shown);
+            assert!(q.distance(from.lerp(to, 0.5 * shown)) < 1e-6, "{what}, {right}: on the line, {q:?}");
+            assert!(!labels(&ov).contains(&"midpoint"), "{what}, {right}: the middle of the piece");
+            let (q, ov) = landed(0.5);
+            assert_eq!(labels(&ov).contains(&"midpoint"), middle_shows, "{what}, {right}: {q:?}");
+            let past = 0.5 * (1.0 + shown);
+            assert_eq!(landed(past).0, beside(past), "{what}, {right}: past the mask");
+        }
+    }
+}
+
+/// Where the piece a mask leaves of one segment is just like the whole segment of another path, the
+/// middle of that whole one still pulls, whichever path is in front. Once that path is a guide object that
+/// is hidden, only the piece is left, and its middle pulls nothing.
+#[test]
+fn a_cut_segment_leaves_the_middle_of_one_like_its_piece() {
+    // The mask cuts the first line at x = 132, where the first line of the other path ends. The second
+    // lines put the centers of the paths elsewhere.
+    let bent = |points: [(f64, f64); 3]| craft_geom::PathData::single(SubPath::polyline(&points.map(Point::from), false));
+    let cut = bent([(100.0, 150.0), (228.0, 150.0), (228.0, 400.0)]);
+    let piece = PathSeg::Line(Line::new((100.0, 150.0), (132.0, 150.0)));
+    let (near, middle) = (Point::new(117.0, 151.0), Point::new(116.0, 150.0));
+    for in_front in [false, true] {
+        for is_guide in [false, true] {
+            let (mut d, _) = masked_doc(Rect::new(90.0, 100.0, 132.0, 220.0), Node::path(NodeId(0), cut.clone(), Default::default()).kind);
+            let mut whole = Node::path(d.alloc_id(), bent([(100.0, 150.0), (132.0, 150.0), (170.0, 300.0)]), Default::default());
+            if let NodeKind::Path { guide, .. } = &mut whole.kind {
+                *guide = is_guide;
+            }
+            d.insert(Some(d.layers[0].id), usize::from(in_front), whole).unwrap();
+            let mut t = Targets::for_drawing(&d, &[], None, None);
+            let alike = |t: &Targets| t.segments.iter().filter(|(_, s)| *s == piece).count();
+            assert_eq!(alike(&t), 2, "in front {in_front}, guide {is_guide}: the piece and the whole segment");
+            let (q, ov) = t.snap_point(near, 2.0);
+            assert_eq!((q, labels(&ov).contains(&"midpoint")), (middle, true), "in front {in_front}, guide {is_guide}");
+            if is_guide {
+                let (s, p) = (Selection::default(), paint());
+                t.forget_hidden_guides(&ToolContext { guides_visible: false, ..cx(&d, &s, &p) });
+                assert_eq!(alike(&t), 1, "in front {in_front}: the guide object is hidden");
+                assert_eq!(t.snap_point(near, 2.0).0, Point::new(near.x, middle.y), "in front {in_front}: on the piece");
+            }
+        }
+    }
+}
+
+/// A path of 1,100 level lines 0.4 pt apart from y = 20 down, joined at their ends, under a clipping mask
+/// of 20 upright strips 5 pt wide from x = 100, one every 10 pt, which cut it into 22,000 pieces: the
+/// document and the ids of the clip group and the path.
+pub(super) fn cut_by_strips() -> (Document, [NodeId; 2]) {
+    let mut strips = craft_geom::PathData::default();
+    for i in 0..20 {
+        let x = 100.0 + 10.0 * f64::from(i);
+        strips.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 5.0, 500.0)).subpaths);
+    }
+    let line = |i: u32| {
+        let y = 20.0 + 0.4 * f64::from(i);
+        let ends = [Point::new(90.0, y), Point::new(310.0, y)];
+        if i.is_multiple_of(2) { ends } else { [ends[1], ends[0]] }
+    };
+    let lines = craft_geom::PathData::single(SubPath::polyline(&(0..1100).flat_map(line).collect::<Vec<_>>(), false));
+    let (d, id) = masked_by(strips, Node::path(NodeId(0), lines, Default::default()).kind);
+    let group = d.ancestry(id).unwrap()[1];
+    (d, [group, id])
+}
+
+/// Only so many of the pieces that a mask cuts segments into are gathered, but the edges of the path still
+/// follow all that shows, and a path behind it keeps its segments. Round a point only the pieces near it
+/// are gathered.
+#[test]
+fn the_pieces_a_mask_cuts_stay_within_the_budget() {
+    let (mut d, [_, id]) = cut_by_strips();
+    let t = Targets::for_drawing(&d, &[], None, None);
+    // The pieces, and the four sides of each of the 20 strips of the mask.
+    let most = targets::BUDGET + 80;
+    assert_eq!((t.cut.len(), t.segments.len(), t.angle_segments.len()), (targets::BUDGET, most, most), "drawing");
+    let below = Point::new(311.0, 480.0);
+    assert_eq!(t.snap_point(below, 4.0).0, below, "the right edge at x = 310 is hidden, also once the budget is used up");
+    assert_eq!(Targets::for_anchor_drag(&d, &Selection::default()).segments.len(), most, "anchor drag");
+    // Inside the first strip, on the line at y = 60.
+    let near = Targets::near(&d, &[id], Rect::new(101.0, 59.9, 104.0, 60.1), true, false, false);
+    assert_eq!(near.segments.len(), 1, "one piece of one line");
+
+    let behind = craft_geom::shapes::line(Point::new(400.0, 100.0), Point::new(460.0, 220.0));
+    let behind = Node::path(d.alloc_id(), behind, Default::default());
+    d.insert(Some(d.layers[0].id), 0, behind).unwrap();
+    let t = Targets::for_drawing(&d, &[], None, None);
+    let whole = PathSeg::Line(Line::new((400.0, 100.0), (460.0, 220.0)));
+    assert_eq!((t.segments.len(), t.segments.last().map(|s| s.1)), (most + 1, Some(whole)), "the line behind");
+}
+
+/// The corners, sides and edges of an image outside its clipping mask are no targets; those inside are.
+#[test]
+fn what_a_clipping_mask_hides_of_an_image_is_no_target() {
+    let image = |xf: Affine| {
+        let image =
+            vectorcraft_doc::ImageObject { key: "k".into(), width: 120, height: 90, xf, link: None, placement: Default::default(), pixels: None };
+        NodeKind::Image(Box::new(image))
+    };
+    let mask = Rect::new(90.0, 100.0, 200.0, 220.0);
+    let upright = Affine::translate((150.0, 150.0));
+    let (d, _) = masked_doc(mask, image(upright));
+    let t = Targets::for_anchor_drag(&d, &Selection::default());
+    assert_eq!(t.upright_corners, [Point::new(150.0, 150.0)]);
+    let edges = Targets::collect(&d, &[], None);
+    let aligned = |x: f64| edges.snap_point(Point::new(x + 1.0, 330.0), 4.0).0.x;
+    assert_eq!((aligned(150.0), aligned(270.0)), (150.0, 271.0), "the left edge shows, the right one does not");
+
+    let turn = Affine::rotate_about(20f64.to_radians(), Point::new(150.0, 150.0)) * upright;
+    let (d, _) = masked_doc(mask, image(turn));
+    let t = Targets::for_drawing(&d, &[], None, None);
+    let (kept, lost) = (turn * Point::ZERO, turn * Point::new(120.0, 0.0));
+    let landed = |p: Point| t.snap_point(p + Vec2::new(1.0, 1.0), 4.0).0;
+    assert!(landed(kept).distance(kept) < 1e-9);
+    assert_eq!(landed(lost), lost + Vec2::new(1.0, 1.0), "the hidden corner");
+
+    // That corner is the rightmost point. A mask that reaches past it to the right, but not down to it,
+    // hides the right edge.
+    let (d, _) = masked_doc(Rect::new(90.0, 100.0, 270.0, 180.0), image(turn));
+    let right = Point::new(lost.x + 1.0, 400.0);
+    assert_eq!(Targets::collect(&d, &[], None).snap_point(right, 4.0).0.x, right.x);
+}
+
+/// A clipping mask that is dragged itself, whole or by its anchors, hides nothing of the art under it: it
+/// can land where that art ends.
+#[test]
+fn a_dragged_clipping_mask_lands_by_the_art_it_hides() {
+    let (d, id) = masked_doc(
+        Rect::new(100.0, 100.0, 200.0, 200.0),
+        Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 300.0, 260.0)), Default::default()).kind,
+    );
+    let group = d.ancestry(id).unwrap()[1];
+    let mask = d.node(group).unwrap().children().unwrap()[0].id;
+    let anchor = Selection { anchors: [(mask, [(0, 0)].into())].into(), ..Default::default() };
+    let corner = Point::new(300.0, 260.0);
+    let near = corner + Vec2::new(1.0, 1.0);
+    for (what, t, lands) in [
+        ("the mask", Targets::collect(&d, &[mask], None), true),
+        ("an anchor of the mask", Targets::for_anchor_drag(&d, &anchor), true),
+        ("other art", Targets::collect(&d, &[], None), false),
+    ] {
+        assert_eq!(t.snap_point(near, 4.0).0, if lands { corner } else { near }, "{what}");
+    }
+}
+
+/// A masked path with more anchors than are gathered still pulls by its edges.
+#[test]
+fn a_masked_path_past_the_budget_keeps_its_edges() {
+    let zigzag = (0..targets::BUDGET + 10).map(|i| Point::new(110.0 + 0.005 * i as f64, if i % 2 == 0 { 150.0 } else { 160.0 }));
+    let path = craft_geom::PathData::single(SubPath::polyline(&zigzag.collect::<Vec<_>>(), false));
+    let right = path.bounds().unwrap().x1;
+    let (d, _) = masked_doc(Rect::new(100.0, 100.0, 400.0, 300.0), Node::path(NodeId(0), path, Default::default()).kind);
+    let below = Point::new(right + 1.0, 350.0);
+    assert_eq!(Targets::collect(&d, &[], None).snap_point(below, 4.0).0.x, right);
+}
+
+/// Snap to Glyph: the anchors and edges of a glyph that a clipping mask hides give no guides.
+#[test]
+fn a_glyph_that_a_clipping_mask_hides_gives_no_guides() {
+    let (_, t) = glyph_doc("H", 0.0);
+    let [a, _, c, _] = glyph_corners(&t);
+    let glyph = Rect::from_points(a, c);
+    let count = |mask: Rect| {
+        let (d, _) = masked_doc(mask, NodeKind::Text(Box::new(t.clone())));
+        let t = Targets::for_drawing(&d, &[], None, Some(GlyphSnap::default()));
+        let inked = |p: &Point| glyph.inflate(1e-6, 1e-6).contains(*p);
+        let anchors = t.points.iter().filter(|(p, k)| *k == Kind::Anchor && inked(p)).count();
+        (anchors, t.points.iter().filter(|(_, k)| *k == Kind::Glyph).count())
+    };
+    let around = glyph.inflate(200.0, 200.0);
+    let (anchors, corners) = count(around);
+    assert!(anchors > 0 && corners == 4, "{anchors} {corners}");
+    // The left half of the H shows.
+    let left = count(Rect::new(around.x0, around.y0, glyph.center().x, around.y1));
+    assert!(0 < left.0 && left.0 < anchors && left.1 == 2, "{left:?} of {anchors}");
+    assert_eq!(count(Rect::new(0.0, 0.0, 20.0, 20.0)), (0, 0));
+
+    // A mask inside the glyph's box, round a corner where the bar meets a stem.
+    let anchors = |mask: Rect| {
+        let (d, _) = masked_doc(mask, NodeKind::Text(Box::new(t.clone())));
+        let t = Targets::for_drawing(&d, &[], None, Some(GlyphSnap::default()));
+        t.points.iter().filter(|(_, k)| *k == Kind::Anchor).map(|(p, _)| *p).collect::<Vec<_>>()
+    };
+    let inner = anchors(around).into_iter().find(|p| glyph.inflate(-2.0, -2.0).contains(*p)).expect("an anchor inside the box");
+    let shown = anchors(Rect::from_center_size(inner, (2.0, 2.0)));
+    assert!(shown.iter().any(|p| p.distance(inner) < 1e-9), "{inner:?} in {shown:?}");
+}
+
+/// In a layer shown in outline, the isolated path keeps its clipping mask, and the art beside it is not
+/// clipped, whichever comes first.
+#[test]
+fn an_isolated_path_keeps_its_mask_in_a_layer_shown_in_outline() {
+    let line = |y: f64| craft_geom::shapes::line(Point::new(130.0, y), Point::new(300.0, y + 34.0));
+    let (mut d, first) = masked_doc(Rect::new(100.0, 100.0, 210.0, 220.0), Node::path(NodeId(0), line(110.0), Default::default()).kind);
+    let group = d.ancestry(first).unwrap()[1];
+    let last = Node::path(d.alloc_id(), line(170.0), Default::default());
+    let second = last.id;
+    d.insert(Some(group), 2, last).unwrap();
+    let NodeKind::Layer { preview, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("a layer") };
+    *preview = false;
+    for isolated in [first, second] {
+        let art = SnapArt { masks: HitOptions { scope: Some(isolated), ..Default::default() }, ..SnapArt::from(&d) };
+        let page = Rect::new(0.0, 0.0, 500.0, 500.0);
+        for t in [Targets::for_drawing(art, &[], None, None), Targets::near(art, &[group], page, true, false, false)] {
+            for (id, end) in [(first, Point::new(300.0, 144.0)), (second, Point::new(300.0, 204.0))] {
+                let pulls = t.snap_point(end + Vec2::new(1.0, 1.0), 4.0).0.distance(end) < 1e-9;
+                assert_eq!(pulls, id != isolated, "{id:?} with {isolated:?} isolated");
+            }
+        }
+    }
+}
+
 /// Snap Only to the Active Artboard leaves out the midpoints, and the corners and side midpoints of
 /// turned objects, on another artboard, for a drawn point, the end of a measurement, a dragged
 /// direction handle and a clicked reference point. A symbol instance is on the artboards its art
@@ -2936,7 +3288,7 @@ fn midpoints_and_turned_corners_keep_to_the_active_artboard() {
         d.insert(Some(d.layers[0].id), 0, handle).unwrap();
         for (artboard, lands) in [(None, true), (Some(0), true), (Some(1), false)] {
             let scope = SnapScope { artboard, isolated: None };
-            let art = SnapArt { doc: &d, scope };
+            let art = SnapArt { scope, ..SnapArt::from(&d) };
             let targets = [
                 ("drawing", Targets::for_drawing(art, &[], None, None)),
                 ("measurement", Targets::for_measure(art, None, None)),
@@ -2962,7 +3314,7 @@ fn midpoints_and_turned_corners_keep_to_the_active_artboard() {
     let mut second = d.artboards[0].clone();
     second.rect = Rect::new(390.0, 0.0, 800.0, 500.0);
     d.artboards.push(second);
-    let art = SnapArt { doc: &d, scope: SnapScope { artboard: Some(1), isolated: None } };
+    let art = SnapArt { scope: SnapScope { artboard: Some(1), isolated: None }, ..SnapArt::from(&d) };
     assert_eq!(object_boxes(art, &[], false), [Rect::new(300.0, 300.0, 400.0, 360.0)]);
     assert_eq!(Targets::for_drawing(art, &[], None, None).snap_point(Point::new(351.0, 331.0), 4.0).0, Point::new(350.0, 330.0));
 }
@@ -3063,7 +3415,7 @@ fn an_isolated_node_inside_the_moved_selection_gives_it_no_targets() {
     let r = Node::path(rect, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), vectorcraft_doc::Appearance::default_art());
     let g = Node::new(group, NodeKind::Group { children: vec![Arc::new(r)], clip: false });
     doc.insert(Some(doc.layers[0].id), 0, g).unwrap();
-    let art = SnapArt { doc: &doc, scope: SnapScope { artboard: None, isolated: Some(rect) } };
+    let art = SnapArt { scope: SnapScope { artboard: None, isolated: Some(rect) }, ..SnapArt::from(&doc) };
     let near = Point::new(101.0, 101.0);
     let corner = Point::new(100.0, 100.0);
     assert_eq!(Targets::collect(art, &[group], None).snap_point(near, 4.0).0, near, "the moved group carries the isolated rectangle");
@@ -3081,7 +3433,7 @@ fn an_isolated_blend_key_gives_targets_where_it_is_drawn() {
     let id = key.id;
     let m = add_turned_blend_key(&mut d, key);
     let drawn = m.transform_rect_bbox(Rect::new(60.0, 90.0, 140.0, 110.0));
-    let art = SnapArt { doc: &d, scope: SnapScope { artboard: None, isolated: Some(id) } };
+    let art = SnapArt { scope: SnapScope { artboard: None, isolated: Some(id) }, ..SnapArt::from(&d) };
     let same = |b: &Rect| (b.origin() - drawn.origin()).hypot() < 1e-6 && (b.size() - drawn.size()).to_vec2().hypot() < 1e-6;
     let boxes = object_boxes(art, &[], false);
     assert!(matches!(&boxes[..], [b] if same(b)), "{boxes:?}");

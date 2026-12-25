@@ -1129,6 +1129,7 @@ mod tests {
         assert!(retry_after().is_none());
     }
 
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
     #[cfg(windows)]
     #[test]
     fn windows_identity_probes_have_a_separate_limit() {
@@ -1962,6 +1963,24 @@ mod tests {
         assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), bytes);
         drop(owner);
         assert!(cms::profile(&info.name).is_none());
+    }
+
+    #[test]
+    fn a_listed_profile_with_unreadable_bytes_is_not_retained() {
+        if !in_own_process("a_listed_profile_with_unreadable_bytes_is_not_retained") {
+            return;
+        }
+        let f = Folders::new("retain-unreadable");
+        let name = "Unreadable Printer RGB";
+        let path = f.dir.join("rgb.icc");
+        std::fs::write(&path, described(cms::DISPLAY_P3, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        rescan();
+        set_listing_age(Duration::ZERO);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(cms::profile(name).unwrap().system);
+        assert!(cms::RetainedProfile::resolve(name).is_none());
     }
 
     #[test]

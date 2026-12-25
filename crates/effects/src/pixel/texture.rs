@@ -430,23 +430,8 @@ fn sandstone(p: Point) -> f64 {
 }
 
 /// Texturizer: the object on a `texture` surface scaled by `scaling` (0.5..2), in relief as
-/// strong as `relief` (0..50) and lit from `light`; `invert` turns the surface's heights over.
-#[allow(clippy::too_many_arguments)] // the effect's five options
-pub(super) fn texturizer(
-    px: &mut [[u8; 4]],
-    w: usize,
-    h: usize,
-    space: &PixelSpace,
-    texture: &Texture,
-    scaling: f64,
-    relief: f64,
-    light: Light,
-    invert: bool,
-) {
-    texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), Affine::IDENTITY);
-}
-
-/// Texturizer with the surface carried through a later Transform effect.
+/// strong as `relief` (0..50) and lit from `light`; `invert` turns the surface's heights over, and
+/// `basis` carries the surface through a later Transform effect.
 pub(super) fn texturizer_with_basis(
     px: &mut [[u8; 4]],
     w: usize,

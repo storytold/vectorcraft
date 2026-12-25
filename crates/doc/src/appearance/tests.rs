@@ -181,6 +181,16 @@ fn angle_profiles_join_samples_the_shorter_way_round() {
     let spin = AngleProfile::from_samples((0..=40).map(|i| (f64::from(i) / 40.0, f64::from(i * 30) - 180.0))).unwrap();
     assert!((spin.points.last().unwrap().1 - 1380.0).abs() < 1e-9, "{spin:?}");
     assert!((spin.at(1.0) + 60.0).abs() < 1e-9 && spin.points.len() == 2, "{spin:?}");
+    // Half a turn goes counter-clockwise, whichever way its two ends round.
+    for from in [0.0, 0.02, -0.02, 90.01, -90.01, 179.98, -359.98] {
+        for to in [from + 180.0, from - 180.0] {
+            let half = AngleProfile::from_samples([(0.0, from), (1.0, to)]).unwrap();
+            assert!((half.points[1].1 - half.points[0].1 - 180.0).abs() < 1e-9, "{from}° to {to}°: {half:?}");
+        }
+    }
+    // A sample at ±180° reads exactly that after others, on the side it was reached from.
+    let to_the_end = AngleProfile::from_samples([(0.0, -90.01), (1.0, -180.0)]).unwrap();
+    assert_eq!((to_the_end.points[1].1, to_the_end.at(1.0)), (-180.0, 180.0));
     // Junk is dropped; nothing at all is no profile, and no profile reads 0°.
     let junk = AngleProfile::from_samples([(f64::NAN, 5.0), (0.5, f64::INFINITY), (0.2, 400.0)]).unwrap();
     assert_eq!(junk.points, vec![(0.2, 40.0)]);
@@ -702,6 +712,75 @@ fn a_moved_start_keeps_a_smooth_seam_smooth() {
         assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0], "{:?}", turned.points);
         assert!(turned.smooth_seam() && turned.points[2].0 - turned.points[1].0 <= 1e-9, "{:?}", turned.points);
     }
+}
+
+/// A stroke's weight, miter limit, dashes and opacity are kept within their ranges, those in range
+/// as they are, and the stroke then reads back as it was saved.
+#[test]
+fn stroke_numbers_are_kept_in_range() {
+    let max = crate::MAX_COORD;
+    let dash = |pattern: &[f64], offset: f64| Dash { pattern: pattern.to_vec(), offset, align_corners: false };
+    for (width, want) in [(2.5, 2.5), (0.0, 0.0), (-3.0, 0.0), (1e30, max), (f64::INFINITY, max), (f64::NAN, 0.0)] {
+        let mut st = StrokeLayer::new(Paint::None, width);
+        st.keep_in_range();
+        assert_eq!(st.width, want, "{width}");
+    }
+    for (limit, want) in [(4.0, 4.0), (1.0, 1.0), (500.0, 500.0), (0.5, 1.0), (501.0, 500.0), (f64::INFINITY, 500.0), (f64::NAN, 10.0)] {
+        assert_eq!(miter_limit_in_range(limit), want, "{limit}");
+    }
+    for (opacity, want) in [(0.25, 0.25), (-1.0, 0.0), (5.0, 1.0), (f32::INFINITY, 1.0), (f32::NAN, 1.0)] {
+        let mut st = StrokeLayer { opacity, ..StrokeLayer::new(Paint::None, 1.0) };
+        st.keep_in_range();
+        assert_eq!(st.opacity, want, "{opacity}");
+    }
+    let mut st = StrokeLayer { opacity: f32::INFINITY, miter_limit: f64::INFINITY, ..StrokeLayer::new(Paint::None, f64::INFINITY) };
+    st.dash = Some(dash(&[4.0, f64::INFINITY], 0.0));
+    st.keep_in_range();
+    assert_eq!((st.width, st.miter_limit, st.opacity), (max, 500.0, 1.0));
+    assert_eq!(st.dash, None);
+    let saved = serde_json::to_string(&st).unwrap();
+    assert_eq!(serde_json::from_str::<StrokeLayer>(&saved).unwrap(), st, "{saved}");
+}
+
+/// Dashes and their offset are kept within the range of a document's coordinates.
+#[test]
+fn dashes_are_kept_in_range() {
+    let max = crate::MAX_COORD;
+    let dash = |pattern: &[f64], offset: f64| Dash { pattern: pattern.to_vec(), offset, align_corners: true };
+    for d in [dash(&[4.0, 2.0], 1.0), dash(&[3.0], -max), dash(&[max, 1.0], max), dash(&[], 0.0), dash(&[0.0, 0.0], 0.0)] {
+        assert_eq!(d.clone().in_range(), Some(d));
+    }
+    // An offset beyond the range is the equal one nearest 0, and a longer dash is cut.
+    assert_eq!(dash(&[4.0, 2.0], 6_000_003.0).in_range(), Some(dash(&[4.0, 2.0], 3.0)));
+    assert_eq!(dash(&[1e30, 2.0], 0.0).in_range(), Some(dash(&[max, 2.0], 0.0)));
+    for d in [
+        dash(&[4.0, 2.0], f64::INFINITY),
+        dash(&[4.0, 2.0], f64::NAN),
+        dash(&[f64::INFINITY, 2.0], 0.0),
+        dash(&[f64::NAN, 2.0], 0.0),
+        dash(&[-4.0, 2.0], 0.0),
+    ] {
+        assert_eq!(d.clone().in_range(), None, "{d:?}");
+    }
+}
+
+/// A miter limit saved as null, as JSON holds an infinite one, reads as the largest one; the
+/// other values read as they are saved.
+#[test]
+fn a_null_miter_limit_reads_as_the_largest() {
+    let read = |v: serde_json::Value| {
+        let mut saved = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+        saved["miter_limit"] = v;
+        serde_json::from_str::<StrokeLayer>(&saved.to_string()).map(|st| st.miter_limit)
+    };
+    assert_eq!(read(serde_json::json!(f64::INFINITY)).unwrap(), 500.0);
+    assert_eq!(read(serde_json::Value::Null).unwrap(), 500.0);
+    assert_eq!(read(serde_json::json!(4)).unwrap(), 4.0);
+    assert_eq!(read(serde_json::json!(900.5)).unwrap(), 900.5);
+    assert!(read(serde_json::json!("4")).is_err());
+    let missing = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+    assert!(missing.get("miter_limit").is_none());
+    assert_eq!(serde_json::from_value::<StrokeLayer>(missing).unwrap().miter_limit, 10.0);
 }
 
 #[test]

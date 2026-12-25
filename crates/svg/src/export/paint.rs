@@ -5,28 +5,83 @@ use super::{
     LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
     blend_css, css, fmt_num, stroke,
 };
+use std::borrow::Cow;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, SymbolBoxes};
 
-/// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
-/// CMYK TIFF) as PNG.
-fn web_image(b: &ImageBlob) -> std::borrow::Cow<'_, ImageBlob> {
-    use std::borrow::Cow;
+/// The warning for embedded CMYK images.
+const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
+/// The warning for CMYK images the file only links to.
+const CMYK_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB";
+
+/// CMYK image `b` in sRGB, with the colors the canvas shows ([`vectorcraft_render::cmyk_rgba`]):
+/// a JPEG stays a JPEG, as a photo is many times larger as PNG; other images become PNG. `None`
+/// for other images and when its inks can't be read.
+fn cmyk_web_image(b: &ImageBlob, embedded: bool) -> Option<ImageBlob> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    let (width, height, mut data) = vectorcraft_render::cmyk_rgba(b, embedded)?;
+    let opaque = data.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    if opaque {
+        // The RGB samples move up in place.
+        for i in 0..data.len() / 4 {
+            data.copy_within(4 * i..4 * i + 3, 3 * i);
+        }
+        data.truncate(data.len() / 4 * 3);
+    }
+    let layout = if opaque { ChannelLayout::Rgb } else { ChannelLayout::Rgba };
+    let image = Image::from_raw(width, height, layout, SampleType::U8, data).ok()?;
+    if vectorcraft_doc::cmyk::jpeg_components(&b.bytes).is_some() {
+        // The samples were compressed once already: high quality with whole chroma adds little loss.
+        let opts = EncodeOptions { jpeg_quality: 95, jpeg_chroma_subsampling: false, ..EncodeOptions::default() };
+        return Some(ImageBlob::new("image/jpeg", craft_image_codecs::encode(&image, Format::Jpeg, &opts).ok()?));
+    }
+    Some(ImageBlob::png(craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).ok()?))
+}
+
+/// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats as
+/// PNG.
+fn web_image(b: &ImageBlob) -> Cow<'_, ImageBlob> {
     if matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml") {
         return Cow::Borrowed(b);
     }
-    let png = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok().and_then(|img| {
-        let raw = craft_image_codecs::Image::from_raw(
-            img.width(),
-            img.height(),
-            craft_image_codecs::ChannelLayout::Rgba,
-            craft_image_codecs::SampleType::U8,
-            img.to_rgba8(),
-        )
-        .ok()?;
+    #[cfg(test)]
+    web_image_tests::CONVERTED.set(web_image_tests::CONVERTED.get() + 1);
+    let png = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok().and_then(|mut img| {
+        let raw = if in_own_profile(&img) {
+            // Only the samples and their profile go into the PNG.
+            img.meta = Default::default();
+            img.cicp = None;
+            img
+        } else {
+            craft_image_codecs::Image::from_raw(
+                img.width(),
+                img.height(),
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                img.to_rgba8(),
+            )
+            .ok()?
+        };
         craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()
     });
     png.map_or(Cow::Borrowed(b), |png| Cow::Owned(ImageBlob::png(png)))
+}
+
+/// Whether the canvas converts the gray or RGB samples of `img` to sRGB from the ICC profile its
+/// file embeds ([`vectorcraft_doc::source_icc::source_profile`]). [`web_image`] writes such an image
+/// with its own samples and that profile, which viewers convert from, as they do for the tagged
+/// PNG and JPEG files it passes on. An sRGB profile, one the canvas can't use, one of another color
+/// space and that of floating-point gray samples, which the canvas draws as RGB numbers, are left
+/// out.
+fn in_own_profile(img: &craft_image_codecs::Image) -> bool {
+    let layout = img.layout();
+    let gray = layout.is_gray() && !img.sample_type().is_float();
+    if !gray && !layout.is_rgb() {
+        return false;
+    }
+    let white: &[f32] = if gray { &[1.0] } else { &[1.0; 3] };
+    vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), !gray)
+        .is_some_and(|profile| profile.to_srgb(white, vectorcraft_color::cms::Intent::RelativeColorimetric).is_some())
 }
 
 /// The usual file extension of an image MIME type.
@@ -216,11 +271,11 @@ impl Writer<'_> {
         let ImageTag { name, size, aspect, href } = image;
         let id = self.id_attr(n);
         let transform = self.matrix(self.xf * im.xf);
-        // The node's own Pixelated setting is written as it is. A black-and-white one (a 1-bit
-        // image mask) keeps hard pixels too, as the renderer and PDF export draw it
-        // ([`css::hard_pixels`]).
-        let pixelated = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
-        let hard = if bilevel && pixelated.is_empty() { css::hard_pixels(self.tiny()) } else { vec![] };
+        // A black-and-white image (a 1-bit image mask) keeps hard pixels, as the renderer and PDF
+        // export draw it, with or without the node's own Pixelated setting ([`css::hard_pixels`]).
+        // Another's setting is written as it is.
+        let pixelated = if n.extras().pixelated && !bilevel { " image-rendering=\"pixelated\"" } else { "" };
+        let hard = if bilevel { css::hard_pixels(self.tiny()) } else { vec![] };
         self.note_color(&color, swatch);
         if self.tiny() || opaque {
             let mut props = css::transparency(n);
@@ -250,19 +305,33 @@ impl Writer<'_> {
     }
 
     /// The `href` of image `im`: its file with [`ImageMode::Link`] (or when its pixels are
-    /// missing), else its bytes. `None` when it has neither.
-    pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
+    /// missing), else its bytes, a CMYK image's converted to sRGB as the canvas shows them (through
+    /// its own profile with `embedded`). `None` when it has neither.
+    pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject, embedded: bool) -> Option<String> {
         if let Some(link) = self.external_image_link(im) {
             return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        if blob.is_cmyk() {
+            // SVG Source only names its images, so none is converted for it.
+            if self.opts.editor_markers {
+                return Some(self.blob_href(blob));
+            }
+            if let Some(image) = cmyk_web_image(blob, embedded) {
+                self.warn(CMYK_IMAGES);
+                return Some(self.blob_href(&image));
+            }
+        }
         Some(self.blob_href(&web_image(blob)))
     }
 
     /// Report that image object `im` is written: each object that shows it, also those that share
     /// one `<image>`.
-    pub(super) fn note_image(&self, im: &vectorcraft_doc::ImageObject) {
+    pub(super) fn note_image(&mut self, im: &vectorcraft_doc::ImageObject) {
         if let Some(link) = self.external_image_link(im) {
+            if self.doc.image_blob(im).is_some_and(ImageBlob::is_cmyk) {
+                self.warn(CMYK_LINKS);
+            }
             if let Some(observe) = self.observe_image {
                 observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
             }
@@ -309,6 +378,9 @@ impl Writer<'_> {
         }
         if self.pattern_nest > 4 {
             return None;
+        }
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no patterns: viewers limited to it leave out pattern fills and strokes");
         }
         let id = self.fresh_id("pattern");
         self.patterns.insert(key, id.clone());
@@ -517,9 +589,8 @@ impl Writer<'_> {
         }
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
-        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
-        match st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
-            Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, b, bp, st) },
+        match self.brushes.stroke(doc, st) {
+            Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, &b, bp, st) },
             None => self.outline_plan(st, original, bp, rule),
         }
     }
@@ -557,7 +628,7 @@ impl Writer<'_> {
         match side {
             None | Some(StrokeAlign::Center) => String::new(),
             Some(StrokeAlign::Inside) => {
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 self.def(2, &format!("<path d=\"{d}\"{r}/>"));
@@ -566,7 +637,7 @@ impl Writer<'_> {
             }
             Some(StrokeAlign::Outside) if self.tiny() => {
                 // No masks: clipped by everything around the shape instead.
-                let cid = self.fresh_id("clip-path");
+                let cid = self.clip_path_id();
                 let b = self.xf.transform_rect_bbox(reach).inflate(1.0, 1.0);
                 let (x0, y0, x1, y1) = (self.num(b.x0), self.num(b.y0), self.num(b.x1), self.num(b.y1));
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
@@ -693,7 +764,7 @@ impl Writer<'_> {
         };
         // Written as an image or as wedges: the gradient's colors reach the file in sRGB.
         self.note_gradient_paint(g);
-        let cid = self.fresh_id("clip-path");
+        let cid = self.clip_path_id();
         let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
         self.def(1, &format!("<clipPath id=\"{cid}\">"));
         for d in clip {
@@ -860,6 +931,8 @@ impl Writer<'_> {
     /// like them.
     pub(super) fn filtered(&mut self, n: &Node) {
         let mut inner = n.clone();
+        // The Transform effects left keep the reference points they have with the raster effects.
+        vectorcraft_effects::pin_transforms(&mut inner);
         inner.appearance.effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
         // An SVG filter's user-space coordinates are the document's from the effect's origin: the
         // object is written in them, in a group that moves it where the rest of the art goes. A
@@ -884,7 +957,7 @@ impl Writer<'_> {
         // element after its filter, so they go on the outermost filter's group. Without one they
         // stay on the object.
         let mut fade = Some(css::transparency(n).into_iter().filter(|(k, _)| matches!(*k, "opacity" | "mix-blend-mode")).collect());
-        let mixes = self.mixes(n);
+        let mixes = self.wrapper_mixes(n);
         let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade, mixes);
         if fade.is_none() {
             inner.opacity = 1.0;
@@ -914,7 +987,7 @@ impl Writer<'_> {
     /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
     /// stroke's) on `n`, outermost last effect. The outermost one takes `fade`, the opacity and
     /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Each has
-    /// the attribute `mixes` ([`Self::mixes`]). Returns how many groups to close and whether a live
+    /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
     /// SVG filter was written.
     pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
@@ -1188,7 +1261,10 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, le
     }
     let base = if to.is_some() { None } else { visual };
     let members = match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.iter().take(1).collect(),
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !children.is_empty() => {
+            let clip = box_with_type(symbols, &vectorcraft_effects::clipping_type(&children[0]), to, left);
+            return craft_geom::union_opt(base, clip);
+        }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => n.drawn_children().collect(),
         _ => vec![],
     };
@@ -1327,6 +1403,57 @@ mod box_with_type_tests {
             // The spikes reach past the visual box, but not as far as the reach allows for.
             assert!(measured.x1 > visual.x1, "{what}: {measured:?} in {visual:?}");
             assert_eq!(measured != grown, fits, "{what}: {measured:?}, {grown:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod web_image_tests {
+    use super::*;
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use std::sync::Arc;
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{Appearance, Document, ImageObject, PatternDef};
+
+    thread_local! {
+        /// The images [`web_image`] has converted, or tried to, on this thread.
+        pub(super) static CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A TIFF with a profile that is drawn on the page twice and in a pattern tile is converted once
+    /// for the file, embedded or beside it, and every drawing shows the one image with its profile.
+    #[test]
+    fn a_profiled_tiff_drawn_many_times_is_converted_once() {
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let img = Image::from_u8(2, 2, ChannelLayout::Rgb, [200, 60, 40].repeat(4)).unwrap().with_icc(Some(icc.clone()));
+        let tiff = craft_image_codecs::encode(&img, Format::Tiff, &EncodeOptions::default()).unwrap();
+        let mut d = Document::new(120.0, 120.0);
+        d.images.insert("tagged".into(), ImageBlob::new("image/tiff", tiff));
+        let picture = |d: &mut Document, x: f64| {
+            let xf = Affine::translate((x, 0.0)) * Affine::scale(10.0);
+            let im = ImageObject { key: "tagged".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
+        };
+        let tile = Arc::new(picture(&mut d, 0.0));
+        d.patterns.push(PatternDef::new("Tagged", vec![tile]));
+        let fill = Paint::Pattern { pattern: "Tagged".into(), xf: Affine::IDENTITY };
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 40.0, 60.0, 100.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0));
+        for n in [picture(&mut d, 0.0), picture(&mut d, 60.0), square] {
+            d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        }
+        for images in [ImageMode::Embed, ImageMode::Link] {
+            CONVERTED.set(0);
+            let out = crate::export_full(&d, &crate::ExportOptions { images, ..Default::default() }, None);
+            assert_eq!(CONVERTED.get(), 1, "{images:?}");
+            assert!(out.svg.contains("<pattern") && out.svg.matches("<use").count() >= 3, "{images:?}: {}", out.svg);
+            if images == ImageMode::Embed {
+                assert_eq!(out.svg.matches("data:image/png;base64,").count(), 1, "{}", out.svg);
+            } else {
+                assert_eq!(out.linked.len(), 1);
+                let png = craft_image_codecs::decode_as(Format::Png, &out.linked[0].bytes).unwrap();
+                assert_eq!(png.icc.as_deref(), Some(icc.as_slice()));
+            }
         }
     }
 }

@@ -246,7 +246,8 @@ impl Open {
 }
 
 /// Forward committed swatch changes before either dialog consumes a picker answer. Only the
-/// link changes: the captured color still decides whether the user changed the opening color.
+/// link changes: the captured color still decides whether the user changed the opening color. The
+/// Swatches panel's selection follows the renames and deletions too.
 pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
     let (changes, lost) = app.session.take_swatch_notifications();
     if lost {
@@ -259,9 +260,11 @@ pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
             }
         }
         super::gradient_stop::forget_swatch_pick(app);
+        crate::panels::swatches::forget_selected_swatches(app);
     }
     for change in changes {
         let uid = change.document;
+        crate::panels::swatches::follow_swatch_edit(app, uid, &change.edit);
         for open in &mut app.color_dialogs.pickers {
             if matches!(&open.target, Target::Fill { document: Some(document), .. } | Target::Stroke { document: Some(document), .. } if *document == uid)
                 && let Unchanged::Paint(Paint::Solid { swatch: Some(name), .. }) = &mut open.unchanged
@@ -835,7 +838,8 @@ pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, ro
     });
 }
 
-/// Opens the Color Picker a running script's `app.showColorPicker` waits at, on `color`; `cmyk`:
+/// Opens the Color Picker a running script's `app.showColorPicker` waits at, on `color`, over the
+/// script's ScriptUI dialog when a handler of that dialog called it; `cmyk`:
 /// the run's own active document is in CMYK, which the session does not show between slices;
 /// `profiles`: the RGB and CMYK profiles that document is assigned, which OK converts the pick through. It
 /// previews nothing; its OK and Cancel answer the run ([`finish`]).
@@ -846,7 +850,6 @@ pub(crate) fn open_for_script(
     profiles: (Option<String>, Option<String>),
     doc: Option<&Document>,
 ) {
-    let Some(dialogs) = app.dialogs() else { return };
     // The given colour's own values, so that OK can tell an untouched pick from another model's.
     // The Only Web Colors setting of earlier pickers is not recalled, so the colour opens as given.
     let inks = script_inks(&profiles);
@@ -854,7 +857,7 @@ pub(crate) fn open_for_script(
     let dialog = picker(app, SCRIPT_KEY, &color, cmyk, Some(&inks)).kept(model_values(&color)).web_colors_remembered(false);
     let dialog = drawn_in_print(dialog, &swatches, &view, cmyk, Some(&inks), SwatchPreview::Picker).swatch_view(swatches);
     let start = opened_on(&dialog, &color);
-    let id = dialogs.with(|h| h.open(dialog));
+    let Some(id) = super::script_run::open_over_window(app, dialog) else { return };
     app.color_dialogs.pickers.retain(|o| o.id != id);
     let target = Target::Script { color, cmyk, profiles };
     app.color_dialogs.pickers.push(Open {

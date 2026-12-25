@@ -19,12 +19,16 @@ use vectorcraft_doc::{
     CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes,
     TextObject, live,
 };
-use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
+use vectorcraft_eps::Level;
+use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
-use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document_noting_undecoded, mask_drops_on};
+use super::flatten::{
+    FlattenOptions, FlattenerPreset, OverWhite, brush_art_shows_transparency, flatten_document_noting_undecoded, has_transparent_tile_images,
+    mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
+};
 use super::menucmds::{MAX_PIXELS, unique_key};
 use super::{EngineError, Result, bad};
 
@@ -45,7 +49,33 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut PreparedNotes::default())
+    prepare_noting(cmd, doc, set, saved, rich_black, JobFormat::Pdf(DocumentColors::Profile), &mut PreparedNotes::default())
+}
+
+/// The kind of file a print job makes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum JobFormat {
+    /// A PDF, and how it writes a CMYK document's colors without a printer profile.
+    Pdf(DocumentColors),
+    /// PostScript of a language level, which prints the document's colors and takes no printer
+    /// profile, and see-through image pixels over white ([`FlattenOptions::over_white`]).
+    PostScript(Level),
+}
+
+impl JobFormat {
+    fn colors(self) -> Option<DocumentColors> {
+        match self {
+            Self::Pdf(colors) => Some(colors),
+            Self::PostScript(_) => None,
+        }
+    }
+
+    fn level(self) -> Option<Level> {
+        match self {
+            Self::Pdf(_) => None,
+            Self::PostScript(level) => Some(level),
+        }
+    }
 }
 
 /// What [`prepare_noting`] reports about the art it prepares for printing.
@@ -56,6 +86,9 @@ pub(crate) struct PreparedNotes {
     /// What the printed art loses, such as an image that couldn't be decoded or a Repeater's
     /// distortion, which the job that prints the art cannot find in it.
     pub(crate) losses: Vec<String>,
+    /// PostScript only: pattern fills were expanded for the images in their tiles, or images with
+    /// see-through pixels were flattened with the art under them.
+    pub(crate) images_flattened: bool,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
@@ -63,15 +96,13 @@ pub(crate) struct PreparedNotes {
 /// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
 /// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
 /// the printed sheets. When the sheets can't be laid out, a decode failure anywhere counts.
-/// `postscript`: the job prints PostScript, which prints the document's colors without the printer
-/// profile.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
     set: &PrintSettings,
     saved: &[FlattenerPreset],
     rich_black: bool,
-    postscript: bool,
+    format: JobFormat,
     output: &mut PreparedNotes,
 ) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
@@ -106,12 +137,24 @@ pub(crate) fn prepare_noting(
     }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
-    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, postscript);
-    o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set);
+    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, format.colors());
+    o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, format.colors());
+    // Level 3 masks fully clear pixels out; Level 2 writes them white too.
+    o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
+    // See-through images over bare paper are not flattened, and neither is a pattern fill that is
+    // not expanded when nothing else is flattened.
+    output.images_flattened = format.level().is_some()
+        && (output_notes.expanded
+            || (output_notes.flattened
+                && (has_transparent_tile_images(&printed, &o)
+                    || printed.layers.iter().any(|l| o.draws_see_through_image(l))
+                    || placed_art_shows_transparency(&printed, &o)
+                    || symbol_art_shows_transparency(&printed, &o)
+                    || brush_art_shows_transparency(&printed, &o))));
     let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         match (pages.as_deref(), after.as_deref()) {
@@ -460,7 +503,7 @@ impl<'a> CharacterOutlines<'a> {
         // Match the live expansion, including its knockout rule for opaque steps. The group
         // keeps the Blend's object effects, as the flattener's own expansion does.
         let mut group = live::expanded_group_with_children(node, steps);
-        group.appearance.effects = node.appearance.effects.clone();
+        group.take_effects_as_group(node);
         Ok(Some(group))
     }
 
@@ -546,7 +589,7 @@ impl<'a> CharacterOutlines<'a> {
                     return Err(failure.into_inner().unwrap_or_else(|| self.row_effect_error()));
                 }
             }
-            let mut art = super::flatten::carry(node, art);
+            let mut art = super::flatten::carry(self.doc, node, art, false);
             art.knockout = Knockout::Off;
             art.visible = node.visible;
             *node = Arc::new(art);
@@ -608,7 +651,7 @@ impl<'a> CharacterOutlines<'a> {
             // pieces came from character strokes so they still take the instance's stroke effects.
             let result = if clipping {
                 // Clip geometry is independent of the text artwork's drawing limit.
-                self.charge(1).map(|()| effects::outline_clip_glyphs(node, Some(self.inline_bounds)))
+                effects::clipping_type_art(node, self.inline_bounds, |nodes| self.charge(nodes))
             } else if depth.remaining == 0 {
                 self.check_outline_depth(node, depth, inline_depth).map(|()| None)
             } else {
