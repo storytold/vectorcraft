@@ -1346,7 +1346,7 @@ antiAlias	Sharp	シャープ
 	Built-in presets don't change: New… starts an editable copy.	組み込みのプリセットは変更できません。「新規…」で編集できる複製を作成します。
 	Butt Cap	先端なし
 	Byte Order:	バイト順序:
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK カラーは元の値のままプリントされます。オフにすると、カラー設定も経由します。
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK カラーは元の値のままプリントされます。オフにすると、カラー設定も経由します。
 	Can't print these settings: see the Summary	この設定ではプリントできません。「サマリー」を確認してください
 	Cancel	キャンセル
 	Cancel Key Object	キーオブジェクトを解除
@@ -1511,7 +1511,7 @@ antiAlias	Sharp	シャープ
 	Compatible Gradient and Gradient Mesh Printing	互換性のあるグラデーションとグラデーションメッシュのプリント
 	Complement	補色
 	Complexity:	複雑さ:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	コンポジットカラーはこのプロファイルに変換されます。CMYK プロファイルの場合は、分版にも使用されます。
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	コンポジットカラーはこのプロファイルに変換されます。CMYK プロファイルの場合は、分版にも使用されます。
 	Compress (RLE)	圧縮 (RLE)
 	Compress text and line art	テキストとラインアートを圧縮
 	Compression:	圧縮:
@@ -2056,6 +2056,176 @@ antiAlias	Sharp	シャープ
 	Font Preview Size	フォントプレビューのサイズ
 	Font:	フォント:
 	Fonts	フォント
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} を適用
+	Available to all apps	すべてのアプリで利用可能
+	Cancel the download	ダウンロードをキャンセル
+	Cancel the download of {style}	{style} のダウンロードをキャンセル
+	Couldn't save where this family should be available: {error}	このファミリーを利用できる範囲を保存できませんでした: {error}
+	Left in your system's fonts folder because the copies changed: {files}	コピーが変更されていたため、システムのフォントフォルダーに残しました: {files}
+	Couldn't copy to your system's fonts folder: {error}	システムのフォントフォルダーにコピーできませんでした: {error}
+	Not copied to your system's fonts folder: {file} is in the way	システムのフォントフォルダーにコピーしませんでした: 同じ名前のファイル {file} が既にあります
+	Not copied to your system's fonts folder: {file} already has the font name {name}	システムのフォントフォルダーにコピーしませんでした: {file} が既にフォント名 {name} を使用しています
+	Couldn't download	ダウンロードできませんでした
+	Couldn't install	インストールできませんでした
+	Couldn't remove	削除できませんでした
+	Couldn't update system fonts	システムフォントを更新できませんでした
+	Designed by {designer}	デザイン: {designer}
+	Downloading	ダウンロード中
+	Install All	すべてインストール
+	Install for All Apps	すべてのアプリ用にインストール
+	More Install All options	「すべてインストール」のその他のオプション
+	Install for Craft Apps Only	Craft アプリ専用にインストール
+	Install {style}	{style} をインストール
+	Installed on this system	このシステムにインストール済み
+	Installing	インストール中
+	Keep in Craft apps only	Craft アプリ内のみに保つ
+	Kept in Craft apps only	Craft アプリ内のみに保持
+	Languages · {n}	言語 · {n}
+	{list} and {n} more	{list} ほか {n} 件
+	License	ライセンス
+	License text	ライセンスの本文
+	Loading…	読み込み中…
+	Make available to all apps	すべてのアプリで使えるようにする
+	No styles	スタイルなし
+	Not curated	未審査
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	このファミリーは、追加したソース ({url}) のものです。Craft はそのフォントやライセンスを審査していません。
+	Select a font to see its styles.	フォントを選択するとスタイルが表示されます。
+	Notice	帰属情報
+	Only in Craft apps: {reason}	Craft アプリ内のみ: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	プレビューでは、このフォント ({size}) をこのセッションの間だけダウンロードし、インストールはしません。
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	すべて削除
+	Remove {style}	{style} を削除
+	Removing	削除中
+	Retry	再試行
+	Show License Text	ライセンスの本文を表示
+	Show Notice	帰属情報を表示
+@plural	{n} style|{n} styles	{n} スタイル
+	{styles}, {size}	{styles}、{size}
+@plural	{n} style installed|{n} styles installed	インストール済み {n} スタイル
+	Some styles haven't been copied to your system's fonts folder yet	一部のスタイルは、まだシステムのフォントフォルダーにコピーされていません
+	System fonts are removed with your system's own font tools.	システムフォントは、システムのフォント管理ツールで削除します。
+	Remove it with your system's font tools	システムのフォント管理ツールで削除してください
+	Updating system fonts	システムフォントを更新中
+	Upstream: {url}	元のプロジェクト: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	システムのフォントフォルダーからコピーを削除できませんでした: {error}
+	Preview of {family} unavailable	{family} のプレビューは利用できません
+	Unavailable	利用不可
+	Add a source	ソースを追加
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	追加するソースは審査されていません。信頼できるインデックスだけを追加してください。その場合も、すべてのフォントは使用前にインデックスと照合されます。
+	Added. It downloads once downloads are allowed.	追加しました。このソースは、ダウンロードを許可すると取得されます。
+	Allow downloads to update	更新するにはダウンロードを許可してください
+	Changed since added	追加後に変更あり
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	このアドレスのインデックスは、最初にダウンロードしたものと異なります。ここからインストールする前にソースを確認してください。
+	The source couldn't be added: {error}	ソースを追加できませんでした: {error}
+	The source couldn't be removed: {error}	ソースを削除できませんでした: {error}
+	Downloading the sources…	ソースをダウンロード中…
+@plural	{n} family|{n} families	{n} ファミリー
+	Index address	インデックスのアドレス
+	Font list from {date}	{date} のフォントリスト
+	Remove {source}	{source} を削除
+	Font sources	フォントソース
+	Update sources	ソースを更新
+	All categories	すべてのカテゴリー
+	All sources	すべてのソース
+	Allow Downloads	ダウンロードを許可
+	Allow font downloads	フォントのダウンロードを許可
+	Alphabet	アルファベット
+	Answer the question about downloads first.	先にダウンロードに関する質問に答えてください。
+	Any language	すべての言語
+	Any script	すべての文字体系
+	Apply {family}	{family} を適用
+	Cancel the download of {family}	{family} のダウンロードをキャンセル
+	Families	ファミリー
+	Clear Filters	フィルターを解除
+	Clear Search	検索をクリア
+	Keep fonts in Craft apps only	フォントを Craft アプリ内のみに保つ
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	オフ: インストールすると、フォントをシステムのフォントフォルダーにもコピーし、すべてのアプリで使えるようにします。インストール済みのフォントは、それぞれの設定のままです。
+	From each font's source, only when you install or preview a font.	各フォントのソースから、フォントをインストールまたはプレビューするときにだけダウンロードします。
+	Downloads are off	ダウンロードはオフです
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	インストールしていないフォントは、プレビューするとサンプルが表示されます。許可するまで何もダウンロードされません。
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	フィルターで一覧が絞り込まれています。すべてのフォントを検索するには、フィルターを解除してください。
+@plural	Filters: {n} on|Filters: {n} on	フィルター: {n} 件オン
+	Hide installed fonts	インストール済みのフォントを隠す
+	The font indexes can't be read: {error}	フォントのインデックスを読み込めません: {error}
+	Install {family}	{family} をインストール
+	Fonts you install from Browse go here, for every Craft app.	「参照」からインストールしたフォントがここに表示され、すべての Craft アプリで使えます。
+	Installed from {source}	{source} からインストール済み
+	The {source} family of this name is installed. Install offers to replace it.	{source} の同名のファミリーがインストールされています。「インストール」を選ぶと、置き換えるかどうかを確認します。
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	フォントストアのフォントはすべての Craft アプリで使えます。システムフォントの追加と削除は、システムのフォント管理ツールで行います。
+	Nothing is installed until you allow downloads.	ダウンロードを許可するまで、何もインストールされません。
+	Can't open the font list	フォントリストを開けません
+	The list on this computer is damaged. Your installed fonts still work.	このコンピューターにあるリストが破損しています。インストール済みのフォントは引き続き使えます。
+	A newer font list couldn't be used in full, so the list in use stays.	新しいフォントリストの一部を使用できなかったため、現在のリストを引き続き使用します。
+	A newer font list needs an app update.	新しいフォントリストを使うには、アプリの更新が必要です。
+	A newer font list failed its check, so it wasn't used.	新しいフォントリストは検証に失敗したため、使用されませんでした。
+	The font list offered is older than the one in use, so it wasn't used.	提供されたフォントリストは現在のものより古いため、使用されませんでした。
+	Couldn't check for a newer font list. Showing the built-in list.	新しいフォントリストを確認できませんでした。内蔵のリストを表示しています。
+	Couldn't check for a newer font list. Showing the list from {date}.	新しいフォントリストを確認できませんでした。{date} のリストを表示しています。
+	Loading fonts…	フォントを読み込み中…
+	Looking for installed fonts…	インストール済みのフォントを探しています…
+	More options for {family}	{family} のその他のオプション
+	{shown} of {total} families	全 {total} ファミリー中 {shown} 件
+	No installed fonts match	一致するインストール済みフォントはありません
+	No fonts match	一致するフォントはありません
+	No fonts match “{text}”	「{text}」に一致するフォントはありません
+	This family comes from a source you added. Craft doesn't review it.	このファミリーは追加したソースのものです。Craft は審査していません。
+	You're offline	オフラインです
+	Samples load when you reconnect.	サンプルは、インターネットに再接続すると読み込まれます。
+	Font previews are unavailable	フォントのプレビューを利用できません
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	プレビューサーバー {server} に接続できません: {error}。「環境設定 → 詳細」でアドレスを確認してください。
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}、{size} の {percent}%
+	Remove…	削除…
+	Try {family} again	{family} を再試行
+	Same name installed	同名のフォントがインストール済み
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	この名前のフォントが、フォントストアの外でインストールされています。このフォントをインストールするには、システムのフォント管理ツールでそのフォントを削除してください。
+	Sample Text	サンプルテキスト
+@id	fontsBrowse.script	文字体系
+	Search fonts	フォントを検索
+	Search installed fonts	インストール済みのフォントを検索
+	Selected text	選択したテキスト
+	Sentence	文
+	Show Details	詳細を表示
+	Show Installed	インストール済みを表示
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} 件のフォントソースを読み込めませんでした
+	Try Again	再試行
+	Try another name.	別の名前を試してください。
+	Your text	任意のテキスト
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} ({size}) を {source} からダウンロードします。選択した内容は、すべての ArtCraft アプリに適用されます。
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} ({size}) を、追加したソース {source} のサーバー {host} からダウンロードします。選択した内容は、すべての ArtCraft アプリに適用されます。
+	Allow font downloads?	フォントのダウンロードを許可しますか？
+	Downloads stay allowed until you turn them off.	ダウンロードは、オフにするまで許可されたままです。
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager は {source} から {family} ({size}) をダウンロードし、使う前にすべてのファイルを確認します。
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager は、追加したソース {source} のサーバー {host} から {family} ({size}) をダウンロードし、使う前にすべてのファイルを確認します。
+	Download from {source}?	{source} からダウンロードしますか？
+	The Craft apps only setting couldn't be applied: {error}	「Craft アプリ内のみ」の設定を適用できませんでした: {error}
+	Download canceled.	ダウンロードをキャンセルしました。
+	{family} is installed.	{family} をインストールしました。
+	Font store	フォントストア
+	Handwriting	手書き
+	Monospace	等幅
+	There are no font files to remove.	削除するフォントファイルはありません。
+	Not Now	後で
+	Only you can make this change, with your own click or key press. An automation client can't.	この変更は、ご自身のクリックまたはキー操作でのみ行えます。自動化クライアントからは行えません。
+	{family} couldn't be removed: {error}	{family} を削除できませんでした: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft アプリでこのフォントが使われなくなります。このフォントを使用しているドキュメントは、代わりに別のフォントで表示されます。
+	Remove {family}?	{family} を削除しますか？
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} は既に {installed} からインストールされています。{source} のバージョンに置き換えますか？
+	Replace {family}?	{family} を置き換えますか？
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{installed} の {family} をインストールしています。完了すると、{source} のバージョンに置き換えられます。
+	A font from {installed} is being removed. Try again when that finishes.	{installed} のフォントを削除しています。完了してからもう一度お試しください。
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	フォントストアの外でインストールされたフォントが、{family} またはそのスタイルのいずれかの名前を既に使用しており、フォントストアでは置き換えられません。{source} のバージョンをインストールするには、先にシステムのフォント管理ツールでそのフォントを削除してください。
+	{family} can't be installed	{family} をインストールできません
+	Sans serif	サンセリフ
+	Serif	セリフ
+	The download setting couldn't be saved: {error}	ダウンロードの設定を保存できませんでした: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	システムのフォントフォルダーにある {families} のフォントを更新できませんでした。ファミリーを開くと理由を確認できます。
+	Your system's fonts folder couldn't be updated: {error}	システムのフォントフォルダーを更新できませんでした: {error}
 	Fonts in Document	ドキュメント内のフォント
 	Fonts in Document: {count}	ドキュメントのフォント：{count}
 	Fonts whose licence doesn't allow embedding are not copied.	埋め込みが許可されていないライセンスのフォントはコピーされません。
@@ -2285,7 +2455,7 @@ antiAlias	Sharp	シャープ
 	Horizontal Plane	水平面
 	Horizontal Scale %	水平比率 %
 	Horizontal:	水平方向:
-	How colours outside the press's gamut are separated.	印刷機の色域外のカラーの分版方法です。
+	How colors outside the press's gamut are separated.	印刷機の色域外のカラーの分版方法です。
 	Hue	色相
 	Hyphenate	ハイフネーション
 	Hyphenation	ハイフネーション

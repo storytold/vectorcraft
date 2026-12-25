@@ -396,9 +396,6 @@ pub struct ToolContext<'a> {
     /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
     /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
     pub paintbrush_click_dot: bool,
-    /// General → Corner Tool Uses Last Corner Radius: a Corner Tool drag that sizes a corner leaves
-    /// its final radius in the tool for the next click.
-    pub corner_tool_last_radius: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
     /// with the Selection tool has armed it ([`Self::behind_armed`]), a Cmd/Ctrl-click selects the
     /// object under the selected one, the next click the one under that.
@@ -550,6 +547,11 @@ impl ToolContext<'_> {
     /// [`Self::glyph_bounds`].
     pub fn bounds_measure(&self) -> vectorcraft_effects::preview::Measure {
         vectorcraft_effects::preview::Measure { preview: self.preview_bounds, glyphs: self.glyph_bounds }
+    }
+    /// The geometric edges of the box [`Self::bounds_measure`] measures, which Smart Guides line up
+    /// in a resize and on whole pixels: the same measure without Use Preview Bounds.
+    pub(crate) fn edges_measure(&self) -> vectorcraft_effects::preview::Measure {
+        vectorcraft_effects::preview::Measure { preview: false, ..self.bounds_measure() }
     }
     /// The side (screen points) of the bounding box's handles as the canvas draws them:
     /// [`box_handle_side`] of [`Self::theme_handle_side`] and [`Self::anchor_size`].

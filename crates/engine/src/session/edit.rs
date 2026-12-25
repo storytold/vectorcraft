@@ -488,12 +488,18 @@ fn refresh_after_edit(
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
 ) -> Result<(Option<cmd::inline::Resolved>, bool)> {
+    cmd::refresh_positional_masks(before, Arc::make_mut(doc));
+    // The variants of an edited symbol take its options before their instances go on the pixel grid,
+    // and its art as snapped before anything measures them.
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     let current = Arc::make_mut(doc);
-    cmd::refresh_positional_masks(before, current);
+    cmd::drop_unused_variants(current);
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
     cmd::refresh_color_masks(Some(before), current);
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     // Objects attached to a path follow it, and dimensions follow the art they measure.
     let mut bound_art = vec![];
     snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
@@ -501,7 +507,6 @@ fn refresh_after_edit(
     let (rebuilt, rebuilt_snap) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
     refresh_blend_matches(before, doc);
     snapped |= rebuilt_snap;
-    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
     let mut resolved = None;
     let synced_art = (|| -> Result<()> {
         if doc.symbol_edit.is_some() && rebuilt && bound_art_changed(doc, &bound_art) {
@@ -538,11 +543,14 @@ fn refresh_after_edit(
         Arc::make_mut(doc).prune_variable_bindings();
     }
     synced_art?;
+    // The steps above can change the art of any symbol.
+    cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     let before_samples = doc.clone();
     refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
+        cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     }
     Ok((resolved, snapped))
 }
@@ -590,20 +598,28 @@ impl Session {
             }
             it.delivered_swatch_edits.extend_from_slice(&edits);
         }
+        if let Some(st) = self.document_mut(document) {
+            edits.iter().for_each(|edit| st.follow_swatch_edit(edit));
+        }
         let history = !matches!(delivery, Delivery::Commit);
         for edit in edits {
             self.swatch_renames.push(crate::swatch_state::SwatchChange { document, edit, history });
         }
     }
 
-    /// A group rewrite can remove and recreate a name inside one edit. Its actual removals
-    /// identify replacements that the boundary name sets cannot distinguish.
-    pub(crate) fn record_swatch_replacements(&mut self, removed: &[String]) -> Result<()> {
+    /// A group rewrite can remove and recreate a name inside one edit, and a deletion or a merge can
+    /// leave the name to another swatch that has it too. The actual removals identify replacements
+    /// that the boundary name sets cannot distinguish.
+    pub(crate) fn record_swatch_replacements<'a>(&mut self, removed: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        let mut removed = removed.into_iter().peekable();
+        if removed.peek().is_none() {
+            return Ok(());
+        }
         let st = self.doc_mut()?;
         let uid = st.uid;
+        let left: std::collections::HashSet<&str> = st.doc.swatches_iter().map(|w| w.name.as_str()).collect();
         let edits: Vec<_> = removed
-            .iter()
-            .filter(|name| st.doc.swatch(name).is_some())
+            .filter(|name| left.contains(name.as_str()))
             .flat_map(|name| {
                 [crate::swatch_state::SwatchEdit::presence(name.clone(), false), crate::swatch_state::SwatchEdit::presence(name.clone(), true)]
             })
