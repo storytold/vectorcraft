@@ -2289,6 +2289,13 @@ fn expand_crop_marks(
     Ok(group)
 }
 
+/// Does the canvas draw solids for `n`, from the 3D effects it has? The shaded faces are tried first,
+/// since the image that Render Settings › Rendered draws in their place takes longer to make.
+fn draws_solids(d: &Document, n: &Node) -> bool {
+    (effects::has_revolve(n) && (effects::revolve_art_in(Some(d), n).is_some() || effects::revolve_art_drawn_in(Some(d), n).is_some()))
+        || (effects::has_solid(n) && (effects::solid_art_in(Some(d), n).is_some() || effects::solid_art_drawn_in(Some(d), n).is_some()))
+}
+
 /// Expand an ordinary node after separating any expandable type-path appearance.
 fn expanded_art(
     d: &mut Document,
@@ -2413,10 +2420,16 @@ fn expanded_art(
         // keeps it as its only member).
         Some((image, false)) => Some(rasterfx::replace_with_image(v, image)),
         image => {
+            // Found outside `try_complete`, so that art which draws no solids counts no failure.
+            let solids = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && draws_solids(d, &v);
             let m = raster.try_complete(|raster| {
-                if (container || matches!(n.kind, NodeKind::Text(_))) && (effects::has_solid(&v) || effects::has_revolve(&v)) {
-                    // A 3D effect on a group or layer, or on type: the shaded faces of its solids.
+                if solids {
+                    // A 3D effect on a group or layer, type, a symbol instance or a live object: the
+                    // shaded faces of its solids.
                     Ok::<_, OverBudget>(effects::expand_leaf(d, &v, &mut stroke_art))
+                } else if (container || matches!(n.kind, NodeKind::Text(_))) && (effects::has_solid(&v) || effects::has_revolve(&v)) {
+                    // One that draws no solids leaves a group's members to expand on their own.
+                    Ok(None)
                 } else if container {
                     // A group's or layer's own fills and strokes become art among its members.
                     effects::evaluate_container(Some(&*d), &v)

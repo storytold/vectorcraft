@@ -1321,7 +1321,8 @@ fn inks_for(out: &mut Document, which: Which) {
 }
 
 /// A copy of `doc` with [`staged`] applied in its layers, symbol definitions and pattern tiles,
-/// `None` when nothing changes.
+/// `None` when nothing changes. Its placed files are mounted, so that the images are drawn with the
+/// images, symbols and patterns of those files.
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let holds = doc.layers.iter().any(|n| holds_stage(n))
         || doc.symbols.iter().any(|s| holds_stage(&s.art))
@@ -1329,7 +1330,7 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     if !holds {
         return None;
     }
-    let mut out = doc.clone();
+    let mut out = doc.with_placed_art().into_owned();
     inks_for(&mut out, report.which);
     let mut changed = false;
     if let Some(layers) = staged_all(&mut out, &doc.layers, report) {
@@ -1431,7 +1432,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
         return None;
     }
-    let shown = symbol_roots_shown(doc);
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);

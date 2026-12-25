@@ -348,10 +348,13 @@ pub struct ExportOptions {
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
     /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
     /// carries is written as outlines, with a warning, unless the font is embedded here with every
-    /// glyph the type uses.
+    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
+    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
+    /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
+    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object

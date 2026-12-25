@@ -2681,7 +2681,9 @@ pub fn is_url(link: &str) -> bool {
 /// gray or missing names none: the SVG writes gray pixels colorized and leaves out an image
 /// without pixels. The images of the art the SVG writes (opacity masks included) and of the
 /// symbols, patterns and brushes that art uses, as Copy follows them, are checked: the SVG writes
-/// no other resource. A placed document's images are those of the art the SVG draws for it. Hidden
+/// no other resource. A placed document's images are those of the art the SVG draws for it, of the
+/// brushes of its file that this art is drawn with, and of the symbols and patterns those use, also
+/// when effects of `d` are applied already and only that art is left. Hidden
 /// layers and objects are written only with SVG Options › hidden layers kept (`hidden`), in the
 /// layers and in the symbols, patterns and graph designs alike, and template layers never. SVG Tiny
 /// 1.2 (`tiny`) writes no opacity masks ([`svg_written`]). Always `false` without read roots in
@@ -2690,22 +2692,102 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     if crate::file_access::current().is_none() {
         return false;
     }
-    if !d.has_placed() && !names_hidden_image(d, base, link) {
+    if !holds_placed_art(d) && !names_hidden_image(d, base, link) {
         return false;
     }
-    // The writer draws placed documents' art with the pixels their files hold.
-    let placed = d.with_placed_art();
-    let d = &*placed;
-    names_hidden_image(&svg_written_art(d, hidden, tiny).to_document(), base, link)
+    // The writer draws placed documents' art with the pixels their files hold, and its strokes with
+    // the brushes of those files.
+    let scoped = vectorcraft_brush::with_placed_brushes(d);
+    let (written, placed) = svg_written_with_placed(&scoped.with_placed_art(), hidden, tiny);
+    names_hidden_image(&holding(&written, placed), base, link)
 }
 
-/// The art and resources an SVG writes, from a document with its placed files already mounted. A
-/// symbol's art is written whatever the visibility of its root
-/// ([`vectorcraft_doc::symbol_overrides::root_shown`]).
+/// Does `d` hold a placed document, in the art of its stored brushes too, or is it drawn with the
+/// brushes of files that were placed in it and are mounted already?
+fn holds_placed_art(d: &Document) -> bool {
+    d.placed_resource_documents().next().is_some() || with_brush_art(d).has_placed()
+}
+
+/// The document of `written`, with `placed`, the art of placed files that it is drawn with, above
+/// its objects.
+fn holding(written: &super::clipboard::Clipboard, placed: Vec<Arc<Node>>) -> Document {
+    let mut doc = written.to_document();
+    doc.layers.extend(placed);
+    doc
+}
+
+/// Does an image of `d`, colorized or not, link a file that [`file_hidden`] keeps from the caller
+/// asking now, or keep a relative path that names folders its path does not? For art taken from
+/// placed files, whose relative paths start at the folders of those files; the links that `own`,
+/// the document those files are placed in, has itself are left out.
+fn links_hidden_image(d: &Document, own: &Document, base: LinkBase) -> bool {
+    fn names(path: &str) -> impl Iterator<Item = &str> {
+        path.split(['/', '\\']).filter(|name| !matches!(*name, "" | "."))
+    }
+    let more = |relative: &str, path: &str| {
+        let kept: Vec<_> = names(relative).skip_while(|name| *name == "..").collect();
+        !names(path).collect::<Vec<_>>().ends_with(&kept)
+    };
+    let hidden = |l: &LinkInfo| file_hidden(&l.path, base.doc) || l.relative.as_deref().is_some_and(|r| more(r, &l.path));
+    let mut kept = BTreeSet::new();
+    with_brush_art(own).visit_images(|_, im| kept.extend(im.link.as_ref().map(|l| (l.path.clone(), l.relative.clone()))));
+    let mut found = false;
+    with_brush_art(d).visit_images(|_, im| {
+        found |= im.link.as_ref().is_some_and(|l| hidden(l) && !kept.contains(&(l.path.clone(), l.relative.clone())));
+    });
+    found
+}
+
+/// Does a native file of `d` in a version that has no placed documents name the file of an image
+/// that the caller asking now may not be shown ([`links_hidden_image`])? It holds placed documents
+/// as groups of their art ([`vectorcraft_format::placed_as_groups`]). The images of `d` itself are
+/// those [`names_hidden_file`] checks. Always `false` without read roots in force.
+pub(crate) fn placed_groups_name_hidden_image(d: &Document, base: LinkBase) -> bool {
+    if crate::file_access::current().is_none() || !with_brush_art(d).has_placed() {
+        return false;
+    }
+    let mut groups = d.clone();
+    vectorcraft_format::placed_as_groups(&mut groups);
+    links_hidden_image(&groups, d, base)
+}
+
+/// Does the copy of the art of `d` that a file carries for other apps name the file of an image that
+/// the caller asking now may not be shown ([`links_hidden_image`]), in the art of a placed document?
+/// That copy holds placed documents as their art, hidden objects included, with the links of the
+/// images in it. An image in the symbols, patterns, brushes and opacity masks of that art counts
+/// too, also where the copy holds its pixels alone. The images of `d` itself are those
+/// [`names_hidden_file`] checks. Always `false` without read roots in force.
+pub(crate) fn placed_art_names_hidden_image(d: &Document, base: LinkBase) -> bool {
+    if crate::file_access::current().is_none() || !holds_placed_art(d) {
+        return false;
+    }
+    let scoped = vectorcraft_brush::with_placed_brushes(d);
+    let mounted = scoped.with_placed_art();
+    let view = with_brush_art(&mounted);
+    let mut art = vec![];
+    view.visit_placed(|n, _| art.push(vectorcraft_render::effects::expand_live_deep(Some(&mounted), n)));
+    let expanded = |n: &Node| Some(vectorcraft_render::effects::expand_live_deep(Some(&mounted), n));
+    let (written, placed) = super::clipboard::Clipboard::gather_with_placed(&mounted, art, &expanded);
+    links_hidden_image(&holding(&written, placed), d, base)
+}
+
+/// The art and resources an SVG writes, from a document with its placed files already mounted and
+/// their brushes named ([`vectorcraft_brush::with_placed_brushes`]). A symbol's art is written
+/// whatever the visibility of its root ([`vectorcraft_doc::symbol_overrides::root_shown`]).
 pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
+    svg_written_with_placed(d, hidden, tiny).0
+}
+
+/// [`svg_written_art`], and the art of placed files that its objects are drawn with but don't hold:
+/// that of the files' brushes, and of the placed documents inside live objects and brushes.
+fn svg_written_with_placed(d: &Document, hidden: bool, tiny: bool) -> (super::clipboard::Clipboard, Vec<Arc<Node>>) {
+    use super::clipboard::Clipboard;
+
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
+    let placed = |n: &Node| svg_written(d, n, hidden, tiny);
+    let (gathered, _) = Clipboard::gather_with_placed(d, art, &placed);
     // Named, as the written symbols don't hold the base symbol of a variant.
-    let mut out = super::clipboard::Clipboard::gather(d, art).with_template_names().into_owned();
+    let mut out = gathered.with_template_names().into_owned();
     let written = |n: &std::sync::Arc<Node>| {
         let empty = || Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
@@ -2725,7 +2807,7 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
     src.symbols = out.symbols;
     src.graph_designs = out.graph_designs;
     src.patterns = out.patterns;
-    super::clipboard::Clipboard::gather(&src, out.nodes)
+    Clipboard::gather_with_placed(&src, out.nodes, &placed)
 }
 
 /// [`svg_written_art`] of an SVG Tiny 1.2 file, before its raster effects become images and its
@@ -2745,6 +2827,8 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
         }
     }
 
+    // `bare`: outside those images, where the art of placed files has no masks either.
+    let gather = |src: &Document, nodes: Vec<Node>, bare: bool| Clipboard::gather_with_placed(src, nodes, &|n| svg_written(d, n, hidden, bare)).0;
     let masked = svg_written_art(d, hidden, false);
     let mut whole = d.clone();
     whole.symbols = masked.symbols;
@@ -2764,17 +2848,17 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
         drop_masks_outside_images(&whole, n, &mut images);
     }
     // Only the images in the resources that the remaining art uses are written.
-    let used = Clipboard::gather(&bare, nodes);
+    let used = gather(&bare, nodes, true);
     let mut reached = whole.clone();
     reached.symbols = used.symbols;
     reached.patterns = used.patterns;
     reached.graph_designs = used.graph_designs;
     resources(&mut reached, &mut images);
-    let drawn = Clipboard::gather(&whole, images);
+    let drawn = gather(&whole, images, false);
     restore(&mut bare.symbols, drawn.symbols, |s| &s.name);
     restore(&mut bare.patterns, drawn.patterns, |p| &p.name);
     restore(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
-    Clipboard::gather(&bare, used.nodes)
+    gather(&bare, used.nodes, true)
 }
 
 /// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an

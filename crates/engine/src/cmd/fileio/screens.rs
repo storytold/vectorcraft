@@ -1235,12 +1235,14 @@ fn names_scripts(item: &Item, r: &Row, single: Option<&[usize]>) -> bool {
 
 /// The document the file of `item` that row `r` writes carries when it carries one
 /// ([`names_scripts`]): Full Document's PDF of every artboard, the item's artboard alone for a
-/// native, `.ai` or EPS row ([`board_document`]), else the item's document. `grown`: Include Bleed
-/// grew the artboards by the document's bleed.
-fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, grown: bool) -> std::borrow::Cow<'a, Document> {
+/// native, `.ai` or EPS row ([`board_document`]), else the item's document. `ungrown`: the document
+/// with its artboards as they are, which a PDF row writes, when Include Bleed grew them by the
+/// document's bleed.
+fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, ungrown: Option<&'a Document>) -> std::borrow::Cow<'a, Document> {
     match (&item.every_artboard, r.format.id, single) {
+        (_, "pdf", _) if let Some(doc) = ungrown => std::borrow::Cow::Borrowed(doc),
         (Some(all), "pdf", None) => std::borrow::Cow::Borrowed(&**all),
-        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, grown)),
+        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, ungrown.is_some())),
         _ => std::borrow::Cow::Borrowed(&*item.doc),
     }
 }
@@ -1325,15 +1327,18 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     }
     // The native document the files of the other rows carry, each document looked through once.
     if crate::file_access::current().is_some() {
-        let mut looked: HashSet<(usize, bool, Option<usize>)> = HashSet::new();
+        let mut looked: HashSet<(usize, bool, Option<usize>, Option<&str>)> = HashSet::new();
         for r in rows.iter().filter(|r| !matches!(r.format.id, "svg" | "svgz")) {
+            let (id, copied) = (r.format.id, super::access::copies_art(C, r.format.id, &r.options));
             // A single-file PDF carries the first item's document alone, as the writer writes it.
             let carried = items.iter().enumerate().filter(|(index, _)| !(single.is_some() && r.format.id == "pdf" && *index > 0));
             for (_, item) in carried.filter(|(_, i)| names_scripts(i, r, single.as_deref())) {
                 let all = item.every_artboard.is_some() && r.format.id == "pdf" && single.is_none();
                 let board = item.artboard.filter(|_| !all && r.whole_document());
-                if looked.insert((Arc::as_ptr(&item.doc) as usize, all, board))
-                    && crate::cmd::links::names_hidden_file(&carried_document(item, r, single.as_deref(), ungrown.is_some()), base)
+                let doc = || carried_document(item, r, single.as_deref(), ungrown.as_deref());
+                // Formats that hold the art of placed documents hold it differently.
+                if looked.insert((Arc::as_ptr(&item.doc) as usize, all, board, copied.then_some(id)))
+                    && super::access::carried_names_hidden_file(id, copied, &doc(), base)
                 {
                     return Err(bad(C, super::access::IMAGE_OUTSIDE));
                 }
