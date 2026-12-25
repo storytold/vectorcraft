@@ -663,6 +663,26 @@ fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_is_not_
     }
 }
 
+/// A group made in a step of its own while a symbol is edited, in another layer, stays when symbol
+/// editing ends, and when it is entered again and left with no change: a file read for it goes into it.
+#[test]
+fn a_file_read_for_a_parent_goes_into_it_after_a_later_symbol_editing_is_left() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    let outside = json!({"parent": s.doc().unwrap().doc.default_layer().unwrap().0});
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    let parent = s.execute("object.newGroup", &outside).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let taken_back = s.doc().unwrap().symbol_entries_taken_back.len();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().symbol_entries_taken_back.len(), taken_back + 1, "the second entry is taken back");
+    let placed = s.place_read(read).unwrap()["ids"][0].clone();
+    assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+}
+
 /// Every open document with its art, selection and undo steps, and the journal, tool and tool
 /// options: what a refused hand-off leaves as it was.
 type Snapshot = (Vec<(u64, Arc<vectorcraft_doc::Document>, Vec<NodeId>, usize)>, usize, &'static str, Value);
