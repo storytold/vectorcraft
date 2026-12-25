@@ -463,7 +463,7 @@ impl Writer<'_> {
             return false;
         }
         // The image, and where it is cut, the clipping group and its clipping path.
-        let clipping = self.clip.as_ref().map_or(0, |c| 1 + super::object_count(c.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()));
+        let clipping = self.clip.as_ref().map_or(0, Self::cut_objects);
         if !self.take_objects(1 + clipping) {
             return false;
         }
@@ -525,25 +525,37 @@ impl Writer<'_> {
             let _ = writeln!(self.body, "%_/ArtDictionary :\n%_{kind} /Int ({OPAQUE_INK_KEY}) ,\n%_;\n%_");
         }
         if let Some(region) = &cut {
-            self.line("0 XR");
-            // Several subpaths clip as one compound path (`*u` … `*U`), as a clipping group's do.
-            let subpaths: Vec<_> = region.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-            let several = subpaths.len() > 1;
-            if several {
-                self.line("*u");
-            }
-            for sp in subpaths {
-                crate::ai_ops::subpath(&mut self.body, self.to_art, sp);
-                self.line("h\nW\nn");
-            }
-            if several {
-                self.line("*U");
-            }
-            self.state = at_q;
-            self.end_group("Q", Xy::PLAIN);
+            self.end_cut(region, at_q);
         }
         self.clip = cut;
         true
+    }
+
+    /// The objects the clipping group of `region` counts: the group and its clipping path
+    /// ([`Self::take_objects`]).
+    pub(super) fn cut_objects(region: &PathData) -> usize {
+        1 + super::object_count(region.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())
+    }
+
+    /// End the clipping group (`q`) an image or a gradient mesh cut to `region` is in: the region as
+    /// its clipping path, then `Q`, which sets the locked and hidden state back to `at_q`.
+    pub(super) fn end_cut(&mut self, region: &PathData, at_q: Option<(bool, bool)>) {
+        self.line("0 XR");
+        // Several subpaths clip as one compound path (`*u` … `*U`), as a clipping group's do.
+        let subpaths: Vec<_> = region.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
+        let several = subpaths.len() > 1;
+        if several {
+            self.line("*u");
+        }
+        for sp in subpaths {
+            crate::ai_ops::subpath(&mut self.body, self.to_art, sp);
+            self.line("h\nW\nn");
+        }
+        if several {
+            self.line("*U");
+        }
+        self.state = at_q;
+        self.end_group("Q", Xy::PLAIN);
     }
 
     /// An embedded image whose pixels `xf` places in the document: `%AI5_File:`,

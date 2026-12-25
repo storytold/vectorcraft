@@ -1351,6 +1351,22 @@ fn flattening_that_keeps_colorize_leaves_colorized_pattern_tile_images_alone() {
     assert!(crate::cmd::flatten::flatten_document(d, &o).unwrap().is_none(), "the pattern isn't expanded for a colorize paint alone");
 }
 
+/// A colorized grayscale tile image that fades out stays in its pattern too: EPS writes it in its
+/// ink. Without the color it is expanded.
+#[test]
+fn flattening_over_white_leaves_fading_colorized_pattern_tile_images_alone() {
+    let layout = craft_image_codecs::ChannelLayout::GrayA;
+    let half = craft_image_codecs::Image::from_raw(32, 32, layout, craft_image_codecs::SampleType::U8, [0, 128].repeat(32 * 32)).unwrap();
+    let half = craft_image_codecs::encode(&half, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    for (mut s, expands) in [(colorized_pattern_over_blue(), false), (pattern_over_blue(&half, 1.0), true)] {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.images.values_mut().for_each(|b| *b = vectorcraft_doc::ImageBlob::png(half.clone()));
+        let over_white = Some(crate::cmd::flatten::OverWhite::of(d, true).unwrap());
+        let o = crate::cmd::FlattenOptions { keeps_colorize: true, over_white, ..Default::default() };
+        assert_eq!(crate::cmd::flatten::has_transparent_tile_images(d, &o), expands);
+    }
+}
+
 /// EPS export expands pattern tile images once: flattening the expanded
 /// document leaves the patterns the expansion kept, past its object limit, as they are.
 #[test]

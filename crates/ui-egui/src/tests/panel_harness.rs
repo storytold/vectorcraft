@@ -43,8 +43,8 @@ pub(crate) fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {
             egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.a() > 0 => Some(r),
             _ => None,
         });
-        // A mark is centered in its well by its ink or by its line of text, a point or two apart.
-        let around = outlines.filter(|r| r.rect.center().distance(mark.center()) < 3.0).map(|r| r.rect.shrink(r.stroke.width));
+        // A mark can be beside the middle of its well: the well behind shows it where the one in front leaves room.
+        let around = outlines.filter(|r| r.rect.expand(1.0).contains_rect(mark)).map(|r| r.rect.shrink(r.stroke.width));
         around.min_by(|a, b| a.height().total_cmp(&b.height())).expect("a mark is inside an outlined well")
     };
     let mut marks: Vec<_> = shapes
