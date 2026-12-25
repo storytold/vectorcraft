@@ -1205,6 +1205,47 @@ fn blend_modes_that_svg_isolates_are_reported_once() {
     assert_eq!(warnings, Vec::<String>::new(), "{svg}");
 }
 
+/// The one member that an isolated object with an opacity mask paints has nothing below it, whatever
+/// hidden art or guide is written before it, so its blend modes aren't lost.
+#[test]
+fn hidden_art_below_the_one_member_reports_no_lost_blend_mode() {
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    // Whether the group is isolated, and the warnings.
+    let cases: [(bool, &[&str]); 2] = [(true, &[]), (false, &[masked])];
+    for below in ["nothing", "hidden", "guide"] {
+        for hidden_layers in [false, true] {
+            for (isolate, want) in cases {
+                let mut d = Document::new(20.0, 20.0);
+                let (red, mut top) = (rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+                top.blend = BlendMode::Multiply;
+                let mut inner = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+                let art = rect(&mut d, r, [255; 3]);
+                inner.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                let mut members = vec![inner.into()];
+                if below != "nothing" {
+                    let mut other = rect(&mut d, r, [0, 0, 200]);
+                    if below == "hidden" {
+                        other.visible = false;
+                    } else if let NodeKind::Path { guide, .. } = &mut other.kind {
+                        *guide = true;
+                    }
+                    members.insert(0, other.into());
+                }
+                let mut outer = Node::group(d.alloc_id(), members);
+                outer.isolate = isolate;
+                let art = rect(&mut d, r, [255; 3]);
+                outer.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                add(&mut d, outer);
+                let options = ExportOptions { hidden_layers, ..Default::default() };
+                let (svg, mut warnings) = vectorcraft_svg::export_with_report(&d, &options);
+                warnings.retain(|w| w.contains("do not blend with the art below"));
+                assert_eq!(warnings, want, "below {below}, hidden layers {hidden_layers}, isolated {isolate}: {svg}");
+            }
+        }
+    }
+}
+
 fn drop_shadow() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect {
         id: "stylize.dropShadow".into(),

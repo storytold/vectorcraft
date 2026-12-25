@@ -2282,6 +2282,9 @@ impl Writer<'_> {
         if n.is_ruler_guide() {
             return;
         }
+        // Hidden art and guides beside the one member a group paints leave `wrapped` to that one
+        // ([`sole_member`]).
+        let kept = (!n.visible || n.is_guide()).then_some(self.wrapped);
         let layer = usize::from(n.is_layer());
         self.layer_nest += layer;
         match n.url().filter(|_| n.visible && !self.anonymous) {
@@ -2298,6 +2301,9 @@ impl Writer<'_> {
             None => self.node_body(n),
         }
         self.layer_nest -= layer;
+        if let Some(kept) = kept {
+            self.wrapped = kept;
+        }
     }
 
     /// Group or layer `n` of `children`, which doesn't clip them. `isolated`: it has nothing below it
