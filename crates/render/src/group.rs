@@ -176,21 +176,36 @@ impl Renderer {
     }
 
     /// Whether an offscreen drawing over region `r` that keeps `pixmaps` pixmaps of it alive keeps
-    /// the offscreen pixels alive within [`OFFSCREEN_FRAMES`] times the frame `ctx` (the frame's
-    /// own context when none is alive).
+    /// the offscreen pixels alive within what the frame `ctx` allows (the frame's own context when
+    /// none is alive).
     fn offscreen_fits(&self, ctx: &RenderContext, r: Region, pixmaps: u64) -> bool {
-        let budget =
-            if self.offscreen_live == 0 { OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height()) } else { self.offscreen_budget };
-        self.offscreen_live.saturating_add(offscreen_cost(r, pixmaps)) <= budget
+        let budget = if self.offscreen_live == 0 { self.offscreen_allowance(ctx) } else { self.offscreen_budget };
+        self.offscreen_live.saturating_add(self.offscreen_cost(r, pixmaps)) <= budget
+    }
+
+    /// The pixels in `pixmaps` pixmaps of region `r`. In a picture drawn in tiles every group counts
+    /// as a whole tile, however little of it the tile shows.
+    fn offscreen_cost(&self, r: Region, pixmaps: u64) -> u64 {
+        pixmaps * self.tile_side.map_or(u64::from(r.w) * u64::from(r.h), |side| u64::from(side) * u64::from(side))
+    }
+
+    /// The offscreen pixels groups may keep alive in the frame `ctx`: [`OFFSCREEN_FRAMES`] times
+    /// its own, or [`OFFSCREEN_TILES`] times a tile's in a picture drawn in tiles, so that its
+    /// groups draw alike in every tile.
+    fn offscreen_allowance(&self, ctx: &RenderContext) -> u64 {
+        match self.tile_side {
+            Some(side) => OFFSCREEN_TILES * u64::from(side) * u64::from(side),
+            None => OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height()),
+        }
     }
 
     /// Charge the pixels kept alive by an offscreen drawing over `r` (`pixmaps` pixmaps of it) and
     /// return their number.
     fn begin_offscreen(&mut self, ctx: &RenderContext, r: Region, pixmaps: u64) -> u64 {
         if self.offscreen_live == 0 {
-            self.offscreen_budget = OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height());
+            self.offscreen_budget = self.offscreen_allowance(ctx);
         }
-        let cost = offscreen_cost(r, pixmaps);
+        let cost = self.offscreen_cost(r, pixmaps);
         self.offscreen_live = self.offscreen_live.saturating_add(cost);
         cost
     }
@@ -648,6 +663,11 @@ thread_local! {
 /// nested blending groups are drawn as layers instead (#3581).
 const OFFSCREEN_FRAMES: u64 = 4;
 
+/// [`OFFSCREEN_FRAMES`] in tiles, for a picture drawn in tiles. A group that is a small part of
+/// the picture can fill a tile, so more of them fit: ten nested ones that aren't isolated, or
+/// sixteen in Normal mode ([`group_pixmaps`]).
+const OFFSCREEN_TILES: u64 = 32;
+
 /// The pixmaps of its region that [`Renderer::group_probe`] keeps alive: the content drawn with both
 /// probe values, then its art and the coverages found from them.
 const PROBE_PIXMAPS: u64 = 2;
@@ -661,11 +681,6 @@ fn group_pixmaps(isolated: bool, blend: Blend) -> u64 {
         (false, Blend::Normal) => 2,
         (false, _) => 3,
     }
-}
-
-/// The pixels in `pixmaps` pixmaps of region `r`.
-fn offscreen_cost(r: Region, pixmaps: u64) -> u64 {
-    u64::from(r.w) * u64::from(r.h) * pixmaps
 }
 
 /// The pixel region of `ctx` that `bounds` (document space) covers, with a margin for

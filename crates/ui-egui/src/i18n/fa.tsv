@@ -881,7 +881,7 @@ swatch	Brown	قهوه‌ای
 	CMYK Images	تصاویر CMYK
 @msg	CMYK JPEG XL images can't be read	تصاویر JPEG XL با CMYK را نمی‌توان خواند
 	CMYK Policy:	خط‌مشی CMYK:
-	CMYK colours print with their own values; off, they go through the colour settings too.	رنگ‌های CMYK با مقادیر خودشان چاپ می‌شوند؛ اگر خاموش باشد، از تنظیمات رنگ نیز می‌گذرند.
+	CMYK colors print with their own values; off, they go through the color settings too.	رنگ‌های CMYK با مقادیر خودشان چاپ می‌شوند؛ اگر خاموش باشد، از تنظیمات رنگ نیز می‌گذرند.
 @msg	CMYK images whose samples couldn't be read in CMYK were imported in RGB	تصاویر CMYK که نمونه‌هایشان در CMYK خوانده نشد به‌صورت RGB درون‌ریزی شدند
 	CMYK profile in effect	نمایهٔ CMYK فعال
 	CMYK:	CMYK:
@@ -1248,7 +1248,7 @@ swatch	Coffee	قهوه
 	Composite	ترکیبی
 	Composite Fonts	قلم‌های ترکیبی
 	Composite Fonts…	قلم‌های ترکیبی…
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	رنگ‌های ترکیبی به آن تبدیل می‌شوند؛ وقتی نمایهٔ CMYK باشد، تفکیک رنگ‌ها با آن انجام می‌شود.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	رنگ‌های ترکیبی به آن تبدیل می‌شوند؛ وقتی نمایهٔ CMYK باشد، تفکیک رنگ‌ها با آن انجام می‌شود.
 file-filter	Composite fonts	قلم‌های ترکیبی
 	Composition	ترکیب‌بندی
 	Compound	مرکب
@@ -2567,6 +2567,176 @@ file-filter	Flattener presets	پیش‌تنظیم‌های تخت‌ساز
 	Font samples are drawn in dark type on white, whatever the interface's brightness; it applies only while in-menu font previews are on.	نمونه‌های قلم، صرف‌نظر از روشنایی رابط، با حروف تیره روی زمینهٔ سفید کشیده می‌شوند؛ این تنظیم فقط وقتی اعمال می‌شود که پیش‌نمایش قلم در منو روشن باشد.
 	Font:	قلم:
 	Fonts	قلم‌ها
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	اعمال {style}
+	Available to all apps	در دسترس همهٔ برنامه‌ها
+	Cancel the download	لغو بارگیری
+	Cancel the download of {style}	لغو بارگیری {style}
+	Couldn't save where this family should be available: {error}	محل در دسترس بودن این خانواده ذخیره نشد: {error}
+	Left in your system's fonts folder because the copies changed: {files}	این فایل‌ها در پوشهٔ قلم‌های سیستم شما باقی ماندند، چون رونوشت‌ها تغییر کرده‌اند: {files}
+	Couldn't copy to your system's fonts folder: {error}	رونوشت در پوشهٔ قلم‌های سیستم شما ممکن نشد: {error}
+	Not copied to your system's fonts folder: {file} is in the way	در پوشهٔ قلم‌های سیستم شما رونوشت نشد: فایل {file} از قبل آنجاست
+	Not copied to your system's fonts folder: {file} already has the font name {name}	در پوشهٔ قلم‌های سیستم شما رونوشت نشد: فایل {file} از قبل نام قلم {name} را دارد
+	Couldn't download	بارگیری نشد
+	Couldn't install	نصب نشد
+	Couldn't remove	حذف نشد
+	Couldn't update system fonts	قلم‌های سیستم به‌روزرسانی نشدند
+	Designed by {designer}	طراحی: {designer}
+	Downloading	در حال بارگیری
+	Install All	نصب همه
+	Install for All Apps	نصب برای همهٔ برنامه‌ها
+	More Install All options	گزینه‌های بیشتر «نصب همه»
+	Install for Craft Apps Only	نصب فقط برای برنامه‌های Craft
+	Install {style}	نصب {style}
+	Installed on this system	نصب‌شده در این سیستم
+	Installing	در حال نصب
+	Keep in Craft apps only	نگه‌داشتن فقط در برنامه‌های Craft
+	Kept in Craft apps only	فقط در برنامه‌های Craft نگه داشته شده
+	Languages · {n}	زبان‌ها · {n}
+	{list} and {n} more	{list} و {n} مورد دیگر
+	License	مجوز
+	License text	متن مجوز
+	Loading…	در حال بارگذاری…
+	Make available to all apps	قرار دادن در دسترس همهٔ برنامه‌ها
+	No styles	بدون سبک
+	Not curated	بررسی‌نشده
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	این خانواده از منبعی می‌آید که شما افزوده‌اید ({url}). Craft قلم‌های آن و مجوزهایشان را بررسی نمی‌کند.
+	Select a font to see its styles.	برای دیدن سبک‌های یک قلم، آن را انتخاب کنید.
+	Notice	اطلاعیهٔ حقوقی
+	Only in Craft apps: {reason}	فقط در برنامه‌های Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	«پیش‌نمایش» این قلم ({size}) را بدون نصب، برای این نشست بارگیری می‌کند.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	حذف همه
+	Remove {style}	حذف {style}
+	Removing	در حال حذف
+	Retry	تلاش دوباره
+	Show License Text	نمایش متن مجوز
+	Show Notice	نمایش اطلاعیهٔ حقوقی
+@plural	{n} style|{n} styles	{n} سبک|{n} سبک
+	{styles}, {size}	{styles}، {size}
+@plural	{n} style installed|{n} styles installed	{n} سبک نصب شده|{n} سبک نصب شده
+	Some styles haven't been copied to your system's fonts folder yet	برخی سبک‌ها هنوز در پوشهٔ قلم‌های سیستم شما رونوشت نشده‌اند
+	System fonts are removed with your system's own font tools.	قلم‌های سیستم با ابزارهای قلم خود سیستم حذف می‌شوند.
+	Remove it with your system's font tools	آن را با ابزارهای قلم سیستم خود حذف کنید
+	Updating system fonts	در حال به‌روزرسانی قلم‌های سیستم
+	Upstream: {url}	پروژهٔ اصلی: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	رونوشت‌ها از پوشهٔ قلم‌های سیستم شما حذف نشدند: {error}
+	Preview of {family} unavailable	پیش‌نمایش {family} در دسترس نیست
+	Unavailable	در دسترس نیست
+	Add a source	افزودن منبع
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	منبعی که می‌افزایید بررسی نمی‌شود: فقط نمایه‌هایی را بیفزایید که به آن‌ها اعتماد دارید. با این حال، هر قلم پیش از استفاده با نمایهٔ خود سنجیده می‌شود.
+	Added. It downloads once downloads are allowed.	افزوده شد. وقتی بارگیری مجاز شود، این منبع بارگیری می‌شود.
+	Allow downloads to update	برای به‌روزرسانی، بارگیری را مجاز کنید
+	Changed since added	تغییریافته از زمان افزودن
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	نمایهٔ موجود در این نشانی همان نمایه‌ای نیست که نخستین بار از آن بارگیری شد. پیش از نصب از این منبع، آن را بررسی کنید.
+	The source couldn't be added: {error}	منبع افزوده نشد: {error}
+	The source couldn't be removed: {error}	منبع حذف نشد: {error}
+	Downloading the sources…	در حال بارگیری منابع…
+@plural	{n} family|{n} families	{n} خانواده|{n} خانواده
+	Index address	نشانی نمایه
+	Font list from {date}	فهرست قلم‌ها به تاریخ {date}
+	Remove {source}	حذف {source}
+	Font sources	منابع قلم
+	Update sources	به‌روزرسانی منابع
+	All categories	همهٔ دسته‌ها
+	All sources	همهٔ منابع
+	Allow Downloads	اجازهٔ بارگیری
+	Allow font downloads	اجازهٔ بارگیری قلم‌ها
+	Alphabet	الفبا
+	Answer the question about downloads first.	ابتدا به پرسش مربوط به بارگیری پاسخ دهید.
+	Any language	هر زبانی
+	Any script	هر خط نوشتاری
+	Apply {family}	اعمال {family}
+	Cancel the download of {family}	لغو بارگیری {family}
+	Families	خانواده‌ها
+	Clear Filters	پاک کردن پالایه‌ها
+	Clear Search	پاک کردن جست‌وجو
+	Keep fonts in Craft apps only	نگه‌داشتن قلم‌ها فقط در برنامه‌های Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	در حالت خاموش: «نصب» قلم‌ها را در پوشهٔ قلم‌های سیستم شما نیز برای همهٔ برنامه‌ها رونوشت می‌کند. قلم‌هایی که از قبل نصب شده‌اند تنظیم خود را حفظ می‌کنند.
+	From each font's source, only when you install or preview a font.	از منبع هر قلم، فقط وقتی قلمی را نصب یا پیش‌نمایش می‌کنید.
+	Downloads are off	بارگیری خاموش است
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	نمونهٔ قلم‌های نصب‌نشده پس از پیش‌نمایش آن‌ها نشان داده می‌شود. تا اجازه ندهید چیزی بارگیری نمی‌شود.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	پالایه‌ها فهرست را محدود کرده‌اند. برای جست‌وجو در همهٔ قلم‌ها، آن‌ها را پاک کنید.
+@plural	Filters: {n} on|Filters: {n} on	پالایه‌ها: {n} روشن|پالایه‌ها: {n} روشن
+	Hide installed fonts	پنهان کردن قلم‌های نصب‌شده
+	The font indexes can't be read: {error}	نمایه‌های قلم خوانده نمی‌شوند: {error}
+	Install {family}	نصب {family}
+	Fonts you install from Browse go here, for every Craft app.	قلم‌هایی که از «مرور» نصب می‌کنید، برای همهٔ برنامه‌های Craft اینجا قرار می‌گیرند.
+	Installed from {source}	نصب‌شده از {source}
+	The {source} family of this name is installed. Install offers to replace it.	خانوادهٔ {source} با این نام نصب شده است. «نصب» جایگزینی آن را پیشنهاد می‌کند.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	همهٔ برنامه‌های Craft از قلم‌های مخزن قلم استفاده می‌کنند. قلم‌های سیستم با ابزارهای قلم خود سیستم افزوده و حذف می‌شوند.
+	Nothing is installed until you allow downloads.	تا بارگیری را مجاز نکنید چیزی نصب نمی‌شود.
+	Can't open the font list	فهرست قلم‌ها باز نمی‌شود
+	The list on this computer is damaged. Your installed fonts still work.	فهرست موجود در این رایانه آسیب دیده است. قلم‌های نصب‌شدهٔ شما همچنان کار می‌کنند.
+	A newer font list couldn't be used in full, so the list in use stays.	استفادهٔ کامل از فهرست جدیدتر قلم‌ها ممکن نشد، بنابراین فهرست فعلی باقی می‌ماند.
+	A newer font list needs an app update.	فهرست جدیدتر قلم‌ها به به‌روزرسانی برنامه نیاز دارد.
+	A newer font list failed its check, so it wasn't used.	فهرست جدیدتر قلم‌ها در بررسی رد شد، بنابراین از آن استفاده نشد.
+	The font list offered is older than the one in use, so it wasn't used.	فهرست قلم ارائه‌شده از فهرست فعلی قدیمی‌تر است، بنابراین از آن استفاده نشد.
+	Couldn't check for a newer font list. Showing the built-in list.	بررسی وجود فهرست جدیدتر قلم‌ها ممکن نشد. فهرست داخلی برنامه نشان داده می‌شود.
+	Couldn't check for a newer font list. Showing the list from {date}.	بررسی وجود فهرست جدیدتر قلم‌ها ممکن نشد. فهرست به تاریخ {date} نشان داده می‌شود.
+	Loading fonts…	در حال بارگذاری قلم‌ها…
+	Looking for installed fonts…	در حال جست‌وجوی قلم‌های نصب‌شده…
+	More options for {family}	گزینه‌های بیشتر برای {family}
+	{shown} of {total} families	{shown} از {total} خانواده
+	No installed fonts match	هیچ قلم نصب‌شده‌ای مطابقت ندارد
+	No fonts match	هیچ قلمی مطابقت ندارد
+	No fonts match “{text}”	هیچ قلمی با «{text}» مطابقت ندارد
+	This family comes from a source you added. Craft doesn't review it.	این خانواده از منبعی می‌آید که شما افزوده‌اید. Craft آن را بررسی نمی‌کند.
+	You're offline	آفلاین هستید
+	Samples load when you reconnect.	نمونه‌ها پس از اتصال دوباره بارگذاری می‌شوند.
+	Font previews are unavailable	پیش‌نمایش قلم‌ها در دسترس نیست
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	دسترسی به سرور پیش‌نمایش {server} ممکن نیست: {error}. نشانی را در تنظیمات ← پیشرفته بررسی کنید.
+	{what} {percent} %	{what} {percent}٪
+	{what}, {percent}% of {size}	{what}، {percent}٪ از {size}
+	Remove…	حذف…
+	Try {family} again	تلاش دوباره برای {family}
+	Same name installed	قلمی هم‌نام نصب شده
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	قلمی که بیرون از مخزن قلم نصب شده همین نام را دارد. برای نصب این قلم، آن را با ابزارهای قلم سیستم خود حذف کنید.
+	Sample Text	متن نمونه
+@id	fontsBrowse.script	خط نوشتاری
+	Search fonts	جست‌وجوی قلم‌ها
+	Search installed fonts	جست‌وجوی قلم‌های نصب‌شده
+	Selected text	متن انتخاب‌شده
+	Sentence	جمله
+	Show Details	نمایش جزئیات
+	Show Installed	نمایش نصب‌شده‌ها
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} منبع قلم بارگذاری نشد|{n} منبع قلم بارگذاری نشد
+	Try Again	تلاش دوباره
+	Try another name.	نام دیگری را امتحان کنید.
+	Your text	متن شما
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	خانوادهٔ {family} ({size}) از {source} بارگیری می‌شود. پاسخ شما برای همهٔ برنامه‌های ArtCraft اعمال می‌شود.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	خانوادهٔ {family} ({size}) از {host}، سرور {source} که منبعی افزودهٔ شماست، بارگیری می‌شود. پاسخ شما برای همهٔ برنامه‌های ArtCraft اعمال می‌شود.
+	Allow font downloads?	بارگیری قلم‌ها مجاز شود؟
+	Downloads stay allowed until you turn them off.	بارگیری تا وقتی آن را خاموش نکنید مجاز می‌ماند.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager قلم {family} ({size}) را از {source} بارگیری می‌کند و هر فایل را پیش از استفاده بررسی می‌کند.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager قلم {family} ({size}) را از {host}، سرور {source} که منبعی افزودهٔ شماست، بارگیری می‌کند و هر فایل را پیش از استفاده بررسی می‌کند.
+	Download from {source}?	از {source} بارگیری شود؟
+	The Craft apps only setting couldn't be applied: {error}	تنظیم «فقط برنامه‌های Craft» اعمال نشد: {error}
+	Download canceled.	بارگیری لغو شد.
+	{family} is installed.	{family} نصب شد.
+	Font store	مخزن قلم
+	Handwriting	دست‌نویس
+	Monospace	تک‌فاصله
+	There are no font files to remove.	هیچ فایل قلمی برای حذف وجود ندارد.
+	Not Now	اکنون نه
+	Only you can make this change, with your own click or key press. An automation client can't.	فقط خود شما می‌توانید با کلیک یا فشردن کلید این تغییر را انجام دهید. برنامهٔ خودکارسازی نمی‌تواند.
+	{family} couldn't be removed: {error}	{family} حذف نشد: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	برنامه‌های Craft دیگر از این قلم استفاده نمی‌کنند. سندهایی که از آن استفاده می‌کنند، قلم دیگری را به جای آن نشان می‌دهند.
+	Remove {family}?	{family} حذف شود؟
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} از قبل از {installed} نصب شده است. با نسخهٔ {source} جایگزین شود؟
+	Replace {family}?	{family} جایگزین شود؟
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{family} از {installed} در حال نصب است. پس از پایان کار، می‌توانید آن را با نسخهٔ {source} جایگزین کنید.
+	A font from {installed} is being removed. Try again when that finishes.	قلمی از {installed} در حال حذف است. پس از پایان کار دوباره تلاش کنید.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	قلمی که بیرون از مخزن قلم نصب شده از قبل نام {family} یا یکی از سبک‌های آن را دارد و مخزن قلم نمی‌تواند آن را جایگزین کند. برای نصب نسخهٔ {source}، ابتدا آن قلم را با ابزارهای قلم سیستم خود حذف کنید.
+	{family} can't be installed	نصب {family} ممکن نیست
+	Sans serif	بی‌سریف
+	Serif	سریف‌دار
+	The download setting couldn't be saved: {error}	تنظیم بارگیری ذخیره نشد: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	قلم‌های {families} در پوشهٔ قلم‌های سیستم شما به‌روزرسانی نشدند. برای دیدن علت، یک خانواده را باز کنید.
+	Your system's fonts folder couldn't be updated: {error}	پوشهٔ قلم‌های سیستم شما به‌روزرسانی نشد: {error}
 	Fonts added in the last 30 days	قلم‌های افزوده‌شده در ۳۰ روز گذشته
 	Fonts in Document	قلم‌های سند
 	Fonts in Document: {count}	قلم‌های سند: {count}
@@ -2964,7 +3134,7 @@ effect	Horizontal	افقی
 	Horizontal Scale %	مقیاس افقی ٪
 	Horizontal Stripes	راه‌راه افقی
 	Horizontal:	افقی:
-	How colours outside the press's gamut are separated.	چگونگی تفکیک رنگ‌های بیرون از گسترهٔ رنگی دستگاه چاپ.
+	How colors outside the press's gamut are separated.	چگونگی تفکیک رنگ‌های بیرون از گسترهٔ رنگی دستگاه چاپ.
 	How far an arrow key moves the selection; with Shift, it moves ten times as far.	میزان جابه‌جایی انتخاب با هر کلید جهت‌نما؛ با Shift، ده برابر این مقدار جابه‌جا می‌شود.
 	How far right and down Paste moves the copy when it is given no position, as from a script; Paste in the app centers it in the view.	میزان جابه‌جایی رونوشت به راست و پایین با «چسباندن» وقتی موقعیتی داده نشود، مانند اجرا از یک اسکریپت؛ «چسباندن» در خود برنامه آن را در مرکز نما قرار می‌دهد.
 	How hold shortcuts work	میان‌برهای نگه‌داشتن چگونه کار می‌کنند

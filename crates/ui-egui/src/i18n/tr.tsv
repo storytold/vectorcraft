@@ -540,7 +540,7 @@ font-technology	Variable	Değişken
 	Cmd	Komut
 	CMYK	CMYK
 	CMYK Color	CMYK Rengi
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK renkleri kendi değerleriyle yazdırılır; kapalıysa, renk ayarlarından da geçerler.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK renkleri kendi değerleriyle yazdırılır; kapalıysa, renk ayarlarından da geçerler.
 	Collapse Panels to Icons	Panelleri Simgelere Daralt
 	Collapse to Icons	Simgelere Daralt
 	Collate	Harmanla
@@ -627,7 +627,7 @@ font-technology	Variable	Değişken
 	Compatible Gradient and Gradient Mesh Printing	Uyumlu Degrade ve Degrade Mesh Baskı
 	Complement	Tamamlayıcı
 	Complexity:	Karmaşıklık:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Bileşik renkler buna dönüştürülür; CMYK profili olduğunda ayrımlar onunla ayrılır.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Bileşik renkler buna dönüştürülür; CMYK profili olduğunda ayrımlar onunla ayrılır.
 	Compound Path	Bileşik Yol
 	Compound Shape	Bileşik Şekil
 	Compress (RLE)	Sıkıştır (RLE)
@@ -1460,6 +1460,176 @@ font-technology	Variable	Değişken
 	Font Size	Yazı Tipi Boyutu
 	Font:	Yazı tipi:
 	Fonts	Yazı tipleri
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} stilini uygula
+	Available to all apps	Tüm uygulamalarda kullanılabilir
+	Cancel the download	İndirmeyi iptal et
+	Cancel the download of {style}	{style} stilinin indirilmesini iptal et
+	Couldn't save where this family should be available: {error}	Bu ailenin nerede kullanılabileceği kaydedilemedi: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Kopyalar değiştiği için sisteminizin yazı tipleri klasöründe bırakıldı: {files}
+	Couldn't copy to your system's fonts folder: {error}	Sisteminizin yazı tipleri klasörüne kopyalanamadı: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Sisteminizin yazı tipleri klasörüne kopyalanmadı, orada aynı adlı bir dosya var: {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Sisteminizin yazı tipleri klasörüne kopyalanmadı: {file} dosyası zaten {name} yazı tipi adını taşıyor
+	Couldn't download	İndirilemedi
+	Couldn't install	Yüklenemedi
+	Couldn't remove	Kaldırılamadı
+	Couldn't update system fonts	Sistem yazı tipleri güncellenemedi
+	Designed by {designer}	Tasarım: {designer}
+	Downloading	İndiriliyor
+	Install All	Tümünü Yükle
+	Install for All Apps	Tüm Uygulamalar İçin Yükle
+	More Install All options	Tümünü Yükle için diğer seçenekler
+	Install for Craft Apps Only	Yalnızca Craft Uygulamaları İçin Yükle
+	Install {style}	{style} stilini yükle
+	Installed on this system	Bu sistemde yüklü
+	Installing	Yükleniyor
+	Keep in Craft apps only	Yalnızca Craft uygulamalarında tut
+	Kept in Craft apps only	Yalnızca Craft uygulamalarında tutuluyor
+	Languages · {n}	Diller · {n}
+	{list} and {n} more	{list} ve {n} tane daha
+	License	Lisans
+	License text	Lisans metni
+	Loading…	Yükleniyor…
+	Make available to all apps	Tüm uygulamalarda kullanılabilir yap
+	No styles	Stil yok
+	Not curated	İncelenmedi
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Bu aile, eklediğiniz bir kaynaktan geliyor ({url}). Craft, bu kaynağın yazı tiplerini veya lisanslarını incelemez.
+	Select a font to see its styles.	Stillerini görmek için bir yazı tipi seçin.
+	Notice	Yasal bildirim
+	Only in Craft apps: {reason}	Yalnızca Craft uygulamalarında: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Önizleme, bu yazı tipini ({size}) yüklemeden yalnızca bu oturum için indirir.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Tümünü Kaldır
+	Remove {style}	{style} stilini kaldır
+	Removing	Kaldırılıyor
+	Retry	Yeniden dene
+	Show License Text	Lisans Metnini Göster
+	Show Notice	Yasal Bildirimi Göster
+@plural	{n} style|{n} styles	{n} stil|{n} stil
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} stil yüklü|{n} stil yüklü
+	Some styles haven't been copied to your system's fonts folder yet	Bazı stiller henüz sisteminizin yazı tipleri klasörüne kopyalanmadı
+	System fonts are removed with your system's own font tools.	Sistem yazı tipleri, sisteminizin kendi yazı tipi araçlarıyla kaldırılır.
+	Remove it with your system's font tools	Sisteminizin yazı tipi araçlarıyla kaldırın
+	Updating system fonts	Sistem yazı tipleri güncelleniyor
+	Upstream: {url}	Özgün proje: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Kopyalar sisteminizin yazı tipleri klasöründen kaldırılamadı: {error}
+	Preview of {family} unavailable	{family} önizlemesi kullanılamıyor
+	Unavailable	Kullanılamıyor
+	Add a source	Kaynak ekle
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Eklediğiniz kaynaklar incelenmez: yalnızca güvendiğiniz dizinleri ekleyin. Yine de her yazı tipi, kullanılmadan önce diziniyle karşılaştırılarak denetlenir.
+	Added. It downloads once downloads are allowed.	Eklendi. İndirmelere izin verildiğinde indirilecek.
+	Allow downloads to update	Güncellemek için indirmelere izin verin
+	Changed since added	Eklendikten sonra değişti
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Bu adresteki dizin, buradan ilk indirilen dizin değil. Bu kaynaktan yükleme yapmadan önce kaynağı denetleyin.
+	The source couldn't be added: {error}	Kaynak eklenemedi: {error}
+	The source couldn't be removed: {error}	Kaynak kaldırılamadı: {error}
+	Downloading the sources…	Kaynaklar indiriliyor…
+@plural	{n} family|{n} families	{n} aile|{n} aile
+	Index address	Dizin adresi
+	Font list from {date}	Yazı tipi listesinin tarihi: {date}
+	Remove {source}	{source} kaynağını kaldır
+	Font sources	Yazı tipi kaynakları
+	Update sources	Kaynakları güncelle
+	All categories	Tüm kategoriler
+	All sources	Tüm kaynaklar
+	Allow Downloads	İndirmelere İzin Ver
+	Allow font downloads	Yazı tipi indirmelerine izin ver
+	Alphabet	Alfabe
+	Answer the question about downloads first.	Önce indirmelerle ilgili soruyu yanıtlayın.
+	Any language	Herhangi bir dil
+	Any script	Herhangi bir yazı sistemi
+	Apply {family}	{family} yazı tipini uygula
+	Cancel the download of {family}	{family} yazı tipinin indirilmesini iptal et
+	Families	Yazı tipi aileleri
+	Clear Filters	Filtreleri Temizle
+	Clear Search	Aramayı Temizle
+	Keep fonts in Craft apps only	Yazı tiplerini yalnızca Craft uygulamalarında tut
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Kapalıyken Yükle, yazı tiplerini tüm uygulamalar için sisteminizin yazı tipleri klasörüne de kopyalar. Zaten yüklü olan yazı tipleri kendi ayarlarını korur.
+	From each font's source, only when you install or preview a font.	Her yazı tipinin kendi kaynağından ve yalnızca bir yazı tipini yüklediğinizde veya önizlediğinizde.
+	Downloads are off	İndirmeler kapalı
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Yüklü olmayan yazı tipleri, önizlediğinizde bir örnek gösterir. Siz izin verene kadar hiçbir şey indirilmez.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Filtreler listeyi daraltıyor. Tüm yazı tiplerinde aramak için filtreleri temizleyin.
+@plural	Filters: {n} on|Filters: {n} on	Filtreler: {n} açık|Filtreler: {n} açık
+	Hide installed fonts	Yüklü yazı tiplerini gizle
+	The font indexes can't be read: {error}	Yazı tipi dizinleri okunamıyor: {error}
+	Install {family}	{family} yazı tipini yükle
+	Fonts you install from Browse go here, for every Craft app.	Göz at sekmesinden yüklediğiniz yazı tipleri, tüm Craft uygulamalarında kullanılmak üzere buraya gelir.
+	Installed from {source}	Yüklendiği kaynak: {source}
+	The {source} family of this name is installed. Install offers to replace it.	Aynı adlı aile {source} kaynağından yüklü. Yükle, onu değiştirmeyi önerir.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Tüm Craft uygulamaları yazı tipi deposundaki yazı tiplerini kullanır. Sistem yazı tipleri, sisteminizin kendi yazı tipi araçlarıyla eklenir ve kaldırılır.
+	Nothing is installed until you allow downloads.	Siz indirmelere izin verene kadar hiçbir şey yüklenmez.
+	Can't open the font list	Yazı tipi listesi açılamıyor
+	The list on this computer is damaged. Your installed fonts still work.	Bu bilgisayardaki liste hasarlı. Yüklü yazı tipleriniz çalışmaya devam eder.
+	A newer font list couldn't be used in full, so the list in use stays.	Daha yeni bir yazı tipi listesi tam olarak kullanılamadı, bu yüzden kullanımdaki liste korunuyor.
+	A newer font list needs an app update.	Daha yeni bir yazı tipi listesi için uygulamanın güncellenmesi gerekiyor.
+	A newer font list failed its check, so it wasn't used.	Daha yeni bir yazı tipi listesi denetimden geçemedi, bu yüzden kullanılmadı.
+	The font list offered is older than the one in use, so it wasn't used.	Sunulan yazı tipi listesi kullanımdakinden daha eski, bu yüzden kullanılmadı.
+	Couldn't check for a newer font list. Showing the built-in list.	Daha yeni bir yazı tipi listesi olup olmadığı denetlenemedi. Yerleşik liste gösteriliyor.
+	Couldn't check for a newer font list. Showing the list from {date}.	Daha yeni bir yazı tipi listesi olup olmadığı denetlenemedi. {date} tarihli liste gösteriliyor.
+	Loading fonts…	Yazı tipleri yükleniyor…
+	Looking for installed fonts…	Yüklü yazı tipleri aranıyor…
+	More options for {family}	{family} için diğer seçenekler
+	{shown} of {total} families	{shown} / {total} aile
+	No installed fonts match	Eşleşen yüklü yazı tipi yok
+	No fonts match	Eşleşen yazı tipi yok
+	No fonts match “{text}”	“{text}” ile eşleşen yazı tipi yok
+	This family comes from a source you added. Craft doesn't review it.	Bu aile, eklediğiniz bir kaynaktan geliyor. Craft bu aileyi incelemez.
+	You're offline	Çevrimdışısınız
+	Samples load when you reconnect.	Yeniden bağlandığınızda örnekler yüklenir.
+	Font previews are unavailable	Yazı tipi önizlemeleri kullanılamıyor
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	{server} önizleme sunucusuna ulaşılamıyor: {error}. Ayarlar → Gelişmiş bölümündeki adresi denetleyin.
+	{what} {percent} %	{what} %{percent}
+	{what}, {percent}% of {size}	{what}, %{percent} (toplam {size})
+	Remove…	Kaldır…
+	Try {family} again	{family} için yeniden dene
+	Same name installed	Aynı adlı yazı tipi yüklü
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Yazı tipi deposunun dışında yüklenmiş bir yazı tipi bu adı taşıyor. Bunu yüklemek için onu sisteminizin yazı tipi araçlarıyla kaldırın.
+	Sample Text	Örnek Metin
+@id	fontsBrowse.script	Yazı sistemi
+	Search fonts	Yazı tipi ara
+	Search installed fonts	Yüklü yazı tiplerinde ara
+	Selected text	Seçili metin
+	Sentence	Cümle
+	Show Details	Ayrıntıları Göster
+	Show Installed	Yüklü Olanları Göster
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} yazı tipi kaynağı yüklenemedi|{n} yazı tipi kaynağı yüklenemedi
+	Try Again	Yeniden Dene
+	Try another name.	Başka bir ad deneyin.
+	Your text	Kendi metniniz
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} yazı tipinin boyutu {size}, kaynağı {source}. Yanıtınız tüm ArtCraft uygulamaları için geçerlidir.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} yazı tipinin boyutu {size}. Yazı tipi, eklediğiniz {source} kaynağının sunucusu olan {host} üzerinden indirilir. Yanıtınız tüm ArtCraft uygulamaları için geçerlidir.
+	Allow font downloads?	Yazı tipi indirmelerine izin verilsin mi?
+	Downloads stay allowed until you turn them off.	Siz kapatana kadar indirmelere izin verilir.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager, {family} yazı tipini ({size}) {source} kaynağından indirir ve her dosyayı kullanmadan önce denetler.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager, {family} yazı tipini ({size}) eklediğiniz {source} kaynağının sunucusu olan {host} üzerinden indirir ve her dosyayı kullanmadan önce denetler.
+	Download from {source}?	{source} kaynağından indirilsin mi?
+	The Craft apps only setting couldn't be applied: {error}	Yalnızca Craft uygulamaları ayarı uygulanamadı: {error}
+	Download canceled.	İndirme iptal edildi.
+	{family} is installed.	{family} yüklendi.
+	Font store	Yazı tipi deposu
+	Handwriting	El yazısı
+	Monospace	Eş aralıklı
+	There are no font files to remove.	Kaldırılacak yazı tipi dosyası yok.
+	Not Now	Şimdi Değil
+	Only you can make this change, with your own click or key press. An automation client can't.	Bu değişikliği yalnızca siz, kendi tıklamanızla veya tuşa basarak yapabilirsiniz. Bir otomasyon istemcisi yapamaz.
+	{family} couldn't be removed: {error}	{family} kaldırılamadı: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft uygulamaları bu yazı tipini artık kullanmaz. Onu kullanan belgelerde yerine başka bir yazı tipi gösterilir.
+	Remove {family}?	{family} kaldırılsın mı?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family}, {installed} kaynağından zaten yüklü. {source} sürümüyle değiştirilsin mi?
+	Replace {family}?	{family} değiştirilsin mi?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{family}, {installed} kaynağından yükleniyor. İşlem tamamlandığında onu {source} sürümüyle değiştirebilirsiniz.
+	A font from {installed} is being removed. Try again when that finishes.	{installed} kaynağından yüklenmiş bir yazı tipi kaldırılıyor. İşlem tamamlandığında yeniden deneyin.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Yazı tipi deposunun dışında yüklenmiş bir yazı tipi, {family} ailesinin veya stillerinden birinin adını zaten taşıyor ve yazı tipi deposu onu değiştiremez. {source} sürümünü yüklemek için önce o yazı tipini sisteminizin yazı tipi araçlarıyla kaldırın.
+	{family} can't be installed	{family} yüklenemiyor
+	Sans serif	Tırnaksız
+	Serif	Tırnaklı
+	The download setting couldn't be saved: {error}	İndirme ayarı kaydedilemedi: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Şu ailelerin yazı tipleri sisteminizin yazı tipleri klasöründe güncellenemedi: {families}. Nedenini görmek için bir aileyi açın.
+	Your system's fonts folder couldn't be updated: {error}	Sisteminizin yazı tipleri klasörü güncellenemedi: {error}
 	Fonts in Document	Belgedeki Yazı Tipleri
 	Fonts in Document: {count}	Belgedeki Yazı Tipleri: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	Lisansı yerleştirmeye izin vermeyen yazı tipleri kopyalanmaz.
@@ -1716,7 +1886,7 @@ font-technology	Variable	Değişken
 	Horizontal Plane	Yatay Düzlem
 	Horizontal Scale %	Yatay Ölçek %'si
 	Horizontal:	Yatay:
-	How colours outside the press's gamut are separated.	Baskı makinesinin gamının dışındaki renklerin nasıl ayrıldığı.
+	How colors outside the press's gamut are separated.	Baskı makinesinin gamının dışındaki renklerin nasıl ayrıldığı.
 	Hue	renk tonu
 	Hue/Saturation…	Ton/Doygunluk…
 	Hyphenate	Tireleme

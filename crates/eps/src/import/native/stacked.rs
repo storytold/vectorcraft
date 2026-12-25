@@ -649,6 +649,10 @@ mod tests {
         assert_eq!(of(&[&one, &stroke, &line]), [true, false, false]);
         assert_eq!(of(&[&stroke, &one, &line]), [false, true, false]);
         assert_eq!(of(&[&stroke, &one, &stroke, &one]), [false, true, false, true]);
+        // A fill whose stroke is the outline after it is not a second stroke.
+        let mut fill = over(10, &one).as_ref().clone();
+        fill.name = Some(crate::import::graphics::STROKED_FILL.into());
+        assert_eq!(of(&[&one, &one, &Arc::new(fill), &stroke]), [false, true, false, false]);
         // One outline of two pieces side by side is the stroke of both; that of a letter, of one piece.
         let two = Arc::new(node(6, "TWO", (40.0, Y), FILL));
         let joined = Arc::new(outline(7, &one, &[(one.geometric_bounds().unwrap().x0, two.geometric_bounds().unwrap().x1)]));

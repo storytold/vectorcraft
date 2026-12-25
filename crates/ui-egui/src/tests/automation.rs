@@ -118,6 +118,79 @@ fn control_requests_stay_inside_the_roots() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Every step of an action that a request plays stays inside the roots, also one that runs after the request: after a
+/// person's OK of a step's dialog, or in a later frame. A step whose dialog a request answers stays inside them too,
+/// when a person plays the action.
+#[test]
+fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
+    use crate::panels::actions::{CONTINUE_PLAYBACK, PLAY_AT, PlaybackOptions, PlaybackSpeed, STOP_STEP, tests_support};
+    let (mut app, tx, base) = confined("action-steps");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rectangle = json!(["shape.rectangle", {"x": 0, "y": 0, "width": 20, "height": 10}]);
+    let outside = json!(["file.place", {"path": s(base.join("outside/b.svg")), "link": false}]);
+    let stop = json!([STOP_STEP, {"message": "", "allowContinue": true}]);
+    let one = |name: &str, steps: &[&Value], dialogs: &[usize]| json!({"name": name, "steps": steps, "dialog_steps": dialogs});
+    app.ui.actions = action_list(json!([{"name": "set", "actions": [
+        one("dialog", &[&rectangle, &outside], &[0]),
+        one("paced", &[&rectangle, &outside], &[]),
+        one("answered", &[&outside, &rectangle], &[0]),
+        one("continued", &[&stop, &rectangle, &outside], &[]),
+    ]}]));
+    let play = |action: usize| json!({"set": 0, "action": action});
+    let refused = |text: &str| assert!(text.contains("outside the read root"), "{text}");
+    let objects = |app: &VectorcraftApp| app.session.active().unwrap().doc.node_count();
+
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(0)}));
+    assert_eq!(r["result"]["atDialog"], true, "{r}");
+    let before = objects(&app);
+    let top = open_dialogs(&app).pop().expect("the step's dialog").id;
+    answer_dialog(&mut app, top, &[], true);
+    refused(&app.ui.status);
+    assert_eq!(objects(&app), before + 1, "only the rectangle");
+    assert!(app.ui.action_playing.is_none());
+
+    app.ui.status.clear();
+    app.ui.action_playback = PlaybackOptions { speed: PlaybackSpeed::Step, ..Default::default() };
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": PLAY_AT, "params": play(1)}));
+    assert_eq!(r["result"]["pending"], 1, "{r}");
+    // The first frame shows the step before, and the next one runs the step after it.
+    let play_on = |app: &mut VectorcraftApp| {
+        app.ui.status.clear();
+        tests_support::frame(app, 0.0);
+        tests_support::frame(app, 0.0);
+        refused(&app.ui.status);
+        assert!(app.ui.action_playing.is_none());
+    };
+    play_on(&mut app);
+
+    // A request that lets a person's action play on, at a step's dialog or at a stop, confines the steps after it.
+    app.run(PLAY_AT, play(0)).unwrap();
+    assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({}))["ok"], true);
+    // The window's next pass closes the dialog whose OK the app accepted. Until then no other dialog of a playback opens.
+    let accepted = open_dialogs(&app).pop().expect("the accepted dialog, which the next pass closes").id;
+    answer_dialog(&mut app, accepted, &[], true);
+    assert!(open_dialogs(&app).is_empty(), "the accepted dialog closed");
+    play_on(&mut app);
+    app.run(PLAY_AT, play(3)).unwrap();
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": CONTINUE_PLAYBACK, "params": {}}));
+    assert_eq!(r["result"]["pending"], 1, "{r}");
+    play_on(&mut app);
+    // Continue in the stop's message box, as a request presses it, does the same.
+    app.run(PLAY_AT, play(3)).unwrap();
+    assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({"choice": "proceed"}))["ok"], true);
+    play_on(&mut app);
+
+    app.ui.action_playback = PlaybackOptions::default();
+    app.run(PLAY_AT, play(2)).unwrap();
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    refused(r["error"].as_str().expect("the request's OK is refused"));
+    let before = objects(&app);
+    let top = open_dialogs(&app).pop().expect("the dialog stays open").id;
+    answer_dialog(&mut app, top, &[], true);
+    assert!(objects(&app) > before + 1, "the person's OK places the file and draws the rectangle: {}", app.ui.status);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `app.save` (MCP's `save_file`) writes a native file with the save options it is given, without
 /// asking for them.
 #[test]
@@ -1979,6 +2052,574 @@ fn automation_cannot_approve_a_plugin_install() {
     approve(&mut h);
     assert_eq!(vectorcraft_plugins::registry::granted(id).map(|g| g.hash), Some(vectorcraft_plugins::permissions::sha256_hex(&bytes)));
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// Runs what the saves and the dialogs still have to do, as the next frames would.
+fn later_frames(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    for _ in 0..3 {
+        crate::io::save::wait_for_checks(app);
+        crate::background::wait_all(app);
+        crate::dialogs::host::pump(app, &ctx);
+    }
+}
+
+/// A new document that the person saved at `path` and has changed since.
+fn changed_document(app: &mut VectorcraftApp, path: &Path) {
+    let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    app.run("shape.rectangle", rect.clone()).unwrap();
+    app.run("file.saveAs", json!({"path": s(path.to_path_buf())})).unwrap();
+    later_frames(app);
+    app.run("shape.rectangle", rect).unwrap();
+}
+
+/// The person's OK of the top dialog with `fields` set.
+fn person_confirms(app: &mut VectorcraftApp, fields: &[(&str, Value)]) {
+    let top = open_dialogs(app).pop().expect("an open dialog").id;
+    answer_dialog(app, top, fields, true);
+    later_frames(app);
+}
+
+/// Closes the messages that tell why a save was refused, if any.
+fn close_messages(app: &mut VectorcraftApp) {
+    while let Some(message) = open_dialogs(app).pop() {
+        answer_dialog(app, message.id, &[], true);
+        later_frames(app);
+    }
+}
+
+/// What a waiting command may reach once it goes on: whether it is confined to automation roots, and whether it runs as
+/// automation.
+type Access = std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
+
+/// A continuation that records its access in `seen`.
+fn record(seen: &Access) -> impl FnOnce(&mut VectorcraftApp) -> Result<Value, String> + Send + use<> {
+    let seen = seen.clone();
+    move |app| {
+        seen.lock().unwrap().push((vectorcraft_engine::file_access::current().is_some(), app.automation_asked()));
+        Ok(Value::Null)
+    }
+}
+
+/// Package's OK, given by a request, writes no package outside the write root. The person's OK of the same dialog does.
+#[test]
+fn a_package_a_request_confirms_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-package");
+    changed_document(&mut app, &base.join("out/doc.vectorcraft"));
+    app.run("file.save", json!({})).unwrap();
+    later_frames(&mut app);
+    app.run("ui.packageDialog", json!({})).unwrap();
+    let fields = json!([{"field": "folder", "value": s(base.join("outside"))}, {"field": "name", "value": "pack"}]);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+    assert!(!base.join("outside/pack").exists(), "no package outside the write root: {r}");
+    assert!(r.to_string().contains("outside the write root"), "{r}");
+    assert_eq!(open_dialogs(&app).len(), 1, "Package stays open with the reason");
+
+    person_confirms(&mut app, &[]);
+    assert!(base.join("outside/pack/doc.vectorcraft").is_file(), "the person's OK is not confined");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Batch's OK, given by a request, saves nothing outside the write root. The person's OK of the same dialog does.
+#[test]
+fn a_batch_a_request_confirms_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-batch");
+    let step = json!({"command": "shape.rectangle", "params": {"x": 1, "y": 1, "width": 5, "height": 5}});
+    app.ui.actions = action_list(json!([{"name": "Set", "actions": [{"name": "Draw", "steps": [step]}]}]));
+    crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
+    let fields = json!([
+        {"field": "folder", "value": s(base.join("in"))},
+        {"field": "destination", "value": "folder"},
+        {"field": "destinationFolder", "value": s(base.join("outside/batch"))},
+    ]);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+    assert!(!base.join("outside/batch").exists(), "nothing saved outside the write root: {r}");
+    assert!(r.to_string().contains("outside the write root"), "{r}");
+
+    person_confirms(&mut app, &[]);
+    assert!(base.join("outside/batch").is_dir(), "the person's OK is not confined");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Save in the Save Changes question, given by a request, does not write a document outside the write root, which stays
+/// open with its changes. The person's Save writes and closes it.
+#[test]
+fn save_changes_a_request_answers_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-save-changes");
+    crate::io::save::use_inline_watch(&mut app);
+    let path = base.join("outside/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(app.run("file.close", json!({"index": 0})).unwrap()["pending"], crate::unsaved::KIND);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "save", "action": "confirm"}));
+    assert_eq!(r["ok"], true, "{r}");
+    later_frames(&mut app);
+    assert!(std::fs::read(&path).unwrap() == before, "the file outside the write root is not written");
+    assert_eq!(app.session.active().map(|d| d.is_dirty()), Some(true), "the document stays open with its changes");
+    close_messages(&mut app);
+
+    app.run("file.close", json!({"index": 0})).unwrap();
+    person_confirms(&mut app, &[("choice", json!("save"))]);
+    assert!(app.session.documents().is_empty(), "the person's Save closes the document");
+    assert!(std::fs::read(&path).unwrap() != before, "and writes its file");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A request's Save with Apply to All also holds the documents that Close All goes on to in a later frame: the first
+/// save waits on a question the person answers, and the second document is outside the write root.
+#[test]
+fn save_changes_for_all_keeps_the_later_documents_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-save-all");
+    crate::io::save::use_inline_watch(&mut app);
+    let (first, second) = (base.join("out/a.vectorcraft"), base.join("outside/b.vectorcraft"));
+    changed_document(&mut app, &first);
+    changed_document(&mut app, &second);
+    let before = std::fs::read(&second).unwrap();
+    std::fs::write(&first, "changed by another app").unwrap();
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap()["pending"], crate::unsaved::KIND);
+    let fields = json!([{"field": "choice", "value": "save"}, {"field": "applyToAll", "value": true}]);
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(open_dialogs(&app).len(), 1, "the first save asks about the file that changed on disk");
+
+    person_confirms(&mut app, &[("choice", json!("proceed"))]);
+    assert!(std::fs::read(&first).unwrap() != b"changed by another app", "the first document is saved");
+    assert!(std::fs::read(&second).unwrap() == before, "the file outside the write root is not written");
+    assert_eq!(app.session.documents().len(), 1, "the second document stays open");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The person's Save with Apply to All goes on inside the write root once a request answers what the first save asks: the
+/// second document, outside the write root, is not written. When the person answers that question too, it is.
+#[test]
+fn a_request_that_answers_a_save_holds_the_documents_the_close_goes_on_to() {
+    for by_person in [false, true] {
+        let (mut app, tx, base) = confined("confirm-save-all-question");
+        crate::io::save::use_inline_watch(&mut app);
+        let (first, second) = (base.join("out/a.vectorcraft"), base.join("outside/b.vectorcraft"));
+        changed_document(&mut app, &first);
+        changed_document(&mut app, &second);
+        let before = std::fs::read(&second).unwrap();
+        std::fs::write(&first, "changed by another app").unwrap();
+        assert_eq!(app.run("file.closeAll", json!({})).unwrap()["pending"], crate::unsaved::KIND);
+        person_confirms(&mut app, &[("choice", json!("save")), ("applyToAll", json!(true))]);
+        assert_eq!(open_dialogs(&app).len(), 1, "the first save asks about the file that changed on disk");
+
+        if by_person {
+            person_confirms(&mut app, &[("choice", json!("proceed"))]);
+        } else {
+            let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+            assert_eq!(r["ok"], true, "{r}");
+            later_frames(&mut app);
+        }
+        assert!(std::fs::read(&first).unwrap() != b"changed by another app", "the first document is saved");
+        assert_eq!(std::fs::read(&second).unwrap() != before, by_person, "only the person's answer saves the second document");
+        assert_eq!(app.session.documents().len(), usize::from(!by_person), "a document that was not saved stays open");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// While a close waits for a save that asks about its file, a `document.save` of that document by a request holds the
+/// documents after it to the write root; the person's does not.
+#[test]
+fn an_engine_save_by_a_request_holds_the_documents_the_close_goes_on_to() {
+    for by_person in [false, true] {
+        let (mut app, tx, base) = confined("engine-save-in-close");
+        crate::io::save::use_inline_watch(&mut app);
+        let (first, second) = (base.join("out/a.vectorcraft"), base.join("outside/b.vectorcraft"));
+        changed_document(&mut app, &first);
+        changed_document(&mut app, &second);
+        let before = std::fs::read(&second).unwrap();
+        std::fs::write(&first, "changed by another app").unwrap();
+        app.run("file.closeAll", json!({})).unwrap();
+        person_confirms(&mut app, &[("choice", json!("save")), ("applyToAll", json!(true))]);
+        let question = open_dialogs(&app).pop().expect("the first save asks about the file that changed on disk").id;
+
+        app.session.set_active(0);
+        if by_person {
+            app.run("document.save", json!({})).unwrap();
+        } else {
+            let r = request(&mut app, &tx, "engine.execute", json!({"command": "document.save", "params": {}}));
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, question));
+        later_frames(&mut app);
+        assert_eq!(std::fs::read(&second).unwrap() != before, by_person, "only the person's save lets the close write the second document");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// The question about a file that changed on disk, asked by the person's own save, writes nothing outside the write root
+/// when a request answers Replace. The person's Replace writes the file.
+#[test]
+fn a_changed_file_a_request_replaces_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-changed-file");
+    crate::io::save::use_inline_watch(&mut app);
+    let path = base.join("outside/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    let other = "changed by another app";
+    std::fs::write(&path, other).unwrap();
+    app.run("file.save", json!({})).unwrap();
+    later_frames(&mut app);
+    assert_eq!(open_dialogs(&app).len(), 1, "the save asks first");
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+    assert_eq!(r["ok"], true, "{r}");
+    later_frames(&mut app);
+    assert!(std::fs::read(&path).unwrap() == other.as_bytes(), "the file outside the write root is not written");
+    close_messages(&mut app);
+
+    app.run("file.save", json!({})).unwrap();
+    later_frames(&mut app);
+    person_confirms(&mut app, &[("choice", json!("proceed"))]);
+    assert!(std::fs::read(&path).unwrap() != other.as_bytes(), "the person's Replace writes the file");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A hidden window runs no dialog pump, so the save takes the answer to its question in the tick: Replace, given by a
+/// request, writes nothing outside the write root there either.
+#[test]
+fn a_changed_file_a_request_replaces_in_a_hidden_window_stays_inside_the_write_root() {
+    let (mut app, tx, base) = confined("confirm-changed-file-hidden");
+    crate::io::save::use_inline_watch(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let path = base.join("outside/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    let other = "changed by another app";
+    std::fs::write(&path, other).unwrap();
+    app.run("file.save", json!({})).unwrap();
+    later_frames(&mut app);
+    assert_eq!(open_dialogs(&app).len(), 1, "the save asks first");
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let r = reply.try_recv().expect("the question is answered at once");
+    assert_eq!(r["ok"], true, "{r}");
+    app.tick(&ctx);
+    crate::background::wait_all(&mut app);
+    assert!(std::fs::read(&path).unwrap() == other.as_bytes(), "the file outside the write root is not written");
+    close_messages(&mut app);
+    let again = app.run("file.save", json!({}));
+    assert!(again.is_ok(), "the tick took the answer, so that save is over: {again:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The commands the person's own questions wait with (a confirmation, a replaced file, several replaced files) go on
+/// inside the roots and as automation when a request answers, and with the person's access when the person does.
+#[test]
+fn a_question_the_person_asked_goes_on_confined_when_a_request_answers_it() {
+    let (mut app, tx, base) = confined("confirm-question");
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    let doc = app.session.active().unwrap().uid;
+    let copy = base.join("outside/copy.vectorcraft");
+    let ask_copy = |app: &mut VectorcraftApp| {
+        crate::dialogs::confirm::ask(app, "Save a copy?", "", "file.saveCopy", json!({"path": s(copy.clone())}));
+    };
+    ask_copy(&mut app);
+    request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    later_frames(&mut app);
+    assert!(!copy.exists(), "no copy outside the write root");
+    // The refused save tells why in a dialog of its own, or in the status bar.
+    close_messages(&mut app);
+    ask_copy(&mut app);
+    person_confirms(&mut app, &[]);
+    assert!(copy.is_file(), "the person's OK is not confined");
+
+    let seen = Access::default();
+    for by_person in [false, true] {
+        for files in [false, true] {
+            if files {
+                let then = Box::new(record(&seen));
+                crate::dialogs::confirm::ask_replace_files_noting(&mut app, doc, &[s(copy.clone())], &[], "", then);
+            } else {
+                crate::file_asks::ask_replace(&mut app, &s(copy.clone()), "copy.vectorcraft", record(&seen));
+            }
+            if by_person {
+                person_confirms(&mut app, &[("choice", json!("proceed"))]);
+            } else {
+                let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            assert_eq!(seen.lock().unwrap().pop(), Some((!by_person, !by_person)), "files: {files}, by the person: {by_person}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An OK that a request gave and the app answers only after several frames keeps the dialog pumps confined until it is
+/// answered. One the person gave does not.
+#[test]
+fn a_held_ok_from_a_request_stays_confined_until_it_is_answered() {
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+    const KEY: &str = "testHeldAcrossFrames";
+    let (mut app, tx, base) = confined("held-frames");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let access = |app: &mut VectorcraftApp| {
+        let mut seen = None;
+        app.with_dialog_origin(|app| seen = Some((vectorcraft_engine::file_access::current().is_some(), app.automation_asked())));
+        seen
+    };
+    for by_person in [false, true] {
+        let host = app.dialogs().unwrap();
+        let dialog = HostedParamDialog::new(&ctx, KEY, DialogFields::new(), |_| ParamDialog::new(KEY, "Test dialog", vec![])).held_ok();
+        let id = host.with(|h| h.open(dialog));
+        assert_eq!(access(&mut app), Some((false, false)), "nothing was answered yet");
+        if by_person {
+            host.with(|h| h.confirm_by_id(&ctx, id));
+        } else {
+            let (req, _reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+            tx.send(req).unwrap();
+            app.run_control(&ctx);
+        }
+        for frame in 0..3 {
+            assert_eq!(access(&mut app), Some((!by_person, !by_person)), "frame {frame}, by the person: {by_person}");
+        }
+        host.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).unwrap().answer_ok(Err("Try again".into())));
+        access(&mut app);
+        assert_eq!(access(&mut app), Some((false, false)), "a refused OK is over");
+        host.with(|h| h.cancel_by_id(&ctx, id));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A pump that closes the dialog whose held OK a request gave and then stops with a panic did not do all that the OK left:
+/// the next pump is confined as well, and the one after it is not.
+#[test]
+fn a_pump_that_panics_after_closing_a_requests_held_dialog_confines_the_next_one() {
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+    const KEY: &str = "testHeldThenPanic";
+    let (mut app, tx, base) = confined("held-then-panic");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let host = app.dialogs().unwrap();
+    let dialog = HostedParamDialog::new(&ctx, KEY, DialogFields::new(), |_| ParamDialog::new(KEY, "Test dialog", vec![])).held_ok();
+    let id = host.with(|h| h.open(dialog));
+    let (req, _reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    app.with_dialog_origin(|_| {});
+    // The app goes on after the panic; in a test it stops there again, which this takes.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.with_dialog_origin(|_| {
+            assert!(host.with(|h| h.cancel_by_id(&ctx, id)));
+            panic!("the rest of the pump does not run");
+        });
+    }));
+    assert!(stopped.is_err(), "the pump stopped with a panic");
+    for (pump, confined) in [("next", true), ("one after", false)] {
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the {pump} pump"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A dialog request that is refused leaves nothing for a pump, so what the person answers next keeps the person's access,
+/// also when the window drew no frame in between.
+#[test]
+fn a_refused_dialog_request_does_not_confine_the_persons_next_answer() {
+    let (mut app, tx, base) = confined("refused-request");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let copy = base.join("outside/copy.vectorcraft");
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    crate::dialogs::confirm::ask(&mut app, "Save a copy?", "", "file.saveCopy", json!({"path": s(copy.clone())}));
+    for (method, params) in [
+        ("ui.dialog.set", json!({"field": "missing", "value": 1})),
+        ("ui.dialog.confirm", json!({"dialog": "missing"})),
+        ("ui.dialog.cancel", json!({"dialog": "missing"})),
+    ] {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        app.run_control(&ctx);
+        let r = reply.try_recv().expect("the request is answered at once");
+        assert_eq!(r["ok"], false, "{method}: {r}");
+    }
+    person_confirms(&mut app, &[]);
+    assert!(copy.is_file(), "the person's OK is not confined");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A `ui.dialog.set` whose `action` is neither confirm nor cancel is refused before it sets a field, so it leaves nothing
+/// for a pump. One whose `action` answers may have set its fields before its answer is refused, so it does.
+#[test]
+fn a_dialog_set_with_an_unknown_action_does_not_confine_the_next_pump() {
+    let (mut app, tx, base) = confined("unknown-action");
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    crate::dialogs::confirm::ask(&mut app, "Draw?", "", "shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5}));
+    for (action, confined) in [(json!("apply"), false), (json!(1), false), (json!(null), false), (json!("confirm"), true), (json!("cancel"), true)] {
+        let params = json!({"field": "missing", "value": 1, "action": action});
+        let (req, reply) = ControlRequest::new("ui.dialog.set", params.clone());
+        tx.send(req).unwrap();
+        app.run_control(&ctx);
+        let r = reply.try_recv().expect("the request is answered at once");
+        assert_eq!(r["ok"], false, "{params}: {r}");
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the pump after {params}"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A pump that stops with a panic has not taken everything a request left, so the next pump is confined too, until one
+/// finishes.
+#[test]
+fn a_pump_that_panics_leaves_the_next_one_confined() {
+    let (mut app, tx, base) = confined("panicked-pump");
+    let ctx = app.ui_ctx.clone().unwrap();
+    // Any dialog request that is not refused, or stops with a panic, leaves work for the next pump.
+    let (req, _reply) = ControlRequest::new("ui.dialog.testPanic", json!({}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let stopped = vectorcraft_engine::guard::catch_panic(|| app.with_dialog_origin(|_| panic!("a pump that fails")));
+    assert!(stopped.is_err_and(|e| e.contains("a pump that fails")), "the test build passes the panic on");
+    for (pump, confined) in [("next", true), ("one after", false)] {
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the {pump} pump"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// What goes on from a request's answer runs as automation's only until it ends, also when it ends with a panic that the
+/// tick's guard catches: what the person does next is the person's.
+#[test]
+fn a_panic_after_a_requests_answer_leaves_no_automation_flag_behind() {
+    let (mut app, _tx, base) = confined("panic-after-reply");
+    let r = vectorcraft_engine::guard::catch_panic(|| {
+        app.after_reply(true, |app| {
+            assert!(app.automation_asked() && app.dialog_work.after_reply(), "it goes on as automation's");
+            panic!("a continuation that fails")
+        })
+    });
+    assert_eq!(r, Err::<(), _>("a continuation that fails".to_owned()));
+    assert!(!app.automation_asked(), "the person's next action is not taken for automation's");
+    assert!(!app.dialog_work.after_reply(), "nothing goes on from a reply");
+
+    let r = vectorcraft_engine::guard::catch_panic(|| {
+        crate::file_asks::as_automated(&mut app, true, |app| {
+            assert!(app.automation_asked(), "it goes on as automation's");
+            panic!("a file dialog's continuation that fails")
+        })
+    });
+    assert_eq!(r, Err::<(), _>("a file dialog's continuation that fails".to_owned()));
+    assert!(!app.automation_asked(), "nor after a file dialog's continuation");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The person's save of a file that changed on disk goes on when Replace is answered, in the background, and finds that
+/// its location takes no writes. Answered by a request, it opens no save panel once the request is over and says why in a
+/// message, also when the write waits in the queue behind a copy of the document. Answered by the person, it asks where to
+/// save instead.
+#[test]
+fn a_save_a_request_let_go_on_opens_no_save_panel_later() {
+    for (by_person, behind_copy) in [(false, false), (false, true), (true, false)] {
+        let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+        let (mut app, tx, base) = confined_with("read-only-answered", Some(shared));
+        crate::io::save::use_inline_watch(&mut app);
+        let picker = super::picks::scripted(&mut app);
+        let path = base.join("out/doc.vectorcraft");
+        changed_document(&mut app, &path);
+        std::fs::write(&path, "changed by another app").unwrap();
+        app.services.save_write = Some(std::sync::Arc::new(|p, b| {
+            if p.ends_with("doc.vectorcraft") {
+                return Err(vectorcraft_engine::EngineError::ReadOnlyLocation("injected refusal".into()));
+            }
+            vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| vectorcraft_engine::EngineError::Other(e.to_string()))
+        }));
+        app.run("file.save", json!({})).unwrap();
+        later_frames(&mut app);
+        assert_eq!(open_dialogs(&app).len(), 1, "the save asks first");
+        if behind_copy {
+            let copy = app.run("file.saveCopy", json!({"path": s(base.join("out/copy.vectorcraft"))})).unwrap();
+            assert_eq!(copy["background"], true, "the copy is still written: {copy}");
+        }
+
+        if by_person {
+            person_confirms(&mut app, &[("choice", json!("proceed"))]);
+        } else {
+            let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+            assert_eq!(r["ok"], true, "{r}");
+            let uid = app.session.active().unwrap().uid;
+            assert!(app.background.writes_for(uid), "the write ends after the request");
+            assert_eq!(app.background.queued_for(uid), behind_copy, "the write waits only behind the copy");
+            later_frames(&mut app);
+        }
+        assert_eq!(picker.requests().len(), usize::from(by_person), "only the person's answer opens a save panel");
+        let told: Vec<&str> = app.told.0.iter().map(|(_, detail)| detail.as_str()).collect();
+        assert_eq!(told, if by_person { vec![] } else { vec!["injected refusal"] }, "the message gives the reason alone");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// A dialog request that has nothing to do with the person's save does not make the save the request's: when the pump
+/// after the request starts the write and the location refuses it, the person is still asked where to save instead.
+#[test]
+fn a_request_about_something_else_leaves_the_persons_save_its_save_panel() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, tx, base) = confined_with("read-only-unrelated", Some(shared));
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::io::save::use_inline_watch(&mut app);
+    let picker = super::picks::scripted(&mut app);
+    changed_document(&mut app, &base.join("out/doc.vectorcraft"));
+    app.services.save_write = Some(std::sync::Arc::new(|_, _| Err(vectorcraft_engine::EngineError::ReadOnlyLocation("injected refusal".into()))));
+    app.saves.hold_answers = true;
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile", "the save waits for its comparison");
+
+    // A request that stops with a panic leaves the next pump confined, with no dialog open.
+    let (req, _reply) = ControlRequest::new("ui.dialog.testPanic", json!({}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    app.with_dialog_origin(|app| {
+        assert!(app.automation_asked(), "the pump after a request runs as automation's");
+        crate::io::save::wait_for_checks(app);
+    });
+    let uid = app.session.active().unwrap().uid;
+    assert!(app.background.writes_for(uid), "the write ends after the pump");
+    later_frames(&mut app);
+    assert_eq!(picker.requests().len(), 1, "the person's save asks where to save instead");
+    assert!(app.told.0.is_empty(), "and tells no failure");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A dialog request that stops with a panic may have answered a dialog already, so the next pump is confined.
+#[test]
+fn a_dialog_request_that_panics_confines_the_next_pump() {
+    let (mut app, tx, base) = confined("panicked-dialog-request");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (req, reply) = ControlRequest::new("ui.dialog.testPanic", json!({}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let r = reply.try_recv().expect("the request is answered at once");
+    assert!(r["error"].as_str().is_some_and(|e| e.starts_with("internal error: ")), "{r}");
+    for (pump, confined) in [("next", true), ("one after", false)] {
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the {pump} pump"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The person's OK of one dialog, first seen after a request answered another, keeps the person's access. A write
+/// that fails in the pump of a request's answer is told in a message, since the request may have its reply already.
+#[test]
+fn a_request_on_another_dialog_does_not_confine_the_persons_held_ok() {
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+    const KEY: &str = "testHeldByThePerson";
+    let (mut app, tx, base) = confined("held-by-person");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let host = app.dialogs().unwrap();
+    let dialog = |key: &'static str| HostedParamDialog::new(&ctx, key, DialogFields::new(), move |_| ParamDialog::new(key, "Test dialog", vec![]));
+    let other = host.with(|h| h.open(dialog("testAnsweredByARequest")));
+    let id = host.with(|h| h.open(dialog(KEY).held_ok()));
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({"dialog": other.value().to_string()}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let r = reply.try_recv().expect("the request is answered at once");
+    assert_eq!(r["ok"], true, "{r}");
+    host.with(|h| h.confirm_by_id(&ctx, id));
+    app.with_dialog_origin(|app| {
+        assert!(vectorcraft_engine::file_access::current().is_some(), "the pump after a request is confined");
+        crate::io::report_write_error(app, false, "/docs/Poster.vectorcraft", "the disk is full");
+    });
+    assert_eq!(app.told.0.len(), 1, "a message waits for the dialog to close");
+    app.with_dialog_origin(|app| {
+        assert!(vectorcraft_engine::file_access::current().is_none(), "the person's held OK is not confined");
+        assert!(!app.automation_asked(), "nor taken for automation's");
+    });
+    let _ = std::fs::remove_dir_all(base);
 }
 
 /// An app with a control channel and a new document.
