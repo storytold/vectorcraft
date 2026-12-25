@@ -2623,6 +2623,8 @@ pub(crate) fn mask_drops_on<'a>(
 
     // Mount the resources used by placed artwork under their private names.
     vectorcraft_doc::cancel::check()?;
+    // Name the brush owners in mounted resources, expanded art and rendered copies.
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     let mounted = doc.with_bitmap_placed_art().0;
     let doc = mounted.as_ref();
     vectorcraft_doc::cancel::check()?;

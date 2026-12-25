@@ -244,8 +244,9 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let target = self.space().transform_rect_bbox(art_box);
+        // The box the art is fitted by is that of its paths, which outlines of its strokes reach past.
         // The strokes are kept in range below, at the size the art is drawn at.
-        let opts = vectorcraft_pdf::ImportOptions { layers: false, strokes_in_range: false, ..Default::default() };
+        let opts = vectorcraft_pdf::ImportOptions { layers: false, line_outlines: false, strokes_in_range: false, ..Default::default() };
         let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
             Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
@@ -761,7 +762,7 @@ impl<'a> Reader<'a> {
         // image's, and an alpha channel that hides part of the image becomes its opacity mask.
         if channels == 4
             && *bits == 8.0
-            && let Some(blob) = Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| ImageBlob::cmyk_tiff(&i))
+            && let Some(blob) = Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| i.into_cmyk_tiff(None, None))
         {
             return self.add_raster(blob, opacity, &m, (w as u32, h as u32), None);
         }
@@ -951,7 +952,7 @@ impl<'a> Reader<'a> {
         let inline = !cmyk && colorize.is_none();
         let (pixels, mask) = raster::reduce(samples, opacity, s, k, inline);
         let blob = if cmyk {
-            Inks::new(ow, oh, pixels).and_then(|i| ImageBlob::cmyk_tiff(&i))
+            Inks::new(ow, oh, pixels).and_then(|i| i.into_cmyk_tiff(None, None))
         } else {
             let layout = match (s.channels, inline && opacity.is_some()) {
                 (1, false) => craft_image_codecs::ChannelLayout::Gray,
@@ -1329,8 +1330,11 @@ impl<'a> Reader<'a> {
         self.add(node, hidden)
     }
 
+    /// Adds the note `w` once. There are at most 64 notes, and up to 128 with those that say writing
+    /// over the file loses something ([`crate::is_loss`]), so other notes don't crowd those out.
     pub(super) fn warn(&mut self, w: &str) {
-        if !self.warnings.iter().any(|x| x == w) && self.warnings.len() < 64 {
+        let most = if crate::is_loss(w) { 128 } else { 64 };
+        if self.warnings.len() < most && !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
     }

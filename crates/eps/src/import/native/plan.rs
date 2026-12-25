@@ -8,8 +8,8 @@ use std::collections::btree_map::Entry;
 
 use super::layers::closed_where_ends_meet;
 use super::slots::{
-    Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces, letters, matched_box,
-    path_glyph_box, private_use, region_boxes, same_type, word_pieces, words,
+    Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, box_with_line, covered, extent, join_pieces,
+    letters, matched_box, path_glyph_box, private_use, region_boxes, same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
@@ -826,7 +826,7 @@ pub(super) fn made_only(
 /// Keep the outlines of the retained pieces of a page text object, in painting order. The page
 /// can draw a stroke before or after its text. Between two pieces, use the neighboring piece
 /// whose bounds hold the stroke, as in `text_objects`. If neither or both hold it, keep the stroke
-/// if any piece of the object is kept.
+/// if any piece of the object is kept. A fill and its outlined line go together ([`box_with_line`]).
 fn with_type_outlines(object: &[Arc<Node>], kept: &[bool]) -> Vec<Arc<Node>> {
     let mut text = object
         .iter()
@@ -841,7 +841,7 @@ fn with_type_outlines(object: &[Arc<Node>], kept: &[bool]) -> Vec<Arc<Node>> {
             before = text.next();
             kept[k]
         } else {
-            let bounds = n.visual_bounds();
+            let bounds = box_with_line(object, k, |n| n.visual_bounds());
             let holds = |(_, around): &(usize, Option<Rect>)| {
                 around.zip(bounds).is_some_and(|(a, b)| b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1)
             };
@@ -4549,6 +4549,36 @@ mod tests {
             boxes.push(Some(parts));
         }
         compare_page_type(&mut content, &mut boxes, shown, Some(&infos)).unwrap()
+    }
+
+    /// A fill and its outlined line between two pieces of type are kept together: here the line
+    /// reaches out of both pieces, and the fill alone is by the first one.
+    #[test]
+    fn a_fill_is_kept_with_its_outlined_line_between_pieces_of_type() {
+        use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+        let piece = |id: u64, r: Rect| {
+            let mut piece = text(id, "TOP");
+            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+            (t.xf, t.kind) = (Affine::IDENTITY, TextKind::Area { frame: craft_geom::shapes::rectangle(r) });
+            Arc::new(piece)
+        };
+        let art = |id: u64, name: &str, r: Rect| {
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default());
+            n.name = Some(name.into());
+            Arc::new(n)
+        };
+        let object = [
+            piece(1, Rect::new(0.0, 0.0, 20.0, 10.0)),
+            art(2, STROKED_FILL, Rect::new(5.0, 2.0, 15.0, 8.0)),
+            art(3, LINE_OUTLINE, Rect::new(-8.0, -11.0, 28.0, 21.0)),
+            piece(4, Rect::new(40.0, 0.0, 60.0, 10.0)),
+        ];
+        let kept = |first: bool, second: bool| {
+            let parts = with_type_outlines(&object, &[first, false, false, second]);
+            parts.iter().map(|n| n.id.0).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(false, true), [2, 3, 4]);
+        assert_eq!(kept(true, false), [1, 2, 3]);
     }
 
     #[test]

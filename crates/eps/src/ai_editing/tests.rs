@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod on_path;
 mod v14;
 
 fn opts() -> AiEditingOptions {
@@ -14027,10 +14028,10 @@ fn a_pathfinder_effect_is_live_only_with_options_the_reader_reads() {
     }
 }
 
-/// A group with Divide or Outline that has a member drawn by its stroke alone, or with Trim, Merge or
-/// Crop that has a member with a stroke, filled or not, is written as its drawn look; members in
-/// nested groups count. With the member hidden, with a filled member under Divide or Outline, or
-/// with another operation, the effect stays live.
+/// A group with Divide or Outline that has a member drawn by its stroke alone is written as its drawn
+/// look; members in nested groups count. With the member hidden or filled, or with another operation,
+/// Trim, Merge and Crop included, the effect stays live, and the reopened group keeps the member's
+/// stroke.
 #[test]
 fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_look() {
     for (id, filled, nested, hidden, live) in [
@@ -14044,13 +14045,13 @@ fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_lo
         ("pathfinder.outline", true, false, false, true),
         ("pathfinder.outline", false, false, true, true),
         ("pathfinder.outline", false, true, true, true),
-        ("pathfinder.trim", false, false, false, false),
-        ("pathfinder.trim", true, false, false, false),
-        ("pathfinder.trim", true, true, false, false),
+        ("pathfinder.trim", false, false, false, true),
+        ("pathfinder.trim", true, false, false, true),
+        ("pathfinder.trim", true, true, false, true),
         ("pathfinder.trim", true, false, true, true),
-        ("pathfinder.merge", true, false, false, false),
+        ("pathfinder.merge", true, false, false, true),
         ("pathfinder.merge", true, false, true, true),
-        ("pathfinder.crop", true, false, false, false),
+        ("pathfinder.crop", true, false, false, true),
         ("pathfinder.crop", true, false, true, true),
         ("pathfinder.intersect", false, false, false, true),
         ("pathfinder.intersect", true, false, false, true),
@@ -14074,21 +14075,59 @@ fn a_pathfinder_effect_that_may_lose_a_members_stroke_is_written_as_its_drawn_lo
         if live {
             let shown: Vec<_> = n.children().unwrap().iter().map(|c| c.visible).collect();
             assert_eq!(shown, [true, !hidden], "{what}");
+            let mut strokes = 0;
+            n.walk(&mut |c| strokes += usize::from(!c.appearance.stroke_paint().is_none()));
+            assert!(hidden || strokes == 1, "{what}: the member's stroke stays in the group, not {strokes}");
         }
     }
 }
 
-/// Outline leaves edges with a stroke and no fill, so a group of filled squares with a Divide, an
-/// Outline, a Trim, a Merge or a Crop after it is written as its drawn look. With Outline last or
-/// hidden, or with an operation that keeps unfilled art after it, the effects stay live.
+/// A Trim, a Merge or a Crop on a group of stroked squares draws the same after a save and a reopen:
+/// the same fills in the same boxes, and no strokes.
+#[test]
+fn a_trim_a_merge_and_a_crop_of_stroked_members_draw_the_same_when_read_back() {
+    let faces = |g: &Node| vectorcraft_effects::pathfinder_children(None, g, None).unwrap();
+    // The front red square hides the back one inside the black square, so Crop leaves one shape.
+    for (id, count) in [("pathfinder.trim", 3), ("pathfinder.merge", 2), ("pathfinder.crop", 1)] {
+        let mut made = None;
+        let (back, _, p) = read_one(|doc| {
+            let look = |fill: Paint, width: f64| Appearance::basic(fill, solid(Color::rgb(0.0, 0.0, 1.0)), width);
+            // Two red squares that overlap, with strokes of two widths, and a black one in front.
+            let squares = [(10.0, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0), (30.0, solid(Color::rgb(1.0, 0.0, 0.0)), 2.0), (45.0, black_fill(), 3.0)];
+            let members = squares.map(|(x, fill, width)| {
+                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0 + x / 10.0, x + 40.0, 50.0 + x / 10.0)), look(fill, width))
+            });
+            let mut g = group(doc, members.to_vec(), false);
+            g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
+            made = Some(g.clone());
+            g
+        });
+        assert!(p.contains("(Adobe Pathfinder)"), "{id}: {p}");
+        let (made, back) = (faces(&made.unwrap()), faces(&back));
+        assert_eq!((made.len(), back.len()), (count, count), "{id}: {back:?}");
+        for (a, b) in made.iter().zip(&back) {
+            assert!(b.appearance.stroke_paint().is_none(), "{id}: {b:?}");
+            assert!(writer::same_appearance(&a.appearance, &b.appearance), "{id}: {b:?}, want {a:?}");
+            let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
+            assert!(
+                [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().map(f64::abs).fold(0.0, f64::max) < 0.05,
+                "{id}: {b:?}, want {a:?}"
+            );
+        }
+    }
+}
+
+/// Outline leaves edges with a stroke and no fill, so a group of filled squares with a Divide or an
+/// Outline after it is written as its drawn look. With Outline last or hidden, or with another
+/// operation after it, the effects stay live.
 #[test]
 fn a_pathfinder_effect_that_may_lose_the_edges_of_an_outline_is_written_as_its_drawn_look() {
     for (first, shown, second, live) in [
         ("pathfinder.outline", true, "pathfinder.divide", false),
         ("pathfinder.outline", true, "pathfinder.outline", false),
-        ("pathfinder.outline", true, "pathfinder.trim", false),
-        ("pathfinder.outline", true, "pathfinder.merge", false),
-        ("pathfinder.outline", true, "pathfinder.crop", false),
+        ("pathfinder.outline", true, "pathfinder.trim", true),
+        ("pathfinder.outline", true, "pathfinder.merge", true),
+        ("pathfinder.outline", true, "pathfinder.crop", true),
         ("pathfinder.outline", false, "pathfinder.divide", true),
         ("pathfinder.outline", false, "pathfinder.trim", true),
         ("pathfinder.outline", true, "pathfinder.add", true),
@@ -21796,6 +21835,18 @@ fn type_key(doc: &mut Document, mut t: vectorcraft_doc::TextObject) -> Arc<Node>
     Arc::new(text_node(doc, t))
 }
 
+/// `n` with the type in it measured as the canvas measures type: a step whose type has a size of
+/// its own is not measured yet.
+fn measured(mut n: Node) -> Node {
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        *child = Arc::new(measured((**child).clone()));
+    }
+    n
+}
+
 /// Area type "Some words" in a 90 × 40 frame, or type on a flat curve, moved by `by` and colored `c`.
 fn framed_type(on_path: bool, by: (f64, f64), c: Color) -> vectorcraft_doc::TextObject {
     use vectorcraft_doc::{TextKind, TextObject};
@@ -21879,7 +21930,7 @@ fn blends_of_type_are_read_back_live() {
                 let steps = vectorcraft_doc::blend::blend_expand(children, got);
                 assert_eq!(steps.len(), laid.len(), "{what}");
                 for (i, (g, w)) in steps.iter().zip(&laid).enumerate() {
-                    let center = |n: &Node| n.geometric_bounds().map(|b| b.center()).unwrap();
+                    let center = |n: &Node| measured(n.clone()).geometric_bounds().map(|b| b.center()).unwrap();
                     assert!((center(g) - center(w)).hypot() <= 0.5, "{what}, step {i}: {:?} for {:?}", center(g), center(w));
                 }
                 blend = (**back).clone();

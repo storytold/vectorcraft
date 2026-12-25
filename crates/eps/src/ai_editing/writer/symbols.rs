@@ -425,6 +425,7 @@ impl Writer<'_> {
         if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
             self.warn(SYMBOL_CHANGES);
         }
+        self.rebound_instance(symbol);
         let m = self.instance_space * xf;
         let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
         for v in m.as_coeffs() {
@@ -542,6 +543,7 @@ impl Writer<'_> {
         // the reader takes for that group), are written in one.
         let wrap = !matches!(root.kind, NodeKind::Group { clip: false, .. }) || crate::import::symbol_art_member(root).is_some();
         let nest = std::mem::replace(&mut self.nest, 1);
+        let rebound = std::mem::take(&mut self.on_path.rebound);
         if wrap {
             self.line("u");
             self.node(root);
@@ -557,6 +559,7 @@ impl Writer<'_> {
             self.node(root);
         }
         self.nest = nest;
+        self.rebound_symbol(name, rebound);
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.
         vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| self.wrote_fixed |= redrawn(m));
