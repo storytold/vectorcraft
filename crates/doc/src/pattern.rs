@@ -197,7 +197,8 @@ pub fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
     let s = (s * (1.0 - 1e-6)).clamp(1e-3, 1e3);
     let p2 = 2f64.powf(s.log2().ceil());
     let cap = MAX_TILE_PX / period.0.max(period.1).max(1e-6);
-    p2.min(cap).max(1e-3)
+    // Above 0 for a period too long for a finite one.
+    p2.min(cap).max(f64::MIN_POSITIVE)
 }
 
 /// Pattern Options → Overlap.
@@ -313,7 +314,7 @@ impl PatternDef {
     /// `scale` pixels a unit ([`raster_scale`]).
     pub fn raster_size(&self, scale: f64) -> (u16, u16) {
         let (w, h) = self.period();
-        let along = |len: f64| (len * scale).ceil().clamp(1.0, 4096.0) as u16;
+        let along = |len: f64| (len * scale).ceil().clamp(1.0, MAX_TILE_PX) as u16;
         (along(w), along(h))
     }
     /// How large the canvas draws the tiles' image at two pixels a point ([`Self::raster_size`]), as
@@ -324,7 +325,9 @@ impl PatternDef {
         let (w, h) = self.period();
         let px = PAGE_PX * scale;
         let (cols, rows) = self.raster_size(raster_scale(px, (w, h)));
-        let share = (f64::from(cols) / w * (f64::from(rows) / h)).sqrt() / px;
+        // The geometric mean of the two scales, whose product can be too small for a number.
+        let (x, y) = (f64::from(cols) / w, f64::from(rows) / h);
+        let share = x * (y / x).sqrt() / px;
         if share.is_finite() && share > 0.0 { share } else { 1.0 }
     }
     /// The swatch bounds (Show Swatch Bounds): the period of the tiling from the tile's origin.
@@ -5742,6 +5745,25 @@ mod tests {
         def.tile = Rect::new(0.0, 0.0, 40.25, 40.0);
         assert_eq!(def.raster_size(2.0), (81, 80));
         assert!((def.drawn_share(1.0) - (81.0f64 / 80.5).sqrt()).abs() < 1e-9, "{}", def.drawn_share(1.0));
+    }
+
+    /// A period of millions of units still gets an image of at most the longest side, and a share of
+    /// the size it has there.
+    #[test]
+    fn the_longest_periods_are_drawn_at_the_longest_side() {
+        let mut def = PatternDef::new("tile", vec![]);
+        for side in [2_048_001.0, 1e9, 1e200] {
+            def.tile = Rect::new(0.0, 0.0, side, side);
+            let longest = MAX_TILE_PX as u16;
+            assert_eq!(def.raster_size(raster_scale(PAGE_PX, def.period())), (longest, longest), "{side}");
+            let want = MAX_TILE_PX / side / PAGE_PX;
+            assert!((def.drawn_share(1.0) / want - 1.0).abs() < 1e-9, "{side}: {}, not {want}", def.drawn_share(1.0));
+        }
+        // The width of a brick tiling's period can pass the largest number.
+        def.tile = Rect::new(0.0, 0.0, 1e308, 10.0);
+        def.tile_type = TileType::BrickByColumn { offset: 0.25 };
+        let (cols, rows) = def.raster_size(raster_scale(PAGE_PX, def.period()));
+        assert!(cols > 0 && rows > 0, "{cols} by {rows}");
     }
 
     #[test]

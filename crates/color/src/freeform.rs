@@ -519,8 +519,34 @@ pub struct ModelField {
     first: Field,
     /// The K ink of a CMYK field.
     k: Option<Field>,
-    /// The box a spot past it takes the nearest color of ([`Self::padded`]).
-    edge: Option<Rect>,
+    /// The box through the centers of the outer cells, and the columns and rows of cells, whose
+    /// colors a spot past that box takes ([`Self::padded`]).
+    edge: Option<(Rect, (u16, u16))>,
+}
+
+/// Where a [`ModelField`] is sampled for a spot: there (one spot), or at the centers of two
+/// neighboring outer cells, mixed by the share of the second.
+#[derive(Clone, Copy, Debug)]
+enum Spots {
+    One(Point),
+    Two(Point, Point, f32),
+}
+
+impl Spots {
+    /// The color and opacity `sample` gives, mixed as an image drawn smoothly mixes its pixels: the
+    /// more opaque of the two weighs more.
+    fn mix(self, sample: impl Fn(Point) -> ([f32; 3], f32)) -> ([f32; 3], f32) {
+        let (a, b, share) = match self {
+            Spots::One(p) => return sample(p),
+            Spots::Two(a, b, share) => (sample(a), sample(b), share),
+        };
+        let (wa, wb) = (a.1 * (1.0 - share), b.1 * share);
+        let opacity = wa + wb;
+        if opacity <= 0.0 {
+            return (a.0, 0.0);
+        }
+        (std::array::from_fn(|i| (a.0[i] * wa + b.0[i] * wb) / opacity), opacity)
+    }
 }
 
 impl ModelField {
@@ -533,25 +559,52 @@ impl ModelField {
     /// [`painted_box`]), running on past it, as the canvas pads its grid of `cells` (columns, rows;
     /// see [`Freeform::page_grid`]).
     pub fn padded(self, b: Rect, cells: (u16, u16)) -> Self {
-        Self { edge: Some(edge_cells(b, cells)), ..self }
+        Self { edge: Some((edge_cells(b, cells), cells)), ..self }
     }
 
-    /// Where the field is sampled for `p`: `p` itself, or the nearest spot of [`Self::edge`].
-    fn spot(&self, p: Point) -> Point {
-        self.edge.map_or(p, |e| Point::new(p.x.max(e.x0).min(e.x1), p.y.max(e.y0).min(e.y1)))
+    /// Where the field is sampled for `p`: `p` itself, or, past the centers of the outer cells, the
+    /// centers of the two outer cells nearest it. The field between those centers can hold a point
+    /// whose color no cell has.
+    fn spots(&self, p: Point) -> Spots {
+        let Some((e, (cols, rows))) = self.edge else { return Spots::One(p) };
+        let near = Point::new(p.x.max(e.x0).min(e.x1), p.y.max(e.y0).min(e.y1));
+        if near == p {
+            return Spots::One(p);
+        }
+        // The two of `n` centers from `from` to `to` on each side of `v`, and the share of the second.
+        let between = |v: f64, from: f64, to: f64, n: u16| {
+            let gaps = f64::from(n.max(2) - 1);
+            let step = (to - from) / gaps;
+            if step <= 0.0 {
+                return (from, from, 0.0);
+            }
+            let k = ((v - from) / step).floor().clamp(0.0, gaps - 1.0);
+            (from + k * step, from + (k + 1.0) * step, ((v - from) / step - k) as f32)
+        };
+        if near.x == p.x {
+            let (a, b, share) = between(near.x, e.x0, e.x1, cols);
+            Spots::Two(Point::new(a, near.y), Point::new(b, near.y), share)
+        } else {
+            let (a, b, share) = between(near.y, e.y0, e.y1, rows);
+            Spots::Two(Point::new(near.x, a), Point::new(near.x, b), share)
+        }
     }
 
     /// The color and opacity at `p`: in the points' shared model, else in the working RGB space.
     pub fn sample(&self, p: Point) -> (Color, f32) {
-        let p = self.spot(p);
-        let ([x, y, z], a) = self.first.sample(p);
+        self.sample_spots(self.spots(p))
+    }
+
+    /// [`Self::sample`] of `spots`, whose colors mix in the points' shared model.
+    fn sample_spots(&self, spots: Spots) -> (Color, f32) {
+        let ([x, y, z], a) = spots.mix(|p| self.first.sample(p));
         let c = match self.model {
             None => {
                 let [r, g, b] = cms::active().srgb_to_rgb([x, y, z]);
                 Color::rgb(r, g, b)
             }
             Some(Model::Rgb) => Color::rgb(x, y, z),
-            Some(Model::Cmyk) => Color::cmyk(x, y, z, self.k.as_ref().map_or(0.0, |k| k.sample(p).0[0])),
+            Some(Model::Cmyk) => Color::cmyk(x, y, z, self.k.as_ref().map_or(0.0, |k| spots.mix(|p| k.sample(p)).0[0])),
             Some(Model::Gray) => Color::gray(x),
             Some(Model::Lab) => Color::lab(x, y, z),
         };
@@ -564,13 +617,16 @@ impl ModelField {
     }
 
     /// Display RGB and opacity at `p`: the display color of [`Self::sample`], or the display RGB
-    /// the points mix in when their models differ.
+    /// the points mix in when their models differ. Past the box of a padded field, the display
+    /// colors of the outer cells mix, as on the canvas.
     pub fn display_sample(&self, p: Point) -> ([f32; 3], f32) {
-        if self.model.is_none() {
-            return self.first.sample(self.spot(p));
-        }
-        let (c, a) = self.sample(p);
-        (c.to_rgb(), a)
+        self.spots(p).mix(|p| {
+            if self.model.is_none() {
+                return self.first.sample(p);
+            }
+            let (c, a) = self.sample_spots(Spots::One(p));
+            (c.to_rgb(), a)
+        })
     }
 
     /// [`Self::display_sample`] at the centers of a `cols` × `rows` grid of cells over `b`, row by
@@ -647,6 +703,53 @@ mod tests {
             assert_eq!(padded.sample(inside), own.sample(inside));
             assert!(!close(padded.display_sample(Point::ZERO).0, own.display_sample(Point::ZERO).0), "the point past the box shows");
         }
+    }
+
+    /// Past the box a padded field mixes the colors at the centers of the outer cells, as the canvas
+    /// draws them: a point between two centers, whose color no cell has, does not show there.
+    #[test]
+    fn a_padded_field_mixes_the_outer_cells_past_the_box() {
+        let b = Rect::new(8.0, 8.0, 48.0, 48.0);
+        let at = |x: f64, y: f64, color, opacity| FreeformPoint { opacity, spread: 0.0, ..FreeformPoint::new(Point::new(x, y), color) };
+        // A point at the center of every outer cell of the left column and of the top row: blue, and
+        // one at y 27.375 and one at x 27.375 half as opaque and green. A red one lies between two
+        // centers on each side.
+        let center = |j: u16| 8.625 + 1.25 * f64::from(j);
+        let own = |j: u16| if j == 15 { (Color::rgb(0.0, 1.0, 0.0), 0.5) } else { (blue(), 1.0) };
+        let mut points: Vec<_> = (0..32).map(|j| at(8.625, center(j), own(j).0, own(j).1)).collect();
+        points.extend((1..32).map(|i| at(center(i), 8.625, own(i).0, own(i).1)));
+        points.extend([at(8.625, 28.5, red(), 1.0), at(28.5, 8.625, red(), 1.0)]);
+        let f = Freeform { points, ..Default::default() };
+        let cells = f.page_grid(b, 1.0, false);
+        assert_eq!(cells, (32, 32));
+        let field = f.model_field(spread_scale(b)).padded(b, cells);
+        for flip in [false, true] {
+            let sample = |x: f64, y: f64| field.display_sample(if flip { Point::new(y, x) } else { Point::new(x, y) });
+            // Beside the red point, a tenth of the way from the blue center to the green one.
+            let (rgb, a) = sample(4.5, 28.5);
+            assert!(close(rgb, [0.0, 0.05 / 0.95, 0.9 / 0.95]) && (a - 0.95).abs() < 1e-4, "{flip}: {rgb:?} {a}");
+            // Halfway between the two, where blue is twice as opaque.
+            let (rgb, a) = sample(-100.0, 28.0);
+            assert!(close(rgb, [0.0, 1.0 / 3.0, 2.0 / 3.0]) && (a - 0.75).abs() < 1e-4, "{flip}: {rgb:?} {a}");
+            // Inside, the field keeps its own colors.
+            let (rgb, a) = sample(8.625, 28.5);
+            assert!(close(rgb, [1.0, 0.0, 0.0]) && (a - 1.0).abs() < 1e-4, "{flip}: {rgb:?} {a}");
+        }
+    }
+
+    /// The canvas mixes the display colors of the cells: halfway between a black and a white cell of
+    /// Lab points it shows an RGB gray of 0.5, lighter than a lightness of 50 (0.466).
+    #[test]
+    fn past_the_box_the_display_colors_of_lab_cells_mix() {
+        let b = Rect::new(8.0, 8.0, 48.0, 48.0);
+        let at = |y: f64, l: f32| FreeformPoint { spread: 0.0, ..FreeformPoint::new(Point::new(8.625, y), Color::lab(l, 0.0, 0.0)) };
+        let f = Freeform { points: vec![at(27.375, 0.0), at(28.625, 100.0)], ..Default::default() };
+        let field = f.model_field(spread_scale(b)).padded(b, (32, 32));
+        let p = Point::new(4.5, 28.0);
+        let (rgb, _) = field.display_sample(p);
+        assert!(rgb.iter().all(|v| (v - 0.5).abs() < 0.005), "{rgb:?}");
+        let (Color::Lab { l, .. }, _) = field.sample(p) else { panic!("a Lab color") };
+        assert!((l - 50.0).abs() < 0.01, "{l}");
     }
 
     /// A gradient drawn larger is sampled in finer cells on the canvas, so its edge colors come
