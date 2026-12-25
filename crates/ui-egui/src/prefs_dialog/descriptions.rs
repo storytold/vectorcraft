@@ -516,11 +516,8 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
-    ("largeTabs", "Makes the document tabs taller and their names larger."),
-    (
-        "regularWidthTabTitles",
-        "Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.",
-    ),
+    ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
+    ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
     (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",
