@@ -12588,11 +12588,14 @@ fn the_box_of_a_drawn_look_is_what_shows_of_it() {
 /// symbol instance, its symbol's art is left out of the comparison with the page.
 #[test]
 fn a_look_at_no_opacity_is_not_left_out_of_the_page_check() {
+    /// The object at an opacity.
+    type Make<'a> = &'a dyn Fn(&str) -> String;
+
     // GUARDS: a difference of other art in the box went unseen.
     let head = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]) + &symbols(&symbol("Dot", &dot(), 5));
     let square = |opacity: &str| styled_square("Shadow").replacen("U\n", &format!("U\n1 {opacity} 0 2 0 Xy\n6 () XW\n%_0 1 0 0 0 Xy\n"), 1);
     let placed = |opacity: &str| styled_instance("Shadow", true).replacen("1 0.6 0", &format!("1 {opacity} 0"), 1);
-    let makes: [(&str, &dyn Fn(&str) -> String); 2] = [("square", &square), ("instance", &placed)];
+    let makes: [(&str, Make<'_>); 2] = [("square", &square), ("instance", &placed)];
     for (what, make) in makes {
         for (opacity, shows) in [("0.6", true), ("0", false)] {
             let r = read_ok(&(head.clone() + &layer(&make(opacity))));
