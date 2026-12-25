@@ -2321,6 +2321,17 @@ pub(super) fn draws_solids(d: &Document, n: &Node) -> bool {
         || (effects::has_solid(n) && (effects::solid_art_in(Some(d), n).is_some() || effects::solid_art_drawn_in(Some(d), n).is_some()))
 }
 
+/// Can expanding `n` bring resources of a placed file into the document: does it, or an object in it
+/// that expands with it inside its Crop Marks, have a 3D effect and show a placed document?
+fn joins_resources(d: &Document, n: &Node) -> bool {
+    let solid = |n: &Node| effects::has_solid(n) || effects::has_revolve(n);
+    let mut solids = solid(n);
+    if !solids && effects::has_crop_marks(n) {
+        n.walk(&mut |c| solids |= solid(c));
+    }
+    solids && effects::shows_placed_document(&d.symbol_boxes(), n)
+}
+
 /// Expand an ordinary node after separating any expandable type-path appearance.
 fn expanded_art(
     d: &mut Document,
@@ -2356,11 +2367,18 @@ fn expanded_art(
     // What the raster budget had left before those expansions: it gets back what they took.
     let budget_before = (raster.images, raster.pixels);
     let left_before = raster.left_counts();
+    // The document before the solids of a placed document in `n` bring resources of its file in.
+    let document_before = joins_resources(d, &n).then(|| d.clone());
     // `n` stays as it is: `out` lists nothing of it, and the document and the raster budget lose
     // what expanding it added and took.
     let leave = |d: &mut Document, out: &mut Vec<Listed>, raster: &mut RasterBudget| {
         out.truncate(listed_before);
-        if let Some(keys) = &images_before {
+        if let Some(before) = &document_before {
+            // The ids given out since stay used: `skip` can list them.
+            let next = d.peek_next_id();
+            *d = before.clone();
+            d.raise_next_id(next);
+        } else if let Some(keys) = &images_before {
             d.images.retain(|k, _| keys.contains(k));
         }
         (raster.images, raster.pixels) = budget_before;
@@ -2440,6 +2458,8 @@ fn expanded_art(
             Some(rasterfx::stroke_piece(d, path, rule, st))
         }
     };
+    // The brushes of `d` once those of placed files that the faces use have joined it.
+    let mut joined = None;
     let expanded = match image {
         // Blur, feather and inner glow change the object itself: it becomes the image (a layer
         // keeps it as its only member).
@@ -2505,7 +2525,7 @@ fn expanded_art(
                 leave(d, out, raster);
                 return None;
             };
-            // The images, patterns, symbols and swatches that the faces use join `d`.
+            // The images, patterns, symbols, brushes and swatches that the faces use join `d`.
             if let (true, Some(within), Some(faces)) = (solids, &mut within, m.as_mut().and_then(|art| art.children_mut())) {
                 d.raise_next_id(within.peek_next_id());
                 let mut art: Vec<Node> = faces.drain(..).map(Arc::unwrap_or_clone).collect();
@@ -2515,7 +2535,9 @@ fn expanded_art(
                     return None;
                 }
                 faces.extend(art.into_iter().map(Arc::new));
+                joined = Some(vectorcraft_brush::library(d));
             }
+            let brushes = joined.as_deref().unwrap_or(brushes);
             // A 3D effect's shadow blurred by the light's Softness keeps its blur in the art: it
             // expands in turn, to an image.
             let m = if effects::has_solid(&v) || effects::has_revolve(&v) { m.map(|m| expand_raster_pieces(d, m, brushes, skip, raster)) } else { m };
@@ -2537,6 +2559,7 @@ fn expanded_art(
             }
         }
     };
+    let brushes = joined.as_deref().unwrap_or(brushes);
     if let Some(m) = expanded {
         n = m;
         changed = true;

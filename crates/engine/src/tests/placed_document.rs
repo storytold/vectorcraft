@@ -9389,6 +9389,121 @@ fn three_d_effects_build_the_solids_of_a_placed_document() {
     }
 }
 
+/// `d` gets pattern `name`, a square tile of `side` crossed by a line with brush `brush`.
+fn brushed_tile(d: &mut Document, name: &str, side: f64, brush: Option<&str>) {
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroked.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+    let square = Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look(BLUE));
+    let line = Node::path(NodeId(911), shapes::line((1.0, side / 2.0).into(), (side - 1.0, side / 2.0).into()), stroked);
+    let mut tile = vectorcraft_doc::PatternDef::new(name, vec![std::sync::Arc::new(square)]);
+    tile.art.push(std::sync::Arc::new(line));
+    d.patterns.push(tile);
+}
+
+/// `d` gets a 100×50 rectangle painted with pattern `name`.
+fn tiled_card(d: &mut Document, name: &str) {
+    let tiled = Appearance::basic(vectorcraft_doc::pattern::pattern_paint(name), Paint::None, 0.0);
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), tiled)).unwrap();
+}
+
+/// Expand Appearance of a 3D effect on a placed document brings in the brushes that the tiles of its
+/// file, and of a file placed in that one, are stroked with, in the same undo step. Each of the three
+/// documents has a different brush `Ribbon`: every tile keeps its own, whose art keeps the pattern and
+/// the swatch of its file.
+#[test]
+fn expanding_a_placed_documents_solids_keeps_the_brushes_of_its_file() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Scatter};
+
+    let ribbon = |kind: BrushKind| Brush { name: "Ribbon".into(), kind };
+    let round = |size: f64| ribbon(BrushKind::Calligraphic(Calligraphic { size, ..Default::default() }));
+    let dir = Folder::new("placed-3d-brushes");
+    let (inner, outer) = (dir.file("inner.vectorcraft"), dir.file("outer.vectorcraft"));
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[round(5.0)]);
+    brushed_tile(&mut d, "Tile", 12.0, Some("Ribbon"));
+    tiled_card(&mut d, "Tile");
+    write(&inner, &vectorcraft_format::save_file(&d));
+
+    let blue = Paint::solid(Color::rgb8(BLUE[0], BLUE[1], BLUE[2]));
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Own".into(), paint: blue.clone(), global: true, spot: false });
+    brushed_tile(d, "Dots", 4.0, None);
+    let linked = Paint::Solid { color: Color::rgb8(BLUE[0], BLUE[1], BLUE[2]), swatch: Some("Own".into()), tint: 1.0 };
+    let square = |id: u64, x: f64, paint: Paint| {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 2.0, 2.0)), Appearance::basic(paint, Paint::None, 0.0)))
+    };
+    let art = Node::group(NodeId(920), vec![square(921, 0.0, linked.clone()), square(922, 2.0, vectorcraft_doc::pattern::pattern_paint("Dots"))]);
+    vectorcraft_brush::store(d, &[ribbon(BrushKind::Scatter(Scatter { art, ..Default::default() }))]);
+    brushed_tile(d, "Tile", 10.0, Some("Ribbon"));
+    tiled_card(d, "Tile");
+    place(&mut s, &inner);
+    save(&mut s, &outer);
+
+    let mut s = session();
+    let id = place(&mut s, &outer);
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[round(48.0)]);
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    let d = &s.doc().unwrap().doc;
+    let mut tiles = std::collections::BTreeSet::new();
+    d.node(id).unwrap().walk(&mut |n| {
+        tiles.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    // The brush of the line in the tile that is `side` wide.
+    let brush_of = |side: f64| {
+        let tile = tiles.iter().filter_map(|name| d.pattern(name)).find(|p| p.tile.width() == side).unwrap_or_else(|| panic!("{side}: {tiles:?}"));
+        let line = tile.art.iter().find_map(|n| n.appearance.stroke()?.brush.clone()).unwrap();
+        vectorcraft_brush::find(d, &line).unwrap_or_else(|| panic!("{line} is in the document"))
+    };
+    assert_eq!(brush_of(12.0).kind, round(5.0).kind, "the tile of the inner file");
+    let BrushKind::Scatter(scatter) = brush_of(10.0).kind else { panic!("the tile of the outer file") };
+    let mut paints = vec![];
+    scatter.art.walk(&mut |n| paints.extend(n.appearance.items.iter().map(|item| item.paint().clone())));
+    assert!(paints.contains(&linked), "{paints:?}");
+    assert_eq!(d.swatch("Own").unwrap().paint, blue);
+    let dots = paints.iter().find_map(|p| if let Paint::Pattern { pattern, .. } = p { d.pattern(pattern) } else { None });
+    assert_eq!(dots.unwrap().tile.width(), 4.0, "the pattern that the brush draws with");
+    let library = vectorcraft_brush::library(d);
+    assert_eq!(library.len(), 3, "{library:?}");
+    assert_eq!(library[0], round(48.0), "the document keeps its own brush");
+    assert!(library.iter().all(|b| b.name.starts_with("Ribbon")), "{library:?}");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(vectorcraft_brush::library(&s.doc().unwrap().doc), [round(48.0)]);
+}
+
+/// Expand Appearance of a 3D effect on a placed document leaves the brush library alone when what the
+/// faces use has no brush, also when a pattern of the file that they don't use has one.
+#[test]
+fn expanding_a_placed_documents_solids_brings_in_no_unused_brush() {
+    let dir = Folder::new("placed-3d-unused-brush");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    brushed_tile(&mut d, "Spare", 12.0, Some("Nib"));
+    brushed_tile(&mut d, "Tile", 10.0, None);
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let library = |s: &Session| s.doc().unwrap().doc.unknown.get(vectorcraft_brush::DOC_KEY).cloned();
+    let before = library(&s);
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null})).unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.pattern("Tile").is_some(), "the tile of the faces joined the document");
+    assert_eq!(library(&s), before);
+}
+
 #[test]
 fn print_preflight_leaves_saved_placed_preview_resolution_unchecked() {
     let dir = Folder::new("print-preflight-placed-preview-resolution");

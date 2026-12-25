@@ -455,7 +455,8 @@ solids are ([Groups](#groups)), turned about one shared axis.
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
 - A placed document builds from the art of its file inside its crop, with the symbols and patterns of that file, also
   where the document has others of the same names, and with the art of the files placed in that file. Expanding it
-  leaves the effect on a group of that art, which draws the same solids. A placed document whose file is missing is
+  leaves the effect on a group of that art, which draws the same solids. Expand Appearance brings the symbols, patterns,
+  brushes, images and swatches that the faces use into the document. A placed document whose file is missing is
   refused by name: relink or update it in the Links panel. So is one nested in more files than drawing reads: place
   fewer files inside one another. So is a group or an envelope that holds one, also where a clipping path hides it,
   unless it is hidden itself or is the clipping path. Without a solid it draws as it does with no 3D effect. So does a linked file that the canvas has not

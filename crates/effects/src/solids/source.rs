@@ -14,6 +14,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::placed_document::BrushOwners;
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind, SymbolBoxes};
 
@@ -134,7 +135,8 @@ pub fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
 /// read and their resources added ([`Document::with_placed_art`]) when one of `nodes` shows a
 /// placed document, so that the solids build from its art and their faces find its patterns. The
 /// colors of that art link to the swatches of its file
-/// ([`Document::separate_placed_swatches`]), not to different ones of `doc` with the same names.
+/// ([`Document::separate_placed_swatches`]), not to different ones of `doc` with the same names, and
+/// the brushed strokes in its symbols and patterns name that file ([`BrushOwners`]).
 /// Drawing uses the files read already ([`Document::with_read_resources`]) and does not call this.
 pub fn three_d_document<'d, 'n>(doc: &'d Document, nodes: impl IntoIterator<Item = &'n Node>) -> Cow<'d, Document> {
     let symbols = doc.symbol_boxes();
@@ -143,6 +145,7 @@ pub fn three_d_document<'d, 'n>(doc: &'d Document, nodes: impl IntoIterator<Item
     }
     let mut own = doc.clone();
     own.separate_placed_swatches();
+    let _brushes = BrushOwners::name();
     Cow::Owned(own.with_placed_art().into_owned())
 }
 
