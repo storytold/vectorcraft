@@ -86,6 +86,9 @@ impl Painted {
 pub(super) struct MaskCopy {
     pub(super) objects: usize,
     pub(super) points: usize,
+    /// The points that a copy has of its own from the start: mesh points, bytes of type, and one for each
+    /// subpath. Anchors and the stops of fills and strokes are shared until one of the copies changes.
+    pub(super) unshared: usize,
 }
 
 /// The text object that an object drawn through a soft mask is of.
@@ -729,6 +732,10 @@ pub(super) struct Builder<'p> {
     pub(super) clip_anchors_left: usize,
     /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
     pub(super) mask_points_left: usize,
+    /// How many more objects and points may be made only to mask objects that overlap one by one
+    /// ([`Builder::push_masked`]), apart from those of the art and of one mask on each run of it.
+    pub(super) split_objects_left: usize,
+    pub(super) split_points_left: usize,
     /// How many more corners of opaque polygons may be read ([`Builder::shows_below`]).
     pub(super) cover_corners_left: usize,
     /// How many more open frames may be looked through ([`Builder::art_below`]).
