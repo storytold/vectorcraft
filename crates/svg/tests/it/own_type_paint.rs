@@ -1,11 +1,12 @@
 //! Type whose characters have no paint, painted by its own fill and stroke: SVG text with that paint
-//! where it draws the same picture, glyph outlines beside unpainted text elsewhere.
+//! where it draws the same picture, glyph outlines beside unpainted text elsewhere. Filled characters
+//! over a stroke of the object's own are written the same way.
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharAlign, CharStyle, Composer, Dash, Document, Effect, FillLayer, Justify, LineJoin, Node, NodeKind, StrokeAlign,
-    StrokeLayer, TextKind, TextObject,
+    Appearance, AppearanceItem, CharAlign, CharStyle, Composer, Dash, Document, Effect, FillLayer, Justify, LineCap, LineJoin, Node, NodeKind,
+    StrokeAlign, StrokeLayer, TextKind, TextObject, WidthProfile,
 };
 use vectorcraft_svg::{ExportOptions, Profile, Styling, export, import};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
@@ -381,4 +382,179 @@ fn own_paint_that_text_cannot_show_stays_on_outlines() {
     let opts = ExportOptions { outline_text: true, ..whole_page() };
     let svg = export(&page(unpainted("HI", 200.0), vec![AppearanceItem::Fill(fill(1.0))]), &opts);
     assert!(!svg.contains("<text") && svg.contains("#ff0000"), "{svg}");
+}
+
+/// [`unpainted`] type with red characters.
+fn filled(text: &str, tracking: f64) -> TextObject {
+    let mut t = unpainted(text, tracking);
+    t.runs[0].style.fill = red();
+    t
+}
+
+/// A half opaque object `t` alone on a page, the first `below` of its own `items` under its characters.
+fn page_below(t: TextObject, items: Vec<AppearanceItem>, below: usize) -> Document {
+    let mut d = page(t, items);
+    let n = d.node_mut_at(&[0, 0]).unwrap();
+    n.appearance.set_contents_at(below);
+    n.opacity = 0.5;
+    d
+}
+
+/// The characters of `t` that show, each with its fill.
+fn fills(t: &TextObject) -> Vec<(char, Paint)> {
+    t.runs.iter().flat_map(|r| r.text.chars().filter(|c| !c.is_whitespace()).map(move |c| (c, r.style.fill.clone()))).collect()
+}
+
+/// Assert that `n` has `own` alone, under its characters.
+fn assert_under(n: &Node, own: &StrokeLayer, name: &str) {
+    assert_eq!(n.appearance.contents_at(), 1, "{name}");
+    let [AppearanceItem::Stroke(s)] = &n.appearance.items[..] else { panic!("{name}: {:?}", n.appearance.items) };
+    assert_eq!((&s.paint, s.cap, s.join, s.opacity), (&own.paint, own.cap, own.join, 1.0), "{name}");
+    assert!((s.width - own.width).abs() < 1e-3, "{name}: {}", s.width);
+    if own.join == LineJoin::Miter {
+        assert_eq!(s.miter_limit, own.miter_limit, "{name}");
+    }
+}
+
+/// Filled characters over the object's own stroke are text with that stroke, which opens as the
+/// same characters over the same stroke.
+#[test]
+fn an_own_stroke_under_filled_characters_is_the_stroke_of_the_text() {
+    let green = Paint::solid(Color::rgb8(0, 160, 0));
+    let with = |change: &dyn Fn(&mut TextObject)| {
+        let mut t = filled("HI", 200.0);
+        change(&mut t);
+        t
+    };
+    let second = |t: &mut TextObject, size: f64, fill: &Paint| {
+        let mut run = t.runs[0].clone();
+        (run.style.size, run.style.fill) = (size, fill.clone());
+        t.runs.push(run);
+    };
+    let small = |t: &mut TextObject| t.runs[0].style.size = 30.0;
+    let on_path = with(&|t| {
+        small(t);
+        let mut line = BezPath::new();
+        line.move_to((20.0, 100.0));
+        line.curve_to((100.0, 40.0), (200.0, 40.0), (280.0, 100.0));
+        t.xf = Affine::IDENTITY;
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    });
+    let in_area = with(&|t| {
+        t.runs[0].text = "HI HI".into();
+        t.xf = Affine::translate((20.0, 20.0));
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 160.0)) };
+    });
+    let doubled = with(&|t| {
+        small(t);
+        t.xf *= Affine::scale(2.0);
+    });
+    let miter = StrokeLayer { join: LineJoin::Miter, miter_limit: 2.0, ..stroke(4.0) };
+    let bevel = StrokeLayer { join: LineJoin::Bevel, cap: LineCap::Square, ..stroke(4.0) };
+    // The path type runs along is the only one in its file.
+    for (name, t, own, paths) in [
+        ("one line", filled("HI", 200.0), stroke(4.0), 0),
+        ("two lines", filled("HI\nIH", 200.0), stroke(4.0), 0),
+        ("two fills", with(&|t| second(t, 60.0, &green)), stroke(4.0), 0),
+        ("a run without a fill", with(&|t| second(t, 60.0, &Paint::None)), stroke(4.0), 0),
+        ("two sizes", with(&|t| second(t, 30.0, &green)), stroke(4.0), 0),
+        ("in an area", in_area, stroke(4.0), 0),
+        ("on a path", on_path, stroke(2.0), 1),
+        ("scaled", doubled, stroke(4.0), 0),
+        ("a miter join", filled("HI", 200.0), miter, 0),
+        ("a bevel join and a cap", filled("HI", 200.0), bevel, 0),
+    ] {
+        let written = fills(&t);
+        let d = page_below(t, vec![AppearanceItem::Stroke(own.clone())], 1);
+        let svg = export(&d, &whole_page());
+        let tag = text_tag(&svg);
+        assert!(tag.contains(" paint-order=\"stroke\"") && tag.contains(" stroke=\"#0000ff\""), "{name}: {svg}");
+        assert_eq!(svg.matches("<path").count(), paths, "{name}: {svg}");
+        let (n, t) = only_type(&opens_alike(&svg, &d));
+        assert_under(&n, &own, name);
+        assert_eq!((fills(&t), n.opacity), (written, 0.5), "{name}");
+        assert!(!t.runs.iter().any(|r| r.style.has_stroke()), "{name}");
+    }
+}
+
+/// The text written for an opened file is that of the file, in every styling.
+#[test]
+fn filled_characters_over_an_own_stroke_are_written_the_same_again() {
+    let element = |svg: &str| {
+        let from = svg.find("<text ").unwrap_or_else(|| panic!("{svg}"));
+        svg[from..from + svg[from..].find("</text>").unwrap()].to_string()
+    };
+    for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
+        for text in ["HI", "HI\nIH"] {
+            let name = format!("{styling:?}, {text:?}");
+            let opts = ExportOptions { styling, ..whole_page() };
+            let own = stroke(4.0);
+            let svg = export(&page_below(filled(text, 200.0), vec![AppearanceItem::Stroke(own.clone())], 1), &opts);
+            assert!(!svg.contains("<path"), "{name}: {svg}");
+            let back = import(&svg).unwrap();
+            assert_under(&only_type(&back).0, &own, &name);
+            assert_eq!(element(&export(&back, &opts)), element(&svg), "{name}");
+        }
+    }
+}
+
+/// An own stroke that text can't show under its characters as the canvas does stays on the glyph
+/// outlines, beside the filled text.
+#[test]
+fn an_own_stroke_that_text_cannot_show_under_its_fill_stays_on_outlines() {
+    let line = |s: StrokeLayer| vec![AppearanceItem::Stroke(s)];
+    let write = |t: TextObject, items: Vec<AppearanceItem>, below: usize, profile: Profile| {
+        let d = page_below(t, items, below);
+        let svg = export(&d, &ExportOptions { profile, ..whole_page() });
+        (svg, d)
+    };
+    // Items that paint nothing don't count, above the characters either.
+    let hidden = FillLayer { visible: false, ..fill(1.0) };
+    let items = vec![AppearanceItem::Stroke(stroke(4.0)), AppearanceItem::Fill(hidden), AppearanceItem::Stroke(stroke(0.0))];
+    let (svg, _) = write(filled("HI", 200.0), items, 1, Profile::Svg11);
+    assert!(text_tag(&svg).contains(" paint-order=\"stroke\"") && !svg.contains("<path"), "{svg}");
+
+    let gradient = || {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+    };
+    let blurred = Effect { id: "blur.gaussian".into(), params: serde_json::json!({ "radius": 2 }), visible: true };
+    let dash = Some(Dash { pattern: vec![4.0, 2.0], ..Default::default() });
+    let profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)] });
+    let with = |change: &dyn Fn(&mut CharStyle)| {
+        let mut t = filled("HI", 200.0);
+        change(&mut t.runs[0].style);
+        t
+    };
+    let plain = || filled("HI", 200.0);
+    let mut close_lines = filled("HI\nHI", 200.0);
+    close_lines.runs[0].style.leading = Some(30.0);
+    for (name, t, items, below) in [
+        ("overlapping glyphs", filled("HH", -300.0), line(stroke(4.0)), 1),
+        ("a stroke that reaches the next glyph", plain(), line(stroke(60.0)), 1),
+        ("lines that meet", close_lines, line(stroke(4.0)), 1),
+        ("over the characters", plain(), line(stroke(4.0)), 0),
+        ("with a fill below", plain(), vec![AppearanceItem::Fill(fill(1.0)), AppearanceItem::Stroke(stroke(4.0))], 2),
+        ("with a fill above", plain(), vec![AppearanceItem::Stroke(stroke(4.0)), AppearanceItem::Fill(fill(0.5))], 1),
+        ("see-through", plain(), line(StrokeLayer { opacity: 0.5, ..stroke(4.0) }), 1),
+        ("a gradient", plain(), line(StrokeLayer { paint: gradient(), ..stroke(4.0) }), 1),
+        ("a blend mode", plain(), line(StrokeLayer { blend: BlendMode::Multiply, ..stroke(4.0) }), 1),
+        ("an effect", plain(), line(StrokeLayer { effects: vec![blurred], ..stroke(4.0) }), 1),
+        ("dashed", plain(), line(StrokeLayer { dash, ..stroke(4.0) }), 1),
+        ("outside", plain(), line(StrokeLayer { align: StrokeAlign::Outside, ..stroke(4.0) }), 1),
+        ("a width profile", plain(), line(StrokeLayer { profile, ..stroke(4.0) }), 1),
+        ("characters with a gradient", with(&|st| st.fill = gradient()), line(stroke(4.0)), 1),
+        ("characters with a stroke", with(&|st| (st.stroke, st.stroke_width) = (red(), 1.0)), line(stroke(4.0)), 1),
+        ("turned characters", with(&|st| st.rotation = 10.0), line(stroke(4.0)), 1),
+        ("underlined", with(&|st| st.underline = true), line(stroke(4.0)), 1),
+    ] {
+        let (svg, _) = write(t, items, below, Profile::Svg11);
+        assert!(!svg.contains("paint-order") && svg.contains("<path"), "{name}: {svg}");
+        assert!(!text_tag(&svg).contains(" fill=\"none\""), "{name}: {svg}");
+    }
+    // Overlapping glyphs keep their fills whole over the stroke.
+    let (svg, d) = write(filled("HH", -300.0), line(stroke(4.0)), 1, Profile::Svg11);
+    opens_alike(&svg, &d);
+    let (svg, _) = write(plain(), line(stroke(4.0)), 1, Profile::Tiny12);
+    assert!(!svg.contains("paint-order") && svg.contains("<path"), "{svg}");
 }

@@ -1,18 +1,20 @@
 //! Type whose characters have no paint, painted by the object's own fill and stroke, as type whose
-//! characters have that paint, where SVG text draws the same picture.
+//! characters have that paint, where SVG text draws the same picture. So is filled type over a
+//! stroke of the object's own.
 
 use super::{
     Affine, AppearanceItem, BlendMode, CharStyle, FontDb, FontFace, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale,
 };
 use crate::css::FaceNames;
 use crate::export::nodes::is_similarity;
-use vectorcraft_doc::{CharAlign, ParaStyle, StrokeLayer};
+use vectorcraft_doc::{CharAlign, ParaStyle, StrokeLayer, TextRun};
 use vectorcraft_effects::{glyphs_overlap, stroke};
 use vectorcraft_text::{FontMatch, TextLayout};
 
 /// Type painted by its object's own fill and stroke, ready to be written as text.
 pub(super) struct OwnPaint {
-    /// The type, its characters painted with the object's fill and stroke at full opacity.
+    /// The type, its characters painted with the object's fill and stroke at full opacity. Filled
+    /// characters keep their fill.
     pub(super) text: TextObject,
     /// The opacity of that fill or stroke, for the element that holds the characters.
     pub(super) opacity: f32,
@@ -32,6 +34,9 @@ pub(super) struct OwnPaint {
 /// effects, the characters have no paint, inline graphic or color glyph of their own, and a reader
 /// sets them as the layout does ([`reads_alike`], [`shaped_alike`]).
 ///
+/// Characters with solid fills and no stroke keep their fills over one opaque stroke of the object
+/// below its contents. The import reads that stroke back as the object's own.
+///
 /// A fill or stroke alone can be see-through. Its opacity goes on the element
 /// (<https://www.w3.org/TR/SVG2/render.html#ObjectAndGroupOpacityProperties>), which composites
 /// overlapping glyphs as one shape, as the object's own paint does. With `fill-opacity` they would
@@ -39,22 +44,26 @@ pub(super) struct OwnPaint {
 /// (<https://www.w3.org/TR/SVG2/text.html#TextRenderingOrder>).
 ///
 /// A stroke is one that SVG text draws ([`written_width`]). A fill and a stroke together are opaque
-/// and leave every glyph clear of the others, since the text may be painted in parts, each one's
-/// fill over the stroke of the one before.
+/// and leave every glyph clear of the others, since the text may be painted in parts, the fill or
+/// stroke of each one over the one before.
 pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Affine, fewer: bool) -> Option<OwnPaint> {
-    let unpainted = t.runs.iter().all(|r| r.style.fill.is_none() && !r.style.has_stroke() && r.inline.is_none());
-    if !unpainted || lay.glyphs.is_empty() || lay.glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some()) {
+    let mut items = n.appearance.items.iter().filter(|i| shows(i));
+    let (first, second) = (items.next()?, items.next());
+    if items.next().is_some() || !plain(first) || second.is_some_and(|i| !plain(i)) {
+        return None;
+    }
+    let taken = |r: &TextRun| matches!(r.style.fill, Paint::None | Paint::Solid { .. }) && !r.style.has_stroke() && r.inline.is_none();
+    if !t.runs.iter().all(taken) || lay.glyphs.is_empty() || lay.glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some()) {
         return None;
     }
     if !reads_alike(t, lay, fewer) || !shaped_alike(t, lay) {
         return None;
     }
-    let mut shown = n.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none() && !weightless(i));
-    let (first, second) = (shown.next()?, shown.next());
-    if shown.next().is_some() || !plain(first) || second.is_some_and(|i| !plain(i)) {
-        return None;
-    }
+    let painted = t.runs.iter().any(|r| !r.style.fill.is_none());
+    let (_, above) = n.appearance.split_contents();
     let (fill, st, stroke_first) = match (first, second) {
+        (AppearanceItem::Stroke(s), None) if painted && s.opacity >= 1.0 && !above.iter().any(shows) => (None, Some(s), true),
+        _ if painted => return None,
         (AppearanceItem::Fill(f), None) => (Some(f), None, false),
         (AppearanceItem::Stroke(s), None) => (None, Some(s), false),
         (AppearanceItem::Fill(f), Some(AppearanceItem::Stroke(s))) => (Some(f), Some(s), false),
@@ -74,7 +83,7 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
     }
     if let Some(s) = st {
         let width = written_width(s, lay, to_user)?;
-        if fill.is_some() && glyphs_overlap(lay, s, width) {
+        if (painted || fill.is_some()) && glyphs_overlap(lay, s, width) {
             return None;
         }
         let drawn = StrokeLayer { width, ..s.clone() };
@@ -187,9 +196,10 @@ pub(super) fn named_fonts_draw(t: &TextObject, lay: &TextLayout) -> bool {
     drawn.all(|g| faces.get(g.run).copied().flatten() == Some(g.font_id))
 }
 
-/// Whether `item` is a stroke without a weight, which paints nothing.
-fn weightless(item: &AppearanceItem) -> bool {
-    matches!(item, AppearanceItem::Stroke(s) if s.width.is_nan() || s.width <= 0.0)
+/// Whether `item` paints something: it is visible and has a paint, and a stroke has a weight.
+fn shows(item: &AppearanceItem) -> bool {
+    let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width.is_nan() || s.width <= 0.0);
+    item.visible() && !item.paint().is_none() && !weightless
 }
 
 /// Whether `item` is a solid paint in Normal mode without effects, its opacity from 0 to 1.
