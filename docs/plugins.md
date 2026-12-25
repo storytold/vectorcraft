@@ -1772,7 +1772,10 @@ For an **object filter**, the output is the new state of the input objects:
   Glass `textureImage` as Glass stores it (base64 of a PNG: a plug-in can't have the host read a file). A tool can
   then set up objects for a live effect in one step. The symbols a 3D effect's `graphics` and `mapArt` name must be in
   the document, unless a 3D effect of an object the plug-in can be given already names them, or generated art that maps
-  a symbol is drawn again (the symbol may be renamed since); the new document an importer makes has none. Checking the
+  a symbol is drawn again (the symbol may be renamed since); the new document an importer makes has none. A name in the
+  output means the document's symbol of that name once the filter's calls have run. When it has none because a call
+  renamed the symbol, the name the filter was given stands for the renamed symbol, unless a call also redefined the
+  symbol's art: the output then has to give the new name. Checking the
   symbol art that the visible 3D effects of one output map may take as much work as cutting 64,000,000 points at the
   objects' faces, reading or outlining an anchor of the art counting as 16. One effect alone has only the limits
   `effect.apply` has.

@@ -179,6 +179,11 @@ fn without_doc_write_a_call_that_edits_is_refused() {
 /// Installs filter `id` that may read and change the document and call `allowlist`, whose `vc_run`
 /// makes `calls` (command id and arguments) in order, dropping their codes, then returns nothing.
 fn install_calls(s: &mut Session, id: &str, allowlist: &str, calls: &[(&str, &str)]) {
+    install_calls_returning(s, id, allowlist, calls, EMPTY);
+}
+
+/// [`install_calls`], whose `vc_run` returns `output` after its calls.
+fn install_calls_returning(s: &mut Session, id: &str, allowlist: &str, calls: &[(&str, &str)], output: &str) {
     let mut imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))"#.to_string();
     let mut first = String::new();
     for (i, (cmd, args)) in calls.iter().enumerate() {
@@ -189,10 +194,40 @@ fn install_calls(s: &mut Session, id: &str, allowlist: &str, calls: &[(&str, &st
     let manifest = format!(
         r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write","commands"],"commandAllowlist":{allowlist}}}"#
     );
-    let wasm = wat::parse_str(tpl::with_imports(&manifest, &imports, &first, EMPTY)).unwrap();
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, &imports, &first, output)).unwrap();
     let data = vectorcraft_format::base64_encode(&wasm);
     let grant = json!(["doc.read", "doc.write", "commands"]);
     run(s, "plugin.install", json!({"dataBase64": data, "grant": grant, "replace": true}));
+}
+
+/// A filter that renames a symbol with a call may still return the name it was given: its 3D effect
+/// maps the renamed symbol. A name it was not given is refused, and the rename is undone.
+#[test]
+fn a_filter_that_renames_a_symbol_may_return_the_name_it_was_given() {
+    let mut s = document();
+    let mark = run(&mut s, "shape.rectangle", json!({"x": 200, "y": 10, "width": 10, "height": 10}));
+    run(&mut s, "threeD.addGraphic", json!({"name": "Mark", "ids": [mark["id"]]}));
+    let solid = run(&mut s, "shape.rectangle", json!({"x": 250, "y": 10, "width": 50, "height": 50}))["id"].as_u64().unwrap();
+    let params = json!({"depth": 10, "graphics": [{"symbol": "Mark"}]});
+    run(&mut s, "effect.apply", json!({"ids": [solid], "effect": "threeD.extrude", "item": null, "params": params}));
+    let before = s.doc().unwrap().doc.clone();
+    let run_naming = |s: &mut Session, name: &str| {
+        let effect = json!({"id": "threeD.extrude", "params": {"depth": 20, "graphics": [{"symbol": name}]}});
+        let output = json!({"objects": [{"id": solid, "effects": [effect]}]}).to_string();
+        let rename = ("symbol.options", r#"{"name":"Mark","newName":"Logo"}"#);
+        install_calls_returning(s, "test.call.renames", r#"["symbol.options"]"#, &[rename], &output);
+        s.execute("plugin.run", &json!({"id": "test.call.renames", "ids": [solid]})).map_err(|e| e.to_string())
+    };
+    let e = run_naming(&mut s, "Gone").unwrap_err();
+    assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Gone`"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    run_naming(&mut s, "Mark").unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let has = |name: &str| doc.symbols.iter().any(|x| x.name == name);
+    assert_eq!((has("Logo"), has("Mark")), (true, false));
+    let effect = &doc.node(vectorcraft_doc::NodeId(solid)).unwrap().appearance.effects[0];
+    assert_eq!((effect.params["depth"].as_f64(), &effect.params["graphics"][0]["symbol"]), (Some(20.0), &json!("Logo")));
+    run(&mut s, "plugin.remove", json!({"id": "test.call.renames"}));
 }
 
 /// Arguments that carry a file or folder key at any depth, such as an effect's
