@@ -2041,6 +2041,26 @@ fn stored_brush_art_owner_names_a_repeated_name_as_listed() {
     assert_eq!(names, ["Dots", "Dots 2"]);
 }
 
+/// `is_bristle` and `is_listed` answer as `find` does: a repeated name goes by its first brush, the numbered name by
+/// the later one, and a name the library does not have is no Bristle brush.
+#[test]
+fn is_bristle_goes_by_the_brush_the_name_finds() {
+    let bristle = |name: &str| Brush { name: name.into(), kind: BrushKind::Bristle(Bristle::default()) };
+    let dots = |name: &str| Brush { name: name.into(), ..scatter_brush(0.0) };
+    let mut d = Document::new(100.0, 100.0);
+    assert!(is_bristle(&d, "Bristle Round"), "the default library");
+    assert!(!is_bristle(&d, "Charcoal"));
+    d.unknown.insert(DOC_KEY.into(), json!([dots("Mop"), bristle("Mop"), bristle("Hair"), dots("Hair"), dots("Hair Dots")]));
+    for (name, expected) in
+        [("Mop", false), ("Mop 2", true), ("Hair", true), ("Hair 2", false), ("Hair Dots", false), ("Hair 3", false), ("Ha", false)]
+    {
+        assert_eq!(is_bristle(&d, name), expected, "{name}");
+        let found = find(&d, name);
+        assert_eq!(is_listed(&d, name), found.is_some(), "{name}: listed");
+        assert_eq!(found.is_some_and(|b| matches!(b.kind, BrushKind::Bristle(_))), expected, "{name}: find");
+    }
+}
+
 /// Storing a library whose brush art holds an image gives that art ids of its own, so mounting it
 /// later gives the same ids whatever the document allocated in between; art without images keeps
 /// the ids it was stored with.

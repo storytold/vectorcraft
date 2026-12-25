@@ -246,6 +246,23 @@ fn only_the_pictures_of_a_doc_that_show_are_placed() {
     );
 }
 
+#[test]
+fn a_picture_of_a_doc_in_a_footnote_is_placed_in_the_note() {
+    let picture = Stored::of(png_blip(&png(20, 10, RED)));
+    let doc = Word97 {
+        ccp_text: Some(3),
+        stories: [5, 0, 0, 0, 0, 0],
+        note_refs: [vec![(1, 1)], vec![]],
+        note_cps: [vec![0, 4, 5], vec![]],
+        ..letter("a\u{2}\r\u{2} \u{1}\r\r", &[picture])
+    };
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &doc);
+    assert_eq!(t.plain_text(), format!("a1\n1 {ART}"));
+    assert_eq!(shown(&t), ["Picture"]);
+    assert_eq!(warnings, ["the Word document's footnotes were placed after its text, numbered from 1"]);
+}
+
 /// A picture alone in a table cell is separated from the cell before it, and one that ends a
 /// paragraph stays in it.
 #[test]
