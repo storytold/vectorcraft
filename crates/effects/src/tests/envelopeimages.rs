@@ -283,20 +283,27 @@ fn without_distort_appearance_the_effect_stays_on_the_bent_object() {
     }
 }
 
-/// The canvas, Expand and the exporters bend the same art.
+/// The canvas and Expand bend the same art, and so does a baked export of an envelope whose contents
+/// keep their box when the effect is baked.
 #[test]
-fn the_canvas_expand_and_exports_give_the_same_art() {
-    for (object, n) in objects() {
-        let envelope = enveloped(with_effects(n, &[halved()]), squeeze(), bending());
-        let mut doc = Document::new(400.0, 400.0);
-        let layer = doc.layers[0].id;
-        doc.insert(Some(layer), 0, envelope.clone()).unwrap();
-        let canvas = shown(&expand_live_deep_for_drawing(Some(&doc), &envelope)).unwrap();
-        let expanded = shown(&expanded_live_group(Some(&doc), &envelope)).unwrap();
-        assert!(apart(expanded, canvas) < 1e-6, "{object}: {expanded:?} and {canvas:?}");
-        let baked = bake_document(&doc).unwrap();
-        let exported = shown(&expand_live_deep(Some(&baked), &baked.layers[0])).unwrap();
-        assert!(apart(exported, canvas) < 0.5, "{object}: {exported:?} and {canvas:?}");
+fn the_canvas_expand_and_a_baked_export_give_the_same_art() {
+    let second = |art: &Node| shown(&art.children().unwrap()[1]).unwrap();
+    for (what, kind) in kinds() {
+        for (object, n) in objects() {
+            // The square gives the envelope the same contents box before and after the bake.
+            let square = Node { id: NodeId(105), ..path() };
+            let mut envelope = enveloped(square, kind.clone(), bending());
+            envelope.children_mut().unwrap().push(Arc::new(with_effects(n, &[halved()])));
+            let mut doc = Document::new(400.0, 400.0);
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, envelope.clone()).unwrap();
+            let canvas = second(&expand_live_deep_for_drawing(Some(&doc), &envelope));
+            let expanded = second(&expanded_live_group(Some(&doc), &envelope));
+            assert!(apart(expanded, canvas) < 1e-6, "{object}, {what}: {expanded:?} and {canvas:?}");
+            let baked = bake_document(&doc).unwrap();
+            let exported = second(&expand_live_deep(Some(&baked), &baked.layers[0].children().unwrap()[0]));
+            assert!(apart(exported, canvas) < 0.5, "{object}, {what}: {exported:?} and {canvas:?}");
+        }
     }
 }
 
