@@ -1023,6 +1023,7 @@ fn screen_dialog(kind: Option<&str>) -> bool {
                 | "gifOptions"
                 | "png8Options"
                 | "webpOptions"
+                | "jxlOptions"
                 | super::slices::OPTIONS
                 | super::navigator_panel_options::KEY
                 | super::layer_options::KEY

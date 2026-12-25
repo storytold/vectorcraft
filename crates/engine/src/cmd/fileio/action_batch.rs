@@ -1854,6 +1854,7 @@ fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Documen
                     | "png"
                     | "jpg"
                     | "webp"
+                    | "jxl"
                     | "gif"
                     | "png8"
                     | "tiff"

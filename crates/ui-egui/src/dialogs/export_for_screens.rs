@@ -24,7 +24,7 @@
 //! `pdfs` (single|multiple),
 //! `prefix`, `name` (filename pattern), `counterStart` (the counter's first value, a whole number from 0 to
 //! 999999; Start at in the extended options), `preset` (""|mobile|density: where the rows came from), `formats` (rows of
-//! `document.exportForScreens`, `scale` as text), `settings` ({png|png8|jpg|webp|gif|tiff|svg|pdf:
+//! `document.exportForScreens`, `scale` as text), `settings` ({png|png8|jpg|webp|jxl|gif|tiff|svg|pdf:
 //! {…}}), `view` (grid|list), `exportPreset` (the format preset applied last, "" for none);
 //! `__settings` names the format whose Format Settings show ("" when closed), `__savePreset` is the
 //! name being typed to save a preset (absent when not saving).

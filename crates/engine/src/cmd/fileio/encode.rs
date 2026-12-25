@@ -317,7 +317,7 @@ struct RasterOptions {
 }
 
 /// `ppi` with its scale kept within 0.01–64 pixels per point.
-fn clamped_ppi(ppi: f64) -> f64 {
+pub(super) fn clamped_ppi(ppi: f64) -> f64 {
     (ppi / 72.0).clamp(0.01, 64.0) * 72.0
 }
 
@@ -1551,6 +1551,20 @@ pub(super) const HELD_BYTES: &str = "_heldBytes";
 /// Most pixels a side of a WebP image can have (its sizes are stored in 14 bits).
 const WEBP_SIDE: f64 = 16383.0;
 
+/// Fewest pixels a side the JPEG XL encoder writes.
+const JXL_MIN_SIDE: u32 = 2;
+
+/// Refuse a JPEG XL export of `width` × `height` pixels its encoder can't write.
+pub(super) fn check_jxl_size(f: &Format, width: u32, height: u32) -> Result<()> {
+    if f.id == "jxl" && width.min(height) < JXL_MIN_SIDE {
+        return Err(bad(
+            C,
+            format!("{width} × {height} pixels is too small for {} (at least {JXL_MIN_SIDE} pixels a side): raise the scale or the size", f.label),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a raster export its format can't store (instead of writing an empty file). The
 /// renderer's own size limits are [`RasterExportOptions::pixel_size`]'s.
 fn check_format_size(f: &Format, w: f64, h: f64) -> Result<()> {
@@ -1827,7 +1841,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let (bytes, notes) = super::pdf::encode(C, doc, p)?;
             return Ok(Encoded::one_with_notes(bytes, notes));
         }
-        "png" | "jpg" | "webp" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd" => {
+        "png" | "jpg" | "webp" | "jxl" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd" => {
             let o: RasterOptions = options(f, p)?;
             // New Document → Background Contents: White makes the export opaque, unless `background`
             // says otherwise (JPEG has no alpha: white either way).
@@ -1837,6 +1851,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let format = match f.id {
                 "png" => RasterFormat::Png,
                 "jpg" => RasterFormat::Jpeg,
+                "jxl" => RasterFormat::Jxl,
                 "gif" => RasterFormat::Gif,
                 "png8" => RasterFormat::Png8,
                 "tiff" => RasterFormat::Tiff,
@@ -1901,6 +1916,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 let scale = settings.scale();
                 check_format_size(f, region.width() * scale, region.height() * scale)?;
                 let (width, height) = settings.pixel_size(region, format, held).map_err(|e| bad(C, e))?;
+                check_jxl_size(f, width, height)?;
                 // Only grayscale TIFFs are checked against `held`: a byte a pixel.
                 held = held.saturating_add(u64::from(width) * u64::from(height));
                 images.push((b, region, requested_scale, settings.ppi, (width, height)));

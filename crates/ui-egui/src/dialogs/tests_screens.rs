@@ -361,6 +361,7 @@ fn the_dialogs_own_rows_and_settings_get_no_unused_option_notes() {
         json!({"format": "jpg", "quality": 100}),
         json!({"format": "webp"}),
         json!({"format": "gif"}),
+        json!({"format": "jxl"}),
         json!({"format": "tiff"}),
         json!({"format": "svg"}),
         json!({"format": "pdf"}),
