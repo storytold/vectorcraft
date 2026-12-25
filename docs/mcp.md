@@ -12749,7 +12749,9 @@ expansion limit".
 When a geometry effect that shows in art the command flattens can't be applied in full, for the reasons listed under
 Expand Appearance, the command fails without changes: "Flatten Transparency: a geometry effect could not be applied in
 full". This covers a live-effect plug-in that is missing, fails or is off in Safe Mode, and effects in the symbols,
-pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. `textToOutlines` also
+pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. Transparent art that
+a clipping path hides entirely counts too, since the effect could have drawn it inside the path. A clipping path in that
+art does not count when it paints nothing and everything it clips is hidden or at 0% opacity. `textToOutlines` also
 fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
 for one on a path whose strokes it outlines. An object that the command leaves as it is keeps its effects. Exports that flatten transparency draw the art as the canvas does, without the effect.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art

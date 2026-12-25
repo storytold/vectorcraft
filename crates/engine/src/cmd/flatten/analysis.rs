@@ -516,9 +516,10 @@ impl Scratch {
         self.depth += 1;
         // A clipping path takes from the budget of the group or layer it clips.
         let apart = self.set_apart(self.apart || (!self.clipping && self.cannot_show(n, output)));
-        // An effect that can't be applied in full does not count in art at 0% opacity whose shape
-        // nothing uses.
-        let plain = if effects::requires_whole_effects() && !self.clipping && !self.in_shapes && self.transparent(n) {
+        // An effect that can't be applied in full does not count in art that shows nothing and whose
+        // shape nothing uses.
+        let unused = || !self.clipping && !self.in_shapes && (self.ancestor_opacity <= 0.0 || !may_draw(n, self.parent_knockout));
+        let plain = if effects::requires_whole_effects() && unused() {
             effects::measuring_effects(|| self.plain_inner(n, output))
         } else {
             self.plain_inner(n, output)
@@ -1214,7 +1215,11 @@ impl Scratch {
                     }
                     let apart = self.set_apart(self.apart || (clips_nothing && i == 0));
                     let child = if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-                        // The clipping path stays intact.
+                        // The clipping path stays intact. The region that its effects leave is only
+                        // looked at to find one that can't be applied in full.
+                        if effects::requires_whole_effects() && effects::needs_bake(c) {
+                            effects::clip_outline(c);
+                        }
                         (**c).clone()
                     } else if clips && i == 0 && !c.visible && vectorcraft_doc::live::subtree_has_live(c) {
                         // A hidden clipping path supplies only the geometry it clips by. Unused, it is an
@@ -2118,12 +2123,45 @@ fn clear_nonpainting_row_effects(n: &mut Node) {
     }
 }
 
+/// Whether `n` uses the shapes of members that do not show: a compound shape does, and a Shaper Group
+/// holds its original shapes at 0% opacity.
+fn uses_hidden_members(n: &Node) -> bool {
+    n.is_compound_shape() || n.extras().shaper.is_some()
+}
+
+/// [`can_show`], where a compound shape or Shaper Group ([`uses_hidden_members`]) goes by its own
+/// visibility and opacity.
+fn may_draw(n: &Node, parent_knockout: bool) -> bool {
+    if uses_hidden_members(n) { n.visible && (n.opacity > 0.0 || parent_knockout) } else { can_show(n, parent_knockout) }
+}
+
+/// Clear the effects of `n`, of its fills and strokes, and of the art in it and in its opacity masks.
+fn clear_all_effects(n: &mut Node) {
+    n.appearance.effects.clear();
+    n.appearance.items.iter_mut().for_each(|row| row.effects_mut().clear());
+    n.children_mut().into_iter().flatten().for_each(|c| clear_all_effects(Arc::make_mut(c)));
+    if n.extras().mask.is_some()
+        && let Some(mask) = n.extras_mut().mask.as_mut()
+    {
+        clear_all_effects(Arc::make_mut(&mut mask.art));
+    }
+}
+
 /// Take the art out of `n` that cannot draw, with its effects: the objects in it that are hidden or at 0%
-/// opacity, but for clipping paths and the members of compound shapes and live objects, and the effects
-/// of rows that do not paint. An object or row at 0% opacity stays as it is in a knockout group, where it
-/// removes the art below it, and in an object that draws with its shape ([`draws_member_shapes`]).
-/// `keep_clear` tells whether `n` is in one of those.
+/// opacity, the groups and layers that show nothing, a clipping path that paints nothing included, and the
+/// effects of rows that do not paint. The clipping path of a group that shows something stays, and so do
+/// the members of compound shapes and live objects. An object or row at 0% opacity stays as it is in a
+/// knockout group, where it removes the art below it, and in an object that draws with its shape
+/// ([`draws_member_shapes`]). `keep_clear` tells whether `n` is in one of those. When `n` itself or the
+/// art of an opacity mask cannot draw, it stays without its effects.
 pub(super) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
+    fn visit_root(n: &mut Node, keep_clear: bool) {
+        if keep_clear || may_draw(n, false) {
+            visit(n, keep_clear, keep_clear);
+        } else {
+            clear_all_effects(n);
+        }
+    }
     fn visit(n: &mut Node, knockout: bool, in_shapes: bool) {
         if !knockout && !in_shapes {
             for row in n.appearance.items.iter_mut().filter(|row| row.opacity() <= 0.0) {
@@ -2133,12 +2171,14 @@ pub(super) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
         if n.extras().mask.is_some()
             && let Some(mask) = n.extras_mut().mask.as_mut().filter(|mask| !mask.disabled)
         {
-            visit(Arc::make_mut(&mut mask.art), false, false);
+            // A mask draws its root object also when that is hidden.
+            let art = Arc::make_mut(&mut mask.art);
+            let visible = std::mem::replace(&mut art.visible, true);
+            visit_root(art, false);
+            art.visible = visible;
         }
-        // A compound shape and a live object can use the shapes of members that do not show, and a
-        // Shaper Group holds its original shapes at 0% opacity.
-        let uses_members = n.is_compound_shape() || n.extras().shaper.is_some();
-        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || uses_members {
+        // A live object can use the shapes of members that do not show too.
+        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || uses_hidden_members(n) {
             return;
         }
         let (knockout, in_shapes, clips) = (n.knocks_out(knockout), in_shapes || draws_member_shapes(n), n.clips());
@@ -2149,14 +2189,14 @@ pub(super) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
             if std::mem::take(&mut first) {
                 return true;
             }
-            let shows = c.visible && (c.opacity > 0.0 || knockout || in_shapes);
+            let shows = if in_shapes { c.visible } else { may_draw(c, knockout) };
             if shows {
                 visit(Arc::make_mut(c), knockout, in_shapes);
             }
             shows
         });
     }
-    visit(n, keep_clear, keep_clear);
+    visit_root(n, keep_clear);
     clear_nonpainting_row_effects(n);
 }
 
@@ -2901,10 +2941,27 @@ mod tests {
         for shaper in [false, true] {
             let mut sources = Node::group(NodeId(2), vec![]);
             sources.opacity = 0.0;
-            let mut n = Node::group(NodeId(1), vec![Arc::new(sources), Arc::new(Node::group(NodeId(3), vec![]))]);
+            let shown = Node::path(NodeId(3), PathData::default(), Appearance::default());
+            let mut n = Node::group(NodeId(1), vec![Arc::new(sources), Arc::new(shown)]);
             n.extras_mut().shaper = shaper.then(Default::default);
             drop_hidden_art(&mut n, false);
             assert_eq!(n.children().unwrap().len(), if shaper { 2 } else { 1 }, "shaper: {shaper}");
+        }
+    }
+
+    /// The art of an opacity mask keeps its effects when its root object is hidden, which the mask still
+    /// draws, and loses them at 0% opacity.
+    #[test]
+    fn mask_art_loses_its_effects_only_when_the_mask_does_not_draw_it() {
+        for (visible, opacity, kept) in [(true, 1.0, 1), (false, 1.0, 1), (true, 0.0, 0), (false, 0.0, 0)] {
+            let mut art = Node::path(NodeId(2), PathData::default(), Appearance::default());
+            (art.visible, art.opacity) = (visible, opacity);
+            art.appearance.effects = vec![Effect { id: "distort.roughen".into(), params: serde_json::json!({}), visible: true }];
+            let mut n = Node::path(NodeId(1), PathData::default(), Appearance::default());
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            drop_hidden_art(&mut n, false);
+            let art = &n.extras().mask.as_ref().unwrap().art;
+            assert_eq!((art.visible, art.opacity, art.appearance.effects.len()), (visible, opacity, kept));
         }
     }
 

@@ -409,12 +409,9 @@ fn plan_keeping(
         }
     }
     let mut clips = HashMap::new();
-    for (i, error) in outline_errors.iter_mut().enumerate() {
-        if o.whole_effects
-            && error.is_none()
-            && !shows_nothing(src, roots[i], &plain[i])
-            && (incomplete.get(i) == Some(&true) || clip_incomplete(src, roots[i], &mut clips))
-        {
+    for (i, (error, incomplete)) in outline_errors.iter_mut().zip(&mut incomplete).enumerate() {
+        *incomplete = o.whole_effects && !shows_nothing(src, roots[i], &plain[i]) && (*incomplete || clip_incomplete(src, roots[i], &mut clips));
+        if *incomplete && error.is_none() {
             *error = Some(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }
     }
@@ -591,6 +588,10 @@ fn plan_keeping(
             let (hidden, left): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| hides(i));
             if let Some(error) = left.iter().copied().filter(|&i| see_through[i]).find_map(|i| outline_errors[i].take()) {
                 return Err(error);
+            }
+            // The effect could have drawn the art, or the clipping path, where it shows.
+            if hidden.iter().any(|&i| incomplete[i]) {
+                return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
             }
             if !hidden.is_empty() {
                 let outlines = outlines(&hidden);
