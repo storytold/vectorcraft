@@ -501,8 +501,8 @@ impl<'a> Separator<'a> {
                 AppearanceItem::Stroke(l) => l.blend == BlendMode::Normal,
             };
             if normal && inkless(it.overprint(), it.paint()) {
-                // A gradient that shows on no plate isn't counted on this one either.
-                if matches!(it.paint(), Paint::Gradient(g) if !vectorcraft_doc::coverage::gradient_has_positive_opacity(g)) {
+                // In a pattern, a gradient that shows on no plate isn't counted on this one either.
+                if tile && matches!(it.paint(), Paint::Gradient(g) if !vectorcraft_doc::coverage::gradient_has_positive_opacity(g)) {
                     *it.overprint_mut() = false;
                 }
                 *it.paint_mut() = Paint::None;
@@ -1669,7 +1669,8 @@ mod mask_tests {
     }
 
     /// An overprinting gradient whose stops are all at 0% opacity shows on no plate, so each plate
-    /// takes a dense pattern's color from the row after it.
+    /// takes a dense pattern's color from the row after it. In a symbol, whose instances can give the
+    /// row a paint, it keeps its overprint.
     #[test]
     fn plates_skip_a_clear_gradient_for_the_stand_in_paint_of_a_pattern() {
         use vectorcraft_color::{Gradient, GradientPaint};
@@ -1688,8 +1689,12 @@ mod mask_tests {
             let mut d = Document::new(100.0, 100.0);
             d.color_mode = ColorMode::Cmyk;
             let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Ramp".into(), art: square(903, ramp.clone()), dynamic: true });
             d.patterns.push(PatternDef::new("Tile", vec![square(901, ramp), square(902, magenta)]));
             let separator = Separator::new(&d, &PrintSettings::default(), false);
+            let plate = separator.plate("Black");
+            let fill = plate.symbols[0].art.appearance.fill().unwrap();
+            assert!(fill.overprint && fill.paint.is_none(), "the symbol's fill at {opacity}: {fill:?}");
             let blank = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false).unwrap().paint.is_none();
             // The magenta square puts no ink on the cyan plate, and the visible gradient none on the magenta one.
             assert_eq!([blank("Cyan"), blank("Magenta")], [opacity == 0.0, opacity > 0.0], "at {opacity}");

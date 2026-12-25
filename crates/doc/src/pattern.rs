@@ -602,25 +602,32 @@ impl StandInSearch<'_> {
     /// `extent`. One without an area hides all that it clips.
     fn clips_below(path: &Node, extent: Extent) -> bool {
         let parts = path.clip_parts(None);
-        parts.is_empty() || parts.iter().any(|shapes| !shapes.iter().any(|(shape, _)| extent.fits(shape)))
+        parts.is_empty() || parts.iter().any(|shapes| !shapes.iter().any(|(shape, rule)| extent.fits(shape, *rule)))
     }
 
     /// Whether `n` has a shape for its fills and strokes to paint, at least as large as `extent`. A
-    /// point or a straight line covers no area until an effect changes it. A group paints the shapes
-    /// of its visible members, or the region it clips to. Images and symbols among them have none
-    /// unless they are `outlined`, as in a compound shape and under an effect.
+    /// point or a straight line covers no area until an effect changes it, nor do contours that cancel
+    /// out under the fill rule. A group paints the shapes of its visible members, or the region it clips
+    /// to. Images and symbols among them have none unless they are `outlined`, as in a compound shape
+    /// and under an effect.
     fn shaped(n: &Node, extent: Extent, outlined: bool) -> bool {
         let changed = any_shown(&n.appearance.effects);
         let extent = if changed { Extent::Point } else { extent };
         let outlined = outlined || changed || n.is_compound_shape();
-        let has = |p: &craft_geom::PathData| match extent {
+        let has = |p: &craft_geom::PathData, rule: FillRule| match extent {
             Extent::Point => p.subpaths.iter().any(|s| !s.anchors.is_empty()),
-            _ => extent.fits(&p.to_bezpath()),
+            _ => extent.fits(&p.to_bezpath(), rule),
         };
         match &n.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
-            NodeKind::Path { path, .. } => has(path),
-            NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(has),
+            NodeKind::Path { path, rule, .. } => has(path, *rule),
+            // The rule fills the contours of all the members together.
+            NodeKind::Compound { children, rule } if extent == Extent::Area => {
+                let mut whole = BezPath::new();
+                children.iter().filter_map(|c| c.path_data()).for_each(|p| whole.extend(p.to_bezpath()));
+                extent.fits(&whole, *rule)
+            }
+            NodeKind::Compound { children, rule } => children.iter().filter_map(|c| c.path_data()).any(|p| has(p, *rule)),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
                 children.first().is_some_and(|c| c.has_clip_shapes() && !(extent != Extent::Point && Self::boxed(c) && Self::clips_below(c, extent)))
             }
@@ -658,9 +665,11 @@ impl StandInSearch<'_> {
         // A stroke whose brush the document doesn't have is drawn plain.
         let brushed = self.brushed;
         let brushed = |s: &StrokeLayer| s.brush.is_some() && brushed(s);
+        let plate = self.plate;
         let shows = |i: &&AppearanceItem| {
             i.visible()
                 && i.opacity() > 0.0
+                && (!i.paint().is_none() || (plate && i.overprint()))
                 && drawn
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
                 && (reshaped || any_shown(i.effects()) || Self::shaped(n, Extent::needed_by(i, &brushed), false))
@@ -670,8 +679,8 @@ impl StandInSearch<'_> {
             let shown =
                 |paint: Paint, opacity: f32| Some(StandIn { paint, overprint: i.overprint(), blend: i.blend(), opacity: i.opacity() * opacity });
             match i.paint() {
-                Paint::None if self.plate && i.overprint() => return shown(Paint::None, 1.0),
-                Paint::None => {}
+                // On a plate that it puts no ink on.
+                Paint::None => return shown(Paint::None, 1.0),
                 _ if matches!(i, AppearanceItem::Stroke(s) if brushed(s)) => self.other = true,
                 p @ Paint::Solid { .. } => return shown(p.clone(), 1.0),
                 // A freeform gradient with points of its own is drawn from them, not from its stops.
@@ -765,8 +774,8 @@ impl<'a> Extent<'a> {
         }
     }
 
-    /// Whether `path` is at least this large.
-    fn fits(self, path: &BezPath) -> bool {
+    /// Whether `path`, filled by `rule`, is at least this large.
+    fn fits(self, path: &BezPath, rule: FillRule) -> bool {
         match self {
             Self::Point => !path.elements().is_empty(),
             Self::Line => has_length(path),
@@ -779,7 +788,7 @@ impl<'a> Extent<'a> {
                 let dashed = s.dash.as_ref().and_then(|d| crate::stroke_geometry::dash(path, d));
                 dashed.is_none_or(|d| !d.path.elements().is_empty() || (dots && !d.dots.is_empty()))
             }
-            Self::Area => has_area(path),
+            Self::Area => has_area(path) && crate::repeater::may_fill_area(path, rule),
         }
     }
 }
@@ -799,8 +808,8 @@ fn has_length(path: &BezPath) -> bool {
     })
 }
 
-/// Whether a fill of `path` can cover an area: whether the points of one of its contours do not all
-/// lie on one line.
+/// Whether one of the contours of `path` can enclose an area: whether its points do not all lie on one
+/// line.
 fn has_area(path: &BezPath) -> bool {
     let bends = |points: &[Point]| {
         let Some(&from) = points.first() else { return false };
@@ -5963,6 +5972,26 @@ mod tests {
             assert_eq!(stand_in(blue_fill(filled)), blue, "the fill of {filled}");
         }
         assert_eq!(stand_in(path("M0 5L10 5", &Paint::None, &blue)), blue, "a stroke");
+        // Contours that cancel out under the even-odd rule leave nothing to fill or to clip to, in one
+        // path or in the members of a compound path.
+        let twice = "M0 0H10V10H0ZM0 0H10V10H0Z";
+        for (rule, want) in [(FillRule::EvenOdd, &red), (FillRule::NonZero, &blue)] {
+            let mut whole = blue_fill(twice);
+            let NodeKind::Path { rule: own, .. } = &mut whole.kind else { panic!("a path") };
+            *own = rule;
+            let square = || Arc::new(blue_fill("M0 0H10V10H0Z"));
+            let compound = Node {
+                appearance: whole.appearance.clone(),
+                ..Node::new(NodeId(2), NodeKind::Compound { children: vec![square(), square()], rule })
+            };
+            for (name, filled) in [("a path", whole), ("a compound path", compound)] {
+                assert_eq!(&stand_in(filled.clone()), want, "the fill of {name} with the rule {rule:?}");
+                let mut frame = filled;
+                frame.appearance = Appearance::default().into();
+                let group = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(frame), square()], clip: true });
+                assert_eq!(&stand_in(group), want, "clipped by {name} with the rule {rule:?}");
+            }
+        }
         // A stroke draws a dot at a point only with a cap that reaches past it.
         for (cap, want) in [(LineCap::Butt, &red), (LineCap::Round, &blue), (LineCap::Square, &blue)] {
             let mut dot = path("M5 5L5 5M8 5L8 5", &Paint::None, &blue);
