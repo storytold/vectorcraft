@@ -834,6 +834,26 @@ fn offsets_of_separated_clipping_paint_keep_the_reference_bounds() {
     }
 }
 
+/// Traps of the separated paint of clipping type go above it, and stay outside the bounds the group's
+/// effect measures as that paint does.
+#[test]
+fn traps_of_separated_clipping_paint_keep_the_reference_bounds() {
+    let _fonts = adding_fonts();
+    let (mut s, holder) = type_clip(painted, false, None, false);
+    let text = the_type(&s.doc().unwrap().doc);
+    let params = json!({"moveV": 15.0, "scaleV": 120.0});
+    s.execute("effect.apply", &json!({"ids": [holder.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();
+    create_outlines(&mut s, text, "outlined clipping paint");
+    s.execute("select.set", &json!({"ids": [holder.0]})).unwrap();
+    s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+    let st = s.doc().unwrap();
+    let node = st.doc.node(holder).unwrap();
+    let bounds = node.clip_paint_bounds().unwrap();
+    let top = node.children().unwrap().last().unwrap();
+    assert_eq!(st.selection.objects, [top.id], "the traps are the group's topmost member");
+    assert!(bounds.excludes_node(top));
+}
+
 /// Roughen on a union mask keeps using the contour order of each text run after outlining.
 #[test]
 fn creating_outlines_of_type_in_a_roughened_union_mask_keeps_its_region() {

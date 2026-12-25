@@ -209,6 +209,8 @@
 //! - `color-presence`: a check that some pixel of a picture has a color, wherever it is
 //!   ([`color_presence`]).
 //! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
+//! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
+//!   nothing ([`unpainted_bounds`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -275,6 +277,7 @@ mod shared_state;
 mod tag_count;
 mod timed_gate;
 mod unbounded_wait;
+mod unpainted_bounds;
 mod unpainted_stroke;
 mod value_skip;
 mod written_id;
@@ -382,10 +385,11 @@ pub enum Rule {
     FillPresence,
     ColorPresence,
     UnpaintedStroke,
+    UnpaintedBounds,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 57] = [
+    pub const ALL: [Rule; 58] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -443,6 +447,7 @@ impl Rule {
         Rule::FillPresence,
         Rule::ColorPresence,
         Rule::UnpaintedStroke,
+        Rule::UnpaintedBounds,
     ];
 
     pub fn id(self) -> &'static str {
@@ -504,6 +509,7 @@ impl Rule {
             Rule::FillPresence => "fill-presence",
             Rule::ColorPresence => "color-presence",
             Rule::UnpaintedStroke => "unpainted-stroke",
+            Rule::UnpaintedBounds => "unpainted-bounds",
         }
     }
 
@@ -633,6 +639,9 @@ impl Rule {
             }
             Rule::UnpaintedStroke => {
                 "edit the entry that has the paint: `items[0]` for the fill, or find it with `items.iter_mut().find(|item| item.is_fill())`; or give the object a stroke"
+            }
+            Rule::UnpaintedBounds => {
+                "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
             }
         }
     }
@@ -3021,6 +3030,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(fill_presence::hits(&file));
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
+    hits.extend(unpainted_bounds::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

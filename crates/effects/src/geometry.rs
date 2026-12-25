@@ -6,6 +6,7 @@ use super::{
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use vectorcraft_doc::Document;
 use vectorcraft_plugins::effect::{Overlay, Paints};
 
@@ -530,7 +531,8 @@ pub(crate) fn chain(
             break;
         }
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
-        let p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
+        let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
+        distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
@@ -703,6 +705,23 @@ pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLa
         LIVE_OUTLINE_FAILED.set(Some(true));
         PathData::default()
     })
+}
+
+/// [`live_outline_region`] of a stroke that is shown enlarged by `scale` (finite and over 1), in the
+/// space of `path`. Outlining fits curves to a fixed tolerance and drops shapes thinner than a fixed
+/// width, so the stroke is outlined at the size it is shown at and the region is scaled back. The
+/// inner lobes it loses at its own size, where the canvas trims them, are trimmed, and its other
+/// lobes stay ([`stroke::EnlargedStroke`]). A stroke too complex to outline completely at the size it
+/// is shown at is outlined at its own size. When nothing of it is left there, the result is what
+/// [`live_outline_region`] gives at the size it is shown at.
+pub(crate) fn live_outline_region_enlarged(path: &PathData, rule: FillRule, st: &StrokeLayer, scale: f64) -> PathData {
+    let enlarged = stroke::EnlargedStroke::new(&path.to_bezpath(), st, scale);
+    let shown = PathData::from_bezpath(&enlarged.path);
+    let region = enlarged.outlined(|| stroke::try_outline_region(&shown, rule, &enlarged.stroke)).unwrap_or_else(|_| {
+        let own = live_outline_region(path, rule, st).transformed(Affine::scale(scale));
+        if own.is_empty() { enlarged.outlined(|| live_outline_region(&shown, rule, &enlarged.stroke)) } else { own }
+    });
+    region.transformed(Affine::scale(scale.recip()))
 }
 
 thread_local! {

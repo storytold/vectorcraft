@@ -1815,6 +1815,35 @@ fn deferred_stages_are_listed_at_their_effects_places() {
     assert_eq!(places, [(a.0, None, 1), (a.0, None, 2), (b.0, Some(0), 1), (b.0, Some(0), 2)]);
 }
 
+/// A plug-in effect listed after a group's Pathfinder effect keeps its place in the deferred list
+/// when each copy of the group's Transform effect carries the shadow listed before it.
+#[test]
+fn a_deferred_stage_after_a_pathfinder_effect_keeps_its_place_when_copies_carry_a_shadow() {
+    let mut s = session();
+    let ids = [rect(&mut s, 10.0, "#ff0000").0, rect(&mut s, 15.0, "#ff0000").0];
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let g = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    let out = json!({"objects": [{"path": square_at(110.0)}]}).to_string();
+    install_wat(&mut s, &tpl::returning(&tpl::manifest("test.engine.deferred.combined", "effect", "{}"), &out));
+    for (effect, params) in [
+        ("pathfinder.add", json!({})),
+        ("plugin.test.engine.deferred.combined", json!({})),
+        ("stylize.dropShadow", json!({})),
+        ("distort.transform", json!({"moveV": 60, "copies": 1})),
+    ] {
+        run(&mut s, "effect.apply", json!({"ids": [g], "effect": effect, "params": params, "item": null}));
+    }
+    // No run has time to give a result.
+    let step = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(3_000));
+    let fx = vectorcraft_plugins::deferred::Deferrals::with_clock(stepping_clock(&step));
+    s.doc_mut().unwrap().plugin_effects = fx.clone();
+    fx.view(|| drawn(&s));
+    let status = run(&mut s, "effect.deferredStatus", json!({}));
+    let listed = status["effects"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{status}");
+    assert_eq!((listed[0]["objectId"].as_u64(), listed[0]["effectIndex"].as_u64()), (Some(g), Some(1)), "{status}");
+}
+
 #[test]
 fn sampling_a_plate_preserves_normal_preview_deferrals() {
     let mut s = session();
@@ -7794,6 +7823,142 @@ fn actions_record_and_play_plugin_commands() {
     let none = json!({"command": "select.none", "params": {}});
     run(&mut s, "command.batch", json!({"label": "Grow Twice", "commands": [commands[0].clone(), none, commands[0].clone()]}));
     assert_eq!(objects(&s), before + 2, "both steps ran");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// The `selected` of each object a run of filter `id` is given with params `p`.
+fn picks_given(s: &Session, p: &Value) -> Vec<Value> {
+    let r = cmd::plugin::FilterRun::prepare(s, p).unwrap();
+    let v: Value = serde_json::from_slice(r.input()).unwrap();
+    v["objects"].as_array().unwrap().iter().map(|o| o["selected"].clone()).collect()
+}
+
+/// A filter is given the anchors and segments picked with Direct Selection, however its objects
+/// were chosen; handing the objects back is no edit, and the next run is given the same picks.
+#[test]
+fn a_filter_is_given_the_picked_anchors_and_segments() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    let id = "test.engine.picks";
+    install_wat(&mut s, &tpl::module(&tpl::manifest(id, "filter", "{}"), tpl::ECHO, "", 1));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    assert_eq!(picks_given(&s, &json!({"id": id})), [Value::Null, Value::Null], "selected whole");
+    run(&mut s, "select.anchors", json!({"id": a.0, "anchors": [[0, 1], [0, 2]]}));
+    run(&mut s, "select.segments", json!({"id": b.0, "segments": [[0, 3]], "mode": "add"}));
+    let picked = [json!({"anchors": [[0, 1], [0, 2]], "segments": []}), json!({"anchors": [], "segments": [[0, 3]]})];
+    assert_eq!(picks_given(&s, &json!({"id": id})), picked);
+    // Named by `ids`, as the app names them for a run it made in the background.
+    assert_eq!(picks_given(&s, &json!({"id": id, "ids": [a.0, b.0]})), picked);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    run(&mut s, "plugin.run", json!({"id": id}));
+    assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, undo), "handed back as they were");
+    assert_eq!(picks_given(&s, &json!({"id": id})), picked, "still picked");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A run made in the background no longer applies once the anchors or segments picked on its object
+/// change: it was made for other input.
+#[test]
+fn a_run_made_elsewhere_applies_only_with_the_picks_it_was_given() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, "#ff0000");
+    let id = "test.engine.picks.background";
+    install_wat(&mut s, &tpl::module(&tpl::manifest(id, "filter", "{}"), tpl::ECHO, "", 1));
+    let on = json!({"id": id, "ids": [a.0]});
+    let picked = json!({"id": a.0, "anchors": [[0, 1]]});
+    let changes = [
+        ("another anchor", "select.anchors", json!({"id": a.0, "anchors": [[0, 2]]})),
+        ("one more anchor", "select.anchors", json!({"id": a.0, "anchors": [[0, 2]], "mode": "add"})),
+        ("a segment", "select.segments", json!({"id": a.0, "segments": [[0, 0]]})),
+        ("the whole object", "select.set", json!({"ids": [a.0]})),
+        ("nothing", "select.none", json!({})),
+    ];
+    for (what, command, params) in changes {
+        run(&mut s, "select.anchors", picked.clone());
+        let made = cmd::plugin::FilterRun::prepare(&s, &on).unwrap();
+        assert!(made.current(&s), "{what}: nothing changed yet");
+        run(&mut s, command, params);
+        assert!(!made.current(&s), "{what}");
+    }
+    // One given an object selected whole.
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let made = cmd::plugin::FilterRun::prepare(&s, &on).unwrap();
+    assert!(made.current(&s));
+    run(&mut s, "select.anchors", picked);
+    assert!(!made.current(&s), "picked since");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A run that edits an object keeps what is picked on it while its path has the same anchors, and
+/// selects it whole once it has others.
+#[test]
+fn a_run_keeps_the_picks_whose_anchors_it_kept() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, "#ff0000");
+    run(&mut s, "select.anchors", json!({"id": a.0, "anchors": [[0, 1]]}));
+    let id = "test.engine.picks.kept";
+    let answer = |s: &mut Session, object: Value| {
+        install_wat(s, &tpl::returning(&tpl::manifest(id, "filter", "{}"), &json!({"objects": [object]}).to_string()));
+        run(s, "plugin.run", json!({"id": id}));
+        run(s, "plugin.remove", json!({"id": id}));
+        s.doc().unwrap().selection.anchors.get(&a).cloned()
+    };
+    assert_eq!(answer(&mut s, json!({"id": a.0, "path": square_at(70.0)})), Some([(0, 1)].into()), "moved");
+    assert_eq!(answer(&mut s, json!({"id": a.0, "path": triangle()})), None, "an anchor less");
+    assert_eq!(s.doc().unwrap().selection.objects, [a]);
+}
+
+/// Picking a compound path's member with Direct Selection selects the member alone. A filter given
+/// the compound path is given the pick with it, and leaves the member picked as it was.
+#[test]
+fn a_filter_given_a_compound_path_is_given_the_picks_on_its_members() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#ff0000"));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let compound = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    let id = "test.engine.picks.compound";
+    install_wat(&mut s, &tpl::module(&tpl::manifest(id, "filter", "{}"), tpl::ECHO, "", 1));
+    let second = node(&s, compound).children().unwrap()[1].id;
+    run(&mut s, "select.anchors", json!({"id": second.0, "anchors": [[0, 2]]}));
+    let run_on = json!({"id": id, "ids": [compound.0]});
+    assert_eq!(picks_given(&s, &run_on), [json!({"anchors": [[1, 2]], "segments": []})]);
+    // A run made before another anchor of the member was picked does not apply with it.
+    let made = cmd::plugin::FilterRun::prepare(&s, &run_on).unwrap();
+    assert!(made.current(&s));
+    run(&mut s, "select.anchors", json!({"id": second.0, "anchors": [[0, 1]]}));
+    assert!(!made.current(&s));
+    run(&mut s, "select.anchors", json!({"id": second.0, "anchors": [[0, 2]]}));
+    let before = s.doc().unwrap().selection.clone();
+    run(&mut s, "plugin.run", run_on.clone());
+    assert_eq!(s.doc().unwrap().selection, before);
+    // Selected itself, it stays selected whole.
+    run(&mut s, "select.set", json!({"ids": [compound.0]}));
+    run(&mut s, "plugin.run", run_on);
+    assert_eq!(s.doc().unwrap().selection.objects, [compound]);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// An action that picks anchors and runs a filter gives the filter the same picks when it plays.
+#[test]
+fn an_action_plays_a_filter_with_the_picks_it_was_recorded_with() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, "#ff0000");
+    let id = "test.engine.picks.actions";
+    let named = json!({"objects": [{"id": a.0, "name": "Picked"}]}).to_string();
+    let needle = r#""selected":{"anchors":[[0,2]],"segments":[]}"#;
+    install_wat(&mut s, &tpl::when_given(&tpl::manifest(id, "filter", "{}"), tpl::Given::Input, needle, &named));
+    let start = s.journal.len();
+    run(&mut s, "select.anchors", json!({"id": a.0, "anchors": [[0, 2]]}));
+    run(&mut s, "plugin.run", json!({"id": id}));
+    assert_eq!(node(&s, a).name.as_deref(), Some("Picked"));
+    let steps = s.journal_for_action(start);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.none", json!({}));
+    assert_eq!(node(&s, a).name, None);
+    for (command, params) in &steps {
+        s.replay(command, params).unwrap();
+    }
+    assert_eq!(node(&s, a).name.as_deref(), Some("Picked"), "{steps:?}");
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 

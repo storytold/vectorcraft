@@ -352,6 +352,116 @@ fn offsets_of_a_pathfinder_group_leave_out_the_looks_of_groups_in_it() {
     assert_eq!(offsets.iter().filter(|c| c.opacity < 1.0 || c.children().is_some()).count(), 0);
 }
 
+/// A Pathfinder operation draws the art of a symbol instance with the opacity and blend mode of its
+/// group and of the groups in it, and so are its offsets drawn: those of the Pathfinder group, of the
+/// art and of a group in the art.
+#[test]
+fn offsets_of_symbol_art_in_a_pathfinder_group_keep_its_opacity() {
+    let mut s = session();
+    let paths = [30.0, 35.0, 38.0, 40.0, 50.0].map(|at| square(&mut s, at, 20.0));
+    let deepest = made(&mut s, "object.group", &paths[..2]);
+    let nested = made(&mut s, "object.group", &[deepest, paths[2]]);
+    let art = made(&mut s, "object.group", &[nested, paths[3]]);
+    let outer = made(&mut s, "object.group", &[art, paths[4]]);
+    change(&mut s, deepest, |g| g.opacity = 0.5);
+    change(&mut s, nested, |g| g.opacity = 0.5);
+    change(&mut s, art, |g| {
+        (g.opacity, g.blend) = (0.5, BlendMode::Multiply);
+        g.extras_mut().instance_art = true;
+    });
+    change(&mut s, outer, |g| {
+        g.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    });
+    let looks = |s: &Session, id: NodeId| -> Vec<_> { node(s, id).children().unwrap().iter().map(|c| (c.opacity, c.blend)).collect() };
+    let multiply = |opacity: f32| (opacity, BlendMode::Multiply);
+    let of_art = [multiply(0.125), multiply(0.125), multiply(0.25), multiply(0.5)];
+
+    let new = offset(&mut s, &[outer], 2.0);
+    let mut of_outer = of_art.to_vec();
+    of_outer.push((1.0, BlendMode::Normal));
+    assert_eq!(looks(&s, new[0]), of_outer, "the Pathfinder group");
+
+    // The Pathfinder operation leaves out the look of the new group, which is not marked.
+    let new = offset(&mut s, &[art], 2.0);
+    assert_eq!(looks(&s, new[0]), of_art, "the art");
+    assert_eq!(node(&s, new[0]).opacity, 1.0, "the art's opacity applies once");
+
+    // In the art, the operation gives the look of the new group and of the art to the new paths.
+    let new = offset(&mut s, &[nested], 2.0);
+    assert_eq!(node(&s, new[0]).opacity, 0.5, "a group in the art");
+    let half = (0.5, BlendMode::Normal);
+    assert_eq!(looks(&s, new[0]), [half, half, (1.0, BlendMode::Normal)], "the paths of a group in the art");
+
+    // An art group of full opacity still counts the opacity of the groups in it.
+    change(&mut s, art, |g| (g.opacity, g.blend) = (1.0, BlendMode::Normal));
+    let new = offset(&mut s, &[outer], 2.0);
+    assert_eq!(looks(&s, new[0])[0], (0.25, BlendMode::Normal), "art of full opacity");
+}
+
+/// A Pathfinder operation in the art of a symbol instance takes the paths of a see-through group
+/// without its opacity, unless another operation takes the paths of the art. A Transform effect on
+/// the art makes the operation in it run first, on its own. The offsets of each group are drawn the
+/// same way.
+#[test]
+fn offsets_of_a_pathfinder_group_in_symbol_art_follow_the_operation_around_the_art() {
+    let opacities = |s: &Session, id: NodeId| -> Vec<f32> { node(s, id).children().unwrap().iter().map(|c| c.opacity).collect() };
+    for (around, moved) in [(true, false), (true, true), (false, false)] {
+        let mut s = session();
+        let paths = [30.0, 35.0, 38.0, 40.0, 45.0, 50.0].map(|at| square(&mut s, at, 20.0));
+        let see_through = made(&mut s, "object.group", &paths[..2]);
+        let nested = made(&mut s, "object.group", &[see_through, paths[2]]);
+        let inner = made(&mut s, "object.group", &[nested, paths[3]]);
+        let art = made(&mut s, "object.group", &[inner, paths[4]]);
+        let outer = made(&mut s, "object.group", &[art, paths[5]]);
+        change(&mut s, see_through, |g| g.opacity = 0.5);
+        change(&mut s, art, |g| g.extras_mut().instance_art = true);
+        let add = Effect { id: "pathfinder.add".into(), params: json!({}), visible: true };
+        change(&mut s, inner, |g| g.appearance.effects.push(add.clone()));
+        if moved {
+            let step = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+            change(&mut s, art, |g| g.appearance.effects.push(step));
+        }
+        let seen = if around && !moved { 0.5 } else { 1.0 };
+        let case = format!("with an operation around the art: {around}, with the art moved: {moved}");
+        if around {
+            change(&mut s, outer, |g| g.appearance.effects.push(add));
+            let new = offset(&mut s, &[outer], 2.0);
+            assert_eq!(opacities(&s, new[0]), [seen, seen, 1.0, 1.0, 1.0, 1.0], "the operation around the art, {case}");
+        }
+        let new = offset(&mut s, &[inner], 2.0);
+        assert_eq!(opacities(&s, new[0]), [seen, seen, 1.0, 1.0], "the operation in the art, {case}");
+        let new = offset(&mut s, &[nested], 2.0);
+        assert_eq!(opacities(&s, new[0]), [seen, seen, 1.0], "a group in it, {case}");
+    }
+}
+
+/// The operation around the art of a symbol instance gives the paths in the art the looks of their
+/// groups before a Transform effect on a group in the art runs, so the operation in that group takes
+/// see-through paths. The offsets are drawn the same way.
+#[test]
+fn offsets_in_a_moved_group_of_symbol_art_keep_the_looks_the_operation_around_the_art_gives() {
+    let opacities = |s: &Session, id: NodeId| -> Vec<f32> { node(s, id).children().unwrap().iter().map(|c| c.opacity).collect() };
+    let mut s = session();
+    let paths = [30.0, 35.0, 38.0, 40.0, 45.0, 50.0].map(|at| square(&mut s, at, 20.0));
+    let see_through = made(&mut s, "object.group", &paths[..2]);
+    let inner = made(&mut s, "object.group", &[see_through, paths[2]]);
+    let moved = made(&mut s, "object.group", &[inner, paths[3]]);
+    let art = made(&mut s, "object.group", &[moved, paths[4]]);
+    let outer = made(&mut s, "object.group", &[art, paths[5]]);
+    change(&mut s, see_through, |g| g.opacity = 0.5);
+    change(&mut s, art, |g| g.extras_mut().instance_art = true);
+    for (group, effect, params) in
+        [(inner, "pathfinder.add", json!({})), (moved, "distort.transform", json!({"moveH": 5})), (outer, "pathfinder.add", json!({}))]
+    {
+        change(&mut s, group, |g| g.appearance.effects.push(Effect { id: effect.into(), params, visible: true }));
+    }
+
+    let new = offset(&mut s, &[outer], 2.0);
+    assert_eq!(opacities(&s, new[0]), [0.5, 0.5, 1.0, 1.0, 1.0, 1.0], "the operation around the art");
+    let new = offset(&mut s, &[inner], 2.0);
+    assert_eq!(opacities(&s, new[0]), [0.5, 0.5, 1.0], "the operation in the moved group");
+}
+
 /// A Pathfinder operation takes the clipping path of a clip group in it as one more path, so the
 /// offsets of that clip group, selected by itself, come without a copy of it. A Trap effect only adds
 /// to what its members draw, so they keep theirs.
