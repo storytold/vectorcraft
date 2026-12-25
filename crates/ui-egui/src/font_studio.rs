@@ -2375,9 +2375,8 @@ fn window_closed(app: &mut VectorcraftApp) {
     install::window_closed(app);
 }
 
-/// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-    let ctx = ui.ctx().clone();
+/// Drops the drafts and export warnings of closed documents, and stops their kerning runs.
+fn forget_closed_documents(app: &mut VectorcraftApp) {
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, studio| {
             let open = app.session.documents().iter().any(|doc| doc.uid == *uid);
@@ -2390,6 +2389,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if !app.ui.font_export_warnings.is_empty() {
         app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
+}
+
+/// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    forget_closed_documents(app);
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
         window_closed(app);
         app.ui.font_studio_view.follow_import(false);
