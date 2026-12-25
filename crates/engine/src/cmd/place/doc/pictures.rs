@@ -42,8 +42,8 @@ const MM_SHAPEFILE: u16 = 0x66;
 const MAX_RECORDS: usize = 256;
 
 /// The types of the records read (\[MS-ODRAW\] §2.2).
-const SP_CONTAINER: u16 = 0xF004;
-const FBSE: u16 = 0xF007;
+pub(super) const SP_CONTAINER: u16 = 0xF004;
+pub(super) const FBSE: u16 = 0xF007;
 const FSP: u16 = 0xF00A;
 const FOPT: u16 = 0xF00B;
 const TERTIARY_FOPT: u16 = 0xF122;
@@ -76,7 +76,8 @@ const BLIP_PROPERTIES: [u16; 8] = [PIB, 0x010F, 0x0186, 0x01C5, 0x0545, 0x0585, 
 /// is missed (a hidden picture, or one that is cropped away), or it is a drawn shape.
 type Found = Option<Result<usize, LeftOut>>;
 
-/// The inline pictures read from a document so far.
+/// The pictures read from a document so far: the inline ones, and the floating ones that
+/// [`super::floating`] finds.
 #[derive(Default)]
 pub(super) struct Inline<'a> {
     file: Option<&'a CompoundFile<'a>>,
@@ -86,7 +87,7 @@ pub(super) struct Inline<'a> {
     found: HashMap<usize, Found>,
     files: Files,
     drawings: Drawings<'a>,
-    /// A shape without a picture was left out.
+    /// A shape that is no picture was left out.
     pub(super) shapes: bool,
 }
 
@@ -116,11 +117,27 @@ impl<'a> Inline<'a> {
         std::mem::take(&mut self.drawings.found)
     }
 
+    /// The number of the picture of the floating shape `shape` of `drawing`, whose file is `file`. None:
+    /// it is left out, which is counted.
+    pub(super) fn floating(&mut self, drawing: u8, shape: Shape<'_>, file: Option<Record<'_>>) -> Option<usize> {
+        let entry = match shape.blip {
+            Some(Blip::Store(number)) => Entry::Store(number),
+            _ => Entry::Shape(drawing, shape.id),
+        };
+        let found = self.show(&shape, file, Some(entry));
+        self.drawings.counted(found)
+    }
+
+    /// The positions of the `Data` stream and the files of floating pictures read so far.
+    fn reads(&self) -> usize {
+        self.found.len() + self.files.entries.len()
+    }
+
     fn find(&mut self, at: usize) -> Found {
         match self.found.get(&at) {
             Some(Some(Ok(_))) if self.drawings.is_full() => return Some(Err(LeftOut::Limit)),
             Some(found) => return *found,
-            None if self.found.len() >= self.drawings.limits.pictures => return Some(Err(LeftOut::Limit)),
+            None if self.reads() >= self.drawings.limits.pictures => return Some(Err(LeftOut::Limit)),
             None => {}
         }
         let found = self.picture(at);
@@ -130,33 +147,41 @@ impl<'a> Inline<'a> {
 
     /// What is at `at` of the `Data` stream, read for the first time.
     fn picture(&mut self, at: usize) -> Found {
-        let data = match self.data.get_or_insert_with(|| data(self.file, &mut self.drawings)) {
-            Ok(data) => data,
-            Err(why) => return Some(Err(*why)),
+        let data = self.data.take().unwrap_or_else(|| data(self.file, &mut self.drawings));
+        let found = match data.as_deref().map_err(|why| *why).and_then(|data| Shape::read(data, at)) {
+            Ok((shape, file)) => self.show(&shape, file, None),
+            Err(why) => Some(Err(why)),
         };
-        let shape = match Shape::read(data, at) {
-            Ok(shape) if shape.hidden => return None,
-            Ok(shape) => shape,
-            Err(why) => return Some(Err(why)),
-        };
-        if !shape.has_picture {
+        self.data = Some(data);
+        found
+    }
+
+    /// What `shape` shows, whose picture's file is `file`; `entry`: where a floating picture has it.
+    fn show(&mut self, shape: &Shape<'_>, file: Option<Record<'_>>, entry: Option<Entry>) -> Found {
+        if shape.hidden {
+            return None;
+        }
+        if shape.blip.is_none() {
             self.shapes = true;
             return None;
         }
-        let Some(blip) = shape.blip else {
+        let Some(file) = file else {
             return unless_cropped(Ok(shape.picture), if shape.linked { LeftOut::Linked } else { LeftOut::Unreadable });
         };
+        let reads = self.reads();
         // The name its notes give it.
-        let name = format!("image{}", self.found.len() + 1);
+        let name = format!("image{}", reads + 1);
         let files = &mut self.files;
         self.drawings.show(shape.picture, |drawings| {
-            let body = after_identifiers(blip).ok_or(LeftOut::Unreadable)?;
-            let key = files.key(blip.kind, body, drawings.limits.bytes);
-            if let Some(art) = key.and_then(|key| files.art.get(&key)) {
+            let Some(entry) = entry else { return files.read(file, &name, drawings) };
+            if let Some(art) = files.entries.get(&entry) {
                 return *art;
             }
-            let art = load(blip.kind, body, &name, drawings).map(|source| drawings.add_art(source));
-            files.art.extend(key.map(|key| (key, art)));
+            if reads >= drawings.limits.pictures {
+                return Err(LeftOut::Limit);
+            }
+            let art = files.read(file, &name, drawings);
+            files.entries.insert(entry, art);
             art
         })
     }
@@ -175,10 +200,10 @@ fn data(file: Option<&CompoundFile<'_>>, drawings: &mut Drawings<'_>) -> Result<
 
 /// A record of \[MS-ODRAW\] (§2.2.1).
 #[derive(Clone, Copy)]
-struct Record<'d> {
+pub(super) struct Record<'d> {
     instance: u16,
-    kind: u16,
-    body: &'d [u8],
+    pub(super) kind: u16,
+    pub(super) body: &'d [u8],
 }
 
 /// The record at the start of `bytes`, which then starts after it. None: it isn't all there.
@@ -190,22 +215,47 @@ fn record<'d>(bytes: &mut &'d [u8]) -> Option<Record<'d>> {
     Some(Record { instance, kind, body })
 }
 
-/// The shape of a PICFAndOfficeArtData.
-struct Shape<'d> {
+/// The record at the start of `bytes`, which then starts after it, taken of the `left` ones to read.
+/// None: there is none, it isn't all there, or none are left to read.
+pub(super) fn next_record<'d>(bytes: &mut &'d [u8], left: &mut usize) -> Option<Record<'d>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    *left = left.checked_sub(1)?;
+    record(bytes)
+}
+
+/// What the `pib` of a shape gives.
+#[derive(Clone, Copy)]
+pub(super) enum Blip<'d> {
+    /// The number of a file in the drawing's BLIP store, from 1 on. That of an inline shape is not
+    /// used: its files are in the order of its properties.
+    Store(u32),
+    /// The record of the file, which the property holds.
+    Held(&'d [u8]),
+}
+
+/// A shape (OfficeArtSpContainer, \[MS-ODRAW\] §2.2.14).
+#[derive(Clone, Copy)]
+pub(super) struct Shape<'d> {
+    /// Its identifier (`OfficeArtFSP.spid`).
+    pub(super) id: u32,
+    pub(super) deleted: bool,
     /// How it shows its art, whose number isn't known yet.
     picture: Picture,
     hidden: bool,
     /// It names a file outside the document.
-    linked: bool,
-    /// It has a `pib`: it is a picture rather than a drawn shape.
-    has_picture: bool,
-    /// The picture's file. None: it isn't in the document.
-    blip: Option<Record<'d>>,
+    pub(super) linked: bool,
+    /// Its `pib`. None: it has none, and is a drawn shape rather than a picture.
+    pub(super) blip: Option<Blip<'d>>,
+    /// How many of its properties that name a BLIP come before its `pib`.
+    before: usize,
 }
 
 impl<'d> Shape<'d> {
-    /// The PICFAndOfficeArtData at `at` of the `Data` stream `data`.
-    fn read(data: &'d [u8], at: usize) -> Result<Self, LeftOut> {
+    /// The shape of the PICFAndOfficeArtData at `at` of the `Data` stream `data`, and its picture's
+    /// file; None: the file isn't in the document.
+    fn read(data: &'d [u8], at: usize) -> Result<(Self, Option<Record<'d>>), LeftOut> {
         let broken = LeftOut::Unreadable;
         // lcb, a signed size: a negative one is past the end of any stream.
         let size = u32_at(data, at).ok_or(broken)? as usize;
@@ -218,23 +268,38 @@ impl<'d> Shape<'d> {
         };
         let mut rest = picf.get(PICF + name..).ok_or(broken)?;
         let container = record(&mut rest).filter(|r| r.kind == SP_CONTAINER).ok_or(broken)?;
+        let mut left = MAX_RECORDS;
+        let mut shape = Self::of(container.body, &mut left).ok_or(broken)?.sized(size_of_picture(picf));
+        shape.linked |= linked;
+        let files = std::iter::from_fn(|| record(&mut rest).filter(|r| r.kind == FBSE || BLIPS.contains(&r.kind)));
+        let file = if shape.blip.is_some() { files.take(MAX_RECORDS).nth(shape.before) } else { None };
+        Ok((shape, file.and_then(embedded)))
+    }
+
+    /// The shape of the OfficeArtSpContainer with `body`, without a size. At most [`MAX_RECORDS`]
+    /// records of it are read, which are taken of `left`. None: it is damaged, or has more.
+    pub(super) fn of(body: &'d [u8], left: &mut usize) -> Option<Self> {
         let mut shape = Self {
-            picture: Picture { art: 0, size: size_of_picture(picf), crop: [0.0; 4], turn: 0.0, flip: (false, false), opacity: 1.0 },
+            id: 0,
+            deleted: false,
+            picture: Picture { art: 0, size: None, crop: [0.0; 4], turn: 0.0, flip: (false, false), opacity: 1.0 },
             hidden: false,
-            linked,
-            has_picture: false,
+            linked: false,
             blip: None,
+            before: 0,
         };
         // The first of each kind of property table: the shape has one of each.
         let mut tables = [None; 2];
-        let mut inside = container.body;
-        let mut left = MAX_RECORDS;
+        let mut inside = body;
+        let mut own = MAX_RECORDS;
         while !inside.is_empty() {
-            left = left.checked_sub(1).ok_or(broken)?;
-            let r = record(&mut inside).ok_or(broken)?;
+            own = own.checked_sub(1)?;
+            let r = next_record(&mut inside, left)?;
             match r.kind {
                 FSP => {
-                    let flags = u32_at(r.body, 4).ok_or(broken)?;
+                    shape.id = u32_at(r.body, 0)?;
+                    let flags = u32_at(r.body, 4)?;
+                    shape.deleted = flags & 0x8 != 0;
                     shape.picture.flip = (flags & 0x40 != 0, flags & 0x80 != 0);
                 }
                 FOPT => tables[0] = tables[0].or(Some(r)),
@@ -242,27 +307,40 @@ impl<'d> Shape<'d> {
                 _ => {}
             }
         }
-        // How many BLIPs come before the picture's.
-        let (mut pib, mut blips) = (None, 0);
+        let mut blips = 0;
         for table in tables.into_iter().flatten() {
-            let entries = bytes_at(table.body, 0, 6 * usize::from(table.instance)).ok_or(broken)?;
-            for &[a, b, op @ ..] in entries.as_chunks::<6>().0 {
-                // The property's number is in the low 14 bits.
-                let id = u16::from_le_bytes([a, b]) & 0x3FFF;
-                shape.set(id, i32::from_le_bytes(op));
-                if id == PIB {
-                    pib = Some(blips);
-                }
-                blips += usize::from(BLIP_PROPERTIES.contains(&id));
-            }
+            shape.set_all(table, &mut blips)?;
         }
-        shape.has_picture = pib.is_some();
-        let file = pib.and_then(|n| {
-            let files = std::iter::from_fn(|| record(&mut rest).filter(|r| r.kind == FBSE || BLIPS.contains(&r.kind)));
-            files.take(MAX_RECORDS).nth(n)
-        });
-        shape.blip = file.and_then(embedded);
-        Ok(shape)
+        Some(shape)
+    }
+
+    /// The shape with its picture at `size`, in points.
+    pub(super) fn sized(self, size: Option<(f64, f64)>) -> Self {
+        Self { picture: Picture { size, ..self.picture }, ..self }
+    }
+
+    /// Takes the properties of `table`, after `blips` that name a BLIP, to which its own are added.
+    /// None: it is damaged.
+    fn set_all(&mut self, table: Record<'d>, blips: &mut usize) -> Option<()> {
+        // The entries, then the data of those whose value is the size of it (`fComplex`), in order.
+        let (entries, mut data) = table.body.split_at_checked(6 * usize::from(table.instance))?;
+        for &[a, b, op @ ..] in entries.as_chunks::<6>().0 {
+            let (number, op) = (u16::from_le_bytes([a, b]), i32::from_le_bytes(op));
+            // The property's number is in the low 14 bits.
+            let id = number & 0x3FFF;
+            self.set(id, op);
+            let mut blip = Blip::Store(op as u32);
+            if number & 0x8000 != 0 {
+                // Data that isn't all there is none.
+                let (held, rest) = data.split_at_checked(op as u32 as usize).unwrap_or_default();
+                (blip, data) = (Blip::Held(held), rest);
+            }
+            if id == PIB {
+                (self.blip, self.before) = (Some(blip), *blips);
+            }
+            *blips += usize::from(BLIP_PROPERTIES.contains(&id));
+        }
+        Some(())
     }
 
     /// Takes the property `id` whose value is `op`.
@@ -295,11 +373,11 @@ fn size_of_picture(picf: &[u8]) -> Option<(f64, f64)> {
     side(28, 32).zip(side(30, 34))
 }
 
-/// The BLIP `file`, or the one in the FBSE `file`. None: the FBSE holds none, as that of a picture
-/// that is only linked can.
-fn embedded(file: Record<'_>) -> Option<Record<'_>> {
+/// The BLIP `file`, or the one in the FBSE `file`. None: it is neither, or the FBSE holds none, as
+/// that of a picture that is only linked can.
+pub(super) fn embedded(file: Record<'_>) -> Option<Record<'_>> {
     if file.kind != FBSE {
-        return Some(file);
+        return Some(file).filter(|r| BLIPS.contains(&r.kind));
     }
     // 36 bytes, the 34th of them the size of the name after them, then the BLIP.
     let name = usize::from(*file.body.get(33)?);
@@ -312,9 +390,20 @@ fn after_identifiers(blip: Record<'_>) -> Option<&[u8]> {
     blip.body.get(16 + 16 * usize::from(blip.instance & 1)..)
 }
 
+/// Where a floating picture has its file: at this number of the drawings' BLIP store, or in the shape
+/// of this drawing (0 or 1) with this identifier.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Entry {
+    Store(u32),
+    Shape(u8, u32),
+}
+
 /// The files read, so that the copies of one that several pictures hold are read once.
 #[derive(Default)]
 struct Files {
+    /// The number of the art of the file of each floating picture read, or why it has none: many
+    /// shapes can show one, and its bytes are looked at once.
+    entries: HashMap<Entry, Result<usize, LeftOut>>,
     /// The number of the art of each, or why it has none, by the BLIP's type and the size and hash
     /// of its bytes after its identifiers.
     art: HashMap<(u16, usize, u64), Result<usize, LeftOut>>,
@@ -329,6 +418,18 @@ impl Files {
     fn key(&mut self, kind: u16, body: &[u8], limit: u64) -> Option<(u16, usize, u64)> {
         self.hashed = self.hashed.saturating_add(body.len() as u64);
         (self.hashed <= limit).then(|| (kind, body.len(), self.hasher.hash_one(body)))
+    }
+
+    /// The number of the art of the BLIP `file`, called `name`, among those of `drawings`.
+    fn read(&mut self, file: Record<'_>, name: &str, drawings: &mut Drawings<'_>) -> Result<usize, LeftOut> {
+        let body = after_identifiers(file).ok_or(LeftOut::Unreadable)?;
+        let key = self.key(file.kind, body, drawings.limits.bytes);
+        if let Some(art) = key.and_then(|key| self.art.get(&key)) {
+            return *art;
+        }
+        let art = load(file.kind, body, name, drawings).map(|source| drawings.add_art(source));
+        self.art.extend(key.map(|key| (key, art)));
+        art
     }
 }
 
@@ -402,7 +503,7 @@ mod tests {
     use crate::tests_links::png;
     use crate::tests_textimport::compound_file;
     use crate::tests_textimport::doc_pictures::{
-        EMF as EMF_BLIP, PIB as PIB_PROPERTY, Stored, WMF as WMF_BLIP, blip, metafile, metafile_blip, png_blip, record, zlib,
+        EMF as EMF_BLIP, PIB as PIB_PROPERTY, Stored, WMF as WMF_BLIP, blip, metafile, metafile_blip, png_blip, record, shape, zlib,
     };
 
     const DAMAGED: &str = "1 picture in the Word document was left out: missing from the document or damaged";
@@ -494,6 +595,35 @@ mod tests {
         let (shown, files, spent, warnings) = placed(&data, Limits::default(), &at);
         assert_eq!((shown, files, spent, warnings.len()), (vec![None, None], 0, (data.len() + file.len()) as u64, 1));
         assert!(warnings[0].starts_with("2 pictures in the Word document were left out: in a format"), "{warnings:?}");
+    }
+
+    /// The bytes of a file that several floating pictures show are looked at, read and taken of the
+    /// limits once. Each picture shown and each file read counts towards the limits.
+    #[test]
+    fn a_file_of_several_floating_pictures_is_read_once() {
+        let file = png(40, 40, [200, 0, 0]);
+        let (good, bad) = (png_blip(&file), png_blip(b"no image"));
+        let float = |inline: &mut Inline<'_>, number: i32, side: f64, file: &[u8]| {
+            let container = shape(1025, 0, &[(0x4104, number)], &[]);
+            let mut left = MAX_RECORDS;
+            let shape = Shape::of(&container[8..], &mut left).unwrap();
+            inline.floating(0, shape.sized(Some((side, side))), next_record(&mut &file[..], &mut 1))
+        };
+        let mut inline = Inline { drawings: Drawings::within(Limits { pictures: 4, ..Limits::default() }), ..Inline::default() };
+        assert_eq!([10.0, 20.0, 10.0].map(|side| float(&mut inline, 1, side, &good)), [Some(0), Some(1), Some(0)]);
+        // The BLIP's bytes after its identifier are a tag and the file.
+        let (hashed, taken) = (1 + file.len() as u64, file.len() as u64 + 40 * 40 * 4);
+        assert_eq!((inline.files.hashed, inline.drawings.spent, inline.drawings.found.art.len()), (hashed, taken, 1));
+        // A copy of it at another number is looked at, but not read again.
+        assert_eq!(float(&mut inline, 2, 10.0, &good), Some(0));
+        assert_eq!((inline.files.hashed, inline.drawings.spent), (2 * hashed, taken));
+        assert_eq!(float(&mut inline, 1, 10.0, &good), None, "four are shown");
+        // Files that can't be placed count towards the ones read, each once.
+        let mut inline = Inline { drawings: Drawings::within(Limits { pictures: 2, ..Limits::default() }), ..Inline::default() };
+        assert_eq!([1, 1, 2, 3].map(|number| float(&mut inline, number, 10.0, if number == 3 { &good } else { &bad })), [None; 4]);
+        let warnings: Vec<_> = inline.warnings().collect();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("3 pictures") && warnings[1].starts_with("1 picture in the Word document was left out: past the limits"));
     }
 
     /// A compressed metafile is unpacked no further than the size it gives, which is taken of the
