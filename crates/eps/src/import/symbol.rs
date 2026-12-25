@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use vectorcraft_text::{FontDb, FontFace, FontMatch};
 
 use super::obj::{Dict, Key, Obj};
-use super::text::{bare_name, document_font_kept, split_name};
+use super::text::{bare_name, document_font_kept, font_name, split_name};
 
 /// Symbol's codes from 32 on, each a glyph name and its character, or `-` for a code without a glyph.
 /// The characters are those of the Adobe Glyph List, but for Omega, the Greek letter as
@@ -80,7 +80,7 @@ pub(super) fn left_out(font: &Dict) -> Option<&'static [bool; 256]> {
     }
     static GAPS: [LazyLock<[bool; 256]>; 2] = [LazyLock::new(|| gaps(SYMBOL)), LazyLock::new(|| gaps(ZAPF_DINGBATS))];
     let [symbol, dingbats] = &GAPS;
-    let table = table(&font.get(&Key::name(BUILT_IN))?.text()?)?;
+    let table = table(&font_name(font.get(&Key::name(BUILT_IN))?)?)?;
     Some(&**if table == SYMBOL { symbol } else { dingbats })
 }
 

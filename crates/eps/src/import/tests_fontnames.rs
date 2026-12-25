@@ -165,6 +165,40 @@ fn faces_shown(fonts: &[&str]) -> Vec<(String, String)> {
     faces
 }
 
+/// A font the file only names has a `FontInfo` with the installed font's underline, which programs
+/// read to draw one: what followed was left out (#14528).
+#[test]
+fn fonts_only_named_say_where_their_underline_is() {
+    use super::tests::{check, read};
+    let font = vectorcraft_text::test_fonts::named_copy(false, ("Underlined Sans", "Bold", "Version 1.000", "UnderlinedSans-Bold")).unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    let info = |cond: &str| check(&format!("/UnderlinedSans-Bold findfont /FontInfo get {cond}"));
+    // The font's `post` table: a line 50 units thick whose top is 50 under the baseline, of 1000 an
+    // em. PostScript gives its middle, where a stroke draws it.
+    info("dup /UnderlineThickness get 50 sub abs 0.01 lt exch /UnderlinePosition get 75 add abs 0.01 lt and");
+    info("dup /FamilyName get (Underlined Sans) eq exch /FullName get (Underlined Sans Bold) eq and");
+    info("/Weight get (Bold) eq");
+    // Also in a font that isn't installed, and after `scalefont`.
+    check("/NowhereSans-Bold findfont 12 scalefont /FontInfo get dup /UnderlinePosition get 0 lt exch /FamilyName get (Nowhere Sans) eq and");
+
+    let r = read(
+        "/Helvetica findfont 30 scalefont setfont currentfont /FontInfo get /UnderlineThickness get pop \
+         0 0 1 setrgbcolor 10 20 80 60 rectfill",
+    );
+    assert_eq!(super::tests::all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count(), 1);
+}
+
+/// The names a `FontInfo` copies count against the memory limit: with most of it used up, a few fonts
+/// of a long name reach it.
+#[test]
+fn font_infos_of_long_names_use_up_the_memory_budget() {
+    let r = super::tests::read(
+        "0 0 10 10 rectfill 250 { 4194304 string pop } repeat /n 1000000 string cvn def \
+         3 { n findfont pop n undefinefont } repeat",
+    );
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
+}
+
 /// Type a PostScript program sets is drawn in the installed face of exactly the font's PostScript
 /// name, as type from a text document is: not another family spelled alike but for case and
 /// punctuation, nor a face whose name differs only in case and loads first.

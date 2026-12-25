@@ -4,7 +4,7 @@ use super::prepass::{Label, UNCLIPPED, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
-    StrokeLayer, Vec2, fnv1a, fx, shapes, text, vector_effect,
+    StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
 use crate::SvgError;
 use craft_svg::tree::usvg;
@@ -309,6 +309,7 @@ impl Importer {
         // so the real import charges each object once and retains its original finding order.
         self.doc = doc;
         self.warnings.truncate(warnings);
+        self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.patterns.clear();
         self.symbols.clear();
@@ -392,7 +393,20 @@ impl Importer {
             xf *= aff(s.transform());
             inner = s;
         }
+        let kept = self.uneven.kept();
+        let n = self.instance_of(&sym, g, inner, ts, xf);
+        if n.is_none() {
+            self.uneven.forget_after(kept);
+        }
+        n
+    }
+
+    /// [`Self::instance`] of the symbol `sym` for the `<use>` group `g`, mapped by `ts`: `inner` holds
+    /// the symbol's art, placed by `xf`.
+    fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
+        let outer = self.uneven.enter_symbol(xf);
         let mut kids = self.shared_children(inner, Affine::IDENTITY);
+        self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
             1 => Arc::unwrap_or_clone(kids.pop()?),
@@ -400,11 +414,11 @@ impl Importer {
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
         let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
-        let name = match self.symbols.get(&sym) {
+        let name = match self.symbols.get(sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
             None => {
-                let base = self.name_of(&sym).to_string();
+                let base = self.name_of(sym).to_string();
                 let names = &self.symbol_names;
                 let name = unique_name(&base, &mut self.symbol_suffixes, |n| names.contains_key(n));
                 let doc = &self.doc;
@@ -413,7 +427,7 @@ impl Importer {
                 self.symbol_names.insert(name.clone(), self.doc.symbols.len());
                 let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse };
                 self.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
-                self.symbols.insert(sym, made);
+                self.symbols.insert(sym.to_string(), made);
                 if !whole || !reuse.allows(xf) {
                     return None;
                 }
@@ -453,6 +467,7 @@ impl Importer {
         // A text split into several objects becomes a group of them, named after the element.
         let whole = rest.is_empty();
         let mut skewed = false;
+        let mut off = 0.0f64;
         let mut nodes = Vec::with_capacity(rest.len() + 1);
         for (mut obj, servers) in std::iter::once((obj, servers)).chain(rest) {
             // The scale the type draws at becomes its size (last, below): text space grows by `grow`.
@@ -479,7 +494,11 @@ impl Importer {
                     sl.paint = slot_paint(self, k, ts);
                 }
                 let mut ap = Appearance { items: vec![AppearanceItem::Stroke(sl)], ..Default::default() };
+                if !non_scaling && let Some(st) = ap.stroke() {
+                    off = off.max(uneven_stroke::off_by(obj.xf, st.width, 0.0));
+                }
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
+                ap.keep_strokes_in_range();
                 ap.set_contents_at(1);
                 ap
             });
@@ -490,6 +509,7 @@ impl Importer {
             }
             nodes.push(Arc::new(n));
         }
+        self.note_uneven(off, &name);
         if skewed {
             let label = if name.is_empty() || made_up(&name) { "a text".to_string() } else { format!("text '{name}'") };
             self.warn(format!("non-scaling stroke on {label} approximated: the text is stretched or skewed"));
@@ -924,12 +944,16 @@ impl Importer {
         let r = pt.rect();
         let xf = m * aff(pt.transform()) * Affine::translate((r.x() as f64, r.y() as f64));
         let key = Arc::as_ptr(pt) as usize;
-        if let Some(name) = self.patterns.get(&key) {
-            return Paint::Pattern { pattern: name.clone(), xf };
+        self.uneven.place_pattern(key, xf);
+        if let Some(made) = self.patterns.get(&key) {
+            return made.clone().map_or(Paint::None, |pattern| Paint::Pattern { pattern, xf });
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
+        let outer = self.uneven.enter_pattern(key);
         let content = self.shared_children(pt.root(), aff(pt.root().transform()));
+        self.uneven.leave(outer);
         if content.is_empty() {
+            self.patterns.insert(key, None);
             return Paint::None;
         }
         let clip =
@@ -945,8 +969,15 @@ impl Importer {
         let mut def = PatternDef::new(&name, vec![Arc::new(art)]);
         def.tile = tile;
         self.doc.patterns.push(def);
-        self.patterns.insert(key, name.clone());
+        self.patterns.insert(key, Some(name.clone()));
         Paint::Pattern { pattern: name, xf }
+    }
+
+    /// Keep a stroke that its mean width puts `off` from where SVG draws it ([`uneven_stroke`]), of the
+    /// object with element id `id`.
+    fn note_uneven(&mut self, off: f64, id: &str) {
+        let name = Some(id).filter(|id| !id.is_empty() && !made_up(id)).map(|id| self.name_of(id).to_string());
+        self.uneven.note(off, name);
     }
 
     /// The fill and stroke of `p` mapped by `m`.
@@ -964,7 +995,17 @@ impl Importer {
         if let Some(s) = p.stroke() {
             // A non-scaling stroke is as wide on screen whatever `m` does: the path takes `m`, so a
             // stroke of that width in the document is exact.
-            let scale = if self.non_scaling.contains(p.id()) { self.screen } else { m.determinant().abs().sqrt() };
+            let scale = if self.non_scaling.contains(p.id()) {
+                self.screen
+            } else {
+                // One that asked not to scale has a warning of its own ([`vector_effect::find`]). Rounding
+                // alone makes no scale uneven.
+                if !self.non_scaling_lost.contains(p.id()) && uneven_stroke::off_by(m, 2.0, 0.0) > 1e-6 * uneven_stroke::mean(m) {
+                    let dash = if s.dasharray().is_some() { uneven_stroke::longest_dash(s, &bezpath(p.data(), Affine::IDENTITY), m) } else { 0.0 };
+                    self.note_uneven(uneven_stroke::off_by(m, s.width().get().into(), dash), p.id());
+                }
+                m.determinant().abs().sqrt()
+            };
             let paint = self.paint(s.paint(), m);
             let mut sl = StrokeLayer::new(paint, s.width().get() as f64 * scale);
             sl.opacity = s.opacity().get();
@@ -986,6 +1027,7 @@ impl Importer {
                     align_corners: false,
                 });
             }
+            sl.keep_in_range();
             stroke = Some(AppearanceItem::Stroke(sl));
         }
         let items = match p.paint_order() {
@@ -996,7 +1038,9 @@ impl Importer {
     }
 
     fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
-        if !p.is_visible() {
+        // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
+        // so only the ones our export marked are objects.
+        if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {
             return None;
         }
         let ellipse = if self.ellipses.contains(p.id()) { drawn_ellipse(p.data()) } else { None };
@@ -1109,10 +1153,12 @@ impl Importer {
             std::mem::take(&mut self.uses),
             std::mem::take(&mut self.labels),
             std::mem::take(&mut self.non_scaling),
+            std::mem::take(&mut self.non_scaling_lost),
             std::mem::take(&mut self.data),
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.foreign),
             std::mem::take(&mut self.ellipses),
+            std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
             std::mem::take(&mut self.clip_paths),
             std::mem::take(&mut self.filter_sources),
@@ -1125,10 +1171,12 @@ impl Importer {
             self.uses,
             self.labels,
             self.non_scaling,
+            self.non_scaling_lost,
             self.data,
             self.events,
             self.foreign,
             self.ellipses,
+            self.unpainted,
             self.mixing,
             self.clip_paths,
             self.filter_sources,
@@ -1168,6 +1216,8 @@ mod tests {
             files: Files::default(),
             image_keys: HashMap::new(),
             non_scaling: HashSet::new(),
+            non_scaling_lost: HashSet::new(),
+            uneven: super::uneven_stroke::Uneven::default(),
             data: HashMap::new(),
             events: HashMap::new(),
             foreign: HashMap::new(),
@@ -1178,6 +1228,7 @@ mod tests {
             ellipses: HashSet::new(),
             mixing: HashSet::new(),
             clip_paths: HashSet::new(),
+            unpainted: HashSet::new(),
             blending: HashMap::new(),
             screen: 1.0,
             converted_nodes: 0,
@@ -1381,6 +1432,73 @@ mod tests {
         assert!(blob.cmyk().is_some(), "stored with its inks");
         assert_eq!(objects[0].key, format!("img-{:016x}", fnv1a(&blob.bytes)));
         assert!(objects.iter().all(|o| o.key == objects[0].key));
+    }
+
+    /// A CMYK TIFF without the memory for its inks is left out, not shown as RGB without them.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_is_left_out() {
+        let href = data_url("image/tiff", &cmyk_tiff([255, 0, 0, 0]));
+        let svg = svg_of(&format!(r#"<image href="{href}" width="10" height="10"/><rect width="5" height="5"/>"#));
+        let read = |room| {
+            let (doc, warnings) =
+                vectorcraft_doc::cmyk::with_image_room(room, || crate::import::import(&svg, &crate::ImportOptions::default(), crate::MAX_NODES))
+                    .unwrap();
+            let kept = image_objects(&doc).iter().map(|o| doc.images[&o.key].is_cmyk()).collect::<Vec<_>>();
+            let noted = warnings.iter().any(|w| w == "images were left out: they are too large for the available memory");
+            (kept, noted, doc.node_count())
+        };
+        let (left_out, noted, nodes) = read(3);
+        assert!(left_out.is_empty(), "{left_out:?}");
+        assert!(noted, "with a warning");
+        assert!(nodes >= 2, "the rectangle after it is read");
+        let (kept, noted, _) = read(usize::MAX);
+        assert_eq!(kept, [true], "with the memory, it keeps its inks");
+        assert!(!noted, "and nothing is left out");
+    }
+
+    /// Without the memory for its pixels, a CMYK or a fax TIFF an SVG holds is left out, and one
+    /// it links to is a placeholder whose warning says it is too large, not that VectorCraft
+    /// doesn't read it. A damaged fax TIFF isn't called too large.
+    #[test]
+    fn a_tiff_without_the_memory_for_its_pixels_is_called_too_large_linked_or_not() {
+        const LEFT_OUT: &str = "images were left out: they are too large for the available memory";
+        const TOO_LARGE: &str = "linked image 'a.tif' is too large for the available memory: a placeholder keeps its place until it is relinked";
+        const NOT_READ: &str = "linked image 'a.tif' is not an image VectorCraft reads: a placeholder keeps its place until it is relinked";
+        // For each image imported, is it a placeholder?; and the warnings about images not shown.
+        let import = |file: &[u8], linked: bool, room: usize| {
+            let href = if linked { "a.tif".to_string() } else { data_url("image/tiff", file) };
+            let svg = svg_of(&format!(r#"<image href="{href}" width="10" height="10"/><rect width="5" height="5"/>"#));
+            let read = |path: &str| path.ends_with("a.tif").then(|| (file.to_vec(), vectorcraft_doc::LinkInfo::new(path)));
+            let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+            let (doc, mut warnings) = vectorcraft_doc::cmyk::with_image_room(room, || crate::import::import(&svg, &opts, crate::MAX_NODES)).unwrap();
+            warnings.retain(|w| w.contains("left out") || w.contains("placeholder"));
+            (image_objects(&doc).iter().map(|o| doc.images[&o.key].is_proxy()).collect::<Vec<_>>(), warnings)
+        };
+        let rows = [vec![true, false], vec![false, true]];
+        let fax = vectorcraft_testkit::tiff::group3(&vectorcraft_testkit::tiff::Group3 {
+            rows: &rows,
+            compression: 2,
+            t4_options: 0,
+            photometric: 0,
+            fill_order: 1,
+            rows_per_strip: 2,
+            tile: None,
+            rtc: false,
+        });
+        // The bytes of the largest buffer: 4 inks of one pixel, and the RGBA of 2 × 2 pixels.
+        for (what, file, need) in [("CMYK", cmyk_tiff([255, 0, 0, 0]), 4), ("fax", fax.clone(), 16)] {
+            assert_eq!(import(&file, false, need - 1), (vec![], vec![LEFT_OUT.to_string()]), "{what}: held");
+            assert_eq!(import(&file, true, need - 1), (vec![true], vec![TOO_LARGE.to_string()]), "{what}: linked");
+            for linked in [false, true] {
+                assert_eq!(import(&file, linked, usize::MAX), (vec![false], vec![]), "{what}: read with the memory, linked: {linked}");
+            }
+        }
+        // StripByteCounts is the ninth entry, its value at offset 114: the strip has no data.
+        let mut damaged = fax;
+        assert_eq!(damaged[106..108], 279u16.to_le_bytes(), "StripByteCounts");
+        damaged[114..118].fill(0);
+        assert_eq!(import(&damaged, false, usize::MAX), (vec![], vec![]), "damaged: held");
+        assert_eq!(import(&damaged, true, usize::MAX), (vec![true], vec![NOT_READ.to_string()]), "damaged: linked");
     }
 
     /// This thread's CPU time in seconds where the system reports it, else the time since a first
