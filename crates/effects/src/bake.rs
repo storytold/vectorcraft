@@ -541,8 +541,17 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
         return None;
     }
-    let m = with_own_look(crate::expanded_live_group(Some(d), n), n);
-    Some(bake_node(d, &m).unwrap_or(m))
+    Some(baked_copies(d, crate::expanded_live_group(Some(d), n), n))
+}
+
+/// `m`, the art of live object `n`, with the look of `n` ([`with_own_look`]), baked. The copies all have the
+/// id 0 on the canvas, which seeds their random effects, so they get ids of their own after that, for
+/// writers that name an object by its id.
+fn baked_copies(d: &mut Document, m: Node, n: &Node) -> Node {
+    let m = with_own_look(m, n);
+    let mut baked = bake_node(d, &m).unwrap_or(m);
+    own_piece_ids(d, &mut baked);
+    baked
 }
 
 /// `m`, the art of live object `n`, with the effects and attributes of `n`, and in its part as a clipping
@@ -590,14 +599,14 @@ fn bake_repeat(d: &mut Document, n: &Node) -> Option<Node> {
         return None;
     }
     let mut left = REPEATS_LEFT.with(std::cell::Cell::get);
-    let (m, _) = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+    let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
         let m = crate::expanded_live_group(Some(d), n);
         let made = m.count_with_masks();
         (m, made)
-    })?;
+    });
+    // Work on art that did not fit counts too.
     REPEATS_LEFT.with(|c| c.set(left));
-    let m = with_own_look(m, n);
-    Some(bake_node(d, &m).unwrap_or(m))
+    Some(baked_copies(d, made?.0, n))
 }
 
 /// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the

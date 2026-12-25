@@ -2340,6 +2340,39 @@ fn effects_of_a_repeated_object_do_not_move_the_copies() {
     }
 }
 
+/// A writer gets the copies of a repeat with ids of their own, given after the effects ran: the random
+/// effects of the copies stay as on the canvas.
+#[test]
+fn baked_copies_of_a_repeat_have_their_own_ids_and_keep_their_random_effects() {
+    let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("distort.transform", json!({"moveH": 90, "moveV": 90, "random": true})));
+    let boxes = |d: &Document| {
+        let mut out = vec![];
+        d.walk(|n| out.extend(n.path_data().and_then(|_| n.geometric_bounds())));
+        out
+    };
+    let d = doc_with(grid(square));
+    let written = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let mut ids = HashSet::new();
+    written.walk(|n| assert!(ids.insert(n.id), "duplicate id {}", n.id));
+    let kept = boxes(&bake_document(&d).unwrap());
+    assert!(kept.len() > 1);
+    assert_eq!(boxes(&written), kept);
+}
+
+/// What a repeat that does not fit has used of the allowance is not there for the next one.
+#[test]
+fn a_repeat_that_does_not_fit_uses_up_its_part_of_the_allowance() {
+    let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let n = grid(square);
+    let mut d = doc_with(n.clone());
+    let _budget = RepeaterBudget::enter();
+    REPEATS_LEFT.with(|c| c.set(3));
+    assert!(bake_repeat(&mut d, &n).is_none());
+    assert!(REPEATS_LEFT.with(std::cell::Cell::get) < 3);
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(
