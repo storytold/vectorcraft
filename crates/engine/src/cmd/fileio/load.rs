@@ -1855,12 +1855,8 @@ pub(crate) fn open_stored(s: &mut Session, title: &str, bytes: &[u8]) -> Result<
     let base = crate::cmd::links::LinkBase::file(None);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
-    clear_resolved_link_warnings(&mut loaded);
-    for note in Session::refresh_text_bounds(&mut loaded.doc) {
-        if !loaded.warnings.contains(&note) {
-            loaded.warnings.push(note);
-        }
-    }
+    loaded.clear_resolved_link_warnings();
+    finish_type(&mut loaded, None, false)?;
     open_loaded(s, loaded, links, None, &opts, false, false)
 }
 
