@@ -366,7 +366,10 @@ impl TypeOutliner {
         // The objects of a document are found by id in its layers.
         let layers = std::mem::replace(&mut doc.layers, vec![Arc::clone(art)]);
         self.work.set_layers_show(if used.hidden { LayersShow::Hidden } else { LayersShow::Drawn });
+        // This art takes no part in a page that is a knockout group.
+        let page_knockout = std::mem::take(&mut doc.page_knockout);
         self.layers(doc, &[], used);
+        doc.page_knockout = page_knockout;
         self.work.set_layers_show(LayersShow::AsLayers);
         let outlined = std::mem::replace(&mut doc.layers, layers);
         outlined.into_iter().next().unwrap_or_else(|| Arc::clone(art))

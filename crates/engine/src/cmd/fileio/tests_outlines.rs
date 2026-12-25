@@ -834,6 +834,32 @@ fn type_in_mask_art_with_a_hidden_root_takes_from_the_limit_of_type_that_shows()
     }
 }
 
+/// On a page that is a knockout group, type at 0% opacity removes the art below it, so with no objects
+/// left for the graphics of type that shows it stays type. The art of an opacity mask takes no part in
+/// that group, so such type there does not show and becomes outlines. The page keeps its setting.
+#[test]
+fn type_at_no_opacity_in_mask_art_does_not_show_on_a_knockout_page() {
+    for in_mask in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        d.page_knockout = true;
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let word = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
+        let mut word = turned_on_a_plane(with_graphics(word, &["Dot"]));
+        word.opacity = 0.0;
+        if in_mask {
+            let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+            word = masked(block, word);
+        }
+        add(&mut d, word);
+
+        let mut out = d.clone();
+        super::outlines::TypeOutliner::with_graphics(0, vectorcraft_doc::MAX_SYMBOL_NODES).document(&mut out);
+        assert_eq!(count(&out, is_type), usize::from(!in_mask), "in a mask: {in_mask}");
+        assert!(out.page_knockout, "in a mask: {in_mask}");
+    }
+}
+
 /// When the wraps of a symbol are worked out again, as an edit of the symbol does, its area type goes
 /// around the same shape as before its type became outlines, also when the group of its objects has a
 /// text wrap of its own.
