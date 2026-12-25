@@ -181,7 +181,7 @@ pub(crate) fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     // Copies that each carry the raster effects listed before their Transform effect reach as far
     // as each copy's raster effects paint, and the raster effects after it spread them all,
     // as do copies whose fills and strokes each carry their own raster effects.
-    if (effects::outer_effects(n).len() < n.appearance.effects.len() || effects::has_copied_row_raster(n))
+    if (effects::copies_carry_raster(n) || effects::has_copied_row_raster(n))
         && let Some(art) = effects::reshape(Some(symbols.document()), n, None)
     {
         return cull_bounds(symbols, &art);
@@ -1079,7 +1079,7 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     // as far as each copy's raster effects paint, and the raster effects after it spread
     // them all: the art and each copy in it are groups with those raster effects, measured
     // with their reach ([`effects::has_container_appearance`]).
-    if effects::outer_effects(n).len() < n.appearance.effects.len()
+    if effects::copies_carry_raster(n)
         && let Some(r) = &reshaped
     {
         let a = live_content_reach(symbols, n, true);
