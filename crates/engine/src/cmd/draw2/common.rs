@@ -4,6 +4,7 @@ use super::{
 };
 use crate::DocState;
 use crate::cmd::pathops::is_blend_key;
+use vectorcraft_brush::Variation;
 use vectorcraft_doc::StrokeLayer;
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -212,14 +213,63 @@ fn stroke_pose(samples: &[Sample]) -> (Option<PressureProfile>, Option<AngleProf
 /// `rotation` and `wheel`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PenRecord {
-    pressure: Option<PressureProfile>,
+    pub(super) pressure: Option<PressureProfile>,
     tilt: Option<PressureProfile>,
     bearing: Option<AngleProfile>,
-    rotation: Option<AngleProfile>,
+    pub(super) rotation: Option<AngleProfile>,
     wheel: Option<PressureProfile>,
 }
 
 impl PenRecord {
+    /// The samples kept of what a value on `mode` follows, in order: (position 0..1 along the
+    /// stroke, reading). None for Fixed and Random, or when the pen did not give it.
+    pub(super) fn samples_of(&self, mode: Variation) -> &[(f64, f64)] {
+        let points = match mode {
+            Variation::Fixed | Variation::Random => None,
+            Variation::Pressure => self.pressure.as_ref().map(|p| &p.points),
+            Variation::Tilt => self.tilt.as_ref().map(|p| &p.points),
+            Variation::Bearing => self.bearing.as_ref().map(|p| &p.points),
+            Variation::Rotation => self.rotation.as_ref().map(|p| &p.points),
+            Variation::StylusWheel => self.wheel.as_ref().map(|p| &p.points),
+        };
+        points.map_or(&[], Vec::as_slice)
+    }
+    /// The reading [`Self::samples_of`] gives at `t` (0..1), linear between samples; without any, the
+    /// reading that leaves a value as it is.
+    pub(super) fn reading_at(&self, mode: Variation, t: f64) -> f64 {
+        let scalar = |p: &Option<PressureProfile>| p.as_ref().map_or(PressureProfile::MID, |p| p.at(t));
+        let angle = |p: &Option<AngleProfile>| p.as_ref().map_or(0.0, |p| p.unwrapped_at(t));
+        match mode {
+            Variation::Fixed | Variation::Random => PressureProfile::MID,
+            Variation::Pressure => scalar(&self.pressure),
+            Variation::Tilt => scalar(&self.tilt),
+            Variation::Bearing => angle(&self.bearing),
+            Variation::Rotation => angle(&self.rotation),
+            Variation::StylusWheel => scalar(&self.wheel),
+        }
+    }
+    /// The 0..1 that `reading` gives a value on `mode`, as a Calligraphic brush reads it: 0 gives the
+    /// value less its variation and 1 the value plus it. A tilt reads 1 upright (0) and 0 flat (1);
+    /// a bearing and a rotation read ½ plus the angle over 360°.
+    pub(super) fn control(mode: Variation, reading: f64) -> f64 {
+        let c = match mode {
+            Variation::Fixed | Variation::Random => PressureProfile::MID,
+            Variation::Pressure | Variation::StylusWheel => reading,
+            Variation::Tilt => 1.0 - reading,
+            Variation::Bearing | Variation::Rotation => 0.5 + craft_geom::normalize_deg(reading) / 360.0,
+        };
+        if c.is_finite() { c.clamp(0.0, 1.0) } else { PressureProfile::MID }
+    }
+    /// How much of [`Self::control`]'s range the pen passed through going from reading `a` to `b`: more
+    /// than 1 for an angle that made more than a whole turn.
+    pub(super) fn control_span(mode: Variation, a: f64, b: f64) -> f64 {
+        let span = match mode {
+            Variation::Fixed | Variation::Random => 0.0,
+            Variation::Pressure | Variation::Tilt | Variation::StylusWheel => (b - a).abs(),
+            Variation::Bearing | Variation::Rotation => (b - a).abs() / 360.0,
+        };
+        if span.is_finite() { span } else { 0.0 }
+    }
     /// What a freehand stroke's samples recorded.
     pub(super) fn of_samples(samples: &[Sample]) -> Self {
         let (tilt, bearing, rotation) = stroke_pose(samples);
@@ -268,31 +318,25 @@ impl PenRecord {
     }
 }
 
-/// Blob Brush and Eraser Tool Options' Size set to Pressure (`sizeMode: "pressure"`) or, for the
-/// Blob Brush, Stylus Wheel (`sizeMode: "stylusWheel"`), with `sizeVariation` in points, 0..1000:
-/// the stroke's pen pressure or airbrush finger wheel along it (0..1, the size less the variation
-/// at 0 and plus it at 1) and the variation. `None` for Fixed (the default), no variation or a
-/// stroke without that reading (a mouse, a pen without a wheel), which keeps the size. A
-/// `sizeVariation` outside its range is an error with Fixed too.
-pub(super) fn size_profile(p: &Value, samples: &[Sample], cmd: &str) -> Result<Option<(PressureProfile, f64)>> {
-    const MODES: &str = "\"fixed\", \"pressure\" or \"stylusWheel\"";
-    let variation = ranged(p, "sizeVariation", 0.0, SIZE_VARIATIONS, cmd)?;
-    let read = match crate::cmd::given(p, "sizeMode").map(|v| v.as_str().ok_or(v)) {
-        None | Some(Ok("fixed")) => return Ok(None),
-        Some(Ok("pressure")) => stroke_pressure(samples),
-        Some(Ok("stylusWheel")) => stroke_wheel(samples),
-        Some(Ok(other)) => return Err(bad(cmd, format!("sizeMode is {MODES}, not `{other}`"))),
-        Some(Err(other)) => return Err(bad(cmd, format!("sizeMode is {MODES}, not {other}"))),
+/// A tip's size on Pressure or Stylus Wheel with a variation in points: the stroke's pen pressure or
+/// airbrush finger wheel along it (0..1, the size less the variation at 0 and plus it at 1) and the
+/// variation. `None` for another mode, no variation or a stroke without that reading (a mouse, a
+/// pen without a wheel), which keeps the size.
+pub(super) fn size_profile((mode, variation): (Variation, f64), samples: &[Sample]) -> Option<(PressureProfile, f64)> {
+    let read = match mode {
+        Variation::Pressure => stroke_pressure(samples),
+        Variation::StylusWheel => stroke_wheel(samples),
+        _ => None,
     };
-    Ok(read.filter(|_| variation > 0.0).map(|prof| (prof, variation)))
+    read.filter(|_| variation > 0.0).map(|prof| (prof, variation))
 }
 
-/// Tolerance, in points, used when flattening a pressure-sized stroke's spine and simplifying its
-/// swept disks into tapered capsules.
-const SWEEP_TOL: f64 = 0.05;
+/// Tolerance, in points, used when flattening the spine of a stroke whose tip varies and
+/// simplifying the tips along it.
+pub(super) const SWEEP_TOL: f64 = 0.05;
 
 /// Flatten the first subpath of `spine` into `(arc_length, point)` pairs.
-fn flatten_spine(spine: &PathData, tol: f64) -> Vec<(f64, Point)> {
+pub(super) fn flatten_spine(spine: &PathData, tol: f64) -> Vec<(f64, Point)> {
     let mut out: Vec<(f64, Point)> = Vec::new();
     let mut at = 0.0;
     let mut started = false;
@@ -331,7 +375,7 @@ fn flatten_spine(spine: &PathData, tol: f64) -> Vec<(f64, Point)> {
 }
 
 /// Linearly interpolate a point on flattened spine `poly` at arc length `s`.
-fn spine_point_at(poly: &[(f64, Point)], s: f64) -> Point {
+pub(super) fn spine_point_at(poly: &[(f64, Point)], s: f64) -> Point {
     let Some(&(s0, p0)) = poly.first() else { return Point::ORIGIN };
     if s <= s0 {
         return p0;

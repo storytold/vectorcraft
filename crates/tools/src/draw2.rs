@@ -114,10 +114,9 @@ pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
 pub const MIN_BRUSH_SIZE: f64 = 0.1;
 
-/// The modes the Blob Brush's Size takes (`sizeMode`). The Eraser's Size takes every
-/// [`vectorcraft_brush::Variation`].
-pub const BLOB_SIZE_MODES: [vectorcraft_brush::Variation; 3] =
-    [vectorcraft_brush::Variation::Fixed, vectorcraft_brush::Variation::Pressure, vectorcraft_brush::Variation::StylusWheel];
+/// The least half-length, in points, of the short axis of a Blob Brush tip that `path.blob` paints as
+/// the area between neighboring tips. A thinner sliver is below what uniting those areas resolves.
+pub const MIN_HALF_AXIS: f64 = 0.005;
 
 /// A pen's tilt as a lean on the page (each tilt's tangent) and its angle from upright in degrees,
 /// as Pointer Events' tiltX and tiltY convert to an altitude and an azimuth.
@@ -127,17 +126,19 @@ fn pen_lean(tilt: [f32; 2]) -> ([f64; 2], f64) {
 }
 
 /// Which way pose `q` leans, in degrees counter-clockwise on the page from leaning to the right,
-/// when it leans 1° or more from upright (`path.eraseRegion` keeps the bearing before a pen
-/// nearer upright than that).
+/// when it leans 1° or more from upright (`path.blob` and `path.eraseRegion` keep the bearing before
+/// a pen nearer upright than that).
 pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
     let ([x, y], from_upright) = pen_lean(q.tilt?);
-    (from_upright >= 1.0).then(|| (-y).atan2(x).to_degrees())
+    // Leaning straight left is 180°, also where `-y` is -0 and `atan2` gives -180°.
+    (from_upright >= 1.0).then(|| craft_geom::normalize_deg((-y).atan2(x).to_degrees()))
 }
 
-/// The 0..1 that each of the Eraser's variation modes Pressure, Tilt, Bearing, Rotation and Stylus
-/// Wheel reads, in that order, from a pen at `pressure` (0..1) held as `pose`, leaning toward
-/// `bearing` (degrees, from [`pen_bearing`]): 0 gives the value less its variation and 1 the value
-/// plus it, as `path.eraseRegion` reads a stroke's points. Tilt reads 1 upright and 0 lying flat;
+/// The 0..1 that each of the Blob Brush's and the Eraser's variation modes Pressure, Tilt, Bearing,
+/// Rotation and Stylus Wheel reads, in that order, from a pen at `pressure` (0..1) held as `pose`,
+/// leaning toward `bearing` (degrees, from [`pen_bearing`]): 0 gives the value less its variation and
+/// 1 the value plus it, as `path.blob` and `path.eraseRegion` read a stroke's points. Tilt reads 1
+/// upright and 0 lying flat;
 /// Bearing and Rotation read ½ plus the angle over 360°, the rotation turned counter-clockwise;
 /// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
 pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
