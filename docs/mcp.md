@@ -7971,9 +7971,13 @@ back arrow, Exit Isolation Mode) leaves mask editing the same way, in one undo s
 the editing layer. With gradient mesh points picked, `opacity` goes to those points (see Picking several mesh points).
 `transparency.set` with `target: "contents"` changes the objects inside the given or selected groups, layers and blends,
 `isolate`, `knockout` and `knockoutShape` included, and the groups, layers and blends keep their own values. While a mask
-is edited, a call without `ids` or `id` changes the objects inside the masked object. A member of a compound path or
-compound shape, given or selected, takes the values itself, as in the `appearance.*` commands, and the compound keeps
-its own. A graph does not store `isolate`, `knockout` and `knockoutShape` for the paths of a series.
+is edited, a call without `ids` or `id` changes the masked object itself, or the objects inside it with
+`target: "contents"`. The contents of a layer that `layer.target` targets, or whose mask is edited, are its visible,
+unlocked art that is not on a locked artboard: its other objects keep their values. After `layer.target` with
+`preserveSelection: true`, the contents are the objects that stayed selected. With `ids` or `id`, the hidden and locked
+objects inside change too. A member of a compound path or compound shape, given or selected, takes the values itself,
+as in the `appearance.*` commands, and the compound keeps its own. A graph does not store `isolate`, `knockout` and
+`knockoutShape` for the paths of a series.
 
 ```json
 {"name":"run_command","arguments":{"command":"transparency.set","params":{"ids":[12],"opacity":40,"blend":"Multiply"}}}

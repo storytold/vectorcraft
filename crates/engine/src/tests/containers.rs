@@ -159,20 +159,34 @@ fn transparency_of_contents_goes_into_the_masked_group() {
     assert!(s.doc().unwrap().doc == before);
 }
 
-/// The contents of a targeted layer are its unlocked objects, also while the layer's opacity mask is edited.
+/// The contents of a targeted layer are its visible, unlocked objects, also while the layer's opacity mask is
+/// edited. A layer given by id changes its locked and hidden objects too.
 #[test]
 fn transparency_of_a_layers_contents_leaves_locked_objects() {
-    for masked in [false, true] {
+    for (masked, given, flag, value) in [
+        (false, false, "locked", true),
+        (false, false, "visible", false),
+        (true, false, "locked", true),
+        (true, false, "visible", false),
+        (false, true, "locked", true),
+        (false, true, "visible", false),
+        (true, true, "locked", true),
+    ] {
         let mut s = session();
         let (_, [a, b]) = group(&mut s);
-        run(&mut s, "object.setProps", json!({"ids": [b.0], "locked": true}));
+        run(&mut s, "object.setProps", json!({"ids": [b.0], flag: value}));
         let layer = s.doc().unwrap().doc.layers[0].id;
         run(&mut s, "layer.target", json!({"id": layer.0}));
         if masked {
             assert_eq!(run(&mut s, "transparency.makeOpacityMask", json!({}))["editing"], true);
         }
-        run(&mut s, "transparency.set", json!({"target": "contents", "opacity": 40}));
-        assert_eq!([layer, a, b].map(|id| node(&s, id).opacity), [1.0, 0.4, 1.0], "masked: {masked}");
+        let mut p = json!({"target": "contents", "opacity": 40});
+        if given {
+            p["ids"] = json!([layer.0]);
+        }
+        run(&mut s, "transparency.set", p);
+        let kept = if given { 0.4 } else { 1.0 };
+        assert_eq!([layer, a, b].map(|id| node(&s, id).opacity), [1.0, 0.4, kept], "masked: {masked}, given: {given}, {flag}");
     }
 }
 
