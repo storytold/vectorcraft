@@ -133,9 +133,12 @@ thread_local! {
     static NESTED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The objects in the baked art of the instances inside the art of other instances that
     /// [`bake_node`] baked for one export and then left as they are, counted with
-    /// [`NESTED_NODES`] against [`crate::SYMBOL_ART_MAX_NODES`] before more art is baked. Never
-    /// given back.
+    /// [`NESTED_NODES`] against [`crate::SYMBOL_ART_MAX_NODES`] before more art is baked. Given
+    /// back only with an attempt that is discarded and made again ([`restore_nested`]).
     static NESTED_DROPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the art that [`crate::group::members_as_drawn`] makes of instances inside the art of
+    /// others counts in [`NESTED_NODES`]: while an export bakes, outside [`uncounted`].
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While [`bake_document_placing_symbols`] bakes: the symbols whose instances become their
     /// placed art ([`placed_symbol_art`]).
     static PLACING: std::cell::RefCell<Option<Rc<Placing>>> = const { std::cell::RefCell::new(None) };
@@ -741,11 +744,17 @@ fn capture_baked_lobes<T>(bake: impl FnOnce() -> T) -> (T, bool) {
 /// mask baked one level deeper when it holds instances that [`bake_document_placing_symbols`]
 /// places ([`holds_placed_symbol`]), so the mask masks with the art the instances draw. The art is
 /// baked only while the object baked from `n` still carries `n`'s mask art; art already baked
-/// with `n`'s recolored or placed form is not baked again. A ruler guide's mask stays as it is. In
-/// a clipping path, symbol instances stay as they are ([`CLIPPING_PATH`]), except in the art of the
+/// with `n`'s recolored or placed form is not baked again. A ruler guide's mask stays as it is. The
+/// instances left in the art of an instance drawn with its own effects
+/// ([`vectorcraft_doc::NodeExtras::drawn_instance`]) are baked as instances inside the art of another.
+/// In a clipping path, symbol instances stay as they are ([`CLIPPING_PATH`]), except in the art of the
 /// masks there.
 fn bake_node(d: &mut Document, n: &Node) -> Option<Node> {
-    baked_with_lobes(|| bake_node_inner(d, n))
+    let deeper = usize::from(n.extras().drawn_instance);
+    INSTANCE_DEPTH.set(INSTANCE_DEPTH.get() + deeper);
+    let out = baked_with_lobes(|| bake_node_inner(d, n));
+    INSTANCE_DEPTH.set(INSTANCE_DEPTH.get() - deeper);
+    out
 }
 
 fn baked_with_lobes(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
@@ -1266,7 +1275,8 @@ pub fn fresh_ids(d: &mut Document, n: &mut Node, seen: &mut std::collections::Ha
 
 /// Give duplicated nodes new IDs and report each reassignment. With `masks`, the nodes in opacity
 /// mask art whose IDs it lists get new IDs too. Other mask art keeps its IDs, which seed its random
-/// Transform effects.
+/// Transform effects, but for the pieces that an object's own effects drew there
+/// ([`vectorcraft_doc::NodeExtras::drawn_object`]).
 pub fn fresh_ids_with(
     d: &mut Document,
     n: &mut Node,
@@ -1308,9 +1318,9 @@ fn fresh_ids_in(
     }
     // The pieces of a member's own effects have ids of their own from here on, in masks too.
     if let Some(extras) = n.extras_if_any() {
-        extras.drawn_object = false;
+        (extras.drawn_object, extras.drawn_instance) = (false, false);
         if let Some(mask) = extras.mask.as_mut().filter(|m| holds_drawn_object(&m.art)) {
-            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None);
+            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None, renamed);
         }
     }
     let clip_paint = n.extras().clip_paint_bounds.is_some();
@@ -1355,23 +1365,38 @@ fn holds_drawn_object(n: &Node) -> bool {
 
 /// Give the pieces of each object in mask art `n` that its own effects drew
 /// ([`vectorcraft_doc::NodeExtras::drawn_object`]) ids of their own, and take the mark off. The
-/// object keeps its id. `object` is the id of the one `n` is a piece of.
-fn own_drawn_piece_ids(d: &mut Document, n: &mut Node, object: Option<NodeId>) {
+/// object keeps its id. `object` is the id of the one `n` is a piece of. The pieces of a symbol
+/// instance ([`vectorcraft_doc::NodeExtras::drawn_instance`]) have the ids of its symbol's art, which
+/// other instances share: each piece gets a new one. Reports each new id to `renamed`.
+fn own_drawn_piece_ids(d: &mut Document, n: &mut Node, object: Option<NodeId>, renamed: &mut impl FnMut(NodeId, NodeId)) {
     let id = n.id;
     if object == Some(id) {
         n.id = d.alloc_id();
+        renamed(id, n.id);
     }
     let mut pieces_of = object;
+    let mut instance = false;
     if let Some(extras) = n.extras_if_any() {
         if std::mem::take(&mut extras.drawn_object) {
             pieces_of = Some(id);
         }
+        instance = std::mem::take(&mut extras.drawn_instance);
         if let Some(mask) = extras.mask.as_mut().filter(|m| holds_drawn_object(&m.art)) {
-            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None);
+            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None, renamed);
         }
     }
+    if instance {
+        let mut taken = HashSet::new();
+        n.walk(&mut |c| {
+            taken.insert(c.id);
+        });
+        for c in n.children_mut().into_iter().flatten() {
+            fresh_ids_in(d, Arc::make_mut(c), &mut taken, &HashSet::new(), None, false, renamed);
+        }
+        return;
+    }
     for c in n.children_mut().into_iter().flatten() {
-        own_drawn_piece_ids(d, Arc::make_mut(c), pieces_of);
+        own_drawn_piece_ids(d, Arc::make_mut(c), pieces_of, renamed);
     }
 }
 
@@ -1578,15 +1603,21 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     // The members' raster effects then follow the Transform effects of `n` as well.
     let later = crate::raster::LaterGroups::enter(n);
+    // What the live members draw and the other members share one total of placed art.
+    let total = crate::group::PlacedTotal::enter();
+    let before = nested_counts();
     let mut m = crate::reshape::evaluated(Some(d), n);
     crate::group::drop_shaper_sources(&mut m);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
     if !kept {
+        // [`evaluate_container`] draws the instances in the live objects of `n` again.
+        restore_nested(before);
         return None;
     }
     // The members' own effects run first, as on the canvas.
     crate::group::members_as_drawn(Some(d), &mut m);
+    drop(total);
     drop(later);
     reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
@@ -2035,6 +2066,7 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
         DROPPED_NODES.with(|c| c.replace(0)),
         LEVEL.with(|c| c.replace(1)),
         UNWRITTEN.with(|c| c.replace(false)),
+        COUNTING.replace(true),
         CLIPPING_PATH.with(|c| c.replace(false)),
     );
     let _repeaters = RepeaterBudget::enter();
@@ -2060,7 +2092,7 @@ pub fn bake_document_placing_symbols(doc: &Document, clip_slices: bool, layers: 
 }
 
 /// Restores what [`bake`] changes in the thread's baking state when it ends.
-struct Restore(Option<Rc<Placing>>, u64, u64, usize, bool, bool);
+struct Restore(Option<Rc<Placing>>, u64, u64, usize, bool, bool, bool);
 
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -2069,8 +2101,78 @@ impl Drop for Restore {
         DROPPED_NODES.with(|c| c.set(self.2));
         LEVEL.with(|c| c.set(self.3));
         UNWRITTEN.with(|c| c.set(self.4));
-        CLIPPING_PATH.with(|c| c.set(self.5));
+        COUNTING.set(self.5);
+        CLIPPING_PATH.with(|c| c.set(self.6));
     }
+}
+
+/// The count of [`NESTED_NODES`] that the art of a symbol instance starts from, for an instance inside
+/// the art of others: `inside` a symbol whose art is being made, or in art that this bakes for one.
+/// `None` for other instances and where no export counts them.
+pub(crate) fn nested_count(inside: bool) -> Option<u64> {
+    (COUNTING.get() && (inside || INSTANCE_DEPTH.get() > 0)).then(|| NESTED_NODES.get())
+}
+
+/// Do `total` objects of nested symbol art, with [`NESTED_DROPPED`], keep to
+/// [`crate::SYMBOL_ART_MAX_NODES`]?
+pub(crate) fn nested_has_room(total: u64) -> bool {
+    total.saturating_add(NESTED_DROPPED.get()) <= crate::SYMBOL_ART_MAX_NODES
+}
+
+/// Raise [`NESTED_NODES`] to `total`, unless the art made since has passed it already. `false`, with
+/// the count as it was, when the total and [`NESTED_DROPPED`] pass [`crate::SYMBOL_ART_MAX_NODES`]; art
+/// `made` already then counts as dropped.
+pub(crate) fn nested_reaches(total: u64, made: bool) -> bool {
+    let (before, dropped) = (NESTED_NODES.get(), NESTED_DROPPED.get());
+    let total = total.max(before);
+    let fits = nested_has_room(total);
+    if fits {
+        NESTED_NODES.set(total);
+    } else if made {
+        NESTED_DROPPED.set(dropped.saturating_add(total - before));
+    }
+    fits
+}
+
+/// The objects of nested symbol art counted so far, in [`NESTED_NODES`] and [`NESTED_DROPPED`], before
+/// an attempt that may be discarded and made again.
+pub(crate) fn nested_counts() -> (u64, u64) {
+    (NESTED_NODES.get(), NESTED_DROPPED.get())
+}
+
+/// Go back to the counts [`nested_counts`] gave before an attempt that is discarded.
+pub(crate) fn restore_nested((nodes, dropped): (u64, u64)) {
+    NESTED_NODES.set(nodes);
+    NESTED_DROPPED.set(dropped);
+}
+
+/// Run `f` as an export that has counted no nested symbol art does; what `f` gives and the counts
+/// after it ([`nested_counts`]).
+#[cfg(test)]
+pub(crate) fn counting_nested<T>(f: impl FnOnce() -> T) -> (T, (u64, u64)) {
+    let (before, counting) = (nested_counts(), COUNTING.replace(true));
+    restore_nested((0, 0));
+    let out = f();
+    let counted = nested_counts();
+    restore_nested(before);
+    COUNTING.set(counting);
+    (out, counted)
+}
+
+/// Put [`NESTED_NODES`] back to `count`, which [`nested_count`] gave for an instance whose art is then
+/// not made.
+pub(crate) fn nested_back_to(count: Option<u64>) {
+    if let Some(count) = count {
+        NESTED_NODES.set(count);
+    }
+}
+
+/// Run `f` without counting the art it makes in [`NESTED_NODES`], for art that a limit of its own counts.
+pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
+    let counting = COUNTING.replace(false);
+    let out = f();
+    COUNTING.set(counting);
+    out
 }
 
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
@@ -2096,6 +2198,7 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
         DROPPED_NODES.with(|c| c.replace(0)),
         LEVEL.with(|c| c.replace(1)),
         UNWRITTEN.with(|c| c.replace(false)),
+        COUNTING.replace(true),
         CLIPPING_PATH.with(|c| c.replace(false)),
     );
     let _repeaters = RepeaterBudget::enter();

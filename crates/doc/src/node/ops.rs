@@ -145,10 +145,17 @@ impl Node {
     /// ([`Self::effects_on_pieces`]), marked so that a Pathfinder effect among them combines only
     /// faces ([`crate::NodeExtras::object_pieces`]).
     pub(crate) fn take_effects_on_pieces(&mut self, from: &Node) {
-        self.appearance.effects = from.effects_on_pieces();
-        if !self.appearance.effects.iter().all(crate::Effect::goes_on_art) {
+        self.appearance.effects.clear();
+        self.add_effects_on_pieces(from);
+    }
+
+    /// [`Self::take_effects_on_pieces`] after the effects that this group has already.
+    pub(crate) fn add_effects_on_pieces(&mut self, from: &Node) {
+        let effects = from.effects_on_pieces();
+        if !effects.iter().all(crate::Effect::goes_on_art) {
             self.extras_mut().object_pieces = true;
         }
+        self.appearance.effects.extend(effects);
     }
 
     /// Does this group hold the flat pieces of one object, with a visible 3D effect still to build
