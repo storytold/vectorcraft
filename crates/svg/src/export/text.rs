@@ -166,8 +166,8 @@ impl Writer<'_> {
     /// as the canvas paints them, the object's own fills and strokes on the glyph outlines: those
     /// below the Characters row under the characters, the others over them. The type path paints
     /// behind the characters through the path writer, including its stack filters. The object's own
-    /// fill and stroke over characters without paint, and its own stroke under filled ones, are the
-    /// paint of the live text where that draws the same picture ([`own_paint::own_paint`]).
+    /// fill and stroke over characters without paint, and its own stroke under or over filled ones,
+    /// are the paint of the live text where that draws the same picture ([`own_paint::own_paint`]).
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in

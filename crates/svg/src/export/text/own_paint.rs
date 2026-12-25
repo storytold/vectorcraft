@@ -1,6 +1,6 @@
 //! Type whose characters have no paint, painted by the object's own fill and stroke, as type whose
-//! characters have that paint, where SVG text draws the same picture. So is filled type over a
-//! stroke of the object's own.
+//! characters have that paint, where SVG text draws the same picture. So is filled type over or
+//! under a stroke of the object's own.
 
 use super::{Affine, AppearanceItem, BlendMode, CharStyle, FontDb, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale};
 use crate::css::FaceNames;
@@ -32,8 +32,9 @@ pub(super) struct OwnPaint {
 /// effects, the characters have no paint, inline graphic or color glyph of their own, and a reader
 /// sets them as the layout does ([`reads_alike`], [`shaped_alike`]).
 ///
-/// Characters with solid fills and no stroke keep their fills over one opaque stroke of the object
-/// below its contents. The import reads that stroke back as the object's own.
+/// Characters with solid fills and no stroke keep their fills with one opaque stroke of the object,
+/// below or above its contents. The import reads a stroke below them back as the object's own, and
+/// one above them as the characters'.
 ///
 /// A fill or stroke alone can be see-through. Its opacity goes on the element
 /// (<https://www.w3.org/TR/SVG2/render.html#ObjectAndGroupOpacityProperties>), which composites
@@ -60,7 +61,7 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
     let painted = t.runs.iter().any(|r| !r.style.fill.is_none());
     let (_, above) = n.appearance.split_contents();
     let (fill, st, stroke_first) = match (first, second) {
-        (AppearanceItem::Stroke(s), None) if painted && s.opacity >= 1.0 && !above.iter().any(shows) => (None, Some(s), true),
+        (AppearanceItem::Stroke(s), None) if painted && s.opacity >= 1.0 => (None, Some(s), !above.iter().any(shows)),
         _ if painted => return None,
         (AppearanceItem::Fill(f), None) => (Some(f), None, false),
         (AppearanceItem::Stroke(s), None) => (None, Some(s), false),
