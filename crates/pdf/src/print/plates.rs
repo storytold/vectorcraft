@@ -11,7 +11,7 @@ use vectorcraft_brush::serde_json::{Value, to_value};
 use vectorcraft_color::cms::{self, Cms, Model, ProfileKind};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
-use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, visit_node_colors};
+use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, tree_blends_on_spot_ink, visit_node_colors};
 use vectorcraft_doc::overprint::{
     DiscardWhite, OverprintBlack, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws, is_black_ink,
     is_colorized_image, refuses_colorize,
@@ -26,6 +26,11 @@ use vectorcraft_doc::{
 
 use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PrintInk, PrintSettings, overprint_black_spots};
 use crate::output::CmykImages;
+
+/// Whether plate `plate` is a spot ink's. A spot ink named like a process plate prints on that plate.
+fn spot_plate(plate: &str) -> bool {
+    !cms::PROCESS_PLATES.contains(&plate)
+}
 
 /// The options of [`super::PrintOutput::inks`] by ink name, the first for a name winning: looked
 /// up, not searched for each ink.
@@ -353,6 +358,9 @@ impl Drawn {
 struct IsolatedCopies<'m, 'a> {
     masks: &'m mut MaskArt<'a>,
     discard_white: &'m DiscardWhite,
+    /// The plate is a spot ink's: the copies blend with the modes the ink takes
+    /// ([`tree_blends_on_spot_ink`]), as the art of the document already does.
+    spot_ink: bool,
     /// The name of the copy of each symbol.
     symbols: BTreeMap<String, String>,
     /// The name of the copy of each pattern, and whether all of its paint overprints
@@ -364,10 +372,18 @@ struct IsolatedCopies<'m, 'a> {
 }
 
 impl<'m, 'a> IsolatedCopies<'m, 'a> {
-    /// Adds the copies after the definitions of `d`, a clone of the document of `masks`.
-    fn add(d: &mut Document, masks: &'m mut MaskArt<'a>, discard_white: &'m DiscardWhite) {
-        let mut copies =
-            Self { masks, discard_white, symbols: BTreeMap::new(), patterns: BTreeMap::new(), pending_symbols: vec![], pending_patterns: vec![] };
+    /// Adds the copies after the definitions of `d`, a clone of the document of `masks`. With
+    /// `spot_ink`, the art of `d` has the modes of [`tree_blends_on_spot_ink`] already.
+    fn add(d: &mut Document, masks: &'m mut MaskArt<'a>, discard_white: &'m DiscardWhite, spot_ink: bool) {
+        let mut copies = Self {
+            masks,
+            discard_white,
+            spot_ink,
+            symbols: BTreeMap::new(),
+            patterns: BTreeMap::new(),
+            pending_symbols: vec![],
+            pending_patterns: vec![],
+        };
         for n in d.layers.iter_mut().chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
             copies.visit(n, Drawn::default());
         }
@@ -449,6 +465,9 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
         } else if let Some(source) = self.masks.symbol_defs.get(name.as_str()) {
             let mut symbol = (*source).clone();
             if self.masks.number_copy(std::slice::from_mut(&mut symbol.art)) {
+                if self.spot_ink {
+                    tree_blends_on_spot_ink(Arc::make_mut(&mut symbol.art));
+                }
                 symbol.name = self.masks.private_name(name, "isolated");
                 let source = std::mem::replace(name, symbol.name.clone());
                 self.symbols.insert(source.clone(), symbol.name.clone());
@@ -469,6 +488,11 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
         let mut tile = (*source).clone();
         if !self.masks.number_copy(&mut tile.art) {
             return false;
+        }
+        if self.spot_ink {
+            for n in &mut tile.art {
+                tree_blends_on_spot_ink(Arc::make_mut(n));
+            }
         }
         tile.name = self.masks.private_name(pattern, "isolated");
         let overprints = tile.art.iter().all(|n| overprints_throughout(n, self.discard_white));
@@ -600,7 +624,8 @@ impl<'a> Separator<'a> {
         let colors = self.colors.clone();
         let swatches = self.brush_swatches.get_or_init(|| Arc::new(swatch_document(self.doc))).clone();
         let plate = plate.to_owned();
-        if self.postscript {
+        let spot = spot_plate(&plate);
+        let made = if self.postscript {
             let policy = discard_white.clone();
             vectorcraft_doc::BrushPlate::postscript(
                 move |piece| {
@@ -613,7 +638,8 @@ impl<'a> Separator<'a> {
             )
         } else {
             vectorcraft_doc::BrushPlate::with_source_symbols(move |piece| colors.node(&swatches, &plate, piece), Some(discard_white), symbols)
-        }
+        };
+        made.on_spot_ink(spot)
     }
 
     /// Whether paint `p` puts none of ink `plate` down: a solid color, a gradient whose every stop
@@ -792,7 +818,8 @@ impl<'a> Separator<'a> {
 
     /// The document as plate `plate`: art, symbols, pattern tiles and images in the grey of the
     /// ink's coverage. Opacity masks keep their source pixels. Overprinting fills and strokes
-    /// darken so the underlying plate shows through where they have none of this ink.
+    /// darken so the underlying plate shows through where they have none of this ink. On a spot
+    /// ink's plate, art blends with the modes the ink takes ([`BlendMode::on_spot_ink`]).
     pub fn plate(&self, plate: &str) -> Document {
         self.plate_inner(plate, false)
     }
@@ -816,9 +843,18 @@ impl<'a> Separator<'a> {
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
         let keep_stamp_symbols = (self.postscript || source.setup.discard_white_overprint) && mask_brushes.uses_symbols();
         let mut brush_symbols = BTreeMap::new();
+        let spot_ink = spot_plate(plate);
+        if spot_ink {
+            // Before the isolated copies and the overprints: paint whose mode becomes Normal overprints
+            // as any other.
+            let definitions = d.symbols.iter_mut().map(|s| &mut s.art).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
+            for n in d.layers.iter_mut().chain(definitions) {
+                tree_blends_on_spot_ink(Arc::make_mut(n));
+            }
+        }
         // PostScript plates have no transparency groups.
         if !self.postscript {
-            IsolatedCopies::add(&mut d, &mut masks, &discard_white);
+            IsolatedCopies::add(&mut d, &mut masks, &discard_white, spot_ink);
         }
         // The definitions after those of the source are the copies that isolating objects draw.
         let (symbol_count, pattern_count) = (source.symbols.len(), source.patterns.len());
@@ -3126,6 +3162,16 @@ mod mask_tests {
         appearance.stroke_mut().unwrap().brush = Some(brush.into());
         let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[(10.0, 30.0).into(), (90.0, 30.0).into()], false)]);
         Node::path(id, path, appearance)
+    }
+
+    /// Brush art, made for the plate when its stroke is drawn, takes the modes of spot inks there.
+    #[test]
+    fn a_spot_inks_plate_makes_its_brush_art_for_a_spot_ink() {
+        let doc = Document::new(100.0, 100.0);
+        for postscript in [false, true] {
+            let on_spot_ink = |ink: &str| Separator::new(&doc, &PrintSettings::default(), postscript).plate(ink).brush_plate.unwrap().is_spot_ink();
+            assert!(on_spot_ink("Gold") && !on_spot_ink("Cyan"), "PostScript: {postscript}");
+        }
     }
 
     #[test]

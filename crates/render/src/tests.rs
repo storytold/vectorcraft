@@ -41,6 +41,7 @@ mod rasterize;
 mod setup;
 mod sharedmasks;
 mod sourceicc;
+mod spotblend;
 mod spotgradient;
 mod stackedmasks;
 mod strokegradient;

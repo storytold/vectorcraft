@@ -4428,6 +4428,27 @@ fn nested_brushes_are_removed_from_stamp_text_frames() {
     }
 }
 
+/// Brush art in Difference blends as Normal on a spot plate, so it overprints with its stroke. On a
+/// process plate it keeps its mode, which leaves it out of the overprint.
+#[test]
+fn brush_art_in_difference_overprints_on_a_spot_plate() {
+    use vectorcraft_doc::{BrushPlate, overprint::DiscardWhite};
+    let mut art = rect_art(10.0, 4.0);
+    art.appearance.fill_mut().unwrap().blend = BlendMode::Difference;
+    let brush = art_brush(art, ArtScale::Stretch);
+    let mut stroke = stroke(1.0);
+    stroke.overprint = true;
+    for (spot, want) in [(true, (BlendMode::Normal, true)), (false, (BlendMode::Difference, false))] {
+        let plate = BrushPlate::postscript(|_| {}, DiscardWhite::new(false), Default::default()).on_spot_ink(spot);
+        let (pieces, _) = drawing_pieces(&Document::new(1.0, 1.0), &brush, &line(20.0, 50.0, 220.0, 50.0), &stroke, Some(&plate));
+        let mut fills = Vec::new();
+        for piece in &pieces {
+            piece.walk(&mut |n| fills.extend(n.appearance.fill().map(|f| (f.blend, f.overprint))));
+        }
+        assert!(!fills.is_empty() && fills.iter().all(|f| *f == want), "spot {spot}: {fills:?}");
+    }
+}
+
 #[test]
 fn clipped_text_frame_paints_participate_in_brush_overprint() {
     use vectorcraft_doc::{BrushPlate, TextKind, TextObject, overprint::DiscardWhite};

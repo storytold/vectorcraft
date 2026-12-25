@@ -1029,6 +1029,19 @@ pub(crate) fn draws_from_whole_color(effects: &[vectorcraft_doc::Effect]) -> boo
             && crate::effects::raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Pixel(p) if redraws_tones(p))))
 }
 
+/// Where `effects` draw from the art's own colors ([`draws_from_whole_color`]), how many of them at
+/// the start of the list are drawn in those colors too, with the art: those up to the last visible
+/// Rasterize that reads whole colors or has an effect after it that does, as its image holds the
+/// shadows and glows before it. The other shadows and glows blend with the plates. `None` where the
+/// effects draw from the art as the plates show it.
+pub(crate) fn effects_in_source_colors(effects: &[vectorcraft_doc::Effect]) -> Option<usize> {
+    let rasterizes = |at: &usize| effects[*at].visible && effects[*at].id == crate::effects::RASTERIZE;
+    draws_from_whole_color(effects).then(|| {
+        let last = (0..effects.len()).rev().filter(rasterizes).find(|at| draws_from_whole_color(&effects[*at..]));
+        last.map_or(0, |at| at + 1)
+    })
+}
+
 /// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
 /// effects of `effects` that [`Renderer::raster_fx`] draws (the last [`MAX_RASTERIZE`]).
 pub fn draws_transparent_bitmap(effects: &[vectorcraft_doc::Effect]) -> bool {

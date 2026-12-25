@@ -233,7 +233,10 @@ pub struct SvgSourceId {
 
 /// The ink conversion applied to generated brush art in a prepared print plate.
 #[derive(Clone)]
-pub struct BrushPlate(Arc<BrushPlateData>);
+pub struct BrushPlate {
+    data: Arc<BrushPlateData>,
+    spot_ink: bool,
+}
 
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
@@ -254,15 +257,28 @@ impl BrushPlate {
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false }))
+        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false };
+        Self { data: Arc::new(data), spot_ink: false }
+    }
+
+    /// The same for a spot ink's plate when `spot_ink`: brush art blends on it with the modes the
+    /// ink takes ([`inks::tree_blends_on_spot_ink`]).
+    #[must_use]
+    pub fn on_spot_ink(self, spot_ink: bool) -> Self {
+        Self { spot_ink, ..self }
+    }
+
+    /// Whether this is a spot ink's plate ([`Self::on_spot_ink`]).
+    pub fn is_spot_ink(&self) -> bool {
+        self.spot_ink
     }
 
     pub fn source_symbol_art(&self, name: &str) -> Option<&Node> {
-        self.0.symbols.get(name).map(Arc::as_ref)
+        self.data.symbols.get(name).map(Arc::as_ref)
     }
 
     pub fn has_source_symbols(&self) -> bool {
-        !self.0.symbols.is_empty()
+        !self.data.symbols.is_empty()
     }
 
     /// Keep a converter for brush artwork drawn on PostScript plates.
@@ -271,19 +287,20 @@ impl BrushPlate {
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true }))
+        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true };
+        Self { data: Arc::new(data), spot_ink: false }
     }
 
     pub fn is_postscript(&self) -> bool {
-        self.0.postscript
+        self.data.postscript
     }
 
     pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
-        self.0.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
+        self.data.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
     }
 
     pub fn convert(&self, piece: &mut Node) {
-        (self.0.convert)(piece);
+        (self.data.convert)(piece);
     }
 }
 
@@ -295,7 +312,7 @@ impl std::fmt::Debug for BrushPlate {
 
 impl PartialEq for BrushPlate {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.data, &other.data) && self.spot_ink == other.spot_ink
     }
 }
 
