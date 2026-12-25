@@ -80,7 +80,7 @@ pub(crate) use bounds::{
     painted_cull_bounds, painted_reach, path_cull_bounds, plain_cull_bounds, rasterize_stage, three_d_art_bounds, with_own_raster_reach,
 };
 #[cfg(test)]
-pub(crate) use bounds::{drawn_bounds, effect_cull_bounds_with_budget, visual_bounds};
+pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};

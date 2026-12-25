@@ -1836,7 +1836,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let doc = &*filled;
             let mut enc = Encoded::default();
             // File Info as an XMP packet (PNG and PNG-8 take text chunks instead, below).
-            if matches!(format, RasterFormat::Jpeg | RasterFormat::Tiff | RasterFormat::WebP) {
+            if matches!(format, RasterFormat::Jpeg | RasterFormat::Tiff | RasterFormat::WebP | RasterFormat::Psd) {
                 settings.xmp = xmp_packet(doc.info_title(), &doc.metadata);
                 if format == RasterFormat::Jpeg && settings.xmp.as_deref().is_some_and(|xmp| !fits_jpeg(xmp)) {
                     settings.xmp = None;

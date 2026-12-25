@@ -887,6 +887,48 @@ fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_each_copys_shadow() {
     assert_eq!(far, 0, "the expanded copies draw as the shape did");
 }
 
+/// Expand Brush Strokes on a compound shape whose only raster effect is a shadow on its own fill, with
+/// its Transform effect making a copy: one group per copy, each with its fill, which has the shadow,
+/// and its brush art, that draws as the shape did.
+#[test]
+fn expanding_a_compound_whose_copies_carry_a_fills_shadow_keeps_each_copys_shadow() {
+    let (mut s, shape, _, loose) = compound_with_unused_paint("object.compoundShape.make");
+    run(&mut s, "edit.clear", json!({"ids": [loose.0]}));
+    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+    s.edit("Fill shadow", |d, _| {
+        let params = json!({"x": 5, "y": 40, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        let fill = d.node_mut(shape).unwrap().appearance.items.iter_mut().find(|i| i.is_fill()).unwrap();
+        fill.effects_mut().push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        Ok(())
+    })
+    .unwrap();
+    let copies = json!({"moveH": 90, "copies": 1});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [shape.0], "item": null}));
+    let render = |s: &Session| {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 100, craft_geom::Affine::IDENTITY, &opts)
+    };
+    let before = render(&s);
+    assert_eq!(before.pixel(120, 70), [0, 255, 0, 255], "the shadow of the copy's fill");
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+    assert!(group.appearance.effects.is_empty(), "nothing is left to apply to all the copies");
+    let copies = group.children().unwrap();
+    assert_eq!(copies.len(), 2);
+    for copy in copies {
+        let (mut brushed, mut shadows) = (0, 0);
+        copy.walk(&mut |n| {
+            brushed += usize::from(vectorcraft_brush::has_brush(n));
+            shadows += n.appearance.items.iter().flat_map(|i| i.effects()).filter(|e| e.id == "stylize.dropShadow").count();
+        });
+        assert_eq!((brushed, shadows), (0, 1), "the brush strokes are art now, and the fill keeps its shadow");
+        assert_eq!(copy.children().unwrap().len(), 2, "the fill and the brush art");
+    }
+    let after = render(&s);
+    let far = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 64).count();
+    assert_eq!(far, 0, "the expanded copies draw as the shape did");
+}
+
 /// Expand Brush Strokes on such a shape keeps its hidden fill and its hidden stroke without a brush in
 /// each copy, hidden and at their place in the paint order, on the copy's own geometry. A hidden
 /// brushed stroke goes, as it does from a shape without copies.
