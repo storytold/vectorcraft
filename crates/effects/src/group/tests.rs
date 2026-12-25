@@ -3922,9 +3922,9 @@ fn the_art_of_a_shaper_group_keeps_its_first_piece() {
     filled.appearance.set_contents_at(below);
     // The left and right ends of the paths each draws, the lowest first: the face and its copy, and
     // the fill, which paints both original shapes and the face, below the face.
-    let faces: [(&str, Node, &[(f64, f64)]); 2] =
-        [("copies", copies(), &[(0.0, 10.0), (20.0, 30.0)]), ("filled", filled, &[(5.0, 15.0), (10.0, 20.0), (5.0, 15.0), (5.0, 15.0)])];
-    for (case, g, want) in faces {
+    for (case, g, want) in
+        [("copies", copies(), vec![(0.0, 10.0), (20.0, 30.0)]), ("filled", filled, vec![(5.0, 15.0), (10.0, 20.0), (5.0, 15.0), (5.0, 15.0)])]
+    {
         let art = evaluate_container(None, &g).unwrap();
         assert!(art.extras().shaper.is_none(), "{case}");
         let mut ends = vec![];
