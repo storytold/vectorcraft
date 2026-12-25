@@ -4198,6 +4198,7 @@ fn places_no_image(n: &Node) -> bool {
         || crate::addons::halftone::has_halftone(n)
         || crate::has_adjustment(n)
         || has_painted_effects(n)
+        || (matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_)) && crate::has_painted_plugin_effect(n))
         || copied_raster_at(n).is_some()
 }
 
@@ -4219,9 +4220,10 @@ fn push_measured_paths(n: &Node, out: &mut PathData) {
 }
 
 /// What the effects `fx` make of the art of `n`, type or an image, as one path with the box that
-/// the next effect takes its reference point from ([`reshape_leaves_checked`]): type without its
-/// inline graphics when it has letters, and an image by its frame. The effects of the fills and
-/// strokes of `n` leave that box as it is. With the [`crate::Carry`] of that pass.
+/// the next effect takes its reference point from ([`reshape_leaves_checked`]): type by its letters
+/// and its painted frame, without its inline graphics when it has either, and an image by its frame.
+/// The effects of the fills and strokes of `n` leave that box as it is. With the [`crate::Carry`] of
+/// that pass.
 fn measured_art(doc: Option<&Document>, n: &Node, fx: &[Effect]) -> (PathData, crate::Carry) {
     let mut one = n.clone();
     one.appearance.effects = fx.to_vec();
@@ -4242,8 +4244,7 @@ fn measured_art(doc: Option<&Document>, n: &Node, fx: &[Effect]) -> (PathData, c
 /// The places that the Transform effects at `at` of `effects` put the Rasterize image of type or an
 /// image in ([`crate::stage_maps`]). `stage` is the object with those effects hidden
 /// ([`crate::staged_effects`]). `None` for any other object, for one in perspective or drawn through
-/// other art (with a 3D effect, Crop Marks, Vector Halftone, a color adjustment or copies that each
-/// carry raster effects), and when its art is empty.
+/// other art ([`places_no_image`]), and when its art is empty.
 pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, effects: &[Effect], at: &[usize]) -> Option<Vec<Affine>> {
     if !matches!(stage.kind, NodeKind::Text(_) | NodeKind::Image(_)) || stage.projection().is_some() || places_no_image(stage) {
         return None;
