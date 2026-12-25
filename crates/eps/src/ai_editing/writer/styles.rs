@@ -1088,9 +1088,10 @@ impl Writer<'_> {
         }
         let saved = (graded.then(|| self.gradient_mark()), self.warnings.len());
         let rule = object_rule(orig);
+        let parts = path.as_ref().map_or(0, |p| subpaths(p).len());
         let text = self
             .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
-            .filter(|t| object_reads(orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t)));
+            .filter(|t| object_reads(orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t, parts)));
         let Some(text) = text else {
             if let Some(mark) = saved.0 {
                 self.gradient_rollback(mark);

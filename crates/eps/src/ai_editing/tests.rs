@@ -16263,6 +16263,135 @@ fn art_brushes_with_options_are_read_back_with_them() {
     }
 }
 
+/// Art and Scatter brushes in Tints and Shades are written in it, and a path with the Art brush, its art
+/// in black, grays and white, comes back as the path with the brush on its stroke.
+#[test]
+fn brushes_in_tints_and_shades_are_read_back_in_them() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
+    let colorization = Colorization::TintsAndShades;
+    let block = |(i, v): (usize, f32)| {
+        let r = Rect::new(10.0 * i as f64, 0.0, 10.0 * i as f64 + 10.0, 8.0);
+        let id = vectorcraft_doc::NodeId(i as u64 + 2);
+        Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(solid(Color::rgb(v, v, v)), Paint::None, 0.0)))
+    };
+    let grays = Node::group(vectorcraft_doc::NodeId(1), [0.0, 0.25, 0.75, 1.0].into_iter().enumerate().map(block).collect());
+    let lib = [
+        Brush { name: "Shaded".into(), kind: BrushKind::Art(ArtBrush { art: grays, colorization, ..ArtBrush::default() }) },
+        Brush { name: "Spray".into(), kind: BrushKind::Scatter(Scatter { art: brush_art_node(), colorization, ..Scatter::default() }) },
+    ];
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &lib);
+    brushed(&mut doc, "Shaded", (20.0, 50.0), (280.0, 60.0), 1.0);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES || w == writer::STROKES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let got = vectorcraft_brush::library(&back);
+    assert_eq!(got.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Shaded", "Spray"]);
+    let (BrushKind::Art(a), BrushKind::Scatter(s)) = (&got[0].kind, &got[1].kind) else { panic!("{got:?}") };
+    assert_eq!((a.colorization, s.colorization), (colorization, colorization));
+    let n = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "the path, not its look: {n:#?}");
+    assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Shaded"));
+}
+
+/// The Art brush `name` in Tints and Shades, its art blocks in as many colors as the reader compares.
+fn many_shades(name: &str) -> vectorcraft_brush::Brush {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let block = |i: u16| {
+        let v = f32::from(i) / 255.0;
+        let r = Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 8.0);
+        let id = vectorcraft_doc::NodeId(u64::from(i) + 2);
+        Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(solid(Color::rgb(v, v, v)), Paint::None, 0.0)))
+    };
+    let grays = Node::group(vectorcraft_doc::NodeId(1), (0..256).map(block).collect());
+    let art = ArtBrush { art: grays, colorization: Colorization::TintsAndShades, ..ArtBrush::default() };
+    Brush { name: name.into(), kind: BrushKind::Art(art) }
+}
+
+/// Paths with an Art brush in Tints and Shades past the comparisons one import makes are written as
+/// their brush's art, with a warning, and those before them come back with the brush. One path with
+/// too many for a whole import doesn't keep the brush off the next.
+#[test]
+fn paths_in_tints_and_shades_past_the_readers_comparisons_are_written_as_art() {
+    // Which paths of so many lines each come back with the brush, and whether writing them warns.
+    let written = |paths: &[usize]| {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("Shaded")]);
+        for (i, lines) in paths.iter().enumerate() {
+            let line = |j: usize| {
+                let y = 20.0 + 20.0 * i as f64 + 2.0 * j as f64;
+                craft_geom::SubPath::polyline(&[(20.0, y).into(), (280.0, y).into()], false)
+            };
+            let red = Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+            let mut path = Node::path(doc.alloc_id(), PathData::new((0..*lines).map(line).collect()), red);
+            path.appearance.stroke_mut().unwrap().brush = Some("Shaded".into());
+            put(&mut doc, path);
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let back = read_back(&doc);
+        let live: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        (live, out.warnings.iter().any(|w| w == writer::STROKES))
+    };
+    assert_eq!(written(&[1]), (vec![true], false));
+    assert_eq!(written(&[5, 1]), (vec![false, true], true));
+    let (live, warned) = written(&[1; 8]);
+    assert!(warned, "some are written as art");
+    assert_eq!((live.first(), live.last()), (Some(&true), Some(&false)), "{live:?}");
+}
+
+/// A save looks at the art of a brush in Tints and Shades as often for many paths past the reader's
+/// comparisons as for few, whether the art's colors were collected before they were spent or were too
+/// much to collect by then. Every path past them is written as its brush's art.
+#[test]
+fn a_save_looks_at_the_art_of_shaded_paths_as_often_for_many_as_for_few() {
+    // The objects a save of `n` paths with each of two brushes visits, and which paths come back
+    // with their brushes.
+    let saved = |n: usize| {
+        let mut doc = Document::new(300.0, 600.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("First"), many_shades("Second")]);
+        for (i, brush) in ["First", "Second"].iter().flat_map(|b| std::iter::repeat_n(*b, n)).enumerate() {
+            let y = 20.0 + 20.0 * i as f64;
+            brushed(&mut doc, brush, (20.0, y), (280.0, y), 1.0);
+        }
+        crate::import::PAINTED_VISITS.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let visits = crate::import::PAINTED_VISITS.get();
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "both brushes are written: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "some paths are written as art: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let live: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        (visits, live)
+    };
+    let ((few, few_live), (many, many_live)) = (saved(6), saved(12));
+    assert!(few > 0);
+    assert_eq!(many, few, "objects visited for twice the paths");
+    // The first brush's paths take the comparisons, and leave too few to collect the second's colors.
+    let first = few_live.iter().take_while(|l| **l).count();
+    assert!((1..6).contains(&first), "{few_live:?}");
+    assert_eq!(few_live, [vec![true; first], vec![false; 12 - first]].concat());
+    assert_eq!(many_live, [vec![true; first], vec![false; 24 - first]].concat());
+}
+
+/// The colors of a brush's art in Tints and Shades are collected only for a path that has the brush: a
+/// save looks at no art of the brushes in the panel that no path has.
+#[test]
+fn a_save_doesnt_look_at_the_art_of_shaded_brushes_no_path_has() {
+    let visits = |used: bool| {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("First"), many_shades("Second")]);
+        if used {
+            brushed(&mut doc, "First", (20.0, 20.0), (280.0, 20.0), 1.0);
+        }
+        crate::import::PAINTED_VISITS.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let visits = crate::import::PAINTED_VISITS.get();
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES || w == writer::STROKES), "{:?}", out.warnings);
+        visits
+    };
+    assert_eq!(visits(false), 0);
+    assert!(visits(true) > 0);
+}
+
 /// A compound path with the Calligraphic brush comes back as that compound path with the brush on its
 /// stroke; a filled ellipse with it comes back with its fill and the brush.
 #[test]
@@ -16802,7 +16931,7 @@ fn brushes_write_the_same_bytes_again() {
 /// that leaves it out: an Art brush whose art is a group with a fill of its own, a Scatter brush whose
 /// art is a path without points, an Art brush whose art is a group without members, Pattern and Bristle
 /// brushes, Art brushes overlapping, with a width that varies, in another direction or with guides
-/// that leave no art between them, Art and Scatter brushes in Tints and Shades or Hue Shift, a
+/// that leave no art between them, Art and Scatter brushes in Hue Shift, a
 /// brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
 /// name from a later one.
 #[test]
@@ -16830,12 +16959,7 @@ fn brushes_the_reader_cant_read_are_left_out() {
         ("width varies", art_with(&|a| a.width_mode = Some(Variation::Pressure))),
         ("direction", art_with(&|a| a.direction = Direction::RightToLeft)),
         ("guides with no art between them", art_with(&|a| a.scale = ArtScale::BetweenGuides { start: 0.5, end: 0.5 })),
-        ("art tints and shades", art_with(&|a| a.colorization = Colorization::TintsAndShades)),
         ("art hue shift", art_with(&|a| a.colorization = hue)),
-        (
-            "scatter tints and shades",
-            BrushKind::Scatter(vectorcraft_brush::Scatter { colorization: Colorization::TintsAndShades, ..scatter.clone() }),
-        ),
         ("scatter hue shift", BrushKind::Scatter(vectorcraft_brush::Scatter { colorization: hue, ..scatter.clone() })),
     ];
     let left_out = |extra: Vec<Brush>, why: &str| {

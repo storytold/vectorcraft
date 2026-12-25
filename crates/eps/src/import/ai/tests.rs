@@ -15056,8 +15056,9 @@ fn a_brushs_art_places_a_version_7_patterns_tiles_with_its_operands() {
     assert!(!vectorcraft_brush::library(&r.doc).iter().any(|b| b.name == "Spray"), "{:?}", r.warnings);
 }
 
-/// A Scatter brush whose 15 numbers start with 1 colors its art with Tints of the stroke, and one
-/// whose 15 numbers start with 0 keeps the art's colors. The field before the art's name doesn't
+/// A Scatter brush whose 15 numbers start with 1 colors its art with Tints of the stroke, one whose
+/// 15 numbers start with 2 with Tints and Shades, and one whose 15 numbers start with 0, or with a
+/// code that isn't read, keeps the art's colors. The field before the art's name doesn't
 /// count: a brush whose first field is 1 is read by its 15 numbers, and one with 8 numbers, as older
 /// files write their brushes, isn't read as a Scatter brush.
 #[test]
@@ -15067,9 +15068,14 @@ fn a_scatter_brush_in_tints_comes_in_tinted() {
         let r = read_ok(&format!("{}{}{}", brush_art("Dot art", 4.0), plugin_object(SCATTER, "Spray", params), layer("")));
         vectorcraft_brush::library(&r.doc).into_iter().find(|b| b.name == "Spray")
     };
-    for (field, first, colorization) in
-        [("2", "1", Colorization::Tints), ("2", "0", Colorization::None), ("1", "1", Colorization::Tints), ("1", "0", Colorization::None)]
-    {
+    for (field, first, colorization) in [
+        ("2", "1", Colorization::Tints),
+        ("2", "0", Colorization::None),
+        ("2", "2", Colorization::TintsAndShades),
+        ("2", "3", Colorization::None),
+        ("1", "1", Colorization::Tints),
+        ("1", "0", Colorization::None),
+    ] {
         let params = format!("{field} /Dot art/ 5 0 0 0 / {first} 1 1 0 1 1 0 0 0 0 0 0 0 0 0");
         let Some(b) = read(&params) else { panic!("{params}: not read") };
         let BrushKind::Scatter(s) = b.kind else { panic!("scatter") };
@@ -15618,6 +15624,30 @@ fn an_art_brush_bends_only_paths_in_solid_fills() {
     ];
     let wrong: Vec<&str> = cases.iter().filter(|(_, art)| brush::art_bends(art)).map(|(why, _)| *why).collect();
     assert!(wrong.is_empty(), "{wrong:?}");
+    // Beside the art, a stroked path that is one point: it draws only with caps that mark it.
+    let beside = |to: f64, cap: LineCap| {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(to, 0.0)], false));
+        let mut line = Node::path(NodeId(91), path, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        line.appearance.stroke_mut().unwrap().cap = cap;
+        brush::art_bends(&Node::group(NodeId(92), vec![Arc::new(plain.clone()), Arc::new(line)]))
+    };
+    assert!(beside(0.0, LineCap::Butt), "a point with butt caps");
+    assert!(!beside(0.0, LineCap::Round), "a point with round caps");
+    assert!(!beside(10.0, LineCap::Butt), "a line");
+}
+
+/// What a writer counts for a copy of a brush's art in a look is what the reader compares: each
+/// object, and only the paints that may draw, so not the fill of a path that is one point.
+#[test]
+fn a_copy_of_a_brushs_art_costs_only_the_paints_the_reader_compares() {
+    use vectorcraft_doc::{Appearance, NodeId};
+    let cost = |to: (f64, f64)| {
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, to.into()], false));
+        let art = Node::path(NodeId(1), line, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        brush::BrushArt::of(&art).copy(&art).compared(3, true)
+    };
+    assert_eq!(cost((10.0, 0.0)), 5, "the object, the group it is in and its fill against three colors");
+    assert_eq!(cost((0.0, 0.0)), 2, "the object and the group it is in");
 }
 
 /// The entries of an Art brush's filter that hold its settings, in the order of its object's numbers 2
@@ -15718,6 +15748,448 @@ fn an_art_brush_with_options_comes_in_brushed_with_them() {
     // At weight 1 the art is 8 across: each block is 4 across, on its side of the line.
     assert!(filled(&across, 50.0, 2.0) && filled(&across, 10.0, -2.0) && !filled(&across, 50.0, -2.0), "across: the wide block below");
     assert!(filled(&along, 50.0, -2.0) && filled(&along, 90.0, 2.0) && !filled(&along, 10.0, 2.0), "along: the narrow block at the end");
+}
+
+/// Blocks side by side, each 2 wide and 4 high, filled with `colors` (red, green and blue, 0 to 1).
+fn blocks(colors: &[[f64; 3]]) -> String {
+    let block = |(i, [r, g, b]): (usize, &[f64; 3])| {
+        let x = 2.0 * i as f64;
+        format!("{} {} {} 0 {r} {g} {b} Xa\n{}f\n", 1.0 - r, 1.0 - g, 1.0 - b, rect_path(x, 0.0, x + 2.0, 4.0))
+    };
+    colors.iter().enumerate().map(block).collect()
+}
+
+/// A file with the Art brush `Ribbon` in Tints and Shades, its art blocks in `grays`, and a path
+/// stroked red with it whose drawn look is `look`. `fill` is the color of the path's fill and
+/// whether it paints, as the style writes them.
+fn shaded_ribbon(grays: &[f64], look: &str, fill: &str) -> String {
+    let (def, style) = ribbon_with(&[(0, "2")]);
+    let gray_blocks = blocks(&grays.iter().map(|v| [*v; 3]).collect::<Vec<_>>());
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{gray_blocks}%AI8_EndBrushPattern\n");
+    let def = def.replace(&lopsided_art("Ribbon art"), &section);
+    let style = style.replace("0 0 0 0 k\n0 0 Xd", fill);
+    let line = "%_20 20 m\n%_100 60 L\n";
+    format!("{def}{style}{}", layer(&format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n{line}%_n\n1 (Inked) XW\n")))
+}
+
+/// Gray `v` in tints and shades of red: black and white stay, and what lies between runs from black
+/// to white through red.
+fn shade_of_red(v: f64) -> [f64; 3] {
+    if v < 0.5 { [2.0 * v, 0.0, 0.0] } else { [1.0, 2.0 * v - 1.0, 2.0 * v - 1.0] }
+}
+
+/// A path whose Art brush is in Tints and Shades comes in brushed where its drawn look has the colors
+/// the brush gives its art, and only those and the path's own fill: a look in the brush's Tints, one
+/// without a color the brush gives, one with a color it doesn't, or one in a swatch's color keeps
+/// the drawn look. A copy in the look on `%_` lines, which isn't drawn, counts neither way. The brush
+/// comes into the panel in Tints and Shades for every look.
+#[test]
+fn an_art_brush_in_tints_and_shades_comes_in_brushed_where_its_look_has_its_colors() {
+    use vectorcraft_brush::{BrushKind, Colorization};
+    let grays = [0.0, 0.25, 0.75, 1.0];
+    let shades = grays.map(shade_of_red);
+    let no_fill = "0 0 0 0 k\n0 0 Xd";
+    let filled = "0 0 1 0 k\n0 1 Xd";
+    let yellow = format!("0 0 1 0 k\n{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let pink = "0 0.5 0.5 0 1 0.5 0.5 Xa\n";
+    let copy = |art: &str| art.lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    let look = blocks(&shades);
+    assert!(look.contains(pink), "{look}");
+    let linked = look.replace(pink, "0 0.5 0.5 0 1 0.5 0.5 (Brand pink) 0 1 Xk\n");
+    let cases = [
+        ("the brush's colors", look.clone(), no_fill, true),
+        ("the brush's colors over the path's fill", format!("{yellow}{look}"), filled, true),
+        ("a fill the path doesn't have", format!("{yellow}{look}"), no_fill, false),
+        ("tints", blocks(&grays.map(|v| [1.0, v, v])), no_fill, false),
+        ("a color missing", blocks(&shades[..3]), no_fill, false),
+        ("a copy in another color", format!("{look}{}", copy(&yellow)), no_fill, true),
+        ("a color only a copy has", format!("{}{}", blocks(&shades[..3]), copy(&blocks(&shades[3..]))), no_fill, false),
+        ("a swatch's color", linked, no_fill, false),
+    ];
+    for (why, look, fill, live) in cases {
+        let r = read_ok(&shaded_ribbon(&grays, &look, fill));
+        let a = art(&r.doc);
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "{why}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{why}: {:?}", r.warnings);
+        let lib = vectorcraft_brush::library(&r.doc);
+        let BrushKind::Art(brush) = brush_named(&lib, "Ribbon") else { panic!("{why}: art") };
+        assert_eq!(brush.colorization, Colorization::TintsAndShades, "{why}");
+        if live {
+            assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"), "{why}");
+        }
+    }
+}
+
+/// A path in Tints and Shades, filled too, opens brushed with up to [`brush::MAX_LOOK_COLORS`]
+/// colors in its brush's art, and keeps its drawn look with more.
+#[test]
+fn an_art_brush_in_tints_and_shades_is_checked_up_to_a_number_of_colors() {
+    let live = |n: usize| {
+        let grays: Vec<f64> = (0..n).map(|i| i as f64 / 1024.0).collect();
+        let look = blocks(&grays.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+        let look = format!("0 0 1 0 k\n{}f\n{look}", rect_path(20.0, 18.0, 100.0, 62.0));
+        let r = read_ok(&shaded_ribbon(&grays, &look, "0 0 1 0 k\n0 1 Xd"));
+        matches!(art(&r.doc)[0].kind, NodeKind::Path { .. })
+    };
+    assert!(live(brush::MAX_LOOK_COLORS));
+    assert!(!live(brush::MAX_LOOK_COLORS + 1));
+}
+
+/// One import compares so many colors with drawn looks ([`brush::MAX_LOOK_COMPARISONS`]): the paths
+/// before that is spent come in brushed, and the ones after keep their drawn looks. The colors of a
+/// brush's art are collected once, though the file defines another brush, with as many colors in its
+/// art, after each path; a brush in None has none collected.
+#[test]
+fn an_import_compares_the_colors_of_so_many_brushed_paths() {
+    let n = brush::MAX_LOOK_COLORS;
+    let grays: Vec<f64> = (0..n).map(|i| i as f64 / 1024.0).collect();
+    let look = blocks(&grays.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+    // The brush's art is a group of `n` paths, each path's color compared with those before it.
+    let once = 1 + n + n * (n - 1) / 2;
+    // Each look is a group of `n` paths, each path's color compared with the brush's `n`.
+    let each = n + 1 + n * (1 + n);
+    let live = (brush::MAX_LOOK_COMPARISONS - once) / each;
+    assert!(live >= 2 && live > brush::MAX_LOOK_COMPARISONS / (once + each), "collecting the colors for each path would leave fewer");
+    let one = shaded_ribbon(&grays, &look, "0 0 0 0 k\n0 0 Xd");
+    let (start, end) = (one.find("0 Ae\nu\n").unwrap(), one.rfind("\nLB\n").unwrap());
+    let gray_blocks = blocks(&grays.iter().map(|v| [*v; 3]).collect::<Vec<_>>());
+    let more = |i: usize| {
+        let params = format!("2 / More art {i}/ / / / / 0 0/ 5 0 0 0 /  1 0 1 0 1 0 0 0 1 1 0 0 0 0 1");
+        let section = format!("%AI8_BeginBrushPattern\n(More art {i})\n0 A\n{gray_blocks}%AI8_EndBrushPattern\n");
+        format!("{section}{}", plugin_object(ART_BRUSH, &format!("More {i}"), &params))
+    };
+    let paths: String = (0..live + 2).map(|i| format!("{}{}", &one[start..end], more(i))).collect();
+    let r = read_ok(&format!("{}{paths}{}", &one[..start], &one[end..]));
+    let brushed: Vec<bool> = art(&r.doc).iter().map(|a| matches!(a.kind, NodeKind::Path { .. })).collect();
+    let mut want = vec![true; live];
+    want.extend([false, false]);
+    assert_eq!(brushed, want);
+    let names: Vec<String> = vectorcraft_brush::library(&r.doc).into_iter().map(|b| b.name).collect();
+    let mut all = vec!["Ribbon".to_owned()];
+    all.extend((0..live + 2).map(|i| format!("More {i}")));
+    assert_eq!(names, all, "the brushes after the paths are read");
+}
+
+/// Collecting the colors of a brush's art is part of the work an import may do
+/// ([`brush::MAX_LOOK_COMPARISONS`]): a path in Tints and Shades keeps its drawn look when the art has
+/// so many objects that collecting their colors spends it.
+#[test]
+fn collecting_the_colors_of_a_brushs_art_counts_as_comparing() {
+    let n = brush::MAX_LOOK_COLORS;
+    let once: Vec<f64> = (0..n).map(|i| i as f64 / 1024.0).collect();
+    let look = blocks(&once.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+    // Each color past the first `n` is one of them, compared with all `n`.
+    let past = |times: usize| (times - 1) * n * n;
+    let live = |times: usize| {
+        let r = read_ok(&shaded_ribbon(&once.repeat(times), &look, "0 0 0 0 k\n0 0 Xd"));
+        matches!(art(&r.doc)[0].kind, NodeKind::Path { .. })
+    };
+    // The first `n` and the look's comparisons take less than another `2 * n * n`.
+    assert!(past(2) + 2 * n * n < brush::MAX_LOOK_COMPARISONS && past(5) >= brush::MAX_LOOK_COMPARISONS);
+    assert!(live(2), "each color twice");
+    assert!(!live(5), "each color five times");
+}
+
+/// A brush's art section defined again replaces the art, and the paths after it are compared with the
+/// new colors, unless a path has opened with the brush: the brush then keeps the art that path was
+/// compared with, and a brush after the second definition gets the new art.
+#[test]
+fn brush_art_defined_again_replaces_only_art_no_path_opened_with() {
+    let look = |grays: &[f64]| blocks(&grays.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+    let (first, second) = ([0.0, 0.25], [0.0, 0.75]);
+    let file = shaded_ribbon(&first, &look(&first), "0 0 0 0 k\n0 0 Xd");
+    let (start, end) = (file.find("0 Ae\nu\n").unwrap(), file.rfind("\nLB\n").unwrap());
+    let path = &file[start..end];
+    let again = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{}%AI8_EndBrushPattern\n", blocks(&second.map(|v| [v; 3])));
+    let after = path.replace(&look(&first), &look(&second));
+    // Which paths come in brushed, and the fills of the art the panel's brush `name` has.
+    let read = |name: &str, paths: &str| {
+        let r = read_ok(&format!("{}{paths}{}", &file[..start], &file[end..]));
+        let brushed: Vec<bool> = art(&r.doc).iter().map(|a| matches!(a.kind, NodeKind::Path { .. })).collect();
+        let lib = vectorcraft_brush::library(&r.doc);
+        let vectorcraft_brush::BrushKind::Art(brush) = brush_named(&lib, name) else { panic!("art") };
+        let mut fills = vec![];
+        brush.art.walk(&mut |n| fills.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+        (brushed, fills)
+    };
+    let grays = |values: [f64; 2]| values.map(|v| Color::rgb(v as f32, v as f32, v as f32)).to_vec();
+    // The look in the second art's colors isn't the first art's, so no path opens before the second.
+    assert_eq!(read("Ribbon", &format!("{after}{again}{path}{after}")), (vec![false, false, true], grays(second)));
+    let later = plugin_object(ART_BRUSH, "Later", RIBBON);
+    let paths = format!("{path}{again}{later}{path}{after}");
+    assert_eq!(read("Ribbon", &paths), (vec![true, true, false], grays(first)));
+    assert_eq!(read("Later", &paths), (vec![true, true, false], grays(second)));
+}
+
+/// The art a brush keeps when its section is defined again, and that of every other section, stay
+/// apart whatever the sections are named: here one ends in a NUL and the number of the section that
+/// takes the name again, and one is named as the first art is kept.
+#[test]
+fn brush_art_kept_from_a_section_defined_again_replaces_no_other_art() {
+    let grays = [0.0, 0.25];
+    let look = blocks(&grays.map(shade_of_red));
+    let file = shaded_ribbon(&grays, &look, "0 0 0 0 k\n0 0 Xd");
+    let (start, end) = (file.find("0 Ae\nu\n").unwrap(), file.rfind("\nLB\n").unwrap());
+    let path = &file[start..end];
+    let section = |name: &str, v: f64| format!("%AI8_BeginBrushPattern\n({name})\n0 A\n{}%AI8_EndBrushPattern\n", blocks(&[[v; 3]]));
+    let fills = |name: &str, body: &str| {
+        let r = read_ok(&format!("{}{body}{}", &file[..start], &file[end..]));
+        assert!(matches!(art(&r.doc)[0].kind, NodeKind::Path { .. }), "the path opens with the brush");
+        let lib = vectorcraft_brush::library(&r.doc);
+        let vectorcraft_brush::BrushKind::Art(brush) = brush_named(&lib, name) else { panic!("art") };
+        let mut fills = vec![];
+        brush.art.walk(&mut |n| fills.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+        fills
+    };
+    let gray = |v: f64| Color::rgb(v as f32, v as f32, v as f32);
+    let (other, again) = ("Ribbon art\u{0}3", section("Ribbon art", 1.0));
+    let brush = plugin_object(ART_BRUSH, "Other", &RIBBON.replace("Ribbon art", other));
+    let body = format!("{}{brush}{path}{again}", section(other, 0.75));
+    assert_eq!(fills("Other", &body), [gray(0.75)]);
+    assert_eq!(fills("Ribbon", &body), grays.map(gray));
+    let body = format!("{path}{again}{}", section("Ribbon art/2", 0.75));
+    assert_eq!(fills("Ribbon", &body), grays.map(gray));
+}
+
+/// A path like [`styled_square`]'s in the style `Stacked`, whose drawn look is black.
+fn stacked_block() -> String {
+    let own = rect_path(0.0, 0.0, 2.0, 4.0).replace('\n', "\n%_");
+    format!("0 Ae\nu\n{}U\n%_{own}n\n1 (Stacked) XW\n", blocks(&[[0.0; 3]]))
+}
+
+/// The style `Stacked` of two fills, black under one that `paint` paints, whose fill is shown when
+/// `visible` is 1 and has opacity `opacity`.
+fn black_under(paint: &str, visible: u8, opacity: f64) -> String {
+    let top = fill_filter(paint).replace("1 /Visible ,", &format!("{visible} /Visible ,"));
+    let top = format!(
+        "/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{top}\
+         /BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         /BlendStyle : 0 {opacity} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n"
+    );
+    stacked_style(&[top, fill_filter("1 1 1 0 0 0 0 Xa")])
+}
+
+/// A drawn look has a color of a brush in Tints and Shades only where it draws it: not in a hidden
+/// fill, in a fill, an object or a group with an opacity of 0, in a guide or in a path that is one
+/// point.
+#[test]
+fn a_look_has_only_the_colors_it_draws_of_a_brush_in_tints_and_shades() {
+    let grays = [0.0, 0.75];
+    let [black, pink] = grays.map(|v| blocks(&[shade_of_red(v)]));
+    let no_fill = "0 0 0 0 k\n0 0 Xd";
+    let is_live = |file: &str| matches!(art(&read_ok(file).doc)[0].kind, NodeKind::Path { .. });
+    let live = |look: &str| is_live(&shaded_ribbon(&grays, look, no_fill));
+    let grouped = |opacity: u8| format!("{black}0 Ae\nu\n{pink}U\n0 {opacity} 0 0 0 Xy\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n");
+    let alone = |opacity: u8| format!("{black}0 {opacity} 0 0 0 Xy\n{pink}0 1 0 0 0 Xy\n");
+    assert!(live(&grouped(1)) && live(&alone(1)));
+    assert!(!live(&grouped(0)), "a group with an opacity of 0");
+    assert!(!live(&alone(0)), "an object with an opacity of 0");
+    let guide = pink.strip_suffix("f\n").unwrap();
+    assert!(!live(&format!("{black}{guide}(f) *\n")), "a guide");
+    let color = pink.split_inclusive('\n').next().unwrap();
+    let point = rect_path(2.0, 2.0, 2.0, 2.0);
+    assert!(!live(&format!("{black}{color}{point}f\n")), "a point");
+    // A point in a color the brush doesn't give fills nothing, and its stroke draws only with round
+    // or square caps.
+    assert!(live(&format!("{black}{pink}1 0 1 0 0 1 0 Xa\n{point}f\n")), "a filled point");
+    let stroked = |cap: u8| live(&format!("{black}{pink}1 0 1 0 0 1 0 XA\n{cap} J\n{point}S\n0 J\n"));
+    assert!(stroked(0), "a point stroked with butt caps");
+    assert!(!stroked(1) && !stroked(2), "a point stroked with caps that draw");
+    // The opacity of the whole look is the path's own.
+    let clear = shaded_ribbon(&grays, &format!("{black}{pink}"), no_fill).replace("U\n0 0 Xd\n", "U\n0 0 0 0 0 Xy\n0 0 Xd\n");
+    let doc = read_ok(&clear).doc;
+    assert!(matches!(art(&doc)[0].kind, NodeKind::Path { .. }));
+    assert_eq!(art(&doc)[0].opacity, 0.0);
+    // An object in the look that comes in with its own style.
+    let file = shaded_ribbon(&grays, &stacked_block(), no_fill);
+    let styled = |visible: u8, opacity: f64| {
+        let stacked = black_under(color.trim_end(), visible, opacity);
+        let stacked = stacked.strip_suffix("%AI9_EndArtStyles\n").unwrap();
+        is_live(&file.replacen("%AI9_BeginArtStyles\n", stacked, 1))
+    };
+    assert!(styled(1, 1.0));
+    assert!(!styled(0, 1.0), "a hidden fill");
+    assert!(!styled(1, 0.0), "a fill with an opacity of 0");
+    // An effect on such an object draws colors that aren't compared, unless it is hidden.
+    let file = shaded_ribbon(&grays, &format!("{black}{pink}{}", stacked_block()), no_fill);
+    let shadowed = |visible: u8| {
+        let filter = "(Adobe Drop Shadow) 1 0 /Filter ,\n";
+        let style = shadow_style("Stacked").replace(&format!("{filter}1 /Visible"), &format!("{filter}{visible} /Visible"));
+        is_live(&file.replacen("%AI9_BeginArtStyles\n", &format!("%AI9_BeginArtStyles\n{style}"), 1))
+    };
+    assert!(shadowed(0), "a hidden shadow");
+    assert!(!shadowed(1), "a shadow");
+}
+
+/// What the art of a brush in Tints and Shades doesn't draw is not looked for: a hidden fill, a guide,
+/// and a fill or an object with an opacity of 0.
+#[test]
+fn undrawn_paint_in_the_art_of_a_brush_in_tints_and_shades_is_not_looked_for() {
+    let grays = [0.0, 0.75];
+    let file = shaded_ribbon(&grays, &blocks(&grays.map(shade_of_red)), "0 0 0 0 k\n0 0 Xd");
+    let brushed = |styles: &str, more: &str| {
+        let end = "%AI8_EndBrushPattern\n";
+        let r = read_ok(&format!("{styles}{}", file.replace(end, &format!("{more}{end}"))));
+        matches!(art(&r.doc)[0].kind, NodeKind::Path { .. })
+    };
+    let dark = blocks(&[[0.25; 3]]);
+    let alone = |opacity: u8| format!("0 {opacity} 0 0 0 Xy\n{dark}0 1 0 0 0 Xy\n");
+    assert!(brushed("", &alone(0)), "an object with an opacity of 0");
+    assert!(!brushed("", &alone(1)));
+    assert!(brushed("", &format!("{}(f) *\n", dark.strip_suffix("f\n").unwrap())), "a guide");
+    let styled = |visible: u8, opacity: f64| {
+        let paint = dark.lines().next().unwrap();
+        brushed(&black_under(paint, visible, opacity), &stacked_block())
+    };
+    assert!(styled(0, 1.0), "a hidden fill");
+    assert!(styled(1, 0.0), "a fill with an opacity of 0");
+    assert!(!styled(1, 1.0));
+}
+
+/// The colors a point draws with are those of the strokes that may mark it: not of a fill or a plain
+/// stroke with butt caps, but of one with other caps, an arrowhead or a brush. On a path with a
+/// length every fill and stroke draws.
+#[test]
+fn a_point_draws_with_the_strokes_that_may_mark_it() {
+    use vectorcraft_doc::{Appearance, Arrowhead, FillLayer, NodeId, StrokeLayer};
+    let shown = |item: AppearanceItem, to: (f64, f64)| {
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, to.into()], false));
+        let n = Node::path(NodeId(1), line, Appearance { items: vec![item], ..Appearance::default() });
+        brush::shown_paints(&n, brush::points_alone(&n)).count()
+    };
+    let paint = Paint::solid(Color::BLACK);
+    let plain = StrokeLayer::new(paint.clone(), 1.0);
+    let (mut round, mut starts, mut ends, mut brushed) = (plain.clone(), plain.clone(), plain.clone(), plain.clone());
+    round.cap = LineCap::Round;
+    starts.start_arrow = Some(Arrowhead::Triangle);
+    ends.end_arrow = Some(Arrowhead::Triangle);
+    brushed.brush = Some("Ribbon".into());
+    let items = [
+        ("a fill", AppearanceItem::Fill(FillLayer::new(paint)), 0),
+        ("a plain stroke", AppearanceItem::Stroke(plain), 0),
+        ("round caps", AppearanceItem::Stroke(round), 1),
+        ("a start arrowhead", AppearanceItem::Stroke(starts), 1),
+        ("an end arrowhead", AppearanceItem::Stroke(ends), 1),
+        ("a brush", AppearanceItem::Stroke(brushed), 1),
+    ];
+    for (name, item, on_a_point) in items {
+        assert_eq!(shown(item.clone(), (0.0, 0.0)), on_a_point, "{name} on a point");
+        assert_eq!(shown(item, (10.0, 0.0)), 1, "{name} on a line");
+    }
+}
+
+/// A path in Tints and Shades whose drawn look holds an image or type beside the brush's colors keeps
+/// that look: their colors aren't compared. Those on `%_` lines, which don't draw, don't count.
+#[test]
+fn a_look_with_an_image_or_type_stays_for_a_brush_in_tints_and_shades() {
+    let grays = [0.0, 0.75];
+    let look = blocks(&grays.map(shade_of_red));
+    let read = |more: &str| read_ok(&shaded_ribbon(&grays, &format!("{look}{more}"), "0 0 0 0 k\n0 0 Xd")).doc;
+    let live = |doc: &Document| matches!(art(doc)[0].kind, NodeKind::Path { .. });
+    assert!(live(&read("")));
+    let m = "[ 1 0 0 1 2 2 ]";
+    let image = format!(
+        "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n{m} 2 1 0 Xh\n{m} 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n\
+         %%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n"
+    );
+    let doc = read(&image);
+    let mut images = 0;
+    doc.visit_images(|_, _| images += 1);
+    assert_eq!((images, live(&doc)), (1, false), "an image");
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    assert!(!live(&read(text)), "type");
+    let copy: String = text.lines().map(|l| format!("%_{l}\n")).collect();
+    assert!(live(&read(&copy)), "a copy of type");
+}
+
+/// A path in Tints and Shades keeps a drawn look that holds an object drawn with a brush of its own: the
+/// look has the color of that object's stroke, and its brush draws another.
+#[test]
+fn a_look_with_a_brushed_object_stays_for_a_brush_in_tints_and_shades() {
+    let grays = [0.5];
+    let red = blocks(&grays.map(shade_of_red));
+    let blue = blocks(&[[0.0, 0.0, 1.0]]);
+    let section = format!("%AI8_BeginBrushPattern\n(Other art)\n0 A\n{blue}%AI8_EndBrushPattern\n");
+    let params = "2 / Other art/ / / / / 0 0/ 5 0 0 0 /  1 0 1 0 1 0 0 0 1 1 0 0 0 0 1";
+    let other = format!("{section}{}", plugin_object(ART_BRUSH, "Other", params));
+    // The style `Inner`: a red stroke with the brush `Other`, which keeps its art blue.
+    let (_, style) = ribbon_with(&[(0, "0")]);
+    let style = style.replace("(Ribbon)", "(Other)").replace("(Inked)", "(Inner)");
+    let style = style.strip_suffix("%AI9_EndArtStyles\n").unwrap();
+    let own = rect_path(0.0, 0.0, 2.0, 4.0).replace('\n', "\n%_");
+    let inner = format!("0 Ae\nu\n{blue}U\n%_{own}n\n1 (Inner) XW\n");
+    let read = |look: &str| {
+        let file = shaded_ribbon(&grays, look, "0 0 0 0 k\n0 0 Xd").replacen("%AI9_BeginArtStyles\n", style, 1);
+        art(&read_ok(&format!("{other}{file}")).doc)[0].clone()
+    };
+    assert!(matches!(read(&red).kind, NodeKind::Path { .. }), "the brush's color alone");
+    let kept = read(&inner);
+    assert!(matches!(kept.kind, NodeKind::Group { .. }), "{kept:#?}");
+    let mut brushes = vec![];
+    kept.walk(&mut |n| brushes.extend(n.appearance.stroke().and_then(|s| s.brush.clone())));
+    assert_eq!(brushes, ["Other"], "the object in the look comes in brushed");
+}
+
+/// A clip may hide a color, so a path in Tints and Shades keeps its drawn look where the look or the
+/// brush's art draws a clipping group. A hidden one in the art doesn't count.
+#[test]
+fn a_clipping_group_keeps_the_look_for_a_brush_in_tints_and_shades() {
+    let grays = [0.0, 0.75];
+    let [black, pink] = grays.map(|v| blocks(&[shade_of_red(v)]));
+    let look = format!("{black}{pink}");
+    let live = |file: &str| matches!(art(&read_ok(file).doc)[0].kind, NodeKind::Path { .. });
+    let clipped = |art: &str| format!("0 Ae\nq\n{}h\nW\nn\n{art}Q\n", rect_path(50.0, 50.0, 60.0, 60.0));
+    let no_fill = "0 0 0 0 k\n0 0 Xd";
+    let file = shaded_ribbon(&grays, &look, no_fill);
+    assert!(live(&file));
+    assert!(!live(&shaded_ribbon(&grays, &format!("{black}{}", clipped(&pink)), no_fill)), "in the look");
+    let gray = blocks(&[[0.75; 3]]);
+    let end = "%AI8_EndBrushPattern\n";
+    assert!(live(&file.replace(end, &format!("{gray}{end}"))), "the same color again in the art");
+    assert!(!live(&file.replace(end, &format!("{}{end}", clipped(&gray)))), "in the art");
+    assert!(live(&file.replace(end, &format!("1 Xw\n{}0 Xw\n{end}", clipped(&gray)))), "hidden in the art");
+}
+
+/// A hidden object in the art of a brush in Tints and Shades is in no look: a path whose look has the
+/// colors of the rest comes in brushed, and one whose look lacks a shown object's color doesn't.
+#[test]
+fn hidden_art_of_a_brush_in_tints_and_shades_is_not_looked_for() {
+    let grays = [0.0, 0.75];
+    let file = shaded_ribbon(&grays, &blocks(&grays.map(shade_of_red)), "0 0 0 0 k\n0 0 Xd");
+    let brushed = |hidden: u8| {
+        let end = "%AI8_EndBrushPattern\n";
+        let r = read_ok(&file.replace(end, &format!("{hidden} Xw\n{}0 Xw\n{end}", blocks(&[[0.25; 3]]))));
+        matches!(art(&r.doc)[0].kind, NodeKind::Path { .. })
+    };
+    assert!(brushed(1), "the third color is hidden");
+    assert!(!brushed(0), "the third color is shown");
+    // In a hidden path's look everything is hidden, the brush's hidden art too.
+    let hidden_path = |look: &[f64]| {
+        let look: Vec<[f64; 3]> = look.iter().map(|v| shade_of_red(*v)).collect();
+        let file = shaded_ribbon(&grays, &blocks(&look), "0 0 0 0 k\n0 0 Xd");
+        let end = "%AI8_EndBrushPattern\n";
+        let file = file.replace(end, &format!("1 Xw\n{}0 Xw\n{end}", blocks(&[[0.25; 3]])));
+        let at = file.find("0 Ae\nu\n").unwrap();
+        let r = read_ok(&format!("{}1 Xw\n{}", &file[..at], &file[at..]));
+        let a = art(&r.doc);
+        assert!(!a[0].visible);
+        matches!(a[0].kind, NodeKind::Path { .. })
+    };
+    assert!(hidden_path(&[0.0, 0.75, 0.25]));
+    assert!(hidden_path(&[0.0, 0.75]), "the hidden color may be missing");
+    assert!(!hidden_path(&[0.0, 0.25]), "a shown color may not");
+}
+
+/// A path of no length, on which the brush draws nothing, comes in brushed in Tints and Shades with
+/// its empty look.
+#[test]
+fn a_path_of_no_length_in_tints_and_shades_comes_in_brushed() {
+    let file = shaded_ribbon(&[0.0, 0.25], "", "0 0 0 0 k\n0 0 Xd");
+    assert!(matches!(art(&read_ok(&file).doc)[0].kind, NodeKind::Group { .. }), "a path with a length keeps the look");
+    let r = read_ok(&file.replace("%_100 60 L\n", "%_20 20 L\n"));
+    let a = art(&r.doc);
+    assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{a:#?}");
+    assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
 }
 
 /// A path whose Art brush tints its art with a stroke color linked to a swatch (Tints, a spot
@@ -15838,7 +16310,7 @@ fn an_art_brushed_path_the_brush_cant_draw_keeps_its_drawn_look() {
     ];
     // The brush's own settings, which the path shares, but VectorCraft doesn't draw as the file does.
     let own = [
-        ("both brush and path: tints and shades", &[(0, "2")][..]),
+        ("both brush and path: tints and shades, the look in other colors", &[(0, "2")][..]),
         ("both: hue shift", &[(0, "3")]),
         ("both: spacing", &[(2, "1")]),
         ("both: another adjustment", &[(3, "2")]),

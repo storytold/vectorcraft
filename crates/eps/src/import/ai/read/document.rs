@@ -781,12 +781,13 @@ impl Reader<'_> {
 }
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
-/// variable library): it checks no envelope and no stroke with aligned dashes or a centered width
-/// array against its drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's.
+/// variable library): it checks no envelope, no stroke with aligned dashes or a centered width array
+/// and no colors against a drawn look, so it spends none of the import's checks
+/// ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::super::brush::MAX_LOOK_COMPARISONS`]),
+/// which are the layers' reader's.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
-    (r.envelope_checks, r.dash_checks) = (0, 0);
+    (r.envelope_checks, r.dash_checks, r.look_comparisons) = (0, 0, 0);
     r
 }
 

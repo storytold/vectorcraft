@@ -39,7 +39,7 @@ impl<'a> Reader<'a> {
             self.ensure_space();
             self.check_symbols();
             if self.defs_only {
-                (self.envelope_checks, self.dash_checks) = (0, 0);
+                (self.envelope_checks, self.dash_checks, self.look_comparisons) = (0, 0, 0);
             }
         }
         let base = if matches!(kind, Kind::Obj(_)) { self.stack.len() } else { self.frames.last().map_or(0, |f| f.base) };
