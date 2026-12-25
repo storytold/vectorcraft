@@ -1622,8 +1622,8 @@ change nothing. They refuse a null `id` too, and an omitted `id` keeps the defau
 `text.createInPath`) refuse a value that is not a non-negative integer with "`id` must be a whole number", naming the
 key, and report a key left out or null as missing. The optional `group` of `livePaint.fill` and `parent` of
 `text.create`, `text.createInPath`, `symbol.place`, `file.place`, `shape.rectangle`, `shape.ellipse`, `shape.polygon`,
-`shape.star` and `path.create` are refused the same way when given; left out, they keep their defaults. In `node.move`,
-an omitted or null `parent` moves the node to the top level. `livePaint.info` reads `id` when
+`shape.star` and `path.create` keep their defaults when left out, and any other value that is not a non-negative
+integer, null included, is refused with "`parent` must be a whole number", naming the key. In `node.move`, an omitted or null `parent` moves the node to the top level. `livePaint.info` reads `id` when
 `group` is left out or null, and reports a missing group only when both are left out. A command that needs a number
 (`x` of `shape.rectangle`, `pos` of `guide.add`, `index`, `x` and `y` of the `object.mesh.*` and
 `object.envelope.setMeshPoint` point commands, and the others like them) refuses a value that is not a number with
