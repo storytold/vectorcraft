@@ -10,6 +10,7 @@ use super::{
     Structure, Swatch, Tok, Unit, V, obj,
 };
 use crate::import::ai::NameEncoding;
+use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
 
 /// `%AI5_RulerUnits` → [`Unit`] (Illustrator 7 spec table 3; centimeters is 4; pixels is 6 in later files).
@@ -892,8 +893,10 @@ fn style_list_has_content(data: &[u8]) -> bool {
 
 /// The symbols of a `.ai` file's editing data, as [`symbols`] reads them.
 pub struct Symbols {
-    /// The symbols in the Symbols panel's order, each with its Symbol Options › Registration.
-    pub symbols: Vec<(Symbol, vectorcraft_doc::SymbolRegistration)>,
+    /// The symbols in the Symbols panel's order, each with its Symbol Options.
+    pub symbols: Vec<(Symbol, crate::symbol_guides::Options)>,
+    /// The warning when a symbol whose 9-slice guides are on doesn't have them.
+    pub guides_warning: Option<String>,
     /// The image blobs the symbols' art shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
     /// The global and spot colors the symbols' art is linked to, as swatches, as [`read`] adds
@@ -921,6 +924,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     if r.doc.symbols.is_empty() {
         return None;
     }
+    let guides_warning = crate::symbol_guides::settle(&mut r.doc, &r.symbol_guides);
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
@@ -950,8 +954,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     let symbols = std::mem::take(&mut shown.symbols)
         .into_iter()
         .map(|s| {
-            let reg = r.doc.symbol_registration(&s.name);
-            (s, reg)
+            let options = crate::symbol_guides::Options::of(&r.doc, &s.name);
+            (s, options)
         })
         .collect::<Vec<_>>();
     let used: Vec<&str> = symbols
@@ -961,7 +965,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
+    Some(Symbols { symbols, guides_warning, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
 }
 
 impl Reader<'_> {
@@ -1227,6 +1231,23 @@ fn text_wrap(o: &Obj, scale: f64) -> Option<TextWrap> {
 }
 
 impl<'a> Reader<'a> {
+    /// The export type and 9-slice guides of the symbol being defined ([`crate::symbol_guides`]), in
+    /// the dictionary after its art.
+    fn symbol_options(&mut self, o: &Obj) {
+        let Some(head) = self.symbol.as_mut().filter(|_| self.frames.len() == 1) else { return };
+        if typed(o, crate::symbol_guides::EXPORT_TYPE_KEY, "Int") == Some(f64::from(crate::symbol_guides::GRAPHIC)) {
+            head.graphic = true;
+        }
+        if boolean(o, crate::symbol_guides::ENABLED_KEY) == Some(true) {
+            // Another value among the first four leaves no usable grid: the numbers after it would
+            // take the places of other guides.
+            head.guides = Some(match o.get(crate::symbol_guides::GRID_KEY) {
+                Some([V::Num(left), V::Num(right), V::Num(top), V::Num(bottom), ..]) => Some([*left, *right, *top, *bottom]),
+                _ => None,
+            });
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1249,6 +1270,7 @@ impl<'a> Reader<'a> {
         {
             head.registration = Some(*r);
         }
+        self.symbol_options(o);
         if self.frames.len() == 1
             && let Some(head) = self.symbol.as_mut()
             && o.nums(crate::ai_editing::DYNAMIC_KEY).first().is_some_and(|v| *v != 0.0)
@@ -1899,6 +1921,7 @@ impl<'a> Reader<'a> {
         // in data VectorCraft wrote.
         if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
+            crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
         // The active artboard, when it is not the first (the default).
         let active = self.active_board.filter(|i| *i > 0 && *i < self.artboards.len());
@@ -2133,6 +2156,7 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            symbol_guides: self.symbol_guides,
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
@@ -2272,6 +2296,11 @@ const MAX_LIBRARY_BINDINGS: usize = 100_000;
 const MAX_LIBRARY_DATASETS: usize = 1_000;
 const MAX_LIBRARY_NAME: usize = 255;
 const MAX_LIBRARY_BYTES: usize = 8 << 20;
+/// The most XML nodes in the `data` elements of graph values that are read, and the most bytes of the
+/// graph values kept. They are counted apart from the caps above, so that graph values take no room
+/// from the names and the other values.
+const MAX_LIBRARY_GRAPH_NODES: usize = 1_000_000;
+const MAX_LIBRARY_GRAPH_BYTES: usize = 8 << 20;
 
 /// The variable library in `o` or the dictionaries it holds: XML nodes (`/XMLNode`), each with its
 /// name (`xmlnode-nodename`), value (`xmlnode-nodevalue`), type (`xmlnode-nodetype`: 1 an element, 2
@@ -2285,11 +2314,11 @@ const MAX_LIBRARY_BYTES: usize = 8 << 20;
 /// whose value is the object's XML id (`/XMLUIDREF`); a variable bound to several objects is
 /// declared once for each, with the same name and trait. In a data set, the element named after a
 /// variable holds its value: `p` elements of text, one paragraph each; a `/Bool` text, whether its
-/// objects show; a linked file's URL (`file://`) or path. Graph values aren't read. What is
-/// malformed, repeated or past the caps (a declaration, a data set, a value, a setting, a second
-/// `variableSet`) is left out and counted; a library past [`MAX_LIBRARY_NODES`] isn't read. Text
-/// that isn't UTF-8 is read in the encoding of `names`, which gets a note on each such name of a
-/// variable or a data set.
+/// objects show; a linked file's URL (`file://`) or path; a graph's `data` element
+/// ([`LibraryWalk::graph_value`]). What is malformed, repeated or past the caps (a declaration, a
+/// data set, a value, a setting, a second `variableSet`) is left out and counted; a library past
+/// [`MAX_LIBRARY_NODES`] isn't read. Text that isn't UTF-8 is read in the encoding of `names`, which
+/// gets a note on each such name of a variable or a data set.
 fn variable_library(o: &Obj, names: &mut obj::Names) -> VariableRead {
     let Some(sets) = find_variable_sets(o, 0) else { return VariableRead::default() };
     let mut legacy = HashMap::new();
@@ -2485,6 +2514,8 @@ fn doc_ref(o: &Obj) -> Option<Option<String>> {
 struct LibraryWalk {
     nodes: usize,
     bytes: usize,
+    graph_nodes: usize,
+    graph_bytes: usize,
     bindings: Vec<BindingRef>,
     bindings_skipped: usize,
     skipped: usize,
@@ -2636,7 +2667,7 @@ impl LibraryWalk {
     }
 
     /// The value of a variable of `kind` that the element `el` holds: `Ok(None)` when it holds none,
-    /// `Err` when it can't be read (graph values aren't read).
+    /// `Err` when it can't be read.
     fn value(&mut self, el: &Obj, kind: VariableKind) -> Result<Option<DataValue>, ()> {
         let children = self.children(el).ok_or(())?;
         if children.is_empty() {
@@ -2689,13 +2720,126 @@ impl LibraryWalk {
                 }
                 DataValue::Image(linked_path(&text).ok_or(())?)
             }
-            VariableKind::Graph | VariableKind::Unknown => return Err(()),
+            VariableKind::Graph => return self.graph_value(&children),
+            VariableKind::Unknown => return Err(()),
         };
         let len = match &value {
             DataValue::Text(s) | DataValue::Image(s) | DataValue::Graph(s) => s.len(),
             DataValue::Visible(_) => 1,
         };
         if self.keep(len) { Ok(Some(value)) } else { Err(()) }
+    }
+
+    /// The graph value of an element with the child nodes `children`: the `data` element Save Variable
+    /// Library writes, as nodes. Its `propertyRow` holds a corner cell and then the names of the
+    /// series, and each `row` of its `values` the row's category in a first `value` whose `key` is
+    /// `name`, then its numbers. The graph has categories when a row's name isn't blank or is marked
+    /// `type="string"`. Labels are read as they are; a number is read without the white space round
+    /// it, and one that is empty, marked `type="string"` or not finite is a blank. Other elements in
+    /// them are passed over. The value is the CSV that capturing a graph with that data gives
+    /// ([`drop_blank_data`], [`value_csv`]). `Ok(None)` without rows and series, and when `children` are
+    /// only white space. `Err` for another element than `data`, for a cell that holds more than text,
+    /// for more than a graph value holds, and past the caps on the library's graph values.
+    fn graph_value(&mut self, children: &[&Obj]) -> Result<Option<DataValue>, ()> {
+        let elements: Vec<&Obj> = children.iter().copied().filter(|c| !is_node(c, 3.0)).collect();
+        let data = match elements.as_slice() {
+            [data] if is_element(data, "data") => *data,
+            [] if children.iter().all(|t| matches!(xml_value(t, "xmlnode-nodevalue"), Some(XmlValue::Text(t)) if t.trim().is_empty())) => {
+                return Ok(None);
+            }
+            _ => return Err(()),
+        };
+        let mut room = MAX_GRAPH_CSV;
+        let mut series: Option<Vec<String>> = None;
+        let mut has_categories = false;
+        let (mut categories, mut rows) = (vec![], vec![]);
+        for part in self.graph_children(data)? {
+            if is_element(part, "propertyRow") && series.is_none() {
+                let mut names = vec![];
+                for cell in self.graph_elements(part, "value", MAX_GRAPH_SERIES + 1)? {
+                    names.push(self.graph_cell(cell, &mut room)?);
+                }
+                // The corner cell.
+                names.drain(..names.len().min(1));
+                series = Some(names);
+                continue;
+            }
+            if !is_element(part, "values") {
+                continue;
+            }
+            for row in self.graph_elements(part, "row", MAX_GRAPH_CATEGORIES - rows.len())? {
+                let mut category = String::new();
+                let mut numbers = vec![];
+                for (i, cell) in self.graph_elements(row, "value", MAX_GRAPH_SERIES + 1)?.into_iter().enumerate() {
+                    let text = self.graph_cell(cell, &mut room)?;
+                    let string = xml_attribute(cell, "type").as_deref() == Some("string");
+                    if i == 0 && xml_attribute(cell, "key").as_deref() == Some("name") {
+                        has_categories |= string || !text.is_empty();
+                        category = text;
+                    } else {
+                        let number = text.trim_matches([' ', '\t', '\n', '\r']).parse::<f64>().ok();
+                        numbers.push(number.filter(|n| !string && n.is_finite()));
+                    }
+                }
+                categories.push(category);
+                rows.push(numbers);
+            }
+        }
+        let mut series = series.unwrap_or_default();
+        if !has_categories {
+            categories.clear();
+        }
+        drop_blank_data(&mut series, &mut categories, &mut rows);
+        if rows.is_empty() && series.is_empty() {
+            return Ok(None);
+        }
+        // Every cell takes at least a separator or a line break, each row as long as the longest.
+        let cells = rows.len().saturating_mul(rows.iter().map(Vec::len).max().unwrap_or(0));
+        if self.graph_bytes.saturating_add(cells) > MAX_LIBRARY_GRAPH_BYTES {
+            return Err(());
+        }
+        let csv = value_csv(series, categories, rows).ok_or(())?;
+        let bytes = self.graph_bytes.saturating_add(csv.len());
+        if bytes > MAX_LIBRARY_GRAPH_BYTES {
+            return Err(());
+        }
+        self.graph_bytes = bytes;
+        Ok(Some(DataValue::Graph(csv)))
+    }
+
+    /// The child nodes of the XML node `o` of a graph value, in order. `Err` when they aren't an array,
+    /// and when the library's graph values have more nodes than [`MAX_LIBRARY_GRAPH_NODES`] with them.
+    fn graph_children<'o>(&mut self, o: &'o Obj) -> Result<Vec<&'o Obj>, ()> {
+        let list = o.obj("xmlnode-children").filter(|c| c.ty == "Array").ok_or(())?;
+        let nodes = self.graph_nodes.saturating_add(list.items().count());
+        if nodes > MAX_LIBRARY_GRAPH_NODES {
+            return Err(());
+        }
+        self.graph_nodes = nodes;
+        Ok(list.items().collect())
+    }
+
+    /// The child elements `name` of `o`, in order. `Err` for more than `most`.
+    fn graph_elements<'o>(&mut self, o: &'o Obj, name: &str, most: usize) -> Result<Vec<&'o Obj>, ()> {
+        let mut children = self.graph_children(o)?;
+        children.retain(|c| is_element(c, name));
+        if children.len() <= most { Ok(children) } else { Err(()) }
+    }
+
+    /// The text of `cell`, a `value` element of a graph value, taken off the `room` left for the
+    /// value's text. `Err` when it holds anything but text, or has more text than that.
+    fn graph_cell(&mut self, cell: &Obj, room: &mut usize) -> Result<String, ()> {
+        let mut out = String::new();
+        for t in self.graph_children(cell)? {
+            match (is_node(t, 3.0), xml_value(t, "xmlnode-nodevalue")) {
+                (true, Some(XmlValue::Text(text))) => {
+                    *room = room.checked_sub(text.len()).ok_or(())?;
+                    out.push_str(&text);
+                }
+                _ => return Err(()),
+            }
+        }
+        Ok(out)
     }
 }
 

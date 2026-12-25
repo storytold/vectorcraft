@@ -1554,6 +1554,16 @@ font-technology	Variable	Μεταβλητές
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Μια γραμματοσειρά εγκατεστημένη εκτός της αποθήκης γραμματοσειρών έχει αυτό το όνομα. Για να εγκαταστήσετε αυτήν εδώ, αφαιρέστε εκείνη με τα εργαλεία γραμματοσειρών του συστήματος.
 	Sample Text	Δείγμα κειμένου
 @id	fontsBrowse.script	Σύστημα γραφής
+	Browse	Περιήγηση
+	Category	Κατηγορία
+	Install	Εγκατάσταση
+	Installed	Εγκατεστημένη
+@id	fontsBrowse.tabInstalled	Εγκατεστημένες
+	Sample	Δείγμα
+@id	fontsPanel.display	Για τίτλους
+@id	fontPicker.scriptFilter	Σύστημα γραφής
+@id	fontPicker.classScript	Καλλιγραφικές
+	Source	Πηγή
 	Search fonts	Αναζήτηση γραμματοσειρών
 	Search installed fonts	Αναζήτηση εγκατεστημένων γραμματοσειρών
 	Selected text	Επιλεγμένο κείμενο

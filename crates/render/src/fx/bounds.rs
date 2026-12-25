@@ -153,20 +153,26 @@ pub(crate) fn effected_path_carrying(doc: &Document, n: &Node, bp: &BezPath) -> 
     apply_carrying(&n.appearance.effects, bp, &GeomContext { doc: Some(doc), ..GeomContext::of(n) })
 }
 
-/// `n`, a path or compound path whose own Rasterize effect is followed by Transform effects that
-/// move or copy its image ([`effects::rasterize_stage`]), with those Transform effects hidden, and
-/// the maps they place the image by, the lowest first ([`effects::stage_maps`]): the image is made
-/// of that node's art on its own pixel grid, then drawn through each map. `None` for any other
-/// object, when the node without those Transform effects is drawn through its art
-/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], and
-/// when the art before the Transform effects is empty.
+/// `n`, a path, compound path, type or image whose own Rasterize effect is followed by Transform
+/// effects that move or copy its image ([`effects::rasterize_stage`]), with those Transform effects
+/// hidden, and the maps they place the image by, the lowest first ([`effects::stage_maps`]): the
+/// image is made of that node's art on its own pixel grid, then drawn through each map. `None` for
+/// any other object, when a path without those Transform effects is drawn through its art
+/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], for
+/// type and images that [`effects::art_stage_maps`] gives no places, and when the art before the
+/// Transform effects is empty.
 pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Affine>)> {
-    if !has_fx(n) {
+    let art = stages_art(n);
+    if !art && !has_fx(n) {
         return None;
     }
     let at = effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
     let mut stage = n.clone();
     stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at, n.id.0);
+    if art {
+        let maps = effects::art_stage_maps(Some(doc), &stage, &n.appearance.effects, &at)?;
+        return Some((stage, maps));
+    }
     if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
         return None;
     }
@@ -180,11 +186,26 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     Some((stage, maps))
 }
 
-/// The outline, with its fill rule, that raster effects on `n`, a path or compound path, clip to
-/// when a Rasterize effect drew it as an image: the box of an image on white, else the outline of
-/// the art in the image, in every place the Transform effects after it put the image. `None` when no
-/// Rasterize effect on white is listed and no Transform effect moves the image, so that they clip to
-/// the path.
+/// Is `n` type or an image, whose Rasterize image ([`rasterize_stage`]) is made of its art
+/// ([`Renderer::fx_art`]) instead of a path?
+pub(super) fn stages_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_))
+}
+
+/// The outline of the art in the image of `stage` ([`rasterize_stage`]), that of the art drawn for
+/// type or an image, with its fill rule.
+fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
+    if stages_art(stage) {
+        return effects::clip_outline_for_output(&Renderer::new().fx_art(symbols, &Arc::new(stage.clone()), false));
+    }
+    effects::clip_outline_for_output(stage)
+}
+
+/// The outline, with its fill rule, that raster effects on `n`, a path, compound path, type or
+/// image, clip to when a Rasterize effect drew it as an image: the box of an image on white, else the
+/// outline of the art in the image, in every place the Transform effects after it put the image.
+/// `None` when no Rasterize effect on white is listed and no Transform effect moves the image, so
+/// that they clip to the art.
 pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
     let (outline, maps) = image_places(symbols, n)?;
     Some(effects::placed_outline(&outline, &maps))
@@ -206,7 +227,7 @@ fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>
         return white(&group).or_else(|| image_places(symbols, group.children()?.first()?));
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
-        let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((effects::clip_outline_for_output(&stage)?, vec![Affine::IDENTITY])))?;
+        let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((stage_outline(symbols, &stage)?, vec![Affine::IDENTITY])))?;
         return Some((outline, effects::nested_places(&maps, &inner)));
     }
     white(n)
@@ -1732,6 +1753,11 @@ fn measured_cull_bounds_in(
         NodeKind::PlacedDocument(p) if work.remaining.get() == 0 => placed_fallback_bounds(symbols, n, p, after_reshape, brush, work),
         NodeKind::SymbolInstance { .. } if work.remaining.get() == 0 => symbol_fallback_bounds(symbols, n, after_reshape, brush, work),
         _ if has_fx(n) => visual_bounds_in(symbols, n, work.drawn),
+        _ if stages_art(n)
+            && let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
+        {
+            b
+        }
         _ if !has_object_fx(n)
             && let Some(b) = letters_bounds(symbols, n, after_reshape, painted_results, work) =>
         {
@@ -1771,6 +1797,18 @@ fn measured_cull_bounds_in(
         NodeKind::Intertwine { .. } => craft_geom::union_opt(plain_cull_bounds_in(symbols, n, false), placed_live_effect_bounds(symbols, n)),
         _ => shown_bounds(symbols, n, after_reshape, painted_results, work),
     }
+}
+
+/// How far type or an image `n` reaches with its Rasterize image in the places that the Transform
+/// effects after it put it in ([`rasterize_stage`]), with the raster effects that paint around them
+/// ([`effects::placed_image_group`]); `measure` measures the object in the image, or the group.
+/// `None` when no Transform effect places an image of `n`.
+fn staged_cull_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Option<Rect>> {
+    if let Some(group) = effects::placed_image_group(n) {
+        return Some(measure(&group));
+    }
+    let (stage, maps) = rasterize_stage(symbols.document(), n)?;
+    Some(measure(&stage).and_then(|b| staged_reach(&maps, b)))
 }
 
 /// What type, or a live object that draws some, paints, when `work` asks for its letters: the union
@@ -3876,7 +3914,8 @@ mod tests {
     /// the art, which a guide is not part of: beside other art, the dots end at that art.
     #[test]
     fn inverted_halftone_dots_over_view_items_are_in_the_rasterize_box() {
-        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        // Gray, since inverted dots leave nothing of solid black art that Clip to Art clips them to.
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)), vectorcraft_color::Paint::None, 0.0);
         let doc = Document::new(600.0, 200.0);
         let symbols = doc.symbol_boxes();
         for (what, item, hidden) in far_view_items() {
@@ -4667,10 +4706,11 @@ mod tests {
     #[test]
     fn a_zoom_blur_in_an_envelope_is_measured_on_the_bent_art() {
         let blur = Effect { id: "blur.radial".into(), params: json!({"method": "zoom", "amount": 100}), visible: true };
-        let square = |id: u64| {
+        let square_at = |id: u64, at: Rect| {
             let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
-            Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), look)
+            Node::path(NodeId(id), shapes::rectangle(at), look)
         };
+        let square = |id: u64| square_at(id, Rect::new(20.0, 20.0, 40.0, 40.0));
         let blurred = |mut n: Node| {
             n.appearance.effects.push(blur.clone());
             n
@@ -4678,7 +4718,9 @@ mod tests {
         let mut filled = square(1);
         filled.appearance.items = vec![fill_with(vec![blur.clone()])];
         let mut doc = Document::new(200.0, 200.0);
-        doc.symbols.push(vectorcraft_doc::Symbol { name: "Blurred".into(), dynamic: false, art: Arc::new(blurred(square(1))) });
+        // An envelope maps an instance from the 20 pt square about its origin, which this art fills.
+        let art = blurred(square_at(1, Rect::new(-10.0, -10.0, 10.0, 10.0)));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Blurred".into(), dynamic: false, art: Arc::new(art) });
         let symbols = doc.symbol_boxes();
         let woven = Node::new(NodeId(3), NodeKind::Intertwine { children: vec![Arc::new(square(1)), Arc::new(square(2))] });
         let reach = 40.0 * std::f64::consts::SQRT_2;
@@ -4935,24 +4977,36 @@ mod tests {
         assert!(nested_made < made + 100, "three grids make {nested_made} objects, one makes {made}");
     }
 
-    /// The drop shadow of a copy that Flip Columns turns over falls to the same side as that of the
-    /// other copies, past the spikes that then point there.
+    /// The spikes of a copy that Flip Columns turns over point to its right, and the room of their
+    /// shadows is measured past them there as it is on the left of the other copies.
     #[test]
     fn a_turned_over_copy_of_a_grid_repeat_is_measured_with_its_shadow() {
         let doc = Document::new(200.0, 200.0);
         let symbols = doc.symbol_boxes();
-        // The spikes point left, away from the shadows.
-        let mut blend = spiked_blend();
-        blend.transform(Affine::rotate_about(-std::f64::consts::FRAC_PI_2, craft_geom::Point::new(100.0, 100.0)), false);
-        let plain = in_grid(blend);
-        let mut flipped = plain.clone();
-        let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { flip_cols, .. }, .. }) = &mut flipped.kind else { panic!("a grid") };
-        *flip_cols = true;
-        let reach = |live: &Node| steps_within(&symbols, live, MAX_MEASURED_ART).0;
-        let (one_way, both_ways) = (reach(&plain), reach(&flipped));
-        assert!((both_ways - one_way - 20.0).abs() < 0.5, "{one_way} without Flip Columns, {both_ways} with it");
-        let nested = reach(&in_grid(flipped));
-        assert!((nested - both_ways).abs() < 1e-6, "{nested} in a grid, {both_ways} alone");
+        // The spikes point left. A shadow 20 pt away takes that room on every side.
+        let grid = |flips: bool, shadows: bool| {
+            let mut blend = spiked_blend();
+            blend.transform(Affine::rotate_about(-std::f64::consts::FRAC_PI_2, craft_geom::Point::new(100.0, 100.0)), false);
+            if !shadows {
+                blend.children_mut().unwrap().iter_mut().for_each(|key| Arc::make_mut(key).appearance.effects.clear());
+            }
+            let mut grid = in_grid(blend);
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { flip_cols, .. }, .. }) = &mut grid.kind else { panic!("a grid") };
+            *flip_cols = flips;
+            grid
+        };
+        let sides = |live: &Node| {
+            let [left, _, right, _] = evaluated_reach(&symbols, live, TypeArt::Live).unwrap();
+            (left, right)
+        };
+        let (left, right) = sides(&grid(false, true));
+        assert!(left > right + 20.0, "one way, the grid reaches {left} to the left and {right} to the right");
+        let both = sides(&grid(true, true));
+        assert!((both.0 - left).abs() < 1e-6 && (both.1 - left).abs() < 1e-6, "both ways, it reaches {both:?}, not {left} on both sides");
+        let (_, bare) = sides(&grid(true, false));
+        assert!((both.1 - bare - 20.0).abs() < 1e-6, "{} to the right with the shadows, {bare} without", both.1);
+        let (nested, _) = steps_within(&symbols, &in_grid(grid(true, true)), MAX_MEASURED_ART);
+        assert!((nested - left).abs() < 1e-6, "{nested} in a grid, {left} alone");
     }
 
     /// A grid in a copy that Flip Columns turns over starts at that copy's right side and still runs
@@ -5760,6 +5814,53 @@ mod tests {
             let culled = cull_bounds(&symbols, &live).unwrap();
             assert!(culled.contains_rect(expanded_bounds), "clipped {clipped}: {culled:?} holds the expanded art's {expanded_bounds:?}");
         }
+    }
+
+    /// A Transform effect moves an image out of the box of a Distort Appearance envelope that makes it
+    /// ten times as large: the bounds that cull the envelope hold the image where it draws, 100 pt
+    /// past the box. They also hold the image when an instance of a symbol shows it in the envelope,
+    /// and the copies that a Grid Repeat makes of the envelope.
+    #[test]
+    fn an_envelopes_cull_bounds_hold_an_image_its_effect_moves_before_the_bend() {
+        let mut doc = Document::new(200.0, 200.0);
+        let image = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        image.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+        // The envelope takes its box from a square around the instance, which the art has to leave.
+        let mut far = image.clone();
+        far.appearance.effects[0].params = json!({"moveH": 100});
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Photo".into(), art: Arc::new(far) });
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Affine::IDENTITY });
+        let symbols = doc.symbol_boxes();
+        let enveloped = |n: Node| {
+            let points = [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)].map(craft_geom::Point::from).to_vec();
+            let kind = Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+            let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, ..Default::default() };
+            let frame = Box::new(Affine::IDENTITY);
+            let content = vec![Arc::new(n)];
+            Node::new(NodeId(2), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+        };
+        let measured = |n: Node| {
+            let drawn = crate::effects::expand_live_deep(Some(&doc), &n).geometric_bounds().unwrap();
+            (drawn, cull_bounds(&symbols, &n).unwrap())
+        };
+        let repeat = RepeatSpec::grid(vec![Arc::new(enveloped(image.clone()))], 0.0, 0.0);
+        let (drawn, culled) = measured(Node::new(NodeId(4), NodeKind::Repeat(repeat)));
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(drawn), "copies: {culled:?} holds {drawn:?}");
+        let (drawn, culled) = measured(enveloped(image));
+        assert!((drawn.x0 - 100.0).abs() < 1.0 && (drawn.x1 - 200.0).abs() < 1.0, "{drawn:?}");
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(drawn), "{culled:?} holds {drawn:?}");
+        let (drawn, culled) = measured(enveloped(instance));
+        assert!(drawn.x1 > 220.0, "{drawn:?}");
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(drawn), "an instance: {culled:?} holds {drawn:?}");
     }
 
     #[test]

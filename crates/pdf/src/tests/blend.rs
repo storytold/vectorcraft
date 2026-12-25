@@ -314,12 +314,13 @@ fn an_isolating_object_keeps_its_blending_wherever_it_is_drawn() {
 
 /// Isolate Blending on an object in which nothing blends opens no isolated group: a path, one that
 /// overprints, one whose fill has a blend mode and no paint, one whose stroke has a blend mode and no
-/// width, and a symbol instance, also with a fill in a blend mode, which only stains the symbol's art.
+/// width, and a symbol instance, also with a fill in a blend mode, on it or on an instance in its art,
+/// which only stains the symbol's art.
 #[test]
 fn an_isolating_object_without_blending_inside_opens_no_group() {
     use std::sync::Arc;
 
-    for case in ["path", "overprint", "clear paint", "stroke without a width", "symbol", "stained symbol"] {
+    for case in ["path", "overprint", "clear paint", "stroke without a width", "symbol", "stained symbol", "stained symbol in a symbol"] {
         let mut d = orange();
         let mut n = multiplied(&mut d, true);
         let fill = n.appearance.fill_mut().unwrap();
@@ -332,16 +333,21 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
                 stroke.blend = BlendMode::Multiply;
                 n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
             }
-            "symbol" | "stained symbol" => {
+            "symbol" | "stained symbol" | "stained symbol in a symbol" => {
                 let mut stain = n.appearance.clone();
                 stain.fill_mut().unwrap().blend = BlendMode::Multiply;
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n) });
                 let xf = craft_geom::Affine::IDENTITY;
-                n = Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Art".into(), xf });
-                n.isolate = true;
-                if case == "stained symbol" {
+                let instance = |symbol: &str| Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+                n = instance("Art");
+                if case != "symbol" {
                     n.appearance = stain;
                 }
+                if case == "stained symbol in a symbol" {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(n) });
+                    n = instance("Outer");
+                }
+                n.isolate = true;
             }
             _ => {}
         }
@@ -673,6 +679,31 @@ fn the_steps_of_a_live_blend_knock_out_as_on_the_canvas() {
             assert_drawn(&d, 10, want);
         }
     }
+}
+
+/// The first of three steps between a clipping group and a path is the clipping group painted with
+/// the path's fill, which covers its red member on the canvas and in the file.
+#[test]
+fn a_step_of_a_blend_that_is_a_group_with_a_fill_of_its_own_is_painted() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind};
+
+    let mut d = Document::new(100.0, 20.0);
+    let left = Rect::new(0.0, 0.0, 10.0, 20.0);
+    let mut clip = rect(left, (0.0, 0.0, 0.0));
+    clip.id = d.alloc_id();
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let mut member = rect(left, (200.0 / 255.0, 0.0, 0.0));
+    member.id = d.alloc_id();
+    let window = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip.into(), member.into()], clip: true });
+    let mut last = rect(Rect::new(80.0, 0.0, 90.0, 20.0), (0.0, 0.0, 200.0 / 255.0));
+    last.id = d.alloc_id();
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+    add(&mut d, Node::new(NodeId(0), NodeKind::Blend { children: vec![window.into(), last.into()], spec: Box::new(spec) }));
+    assert_drawn(&d, 5, [200, 0, 0]);
+    assert_drawn(&d, 25, [0, 0, 200]);
 }
 
 /// A blend that is neutral to knockout knocks out inside a knockout group. The blend is one element
