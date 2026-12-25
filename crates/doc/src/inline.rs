@@ -290,10 +290,13 @@ impl InlineBounds<'_> {
     /// themselves, which is made once while the symbols stay as they are and reads all of them, is
     /// not counted.
     pub fn measure_within(&self, t: &TextObject, room: u64) -> Option<u64> {
-        let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
         let mut spent = 0;
         for name in t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| a.symbol.as_str()) {
-            if cyclic.contains(name) || self.measured.0.borrow().contains_key(name) {
+            if self.measured.0.borrow().contains_key(name) {
+                continue;
+            }
+            let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
+            if cyclic.contains(name) {
                 continue;
             }
             let left = room - spent;
@@ -623,6 +626,28 @@ mod tests {
         CYCLE_CHECKS.set(0);
         assert_eq!(doc.inline_art_bounds_for(["Inline", "Missing", "Inline"]), [expected, None, expected]);
         assert_eq!(CYCLE_CHECKS.get(), 1);
+    }
+
+    /// The check for symbols that show themselves reads every symbol, so type without inline graphics
+    /// is measured without it, and type with them runs it once for all the type that is measured.
+    #[test]
+    fn measuring_type_without_inline_graphics_does_not_check_cycles() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = crate::Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)), crate::Appearance::default_art());
+        doc.symbols.push(Symbol { name: "Inline".into(), dynamic: false, art: Arc::new(art) });
+        let plain = TextObject::point(craft_geom::Point::ZERO, "Type", crate::CharStyle::default());
+        let mut showing = plain.clone();
+        showing.runs.push(TextRun::inline(crate::InlineArt::new("Inline"), crate::CharStyle::default()));
+        let bounds = doc.inline_bounds();
+        CYCLE_CHECKS.set(0);
+        assert_eq!(bounds.measure_within(&plain, 0), Some(0));
+        assert_eq!(CYCLE_CHECKS.get(), 0, "no inline graphic to measure");
+        assert_eq!(bounds.measure_within(&showing, 100_000), Some(0));
+        assert_eq!(bounds.measure_within(&showing, 100_000), Some(0));
+        assert_eq!(CYCLE_CHECKS.get(), 1);
+        let resolved = bounds.resolve(&showing).runs[1].inline.as_ref().and_then(|a| a.bounds);
+        assert!(resolved.is_some());
+        assert_eq!(resolved, doc.inline_art_bounds("Inline"));
     }
 
     /// The art that inline graphics copy to be measured is counted before it is copied: through
