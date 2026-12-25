@@ -635,7 +635,8 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
   `font_install.rs`, `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
   Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
-  directory (`open_relative_path.rs`) and every command run with junk parameters
+  directory (`open_relative_path.rs`), the allocator (`reader_growth`, which counts bytes) and every
+  command run with junk parameters
   (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
   fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so
   do `affinity_artboards`, `affinity_text` and `affinity_corpus`, which the Affinity corpus workflow
@@ -717,6 +718,21 @@ Untrusted input has property tests that must never panic:
 CI runs a few dozen cases each. Before touching an importer, run a deeper search, e.g.
 `PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz`. When it finds a
 panic, fix the code and add the input as a regular test.
+
+### Time and memory in proportion to the file
+
+`crates/engine/tests/reader_growth/cases.rs` lists, for each file reader, files made of repeated parts:
+long lists, many small records, one long value, nested groups, long names, one shape used many times.
+
+- The engine's `reader_growth` test reads each file at two sizes and fails when a file with four times
+  the parts asks for more than 8 times the memory, or holds more at once than its case allows.
+- `cargo xtask reader-growth [<words in a case's name>]` compares the times too, in release mode with a
+  process for each read. It fails when four times the parts take more than 8 times as long. A case whose
+  largest file is read in less than 100 ms is marked as too quick to compare: only its memory counts.
+  The `reader-growth.yml` workflow runs the command every week.
+
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` and a row to `cases.rs`,
+and run the command with the case's name.
 
 ## Bidirectional type
 
