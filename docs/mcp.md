@@ -11868,10 +11868,25 @@ without the graphics, or from the graphics when the type has neither letters nor
 ## Flatten Transparency
 
 `object.flattenTransparency {ids?, preset?, …options}` turns transparent art into opaque art that looks the same, in
-one undo step. A layer in `ids` stands for the art in it and in its sublayers. Hidden and locked objects in `ids` or
-directly in these layers and sublayers stay as they are. A group or other object is flattened as a whole:
+one undo step. A layer or sublayer in `ids` with opacity, a blend mode, an opacity mask, raster effects or see-through
+fills or strokes of its own is flattened with them as one object: the flat art stays in the layer, unless it takes the
+place of an object in another layer that it is flattened with (see below), and the layer goes
+back to full opacity, Normal mode and no mask or appearance. Its guides stay in it, and its hidden objects go in a hidden
+sublayer above the flat art that keeps the layer's look, those of its visible sublayers and groups (a group that is the clipping path too) in copies of them.
+A copy that clips has no fills or strokes of its own. When a layer or group has some, the copies of the clip groups in
+it go in a second copy without them, so a layer can leave two hidden sublayers. Hidden parts of a live object, such as the source image of an Image Trace object, are removed with it. The command fails and
+changes nothing when that sublayer would nest hidden objects more than 32 deep. A template layer, a layer at 0% opacity,
+a layer whose art paints nothing, and a layer that holds visible locked art (at any depth, in groups too) or a visible sublayer that is at 0% opacity or differs from it in
+Print or Template keep their own transparency. They, and layers without transparency of their own, stand for the art in them and in their sublayers. Without `ids`, a layer with transparency of
+its own that is targeted in the Layers panel counts with the selection while all of its art is selected. Hidden and
+locked objects in `ids` or directly in the layers and sublayers that stand for their art stay as they are. A group or
+other object is flattened as a whole:
 `textToOutlines` and `strokesToOutlines` can also outline hidden and locked art inside it, `preserveOverprints: false`
-clears the overprints of that art too, and when regions or an image replace the object, its hidden art is removed.
+clears the overprints of that art too, and when regions or an image replace the object, its locked art goes with it. So
+does its hidden art, unless the object is in a layer that is flattened as one object.
+When `textToOutlines` places the copies of a Repeat, art in different layers stays in its layers, but for art that blends
+in a mode other than Normal, or has a shadow or outer glow that does: it is flattened with the art it overlaps in lower
+layers, in the upper layer, when those layers print, show and are templates alike.
 The targets split into groups. A group holds each object with transparency and every object it
 overlaps, counting 1 pt around each object for antialiasing. It also holds each object without transparency that
 overlaps a member in the same way and lies above that member but below the group's topmost object, whose place the
@@ -11947,7 +11962,8 @@ it. When that layer prints, shows or is a template where the clipping layer diff
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
-A layer among the targets stands for the objects in it and in its sublayers. The clipping path of a clipping layer stays
+A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
+a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
 layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
 a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity
@@ -11955,7 +11971,10 @@ masks. Art below it stays out of the layer, and is flattened on its own, when it
 shows or is a template where this one differs, or when one of the two layers or a layer around one of them has
 opacity, a blend mode, isolation, an opacity mask or effects. When art of another layer on top is flattened with them,
 the art below stays out only when its layer prints, shows or is a template where that one differs. The art of the
-clipping layer stays out of a layer above in all of these cases. Its hidden objects and paths made into guides stay,
+clipping layer stays out of a layer above in all of these cases. A layer flattened with its own transparency keeps
+apart from the art of other layers in the same cases. Opaque art over all of the transparency in the group that is in such
+a layer stays as it is, and so does the opaque art over it, unless art of another group would then cover it. Opaque art
+on top also stays as it is when see-through art under it is in such a layer. The clipping layer's hidden objects and paths made into guides stay,
 those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
 effects, above the flat art, so a hidden object that is shown again covers that art. Hidden parts of a live object, such as the
 source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
@@ -13142,7 +13161,10 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `flattener.preview {highlight?, overprints?, preset?, …options, ids?|id?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
 template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
-one object, as an export flattens it. A layer in `ids` stands for the art in it and in its sublayers. A report on `ids` can include the art of template
+one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
+A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
+for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
+`ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
