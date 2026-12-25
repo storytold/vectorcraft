@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::ops::Range;
 use std::rc::Rc;
 
 use super::{CharStyle, Chars, Flow, Group, Para, Reader};
@@ -122,8 +123,10 @@ impl Headers {
     }
 }
 
-/// The runs of a text that has ended and its paragraphs' formatting ([`Flow`]).
-type Ended = (Vec<(String, Chars)>, Vec<Para>);
+/// The runs of a text that has ended, its paragraphs' formatting ([`Flow`]), and the bytes of the whole
+/// text that are automatic numbers of notes. The numbers' places tell them from typed digits, which stay
+/// as they are when the notes are numbered after those of the document's text.
+type Ended = (Vec<(String, Chars)>, Vec<Para>, Vec<Range<usize>>);
 
 /// What was read of a header or footer: its text, its footnotes and its endnotes.
 #[derive(PartialEq, Eq, Hash)]
@@ -131,7 +134,7 @@ struct Content([Ended; 3]);
 
 impl Content {
     fn is_empty(&self) -> bool {
-        self.0.iter().all(|(spans, _)| spans.is_empty())
+        self.0.iter().all(|(spans, ..)| spans.is_empty())
     }
 }
 
@@ -230,10 +233,10 @@ impl Reader {
         placed.sort_unstable_by_key(|(_, (place, _))| *place);
         for (content, (_, numbered)) in placed {
             let Content([text, notes @ ..]) = numbered.unwrap_or(content);
-            for (kind, (spans, paras)) in self.notes.iter_mut().zip(notes) {
+            for (kind, (spans, paras, _)) in self.notes.iter_mut().zip(notes) {
                 kind.append(Flow { spans, paras, ..Flow::default() });
             }
-            let (spans, paras) = text;
+            let (spans, paras, _) = text;
             out.append(Flow { spans, paras, ..Flow::default() });
         }
         out
@@ -268,6 +271,14 @@ impl Reader {
         }
         let [footnotes, endnotes] = self.notes;
         Content([self.flow, footnotes, endnotes].map(|mut flow| {
+            // The bytes before the run that the number read last is in; the numbers are in their order.
+            let (mut run, mut before) = (0, 0);
+            let numbers = std::mem::take(&mut flow.numbers).into_iter().map(|(of, at)| {
+                before += flow.spans.iter().take(of).skip(run).map(|(s, _)| s.len()).sum::<usize>();
+                run = of;
+                before + at.start..before + at.end
+            });
+            let numbers = numbers.collect();
             // Runs that hold no text, and runs split by them, don't make two texts different.
             flow.spans.retain(|(s, _)| !s.is_empty());
             flow.spans.iter_mut().for_each(|(_, chars)| *chars = same.of(*chars));
@@ -278,7 +289,7 @@ impl Reader {
                 }
                 same
             });
-            (flow.spans, flow.paras)
+            (flow.spans, flow.paras, numbers)
         }))
     }
 }
@@ -510,6 +521,20 @@ mod tests {
         let h = r"h\chftn{\footnote\chftn  y}";
         check(&format!(r"{{\header {h}}}a\chftn{{\footnote x}}\sect{{\header {h}}}b"), "a1\nb\nx\n2 y\nh2", &[PLACED]);
         check(&format!(r"{{\headerf {h}}}{{\header {h}}}a\sect{{\footer {h}z}}b"), "a\nb\n1 y\n2 y\nh1\nh2z", &[PLACED]);
+    }
+
+    #[test]
+    fn a_header_with_a_note_number_is_not_the_one_with_that_digit_typed() {
+        let (number, digit) = (r"h\chftn{\footnote\chftn n}", r"h1{\footnote 1n}");
+        let text = r"b\chftn{\footnote x}";
+        check(&format!("{{\\header {number}}}{{\\footer {digit}}}{text}"), "b1\nx\n2n\n1n\nh2\nh1", &[PLACED]);
+        // The digit typed in the note alone, and in an endnote after another one.
+        check(&format!(r"{{\header {number}}}{{\footer h\chftn{{\footnote 1n}}}}{text}"), "b1\nx\n2n\n1n\nh2\nh3", &[PLACED]);
+        let ends = |mark: &str| format!(r"h{{\footnote\ftnalt a}}{{\footnote\ftnalt{{\b b}}{mark}}}");
+        let body = format!("{{\\header {}}}{{\\footer {}}}{{\\footerf {}}}a", ends(r"\chftn"), ends("i"), ends(r"\chftn"));
+        check(&body, "a\na\nbi\na\nbi\nh\nh", &[PLACED]);
+        // One that no page shows is missed when only its digits are the same.
+        check(&format!("{{\\header {number}}}{{\\headerf {digit}}}a"), "a\n1n\nh1", &[PLACED, UNUSED]);
     }
 
     #[test]
