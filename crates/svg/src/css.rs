@@ -400,9 +400,11 @@ pub(crate) fn settings_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcr
 
 /// Whether a reader draws font `other` at the default values of its axes, as the layout does, in type in
 /// style `st`, whose own font is `own`. The type's axis settings apply to `other` too. Without one, a
-/// reader takes the weight, width and slant from those of the type and, unless `font-optical-sizing:
-/// none` is written for `own`, the optical size from the font size
-/// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
+/// reader takes the weight, width and slant from those of the type, upright type having a slant of 0
+/// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>). Unless `font-optical-sizing: none`
+/// is written for `own`, it takes an optical size near the font size, and may count the pixel density of
+/// the screen too, so that no size suits
+/// (<https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def>).
 fn axes_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>, other: &vectorcraft_text::FontFace) -> bool {
     let axes = other.axes();
     if axes.is_empty() {
@@ -416,7 +418,7 @@ fn axes_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontF
             b"wght" => Some(f64::from(names.weight)),
             b"wdth" => Some(100.0),
             b"opsz" => names.optical_size.map(|(size, own)| if size == own { default } else { f64::from(size) }),
-            b"ital" | b"slnt" if names.italic => None,
+            b"ital" | b"slnt" => (!names.italic).then_some(0.0),
             _ => Some(default),
         });
         read.is_some_and(|v| (v.max(f64::from(axis.min)).min(f64::from(axis.max)) - default).abs() < 1e-3)
@@ -1154,20 +1156,26 @@ mod tests {
             assert_eq!(axes_suit(&st, own.as_ref(), &variable), suits, "{family} {name}, {axes:?}");
             assert!(axes_suit(&st, own.as_ref(), &fixed), "{family} {name}, {axes:?}");
         }
-        // The same font with a slant axis in place of the optical size, in a family of its own.
-        let mut slanted = optical_size_font().unwrap();
+        // The same font with a slant axis in place of the optical size, in families of their own: one slanted by
+        // 12 by default (6 to 144), and one upright (-20 to 144).
         let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
-        for (from, to) in [(b"opsz".to_vec(), b"slnt".to_vec()), (utf16("Opsztest"), utf16("Slnttest"))] {
-            while let Some(at) = slanted.windows(from.len()).position(|w| w == from) {
-                slanted[at..at + to.len()].copy_from_slice(&to);
+        let axis = |tag: &[u8; 4], least: i32, default: i32| [&tag[..], &(least << 16).to_be_bytes(), &(default << 16).to_be_bytes()].concat();
+        for (family, least, default) in [("Slnttest", 6, 12), ("Slntzero", -20, 0)] {
+            let mut slanted = optical_size_font().unwrap();
+            for (from, to) in [(axis(b"opsz", 6, 12), axis(b"slnt", least, default)), (utf16("Opsztest"), utf16(family))] {
+                while let Some(at) = slanted.windows(from.len()).position(|w| w == from) {
+                    slanted[at..at + to.len()].copy_from_slice(&to);
+                }
             }
-        }
-        db.add_font(slanted);
-        let slanted = db.style_face(&style("Slnttest Sans", "Regular", &[])).unwrap();
-        assert!(slanted.axes().iter().any(|axis| axis.tag == *b"slnt"));
-        for (name, axes, suits) in [("Regular", None, true), ("Italic", None, false), ("Italic", Some(("slnt", 12.0)), true)] {
-            let st = style("Source Sans 3", name, axes.as_slice());
-            assert_eq!(axes_suit(&st, db.style_face(&st).as_ref(), &slanted), suits, "{name}, {axes:?}");
+            db.add_font(slanted);
+            let slanted = db.style_face(&style(&format!("{family} Sans"), "Regular", &[])).unwrap();
+            assert!(slanted.axes().iter().any(|axis| axis.tag == *b"slnt" && f64::from(axis.default) == f64::from(default)));
+            // A reader draws upright type at a slant of 0, and italic type at one of its own.
+            let set = Some(("slnt", f64::from(default)));
+            for (name, axes, suits) in [("Regular", None, default == 0), ("Regular", set, true), ("Italic", None, false), ("Italic", set, true)] {
+                let st = style("Source Sans 3", name, axes.as_slice());
+                assert_eq!(axes_suit(&st, db.style_face(&st).as_ref(), &slanted), suits, "{family} {name}, {axes:?}");
+            }
         }
     }
 

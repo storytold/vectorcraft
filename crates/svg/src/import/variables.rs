@@ -996,6 +996,15 @@ mod tests {
         assert!(warnings.len() == 1 && warnings[0].len() < 200, "{warnings:?}");
     }
 
+    /// The initial value of `font-optical-sizing` is `auto`: CSS doesn't read `normal` there.
+    #[test]
+    fn an_initial_optical_sizing_is_auto() {
+        for property in ["font-optical-sizing", "font"] {
+            let out = resolved("font-optical-sizing:none", &format!(r#"<text style="{property}:var(--missing,initial)">H</text>"#));
+            assert!(out.svg.contains("font-optical-sizing:auto") && !out.svg.contains("font-optical-sizing:normal"), "{property}: {}", out.svg);
+        }
+    }
+
     #[test]
     fn what_a_variable_gives_is_apart_from_the_text_beside_it() {
         let out = resolved("--n:9;--f:rgb", r#"<path stroke-width="var(--n)px"/><path font-family="var(--f)(1,2,3)"/>"#);
