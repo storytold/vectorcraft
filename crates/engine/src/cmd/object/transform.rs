@@ -1254,7 +1254,7 @@ const SHEAR_AXIS_MAX: f64 = 359.0;
 /// Each is repeated by running it again (its transform is per object, about each one's bounds).
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate"], "object.transformAgain")?;
+    check_switches(p, &["interpolate", "onePlane"], "object.transformAgain")?;
     if let Some(again) = s.doc()?.last_perspective.clone() {
         return crate::cmd::distortcmds::transform_again(s, &again, p);
     }

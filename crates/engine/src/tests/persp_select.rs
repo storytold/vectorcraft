@@ -789,6 +789,23 @@ fn transform_again_keeps_the_choice_of_planes_unless_it_is_given_one() {
     assert_eq!(attached(&s, flat), None);
 }
 
+/// Transform Again after an ordinary move refuses a `onePlane` that is not true or false too, and moves
+/// nothing.
+#[test]
+fn transform_again_refuses_a_malformed_one_plane_after_an_ordinary_move() {
+    let (mut s, _, _, flat) = two_plane_session();
+    let shape = |s: &Session| s.doc().unwrap().doc.node(flat).unwrap().geometric_bounds();
+    s.execute("select.set", &json!({"ids": [flat.0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    assert!(s.doc().unwrap().last_perspective.is_none());
+    let before = (shape(&s), undo_len(&s));
+    for v in [json!("yes"), json!(null)] {
+        let e = s.execute("object.transformAgain", &json!({"onePlane": v})).unwrap_err();
+        assert!(e.to_string().contains("`onePlane` must be true or false"), "{e}");
+        assert_eq!((shape(&s), undo_len(&s)), before, "{v}");
+    }
+}
+
 /// Steps saved before scales left out other planes have no `onePlane`: they play on every selected
 /// object, as they did. Steps recorded now name the choice and play to the same art.
 #[test]
