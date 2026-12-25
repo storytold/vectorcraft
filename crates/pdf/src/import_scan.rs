@@ -2818,6 +2818,21 @@ impl<'p> Walker<'_, 'p> {
         state.clip = Some(state.clip.map_or(clip, |before| before.intersect(clip)));
     }
 
+    /// Count a text object that begins or ends with `op` ([`Self::text_object`]). Where one ends, its
+    /// text may be a clip from now on (ISO 32000-1 §9.3.6), whose extent isn't followed.
+    fn follow_text_object(&mut self, op: &TypedInstruction<'_, '_>, text_clip: &mut TextClip) {
+        let ends = matches!(op, TypedInstruction::EndText(_));
+        if ends || matches!(op, TypedInstruction::BeginText(_)) {
+            self.text_object = self.text_object.saturating_add(1);
+        }
+        if ends
+            && std::mem::take(&mut text_clip.mode_set)
+            && let Some(state) = self.states.last_mut()
+        {
+            state.clip_rough = true;
+        }
+    }
+
     /// The clips set leave no area: the interpreter skips the forms drawn there.
     fn skips_forms(&self) -> bool {
         let clip = self.states.last().and_then(|s| s.clip);
@@ -2917,15 +2932,7 @@ impl<'p> Walker<'_, 'p> {
                 let ink = shading.and_then(|dict| self.shading_ink(&dict.get::<Object<'_>>(b"Shading")?));
                 self.set_pattern(stroke, ink);
             }
-            if matches!(op, TypedInstruction::BeginText(_) | TypedInstruction::EndText(_)) {
-                self.text_object = self.text_object.saturating_add(1);
-            }
-            if matches!(op, TypedInstruction::EndText(_))
-                && std::mem::take(&mut text_clip.mode_set)
-                && let Some(state) = self.states.last_mut()
-            {
-                state.clip_rough = true;
-            }
+            self.follow_text_object(&op, text_clip);
             match op {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
                     let group = if let Some((dict, id)) = marked_content_oc(bdc.1, res) {
