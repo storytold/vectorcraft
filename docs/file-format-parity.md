@@ -271,7 +271,8 @@ private editing data. VectorCraft:
   with effects, an appearance or an opacity mask of their own, of objects other than type, paths, compound paths and
   groups, of type that is threaded, is Dynamic Text, is scaled by two factors, has text wrap options, is in a Lab color,
   is painted with a pattern, has attributes the editing copy leaves out, or has a step that can't be written as type (as
-  area type blended with a path does, whose steps are stretched), of area type in a document whose objects have text
+  type blended with a filled or stroked path does, whose steps have the path's fill or stroke over their characters, and
+  area type blended with any path, whose steps are stretched), of area type in a document whose objects have text
   wrap options, blends of type with text wrap options, or in a group with them, in a document with area type, blends of
   type past 256 or past 1,000 text objects in their key objects, blends of type in a graph, blends of clipping groups whose clipping object is
   hidden or isn't a path or compound path, of more than 62 key
