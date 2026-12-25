@@ -45,7 +45,7 @@ fn opts(model: ColorModel) -> TiffOptions {
 fn byte_order_writes_an_ii_or_mm_header() {
     let px = art(20, 10, false);
     for (order, magic) in [(ByteOrder::Little, b"II*\0"), (ByteOrder::Big, b"MM\0*")] {
-        let file = t::encode_samples(&px, 20, 10, 72.0, &TiffOptions { byte_order: order, ..opts(ColorModel::Rgb) }).unwrap();
+        let file = t::encode_samples(&px, 20, 10, 72.0, None, &TiffOptions { byte_order: order, ..opts(ColorModel::Rgb) }).unwrap();
         assert_eq!(&file[..4], magic);
         let rgb: Vec<u8> = px.chunks(4).flat_map(|p| &p[..3]).copied().collect();
         assert_eq!(pixels(&file), rgb, "{order:?}");
@@ -61,8 +61,8 @@ fn byte_order_writes_an_ii_or_mm_header() {
 #[test]
 fn lzw_is_smaller_and_decodes_the_same() {
     let px = art(120, 90, true);
-    let plain = t::encode_samples(&px, 120, 90, 72.0, &TiffOptions { lzw: false, ..opts(ColorModel::Rgb) }).unwrap();
-    let lzw = t::encode_samples(&px, 120, 90, 72.0, &opts(ColorModel::Rgb)).unwrap();
+    let plain = t::encode_samples(&px, 120, 90, 72.0, None, &TiffOptions { lzw: false, ..opts(ColorModel::Rgb) }).unwrap();
+    let lzw = t::encode_samples(&px, 120, 90, 72.0, None, &opts(ColorModel::Rgb)).unwrap();
     assert!(lzw.len() * 4 < plain.len(), "{} vs {}", lzw.len(), plain.len());
     assert_eq!(ifd0(&lzw).u16(tags::COMPRESSION), Some(5));
     assert_eq!(ifd0(&plain).u16(tags::COMPRESSION), Some(1));
@@ -75,34 +75,34 @@ fn lzw_is_smaller_and_decodes_the_same() {
 #[test]
 fn colour_models_write_their_samples() {
     let px = art(9, 6, true);
-    let rgba = t::encode_samples(&px, 9, 6, 72.0, &opts(ColorModel::Rgb)).unwrap();
+    let rgba = t::encode_samples(&px, 9, 6, 72.0, None, &opts(ColorModel::Rgb)).unwrap();
     let rgba_ifd = ifd0(&rgba);
     assert_eq!(rgba_ifd.u16(tags::PHOTOMETRIC), Some(2));
     assert_eq!(rgba_ifd.u16(tags::SAMPLES_PER_PIXEL), Some(4));
     assert_eq!(tag_u16_vec(&rgba_ifd, tags::BITS_PER_SAMPLE).as_deref(), Some([8, 8, 8, 8].as_slice()));
     assert_eq!(tag_u16_vec(&rgba_ifd, tags::EXTRA_SAMPLES).as_deref(), Some([2].as_slice()), "unassociated alpha");
     let opaque = art(9, 6, false);
-    let rgb = t::encode_samples(&opaque, 9, 6, 72.0, &opts(ColorModel::Rgb)).unwrap();
+    let rgb = t::encode_samples(&opaque, 9, 6, 72.0, None, &opts(ColorModel::Rgb)).unwrap();
     let rgb_ifd = ifd0(&rgb);
     assert_eq!(rgb_ifd.u16(tags::PHOTOMETRIC), Some(2));
     assert_eq!(rgb_ifd.u16(tags::SAMPLES_PER_PIXEL), Some(3));
     assert!(rgb_ifd.value(tags::EXTRA_SAMPLES).is_none());
 
-    let gray = t::encode_samples(&opaque, 9, 6, 72.0, &opts(ColorModel::Gray)).unwrap();
+    let gray = t::encode_samples(&opaque, 9, 6, 72.0, None, &opts(ColorModel::Gray)).unwrap();
     let gray_ifd = ifd0(&gray);
     assert_eq!(gray_ifd.u16(tags::SAMPLES_PER_PIXEL), Some(1));
     assert_eq!(tag_u16_vec(&gray_ifd, tags::BITS_PER_SAMPLE).as_deref(), Some([8].as_slice()));
     assert_eq!(gray_ifd.u16(tags::PHOTOMETRIC), Some(1), "black is zero");
     let g = pixels(&gray);
     assert_eq!((g[0], g[8]), (super::jpeg::to_gray()([200, 30, 40]), 255), "lightness; white stays white");
-    let on_white = t::encode_samples(&px, 9, 6, 72.0, &opts(ColorModel::Gray)).unwrap();
+    let on_white = t::encode_samples(&px, 9, 6, 72.0, None, &opts(ColorModel::Gray)).unwrap();
     let on_white_ifd = ifd0(&on_white);
     assert_eq!(on_white_ifd.u16(tags::SAMPLES_PER_PIXEL), Some(1), "grey has no alpha: few readers take it");
     assert_eq!(pixels(&on_white)[0], 255, "the transparent corner is white");
 
     // CMYK: four samples a pixel, ink amounts as given.
     let inks: Vec<u8> = (0..9 * 6 * 4).map(|i| (i * 7 % 256) as u8).collect();
-    let cmyk = t::encode_samples(&inks, 9, 6, 72.0, &opts(ColorModel::Cmyk)).unwrap();
+    let cmyk = t::encode_samples(&inks, 9, 6, 72.0, None, &opts(ColorModel::Cmyk)).unwrap();
     let d = ifd0(&cmyk);
     assert_eq!(d.u16(tags::SAMPLES_PER_PIXEL), Some(4));
     assert_eq!(d.u16(tags::PHOTOMETRIC), Some(5), "separated");
@@ -115,7 +115,7 @@ fn colour_models_write_their_samples() {
 fn resolution_tags_and_the_profile() {
     let px = art(4, 4, false);
     for (ppi, rational) in [(300.0, (300, 1)), (72.5, (7250, 100))] {
-        let file = t::encode_samples(&px, 4, 4, ppi, &opts(ColorModel::Rgb)).unwrap();
+        let file = t::encode_samples(&px, 4, 4, ppi, None, &opts(ColorModel::Rgb)).unwrap();
         let d = ifd0(&file);
         for tag in [tags::X_RESOLUTION, tags::Y_RESOLUTION] {
             let Some(craft_tiff::Value::Rational(v)) = d.value(tag) else { panic!("rational") };
@@ -125,7 +125,7 @@ fn resolution_tags_and_the_profile() {
     }
     for model in ColorModel::ALL {
         let src = if model == ColorModel::Cmyk { vec![0; 64] } else { px.clone() };
-        let file = t::encode_samples(&src, 4, 4, 72.0, &TiffOptions { embed_icc: true, ..opts(model) }).unwrap();
+        let file = t::encode_samples(&src, 4, 4, 72.0, None, &TiffOptions { embed_icc: true, ..opts(model) }).unwrap();
         let ifd = ifd0(&file);
         let icc = ifd.bytes(tags::ICC_PROFILE).unwrap();
         assert_eq!(&icc[36..40], b"acsp", "{model:?}: an ICC profile");
@@ -136,8 +136,36 @@ fn resolution_tags_and_the_profile() {
         };
         assert_eq!(&icc[16..20], space, "{model:?}");
     }
-    let file = t::encode_samples(&px, 4, 4, 72.0, &opts(ColorModel::Rgb)).unwrap();
+    let file = t::encode_samples(&px, 4, 4, 72.0, None, &opts(ColorModel::Rgb)).unwrap();
     assert!(ifd0(&file).value(tags::ICC_PROFILE).is_none());
+}
+
+/// The XMP packet is tag 700 as bytes, in either byte order and beside the alpha channel and the
+/// profile, whose tags go before and after it; the pixels are as without it.
+#[test]
+fn an_xmp_packet_is_tag_700() {
+    let px = art(9, 6, true);
+    let packet = "<x>Zo\u{eb}</x>";
+    for byte_order in ByteOrder::ALL {
+        let file = t::encode_samples(&px, 9, 6, 72.0, Some(packet), &TiffOptions { byte_order, ..TiffOptions::default() }).unwrap();
+        let ifd = ifd0(&file);
+        assert!(matches!(ifd.value(700), Some(craft_tiff::Value::Byte(b)) if b.as_slice() == packet.as_bytes()), "{byte_order:?}");
+        let count = usize::from(if byte_order == ByteOrder::Little {
+            u16::from_le_bytes([file[8], file[9]])
+        } else {
+            u16::from_be_bytes([file[8], file[9]])
+        });
+        let tags: Vec<u16> = (0..count)
+            .map(|i| [file[10 + i * 12], file[11 + i * 12]])
+            .map(|b| if byte_order == ByteOrder::Little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+            .collect();
+        assert!(tags.is_sorted() && tags.contains(&tags::EXTRA_SAMPLES) && tags.contains(&tags::ICC_PROFILE), "{tags:?}");
+        let img = craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, &file).unwrap();
+        assert_eq!(img.meta.xmp.as_deref(), Some(packet), "{byte_order:?}");
+        assert_eq!(img.data(), px, "{byte_order:?}");
+    }
+    let file = t::encode_samples(&px, 9, 6, 72.0, None, &opts(ColorModel::Rgb)).unwrap();
+    assert!(ifd0(&file).value(700).is_none());
 }
 
 #[test]
@@ -146,7 +174,7 @@ fn big_images_take_several_strips_in_either_order() {
     let px = art(w, h, false);
     for order in ByteOrder::ALL {
         for lzw in [false, true] {
-            let file = t::encode_samples(&px, w, h, 72.0, &TiffOptions { lzw, byte_order: order, ..opts(ColorModel::Gray) }).unwrap();
+            let file = t::encode_samples(&px, w, h, 72.0, None, &TiffOptions { lzw, byte_order: order, ..opts(ColorModel::Gray) }).unwrap();
             let d = ifd0(&file);
             let offsets = tag_u32_vec(&d, tags::STRIP_OFFSETS).unwrap();
             // 300 bytes a row: 27 rows a strip.
@@ -163,7 +191,7 @@ fn packbits_and_bilevel_images_decode() {
     // 10 × 3 at one bit a pixel: two bytes a row, WhiteIsZero.
     let rows = [0b1010_1010u8, 0b1100_0000, 0xFF, 0xC0, 0, 0];
     let image = Image { width: 10, height: 3, data: &rows, photometric: Photometric::WhiteIsZero, samples: 1, bits: 1, alpha: false };
-    let file = t::write(&image, &Layout { byte_order: ByteOrder::Big, compression: Compression::PackBits, ppi: 72.0, icc: None }).unwrap();
+    let file = t::write(&image, &Layout { byte_order: ByteOrder::Big, compression: Compression::PackBits, ppi: 72.0, icc: None, xmp: None }).unwrap();
     let d = ifd0(&file);
     assert_eq!(d.u16(tags::SAMPLES_PER_PIXEL), Some(1));
     assert_eq!(tag_u16_vec(&d, tags::BITS_PER_SAMPLE).as_deref(), Some([1].as_slice()));
@@ -179,7 +207,7 @@ fn packbits_and_bilevel_images_decode() {
     );
     // A buffer that doesn't match the size is refused, not written.
     let short = Image { data: &rows[..5], ..image };
-    assert!(t::write(&short, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None }).is_err());
+    assert!(t::write(&short, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).is_err());
 }
 
 #[test]

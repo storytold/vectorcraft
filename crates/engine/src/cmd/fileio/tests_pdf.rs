@@ -214,6 +214,60 @@ fn a_page_of_the_arts_bounds_leaves_out_non_printing_layers_in_symbols() {
     assert!(all.width() > 290.0 && all.height() > 290.0, "9-slice guides: {all:?}");
 }
 
+/// A Template Repeater places an instance by the box of its symbol's whole art, and the bounds of a
+/// PDF page leave the non-printing layer in that art out of the copy, unless `includeNonPrinting`
+/// keeps it.
+#[test]
+fn a_page_of_the_arts_bounds_leaves_out_non_printing_layers_in_repeated_symbols() {
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind, RepeatKind, RepeatSpec, Symbol};
+
+    let mut doc = Document::new(400.0, 400.0);
+    let square = |doc: &mut Document, rect| {
+        Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let near = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let far = square(&mut doc, Rect::new(90.0, 90.0, 100.0, 100.0));
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, printable, .. } = &mut notes.kind {
+        *printable = false;
+        children.push(far);
+    }
+    let art = Arc::new(Node::group(doc.alloc_id(), vec![near, Arc::new(notes)]));
+    doc.symbols.push(Symbol { name: "Mixed".into(), art, dynamic: false });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mixed".into(), xf: Affine::IDENTITY });
+    let area = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let boundary = square(&mut doc, area);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(instance)], boundary);
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = false;
+    grid.geometry = RepeaterGeometry::Template;
+    grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Mixed".into(), bounds: area }]).map(Box::new);
+    let mut placed = None;
+    for copy in spec.expand(Some(&doc)) {
+        copy.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                placed = Some(*xf);
+            }
+        });
+    }
+    let placed = placed.expect("the Template draws the instance");
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(repeat));
+
+    for (include, art) in [(false, Rect::new(0.0, 0.0, 10.0, 10.0)), (true, Rect::new(0.0, 0.0, 100.0, 100.0))] {
+        let p = json!({"useArtboards": false, "includeNonPrinting": include, "createLayers": false});
+        let b = super::pdf::art_page("document.exportPdf", &doc, &p).unwrap().unwrap().0.artboards[0].rect;
+        let e = placed.transform_rect_bbox(art);
+        let exact = [(b.x0, e.x0), (b.y0, e.y0), (b.x1, e.x1), (b.y1, e.y1)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+        assert!(exact, "includeNonPrinting: {include}: {b:?}, {e:?}");
+    }
+}
+
 /// A symbol that holds only a non-printing layer stays out of the bounds of a PDF page and of a
 /// plot when an instance of it is in a group with a geometry effect.
 #[test]

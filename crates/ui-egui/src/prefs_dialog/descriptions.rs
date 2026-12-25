@@ -115,6 +115,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
     (
+        "cornerToolUsesLastRadius",
+        "While the Corner Tool is active, its next click cuts with the corner radius or kind you last set in a panel, the Control bar, the Contextual Task Bar or the Corners pop-up, or with the radius you last dragged. When off, the tool keeps the radius and kind set in the Anchor Inspector panel or loaded from a cut corner you press.",
+    ),
+    (
         "repeatOptionsOnMake",
         "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
     ),
@@ -139,10 +143,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "selectNewlyDrawnObjects",
         "Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.",
-    ),
-    (
-        "scissorsCutWidthProfile",
-        "With the Scissors tool, holding Shift+Alt splits an open path's variable-width profile between the two pieces or rotates a closed path's profile so widths stay in place. Turn this off to keep Shift+Alt adding an anchor point like Alt.",
     ),
     (
         "selectWidthEditedPaths",
@@ -676,7 +676,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "blackOutput",
-        "Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports and Print as Bitmap; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.",
+        "Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports, Print as Bitmap, and the art (not images or art printed as pixels) of CMYK documents that a Windows printer driver prints in sRGB without a printer profile; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.",
     ),
     // Devices
     (
