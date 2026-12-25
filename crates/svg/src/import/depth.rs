@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use craft_svg::tree::usvg::roxmltree;
 
@@ -225,7 +226,7 @@ struct Entity {
 
 impl<'s> Entities<'s> {
     /// Adds a quoted value of the document type. `before` is the text before its opening quote, back
-    /// to the quoted value before it at most.
+    /// to the start of its declaration or the quoted value before it.
     fn add(&mut self, before: &'s [u8], value: &'s [u8]) {
         let mut refers_to = vec![];
         let nested = measure_entity(value, |text| refers_to.extend(references(text)));
@@ -294,30 +295,34 @@ fn references(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     names.filter(|name| ![b"amp".as_slice(), b"lt", b"gt", b"quot", b"apos"].contains(name))
 }
 
-/// Past the document type that starts at `at`, read as roxmltree reads it, with the values its
-/// internal subset (`[` … `]`) declares added to `entities`. What a quoted value, a comment or an
-/// instruction holds ends nothing, and an element, attribute list or notation declaration ends at
-/// its first `>`, one in quotes included.
-fn past_doctype<'s>(b: &'s [u8], at: usize, entities: &mut Entities<'s>) -> usize {
+/// Past the document type that starts at `at`, read as roxmltree reads it. Each quoted value its
+/// internal subset (`[` … `]`) declares is given to `declared`: where the text before its opening quote
+/// is, from the start of its declaration or the end of the value before it, so that no text is given
+/// twice, then where the value and its closing quote are. What a quoted value, a comment or an
+/// instruction holds ends nothing, and an element, attribute list or notation declaration ends at its
+/// first `>`, one in quotes included.
+fn past_doctype(b: &[u8], at: usize, mut declared: impl FnMut(Range<usize>, Range<usize>)) -> usize {
     let skipped = |rest: &[u8]| [b"<!ELEMENT".as_slice(), b"<!ATTLIST", b"<!NOTATION"].iter().any(|kind| rest.starts_with(kind));
     let mut subset = false;
+    let mut declaration = at;
     let mut i = at;
-    // Past the last quoted value.
-    let mut last = at;
     while let Some(&c) = b.get(i) {
         i = match c {
             b'"' | b'\'' => {
                 let end = past(b, i + 1, &[c]);
                 if subset {
-                    entities.add(b.get(last..i).unwrap_or_default(), b.get(i + 1..end).unwrap_or_default());
+                    declared(declaration..i, i + 1..end);
                 }
-                last = end;
+                declaration = end;
                 end
             }
             b'<' if subset => match past_unread(b, i) {
                 Some(end) => end,
                 None if b.get(i..).is_some_and(skipped) => past(b, i, b">"),
-                None => i + 1,
+                None => {
+                    declaration = i;
+                    i + 1
+                }
             },
             b'[' => {
                 subset = true;
@@ -336,6 +341,37 @@ fn past_doctype<'s>(b: &'s [u8], at: usize, entities: &mut Entities<'s>) -> usiz
     }
     scan::count(i.saturating_sub(at));
     i
+}
+
+/// A document type declaration, as [`document_type`] reads it.
+#[derive(Debug, PartialEq)]
+pub struct DocumentType<'s> {
+    /// How many bytes it takes: all of the text when nothing ends it.
+    pub len: usize,
+    /// The name and the value, as written, of each general entity it declares with a quoted value.
+    pub entities: Vec<(&'s str, &'s str)>,
+}
+
+/// The document type declaration `text` starts with, `None` when it starts with none. Brackets,
+/// `>` and declarations in quoted values, comments and instructions are text.
+pub fn document_type(text: &str) -> Option<DocumentType<'_>> {
+    if !text.starts_with("<!DOCTYPE") {
+        return None;
+    }
+    let mut entities = vec![];
+    let len = past_doctype(text.as_bytes(), 0, |declaration, value| {
+        // Before the value is the name alone: a parameter entity has a `%` there, an external one a keyword.
+        let name = text.get(declaration).and_then(|d| d.strip_prefix("<!ENTITY")).map(|d| d.trim_matches(|c: char| c.is_ascii_whitespace()));
+        let name = name.filter(|name| !name.is_empty() && !name.contains(|c: char| c.is_ascii_whitespace() || c == '%'));
+        entities.extend(name.zip(text.get(value).and_then(|v| v.strip_suffix(['"', '\'']))));
+    });
+    Some(DocumentType { len, entities })
+}
+
+/// How many bytes the tag `text` starts with takes, all of it when nothing ends the tag, and
+/// whether the tag closes itself. A `>` in a quoted value ends nothing.
+pub fn tag_len(text: &str) -> (usize, bool) {
+    past_tag(text.as_bytes(), 0)
 }
 
 /// How deep the markup in the entity value `value` nests, and the elements it leaves open. `text` is
@@ -439,7 +475,9 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
             // XML has one document type at most, so another is not measured: the XML reader refuses
             // the file.
             doctype_read = true;
-            let end = past_doctype(b, at, &mut entities);
+            let end = past_doctype(b, at, |before, value| {
+                entities.add(b.get(before).unwrap_or_default(), b.get(value).unwrap_or_default());
+            });
             entities.follow_references();
             end
         } else if rest.starts_with(b"<!") {
@@ -679,6 +717,33 @@ mod tests {
         }
     }
 
+    /// What looks like a mark or a declaration in a quoted value, a comment or an instruction is
+    /// neither, and only general entities with a quoted value are listed.
+    #[test]
+    fn a_document_type_is_read_to_its_end_with_the_entities_it_declares() {
+        let cases: [(&str, &[(&str, &str)]); 9] = [
+            ("<!DOCTYPE svg>", &[]),
+            ("<!DOCTYPE svg SYSTEM \"a[b\">", &[]),
+            ("<!DOCTYPE svg PUBLIC 'a]' \"b>[\" [ <!ENTITY a 'x'> ] >", &[("a", "x")]),
+            ("<!DOCTYPE svg [<!ENTITY a \"]>\"><!ENTITY\n b\t'<!ENTITY c \"y\">'>]>", &[("a", "]>"), ("b", "<!ENTITY c \"y\">")]),
+            ("<!DOCTYPE svg [<!-- ]> <!ENTITY a \"x\"> it's --><!ENTITY a \"y\">]>", &[("a", "y")]),
+            ("<!DOCTYPE svg [<?pi ]> <!ENTITY a \"x\"> it's ?><!ENTITY a \"y\">]>", &[("a", "y")]),
+            ("<!DOCTYPE svg [<!ENTITY % a \"x\"><!ENTITY b SYSTEM \"y\"><!ENTITY c PUBLIC \"y\" \"z\">]>", &[]),
+            ("<!DOCTYPE svg [<!ATTLIST svg a CDATA \"x\"><!ENTITY a \"\">]>", &[("a", "")]),
+            ("<!DOCTYPE svg [<!ELEMENT svg ANY><!NOTATION n SYSTEM \"x\">]>", &[]),
+        ];
+        for (doctype, entities) in cases {
+            let read = document_type(doctype).unwrap();
+            assert_eq!((read.len, read.entities.as_slice()), (doctype.len(), entities), "{doctype}");
+            // What comes after it is not part of it.
+            assert_eq!(document_type(&format!("{doctype}<svg a=\"[]\"/>")).unwrap().len, doctype.len(), "{doctype}");
+        }
+        for unclosed in ["<!DOCTYPE svg [ <!ENTITY a \"x\"> ", "<!DOCTYPE svg \"> ", "<!DOCTYPE svg [ <!-- ]>"] {
+            assert_eq!(document_type(unclosed).unwrap().len, unclosed.len(), "{unclosed}");
+        }
+        assert_eq!(document_type(" <!DOCTYPE svg>"), None);
+    }
+
     #[test]
     fn the_markup_of_an_entity_is_measured_as_xml_reads_it() {
         let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
@@ -716,6 +781,20 @@ mod tests {
             assert!(read >= text.len(), "the search for the end is counted: {read}");
             assert!(read <= 2 * text.len(), "{read} bytes read of {}", text.len());
         }
+    }
+
+    /// The text before each value goes to its reader once, however many values a declaration has.
+    #[test]
+    fn a_declaration_of_many_values_is_read_once() {
+        let text = format!("<!DOCTYPE svg [<!ENTITY a {}>]>", "\"b\"".repeat(500));
+        let (mut values, mut given) = (0, 0);
+        let end = past_doctype(text.as_bytes(), 0, |before, value| {
+            values += 1;
+            given += before.len() + value.len();
+        });
+        assert_eq!((end, values), (text.len(), 500));
+        assert!(given <= text.len(), "{given} bytes given of {}", text.len());
+        assert_eq!(document_type(&text).unwrap().entities, [("a", "b")]);
     }
 
     /// The prepass searches the markers, not the text: an embedded picture is left out of them,
