@@ -742,6 +742,7 @@ fn encode_carrying_at(
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
@@ -854,6 +855,8 @@ fn encode_carrying_at(
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
     notes.extend(drawn.or(band).map(Note::loss));
+    let lost = super::super::rasterfx::group_effects_warning(effects_left_out, notes.iter().map(|n| n.text.as_str()));
+    notes.extend(lost.map(Note::loss));
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {

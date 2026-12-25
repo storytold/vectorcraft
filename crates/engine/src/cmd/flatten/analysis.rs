@@ -558,7 +558,7 @@ impl Scratch {
                 let mut left = sc.symbol_nodes_left;
                 let masks_fit = sc.draw_mask_art(&mut art, &mut left, false, output, &|art| {
                     place(art);
-                    art.appearance.effects.extend(placed.appearance.effects.iter().cloned());
+                    art.appearance.effects.extend(placed.effects_as_group());
                 });
                 sc.symbol_nodes_left = left;
                 if !masks_fit {
@@ -2083,8 +2083,9 @@ pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
     !matches!(clips_by(d, id), Clips::Nothing)
 }
 
-/// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects
-/// ([`vectorcraft_doc::symbol_overrides::art_effects`]).
+/// `to` (art made from `from`, which is no group or layer) with `from`'s name, transparency, opacity
+/// mask and effects, without the visible Pathfinder effects, which do nothing on `from` and would
+/// combine its art ([`Node::effects_as_group`], [`vectorcraft_doc::symbol_overrides::drop_instance_pathfinder`]).
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
@@ -2093,7 +2094,8 @@ pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.isolate = from.isolate;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
-    to.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(from);
+    to.appearance.effects = from.effects_as_group();
+    vectorcraft_doc::symbol_overrides::drop_instance_pathfinder(from, &mut to.appearance.effects);
     to
 }
 
@@ -3515,6 +3517,34 @@ mod tests {
         Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look)
     }
 
+    /// The group that stands for an instance leaves out the instance's visible Pathfinder effect and
+    /// keeps the hidden one. A group in the symbol keeps its own.
+    #[test]
+    fn the_art_of_an_instance_is_not_combined_by_the_instances_effect() {
+        use vectorcraft_doc::{Effect, Symbol};
+
+        let effect = |id: &str, visible| Effect { id: id.into(), params: Default::default(), visible };
+        let mut d = Document::new(200.0, 200.0);
+        let squares = [0.0, 50.0].map(|x| Arc::new(black_square(&mut d, Rect::new(x, 0.0, x + 80.0, 80.0))));
+        let mut inner = Node::group(d.alloc_id(), squares.into());
+        inner.appearance.effects = vec![effect("pathfinder.add", true)];
+        let beside = black_square(&mut d, Rect::new(100.0, 0.0, 180.0, 80.0));
+        let art = Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(beside)]);
+        d.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(art) });
+        let mut n = instance(&mut d, "S");
+        let combining = |art: &Node| {
+            let mut count = 0;
+            art.walk(&mut |c| count += usize::from(effects::has_pathfinder(c)));
+            count
+        };
+        let plain = combining(&instance_group(&d, &n).unwrap());
+        let hidden = effect("pathfinder.divide", false);
+        n.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
+        let made = instance_group(&d, &n).unwrap();
+        assert_eq!(made.appearance.effects, [hidden]);
+        assert_eq!(combining(&made), plain, "only the symbol's own group combines its members");
+    }
+
     fn drawn_paths(n: &Node) -> Vec<craft_geom::PathData> {
         let mut paths = vec![];
         n.walk(&mut |c| {
@@ -4511,7 +4541,8 @@ mod tests {
     /// A repeat in a placed file has a copy of an opacity mask with 50 squares on each page. A page
     /// counts its own copy, also where the placement leaves the file's coordinates as they are and
     /// where the repeat is in the art of a symbol. An effect on the placement changes the art of the
-    /// repeat before its copies are told apart, so every copy's mask shows its art.
+    /// repeat before its copies are told apart, so every copy's mask shows its art. A Pathfinder effect
+    /// on the repeat, which does nothing there, leaves the copies apart.
     #[test]
     fn the_masks_of_a_repeat_count_by_the_copies_the_page_shows() {
         use crate::tests_links::{Folder, place, session, write};
@@ -4519,7 +4550,7 @@ mod tests {
         use vectorcraft_doc::{OpacityMask, RepeatKind, RepeatSpec, Symbol};
 
         let dir = Folder::new("flatten-placed-repeat-masks");
-        for (case, what) in ["at the file's place", "in a symbol", "under an effect"].into_iter().enumerate() {
+        for (case, what) in ["at the file's place", "in a symbol", "under an effect", "with a Pathfinder effect"].into_iter().enumerate() {
             let mut source = Document::new(100.0, 100.0);
             let rect = Rect::new(-20.0, -5.0, -8.0, 5.0);
             let squares = (0..50).map(|_| Arc::new(black_square(&mut source, rect))).collect();
@@ -4537,6 +4568,8 @@ mod tests {
             if what == "in a symbol" {
                 source.symbols.push(Symbol { name: "Row".into(), art: Arc::new(art), dynamic: false });
                 art = instance(&mut source, "Row");
+            } else if what == "with a Pathfinder effect" {
+                art.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
             }
             effects::place_from_file(&mut art, Affine::translate((50.0, 50.0)), 1.0);
             source.insert(Some(source.layers[0].id), 0, art).unwrap();

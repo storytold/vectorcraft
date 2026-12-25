@@ -503,7 +503,7 @@ impl<'a> CharacterOutlines<'a> {
         // Match the live expansion, including its knockout rule for opaque steps. The group
         // keeps the Blend's object effects, as the flattener's own expansion does.
         let mut group = live::expanded_group_with_children(node, steps);
-        group.appearance.effects = node.appearance.effects.clone();
+        group.appearance.effects = node.effects_as_group();
         Ok(Some(group))
     }
 

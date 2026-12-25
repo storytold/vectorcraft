@@ -106,6 +106,27 @@ impl RasterExportOptions {
         self.ppi / 72.0
     }
 
+    /// Pixel size of `region` exported as `format`, or an error when it is larger than this
+    /// computer can export: more than [`crate::raster_size`] allows, or, for a grayscale TIFF, which
+    /// is drawn in tiles past that size, more than the file or the memory beside `held` bytes of
+    /// other files of the same export holds.
+    pub fn pixel_size(&self, region: Rect, format: RasterFormat, held: u64) -> Result<(u32, u32), String> {
+        let scale = self.scale();
+        let (w, h) = crate::region_pixels(region, scale);
+        if scale.is_finite() && self.tiled(format, w, h) {
+            crate::options::check_tiled_size(w, h, held)?;
+            tiff::check_gray_size(w, h, &self.tiff)?;
+            return Ok((w, h));
+        }
+        crate::raster_size(region, scale)
+    }
+
+    /// Is an image of `w` × `h` pixels drawn in tiles and written as they come
+    /// ([`tiff::export_gray`])?
+    pub fn tiled(&self, format: RasterFormat, w: u32, h: u32) -> bool {
+        format == RasterFormat::Tiff && self.tiff.color_model == jpeg::ColorModel::Gray && crate::options::needs_tiles(w, h)
+    }
+
     /// What the renderer draws for `format`: template layers and guides left out, over the background
     /// (white for a JPEG or a flat PSD without one), composited in floating point.
     pub fn render_options(&self, format: RasterFormat) -> RenderOptions {
@@ -181,14 +202,18 @@ impl Renderer {
     }
 
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
-    /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`Self::export_psd`]).
+    /// Callers check the size first ([`RasterExportOptions::pixel_size`]). A CMYK JPEG or TIFF is
+    /// drawn as ink amounts ([`Renderer::render_region_inks`]); a PSD with its layers
+    /// ([`Self::export_psd`]); a large grayscale TIFF in tiles.
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
             return self.export_psd(doc, region, opts).map(|(file, _)| file);
         }
+        let (w, h) = crate::region_pixels(region, opts.scale());
+        if opts.tiled(format, w, h) {
+            return tiff::export_gray(self, doc, region, opts);
+        }
         if opts.cmyk(format) {
-            let (w, h) = crate::region_pixels(region, opts.scale());
             let inks = self.render_region_inks(doc, region, opts.scale(), &opts.render_options(format));
             return match format {
                 RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, opts.xmp.as_deref(), &opts.tiff),

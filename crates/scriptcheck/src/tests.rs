@@ -314,6 +314,24 @@ fn directives_are_read_at_the_start_of_a_line_in_both_forms() {
 }
 
 #[test]
+fn the_engine_line_is_a_directive_the_language_has() {
+    let r = report("#engine library\nvar a = 1;\n");
+    let directives: Vec<_> = r.directives.iter().map(|d| (d.name, d.value.as_str(), d.line, d.form)).collect();
+    assert_eq!(directives, [("engine", "library", 1, "#")]);
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    assert_eq!(feature(&r, "directive.other").map(|f| f.lines.clone()), Some(vec![1]));
+    assert_eq!(r.needs, [Need::Language]);
+    // A comment whose first word only starts with the name is a comment, as in a run.
+    let r = report("//@engine_version 2\n//@engine2\n//@target_app\nvar a = 1;\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    // A class's private member with the name is not a preprocessor line.
+    let r = report("class Car {\n  #engine = 1;\n}\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert_eq!(problems(&r), [("newerSyntax", Some(1), Some("class")), ("newerSyntax", Some(2), Some("#engine"))]);
+}
+
+#[test]
 fn reflection_needs_only_the_language() {
     let r = report("var p = obj.reflect.properties;\nvar m = $.reflect.find('write');\n");
     assert_eq!(feature(&r, "reflection").map(|f| f.lines.clone()), Some(vec![1, 2]));

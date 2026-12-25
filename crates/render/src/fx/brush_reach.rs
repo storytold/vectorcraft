@@ -208,6 +208,11 @@ impl Measure<'_, '_> {
             let b = art.children().into_iter().flatten().fold(None, |acc, c| union_opt(acc, self.pieces(c)));
             return b.map(|b| with_raster_reach(self.symbols, n, b));
         }
+        // Raster effects after the Transform effects that place a Rasterize image reach past what is
+        // placed.
+        if let Some(group) = effects::placed_image_group(n) {
+            return self.art(&group);
+        }
         if has_object_fx(n)
             && !matches!(n.kind, NodeKind::SymbolInstance { .. })
             && let Some(art) = effects::reshape(Some(doc), n, None)

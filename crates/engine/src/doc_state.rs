@@ -930,6 +930,11 @@ impl DocState {
     pub fn is_dirty(&self) -> bool {
         !self.same_content(&self.saved_doc)
     }
+    /// Whether `doc`, the document now or the one a preview on show started from, has the content of
+    /// the saved one.
+    pub(crate) fn is_saved(&self, doc: &Arc<Document>) -> bool {
+        self.unsaved_changes.same(&self.saved_doc, doc)
+    }
     /// Record the current document as saved.
     pub fn mark_saved(&mut self) {
         self.saved_doc = self.doc.clone();

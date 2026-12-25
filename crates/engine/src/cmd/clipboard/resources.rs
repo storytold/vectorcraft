@@ -32,6 +32,7 @@ use vectorcraft_doc::{
 use super::super::brushsym::{set_natural_size, stored_natural_size};
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
+use super::super::textstyles::same_def;
 use super::super::typecmd::{refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
 
 use super::super::patterncmds::add_pattern;
@@ -1286,7 +1287,7 @@ impl<'c> Def<'c> {
                 let theirs = if *res == Res::CharStyle { &d.char_styles } else { &d.para_styles };
                 let mut s = (*s).clone();
                 r.style(&mut s);
-                theirs.iter().any(|x| x.name == name && x.attrs == s.attrs && x.char_attrs == s.char_attrs)
+                theirs.iter().any(|x| x.name == name && same_def(*res == Res::ParaStyle, x, &s))
             }
             Def::Symbol(s, options) => d.symbols.iter().any(|x| {
                 x.name == name
@@ -1830,7 +1831,7 @@ impl Clipboard {
                     let mut s = def.clone();
                     out.relink.style(&mut s);
                     let theirs = if r == Res::CharStyle { &mut d.char_styles } else { &mut d.para_styles };
-                    let p = place(theirs, &s, same_doc, |a, b| !fresh && a == b);
+                    let p = place(theirs, &s, same_doc, |a, b| !fresh && same_def(r == Res::ParaStyle, a, b));
                     if let Some(name) = p.new_name(&def.name) {
                         added_styles.push((r, name, def));
                     }

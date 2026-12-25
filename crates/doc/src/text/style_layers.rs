@@ -42,18 +42,38 @@ pub fn font_change(before: &CharStyle, mut st: CharStyle, attrs: &Map<String, Va
     if st.font_postscript.as_ref().is_some_and(|v| attrs.get("font_postscript") != Some(&json!(v))) {
         st.font_postscript = None;
     }
-    if !st.font_axes.is_empty() && attrs.get("fontAxes") != Some(&json!(st.font_axes)) {
+    if !st.font_axes.is_empty() && !attrs.get("fontAxes").is_some_and(|v| same_value(v, &json!(st.font_axes))) {
         st.font_axes.clear();
     }
     st
 }
 
-/// Whether the value `own` that type has for attribute `key` is the one its style gives, `given`.
-/// Dynamic Text's Block sets a leading as the size plus the line gap, which can differ from the
-/// style's leading in the last bits.
+/// Are `a` and `b` the same attribute value, with a whole number and a float of the same value (`2`
+/// and `2.0`) the same at any depth? A file's style keeps its numbers as saved, while the
+/// attributes of type and those the commands store are floats.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || ((x.is_f64() || y.is_f64()) && x.as_f64() == y.as_f64()),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_value(x, y)),
+        (Value::Object(x), Value::Object(y)) => same_attrs(x, y),
+        _ => a == b,
+    }
+}
+
+/// Do `a` and `b` set the same attributes to the same values, `2` and `2.0` being the same?
+pub fn same_attrs(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_value(v, w)))
+}
+
+/// Whether the value `own` that type has for attribute `key` is the one its style gives, `given`,
+/// `2` and `2.0` being the same; two missing ones are too. Dynamic Text's Block sets a leading as
+/// the size plus the line gap, which can differ from the style's leading in the last bits.
 pub fn same_attr(key: &str, own: Option<&Value>, given: Option<&Value>) -> bool {
     let number = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|_| key == "leading");
-    own == given || number(own).zip(number(given)).is_some_and(|(a, b)| (a - b).abs() < 1e-6)
+    match (own, given) {
+        (Some(a), Some(b)) => same_value(a, b) || number(own).zip(number(given)).is_some_and(|(a, b)| (a - b).abs() < 1e-6),
+        _ => own.is_none() && given.is_none(),
+    }
 }
 
 /// The attributes of `st` as its saved form writes them: one at its default can be left out.

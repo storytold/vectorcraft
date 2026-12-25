@@ -18,8 +18,9 @@ use vectorcraft_doc::Document;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
-use super::encode::{add_note, single_artboard};
+use super::encode::{HELD_BYTES, add_note, single_artboard};
 use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
+use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Format, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite, create_dir,
@@ -768,7 +769,13 @@ impl Output {
         None
     }
 
-    /// Write `bytes` as `name` (relative) under `folder` with `writer`, or keep them.
+    /// The bytes of the files kept.
+    fn kept_bytes(&self) -> u64 {
+        self.kept.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+    }
+
+    /// Write `bytes` as `name` (relative) under `folder` with `writer`, or keep them. An error when
+    /// the files kept don't fit in the memory beside the ZIP or the reply made of them.
     fn put(
         &mut self,
         folder: Option<&str>,
@@ -790,7 +797,14 @@ impl Output {
                 writer(&path, &bytes)?;
                 self.written.push(path);
             }
-            _ => self.kept.push((name, bytes)),
+            _ => {
+                self.kept.push((name, bytes));
+                if keep {
+                    check_zip(self.kept_bytes(), self.kept.iter().map(|(_, bytes)| bytes.len() as u64).max().unwrap_or(0))?;
+                } else {
+                    check_reply(self.kept_bytes(), 0)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1725,7 +1739,11 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 write(&d, r.format.id, &options)?
             } else {
                 let doc = if r.format.id == "pdf" { pdf_doc.unwrap_or(&item.doc) } else { &item.doc };
-                write(doc, r.format.id, &r.options_for(item.region, item.artboard)?)?
+                let mut options = r.options_for(item.region, item.artboard)?;
+                if r.format.raster {
+                    options[HELD_BYTES] = json!(out.kept_bytes());
+                }
+                write(doc, r.format.id, &options)?
             };
             out.put(folder, o.zip, name, bytes, writer)?;
         }
@@ -1744,12 +1762,16 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     }
     // What the files lose first, across every file.
     let warnings = note_texts(&notes);
-    let names: Vec<&str> = out.kept.iter().map(|(n, _)| n.as_str()).collect();
     if o.zip {
+        let names: Vec<String> = out.kept.iter().map(|(n, _)| n.clone()).collect();
         let zip = super::zip::deflate(&out.kept, super::zip::FIXED_TIME, vectorcraft_doc::cancel::is_cancelled);
         // A cancel that came while the files were deflated returns and writes no archive.
         vectorcraft_doc::cancel::check()?;
         let zip = zip.map_err(|e| bad(C, e))?;
+        if folder.is_none() {
+            out.kept.clear();
+            check_reply(zip.len() as u64, 0)?;
+        }
         let zip_name = zip_name(&naming);
         return match folder {
             Some(dir) => {

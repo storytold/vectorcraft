@@ -1206,18 +1206,24 @@ fn members_with_own_boxes(n: &Node) -> Option<&Vec<Arc<Node>>> {
 }
 
 /// The names of the symbols of `d` and of those that its instances show, which may be missing.
-fn symbol_names(d: &Document) -> std::collections::HashSet<String> {
+pub(crate) fn symbol_names(d: &Document) -> std::collections::HashSet<String> {
     let mut names: std::collections::HashSet<String> = d.symbols.iter().map(|s| s.name.clone()).collect();
     for root in d.art_roots() {
-        crate::swatches::walk_with_masks(root, &mut |n| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && !names.contains(symbol)
-            {
-                names.insert(symbol.clone());
-            }
-        });
+        add_shown_symbol_names(root, &mut names);
     }
     names
+}
+
+/// Adds to `names` the names of the symbols that the instances in `root` (its opacity masks
+/// included) show, which may be missing.
+pub(crate) fn add_shown_symbol_names(root: &Node, names: &mut std::collections::HashSet<String>) {
+    crate::swatches::walk_with_masks(root, &mut |n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !names.contains(symbol)
+        {
+            names.insert(symbol.clone());
+        }
+    });
 }
 
 /// `name`, with as many `+` after it as make it new in `names`, which takes it.
@@ -1501,8 +1507,12 @@ impl Document {
         self.set_symbol_export_type(to, kind);
     }
 
-    /// Symbol Options › 9-slice guides for `name`: `None` when 9-slice scaling is off (default).
+    /// Symbol Options › 9-slice guides for `name`: `None` when 9-slice scaling is off (default). A
+    /// symbol of a placed document has the guides its file gives it.
     pub fn symbol_nine_slice(&self, name: &str) -> Option<SymbolNineSlice> {
+        if let Some(guides) = self.placed_reads.symbol_guides.get(name) {
+            return Some(*guides);
+        }
         self.unknown.get(SYMBOL_NINE_SLICE).and_then(|m| m.get(name)).and_then(SymbolNineSlice::from_value)
     }
 

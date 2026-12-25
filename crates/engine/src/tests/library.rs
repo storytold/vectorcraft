@@ -1725,7 +1725,7 @@ fn library_stops_unlinked_from_their_swatch_keep_no_process_plates() {
 
 /// A library style is compared with the document's in the form the document stores it in, so a
 /// style whose file writes a size as a whole number is reused, by Add to Character Styles and by a
-/// click alike.
+/// click alike, also where the document's own file wrote it so.
 #[test]
 fn a_library_style_is_reused_whatever_form_its_file_writes_it_in() {
     let data = json!({"name": "Kept", "charStyles": [{"name": "Whole", "attrs": {"size": 31}}], "paraStyles": [{"name": "Para", "attrs": {"left_indent": 4}}]});
@@ -1739,8 +1739,49 @@ fn a_library_style_is_reused_whatever_form_its_file_writes_it_in() {
     for (kind, item) in [("charStyle", "Whole"), ("paraStyle", "Para"), ("paraStyle", "Para")] {
         assert_eq!(run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}))["style"], item);
     }
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.char_styles[0].attrs.insert("size".into(), json!(31));
+    d.para_styles.iter_mut().filter(|p| p.name == "Para").for_each(|p| {
+        p.attrs.insert("left_indent".into(), json!(4));
+    });
+    let r = run(&mut s, "library.addToCharacterStyles", json!({"library": lib, "item": "Whole"}));
+    assert_eq!((r["style"].as_str(), r["existing"].as_bool()), (Some("Whole"), Some(true)));
+    for (kind, item) in [("charStyle", "Whole"), ("paraStyle", "Para")] {
+        assert_eq!(run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}))["style"], item);
+    }
     let d = &s.doc().unwrap().doc;
     assert_eq!((d.char_styles.len(), d.para_styles.iter().filter(|p| p.name.starts_with("Para")).count()), (1, 1));
+}
+
+/// Type whose style the library holds from a file that writes the numbers whole (`31` for `31.0`)
+/// is the same item, so adding it makes no second one; another size is another style.
+#[test]
+fn a_style_from_type_finds_the_library_style_its_file_writes_in_whole_numbers() {
+    let mut s = session();
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Heading", "size": 31}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let lib = run(&mut s, "library.create", json!({"name": "Source"}))["id"].as_str().unwrap().to_string();
+    for (kind, name) in [("charStyle", "Head"), ("paraStyle", "Para")] {
+        run(&mut s, "library.add", json!({"library": lib, "kind": kind, "name": name}));
+    }
+    let r = run(&mut s, "library.get", json!({"library": lib}));
+    let (mut head, mut para) = (r["charStyles"][0].clone(), r["paraStyles"][0].clone());
+    for (n, whole) in [(&mut head["attrs"]["size"], json!(31)), (&mut para["attrs"]["left_indent"], json!(0))] {
+        assert!(n.is_f64() && n.as_f64() == whole.as_f64(), "type gives {n} as a float");
+        *n = whole;
+    }
+    let data = json!({"name": "Kept", "charStyles": [head], "paraStyles": [para]});
+    let kept = run(&mut s, "library.import", json!({"data": data.to_string()}))["id"].as_str().unwrap().to_string();
+    for (kind, name) in [("charStyle", "Head"), ("paraStyle", "Para")] {
+        let r = run(&mut s, "library.add", json!({"library": kept, "kind": kind, "name": "Second"}));
+        assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some(name), Some(true)), "{kind}");
+    }
+    let u = run(&mut s, "text.create", json!({"x": 10, "y": 90, "text": "Body", "size": 9}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [u]}));
+    let r = run(&mut s, "library.add", json!({"library": kept, "kind": "charStyle", "name": "Second"}));
+    assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Second"), Some(false)));
+    let r = run(&mut s, "library.get", json!({"library": kept}));
+    assert_eq!((r["charStyles"].as_array().unwrap().len(), r["paraStyles"].as_array().unwrap().len()), (2, 1));
 }
 
 /// Rename gives a library item a new name, trimmed, in its place and its group; a character style
@@ -1873,6 +1914,402 @@ fn brand() -> (Session, String, String, String) {
     run(&mut s, "select.set", json!({"ids": [t]}));
     let st = run(&mut s, "library.add", json!({"kind": "charStyle"}))["name"].as_str().unwrap().to_string();
     (s, g, c, st)
+}
+
+/// The first graphic of library `lib` as it is stored.
+fn graphic(s: &Session, lib: &str) -> cmd::library::LibraryGraphic {
+    s.libraries.get(lib).unwrap().graphics[0].clone()
+}
+
+/// The document `g` stores.
+fn stored(g: &cmd::library::LibraryGraphic) -> vectorcraft_doc::Document {
+    vectorcraft_format::load(&vectorcraft_format::base64_decode(&g.data).unwrap()).unwrap()
+}
+
+/// `library.editGraphic` opens a graphic as a document of its own, once, and `document.save` there
+/// puts the changed art back in its place: the graphic keeps its id, name and group, and the
+/// copies placed before stay as they are.
+#[test]
+fn a_library_graphic_is_edited_and_saved_back() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.createGroup", json!({"name": "Marks", "items": [{"kind": "graphic", "item": g}]}));
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "center": [100, 100]}));
+    let (lib, before, placed) = (s.libraries.current().unwrap().to_string(), graphic(&s, "Brand"), objects(&s));
+
+    let r = run(&mut s, "library.editGraphic", json!({"library": "brand", "item": "Logo"}));
+    assert_eq!((r["library"].as_str(), r["item"].as_str()), (Some(lib.as_str()), Some(g.as_str())));
+    assert_eq!((r["index"].as_u64(), r["title"].as_str(), s.documents().len()), (Some(1), Some("Logo"), 2));
+    let st = s.doc().unwrap();
+    assert_eq!((st.title().as_str(), st.is_dirty(), st.path.is_none()), ("Logo", false, true));
+    assert_eq!(objects(&s), 1);
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["kind"].as_str(), r["item"].as_str(), r["name"].as_str()), (Some("graphic"), Some(g.as_str()), Some("Logo")));
+    assert_eq!(graphic(&s, "Brand"), before, "a save without changes leaves the graphic as it was");
+
+    run(&mut s, "shape.ellipse", json!({"x": 100, "y": 0, "width": 40, "height": 30}));
+    assert!(s.doc().unwrap().is_dirty());
+    run(&mut s, "document.save", json!({}));
+    assert!(!s.doc().unwrap().is_dirty(), "the document is saved");
+    let after = graphic(&s, "Brand");
+    assert_eq!((&after.id, &after.name), (&before.id, &before.name));
+    assert!(after.width > 100.0 && after.height > before.height, "{} x {}", after.width, after.height);
+    assert!(after.thumbnail != before.thumbnail && !after.thumbnail.is_empty(), "a new thumbnail");
+    assert_eq!(stored(&after).layers[0].children().unwrap().len(), 2);
+    assert_eq!(groups(&mut s), [("Marks".into(), refs(&[("graphic", &g)]))]);
+
+    // Asked for again, its document comes to the front.
+    s.set_active(0);
+    assert_eq!(objects(&s), placed, "the copy placed before is as it was");
+    assert_eq!(run(&mut s, "library.editGraphic", json!({"item": g}))["index"], 1);
+    assert_eq!((s.documents().len(), objects(&s)), (2, 2));
+}
+
+/// Saving while a dialog previews a change writes the drawing without the preview, and writes nothing
+/// when that drawing has no unsaved changes.
+#[test]
+fn a_dialog_preview_is_no_change_to_a_library_graphic() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let preview = |s: &mut Session| {
+        let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        s.begin_interaction("Transform").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        (it.dialog, it.dialog_preview) = (false, true);
+        s.preview("object.move", &json!({"ids": [id.0], "dx": 500, "dy": 0})).unwrap();
+    };
+    let (before, saves) = (graphic(&s, "Brand"), s.libraries.saves());
+    preview(&mut s);
+    run(&mut s, "document.save", json!({}));
+    assert_eq!((s.libraries.saves(), graphic(&s, "Brand")), (saves, before), "the previewed drawing has no unsaved changes");
+    assert!(s.in_interaction() && s.doc().unwrap().is_dirty(), "the preview goes on, unsaved");
+    s.cancel_interaction().unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    preview(&mut s);
+    run(&mut s, "document.save", json!({}));
+    let after = graphic(&s, "Brand");
+    assert_eq!(s.libraries.saves(), saves + 1);
+    assert!(after.width > 100.0 && after.width < 200.0, "{}: the graphic has the rectangle, not the preview", after.width);
+    run(&mut s, "document.save", json!({}));
+    assert_eq!(s.libraries.saves(), saves + 1, "the drawing is saved");
+    s.cancel_interaction().unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+
+    // A change that is no edit, made during the interaction, goes with it when it is canceled.
+    s.begin_interaction("Transform").unwrap();
+    s.active_mut().unwrap().change_unsaved(|d| std::sync::Arc::make_mut(d).raise_next_id(1));
+    s.cancel_interaction().unwrap();
+    run(&mut s, "document.save", json!({}));
+    assert!(!s.doc().unwrap().is_dirty(), "the document counts as saved");
+    assert_eq!(s.libraries.saves(), saves + 1, "with nothing to write");
+}
+
+/// A graphic opens in the color mode of the document its art came from, and keeps the mode its
+/// document has when it is saved.
+#[test]
+fn an_edited_graphic_keeps_its_color_mode() {
+    use vectorcraft_doc::ColorMode;
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    assert_eq!(s.doc().unwrap().doc.color_mode, ColorMode::Cmyk);
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    let g = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"}))["id"].clone();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    assert_eq!(s.doc().unwrap().doc.color_mode, ColorMode::Cmyk);
+    let new = vectorcraft_doc::Document::new_with_mode(1.0, 1.0, ColorMode::Cmyk);
+    assert_eq!(s.doc().unwrap().doc.swatches, new.swatches, "the swatches a new CMYK document has");
+    assert_eq!(s.doc().unwrap().doc.graphic_styles, new.graphic_styles);
+    run(&mut s, "file.documentColorMode", json!({"mode": "rgb"}));
+    run(&mut s, "document.save", json!({}));
+    assert_eq!(stored(&graphic(&s, "Brand")).color_mode, ColorMode::Rgb);
+}
+
+/// The graphic style a graphic's art is linked to replaces the default style with its id, so the
+/// art opens linked to its own style.
+#[test]
+fn an_edited_graphic_keeps_the_style_its_art_is_linked_to() {
+    let mut s = session();
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    let node = NodeId(id.as_u64().unwrap());
+    s.edit("test", |d, _| {
+        let mut styles = d.graphic_styles.to_vec();
+        styles.iter_mut().filter(|x| x.id == 2).for_each(|x| x.name = "Mine".into());
+        d.graphic_styles = styles.into();
+        d.node_mut(node).unwrap().extras_mut().graphic_style = Some(2);
+        Ok(())
+    })
+    .unwrap();
+    let g = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"}))["id"].clone();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let styles = &s.doc().unwrap().doc.graphic_styles;
+    let linked: Vec<_> = styles.iter().filter(|x| x.id == 2).map(|x| x.name.as_str()).collect();
+    assert_eq!(linked, ["Mine"]);
+}
+
+/// A graphic deleted in a `command.batch` that then fails stays deleted, so a new graphic that gets
+/// its id is not the one the open document saves to.
+#[test]
+fn a_failed_batch_does_not_bring_a_deleted_graphics_edit_back() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let steps = json!([
+        {"command": "library.removeItem", "params": {"kind": "graphic", "item": g}},
+        {"command": "library.removeItem", "params": {"kind": "graphic", "item": "Nothing"}},
+    ]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert_eq!(s.libraries.get("Brand").unwrap().graphics.len(), 0);
+    assert!(s.doc().unwrap().is_dirty(), "the document holds the only copy of the art");
+    let id = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 9, "height": 9}))["id"].clone();
+    assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": "Dot"}))["id"], json!(g));
+    let dot = graphic(&s, "Brand");
+    assert!(run(&mut s, "document.save", json!({}))["dataBase64"].is_string());
+    assert_eq!(graphic(&s, "Brand"), dot);
+
+    // The same when a step closed the document before the graphic was deleted.
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    assert!(!s.doc().unwrap().is_dirty());
+    let remove = json!({"command": "library.removeItem", "params": {"kind": "graphic", "item": g}});
+    let steps = json!([{"command": "file.close", "params": {}}, remove, remove]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert_eq!(s.doc().unwrap().title(), "Dot");
+    assert!(s.doc().unwrap().is_dirty());
+}
+
+/// A document a failed `command.batch` puts back still saves to its graphic: over the art a step of
+/// the batch saved there, and after a step closed the document and another graphic was opened.
+#[test]
+fn a_failed_batch_leaves_a_graphics_document_saving_to_it() {
+    let (mut s, g, ..) = brand();
+    let other = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 9, "height": 9}))["id"].clone();
+    let other = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [other], "name": "Dot"}))["id"].clone();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let width = graphic(&s, "Brand").width;
+    let fail = json!({"command": "library.removeItem", "params": {"kind": "graphic", "item": "Nothing"}});
+    let steps = json!([
+        {"command": "shape.rectangle", "params": {"x": 500, "y": 0, "width": 10, "height": 10}},
+        {"command": "document.save", "params": {}},
+        fail,
+    ]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert!(graphic(&s, "Brand").width > width, "the step's save stays in the library");
+    assert!(s.doc().unwrap().is_dirty());
+    run(&mut s, "document.save", json!({}));
+    assert_eq!(graphic(&s, "Brand").width, width);
+    assert!(!s.doc().unwrap().is_dirty());
+
+    let open = s.documents().len();
+    let steps = json!([{"command": "file.close", "params": {}}, {"command": "library.editGraphic", "params": {"item": other}}, fail]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert_eq!(s.documents().len(), open);
+    assert_eq!(run(&mut s, "document.save", json!({}))["item"], json!(g));
+}
+
+/// A document without unsaved changes, put back by a failed `command.batch` that closed it and
+/// saved other art to its graphic from a second document, counts as not saved: Save puts its art
+/// back into the library.
+#[test]
+fn a_failed_batch_that_saved_a_graphic_from_a_reopened_document_leaves_the_first_not_saved() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let width = graphic(&s, "Brand").width;
+    assert!(!s.doc().unwrap().is_dirty());
+    let steps = json!([
+        {"command": "file.close", "params": {}},
+        {"command": "library.editGraphic", "params": {"item": g}},
+        {"command": "shape.rectangle", "params": {"x": 500, "y": 0, "width": 10, "height": 10}},
+        {"command": "document.save", "params": {}},
+        {"command": "library.removeItem", "params": {"kind": "graphic", "item": "Nothing"}},
+    ]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert!(graphic(&s, "Brand").width > width, "the step's save stays in the library");
+    assert!(s.doc().unwrap().is_dirty());
+    run(&mut s, "document.save", json!({}));
+    assert_eq!(graphic(&s, "Brand").width, width);
+}
+
+/// Hidden art and guides stay in a graphic without making it larger, and are refused as all of it.
+#[test]
+fn hidden_art_and_guides_do_not_count_in_a_graphics_size() {
+    let (mut s, g, ..) = brand();
+    let before = graphic(&s, "Brand");
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let far = run(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    run(&mut s, "object.hide", json!({"ids": [far]}));
+    let guide = run(&mut s, "shape.rectangle", json!({"x": 700, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [guide]}));
+    run(&mut s, "view.guides.make", json!({}));
+    run(&mut s, "document.save", json!({}));
+    let after = graphic(&s, "Brand");
+    assert_eq!((after.width, after.height), (before.width, before.height));
+    assert_eq!(objects(&s), stored(&after).layers[0].children().unwrap().len(), "both are kept");
+    // Placed, the art that shows is what goes where the graphic is dropped.
+    s.set_active(0);
+    let placed = run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "center": [100, 100]}))["ids"][0].as_u64().unwrap();
+    let center = s.doc().unwrap().doc.node(NodeId(placed)).unwrap().geometric_bounds().unwrap().center();
+    assert!((center.x - 100.0).abs() < 1e-6 && (center.y - 100.0).abs() < 1e-6, "{center:?}");
+    s.set_active(1);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "object.hide", json!({}));
+    let e = s.execute("document.save", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("the graphic has no art"), "{e}");
+    assert_eq!(graphic(&s, "Brand"), after);
+}
+
+/// A clip group whose clipped art is hidden shows nothing: it does not make a graphic larger, and
+/// is refused as all of it.
+#[test]
+fn a_clip_group_without_shown_art_does_not_count_in_a_graphics_size() {
+    let (mut s, g, ..) = brand();
+    let before = graphic(&s, "Brand");
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let logo = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+    let art = run(&mut s, "shape.ellipse", json!({"x": 500, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    let clip = run(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 30, "height": 30}))["id"].clone();
+    run(&mut s, "object.clippingMask.make", json!({"ids": [art, clip]}));
+    run(&mut s, "object.hide", json!({"ids": [art]}));
+    run(&mut s, "document.save", json!({}));
+    let after = graphic(&s, "Brand");
+    assert_eq!((after.width, after.height), (before.width, before.height));
+    assert_eq!(stored(&after).layers[0].children().unwrap().len(), 2, "the clip group is kept");
+    run(&mut s, "object.hide", json!({"ids": [logo]}));
+    let e = s.execute("document.save", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("the graphic has no art"), "{e}");
+    assert_eq!(graphic(&s, "Brand"), after);
+}
+
+/// Saving names the document's settings and data that the graphic does not keep.
+#[test]
+fn saving_an_edited_graphic_names_the_settings_and_data_left_out() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 9, "height": 9}));
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": "high"}));
+    run(&mut s, "dataset.new", json!({"name": "A"}));
+    let notes = ["the graphic does not keep the Document Raster Effects Settings", "the graphic does not keep the variables and data sets"];
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes));
+}
+
+/// A layer with a look of its own goes back into the library as a group that keeps it, a plain one
+/// as its objects, and a template layer is left out. A layer's lock is not kept. The reply names
+/// what the graphic doesn't keep.
+#[test]
+fn an_edited_graphic_keeps_what_its_layers_draw() {
+    use vectorcraft_doc::{LayerColor, Node, NodeKind};
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    let st = s.doc_mut().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    let art = doc.layers[0].children().unwrap()[0].clone();
+    for (name, visible, opacity) in [("Faint", true, 0.5), ("Hidden", false, 1.0), ("Template", true, 1.0)] {
+        let (layer_id, id) = (doc.alloc_id(), doc.alloc_id());
+        let mut copy = (*art).clone();
+        copy.id = id;
+        let mut layer = Node::layer(layer_id, name, LayerColor::Preset(0));
+        layer.visible = visible;
+        layer.opacity = opacity;
+        layer.locked = true;
+        if let NodeKind::Layer { children, template, printable, .. } = &mut layer.kind {
+            children.push(std::sync::Arc::new(copy));
+            *template = name == "Template";
+            *printable = name != "Faint";
+        }
+        doc.layers.push(std::sync::Arc::new(layer));
+    }
+    let r = run(&mut s, "document.save", json!({}));
+    let notes = ["the art of the layer “Faint”, which does not print, prints in the graphic", "the template layer “Template” is not in the graphic"];
+    assert_eq!(r["warnings"], json!(notes));
+    let doc = stored(&graphic(&s, "Brand"));
+    let art = doc.layers[0].children().unwrap();
+    let got: Vec<_> =
+        art.iter().map(|n| (matches!(n.kind, NodeKind::Group { .. }), n.visible, n.opacity, n.children().map_or(0, |c| c.len()), n.locked)).collect();
+    assert_eq!(got, [(false, true, 1.0, 0, false), (true, true, 0.5, 1, false), (true, false, 1.0, 1, false)]);
+}
+
+/// A save that would leave the graphic without art, and one after the graphic or its library is
+/// gone, change no graphic of a library.
+#[test]
+fn an_edited_graphic_is_never_emptied_nor_another_one_replaced() {
+    let (mut s, g, ..) = brand();
+    let before = graphic(&s, "Brand");
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.clear", json!({}));
+    let e = s.execute("document.save", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("the graphic has no art"), "{e}");
+    assert!(s.doc().unwrap().is_dirty(), "the document still has its change to save");
+    assert_eq!(graphic(&s, "Brand"), before);
+
+    // The deleted graphic's id goes to the next one, which the document was not opened from.
+    run(&mut s, "library.removeItem", json!({"kind": "graphic", "item": g}));
+    let id = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 9, "height": 9}))["id"].clone();
+    assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": "Dot"}))["id"], json!(g));
+    let dot = graphic(&s, "Brand");
+    run(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9}));
+    assert!(run(&mut s, "document.save", json!({}))["dataBase64"].is_string(), "saved as a document without a file");
+    assert_eq!(graphic(&s, "Brand"), dot);
+
+    // The same for a library deleted while its graphic is open.
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    assert!(!s.doc().unwrap().is_dirty());
+    run(&mut s, "library.delete", json!({"library": "Brand"}));
+    assert!(s.doc().unwrap().is_dirty(), "the document holds the only copy of the art, not saved anywhere");
+    assert!(run(&mut s, "document.save", json!({}))["dataBase64"].is_string());
+}
+
+/// Save As gives an edited graphic's document a file of its own, which its saves write from then
+/// on; Save a Copy leaves it with the library. The library's file holds what was saved.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_as_takes_an_edited_graphic_out_of_the_library() {
+    let dir = vectorcraft_testkit::TempDir::new("library-edit-graphic");
+    let folder = dir.join("folder").to_string_lossy().to_string();
+    let mut s = session();
+    s.libraries.set_dir(Some(folder.clone()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    let g = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"}))["id"].clone();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "shape.rectangle", json!({"x": 80, "y": 0, "width": 20, "height": 20}));
+    run(&mut s, "file.saveCopy", json!({"path": dir.join("copy.vectorcraft").to_string_lossy()}));
+    assert_eq!(run(&mut s, "document.save", json!({}))["kind"], "graphic", "after Save a Copy, Save still writes the library");
+    let mut other = session();
+    other.libraries.set_dir(Some(folder));
+    run(&mut other, "library.list", json!({}));
+    let kept = graphic(&other, "Brand");
+    assert!(kept.width > 80.0, "the library's file has the edited art: {}", kept.width);
+
+    let own = dir.join("Logo.vectorcraft").to_string_lossy().to_string();
+    run(&mut s, "file.saveAs", json!({"path": own}));
+    run(&mut s, "shape.rectangle", json!({"x": 180, "y": 0, "width": 20, "height": 20}));
+    assert_eq!(run(&mut s, "document.save", json!({}))["path"], own.as_str());
+    assert_eq!(graphic(&s, "Brand"), kept, "the library's graphic is not touched");
+    // The graphic is open nowhere now: it opens as a new document.
+    assert_eq!(run(&mut s, "library.editGraphic", json!({"item": g}))["index"], 2);
+}
+
+/// What `library.editGraphic` can't open is an error that opens no document.
+#[test]
+fn a_graphic_that_cannot_be_edited_opens_nothing() {
+    let (mut s, ..) = brand();
+    let svg = vectorcraft_format::base64_encode(b"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>");
+    let graphic = |id: &str, data: &str| json!({"id": id, "name": id, "width": 9, "height": 9, "data": data});
+    let data = json!({"name": "Bad", "graphics": [graphic("garbled", "%%%"), graphic("other", &svg)]});
+    run(&mut s, "library.import", json!({"data": data.to_string()}));
+    for (p, says) in [
+        (json!({"library": "Bad"}), "missing `item`"),
+        (json!({"library": "Bad", "item": "Logo"}), "no graphic `Logo`"),
+        (json!({"library": "Nowhere", "item": "Logo"}), "Nowhere"),
+        (json!({"library": "Bad", "item": "garbled"}), "damaged"),
+        (json!({"library": "Bad", "item": "other"}), "can't be read"),
+    ] {
+        let e = s.execute("library.editGraphic", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+        assert_eq!(s.documents().len(), 1, "{p}");
+    }
 }
 
 /// The current library's groups as `library.get` reports them: (name, [(kind, item)]).
