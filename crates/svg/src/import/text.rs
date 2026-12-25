@@ -331,17 +331,30 @@ fn all_capitals(n: XNode) -> bool {
     any
 }
 
+/// Whether the `clig` of a file's font features (`settings`) turns the ligatures of type in style `st` on
+/// or off, and not their `liga`. Type has one setting for both, and export writes the features that the
+/// font has: `clig` decides where the font, an available one, has its ligatures under `clig` alone.
+fn clig_sets_ligatures(st: &CharStyle, settings: &std::collections::BTreeMap<String, u32>) -> bool {
+    if !settings.contains_key("clig") {
+        return false;
+    }
+    let face = FontDb::global().own_face_version(&st.font_family, &st.font_style, st.font_version.as_deref());
+    face.is_some_and(|f| f.has_substitution_feature(*b"clig") && !f.has_substitution_feature(*b"liga"))
+}
+
 /// Give `st`, whose tracking is known, the settings of a file's font features (`settings`) that type
 /// has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
 /// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
 /// alternates setting that type has without asking is left out, and so is a feature type has no
-/// setting for.
+/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]).
 fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
     for (tag, value) in settings {
         let on = *value != 0;
         match tag.as_str() {
-            "liga" if on == ligatures_suppressed_by(st.tracking) => st.features.push(String::from(if on { "liga" } else { "-liga" })),
-            "liga" => {}
+            "liga" | "clig" if on == ligatures_suppressed_by(st.tracking) && (tag == "clig") == clig_sets_ligatures(st, settings) => {
+                st.features.push(String::from(if on { "liga" } else { "-liga" }));
+            }
+            "liga" | "clig" => {}
             "calt" if !on => st.features.push("-calt".into()),
             "calt" => {}
             "case" => st.all_caps = on && capitals(),
