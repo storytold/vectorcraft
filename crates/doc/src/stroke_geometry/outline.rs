@@ -10,16 +10,17 @@
 
 use std::cell::{OnceCell, RefCell};
 
-use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
+use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
-use kurbo::{BezPath, Line, ParamCurve, PathEl, Rect, Shape};
+use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 
 use super::expand::expand_lobes;
+use super::width::{corner_outline, flatten, starts_along};
 use super::{
     StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, line_outline_untrimmed, lobe_outline, note_lobe_fallback,
-    note_trimmed_outline, outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
+    note_trimmed_outline, outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes, width_outline_untrimmed,
 };
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
@@ -181,6 +182,10 @@ impl HitOutline {
 /// The number of recently probed strokes to keep on each thread.
 const HIT_OUTLINE_LIMIT: usize = 32;
 
+/// The number of recently probed corners to keep on each thread: enough for the sides of a marquee and
+/// their ends to probe different corners.
+const CORNER_OUTLINE_LIMIT: usize = 256;
+
 /// The path elements kept per thread, unless the newest entry alone exceeds this limit.
 pub(super) const HIT_OUTLINE_ELEMENT_LIMIT: usize = 65_536;
 
@@ -244,20 +249,208 @@ fn hit_outline(st: &StrokeLayer, bp: &BezPath, width: f64, probe: impl FnOnce(&H
                 untrimmed,
                 heads: pieces.heads.into_iter().map(|head| head.outline).collect(),
             };
-            let mut elements = entry.elements();
-            let kept = memo
-                .iter()
-                .take(HIT_OUTLINE_LIMIT - 1)
-                .take_while(|older| {
-                    elements += older.elements();
-                    elements <= HIT_OUTLINE_ELEMENT_LIMIT
-                })
-                .count();
-            memo.truncate(kept);
-            memo.insert(0, entry);
+            keep_recent(&mut memo, entry, HIT_OUTLINE_LIMIT, HitOutline::elements);
         }
         probe(memo.first()?)
     })
+}
+
+/// Put `entry` first in `memo` and drop the oldest entries past `limit` or past
+/// [`HIT_OUTLINE_ELEMENT_LIMIT`] of what `elements` counts.
+fn keep_recent<T>(memo: &mut Vec<T>, entry: T, limit: usize, elements: impl Fn(&T) -> usize) {
+    let mut total = elements(&entry);
+    let kept = memo
+        .iter()
+        .take(limit - 1)
+        .take_while(|older| {
+            total += elements(older);
+            total <= HIT_OUTLINE_ELEMENT_LIMIT
+        })
+        .count();
+    memo.truncate(kept);
+    memo.insert(0, entry);
+}
+
+/// How far an outline made at tolerance `tol` can lie inside the exact edge of its stroke: the curve
+/// is flattened and its side is fitted, each within `tol`.
+fn outline_slack(tol: f64) -> f64 {
+    2.0 * tol
+}
+
+/// The tolerance at which a stroke `width` wide is flattened for the canvas at 100%, on a display
+/// with one pixel for each point. Strokes narrower than a pixel are flattened more finely, and with
+/// trimming on ([`trims_inner_lobes`]) no stroke is flattened more coarsely than [`OUTLINE_TOL`].
+fn canvas_tol(width: f64) -> f64 {
+    let tol = if width < 1.0 { (width / 32.0).max(1e-4) } else { 0.25 };
+    if trims_inner_lobes() { tol.min(OUTLINE_TOL) } else { tol }
+}
+
+/// A corner of a subpath with the segments that meet there, or both corners of a closed subpath of two.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Corner {
+    /// Where a closed subpath of one curve closes.
+    Loop(PathSeg),
+    /// Both ends of the two segments of a closed subpath.
+    Both([PathSeg; 2]),
+    /// Where the first segment ends and the second starts: `at` is the fraction of their subpath's length
+    /// there and that length (`closed`: a closed subpath, whose last corner is at 1), for the outline at
+    /// [`OUTLINE_TOL`] and the one at [`canvas_tol`].
+    Joint { segs: [PathSeg; 2], at: [(f64, f64); 2], closed: bool },
+}
+
+/// Does `seg`, part of a subpath (`closed`: a closed one) of `st`, draw a line of its own at
+/// [`canvas_tol`]? One that ends where it starts can flatten to a point.
+pub(crate) fn flattens_to_a_line(st: &StrokeLayer, seg: &PathSeg, closed: bool) -> bool {
+    flatten(std::slice::from_ref(seg), false, canvas_tol(aligned_width(st, closed))).pts.len() > 1
+}
+
+/// Where each of the segments `segs` of a subpath (`closed`: a closed one) starts in the outlines of
+/// [`CornerOutline`], the written one first: fractions of the length of the flattened subpath, and that
+/// length. `profile` is the width profile of `st`.
+pub(crate) fn flattened_starts(st: &StrokeLayer, profile: &WidthProfile, segs: &[PathSeg], closed: bool) -> [(Vec<f64>, f64); 2] {
+    let width = aligned_width(st, closed);
+    [OUTLINE_TOL, canvas_tol(width)].map(|tol| starts_along(segs, closed, width, profile, st, tol))
+}
+
+impl Corner {
+    /// The corner's point, or the points of [`Self::Both`].
+    fn points(&self) -> [Point; 2] {
+        match self {
+            Self::Loop(seg) | Self::Joint { segs: [_, seg], .. } => [seg.start(); 2],
+            Self::Both(segs) => segs.map(|seg| seg.start()),
+        }
+    }
+
+    /// The outline at `tol` of what `st`, a stroke with a width profile, paints along the segments of
+    /// this corner: without its dashes and caps, before an aligned stroke is kept on its side, and with
+    /// the inner lobes of tight turns, which [`trimmed_stroke_hit`] takes out.
+    fn outline(&self, st: &StrokeLayer, profile: &WidthProfile, tol: f64) -> BezPath {
+        let closed = |segs: &[PathSeg]| {
+            let start = segs.first().map(|seg| PathEl::MoveTo(seg.start()));
+            let line = BezPath::from_vec(start.into_iter().chain(segs.iter().map(PathSeg::as_path_el)).chain([PathEl::ClosePath]).collect());
+            width_outline_untrimmed(&line, aligned_width(st, true), profile, st, tol)
+        };
+        match *self {
+            Self::Loop(seg) => closed(&[seg]),
+            Self::Both(segs) => closed(&segs),
+            Self::Joint { segs, at: [written, drawn], closed } => {
+                let at = if tol == OUTLINE_TOL { written } else { drawn };
+                corner_outline(segs, at, closed, aligned_width(st, closed), profile, st, tol)
+            }
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match *self {
+            Self::Loop(_) | Self::Both(_) => true,
+            Self::Joint { closed, .. } => closed,
+        }
+    }
+}
+
+/// The outlines that show what a stroke with a width profile paints at a corner. The inner side of
+/// the corner joins the widths of the two ends that meet there in one of two ways: they meet on the
+/// line that halves the corner, or both run on through the corner, which paints more. Which one
+/// depends on how long the flattened pieces beside the corner are, and so on the tolerance.
+struct CornerOutline {
+    /// The corner, the stroke layer and the trimming key.
+    key: (Corner, StrokeLayer, u64),
+    /// The outline at [`OUTLINE_TOL`], as strokes are written.
+    written: BezPath,
+    /// The outline at [`canvas_tol`] and that tolerance, when it is another one.
+    drawn: Option<(BezPath, f64)>,
+}
+
+impl CornerOutline {
+    /// The number of path elements and profile points retained by the key and the outlines.
+    fn elements(&self) -> usize {
+        self.written.elements().len()
+            + self.drawn.as_ref().map_or(0, |(body, _)| body.elements().len())
+            + self.key.1.profile.as_ref().map_or(0, |profile| profile.points.len())
+    }
+
+    /// Does the outline of the canvas paint within `tol` of `p`? It counts as wide as the exact edge
+    /// ([`outline_slack`]).
+    fn drawn_near(&self, p: Point, tol: f64) -> bool {
+        self.drawn.as_ref().is_none_or(|(body, drawn_tol)| paints_near(body, p, tol + outline_slack(*drawn_tol)))
+    }
+}
+
+/// Is `p` in the filled `outline` or within `tol` of its edge?
+fn paints_near(outline: &BezPath, p: Point, tol: f64) -> bool {
+    fill_contains(outline, FillRule::NonZero, p) || stroke_contains(outline, 0.0, tol, p)
+}
+
+thread_local! {
+    /// The outlines of recently probed corners, most recently probed first.
+    static CORNER_OUTLINE: RefCell<Vec<CornerOutline>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `probe` on the outlines of what `st`, a stroke with a width profile, paints at `corner`
+/// ([`Corner::outline`]).
+fn with_corner_outline<R>(st: &StrokeLayer, corner: &Corner, probe: impl FnOnce(&CornerOutline) -> R) -> Option<R> {
+    let trim = trim_key();
+    CORNER_OUTLINE.with_borrow_mut(|memo| {
+        let kept = memo.iter().position(|entry| {
+            let (at, layer, trim_at_build) = &entry.key;
+            *trim_at_build == trim && at == corner && layer == st
+        });
+        if let Some(index) = kept {
+            memo[..=index].rotate_right(1);
+        } else {
+            let profile = st.profile.as_ref()?;
+            let tol = canvas_tol(aligned_width(st, corner.is_closed()));
+            let entry = CornerOutline {
+                key: (*corner, st.clone(), trim),
+                written: corner.outline(st, profile, OUTLINE_TOL),
+                drawn: (tol != OUTLINE_TOL).then(|| (corner.outline(st, profile, tol), tol)),
+            };
+            keep_recent(memo, entry, CORNER_OUTLINE_LIMIT, CornerOutline::elements);
+        }
+        Some(probe(memo.first()?))
+    })
+}
+
+/// Does `st`, a stroke with a width profile, paint within `tol` of `p` in both outlines of
+/// `corner` ([`CornerOutline`])? An aligned stroke counts on both sides of the path. The caller asks
+/// this only where the profile's exact width at the nearest point of a segment does not tell.
+pub(crate) fn corner_outline_hit(st: &StrokeLayer, corner: &Corner, p: Point, tol: f64) -> bool {
+    with_corner_outline(st, corner, |outline| paints_near(&outline.written, p, tol + outline_slack(OUTLINE_TOL)) && outline.drawn_near(p, tol))
+        .unwrap_or(false)
+}
+
+/// Does the stroke of [`corner_outline_hit`] paint along part of `probe` where `at_corner` holds? For
+/// an aligned stroke `side` is the whole path, its fill rule and whether the stroke paints inside it.
+pub(crate) fn corner_outline_hit_segment(
+    st: &StrokeLayer,
+    corner: &Corner,
+    probe: Line,
+    side: Option<(&BezPath, FillRule, bool)>,
+    at_corner: impl Fn(Point) -> bool,
+) -> bool {
+    with_corner_outline(st, corner, |outline| {
+        if !probe_bounds(&outline.written).overlaps(probe.bounding_box()) {
+            return false;
+        }
+        // Between these cuts the probe stays in or out of each outline and on one side of the path.
+        // It is nearest to the canvas's round join where it is nearest to the corner.
+        let crossings =
+            |path: &BezPath| -> Vec<f64> { path.segments().flat_map(|s| s.intersect_line(probe)).map(|x| x.line_t.clamp(0.0, 1.0)).collect() };
+        let [first, second] = corner.points().map(|at| probe.nearest(at, 1e-9).t);
+        let mut cuts = vec![0.0, 1.0, first, second];
+        cuts.extend(crossings(&outline.written));
+        cuts.extend(outline.drawn.as_ref().map(|(body, _)| crossings(body)).unwrap_or_default());
+        cuts.extend(side.map(|(path, ..)| crossings(path)).unwrap_or_default());
+        cuts.sort_unstable_by(f64::total_cmp);
+        cuts.windows(2).filter(|t| t[1] - t[0] > 1e-9).any(|t| {
+            let mid = 0.5 * (t[0] + t[1]);
+            let at = probe.eval(mid);
+            fill_contains(&outline.written, FillRule::NonZero, at)
+                && side.is_none_or(|(path, rule, inside)| fill_contains(path, rule, at) == inside)
+                && [t[0], mid, t[1]].into_iter().map(|t| probe.eval(t)).any(|p| at_corner(p) && outline.drawn_near(p, 0.0))
+        })
+    })
+    .unwrap_or(false)
 }
 
 /// How a writer draws stroke `st` along `bp` (fill rule `rule`, brushes aside).

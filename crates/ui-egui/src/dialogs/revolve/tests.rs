@@ -1207,11 +1207,15 @@ fn the_lighting_page_sets_the_environment() {
         assert_eq!(h.shown("Environment").as_deref(), Some("Sunset"), "{effect}");
         h.set("environmentRotation", json!(90.0));
         h.set("environmentIntensity", json!(150.0));
-        let environment = |h: &ThreeD| ["environment", "environmentRotation", "environmentIntensity"].map(|key| stored(h, effect)[key].clone());
-        assert_eq!(environment(&h), [json!("sunset"), json!(90.0), json!(150.0)], "{effect}");
+        // A dialog stores a whole number as an integer (`form::typed_number`), so the settings are read as numbers.
+        let environment = |h: &ThreeD| {
+            let params = stored(h, effect);
+            (params["environment"].clone(), params["environmentRotation"].as_f64(), params["environmentIntensity"].as_f64())
+        };
+        assert_eq!(environment(&h), (json!("sunset"), Some(90.0), Some(150.0)), "{effect}");
         assert_eq!(h.shown("Presets").as_deref(), Some("Standard"), "{effect}: the environment is no part of a preset");
         h.choose("Presets", "Standard", "Right");
-        assert_eq!(environment(&h), [json!("sunset"), json!(90.0), json!(150.0)], "{effect}: a preset keeps the environment");
+        assert_eq!(environment(&h), (json!("sunset"), Some(90.0), Some(150.0)), "{effect}: a preset keeps the environment");
         let enabled = |h: &ThreeD, label: &str| !h.fixture.tree().is_disabled_key(h.target(label).node);
         for (shade, available) in [(false, false), (true, true)] {
             h.set("shade", json!(shade));
@@ -1220,7 +1224,7 @@ fn the_lighting_page_sets_the_environment() {
             }
         }
         h.press("Reset all");
-        assert_eq!(environment(&h), [json!("studio"), json!(0.0), json!(100.0)], "{effect}");
+        assert_eq!(environment(&h), (json!("studio"), Some(0.0), Some(100.0)), "{effect}");
         h.set("environment", json!("night"));
         h.ok();
         assert_eq!(stored(&h, effect)["environment"], json!("night"), "{effect}");

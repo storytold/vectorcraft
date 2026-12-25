@@ -788,7 +788,7 @@ fn the_arts_bounds_take_in_the_shadow_of_a_group_and_of_type() {
         } else {
             s.execute("text.create", &json!({"x": 100, "y": 120, "text": "Hill"})).unwrap()["id"].as_u64().unwrap()
         };
-        let plain = s.doc().unwrap().doc.node(NodeId(id)).unwrap().visual_bounds().unwrap();
+        let plain = vectorcraft_render::encode::art_bounds(&s.doc().unwrap().doc).unwrap();
         s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [id], "params": {"x": 8, "y": 0, "blur": 0}})).unwrap();
         s.execute("select.set", &json!({"ids": [id]})).unwrap();
         let png = |v: &serde_json::Value| {
