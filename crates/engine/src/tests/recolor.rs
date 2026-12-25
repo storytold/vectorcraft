@@ -1427,10 +1427,11 @@ fn model_param_chooses_the_model_of_the_new_colour() {
     assert!(r.get("note").is_none(), "no note when the model follows the new colour: {r}");
     run(&mut s, "edit.undo", json!({}));
     // "document" converts a new RGB colour into the document's CMYK, through its color settings.
-    let red = Color::rgb8(255, 0, 0);
-    assert_ne!(red.separated(), red.in_model(vectorcraft_color::cms::Model::Cmyk), "not by the profile-free formula");
-    run(&mut s, "recolor.apply", json!({"map": {"#1a1a1a": "#ff0000"}, "model": "document"}));
-    assert_eq!(fill(&s, art), red.separated());
+    // Pure red has the same inks by the profile-free formula, so the new colour is a blue.
+    let blue = Color::rgb8(48, 96, 192);
+    assert_ne!(blue.separated(), blue.in_model(vectorcraft_color::cms::Model::Cmyk), "not by the profile-free formula");
+    run(&mut s, "recolor.apply", json!({"map": {"#1a1a1a": "#3060c0"}, "model": "document"}));
+    assert_eq!(fill(&s, art), blue.separated());
     // So does "keep" where the art is CMYK.
     run(&mut s, "paint.setFill", json!({"ids": [art.0], "color": "cmyk 10 20 30 40"}));
     run(&mut s, "recolor.apply", json!({"map": {"cmyk 10 20 30 40": "#53aadf"}}));

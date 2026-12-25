@@ -3,6 +3,8 @@ use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
 
+mod members_3d;
+
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
     let skip = vectorcraft_text::CRAFT_FONTS.is_empty();
@@ -2028,8 +2030,8 @@ fn a_clipping_path_takes_its_own_effects_before_a_groups_effects() {
     assert!(matches!(ch[1].kind, NodeKind::Group { .. }) && crate::reshape::geometry_effects(&ch[1]).is_empty(), "the member is drawn as its art");
 }
 
-/// A member with a 3D effect keeps its own effects on it: its later geometry effects apply to its
-/// 3D art.
+/// Without a document, a member with a 3D effect keeps its own effects on it: its later geometry
+/// effects apply to its 3D art.
 #[test]
 fn members_with_3d_effects_keep_their_own_effects() {
     let mut solid = with_effect(square_at_100(), effect(crate::solids::EXTRUDE, serde_json::json!({})));
@@ -4442,8 +4444,8 @@ fn a_masked_members_own_effects_run_first_in_export_and_shape_art() {
     assert!((w - 60.0).abs() < 1e-6, "export: {w}");
 }
 
-/// A nested group with a 3D effect stays as it is, with its members: the Transform listed after
-/// its Extrude still applies to its 3D art.
+/// Without a document, a nested group with a 3D effect stays as it is, with its members: the
+/// Transform listed after its Extrude still applies to its 3D art.
 #[test]
 fn a_nested_group_with_a_3d_effect_keeps_its_own_effects() {
     let inner = with_effect(square_at_100(), offset_10());
