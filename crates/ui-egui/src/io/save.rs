@@ -307,6 +307,19 @@ impl Saves {
         self.watch.known_now(save_key(uid), path);
     }
 
+    /// Whether another program changed document `uid`'s file at `path` since the app last read or
+    /// wrote it, for a save that may not ask. Waits for the comparison. A file that the current
+    /// file-access scope may not read is compared by its stamp alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn changed_on_disk(&self, uid: u64, path: &Path) -> bool {
+        let key = save_key(uid);
+        if may_read(ScopeHandle::capture(), path) {
+            self.watch.check_disk(&key, path, None).wait()
+        } else {
+            self.watch.check_stamp(&key, path).wait()
+        }
+    }
+
     /// Stops tracking document `uid`'s file (the document closed).
     #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {
@@ -1623,7 +1636,17 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, folder: Optio
         && first.path.is_some()
         && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path == first.path && st.format == first.format.id);
     if !own {
-        return save(app, SaveMode::Save, p, true);
+        // A person answers the question that another document's queued save asks meanwhile with that
+        // document in front. A control client's document stays in front.
+        let waits = !background::answers_client(app) && fileio::saves_library_graphic(&app.session, SaveMode::Save, p);
+        let asks = if waits { wait_for_document(app) } else { None };
+        let r = save(app, SaveMode::Save, p, true);
+        if let Some(asks) = asks
+            && !matches!(&r, Ok(r) if r.get("pending").is_some())
+        {
+            background::bring_to_front(app, asks);
+        }
+        return r;
     }
     if let Some(r) = first.path.as_deref().and_then(|path| ask_before_losing(app, path, "file.save", p)) {
         return Ok(r);
@@ -1687,7 +1710,8 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 }
 
 /// File → Save, Save As…, Save a Copy…, Save as Template… and the options dialogs' OK. `p` is the
-/// engine command's `{path?, format?, options?, svg?}`.
+/// engine command's `{path?, format?, options?, svg?}`. Save in a document opened from a library
+/// graphic puts the art back into the library ([`fileio::saves_library_graphic`]).
 ///
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
@@ -1701,6 +1725,29 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 /// path?}` while a dialog is open.
 pub fn save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bool) -> Result<Value, String> {
     save_suggesting(app, mode, p, ask_options, None)
+}
+
+/// Puts the active document's art back into the library graphic it was opened from, without a file
+/// or a dialog.
+fn save_library_graphic(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let r = app.run("document.save", p.clone())?;
+    let name = r["name"].as_str().unwrap_or_default();
+    report_saved(app, &format!("{name} to its library"), &r);
+    Ok(r)
+}
+
+/// Wait for the background work of the active document, an export or a canceled save too. The document
+/// stays the active one → the document whose queued work asked something meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_for_document(app: &mut VectorcraftApp) -> Option<u64> {
+    let uid = app.session.active()?.uid;
+    if app.background.busy_with(uid) { background::wait_all_behind(app) } else { None }
+}
+
+/// Whether the save flow of the active document is at a step the user has to answer.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_in_progress(app: &VectorcraftApp) -> bool {
+    app.session.active().and_then(|st| app.saves.flows.get(&st.uid)).is_some_and(SaveFlow::is_busy)
 }
 
 /// Reuse Save As with a captured name and folder (`suggestion`), without changing the document
@@ -1720,6 +1767,20 @@ pub(super) fn save_suggesting(
         }
     }
     remember_view(app);
+    if suggestion.is_none() && fileio::saves_library_graphic(&app.session, mode, p) {
+        // A save of the document in progress is waited for or refuses this one, as in `start_flow`.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            wait_for_document(app);
+            if save_in_progress(app) {
+                return Err(SAVE_IN_PROGRESS.english.into());
+            }
+        }
+        // A Save As that was still being written gave the document a file of its own.
+        if fileio::saves_library_graphic(&app.session, mode, p) {
+            return save_library_graphic(app, p);
+        }
+    }
     // Writing over the file the document was read from is asked about here, not refused.
     let first = plan(app, mode, &acknowledged(p))?;
     let ask = ask_options && !has_options(p);

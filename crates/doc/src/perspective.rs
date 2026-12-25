@@ -88,7 +88,7 @@ impl Node {
 
     /// Keep a projection drawing the same picture moved by `a` (the flat art moves by `a` too). An
     /// invertible `a` that the projection cannot follow removes it, and the art is drawn flat.
-    pub(crate) fn transform_projection(&mut self, a: craft_geom::Affine) {
+    pub fn transform_projection(&mut self, a: craft_geom::Affine) {
         if let Some(p) = self.extras_if_any().and_then(|e| e.perspective.as_deref_mut())
             && let Some(h) = p.homography()
             && Homography::affine_is_invertible(a)

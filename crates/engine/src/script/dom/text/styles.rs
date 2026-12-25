@@ -19,6 +19,11 @@
 //! - A style's `characterAttributes` and `paragraphAttributes` read `undefined` for an attribute the
 //!   style does not set. Setting one redefines the style: text in the style takes the new value
 //!   where it had the style's old one and keeps its other changes.
+//! - A style's `fillColor` and `strokeColor` take and give the color objects a text range's do. A
+//!   style that sets no color reads `undefined` and leaves the text's own, or the Normal style's
+//!   where `applyTo` clears overrides; one set to a `NoColor` takes the paint away. A `strokeColor`
+//!   that gives the style another color also gives a style whose `strokeWeight` is not set, or is
+//!   0, the Normal style's weight, or 1 point where that is 0 too.
 //! - `applyTo(text, clearingOverrides)` takes a text range, a text frame, or the characters, words
 //!   or paragraphs of one, in the style's document. A character style styles exactly that text and
 //!   changes nothing on an empty range; a paragraph style styles every paragraph the text touches.
@@ -35,16 +40,19 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use craft_geom::Point;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Shared, TextObject, TextStyleDef};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref};
 
 use super::{
-    ATTRS, Answer, Attr, Doc, Host, Link, NOT_FOUND, PARA_ATTRS, ParaAttr, Span, arg, attr_param, class, command, doc_of, doc_ref, float, font_ref,
-    function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve, span_of, styles_in, text,
-    text_of, this_range, typename_of, usize_of, whole_span, with_doc,
+    ATTRS, Answer, Attr, Doc, Host, Link, NOT_FOUND, PARA_ATTRS, ParaAttr, Span, arg, attr_param, attr_type, class, colors, command, doc_of, doc_ref,
+    float, font_ref, function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve, span_of,
+    styles_in, text, text_of, this_range, typename_of, usize_of, whole_span, with_doc,
 };
 use crate::DocState;
+use crate::cmd::newart::stored_color_in;
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, style_attrs};
 use crate::script::dom::{Described, returns, typed};
 
@@ -379,8 +387,9 @@ fn style_apply_to(h: &Host, a: &[Data]) -> Answer {
 
 // ---- the attributes of a style ----
 
-/// The style attribute each `text.setRangeStyle` parameter `attr_param` gives sets.
-const CHAR_KEYS: [(&str, &str); 11] = [
+/// The style attribute each `text.setRangeStyle` parameter `attr_param` gives sets, but for the
+/// colors, which [`write_color`] sets.
+const CHAR_KEYS: [(&str, &str); 12] = [
     ("size", "size"),
     ("leading", "leading"),
     ("tracking", "tracking"),
@@ -392,6 +401,7 @@ const CHAR_KEYS: [(&str, &str); 11] = [
     ("strikethrough", "strikethrough"),
     ("font", "font_family"),
     ("style", "font_style"),
+    ("strokeWidth", "stroke_width"),
 ];
 
 /// The script's `Justification` members and the alignments a paragraph style stores.
@@ -413,9 +423,15 @@ fn attrs_of(h: &Host, a: &[Data], para: bool) -> std::result::Result<(Style, Map
     Ok((style, attrs))
 }
 
+/// The paint the character style attributes `m` set as `key` (`fill` or `stroke`).
+fn paint_of(m: &Map<String, Value>, key: &str) -> Option<Paint> {
+    m.get(key).and_then(|v| Paint::deserialize(v).ok())
+}
+
 fn char_value(h: &Host, attr: Attr, m: &Map<String, Value>) -> Data {
     let n = |k: &str| m.get(k).and_then(Value::as_f64).map_or(Data::Undefined, num);
     let b = |k: &str| m.get(k).and_then(Value::as_bool).map_or(Data::Undefined, Data::Bool);
+    let color = |k: &str| paint_of(m, k).map_or(Data::Undefined, |p| colors::of_paint(&p));
     match attr {
         Attr::Size => n("size"),
         Attr::Leading => n("leading"),
@@ -435,8 +451,9 @@ fn char_value(h: &Host, attr: Attr, m: &Map<String, Value>) -> Data {
             Some(family) => font_ref(h, family, m.get("font_style").and_then(Value::as_str).unwrap_or("Regular")),
             None => Data::Undefined,
         },
-        // A style's colors and stroke weight are not available yet (`char_members`).
-        Attr::FillColor | Attr::StrokeColor | Attr::StrokeWeight => Data::Undefined,
+        Attr::FillColor => color("fill"),
+        Attr::StrokeColor => color("stroke"),
+        Attr::StrokeWeight => n("stroke_width"),
     }
 }
 
@@ -466,8 +483,35 @@ fn redefine(h: &Host, style: &Style, old: &Map<String, Value>, attrs: Map<String
     Ok(Data::Undefined)
 }
 
+/// `fillColor = …` and `strokeColor = …`: sets the paint `key` (`fill` or `stroke`) of `style` to
+/// the color object `v`, an RGB color as the style's document stores it. A new stroke color
+/// also gives a style whose weight is not set, or is 0, the Normal style's weight, or 1 point
+/// where that is 0 too.
+fn write_color(h: &Host, style: &Style, old: &Map<String, Value>, key: &str, name: &str, v: &Data) -> Answer {
+    let color = colors::assigned(v, name)?;
+    let store = |c: Color| with_doc(h, style.doc, |_, st| stored_color_in(&st.doc, c));
+    if paint_of(old, key).is_some_and(|now| colors::unchanged(v, color, &now, store)) {
+        return Ok(Data::Undefined);
+    }
+    let mut attrs = old.clone();
+    attrs.insert(key.to_string(), json!(color.map_or(Paint::None, |c| Paint::solid(store(c)))));
+    let weight = |m: &Map<String, Value>| m.get("stroke_width").and_then(Value::as_f64).filter(|w| *w != 0.0);
+    if key == "stroke" && color.is_some() && weight(old).is_none() {
+        let normal = with_doc(h, style.doc, |_, st| style_attrs(&st.doc, false, NORMAL_CHAR));
+        attrs.insert("stroke_width".into(), json!(normal.and_then(|m| weight(&m)).unwrap_or(1.0)));
+    }
+    redefine(h, style, old, attrs)
+}
+
 fn write_char(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
     let (style, old) = attrs_of(h, a, false)?;
+    match attr {
+        Attr::FillColor => return write_color(h, &style, &old, "fill", name, arg(a, 1)),
+        Attr::StrokeColor => return write_color(h, &style, &old, "stroke", name, arg(a, 1)),
+        // A number the style has is kept, also one a file or a command gave it past the script's range.
+        _ if matches!(arg(a, 1), Data::Number(_)) && *arg(a, 1) == char_value(h, attr, &old) => return Ok(Data::Undefined),
+        _ => {}
+    }
     // `autoLeading = false` keeps the leading auto leading gives the style's size in a paragraph
     // with the default justification.
     let base = CharStyle::default();
@@ -546,15 +590,7 @@ fn char_members(link: &Link) -> Vec<Described> {
     ATTRS
         .iter()
         .map(|&(name, attr)| {
-            if matches!(attr, Attr::FillColor | Attr::StrokeColor | Attr::StrokeWeight) {
-                return super::super::later(link, "CharacterAttributes", name);
-            }
-            let data_type = match attr {
-                Attr::AutoLeading | Attr::Underline | Attr::StrikeThrough => "boolean",
-                Attr::TextFont => "TextFont",
-                _ => "number",
-            };
-            (name.to_string(), charged(link, move |h, a| read_char(h, a, attr), move |h, a| write_char(h, a, attr, name)), typed(data_type))
+            (name.to_string(), charged(link, move |h, a| read_char(h, a, attr), move |h, a| write_char(h, a, attr, name)), typed(attr_type(attr)))
         })
         .collect()
 }

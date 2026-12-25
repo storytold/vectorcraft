@@ -2154,6 +2154,13 @@ impl Session {
         self.script_key.is_some() || !self.script_queue.is_empty()
     }
 
+    /// How many runs started in this session, which is the number of the run that started last. A
+    /// caller that waits for the run it started compares it, since another run replaces that run's
+    /// report ([`Self::script_report`]).
+    pub fn script_run_count(&self) -> u64 {
+        self.script_runs
+    }
+
     /// The named engine of the running script.
     fn running_engine(&self) -> Option<String> {
         self.script_key.as_ref().and_then(|k| with_job(k, |j| j.engine.clone())).flatten()

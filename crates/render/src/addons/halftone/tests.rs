@@ -547,6 +547,27 @@ fn live_halftone_rerenders_after_a_brush_colorization_edit() {
     assert!(after == pixels(&mut Renderer::new(), &d), "the reused renderer draws the updated halftone");
 }
 
+/// The dots are made from the art as an export draws it, on screen too: a clipping layer whose Preview
+/// is off, with a clip at x 0 to 50 and a square at x 500 to 550, gets no dots past the clip. Inverted,
+/// the white paper there would take full dots.
+#[test]
+fn a_layer_whose_preview_is_off_gets_no_dots_past_its_clip_on_screen() {
+    let square = |id, x: f64, fill| {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut layer = Node::layer(NodeId(910), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    let vectorcraft_doc::NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    *children = vec![square(911, 0.0, Paint::None), square(912, 500.0, Paint::solid(Color::BLACK))];
+    (*clip, *preview) = (true, false);
+    let mut group = Node::group(NodeId(913), vec![Arc::new(layer)]);
+    group.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 6, "invert": true, "clip": false}), visible: true });
+    let d = Document::new(600.0, 100.0);
+    let ht = Halftone::of(&group).unwrap();
+    let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+    let dots = super::make(&d, &group, &ht, false).and_then(|art| art.visual_bounds()).unwrap();
+    assert!(dots.x1 < 100.0, "{dots:?} stays at the clip");
+}
+
 #[test]
 fn thin_scattered_art_can_be_sampled_within_render_limits() {
     use vectorcraft_effects::addons::halftone::Halftone;
