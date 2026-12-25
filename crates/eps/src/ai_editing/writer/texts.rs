@@ -1445,12 +1445,13 @@ pub(in crate::ai_editing) struct TextDoc {
     stories: Vec<V>,
     /// The story and frame each text object of a thread is written as.
     threaded: HashMap<NodeId, (usize, usize)>,
-    /// The threads (by their first frame) already planned, those that can't be written as one story
-    /// among them: every frame of such a thread is written as its outlines.
-    planned: HashSet<NodeId>,
     /// Whether each thread looked at (by its first frame) is written as one story
-    /// ([`super::Writer::plan_thread`]), one answer for all its frames.
+    /// ([`super::Writer::plan_thread`]), one answer for all its frames: without one, every frame is
+    /// written as its outlines.
     threads_held: HashMap<NodeId, bool>,
+    /// How many times the story of each thread (by its first frame) was taken out again, as the frame
+    /// it was written for was left out ([`Self::thread_back`]).
+    threads_cut: HashMap<NodeId, u32>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
     /// options ([`without_options`]).
@@ -1604,6 +1605,24 @@ impl TextDoc {
         if let Some(first) = thread.first() {
             self.threads_held.insert(*first, held);
         }
+    }
+
+    /// Take the story of `thread`, written since `m` for a frame that was left out, out again
+    /// ([`Self::take_back`]): `thread` is looked at again for its next frame.
+    pub(in crate::ai_editing) fn thread_back(&mut self, thread: &[NodeId], m: TextMark) {
+        for id in thread {
+            self.threaded.remove(id);
+        }
+        if let Some(first) = thread.first() {
+            self.threads_held.remove(first);
+            *self.threads_cut.entry(*first).or_default() += 1;
+        }
+        self.take_back(m);
+    }
+
+    /// How many times the story of `thread` was taken out again ([`Self::thread_back`]).
+    pub(in crate::ai_editing) fn times_cut(&self, thread: &[NodeId]) -> u32 {
+        thread.first().and_then(|first| self.threads_cut.get(first)).copied().unwrap_or_default()
     }
 
     /// The art styles the stories written name for their runs' paints (key 5 of a paint).
@@ -2182,8 +2201,8 @@ impl TextDoc {
     /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
     /// With a frame that has fills, strokes or effects of its own that show, whose drawn look the
     /// reader replaces with the type, a paragraph split between two frames must have the same
-    /// attributes in both, and the story must have room for all its attributes, which it keeps
-    /// ([`Self::keep_options`]).
+    /// attributes in both, and the text document must have room for the story's attributes, which
+    /// it keeps ([`Self::keep_options`]).
     pub(in crate::ai_editing) fn thread<S>(
         &mut self,
         thread: &[NodeId],
@@ -2193,8 +2212,7 @@ impl TextDoc {
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
     ) -> bool {
-        let (Some(first), Some(members)) = (thread.first(), members) else { return false };
-        self.planned.insert(*first);
+        let Some(members) = members else { return false };
         // The first frame holds the story; the others hold no text of their own.
         // The frames of a story share one orientation (the reader reads no other).
         let vertical = members.first().is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.vertical));
@@ -2225,25 +2243,24 @@ impl TextDoc {
         }
         let texts: Vec<&TextObject> = members.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None }).collect();
         let Some((whole, split_differs)) = joined(&texts) else { return false };
-        let past = kerning_past_reader(&whole.runs);
-        let looks = !members.iter().all(|n| plain(n));
-        if looks && (split_differs || past) {
-            return false;
-        }
-        if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) {
+        let own = !members.iter().all(|n| plain(n));
+        // The attributes lost by joining the frames' text.
+        let joining = split_differs || kerning_past_reader(&whole.runs);
+        if (own && joining) || !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) {
             return false;
         }
         let before = self.written();
         let Some(story) = self.place(&whole, &texts, canvas, scale) else { return false };
-        if looks {
-            // The drawn look shows the attributes the story had no room for.
-            if self.lost {
+        if own {
+            // The drawn look shows the attributes that the text document has no room for, and those
+            // that the story would lose to a later one.
+            if self.take_lost() {
                 self.take_back(before);
                 return false;
             }
             self.keep_options(story, before);
         }
-        let lost = split_differs || past || texts.iter().any(|t| self.loses(t));
+        let lost = joining || texts.iter().any(|t| self.loses(t));
         self.lost |= lost;
         for (k, i) in thread.iter().enumerate() {
             self.threaded.insert(*i, (story, k));
@@ -2606,7 +2623,7 @@ mod tests {
 
     /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.
     fn write_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
-        assert_eq!(place_thread(w, doc, ids, &HashMap::new()), Some((0, 0)), "written as a story");
+        assert_eq!(place_thread(w, doc, ids, &HashMap::new()), Some((0, 0)), "written as the first story, its first frame");
         w.take_lost()
     }
 
