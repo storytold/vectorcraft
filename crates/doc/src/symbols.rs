@@ -266,8 +266,8 @@ pub struct SymbolBoxes<'a> {
     stroke_scaled: RefCell<HashMap<StrokeScaledPlacing, Option<Rect>>>,
     /// The most objects of symbol art [`Self::sliced_visual`] places: [`MAX_SYMBOL_NODES`].
     sliced_most: u64,
-    /// How many more objects of symbol art these boxes may copy to measure it, when they have such a
-    /// limit ([`Self::copying_at_most`]).
+    /// How many more objects of symbol art these boxes may copy to measure it, or read to find how
+    /// deep symbols nest, when they have such a limit ([`Self::copying_at_most`]).
     copy_room: Cell<Option<u64>>,
     /// Whether a copy was refused for passing that limit ([`Self::may_copy`]).
     copy_limited: Cell<bool>,
@@ -763,8 +763,9 @@ impl<'a> SymbolBoxes<'a> {
         self
     }
 
-    /// Makes these boxes copy at most `room` objects of symbol art to measure it. Past that, what
-    /// they measure is an estimate, and [`Self::spent_of`] returns `None`.
+    /// Makes these boxes copy at most `room` objects of symbol art to measure it, less the objects
+    /// they read to find how deep symbols nest. Past that, what they measure is an estimate, and
+    /// [`Self::spent_of`] returns `None`.
     pub(crate) fn copying_at_most(self, room: u64) -> Self {
         self.copy_room.set(Some(room));
         self
@@ -773,11 +774,15 @@ impl<'a> SymbolBoxes<'a> {
     /// Takes `most` objects, which measuring is about to copy, from what these boxes may copy
     /// ([`Self::copying_at_most`]). False when they may not. Without a limit, `most` is not counted.
     fn may_copy(&self, most: impl FnOnce() -> u64) -> bool {
-        let Some(room) = self.copy_room.get() else { return true };
+        if self.copy_room.get().is_none() {
+            return true;
+        }
         if self.copy_limited.get() {
             return false;
         }
-        let left = room.checked_sub(most());
+        // Counting can measure art, which takes from the same room.
+        let most = most();
+        let left = self.copy_room.get().filter(|_| !self.copy_limited.get()).and_then(|room| room.checked_sub(most));
         match left {
             Some(_) => self.copy_room.set(left),
             None => self.copy_limited.set(true),
@@ -790,12 +795,24 @@ impl<'a> SymbolBoxes<'a> {
         self.may_copy(|| copied_objects(art))
     }
 
+    /// [`pruned_drawn_art`], taking each group it copies from what these boxes may copy
+    /// ([`Self::may_copy`]). Groups past that keep their hidden members.
+    fn pruned(&self, art: &Node) -> Option<Node> {
+        without_undrawn_members([art], false, &|| self.may_copy(|| 1)).map(|[n]| n).filter(|n| n.geometric_bounds().is_some())
+    }
+
+    /// Gives these boxes what `other`, boxes of the same symbols, may still copy
+    /// ([`Self::copying_at_most`]). Whichever of the two measures next has the room that is left.
+    fn take_copy_room(&self, other: &Self) {
+        self.copy_room.set(other.copy_room.get());
+        self.copy_limited.set(other.copy_limited.get());
+    }
+
     /// How many of the `room` objects given to [`Self::copying_at_most`] these boxes have used: the
     /// objects of symbol art they copied, and those they read to find how deep symbols nest. `None`
     /// when they needed more.
     pub(crate) fn spent_of(&self, room: u64) -> Option<u64> {
-        let left = self.copy_room.get().filter(|_| !self.copy_limited.get())?;
-        Some(room.saturating_sub(left).saturating_add(self.depth_objects.get())).filter(|spent| *spent <= room)
+        self.copy_room.get().filter(|_| !self.copy_limited.get()).map(|left| room.saturating_sub(left))
     }
 
     /// Measure transformed symbol geometry through nested placements for exact sizing.
@@ -969,12 +986,13 @@ impl<'a> SymbolBoxes<'a> {
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             let Some(art) = self.depth(symbol).and(self.symbol_art(symbol)) else { return };
             let Some(left) = work.checked_sub(placement_work(art, false, true, false)) else { return };
-            if !self.may_copy_art(art) {
+            // The art is copied to show what the instance changes in it, and again to place it.
+            if !self.may_copy(|| changed_objects(art, n).saturating_add(copied_objects(art))) {
                 return;
             }
             *work = left;
             let art = crate::symbol_overrides::dynamic_art(art, n);
-            let shown = transformed(&pruned_drawn_art(&art).unwrap_or(art), *xf);
+            let shown = transformed(&self.pruned(&art).unwrap_or(art), *xf);
             let mut group = Node::group(n.id, vec![Arc::new(shown)]);
             group.appearance = n.appearance.clone();
             *n = group;
@@ -1098,28 +1116,27 @@ impl<'a> SymbolBoxes<'a> {
             let measured = self
                 .measure_art(name, |art| {
                     self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.exact_geometry))?;
-                    if !self.may_copy_art(art) {
+                    if !self.may_copy(|| changed_objects(art, inst)) {
                         return None;
                     }
                     // Overrides use member positions in the whole art, and slicing uses its bounds.
                     let art = crate::symbol_overrides::dynamic_art(art, inst);
-                    // The pieces of art placed through 9-slice guides are charged too.
-                    let reserve = |most| self.charge_geometric_work(most).is_some() && self.may_copy(|| most);
-                    // The boxes that measure the guides' art copy and read within the same limit.
+                    // The boxes that measure the guides' art have the room that is left for copies
+                    // until the art is placed, and the pieces that the guides place are taken from it.
                     let boxes = self.doc.symbol_boxes().quick();
-                    let room = self.copy_room.get();
-                    boxes.copy_room.set(room);
-                    let placed = self.doc.place_symbol_art_with(&boxes, name, &art, linear, reserve);
-                    if let Some(room) = room
-                        && !self.may_copy(|| boxes.spent_of(room).unwrap_or(u64::MAX))
-                    {
+                    boxes.take_copy_room(self);
+                    let reserve = |most| self.charge_geometric_work(most).is_some() && boxes.may_copy(|| most);
+                    let whole = || if boxes.slice_map(name, linear).is_some() { 0 } else { copied_objects(&art) };
+                    let placed = if boxes.may_copy(whole) { self.doc.place_symbol_art_with(&boxes, name, &art, linear, reserve) } else { None };
+                    self.take_copy_room(&boxes);
+                    if self.copy_limited.get() {
                         return None;
                     }
                     let Some(placed) = placed else {
                         self.mark_preview_work_limit();
                         return None;
                     };
-                    let placed = pruned_drawn_art(&placed).unwrap_or(placed);
+                    let placed = self.pruned(&placed).unwrap_or(placed);
                     // Brush reach is added by the outer instance.
                     let brush = self.brush_art.replace(false);
                     let visual = placed.bounds_in_frame(self, axes, true);
@@ -1319,7 +1336,9 @@ impl<'a> SymbolBoxes<'a> {
     /// of instance `inst` ([`crate::symbol_overrides::groups_shown_by_paint`]), charged to the measuring
     /// work. `None` when that runs out.
     fn groups_shown(&self, art: &Node, inst: &Node, name: &str) -> Option<Vec<Node>> {
-        crate::symbol_overrides::groups_shown_by_paint(art, inst, |path, n| self.is_empty_clip(name, path, n), |n| self.charge_group(n))
+        let is_empty_clip = |path: &[u32], n: &Node| self.is_empty_clip(name, path, n);
+        let copies_group = || self.may_copy(|| 1);
+        crate::symbol_overrides::groups_shown_by_paint(art, inst, is_empty_clip, |n| self.charge_group(n), &copies_group)
     }
 
     /// Whether `n`, the clip group or clip layer at `path` in the art of the symbol named `name`,
@@ -2098,7 +2117,7 @@ impl<'a> SymbolBoxes<'a> {
         };
         // Charge for all the pieces placement created, including those removed before measuring.
         let count = placed.count_with_masks() as u64;
-        let drawn = if map.is_some() { pruned_drawn_art(&placed).unwrap_or(placed) } else { placed };
+        let drawn = if map.is_some() { self.pruned(&placed).unwrap_or(placed) } else { placed };
         Some((drawn, count))
     }
 
@@ -2120,7 +2139,7 @@ impl<'a> SymbolBoxes<'a> {
                     return None;
                 }
                 let whole = self.in_art(|| map.place_with(art, self));
-                placed = pruned_drawn_art(&whole).unwrap_or(whole);
+                placed = self.pruned(&whole).unwrap_or(whole);
                 self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.exact_geometry))?;
                 &placed
             }
@@ -2212,7 +2231,7 @@ impl<'a> SymbolBoxes<'a> {
         if let Some(shown) = self.drawn.borrow().get(name) {
             return Arc::clone(shown);
         }
-        let shown = pruned_drawn_art(art).map_or_else(|| Arc::clone(art), Arc::new);
+        let shown = self.pruned(art).map_or_else(|| Arc::clone(art), Arc::new);
         self.drawn.borrow_mut().insert(name.to_string(), Arc::clone(&shown));
         shown
     }
@@ -2243,6 +2262,8 @@ impl<'a> SymbolBoxes<'a> {
             }
         });
         self.depth_objects.set(self.depth_objects.get().saturating_add(objects));
+        // Reading them leaves less room for copies.
+        self.may_copy(|| objects);
         names
     }
 }
@@ -2278,6 +2299,17 @@ fn copied_objects(art: &Node) -> u64 {
     let mut count = 0;
     art.walk(&mut |n| count += 1 + n.extras().mask.as_ref().map_or(0, |m| copied_objects(&m.art)));
     count
+}
+
+/// The most objects that [`crate::symbol_overrides::dynamic_art`] copies of `art` for instance
+/// `inst`: all of them when the instance scales their strokes, otherwise the root and the objects on
+/// the way to each one that the instance overrides.
+fn changed_objects(art: &Node, inst: &Node) -> u64 {
+    let all = copied_objects(art);
+    if crate::symbol_overrides::scales_art_strokes(inst) {
+        return all;
+    }
+    inst.extras().symbol_overrides.iter().fold(1, |sum: u64, o| sum.saturating_add(o.path.len() as u64)).min(all)
 }
 
 // Sliced placements reserve their expanded node count, including masks, before placing art.
@@ -2462,7 +2494,7 @@ pub(crate) fn pruned_drawn_art(n: &Node) -> Option<Node> {
 /// draws ([`without_undrawn_members`]). `None` when there is no such member, or when what is left has
 /// no geometric box.
 pub(crate) fn pruned_alike(copies: [&Node; 2]) -> Option<[Node; 2]> {
-    without_undrawn_members(copies, false).filter(|pruned| pruned.iter().all(|n| n.geometric_bounds().is_some()))
+    without_undrawn_members(copies, false, &|| true).filter(|pruned| pruned.iter().all(|n| n.geometric_bounds().is_some()))
 }
 
 /// `n` without the hidden members of its groups, layers and intertwines at every depth, which the
@@ -2474,13 +2506,14 @@ pub(crate) fn pruned_alike(copies: [&Node; 2]) -> Option<[Node; 2]> {
 /// The sources of a repeat stay whole, since its layout spaces the copies by them. `None` when
 /// nothing changes.
 pub fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
-    without_undrawn_members([n], painted).map(|[n]| n)
+    without_undrawn_members([n], painted, &|| true).map(|[n]| n)
 }
 
 /// [`without_hidden_members`] for `copies` of the same art that differ only in their paints: each
 /// loses the same members. A clip group or clip layer goes only when it draws nothing in every copy
-/// and no copy of an ancestor paints its members along their shapes.
-fn without_undrawn_members<const N: usize>(copies: [&Node; N], painted: bool) -> Option<[Node; N]> {
+/// and no copy of an ancestor paints its members along their shapes. `may_copy` is asked before each
+/// group, layer or intertwine that loses a member is copied, and one it refuses stays as it is.
+pub(crate) fn without_undrawn_members<const N: usize>(copies: [&Node; N], painted: bool, may_copy: &dyn Fn() -> bool) -> Option<[Node; N]> {
     let n = *copies.first()?;
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. }) {
         return None;
@@ -2500,7 +2533,7 @@ fn without_undrawn_members<const N: usize>(copies: [&Node; N], painted: bool) ->
             changed = true;
             continue;
         }
-        let pruned = without_undrawn_members(here, painted || (i == 0 && n.clips()));
+        let pruned = without_undrawn_members(here, painted || (i == 0 && n.clips()), may_copy);
         let left = pruned.as_ref().map_or(here, |p| p.each_ref());
         if i >= kept && !painted && left.iter().all(|c| c.is_clip_without_art()) {
             changed = true;
@@ -2517,7 +2550,7 @@ fn without_undrawn_members<const N: usize>(copies: [&Node; N], painted: bool) ->
             }
         }
     }
-    if !changed {
+    if !changed || !may_copy() {
         return None;
     }
     let mut out = copies.map(Node::clone);
@@ -5387,6 +5420,76 @@ mod tests {
         assert!(near(frame, Rect::new(0.0, 0.0, 40.0, 10.0)), "{frame:?}");
         let drawn = boxes.art("Outer").unwrap().geometric;
         assert!(near(drawn, Rect::new(0.0, 0.0, 10.0, 10.0)), "{drawn:?}");
+    }
+
+    /// Art loses its hidden members in copies of the groups that hold them, and each of those copies
+    /// takes room before it is made. Art without hidden members is not copied.
+    #[test]
+    fn leaving_out_hidden_members_takes_room_for_each_group_it_copies() {
+        let mut d = Document::new(200.0, 200.0);
+        for (name, hides) in [("Shown", false), ("Hiding", true)] {
+            let [first, second, third] = [0.0, 20.0, 40.0].map(|x| rect(&mut d, Rect::new(x, 0.0, x + 10.0, 10.0), 0.0));
+            let first = if hides { hidden(first) } else { first };
+            let holder = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+            let other = Node::group(d.alloc_id(), vec![Arc::new(third)]);
+            symbol(&mut d, name, vec![holder, other]);
+        }
+        let room = 100;
+        let spent = |name: &str| {
+            let boxes = d.symbol_boxes().copying_at_most(room);
+            boxes.art(name).unwrap();
+            boxes.spent_of(room).unwrap()
+        };
+        let read = copied_objects(&d.symbols[0].art);
+        assert_eq!(spent("Shown"), read, "the art is read to find how deep symbols nest in it, and not copied");
+        assert_eq!(spent("Hiding"), read + 2, "the group with the hidden member and the root are copied");
+
+        // With room for one of the two groups, the root stays as it is.
+        let boxes = d.symbol_boxes().copying_at_most(read + 1);
+        boxes.art("Hiding");
+        assert_eq!(boxes.spent_of(read + 1), None);
+        let art = boxes.symbol_art("Hiding").unwrap();
+        assert!(Arc::ptr_eq(&boxes.drawn_art("Hiding", art), art));
+    }
+
+    /// The boxes that measure the art for its 9-slice guides copy and read symbol art in the room
+    /// that the placed pieces are taken from, so pieces that no longer fit are not placed.
+    #[test]
+    fn measuring_for_the_guides_leaves_less_room_to_place_the_art() {
+        let mut d = Document::new(200.0, 200.0);
+        let gradient = crate::color::Paint::Gradient(Box::new(crate::color::GradientPaint::new(crate::color::Gradient::default())));
+        let shaded = Appearance::basic(gradient, Paint::None, 0.0);
+        let mut art: Vec<Node> =
+            (0..10).map(|_| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), shaded.clone())).collect();
+        let small = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Inner", vec![small]);
+        let xf = Affine::scale(2.0);
+        let inner = instance(&mut d, "Inner", xf);
+        symbol(&mut d, "Middle", vec![inner]);
+        art.push(instance(&mut d, "Middle", xf));
+        symbol(&mut d, "Outer", art);
+        for name in ["Inner", "Outer"] {
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+        }
+        let mut n = instance(&mut d, "Outer", xf);
+        n.scale_art_strokes(2.0);
+
+        let all = 1_000_000;
+        let quick = d.symbol_boxes().quick().copying_at_most(all);
+        let art = quick.symbol_art("Outer").unwrap();
+        let most = quick.slice_map("Outer", xf).unwrap().most_placed_with(&crate::symbol_overrides::dynamic_art(art, &n), &quick);
+        let measured = quick.spent_of(all).unwrap();
+        assert!(measured > 0 && measured < most, "{measured} to measure the art, {most} pieces");
+
+        let whole = d.symbol_boxes().copying_at_most(all);
+        whole.art("Outer").unwrap();
+        // The instance copies the art to scale its strokes.
+        let room = whole.spent_of(all).unwrap() + copied_objects(art) + most;
+        let boxes = d.symbol_boxes().copying_at_most(room);
+        let art_box = boxes.art("Outer").unwrap();
+        boxes.stroke_scaled_visual(&n, "Outer", xf, art_box, Affine::IDENTITY);
+        assert_eq!(boxes.spent_of(room), None);
+        assert_eq!(boxes.copy_room.get(), Some(most - measured), "the pieces are refused before they are placed");
     }
 
     #[test]

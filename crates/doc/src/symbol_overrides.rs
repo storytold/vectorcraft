@@ -219,12 +219,15 @@ fn turned_on_by<'a>(art: &Node, path: &'a [u32]) -> Option<&'a [u32]> {
 /// their clipping path, and groups and layers whose own appearance an override paints, which then
 /// paints along their members. `is_empty_clip` tells whether the clip group or clip layer at a path in
 /// `art` is one without art to show. `reserve` sets work aside for each group, as the art has it,
-/// before it is copied. `None` when `reserve` gives `None`: the work ran out.
+/// before it is copied. `None` when `reserve` gives `None`: the work ran out. `may_copy` is asked
+/// before each group in them that has hidden members is copied without them
+/// ([`crate::symbols::without_undrawn_members`]).
 pub(crate) fn groups_shown_by_paint(
     art: &Node,
     inst: &Node,
     is_empty_clip: impl Fn(&[u32], &Node) -> bool,
     reserve: impl Fn(&Node) -> Option<()>,
+    may_copy: &dyn Fn() -> bool,
 ) -> Option<Vec<Node>> {
     let mut groups: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
     for o in inst.extras().symbol_overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some()) {
@@ -254,7 +257,7 @@ pub(crate) fn groups_shown_by_paint(
         let paints = if source.clips() { !n.is_clip_without_art() } else { n.appearance.paints_members() };
         if paints {
             // The group's own paint draws along the clipping frames in it.
-            shown.push(crate::symbols::without_hidden_members(&n, true).unwrap_or(n));
+            shown.push(crate::symbols::without_undrawn_members([&n], true, may_copy).map_or(n, |[pruned]| pruned));
         }
     }
     Some(shown)

@@ -697,6 +697,14 @@ mod tests {
         add(&mut doc, "Moved again", bulk(Affine::translate((0.0, 5.0))));
         add(&mut doc, "Scaled", bulk(Affine::scale(2.0)));
         add(&mut doc, "Nested", NodeKind::Text(Box::new(showing(&["Scaled"]))));
+        add(&mut doc, "Nested strokes", NodeKind::Text(Box::new(showing(&["Scaled strokes"]))));
+        add(&mut doc, "Painted", bulk(Affine::scale(2.0)));
+        for s in doc.symbols.iter_mut().filter(|s| s.name == "Painted") {
+            let fill = crate::color::Paint::solid(crate::color::Color::BLACK);
+            Arc::make_mut(&mut s.art).extras_mut().symbol_overrides =
+                vec![crate::SymbolOverride { path: vec![3], fill: Some(fill), ..Default::default() }];
+        }
+        add(&mut doc, "Nested paint", NodeKind::Text(Box::new(showing(&["Painted"]))));
         add(&mut doc, "Loop", NodeKind::Text(Box::new(showing(&["Loop"]))));
         doc.resolve_inline_art();
         let spent = |doc: &Document, symbols: &[&str]| doc.inline_bounds().measure_within(&showing(symbols), 100_000).unwrap();
@@ -708,6 +716,8 @@ mod tests {
             let copied = spent(&doc, &[name]);
             assert!(copied >= moved + 101, "{name}: {copied} when moving the art takes {moved}");
         }
+        let strokes = spent(&doc, &["Scaled strokes"]);
+        assert!(strokes >= moved + 202, "the art is copied to scale its strokes and again to place it: {strokes}");
         assert_eq!(spent(&doc, &["Scaled", "Scaled"]), scaled);
         assert_eq!(spent(&doc, &["Moved", "Moved again"]), moved, "the art that both show is counted once");
         let boxes_for = |symbols: &[&str]| {
@@ -716,9 +726,14 @@ mod tests {
             crate::art_boxes_measured() - before
         };
         assert_eq!(boxes_for(&["Moved", "Moved again"]), boxes_for(&["Moved"]), "and measured once");
-        // The instance and the 101 objects it shows are read once and copied once.
+        // The instance and the 101 objects it shows are read once and copied once, and the root of
+        // the art it shows once more.
         let nested = spent(&doc, &["Nested"]);
-        assert!(nested >= 204, "the graphic in the graphic's type is copied: {nested}");
+        assert!(nested >= 205, "the graphic in the graphic's type is copied: {nested}");
+        let nested_strokes = spent(&doc, &["Nested strokes"]);
+        assert!(nested_strokes >= nested + 100, "all of its art is copied to scale its strokes: {nested_strokes}");
+        let nested_paint = spent(&doc, &["Nested paint"]);
+        assert!(nested_paint > nested && nested_paint < nested + 100, "only the painted object is copied again: {nested_paint}");
         let bounds = doc.inline_bounds();
         assert_eq!(bounds.measure_within(&showing(&["Scaled"]), scaled - 1), None);
         assert_eq!(bounds.measure_within(&showing(&["Scaled"]), scaled), Some(scaled));

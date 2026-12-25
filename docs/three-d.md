@@ -879,15 +879,20 @@ These rules are VectorCraft's own:
 - The symbol's fills and strokes are drawn as filled areas, a stroke as its outline, and their gradients and
   patterns are placed with the graphic. Images, hidden objects,
   guides and clipping paths in the symbol are left out, and clipping groups draw their art unclipped. Instances
-  of other symbols in it are drawn, and so are the inline graphics in its type. Symbols may nest in its art up to
-  8 levels deep, and its objects may be nested up to 128 levels deep; commands refuse a graphic past either limit,
+  of other symbols in it are drawn, and so are the inline graphics in its type, except those that show a symbol
+  whose art shows itself, and those in type that is only a clipping path, without a fill or stroke. Symbols may nest
+  in its art up to 8 levels deep, and its objects may be nested up to 128 levels deep, counting the art of the
+  symbols and inline graphics it places and the outlines of its type; commands refuse a graphic past either limit,
   and a loaded file draws the object without it. Inline graphics have a limit of their own and do not count as
   symbol levels: they draw up to 4 deep, one in the type of another, and a deeper one is left out while the type
   around it still draws, without an error.
   Reading the art of one 3D effect's graphics and maps visits, copies or measures (for 9-slice guides and for the
-  layout of inline graphics, drawn or left out) up to 262,144 objects together, hidden objects included, and each
-  symbol is read and measured once however many graphics, members or exported textures use it. Commands refuse a
-  graphic past that limit, and a loaded file draws the object without that graphic and the graphics read after it.
+  layout of inline graphics, drawn or left out) up to 262,144 objects together, hidden objects included. Finding the
+  symbols whose art shows itself does not count toward that limit. Each symbol is read and measured once however many
+  graphics, members or exported textures use it, except that the layout of inline graphics of different symbols
+  measures the art they share again when it holds instances of symbols with 9-slice guides, and each time counts.
+  Commands refuse a graphic past the limit, and a loaded file draws the object without that graphic and the graphics
+  read after it.
 - Without perspective, the graphic maps exactly. With perspective, straight lines stay straight and each curve is
   cut into 8 cubic pieces before it is mapped. The part of a graphic at or behind the eye is left out.
 - An object takes up to 64 graphics. One graphic draws up to 4,096 fills and strokes, and the graphics of one 3D
