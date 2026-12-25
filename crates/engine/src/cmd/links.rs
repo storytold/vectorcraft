@@ -3828,6 +3828,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             None
         } else {
             Some(linked_image(&bytes, Some(&path)).map_err(|e| {
+                if matches!(e, EngineError::Cancelled) {
+                    return e;
+                }
                 // A file in no image format; a damaged image keeps its own error.
                 if s.image_only.get().is_some() && !fileio::is_raster_image(&bytes) && !super::place::dcs::is_dcs(&bytes) {
                     s.image_only.set(Some(false));
@@ -4588,6 +4591,7 @@ impl EmbedJob {
                 files.insert((g.link.path, g.key), read);
             }
         }
+        crate::cancel::check()?;
         Ok(EmbedRead { made: made_by(&self.policies, images)?, links: self.links, policies: self.policies, files, tried })
     }
 }
@@ -4753,6 +4757,8 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             _ => None,
         });
         let Some((link, img)) = read else {
+            // A file whose reading was canceled is not missing.
+            vectorcraft_doc::cancel::check()?;
             missing.extend(g.ids);
             continue;
         };

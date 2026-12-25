@@ -230,6 +230,131 @@ fn layers_that_cant_be_combined_leave_the_preview_with_a_note() {
     assert!(warnings(&r).is_empty() && pixels.width() == 30, "{r}");
 }
 
+/// The visible layers of a file share one allowance, checked before any of them is read: past it
+/// the preview is read, with a note that says why.
+#[test]
+fn layers_past_the_files_allowance_leave_the_preview() {
+    use super::pcraftread::image_within;
+    // Room for three layers over the two 256-pixel tiles of a 300 × 200 canvas, without the bytes
+    // that are read again for each layer.
+    let allowance = 3 * 512 * 256;
+    let read = |file: &[u8]| {
+        let img = image_within(file, allowance).unwrap();
+        (img.width, img.note.unwrap_or_default())
+    };
+    let left = |(width, note): (u32, String)| assert!(width == 30 && note.contains("too many to combine"), "{width}: {note}");
+    let red = || plain([255, 0, 0, 255], 1.0);
+    let hidden = |name: &str| layer(false, "Normal", 1.0, &raster(&rgba8([0; 4])), "").replace(r#""name":"L""#, &format!(r#""name":"{name}""#));
+
+    let two = Bundle::new(vec![red(), red(), hidden("L"), hidden("L")]).bytes();
+    assert_eq!(read(&two), (300, String::new()), "hidden layers don't count");
+    let three = Bundle::new(vec![red(), red(), red()]).bytes();
+    left(read(&three));
+    assert_eq!(super::pcraftread::image(&three).unwrap().width, 300, "the allowance of an opened file has room for it");
+
+    // A layer whose tile is missing is an error once the layers are read, and is not met before.
+    let missing = rgba8([0; 4]).replace(r#""tiles":[]"#, &format!(r#""tiles":[{{"tx":0,"ty":0,"hash":"{}"}}]"#, "0".repeat(64)));
+    let broken = Bundle::new(vec![layer(true, "Normal", 1.0, &raster(&missing), ""), red(), red()]).bytes();
+    assert!(super::pcraftread::image(&broken).is_err());
+    left(read(&broken));
+
+    // A layer mask counts as a layer does, also while it is off.
+    let mask = format!(r#"{{"surface":{},"enabled":false,"linked":true,"density":1.0,"feather":0.0}}"#, surface("U8", "Grayscale", false, "00"));
+    let masked = layer_with(true, "Normal", 1.0, &raster(&rgba8([0; 4])), &mask, NO_EFFECTS, "");
+    left(read(&Bundle::new(vec![red(), masked]).bytes()));
+
+    // So does what is read again for each layer: the manifest, hidden layers included, and the
+    // archive's list of files.
+    let long = Bundle::new(vec![red(), red(), hidden(&"n".repeat(70_000))]).bytes();
+    left(read(&long));
+    // A file named as the manifest is in another case isn't the one read.
+    let mut files = super::zip::entries(&long).unwrap();
+    files.insert(0, ("MANIFEST.JSON".into(), b"{}".to_vec()));
+    left(read(&super::zip::store(&files).unwrap()));
+    let mut files = super::zip::entries(&two).unwrap();
+    files.extend(["a", "b"].map(|n| (n.repeat(40_000), vec![])));
+    left(read(&super::zip::store(&files).unwrap()));
+
+    // And what the archive's files are larger packed than the archive says they are unpacked.
+    let mut files = super::zip::entries(&two).unwrap();
+    files.push(("pad".into(), vec![0; 80_000]));
+    let mut padded = super::zip::store(&files).unwrap();
+    assert_eq!(read(&padded).0, 300);
+    // The size of the last file, 24 bytes into its record: a 46-byte header and the name.
+    let at = padded.len() - 22 - (46 + "pad".len()) + 24;
+    padded[at..at + 4].fill(0);
+    left(read(&padded));
+}
+
+/// A bundle whose list of files may not be the one craft-doc reads leaves the preview.
+#[test]
+fn a_bundle_whose_files_cant_be_measured_is_not_combined() {
+    // The archive's comment is itself an end record, of the same files in a list of no bytes.
+    let mut commented = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    let n = commented.len();
+    let mut second = commented[n - 22..].to_vec();
+    second[12..16].fill(0);
+    commented[n - 2..].copy_from_slice(&22u16.to_le_bytes());
+    commented.extend_from_slice(&second);
+    let (r, _, pixels) = place(&commented);
+    let w = warnings(&r);
+    assert!(pixels.width() == 30 && w.len() == 1 && w[0].contains("sizes of the files"), "{w:?}");
+}
+
+/// A canceled read says it was canceled, wherever the image was asked for.
+#[test]
+fn a_canceled_read_stops_as_canceled() {
+    use crate::EngineError::Cancelled;
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let file = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    let token = CancelToken::new();
+    token.cancel();
+    assert!(super::pcraftread::image(&file).is_ok());
+    assert!(matches!(scope(&token, None, || super::pcraftread::image(&file)), Err(Cancelled)));
+    assert!(matches!(scope(&token, None, || crate::cmd::clipboard::read_image(&file)), Err(Cancelled)));
+}
+
+/// Relink, a data set, an effect's texture and Embed stopped while they read their file change
+/// nothing: the file is neither missing nor refused.
+#[test]
+fn a_canceled_read_of_a_linked_file_changes_nothing() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let dir = vectorcraft_testkit::TempDir::new("pcraft-cancel");
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (art, doc) = (at("art.pcraft"), at("poster.vectorcraft"));
+    // Larger than the preview a document saves of a linked image.
+    let file = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    std::fs::write(&art, &file).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+    let r = s.execute("file.place", &json!({"path": art, "link": true})).unwrap();
+    let id = r["ids"][0].clone();
+    s.execute("document.save", &json!({"path": doc})).unwrap();
+    // Opened without its file, the image shows that preview; Embed then reads the file.
+    std::fs::remove_file(&art).unwrap();
+    s.execute("document.open", &json!({"path": doc})).unwrap();
+    std::fs::write(&art, &file).unwrap();
+    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id]})).unwrap();
+    s.execute("dataset.new", &json!({"name": "A", "values": {"Photo": art}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    for (command, params) in [
+        ("links.relink", json!({"ids": [id], "path": art})),
+        ("dataset.select", json!({"name": "A"})),
+        ("effect.apply", json!({"effect": "distort.glass", "params": {"textureImage": {"path": art}}})),
+        ("links.embed", json!({"ids": [id]})),
+    ] {
+        let undo = s.doc().unwrap().history.undo.len();
+        let r = scope(&token, None, || s.execute(command, &params));
+        assert!(matches!(r, Err(crate::EngineError::Cancelled)), "{command}: {r:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{command}");
+    }
+    let r = s.execute("links.embed", &json!({"ids": [id]})).unwrap();
+    assert_eq!(r["embedded"], json!([id]), "{r}");
+}
+
 /// A linked preview keeps its size when it is read again: the resolution it was placed at is the
 /// one its stored PNG gives back, at least 1 ppi when the canvas is far larger than the preview.
 #[test]
