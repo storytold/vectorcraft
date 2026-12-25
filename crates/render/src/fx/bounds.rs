@@ -2517,9 +2517,7 @@ fn whole_clip_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) ->
     else {
         return None;
     };
-    let is_repeat = |c: &Node| matches!(c.kind, NodeKind::Repeat(_));
-    let laid_out_again = (*flip_rows || *flip_cols) && copy.children().into_iter().flatten().any(|c| node_holds(symbols, "repeat", c, is_repeat));
-    let (Some(own), Some(b), false) = (copy.visual_bounds_with(symbols), n.visual_bounds_with(symbols), laid_out_again) else {
+    let (Some(own), Some(b), false) = (copy.visual_bounds_with(symbols), n.visual_bounds_with(symbols), lays_repeats_out_again(symbols, n)) else {
         return placed(n);
     };
     let drawn = placed(&copy)?;
@@ -2727,6 +2725,15 @@ fn step_spikes_room(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 {
     strokes.into_iter().map(|s| vectorcraft_doc::StrokeLayer { width, miter_limit, ..s }.reach()).fold(0.0, f64::max) + effects
 }
 
+/// Does Grid Repeat `n` flip copies that hold a Repeat, which lays its own copies out again in each
+/// flipped one?
+fn lays_repeats_out_again(symbols: &SymbolBoxes, n: &Node) -> bool {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    let flips =
+        matches!(&n.kind, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { flip_rows, flip_cols, .. }, .. }) if *flip_rows || *flip_cols);
+    flips && n.children().into_iter().flatten().any(|c| node_holds(symbols, "repeat", c, |c| matches!(c.kind, NodeKind::Repeat(_))))
+}
+
 /// Is `n` a Grid Repeat, whose copies are moved and flipped without being turned or scaled?
 fn is_grid(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if matches!(r.kind, vectorcraft_doc::RepeatKind::Grid { .. }))
@@ -2765,13 +2772,17 @@ fn evaluated_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option
         let node = |grid| Node::new(n.id, NodeKind::Repeat(grid));
         let ways = |flips: bool, count: u32| if flips { count.min(2) } else { 1 };
         let grid_of_ways = grid(ways(*flip_rows, *rows), ways(*flip_cols, *cols));
-        // The box of a grid holds the first copy's box moved to each cell, and turned over there. A
-        // copy that is turned over can draw past its cell, as a grid in it still runs to the right.
+        // The box of a grid holds the first copy's box moved to each cell, and turned over there. When
+        // it turns over a copy that holds a repeat, which then lays its own copies out again, the box
+        // holds that copy's own box.
         let cells = grid_of_ways.transforms(Some(symbols.document()));
         let first = node(grid(1, 1)).visual_bounds_with(symbols);
-        let copies = expand_to_measure(symbols, &node(grid_of_ways))?;
+        let turned = node(grid_of_ways);
+        let laid_out_again = lays_repeats_out_again(symbols, &turned);
+        let copies = expand_to_measure(symbols, &turned)?;
         Some(copies.iter().zip(&cells).filter(|(c, _)| c.visible).fold([0.0; 4], |acc, (c, cell)| {
-            let sides = sides_past(shown(c), first.map(|b| cell.transform_rect_bbox(b)));
+            let own = if laid_out_again { c.visual_bounds_with(symbols) } else { first.map(|b| cell.transform_rect_bbox(b)) };
+            let sides = sides_past(shown(c), own);
             [0, 1, 2, 3].map(|i| f64::max(acc[i], sides[i]))
         }))
     })
@@ -5191,7 +5202,8 @@ mod tests {
     }
 
     /// A grid in a copy that Flip Columns turns over starts at that copy's right side and still runs
-    /// to the right, two tiles past the box of a copy of three tiles.
+    /// to the right, two tiles past the box of a copy of three tiles. The visual bounds hold those
+    /// tiles, so the reach past them does not count them again.
     #[test]
     fn a_grid_in_a_turned_over_copy_is_measured_where_it_draws() {
         let doc = Document::new(200.0, 200.0);
@@ -5203,10 +5215,13 @@ mod tests {
             row
         };
         let pitch = spiked_blend().geometric_bounds_with(&symbols).unwrap().width() + 10.0;
-        let reach = |flip: bool| steps_within(&symbols, &in_grid(row(row(spiked_blend(), 3, false), 2, flip)), MAX_MEASURED_ART).0;
-        let (plain, flipped) = (reach(false), reach(true));
-        assert!(plain < pitch, "{plain} without Flip Columns");
-        assert!(flipped > 1.5 * pitch, "{flipped} with Flip Columns, tiles {pitch} apart");
+        let measure = |flip: bool| {
+            let live = in_grid(row(row(spiked_blend(), 3, false), 2, flip));
+            (steps_within(&symbols, &live, MAX_MEASURED_ART).0, live.visual_bounds_with(&symbols).unwrap().width())
+        };
+        let ((plain, width), (flipped, flipped_width)) = (measure(false), measure(true));
+        assert!(plain < pitch && flipped < pitch, "{plain}, and {flipped} with Flip Columns, tiles {pitch} apart");
+        assert!(flipped_width > width + 1.5 * pitch, "{flipped_width} across with Flip Columns, {width} without");
     }
 
     /// With no objects left to measure with, the box of a blend that aligns to its path still holds

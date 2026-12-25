@@ -6,7 +6,7 @@ mod empty_instances;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft_geom::{Affine, Point, Rect};
 pub use empty_instances::EmptyInstances;
@@ -14,7 +14,7 @@ pub use empty_instances::EmptyInstances;
 use crate::image_quad::max_stretch;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
 use crate::symbol_nine_slice::transformed;
-use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
+use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
 
 /// The box a symbol instance is measured by when its symbol's art has no box
 /// ([`SymbolBoxes::art`]), and in [`Node::geometric_bounds`]: the 20 × 20 square around the origin
@@ -94,6 +94,10 @@ pub(crate) struct ArtBox {
     pub(crate) frame: Rect,
     /// Nested placements or rotated or reflected Repeat copies need outline measurement even for a translation.
     has_transformed_placements: bool,
+    /// The art, or the art of a symbol an instance in it shows, holds a Repeat.
+    holds_repeats: bool,
+    /// A Repeat or an instance in the art turns or flips a Repeat ([`SymbolBoxes::turns_repeats`]).
+    turns_repeats: bool,
     /// The art or a nested symbol rebuilds Repeat layout or live corners under scaling.
     rebuilds_when_scaled: bool,
     /// Lower bound for a positive uniform scale that preserves grid pitch. Infinity marks art
@@ -290,7 +294,76 @@ pub struct SymbolBoxes<'a> {
     /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
     /// it was made at and whether [`crate::placed_document::BrushOwners`] was alive.
     placed_resources: RefCell<Option<PlacedResources>>,
+    /// In boxes made by [`Self::pooled_boxes`], what they are for.
+    pooled: Option<Pooled>,
+    /// The art boxes shared by the boxes that [`Self::pooled_boxes`] makes from these, and from one
+    /// another, made with the first of them.
+    pool: OnceCell<Arc<Mutex<ArtPool>>>,
+    /// In boxes made by [`Self::pooled_boxes`], whether an art box they use was measured by boxes
+    /// that ran out of work.
+    art_ran_out: Cell<bool>,
+    /// The boxes [`Self::repeat_measured_apart`] keeps, by the addresses of the sources of the
+    /// Repeats.
+    apart_repeats: RefCell<HashMap<Vec<usize>, ApartRepeat>>,
 }
+
+/// What boxes that share an [`ArtPool`] are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pooled {
+    /// Measuring exactly within a small amount of work ([`SymbolBoxes::measured_apart`]).
+    Apart,
+    /// Laying out the copies of a Repeat ([`SymbolBoxes::own_layout_boxes`]).
+    Layout,
+}
+
+/// The art boxes that boxes made by [`SymbolBoxes::pooled_boxes`] share. Each one is measured by new
+/// boxes with all the work they start with, so it is the same whatever was measured before.
+#[derive(Default)]
+struct ArtPool {
+    /// The art boxes that boxes for [`Pooled::Apart`] measure, by symbol name.
+    apart: HashMap<String, PooledArt>,
+    /// Those that boxes for [`Pooled::Layout`] measure.
+    layout: HashMap<String, PooledArt>,
+    /// How deep symbols nest ([`SymbolBoxes::depth`]).
+    depths: HashMap<String, Option<usize>>,
+    /// The work of the measurements made apart and of measuring this art
+    /// ([`SymbolBoxes::bounds_work_used`]).
+    work: u64,
+}
+
+impl ArtPool {
+    fn art(&mut self, pooled: Pooled) -> &mut HashMap<String, PooledArt> {
+        match pooled {
+            Pooled::Apart => &mut self.apart,
+            Pooled::Layout => &mut self.layout,
+        }
+    }
+}
+
+/// An art box in an [`ArtPool`], and whether the work to measure it ran out.
+type PooledArt = (Option<ArtBox>, bool);
+
+/// The box of a Repeat measured apart, and whether the work ran out.
+type ApartBox = (Option<Rect>, bool);
+
+/// The boxes of Repeats with the same sources, measured apart.
+#[derive(Clone)]
+struct ApartRepeat {
+    /// The sources. While these point to them, they are not changed in place, and no other node takes
+    /// their addresses.
+    sources: Vec<Weak<Node>>,
+    boxes: Vec<(RepeatKind, ApartBox)>,
+}
+
+/// How many Repeats with the same sources [`SymbolBoxes::repeat_measured_apart`] keeps the boxes of.
+const KEPT_REPEATS: usize = 8;
+
+/// The most sets of sources whose Repeats [`KeptBoxes`] keep the boxes of.
+const KEPT_SOURCES: usize = 4096;
+
+/// The work [`SymbolBoxes::measured_apart`] gives each measurement, in the units of
+/// [`MAX_SYMBOL_NODES`].
+const MAX_APART_WORK: u64 = 1 << 16;
 
 type PlacedResources = ((u64, bool), Option<Arc<Document>>);
 
@@ -362,14 +435,16 @@ impl KeptKey {
     }
 }
 
-/// Art boxes, nesting depths, outlined layers and the name index measured by boxes made by
-/// [`Document::kept_symbol_boxes`], kept for the next ones made for the same symbols.
+/// Art boxes, nesting depths, outlined layers, the name index and the boxes of Repeats measured apart
+/// ([`SymbolBoxes::repeat_measured_apart`]) by boxes made by [`Document::kept_symbol_boxes`], kept for
+/// the next ones made for the same symbols.
 struct Kept {
     key: KeptKey,
     names: Option<Arc<SymbolNames>>,
     measured: HashMap<String, Option<ArtBox>>,
     depths: HashMap<String, Option<usize>>,
     outlined_layers: HashMap<String, bool>,
+    apart_repeats: HashMap<Vec<usize>, ApartRepeat>,
 }
 
 /// How many sets of symbols [`Document::kept_symbol_boxes`] keeps measurements for on each thread:
@@ -414,7 +489,8 @@ impl Drop for KeptBoxes<'_> {
     /// Keeps the measurements, adding them to those kept for the same symbols by other boxes alive
     /// at the same time. Art boxes of symbols whose art holds instances of symbols with 9-slice
     /// guides are left out: measuring them places art within a budget the boxes share
-    /// ([`SymbolBoxes::sliced_visual`]). So are art boxes estimated after the measuring work ran out.
+    /// ([`SymbolBoxes::sliced_visual`]). So are art boxes estimated after the measuring work ran out,
+    /// and the boxes of Repeats whose sources are gone.
     fn drop(&mut self) {
         let Some(key) = self.key.take() else { return };
         let b = &self.boxes;
@@ -433,7 +509,8 @@ impl Drop for KeptBoxes<'_> {
             }
         }
         measured.retain(|_, a| a.is_none_or(|a| !a.sliced && !a.estimated));
-        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers };
+        let apart_repeats = b.apart_repeats.take();
+        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers, apart_repeats };
         // Nothing is kept while the thread ends or the list is in use.
         let _ = KEPT.try_with(|k| {
             if let Ok(mut k) = k.try_borrow_mut() {
@@ -449,6 +526,13 @@ impl Drop for KeptBoxes<'_> {
                     for (name, o) in other.outlined_layers {
                         kept.outlined_layers.entry(name).or_insert(o);
                     }
+                    for (sources, r) in other.apart_repeats {
+                        kept.apart_repeats.entry(sources).or_insert(r);
+                    }
+                }
+                kept.apart_repeats.retain(|_, r| r.sources.iter().all(|n| n.strong_count() > 0));
+                if kept.apart_repeats.len() > KEPT_SOURCES {
+                    kept.apart_repeats.clear();
                 }
                 k.insert(0, kept);
                 k.truncate(KEPT_SETS);
@@ -501,6 +585,10 @@ impl Document {
             reads: Cell::default(),
             inline_drawn: RefCell::default(),
             placed_resources: RefCell::default(),
+            pooled: None,
+            pool: OnceCell::new(),
+            art_ran_out: Cell::new(false),
+            apart_repeats: RefCell::default(),
         }
     }
 
@@ -537,6 +625,7 @@ impl Document {
                         measured: e.measured.clone(),
                         depths: e.depths.clone(),
                         outlined_layers: e.outlined_layers.clone(),
+                        apart_repeats: e.apart_repeats.clone(),
                     })
                 } else {
                     Some(k.remove(i))
@@ -553,6 +642,7 @@ impl Document {
                 *boxes.measured.get_mut() = e.measured;
                 *boxes.depths.get_mut() = e.depths;
                 *boxes.outlined_layers.get_mut() = e.outlined_layers;
+                *boxes.apart_repeats.get_mut() = e.apart_repeats;
                 e.key
             }
             None => KeptKey::of(self, inputs),
@@ -651,6 +741,119 @@ impl<'a> SymbolBoxes<'a> {
         let doc: &'a Document = self.doc;
         let names = self.names.get_or_init(|| Arc::new(doc.symbol_names()));
         doc.symbol_boxes().with_names(names)
+    }
+
+    /// [`Self::unmeasured`], without making the symbol index when these boxes have not made it.
+    pub(crate) fn unmeasured_without_index(&self) -> SymbolBoxes<'a> {
+        let boxes = self.document().symbol_boxes();
+        match self.names.get() {
+            Some(names) => boxes.with_names(names),
+            None => boxes,
+        }
+    }
+
+    /// Runs `measure` with new boxes that measure exactly ([`Self::with_exact_geometry`]) within a
+    /// small amount of work ([`MAX_APART_WORK`]), and says whether they ran out of it. Every
+    /// measurement starts with the same amount and takes nothing from the work of these boxes, so its
+    /// result does not depend on what was measured before. The measurements share the art boxes of
+    /// symbols ([`ArtPool`]). `None`, without running `measure`, for boxes that measure exactly
+    /// themselves and for those made by [`Self::pooled_boxes`], so that measurements do not start
+    /// others at each level of nested symbols.
+    pub(crate) fn measured_apart<R>(&self, measure: impl FnOnce(&SymbolBoxes<'a>) -> R) -> Option<(R, bool)> {
+        if self.pooled.is_some() || self.measures_exact_geometry() {
+            return None;
+        }
+        let boxes = self.pooled_boxes(Pooled::Apart);
+        let r = measure(&boxes);
+        self.note(boxes.reads.get().min(Reads::Symbols));
+        let work = boxes.placed_work(MAX_APART_WORK);
+        self.with_pool(|pool| pool.work = pool.work.saturating_add(work));
+        Some((r, boxes.ran_out()))
+    }
+
+    /// Whether these boxes ran out of work, or use an art box measured by boxes that did.
+    fn ran_out(&self) -> bool {
+        self.geometric_work_limit_hit() || self.art_ran_out.get()
+    }
+
+    /// New boxes for `pooled`, which share art boxes with these and with the others made from them.
+    fn pooled_boxes(&self, pooled: Pooled) -> SymbolBoxes<'a> {
+        // Layouts seldom read symbols, so they make the index when they do.
+        let mut boxes = if pooled == Pooled::Layout && self.pooled.is_none() { self.unmeasured_without_index() } else { self.unmeasured() };
+        boxes.pooled = Some(pooled);
+        boxes.pool = OnceCell::from(Arc::clone(self.pool.get_or_init(Arc::default)));
+        if pooled == Pooled::Apart {
+            boxes.exact_geometry = true;
+            boxes.geometric_work = Cell::new(Some(MAX_APART_WORK));
+            boxes.sliced_most = MAX_APART_WORK;
+            boxes.reach_left = Cell::new(MAX_APART_WORK);
+        }
+        boxes
+    }
+
+    /// Runs `f` on the art boxes these boxes share. `f` measures nothing.
+    fn with_pool<R>(&self, f: impl FnOnce(&mut ArtPool) -> R) -> R {
+        f(&mut self.pool.get_or_init(Arc::default).lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The objects these boxes, which started with `work`, have placed.
+    fn placed_work(&self, work: u64) -> u64 {
+        work.saturating_sub(self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get())
+    }
+
+    /// [`Self::measured_art`] for boxes made by [`Self::pooled_boxes`] for `pooled`, once for all the
+    /// boxes that share it. New boxes measure it, with nothing of the work these have left.
+    fn pooled_art(&self, pooled: Pooled, name: &str) -> Option<ArtBox> {
+        let known = self.with_pool(|pool| pool.art(pooled).get(name).copied());
+        let (b, ran_out) = known.unwrap_or_else(|| {
+            let boxes = self.pooled_boxes(pooled);
+            let limit = boxes.geometric_work.get().unwrap_or(0);
+            let art = (boxes.measured_art(name), boxes.ran_out());
+            let read = self.depth(name).and(self.symbol_art(name)).map_or(0, |art| placement_work(art, false, true, true));
+            let work = boxes.placed_work(limit).saturating_add(read);
+            self.with_pool(|pool| {
+                pool.work = pool.work.saturating_add(work);
+                pool.art(pooled).insert(name.to_string(), art);
+            });
+            art
+        });
+        self.art_ran_out.set(self.art_ran_out.get() || ran_out);
+        b
+    }
+
+    /// The box that `measure` gives for Repeat `r` with [`Self::measured_apart`], and whether the
+    /// work ran out. These boxes keep it, so measuring `r` again takes no work, and [`KeptBoxes`] keep
+    /// it for the next ones.
+    pub(crate) fn repeat_measured_apart(&self, r: &RepeatSpec, measure: impl FnOnce(&SymbolBoxes<'a>) -> Option<Rect>) -> Option<ApartBox> {
+        let key: Vec<usize> = r.source.iter().map(|n| Arc::as_ptr(n) as usize).collect();
+        let kept = self.apart_repeats.borrow().get(&key).and_then(|same| Some(same.boxes.iter().find(|(kind, _)| *kind == r.kind)?.1));
+        if let Some(kept) = kept {
+            self.note(Reads::Symbols);
+            return Some(kept);
+        }
+        let measured = self.measured_apart(measure)?;
+        let mut repeats = self.apart_repeats.borrow_mut();
+        let same = repeats.entry(key).or_insert_with(|| ApartRepeat { sources: r.source.iter().map(Arc::downgrade).collect(), boxes: vec![] });
+        if same.boxes.len() < KEPT_REPEATS {
+            same.boxes.push((r.kind.clone(), measured));
+        }
+        Some(measured)
+    }
+
+    /// Boxes that lay out the copies of a Repeat measured with these boxes. They give the geometric
+    /// boxes that those [`crate::pattern::RepeatSpec::expand`] uses do. They share the art boxes of
+    /// symbols ([`ArtPool`]), so the copies of nested Repeats do not measure the art again.
+    pub(crate) fn own_layout_boxes(&self) -> SymbolBoxes<'a> {
+        self.pooled_boxes(Pooled::Layout)
+    }
+
+    /// [`Self::own_layout_boxes`] for boxes made by [`Self::pooled_boxes`], and otherwise
+    /// [`Document::kept_symbol_boxes`].
+    pub(crate) fn layout_boxes(&self) -> KeptBoxes<'a> {
+        match self.pooled {
+            Some(_) => KeptBoxes { boxes: self.own_layout_boxes(), key: None, also: None },
+            None => self.document().kept_symbol_boxes(),
+        }
     }
 
     /// Makes these boxes find symbols by `names` ([`Document::symbol_names`]), made from the
@@ -762,10 +965,10 @@ impl<'a> SymbolBoxes<'a> {
     pub(crate) fn art(&self, name: &str) -> Option<ArtBox> {
         let cached = self.measured.borrow().get(name).copied();
         let b = cached.unwrap_or_else(|| {
-            #[cfg(any(test, feature = "symbol-read-count"))]
-            ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
-            let b =
-                self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();
+            let b = match self.pooled {
+                Some(pooled) => self.pooled_art(pooled, name),
+                None => self.measured_art(name),
+            };
             self.measured.borrow_mut().insert(name.to_string(), b);
             b
         });
@@ -778,6 +981,13 @@ impl<'a> SymbolBoxes<'a> {
             seen.insert(name.to_string());
         }
         b
+    }
+
+    /// Measures the art box that [`Self::art`] keeps.
+    fn measured_art(&self, name: &str) -> Option<ArtBox> {
+        #[cfg(any(test, feature = "symbol-read-count"))]
+        ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
+        self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten()
     }
 
     /// How far the strokes in the inline graphics of type `t` can paint past the room the layout
@@ -1394,10 +1604,12 @@ impl<'a> SymbolBoxes<'a> {
     /// How much measuring work these boxes have done: the objects of placed symbol art, with all the
     /// work they allow once that limit was hit, the objects placed through 9-slice guides, the
     /// objects read to find how deep symbols nest, and once for each symbol whose art they measured,
-    /// the objects, path points and Repeat copies of its art. The art of a symbol that holds an
-    /// instance of itself or nests too deep ([`Self::depth`]) is read, and not measured.
+    /// the objects, path points and Repeat copies of its art. The work of measuring Repeats that turn
+    /// other Repeats, which has limits of its own ([`Self::measured_apart`]), and the art that the
+    /// layouts of copies measure ([`Self::own_layout_boxes`]) count too. The art of a symbol that holds
+    /// an instance of itself or nests too deep ([`Self::depth`]) is read, and not measured.
     pub fn bounds_work_used(&self) -> u64 {
-        let placed = (MAX_SYMBOL_NODES - self.geometric_work.get().unwrap_or(0)).saturating_add(self.sliced_placed.get());
+        let placed = self.placed_work(MAX_SYMBOL_NODES);
         let measured = self.measured.borrow();
         measured
             .keys()
@@ -1405,6 +1617,7 @@ impl<'a> SymbolBoxes<'a> {
             .filter_map(|name| self.symbol_art(name))
             .fold(placed, |sum, art| sum.saturating_add(placement_work(art, false, true, true)))
             .saturating_add(self.depth_objects.get())
+            .saturating_add(self.pool.get().map_or(0, |_| self.with_pool(|pool| pool.work)))
     }
 
     /// Reserve work for a Repeat layout measured in box axes and for each distinct copy shape.
@@ -1450,6 +1663,20 @@ impl<'a> SymbolBoxes<'a> {
                     && (art.needs_transformed_geometry([a, b, c, d]) || art.needs_transformed_geometry([a * scale, b * scale, c * scale, d * scale]))
             },
         )
+    }
+
+    /// Whether a Repeat or a symbol instance in `node` can turn or flip a Repeat it draws, at any
+    /// depth and in the art of symbols too: the turned Repeat lays its copies out again, past the
+    /// turned box of the ones it holds. With `turned`, `node` itself is drawn turned or flipped, and
+    /// any Repeat in it counts.
+    pub(crate) fn turns_repeats(&self, node: &Node, turned: bool) -> bool {
+        match &node.kind {
+            NodeKind::Repeat(r) => turned || r.turns_nested_repeats(self),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                self.art(symbol).is_some_and(|art| art.turns_repeats || art.holds_repeats && (turned || turns_or_stretches(*xf)))
+            }
+            _ => node.children().into_iter().flatten().any(|c| self.turns_repeats(c, turned)),
+        }
     }
 
     /// Whether placing this subtree by `xf` can lay out the copies of a Repeat, in symbols included,
@@ -1836,11 +2063,22 @@ impl<'a> SymbolBoxes<'a> {
         if let Some(d) = self.depths.borrow().get(name) {
             return *d;
         }
+        if self.pooled.is_some()
+            && let Some(d) = self.with_pool(|pool| pool.depths.get(name).copied())
+        {
+            return d;
+        }
+        let read = self.depth_objects.get();
         let mut learned = HashMap::new();
         let d = self.find_depth(name, &mut learned);
-        let mut depths = self.depths.borrow_mut();
-        depths.extend(learned);
-        depths.insert(name.to_string(), d);
+        learned.insert(name.to_string(), d);
+        if self.pooled.is_some() {
+            self.with_pool(|pool| {
+                pool.depths.extend(learned.iter().map(|(name, d)| (name.clone(), *d)));
+                pool.work = pool.work.saturating_add(self.depth_objects.get().saturating_sub(read));
+            });
+        }
+        self.depths.borrow_mut().extend(learned);
         d
     }
 
@@ -2471,6 +2709,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
     let mut sliced = false;
     let mut estimated = false;
     let mut has_transformed_placements = false;
+    let mut holds_repeats = false;
     let mut rebuilds_when_scaled = false;
     let mut uniform_minimum: f64 = 0.0;
     let mut legacy_corners = false;
@@ -2481,6 +2720,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
             uniform_minimum = uniform_minimum.max(minimum_uniform_scale(n));
         }
         if let NodeKind::Repeat(repeat) = &n.kind {
+            holds_repeats = true;
             // A reflected copy can rebuild live source geometry in its new frame.
             has_transformed_placements |= match repeat.kind {
                 RepeatKind::Grid { flip_rows, flip_cols, rows, cols, .. } => {
@@ -2511,6 +2751,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
                 let [a, b, c, d, ..] = xf.as_coeffs();
                 let linear = [a, b, c, d];
                 has_transformed_placements |= !keeps_axes(linear) || nested.needs_transformed_geometry(linear);
+                holds_repeats |= nested.holds_repeats;
                 rebuilds_when_scaled |= nested.rebuilds_when_scaled;
                 uniform_minimum = uniform_minimum.max(nested.minimum_uniform_scale / positive_uniform_scale(linear).unwrap_or(1.0));
                 legacy_corners |= nested.has_legacy_corners;
@@ -2532,6 +2773,8 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
         geometric,
         frame,
         has_transformed_placements,
+        holds_repeats,
+        turns_repeats: holds_repeats && symbols.turns_repeats(art, false),
         rebuilds_when_scaled,
         minimum_uniform_scale: uniform_minimum,
         has_legacy_corners: legacy_corners,
@@ -3572,6 +3815,52 @@ mod tests {
         assert!(used >= 20 * 5, "{used}");
         assert!(b.geometric_bounds_with(&s).is_some());
         assert_eq!(s.bounds_work_used(), used);
+    }
+
+    /// An unclipped Repeater whose cells draw one of two instances of the symbol named `name`, each
+    /// centered by the box its layout measures.
+    fn cells_of(d: &mut Document, name: &str) -> Node {
+        let sources = [0.0, 3.0].map(|x| Arc::new(instance(d, name, Affine::translate((x, 0.0))))).to_vec();
+        let boundary = Arc::new(rect(d, Rect::new(0.0, 0.0, 40.0, 40.0), 0.0));
+        let mut spec = RepeatSpec::repeater(sources, boundary);
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
+        grid.clipped = false;
+        grid.source_selection = crate::repeater_sources::SourceSelection::Cycle;
+        Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+    }
+
+    /// A layout measures the art of each symbol once for all the copies of the Repeats round it.
+    #[test]
+    fn turned_copies_of_a_repeater_measure_the_art_in_it_once_to_lay_it_out() {
+        let mut d = Document::new(200.0, 200.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Square", vec![square]);
+        let cells = Arc::new(cells_of(&mut d, "Square"));
+        let turned = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![cells], 30, Some(100.0))));
+        let s = d.symbol_boxes().with_exact_geometry();
+        let measured = art_boxes_measured(|| assert!(turned.geometric_bounds_with(&s).is_some()));
+        assert!((1..10).contains(&measured), "{measured} times for 30 copies");
+    }
+
+    /// Each symbol in ten levels of Repeaters is measured a few times, not again for each way down to
+    /// it.
+    #[test]
+    fn nested_symbols_of_repeaters_are_measured_apart_a_limited_number_of_times() {
+        let mut d = Document::new(200.0, 200.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Level 0", vec![square]);
+        for i in 1..=10 {
+            let cells = cells_of(&mut d, &format!("Level {}", i - 1));
+            symbol(&mut d, &format!("Level {i}"), vec![cells]);
+        }
+        let top = Arc::new(instance(&mut d, "Level 10", Affine::IDENTITY));
+        let turned = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![top], 3, Some(100.0))));
+        let s = d.symbol_boxes();
+        let apart = || assert!(s.measured_apart(|apart| turned.geometric_bounds_with(apart).is_some()).unwrap().0);
+        let measured = art_boxes_measured(apart);
+        assert!(measured > 0 && measured <= 4 * d.symbols.len(), "{measured} art boxes");
+        assert!(s.bounds_work_used() > 0);
+        assert_eq!(art_boxes_measured(apart), 0, "the next measurement takes the art boxes of the first");
     }
 
     /// Art that is read and never measured counts its objects, and not the copies of its Repeats.
@@ -5046,8 +5335,24 @@ mod tests {
         let mut n = instance(&mut d, "Masked", Affine::IDENTITY);
         n.extras_mut().symbol_overrides =
             vec![crate::SymbolOverride { path: vec![1, 0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
-        symbol(&mut d, "Holder", vec![n]);
+        symbol(&mut d, "Holder", vec![n.clone()]);
         let holder = instance(&mut d, "Holder", Affine::IDENTITY);
+        // Boxes that measure apart measure art with work of its own, whatever is left to them and
+        // whatever they estimated before.
+        let measured = d.symbol_boxes().measured_apart(|apart| {
+            apart.geometric_work.set(None);
+            let estimate = n.geometric_bounds_with(apart).unwrap();
+            (estimate, apart.art("Holder").unwrap().geometric)
+        });
+        let ((estimate, b), _) = measured.unwrap();
+        assert!(estimate.x1 > 120.0, "an estimate takes in more art than the override shows: {estimate:?}");
+        assert!(near(b, Rect::new(0.0, 0.0, 110.0, 10.0)), "{b:?}");
+        // A measurement that uses an art box whose own work ran out says so.
+        let s = d.symbol_boxes();
+        let ran_out = || s.measured_apart(|apart| apart.art("Holder")).unwrap().1;
+        assert!(!ran_out());
+        s.with_pool(|pool| pool.art(Pooled::Apart).values_mut().for_each(|(_, out)| *out = true));
+        assert!(ran_out());
         KEPT.with_borrow_mut(Vec::clear);
         {
             let kept = d.kept_symbol_boxes();

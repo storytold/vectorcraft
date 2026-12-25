@@ -1268,6 +1268,38 @@ fn raster_effects_in_blends_repeats_and_envelopes_measure_as_they_are_painted() 
     }
 }
 
+/// A grid lays its tiles out to the right from the one it places, in each copy that another repeat
+/// turns or flips too, where they lie past the turned box of the whole grid.
+#[test]
+fn quick_bounds_hold_the_grids_that_a_repeat_turns() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    for (what, in_symbol) in [("grid", false), ("mirror", false), ("radial", false), ("grid", true), ("mirror", true), ("radial", true)] {
+        let mut d = doc();
+        // Three 20 pt tiles at 100..160 across.
+        let tile = Arc::new(square(&mut d, 100.0, 100.0, 20.0));
+        let row = |source: Arc<Node>, columns: u32, flip: bool| {
+            let mut spec = RepeatSpec::grid(vec![source], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut spec.kind else { panic!("a grid") };
+            (*rows, *cols, *flip_cols) = (1, columns, flip);
+            NodeKind::Repeat(spec)
+        };
+        let inner = Node::new(d.alloc_id(), row(tile, 3, false));
+        let inner = Arc::new(if in_symbol { instance(&mut d, inner, Affine::IDENTITY) } else { inner });
+        let kind = match what {
+            "grid" => row(inner, 2, true),
+            "mirror" => NodeKind::Repeat(RepeatSpec::mirror(vec![inner], 90.0, 40.0)),
+            _ => NodeKind::Repeat(RepeatSpec::radial(vec![inner], 3, Some(60.0))),
+        };
+        let n = Node::new(d.alloc_id(), kind);
+        let id = insert(&mut d, n);
+        let pixels = painted(&d).unwrap();
+        for symbols in [d.symbol_boxes(), d.symbol_boxes().quick()] {
+            let measured = d.node(id).unwrap().visual_bounds_with(&symbols).unwrap();
+            assert!(near(measured, pixels, 1.0), "{what}, in a symbol {in_symbol}: measured {measured:?}, painted {pixels:?}");
+        }
+    }
+}
+
 /// An image on white around a blend, a grid or a symbol instance has the room of a shadow around the
 /// placed Rasterize image of a square in it. The image is 60 pt to the left of the square and its
 /// shadow is 40 pt to the right, which gives the image on white 100 pt of room on every side.
