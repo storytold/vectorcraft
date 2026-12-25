@@ -32,6 +32,37 @@ installed. A version that stops installing a shortcut has to delete it in the sa
 An update removes the old version and installs the new one in one transaction. If the update fails,
 Windows Installer puts the old version and its shortcuts back.
 
+## File types
+
+The package registers VectorCraft for its own file types, under `HKCU` in an installation for one
+account and under `HKLM` in one for everyone:
+
+| Key under `Software` | Use |
+|---|---|
+| `Classes\VectorCraft.Document` (`.vectorcraft`, `.drawcraft`), `Classes\VectorCraft.Template` (`.vctemplate`) | The name of the file type, its icon and its open command. |
+| `Classes\<extension>`, default value | The program that a double-click opens while the user has not chosen another one. |
+| `Classes\<extension>\OpenWithProgids` | VectorCraft in the Open with menu of the extension. |
+| `Classes\Applications\vectorcraft.exe` | The name, icon and open command of the program itself under Open with. It has no `SupportedTypes` key, which would take VectorCraft out of the Open with window for the formats that the key does not list. |
+| `RegisteredApplications` and `Classes\Applications\vectorcraft.exe\Capabilities` | VectorCraft on the Default apps page of Windows Settings. |
+
+It does not register `.ai` or any other format that VectorCraft opens but does not own.
+
+An uninstall removes these values, except the default value of each extension. Another program may
+have replaced that value, and Windows Installer does not compare a value before it removes it.
+Windows ignores the value when the type that it names is no longer registered.
+
+An installation for one account replaces what an older copy left in
+`HKCU\Software\Classes\Applications\vectorcraft.exe` and in the default value of each extension. An
+installation for everyone writes `HKLM` only, and a value for the same key in `HKCU` has priority over
+it. Neither changes the record of the default app that a user chose in Windows, nor a type that Windows
+made itself for a program picked by hand, such as `vectorcraft_auto_file`. If a file still opens an old
+copy, choose VectorCraft again with Open with > Choose another app.
+
+Every copy whose program is named `vectorcraft.exe`, a portable or nightly one included, shares the
+entry `Applications\vectorcraft.exe`. If a user chose such a copy by hand for a format, an installation
+for the same account makes that choice open the installed copy, and an uninstall removes the entry. The
+user then has to choose the other copy again.
+
 ## Repeatable metadata tests
 
 On Windows with WiX 5.0.2 and its matching UI/Util extensions:
@@ -46,7 +77,9 @@ uses the actual package source and compiled database. A safe Windows Installer s
 upgrade identity and the registration and shortcut inventory recorded in `install-policy.json`.
 It fails on a shortcut that is advertised or names an MSI icon, on an update that does not remove the
 old version first and inside its transaction, and on an update that deletes the old version's
-shortcuts.
+shortcuts. It also fails on a file command without quotes, on a file type that is not in the
+`fileTypes` list of `install-policy.json`, on a `SupportedTypes` key, on a package that deletes the key
+of an extension, and on an uninstall that removes the default value of an extension.
 The release packaging script runs the compiled checker before signing. Packaging CI runs the
 small fixture builds without compiling the Rust application.
 

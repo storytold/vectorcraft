@@ -360,6 +360,32 @@ try {
     $found = @($registry | Where-Object { $_[0] -eq $entry[0] -and $_[1] -eq $entry[1] -and $_[2] -eq $entry[2] -and $_[3] -eq $entry[3] })
     if ($found.Count -ne 1) { throw "Lost or changed registration: $($entry[1]) / $($entry[2])" }
   }
+  # Explorer replaces %1 with the path of the opened file. Without quotes, Windows splits a path with a space.
+  foreach ($row in @($registry | Where-Object { $_[1] -match '\\shell\\[^\\]+\\command$' })) {
+    if ($row[2] -or $row[3] -notmatch '^"\[#[^\]]+\]" "%1"$') { throw "The command in $($row[1]) must name an installed program and the file, each in quotes: $($row[3])" }
+  }
+  # The package registers the app for its own file types only. FileAssociations names an extension in the value name.
+  # SupportedTypes takes the app out of the Open with window for every format it does not list.
+  foreach ($row in $registry) {
+    if ($row[1] -match '\\SupportedTypes$') { throw "The package must not limit the formats the app is offered for: $($row[1])" }
+    $type = if ($row[1] -match '^Software\\Classes\\(\.[^\\]+)') { $Matches[1] } elseif ($row[1] -match '\\FileAssociations$') { $row[2] }
+    if ($type -and $type -notin $policy.fileTypes) { throw "The package registers the file type '$type', which install-policy.json does not list." }
+    # With no value, "-" and "*" are not names: they delete the whole key in an uninstall.
+    if ($type -and -not $row[3] -and $row[2] -in '-', '*') { throw "An uninstall must not delete the whole key $($row[1])." }
+  }
+  if (@(Read-Rows $database 'SELECT `Name` FROM `_Tables` WHERE `Name` = ''RemoveRegistry''' 1).Count) {
+    foreach ($row in @(Read-Rows $database 'SELECT `Key`, `Name` FROM `RemoveRegistry`' 2)) {
+      if ($row[1] -eq '-' -and $row[0] -match '^Software\\Classes\\\.[^\\]+$') { throw "The package must not delete the shared key $($row[0])." }
+    }
+  }
+  # Another program can replace the default value of an extension, and an uninstall removes a value without comparing it.
+  # The three values therefore stay (msidbComponentAttributesPermanent, 16), and nothing else does.
+  $attributes = @{}
+  foreach ($row in (Read-Rows $database 'SELECT `Component`, `Attributes` FROM `Component`' 2)) { $attributes[$row[0]] = [int]$row[1] }
+  foreach ($row in @(Read-Rows $database 'SELECT `Key`, `Name`, `Component_` FROM `Registry`' 3)) {
+    $default = $row[0] -match '^Software\\Classes\\\.[^\\]+$' -and -not $row[1]
+    if ((($attributes[$row[2]] -band 16) -ne 0) -ne $default) { throw "An uninstall must keep the default value of an extension and remove every other value: $($row[0]) / $($row[1])" }
+  }
   $installDir = @($registry | Where-Object { $_[0] -eq '-1' -and $_[1] -eq "Software\$($policy.name)" -and $_[2] -eq 'InstallDir' -and $_[3] -eq '[INSTALLFOLDER]' })
   if ($installDir.Count -ne 1) { throw 'A context-sensitive installation-folder record is required.' }
   # A taskbar pin is a copy of its shortcut that an update does not refresh. Every update changes the ProductCode, so
