@@ -339,8 +339,8 @@ pub(crate) fn off_reason(app: &VectorcraftApp, id: &str) -> Option<&'static str>
     }
 }
 
-/// `window.applicationFrame {on?}` and `window.applicationBar {on?}`: returns whether the frame or the
-/// bar is on. Without `on` they toggle.
+/// `window.applicationFrame {on?}` and `window.applicationBar {on?}`: returns the saved setting, which a
+/// full-screen mode does not follow. Without `on` they toggle.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<Value, String> {
     let on = opt_bool(p, "on")?;
     let shown = if id == FRAME { &mut app.ui.application_frame } else { &mut app.ui.application_bar };
@@ -418,9 +418,12 @@ pub(crate) fn paint_around(app: &VectorcraftApp, ui: &egui::Ui, body: Rect, at: 
     ui.painter().set(at, Shape::Vec(parts.collect()));
 }
 
-/// Fills the window's body `ui` and takes the pointer in all of it, for a pass that draws no docks
-/// ([`crate::caught`]).
+/// Fills the window's body `ui` and takes the pointer in all of it, for a pass that draws neither docks nor
+/// document windows ([`crate::caught`]), so no document has an OS window after it.
 pub(crate) fn fill_window(app: &mut VectorcraftApp, ui: &egui::Ui) {
+    for window in &mut app.ui.floating {
+        window.title.clear();
+    }
     if let Some(at) = reserve_around(app, ui) {
         paint_around(app, ui, ui.max_rect(), at);
     }

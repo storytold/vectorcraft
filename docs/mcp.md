@@ -18045,8 +18045,9 @@ a document window let go of under the bars comes out from under them, and Window
 window.
 While the frame is off, `window.arrange.tile` and `window.arrange.consolidateAllWindows` fail.
 `window.applicationBar {on}` (Window › Application Bar) shows or hides the bar at the top while the frame is off, and
-fails while it is on. Each returns whether its item is on, and both are saved with the preferences. On other platforms,
-and when the app draws its window with OpenGL, both fail and the Window menu does not list them.
+fails while it is on. A full screen mode does not use this setting until the mode ends. Each command returns its saved
+setting, and both are saved with the preferences. On other platforms, and when the app draws its window with OpenGL,
+both fail and the Window menu does not list them.
 `window.documentBar {}` (desktop app, Window › Document Bar) shows or hides the Document Bar, a bar of artboard and zoom
 controls in larger targets at the bottom of the window, and returns the new setting. Each workspace keeps its own: until
 the command sets it, the bar is on in Touch and in the workspaces saved from it, and off in the others. The bar is

@@ -251,6 +251,7 @@ fn home_keeps_the_keys_when_the_documents_get_their_windows() {
     // A stopped window draws no document windows: they close, and open again with Try Again.
     window.app.stop_window("the window failed");
     let out = window.settle();
+    assert_eq!(window.app.document_windows(), vec![], "the stopped window drew no document's window");
     opened.borrow_mut().clear();
     window.click(center_of(&out, "Try Again"));
     stays_open(&mut window, "after Try Again");
