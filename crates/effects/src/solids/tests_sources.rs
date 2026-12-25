@@ -424,6 +424,25 @@ fn copies_stay_one_solid_when_the_gradient_is_not_drawn() {
     }
 }
 
+/// A subpath without anchors before the outline does not change what a Tweak after a Transform with
+/// copies, which numbers the subpaths, does to the copies.
+#[test]
+fn an_empty_subpath_leaves_the_tweaked_copies_as_they_are() {
+    let n = with(filled_square(red_to_blue()), "distort.transform", json!({"moveH": 150.0, "copies": 1}));
+    let shapes_of = |n: &Node, path: &PathData| -> Vec<PathData> {
+        let shapes = solid_shapes(n, (path.clone(), FillRule::NonZero), solid_paints(n), &n.appearance.effects, (EXTRUDE, &json!({})));
+        shapes.into_iter().map(|s| s.path).collect()
+    };
+    let (path, _) = profile(&n).unwrap();
+    let mut with_empty = path.clone();
+    with_empty.subpaths.insert(0, craft_geom::SubPath::default());
+    let still = shapes_of(&n, &path);
+    let tweaked = with(n, "distort.tweak", json!({"h": 10.0, "v": 10.0}));
+    let want = shapes_of(&tweaked, &path);
+    assert!(want.len() == 2 && want != still, "the Tweak moves the anchors of both copies");
+    assert_eq!(shapes_of(&tweaked, &with_empty), want);
+}
+
 /// The canvas draws the gradient of a turned square where the export places it.
 #[test]
 fn the_canvas_places_a_carried_gradient_where_the_export_does() {
