@@ -2388,8 +2388,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                             };
                             trimmable(c) || c.type_path_shape().as_ref().is_some_and(|frame| reshapes(frame) || trimmable(frame))
                         };
-                        reshapes(c)
-                            || (trim && (self.live_strokes_can_trim(c) || container_stroke_can_trim(c) || trims_leaf()))
+                        reshapes(c) || (trim && (self.live_strokes_can_trim(c) || container_stroke_can_trim(c) || trims_leaf()))
                     }
                 };
         });
