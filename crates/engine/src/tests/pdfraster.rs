@@ -527,6 +527,39 @@ fn a_symbol_drawn_in_another_place_keeps_its_own_art() {
     }
 }
 
+/// A variant, a symbol with a nested instance replaced for one instance, gets a copy at the instance's
+/// size too. The symbol it is made from and the one it replaces are not drawn then, and go, and stay
+/// when type shows the variant inline.
+#[test]
+fn a_scaled_variant_leaves_out_the_symbols_it_is_made_from() {
+    use vectorcraft_doc::{InlineArt, SymbolSwap, SymbolVariant, TextRun};
+
+    for inline in [false, true] {
+        let mut d = marked(shadow());
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+        d.symbols.push(Symbol { dynamic: false, name: "Moon".into(), art: Arc::new(with(square, shadow())) });
+        for (card, nested) in [("Card", "Mark"), ("Card [0: Moon]", "Moon")] {
+            let nested = instance(&mut d, nested, Affine::IDENTITY);
+            let art = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+            d.symbols.push(Symbol { dynamic: true, name: card.into(), art: Arc::new(art) });
+        }
+        let swaps = vec![SymbolSwap { path: vec![0], symbol: "Moon".into(), scale: [1.0, 1.0] }];
+        d.set_symbol_variant("Card [0: Moon]", Some(&SymbolVariant { of: "Card".into(), swaps }));
+        let large = instance(&mut d, "Card [0: Moon]", Affine::translate((60.0, 60.0)) * Affine::scale(3.0));
+        add(&mut d, large);
+        if inline {
+            let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new("Card [0: Moon]"), CharStyle::default()));
+            let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            add(&mut d, n);
+        }
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let kept = ["Card", "Mark", "Card [0: Moon]", "Moon"].map(|name| flat.symbols.iter().any(|s| s.name == name));
+        assert_eq!(kept, [inline; 4], "inline: {inline}");
+        assert!(flat.symbols.iter().any(|s| s.name == "Card [0: Moon] 2"), "inline: {inline}");
+    }
+}
+
 /// Type that shows a deleted symbol inline draws nothing for it: the art made for an instance of
 /// another symbol doesn't take that name.
 #[test]

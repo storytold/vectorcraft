@@ -6,7 +6,7 @@
 //! symbol of its own whose art is at its real size, moved into place without scaling. Instances of
 //! the same size and look share that symbol, and so its images.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Affine;
@@ -33,7 +33,8 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     }
     let anchored = symbols_with(doc, &holds_anchored_paint);
     // Type can still show a deleted symbol inline, which draws nothing: no new symbol takes its name.
-    let mut names: HashSet<String> = placed_symbols(doc, vec![]).into_iter().collect();
+    let placed = placed_symbols(doc, vec![]);
+    let mut names: HashSet<String> = placed.iter().cloned().collect();
     names.extend(doc.symbols.iter().map(|s| s.name.clone()));
     let mut sizing = Sizing {
         out: doc.clone(),
@@ -75,7 +76,7 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
         sizing.out.symbols[i].art = art;
     }
     // The new art of a definition no longer draws the symbols that it held at another size.
-    let undrawn = sizing.undrawn();
+    let undrawn = sizing.undrawn(placed);
     sizing.out.symbols.retain(|s| !undrawn.contains(&s.name));
     report.unsized_symbols |= sizing.cut;
     changed.then_some(sizing.out)
@@ -167,12 +168,12 @@ struct Sizing {
 
 impl Sizing {
     /// The symbols that nothing in the document draws ([`placed_symbols`]), among those made here and
-    /// those they replace. Their images would be made, and their resolution reported, for no one.
+    /// those `placed` before: the ones they replace, the base symbol of a replaced variant and what
+    /// only the art of these held. Their images would be made, and their resolution reported, for no one.
     /// The symbols of placed documents stay ([`in_placed_document`]).
-    fn undrawn(&self) -> HashSet<String> {
-        let own = |(look, name): (&Look, &Option<String>)| name.clone().map(|name| [look.0.clone(), name]);
+    fn undrawn(&self, placed: BTreeSet<String>) -> HashSet<String> {
         let drawn = placed_symbols(&self.out, vec![]);
-        let names = self.made.iter().filter_map(own).flatten();
+        let names = self.made.values().flatten().cloned().chain(placed);
         names.filter(|name| !drawn.contains(name) && !in_placed_document(name)).collect()
     }
 
