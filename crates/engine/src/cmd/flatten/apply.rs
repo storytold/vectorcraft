@@ -284,10 +284,12 @@ fn plan_keeping(
         .zip(roots)
         .map(|(n, &id)| {
             let plain = sc.plain_root(n, src, id, regions.map(|rs| OutlineOutput::new(rs, src, id)));
-            (plain, (sc.outline_error.take(), std::mem::take(&mut sc.live_refused)))
+            let refused = (std::mem::take(&mut sc.live_refused), std::mem::take(&mut sc.symbols_refused));
+            (plain, (sc.outline_error.take(), refused))
         })
         .unzip();
-    let (mut outline_errors, live_refused): (Vec<_>, Vec<_>) = diagnostics.into_iter().unzip();
+    let (mut outline_errors, refused): (Vec<_>, Vec<_>) = diagnostics.into_iter().unzip();
+    let (live_refused, symbols_refused): (Vec<_>, Vec<_>) = refused.into_iter().unzip();
     // From here on, tiles are only looked at: the rasters draw `baked`.
     sc.inspect_patterns();
     drop(reads);
@@ -454,8 +456,8 @@ fn plan_keeping(
         vectorcraft_doc::cancel::check()?;
         let Some((mut flat_regions, mut area)) = group.flatten() else {
             // Transparent art that its clip groups or clipping layers hide entirely draws nothing:
-            // it is removed.
-            let hides = |i: usize| see_through[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
+            // it is removed. A symbol instance left as it is has no bounds of its own to tell that by.
+            let hides = |i: usize| see_through[i] && !symbols_refused[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
             let (hidden, left): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| hides(i));
             if let Some(error) = left.iter().copied().filter(|&i| see_through[i]).find_map(|i| outline_errors[i].take()) {
                 return Err(error);
@@ -2200,7 +2202,8 @@ fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
         })
         .collect();
     if let Some(sc) = scratch {
-        if sc.effects_follow_axes {
+        // Art past the object limit stays live, where `opaque` does not reach the art inside it.
+        if sc.effects_follow_axes || sc.live_refused || sc.symbols_refused {
             return (isolated_doc(doc, art.to_vec()), true);
         }
         // Take prepared resources once, after all roots have shared the expansion budget.
@@ -2890,8 +2893,16 @@ pub(crate) fn brush_art_shows_transparency(doc: &Document, o: &FlattenOptions) -
 /// Whether the art of the layers of `doc`, as it is painted, has transparency that `o` flattens.
 fn inspected_art_shows_transparency(doc: Document, o: &FlattenOptions) -> bool {
     let layers = doc.layers.clone();
-    let mut sc = Scratch::new(doc, o.clone());
+    layers_show_transparency(&mut Scratch::new(doc, o.clone()), &layers)
+}
+
+/// Whether `layers`, inspected in `sc`, show transparency that its options flatten. Art past the object
+/// limit counts: it stays as it is, with the transparency inside it unseen.
+pub(super) fn layers_show_transparency(sc: &mut Scratch, layers: &[Arc<Node>]) -> bool {
     let plain: Vec<Node> = layers.iter().map(|l| sc.inspected_art(l)).collect();
+    if sc.live_refused || sc.symbols_refused {
+        return true;
+    }
     sc.inspect_patterns();
     sc.refresh_image_alpha();
     plain

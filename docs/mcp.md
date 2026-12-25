@@ -12012,7 +12012,8 @@ reported, but not those in the opacity mask of an object that is at 0% opacity i
 an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
-changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". The objects the command
+changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". For a symbol instance that
+shows, the message is "Flatten Transparency: the symbol instances make too many objects". The objects the command
 flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
 first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
 after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
