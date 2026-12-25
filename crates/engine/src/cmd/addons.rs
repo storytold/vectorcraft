@@ -27,6 +27,7 @@ pub(crate) use color::screen_marks::{
 pub(crate) use image::{DecodedImages, MaskPixels, hides_its_colors, recolored_color_mask, refresh_color_masks};
 pub use packaging::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub(crate) use packaging::{role_swatch_edited, role_swatches_merged, stored_role_swatches};
+pub(in crate::cmd) use pathtools::sparse_profile;
 
 use super::CommandSpec;
 

@@ -1367,6 +1367,10 @@ fn main() -> std::process::ExitCode {
                 {
                     app = app.with_agents(agents);
                 }
+                // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
+                if !nightly && prefs_enabled() {
+                    app.services.artcraft = host_services::artcraft();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);

@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
@@ -136,20 +137,34 @@ impl Typing {
     /// One preview for the whole session: the `text.editRange` params that make the changed span of
     /// `base` the one of `cur`, with its runs, and the text before and after the session with the
     /// byte where the span ends in each. `after`: the edited object with the session's edits.
-    fn preview(&self, id: NodeId, after: &TextObject) -> (Value, (String, usize), (String, usize)) {
+    ///
+    /// The command changes `base` in one edit, so characters after the span go from the style of
+    /// their paragraph in `base` to the one they are in now, without the paragraph styles that the
+    /// session's edits put them in on the way. `cur` becomes the text it leaves in the document
+    /// (`styles`: the document's type styles).
+    fn preview(&mut self, id: NodeId, after: &TextObject, styles: &TypeStyles) -> (Value, (String, usize), (String, usize)) {
         let base: String = self.base.iter().map(|r| r.text.as_str()).collect();
         let cur: String = self.cur.iter().map(|r| r.text.as_str()).collect();
         let (p, s) = common_affixes(&base, &cur, self.lo);
         let s = s.min(self.tail);
         let (from, to) = (base.len() - s, cur.len() - s);
         let runs = edit::slice_runs(&self.cur, p, to);
-        let runs = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
-        let mut params = json!({"id": id.0, "start": p, "end": from, "runs": runs});
+        let paras: Vec<_> = after.paragraphs_in(p, to).map(|i| after.para_at(i).clone()).collect();
+        let sent = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
+        let mut params = json!({"id": id.0, "start": p, "end": from, "runs": sent});
         if !self.clear.is_empty() {
             params["clear"] = json!(self.clear.iter().map(|f| f.0).collect::<Vec<_>>());
         }
-        params["paras"] = json!(after.paragraphs_in(p, to).map(|i| after.para_at(i)).collect::<Vec<_>>());
+        params["paras"] = json!(paras);
         params["ruby"] = json!(after.ruby);
+        if styles.holds_chars() {
+            let mut t = after.clone();
+            t.runs.clone_from(&self.base);
+            t.set_paragraph_styles(self.base_paras.clone());
+            t.ruby.clone_from(&self.base_ruby);
+            edit::replace_runs(&mut t, p, from, "", Some(&runs), Some(paras), styles);
+            self.cur = t.runs;
+        }
         (params, (base, from), (cur, to))
     }
 }
@@ -626,6 +641,8 @@ impl TypeTool {
         let mut after = t.clone();
         ty.apply_to(&mut after);
         let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
+        let around = edit::ParagraphEdit::of(&after, a, b);
+        let plain = styled.as_ref().is_none_or(|f| f.runs.is_empty());
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;
@@ -637,6 +654,8 @@ impl TypeTool {
             }
             None => edit::replace_text(&mut after, a, b, insert, None),
         };
+        let styles = TypeStyles::of(cx.doc);
+        around.follow(&mut after, caret, plain, &styles);
         self.caret = caret;
         self.anchor = caret;
         self.goal_x = None;
@@ -650,7 +669,7 @@ impl TypeTool {
             out.push(Action::Begin("Typing".into()));
         }
         ty.keep(&after);
-        let (params, before, now) = ty.preview(id, &after);
+        let (params, before, now) = ty.preview(id, &after, &styles);
         self.typing = Some(ty);
         out.push(Action::Preview("text.editRange".into(), params));
         self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
@@ -1387,14 +1406,15 @@ impl TypeTool {
         // Delete from the end so earlier offsets stay valid; each call floors to a char boundary
         // and the one Preview below still makes the whole session one undo step.
         let mut len = len;
+        let styles = TypeStyles::of(cx.doc);
         for &(a, b) in sorted.iter().rev() {
             ty.touch(a, b, len);
             len -= b - a;
-            edit::replace_text(&mut after, a, b, "", None);
+            edit::replace_plain(&mut after, a, b, "", &styles);
         }
         ty.keep(&after);
         // One preview for the whole session, exactly as `replace` does.
-        let (params, before, now) = ty.preview(id, &after);
+        let (params, before, now) = ty.preview(id, &after, &styles);
         out.push(Action::Preview("text.editRange".into(), params));
         self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
         out

@@ -82,6 +82,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::shown_align_to(app) == v,
         "window.control" => app.ui.control_bar,
         "window.helpBar" => app.ui.help_bar,
+        "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
         crate::application_frame::FRAME => app.ui.application_frame,
         // With the frame on, the bar is part of the window.
         crate::application_frame::BAR => app.ui.application_frame || app.ui.application_bar,

@@ -994,9 +994,12 @@ impl Texts {
         self
     }
 
-    /// The named character sheets with core formatting and inherited values, at the scales
-    /// [`Self::paragraph_style_defs`] takes. Other attributes remain on the effective runs.
+    /// The named character sheets with the attributes ([`CHAR_STYLE_ATTRS`]) that each and the
+    /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
+    /// [`Self::paragraph_style_defs`] takes.
     pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
+        let unstroked_normal = char_style(&self.character_style(None, 0), scale, Affine::IDENTITY).stroke.is_none();
+        let unset = char_attrs(&CharStyle::default()).unwrap_or_default();
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -1008,41 +1011,53 @@ impl Texts {
                     // A pattern places here when it does in a run: at the size of the page.
                     Affine::scale(scale),
                 );
-                let values = serde_json::to_value(&c).ok()?;
+                let values = char_attrs(&c)?;
+                let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(s.get("5"), &self.char_sheets));
+                let sets = |key: &str| {
+                    let used = match key {
+                        // A leading under Auto leading isn't used.
+                        "5" => c.leading.is_some(),
+                        // Files start new type at Standard in the Normal style's sheet and give each
+                        // run its own value: it isn't a setting of the document's Normal style.
+                        "35" => name != NORMAL_CHAR_STYLE || !c.standard_vertical_roman,
+                        // Type without a stroke has none of a stroke's attributes ([`char_style`]).
+                        "60" | "61" | "62" | "63" | "64" => !c.stroke.is_none(),
+                        _ => true,
+                    };
+                    used && set.iter().any(|features| features.get(key).is_some())
+                };
+                // A Normal style without a stroke has none of the stroke's attributes that its sheet
+                // gives type: a style that adds a stroke has them.
+                let adds_stroke = !c.stroke.is_none() && unstroked_normal;
+                let from_normal = |keys: &[&str], fields: &[&str]| {
+                    let stroked = keys.iter().any(|key| matches!(*key, "60" | "61" | "62" | "64"));
+                    adds_stroke && stroked && fields.iter().any(|field| values.get(*field) != unset.get(*field))
+                };
                 let mut attrs = serde_json::Map::new();
-                let mut at = Some(sheet);
-                for _ in 0..MAX_SHEETS_BASED_ON {
-                    let Some(entry) = at else { break };
-                    if let Some(features) = entry.get("6") {
-                        for (keys, fields) in CHAR_STYLE_ATTRS {
-                            if keys.iter().any(|key| features.get(key).is_some()) {
-                                for field in *fields {
-                                    // A run places the source pattern in its own text frame.
-                                    // A reusable style has no source frame of its own.
-                                    if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
-                                        || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
-                                    {
-                                        continue;
-                                    }
-                                    let value = values
-                                        .get(field)
-                                        .cloned()
-                                        .unwrap_or_else(|| if *field == "fontAxes" { serde_json::json!({}) } else { serde_json::Value::Null });
-                                    attrs.insert((*field).into(), value);
-                                }
-                            }
+                for (_, fields) in CHAR_STYLE_ATTRS.iter().filter(|(keys, fields)| keys.iter().any(|key| sets(key)) || from_normal(keys, fields)) {
+                    for field in *fields {
+                        // A run places the source pattern in its own text frame.
+                        // A reusable style has no source frame of its own.
+                        if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
+                            || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
+                        {
+                            continue;
+                        }
+                        if let Some(value) = values.get(*field) {
+                            attrs.insert((*field).into(), value.clone());
                         }
                     }
-                    at = sheet_index(entry.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
                 }
-                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef { name: name.clone(), attrs })
+                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
     }
 
-    /// The unique named paragraph styles, with inherited attributes flattened at the same scale
-    /// used for the text's effective paragraph styles: `scale` (the document's art scale) times the
-    /// style's own ([`style_scale`]). A duplicate name is not safely applicable.
+    /// The unique named paragraph styles with the attributes ([`PARA_STYLE_ATTRS`]) that each and
+    /// the sheets it is based on set ([`set_by`]), at the values paragraphs in the style have and the
+    /// scale of the text's effective paragraph styles: `scale` (the document's art scale) times the
+    /// style's own ([`style_scale`]). The Normal style has every attribute, the document's defaults
+    /// for those its sheet doesn't set. A duplicate name is not safely applicable.
     pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
         self.para_sheets
             .iter()
@@ -1050,7 +1065,13 @@ impl Texts {
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
                 let style = para_style(&self.para(Some(sheet)), scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked));
-                Some(TextStyleDef { name: name.clone(), attrs: style.style_attrs() })
+                let mut attrs = style.style_attrs();
+                if name != NORMAL_PARA_STYLE {
+                    let set = set_by(sheet, &self.para_sheets, MAX_SHEETS_BASED_ON + 1, "5", based_on_para);
+                    let sets = |keys: &[&str]| keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some()));
+                    attrs.retain(|field, _| PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys)));
+                }
+                Some(TextStyleDef::new(name, attrs))
             })
             .collect()
     }
@@ -1309,7 +1330,7 @@ impl Texts {
         for _ in 0..=MAX_SHEETS_BASED_ON {
             let Some(style) = at else { break };
             chain.extend(style.get("5"));
-            at = style.get("6").and_then(Val::num).filter(|i| i.is_finite() && *i >= 0.0).and_then(|i| self.para_sheets.get(i as usize));
+            at = based_on_para(style).and_then(|i| self.para_sheets.get(i));
         }
         chain.extend(self.para_sheets.first().and_then(|s| s.get("5")));
         let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| self.para_defaults.get(k));
@@ -2794,14 +2815,94 @@ pub(super) fn art_scale(to_doc: Affine) -> f64 {
 const CHAR_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["0"], &["font_family", "font_style", "font_version", "font_postscript", "fontAxes"]),
     (&["1"], &["size"]),
+    (&["4", "5"], &["leading"]),
     (&["6"], &["h_scale"]),
     (&["7"], &["v_scale"]),
     (&["8"], &["tracking"]),
     (&["9"], &["baseline_shift"]),
+    (&["10"], &["rotation"]),
+    (&["11"], &["kerning", "opticalKerning"]),
+    (&["12"], &["all_caps", "small_caps"]),
+    (&["13"], &["position"]),
+    (&["35"], &["tateChuYoko", "standardVerticalRoman"]),
+    (&["49"], &["akiLeft"]),
+    (&["50"], &["akiRight"]),
     (&["53", "56"], &["fill"]),
     (&["54", "57"], &["stroke", "stroke_width"]),
+    (&["60"], &["overprint_stroke"]),
+    (&["61"], &["stroke_cap"]),
+    (&["62"], &["stroke_join"]),
     (&["63"], &["stroke_width"]),
+    (&["64"], &["stroke_miter_limit"]),
 ];
+
+/// Paragraph keys interpreted by `Texts::para`, and their reusable style attributes. The direction
+/// (33) turns the alignment (0) round, so it sets both.
+const PARA_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
+    (&["0", "33"], &["justify"]),
+    (&["33"], &["direction"]),
+    (&["1"], &["first_line_indent"]),
+    (&["2"], &["left_indent"]),
+    (&["3"], &["right_indent"]),
+    (&["4"], &["space_before"]),
+    (&["5"], &["space_after"]),
+    (&["7", "17", "18", "19"], &["justification"]),
+    (&["9"], &["hyphenate"]),
+    (&["10", "11", "12", "13", "14", "15"], &["hyphenation"]),
+    (&["23"], &["bunri_kinshi"]),
+    (&["24"], &["burasagari"]),
+    (&["25"], &["kinsoku_type"]),
+    (&["27"], &["kinsoku", "kinsoku_set"]),
+    (&["28"], &["mojikumi", "mojikumi_set"]),
+    (&["30"], &["tabs"]),
+];
+
+/// The attributes of character style `c` by name, those of [`CHAR_STYLE_ATTRS`] that its JSON leaves
+/// out at their defaults too, as [`ParaStyle::style_attrs`] gives a paragraph's.
+fn char_attrs(c: &CharStyle) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::json;
+    let serde_json::Value::Object(mut attrs) = serde_json::to_value(c).ok()? else { return None };
+    for (key, value) in [
+        ("font_version", json!(c.font_version)),
+        ("font_postscript", json!(c.font_postscript)),
+        ("fontAxes", json!(c.font_axes)),
+        ("leading", json!(c.leading)),
+        ("kerning", json!(c.kerning)),
+        ("opticalKerning", json!(c.optical_kerning)),
+        ("small_caps", json!(c.small_caps)),
+        ("position", json!(c.position)),
+        ("tateChuYoko", json!(c.tate_chu_yoko)),
+        ("standardVerticalRoman", json!(c.standard_vertical_roman)),
+        ("akiLeft", json!(c.aki_left)),
+        ("akiRight", json!(c.aki_right)),
+        ("overprint_stroke", json!(c.overprint_stroke)),
+        ("stroke_cap", json!(c.stroke_cap)),
+        ("stroke_join", json!(c.stroke_join)),
+        ("stroke_miter_limit", json!(c.stroke_miter_limit)),
+    ] {
+        attrs.insert(key.into(), value);
+    }
+    Some(attrs)
+}
+
+/// The attributes (key `attributes`) of the style sheet `sheet` of `sheets` and of the ones it is
+/// based on, `max` sheets at most, `based_on` giving the place of the one under a sheet. Those of the
+/// Normal style, the first sheet, are left out under another: type has them without the style.
+fn set_by<'a>(sheet: &'a Val, sheets: &'a [Val], max: usize, attributes: &str, based_on: impl Fn(&Val) -> Option<usize>) -> Vec<&'a Val> {
+    let mut set = vec![];
+    let mut at = Some(sheet);
+    for _ in 0..max {
+        let Some(entry) = at else { break };
+        set.extend(entry.get(attributes));
+        at = based_on(entry).filter(|i| *i != 0).and_then(|i| sheets.get(i));
+    }
+    set
+}
+
+/// The place of the paragraph style sheet that `entry`, a sheet or a run, is based on (key 6).
+fn based_on_para(entry: &Val) -> Option<usize> {
+    entry.get("6").and_then(Val::num).filter(|i| i.is_finite() && *i >= 0.0).map(|i| i as usize)
+}
 
 fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
     let n = value?.num()?;
@@ -3270,6 +3371,7 @@ mod tests {
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
         assert_eq!(heading.attrs.get("space_after"), Some(&serde_json::json!(3.0)));
+        assert_eq!(heading.attrs.len(), 4, "the tabs too, and none its sheet and those under it don't set: {:?}", heading.attrs);
         assert_eq!(defs.first().map(|def| def.name.as_str()), Some(NORMAL_PARA_STYLE));
         assert_eq!(defs.len(), 4);
 
@@ -3280,6 +3382,120 @@ mod tests {
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
         assert_eq!(parent.tabs.len(), 1);
+    }
+
+    /// A character style sheet gives the attributes of the keys it and the sheets it is based on
+    /// hold, at the values type in the style has, and none of the Normal style's. A leading under
+    /// Auto leading, a stroke's attributes without a stroke, and the Standard baseline direction of
+    /// the Normal sheet are not attributes of the style. A value that can't be read is the one type
+    /// with it has.
+    #[test]
+    fn character_sheets_give_the_attributes_that_they_set() {
+        use serde_json::json;
+        let stroke = "/57 true /54 << /0 << /0 1 /1 [ 1.0 1.0 0.0 0.0 ] >> >>";
+        let red = json!(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let defs = |normal: &str, sheets: &[(&str, String)]| {
+            let sheet = |name: &str, rest: &str| read(format!("/0 ({name}) {rest}").as_bytes()).unwrap();
+            let mut char_sheets = vec![sheet("Normal, localized", &format!("/6 << {normal} >>"))];
+            char_sheets.extend(sheets.iter().map(|(name, rest)| sheet(name, rest)));
+            let texts = Texts {
+                stories: vec![],
+                fonts: vec![],
+                defaults: Val::Dict(BTreeMap::new()),
+                para_defaults: Val::Dict(BTreeMap::new()),
+                char_style_names: style_names(&char_sheets, NORMAL_CHAR_STYLE),
+                char_sheets,
+                para_sheets: vec![],
+                para_style_names: vec![],
+                frames: vec![],
+                paints: HashMap::new(),
+                kinsoku_sets: vec![],
+                mojikumi_sets: vec![],
+                scripts: Scripts::default(),
+            };
+            texts.character_style_defs(2.0, &HashMap::new(), 1.0)
+        };
+        let d = DocSetup::default();
+        // Each sheet over a Normal that is stroked, turned and optically kerned, and what it gives.
+        let cases = [
+            ("/4 false /5 15", json!({"leading": 30.0})),
+            ("/4 true /5 15", json!({"leading": null})),
+            ("/5 15", json!({})),
+            ("/10 -725", json!({"rotation": -5.0})),
+            ("/10 (up)", json!({"rotation": 0.0})),
+            ("/11 0", json!({"kerning": 0.0, "opticalKerning": false})),
+            ("/11 1", json!({"kerning": null, "opticalKerning": false})),
+            ("/11 2", json!({"kerning": null, "opticalKerning": true})),
+            ("/12 0", json!({"all_caps": false, "small_caps": null})),
+            ("/12 1", json!({"all_caps": false, "small_caps": d.small_caps_size})),
+            ("/12 2", json!({"all_caps": true, "small_caps": null})),
+            ("/13 0", json!({"position": CharPosition::Normal})),
+            ("/13 1", json!({"position": CharPosition::Superscript(d.superscript)})),
+            ("/13 2", json!({"position": CharPosition::Subscript(d.subscript)})),
+            ("/35 1", json!({"tateChuYoko": false, "standardVerticalRoman": true})),
+            ("/35 2", json!({"tateChuYoko": false, "standardVerticalRoman": false})),
+            ("/35 3", json!({"tateChuYoko": true, "standardVerticalRoman": false})),
+            ("/49 250", json!({"akiLeft": 250.0})),
+            ("/50 1e9", json!({"akiRight": MAX_AKI})),
+            ("/60 false", json!({"overprint_stroke": false})),
+            ("/61 1", json!({"stroke_cap": LineCap::Round})),
+            ("/62 2", json!({"stroke_join": LineJoin::Bevel})),
+            ("/63 3", json!({"stroke_width": 6.0})),
+            ("/64 4", json!({"stroke_miter_limit": 4.0})),
+            ("/64 1e9", json!({"stroke_miter_limit": 500.0})),
+            ("/57 false /61 1 /63 3", json!({"stroke": Paint::None, "stroke_width": 0.0})),
+            ("", json!({})),
+        ];
+        let names: Vec<_> = (0..cases.len()).map(|i| format!("Case {i}")).collect();
+        let sheets: Vec<_> = names.iter().zip(&cases).map(|(name, (keys, _))| (name.as_str(), format!("/5 0 /6 << {keys} >>"))).collect();
+        let normal = format!("/4 true /5 11 /10 30 /11 2 /35 1 /49 5 /60 true {stroke}");
+        let read_defs = defs(&normal, &sheets);
+        assert_eq!(read_defs.len(), cases.len() + 1);
+        for (def, (keys, attrs)) in read_defs[1..].iter().zip(&cases) {
+            assert_eq!(json!(def.attrs), *attrs, "{keys}");
+        }
+        let normal = json!({
+            "leading": null, "rotation": 30.0, "kerning": null, "opticalKerning": true, "akiLeft": 5.0,
+            "stroke": red, "stroke_width": 2.0, "overprint_stroke": true,
+        });
+        assert_eq!(read_defs[0].name, NORMAL_CHAR_STYLE);
+        assert_eq!(json!(read_defs[0].attrs), normal);
+
+        // Without Normal's stroke, a style has a stroke's attributes with a stroke of its own only,
+        // or that of the sheet it is based on.
+        let bare = "/60 true /61 1 /62 1 /63 3 /64 4";
+        let sheets = [
+            ("Bare", format!("/5 0 /6 << {bare} >>")),
+            ("Stroked", format!("/5 1 /6 << {stroke} >>")),
+            ("Turned", "/5 2 /6 << /10 45 >>".to_string()),
+            // The cap and join that Normal's sheet gives type with a stroke.
+            ("Own", format!("/5 0 /6 << {stroke} >>")),
+        ];
+        let read_defs = defs("/57 false /61 1 /62 2", &sheets);
+        let all = |rest: serde_json::Value| {
+            let mut all = json!({
+                "stroke": red, "stroke_width": 6.0, "overprint_stroke": true, "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Round,
+                "stroke_miter_limit": 4.0,
+            });
+            all.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            all
+        };
+        let given: Vec<_> = read_defs.iter().map(|def| (def.name.as_str(), json!(def.attrs))).collect();
+        let normal = json!({"stroke": Paint::None, "stroke_width": 0.0});
+        let own = json!({"stroke": red, "stroke_width": 2.0, "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Bevel});
+        assert_eq!(
+            given,
+            [(NORMAL_CHAR_STYLE, normal), ("Bare", json!({})), ("Stroked", all(json!({}))), ("Turned", all(json!({"rotation": 45.0}))), ("Own", own)]
+        );
+
+        // Normal's own Tate-chu-yoko and rotated baseline direction are the document's.
+        for (keys, attrs) in [
+            ("/35 1", None),
+            ("/35 2", Some(json!({"tateChuYoko": false, "standardVerticalRoman": false}))),
+            ("/35 3", Some(json!({"tateChuYoko": true, "standardVerticalRoman": false}))),
+        ] {
+            assert_eq!(defs(keys, &[]).first().map(|def| json!(def.attrs)), attrs, "{keys}");
+        }
     }
 
     #[test]

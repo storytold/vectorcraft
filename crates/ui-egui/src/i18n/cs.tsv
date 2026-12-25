@@ -3118,9 +3118,9 @@ digits	Malayalam	Malajálamské
 	Auto-Rotate (turn the paper to each artboard)	Automaticky otočit (natočit papír ke každé pracovní ploše)
 	Automatic flatness	Automatická plochost
 	Can't print these settings: see the Summary	S tímto nastavením nelze tisknout: viz Souhrn
-	CMYK colours print with their own values; off, they go through the colour settings too.	Barvy CMYK se tisknou s vlastními hodnotami; při vypnutí projdou také nastavením barev.
+	CMYK colors print with their own values; off, they go through the color settings too.	Barvy CMYK se tisknou s vlastními hodnotami; při vypnutí projdou také nastavením barev.
 	Collate	Kompletovat
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Kompozitní barvy se na něj převádějí; separace podle něj separují, pokud je to profil CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Kompozitní barvy se na něj převádějí; separace podle něj separují, pokud je to profil CMYK.
 	Convert All Spot Colors to Process	Převést všechny přímé barvy na procesní
 	Convert {name} to process	Převést {name} na procesní
 	Keep {name} as spot	Ponechat {name} jako přímou barvu
@@ -3135,7 +3135,7 @@ digits	Malayalam	Malajálamské
 	Flatness:	Plochost:
 	Frequencies and angles are the output device's to apply.	Frekvence a úhly použije výstupní zařízení.
 	General › Placement › X	Obecné › Umístění › X
-	How colours outside the press's gamut are separated.	Jak se separují barvy mimo gamut tiskového stroje.
+	How colors outside the press's gamut are separated.	Jak se separují barvy mimo gamut tiskového stroje.
 	Ignore Artboards (all the art as one page)	Ignorovat pracovní plochy (veškerá kresba jako jedna stránka)
 	Image:	Obraz:
 	Marks and Bleed	Značky a spadávka
