@@ -748,15 +748,9 @@ impl Session {
             let lent = back_fonts.as_ref().map(|fonts| vectorcraft_text::FontDb::global().lend_document_composite_fonts(fonts));
             let Some(st) = self.docs.get_mut(index) else { continue };
             let kept = st.doc.clone();
-            // A panic (a bug) leaves the document as it was, counted as measured so that it is not
-            // tried again until the fonts next change.
             match crate::guard::catch_panic(|| measure_document(st, now)) {
                 Ok(changed) => active_changed |= changed && self.active == Some(index),
-                Err(_) => {
-                    st.doc = kept;
-                    st.doc.type_measured.set(now);
-                    st.revision += 1;
-                }
+                Err(_) => st.measuring_failed(kept, now),
             }
             drop(lent);
         }
@@ -1029,12 +1023,30 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
     !names.is_empty() && t.runs.iter().any(|r| names.contains(&r.style.font_family.to_lowercase()))
 }
 
-/// The threads of `doc` that may break between their frames elsewhere since the Language packs
-/// changed, as a frame of each: those with type in a language that reads a pack's patterns, when
-/// `doc` was measured before that change. A word that moves to another frame can leave every frame
-/// measuring as before.
-fn threads_pack_changes_reach(doc: &Document) -> Vec<NodeId> {
-    if doc.type_measured.get() >= cmd::fonts::packs_generation() {
+impl DocState {
+    /// Go back to `kept`, the document before measuring it at count `now` panicked (a bug). It counts
+    /// as measured, so that it is not tried again until the fonts or the Language packs next change.
+    /// When the packs had changed, its threads flow again then.
+    pub(crate) fn measuring_failed(&mut self, kept: Arc<Document>, now: u64) {
+        self.threads_wait_for_packs |= measured_before_packs(&kept);
+        self.doc = kept;
+        self.doc.type_measured.set(now);
+        self.revision += 1;
+    }
+}
+
+/// Whether `doc` was last measured before the Language packs last changed.
+fn measured_before_packs(doc: &Document) -> bool {
+    doc.type_measured.get() < cmd::fonts::packs_generation()
+}
+
+/// The threads of `st`'s document that may break between their frames elsewhere since the Language
+/// packs changed, as a frame of each: those with type in a language that reads a pack's patterns,
+/// when the document was measured before that change or measuring it since then failed. A word that
+/// moves to another frame can leave every frame measuring as before.
+fn threads_pack_changes_reach(st: &DocState) -> Vec<NodeId> {
+    let doc = &st.doc;
+    if !st.threads_wait_for_packs && !measured_before_packs(doc) {
         return vec![];
     }
     let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
@@ -1067,7 +1079,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    let flowing = threads_pack_changes_reach(&st.doc);
+    let flowing = threads_pack_changes_reach(st);
     let changed = !(trees.is_empty() && original.is_empty() && flowing.is_empty());
     let before = st.doc.clone();
     st.change_unsaved(|doc| {
@@ -1135,6 +1147,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
+    st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
     changed || sampled_changed
 }

@@ -2254,9 +2254,21 @@ pub(crate) fn packs_generation() -> u64 {
 /// again, as after [`fonts_changed`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn packs_changed() {
+    let mut seen = generation();
+    while let Err(now) = count_packs_change(&GENERATION, &PACKS_GENERATION, seen) {
+        seen = now;
+    }
+}
+
+/// Move `count` on from `seen` for a change of the Language packs, with `packs` at its new value →
+/// the count now when another change moved it first: a document may have been measured at that count
+/// before `packs` was set, so the change needs a count of its own.
+#[cfg(not(target_arch = "wasm32"))]
+fn count_packs_change(count: &std::sync::atomic::AtomicU64, packs: &std::sync::atomic::AtomicU64, seen: u64) -> std::result::Result<u64, u64> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
     // Set first, so a document measured once the count moved was compared with it.
-    PACKS_GENERATION.fetch_max(generation() + 1, std::sync::atomic::Ordering::AcqRel);
-    fonts_changed();
+    packs.fetch_max(seen + 1, AcqRel);
+    count.compare_exchange(seen, seen + 1, AcqRel, Acquire)
 }
 
 /// Lay the type of every open document out again after [`fonts_changed`] or a change of the Language
@@ -2297,6 +2309,23 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of the fonts that is counted while a change of the Language packs is being counted
+    /// doesn't take its place: a document measured at the fonts' count is older than the packs.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_font_change_does_not_hide_a_change_of_the_packs() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let (count, packs) = (AtomicU64::new(5), AtomicU64::new(0));
+        let seen = count.load(Relaxed);
+        // The fonts change, and a document is measured before the packs' count is set.
+        let measured = count.fetch_add(1, Relaxed) + 1;
+        assert_eq!(count_packs_change(&count, &packs, seen), Err(measured));
+        assert_eq!(count_packs_change(&count, &packs, measured), Ok(measured));
+        assert!(measured < packs.load(Relaxed), "its threads flow again");
+        assert_eq!(count.load(Relaxed), packs.load(Relaxed), "a document measured now has the packs");
+    }
 
     /// All the type of a clipping path shapes its region, but the type on a template layer in the
     /// opacity mask of an object in it is not drawn.
