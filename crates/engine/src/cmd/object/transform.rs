@@ -49,7 +49,8 @@ fn page_pivot(s: &mut Session, p: &Value, cmd: &str, page: bool) -> Result<bool>
 }
 
 /// [`origin_of`] for a command with a [`page_pivot`]: with `page`, the center of the objects' box
-/// square to the page, which their X, Y, W and H measure, so a flip leaves that box where it is.
+/// square to the page, which their X, Y, W and H measure. A flip along the page's horizontal or
+/// vertical axis leaves that box where it is.
 fn pivot_origin(s: &Session, p: &Value, ids: &[NodeId], page: bool) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
