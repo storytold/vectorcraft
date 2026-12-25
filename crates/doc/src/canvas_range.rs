@@ -268,9 +268,7 @@ impl Document {
             }
         }
         if gone.objects > 0 {
-            self.tidy_saved_selections();
-            self.prune_assets();
-            self.prune_variable_bindings();
+            self.forget_removed_objects();
         }
         let removed: Vec<u32> = self.artboards.iter().filter(|a| !rect_in_range(a.rect, limit)).map(|a| a.id).collect();
         self.artboards.retain(|a| rect_in_range(a.rect, limit));

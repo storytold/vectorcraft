@@ -345,6 +345,8 @@ pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        icc_left_out: false,
+        svg_placeholders: vec![],
     })
 }
 

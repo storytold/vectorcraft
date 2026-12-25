@@ -26,7 +26,9 @@ use std::path::PathBuf;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 use craft::platform::clipboard::TryLaterReadWithText;
-use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, LaterRead, ProcessWide, SystemClipboard, TryLaterRead};
+use craft::platform::clipboard::{
+    ClipboardBackend, ClipboardError, ClipboardImage, Flavor, LaterRead, ProcessWide, SystemClipboard, TryLaterRead, URI_LIST,
+};
 use vectorcraft_engine::cmd::clipboard::{BITMAP, COPIES, FILE_HEAD, Flavour, PNG, TEXT, file_flavour};
 use vectorcraft_ui_egui::sysclip::{CLIPBOARD_LIMITS, FORMATS_ONLY};
 #[cfg(windows)]
@@ -46,11 +48,11 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
 #[cfg(target_os = "macos")]
 pub(crate) use mac::change_count;
 #[cfg(windows)]
-pub use win::prepare_paste;
-#[cfg(windows)]
 pub(crate) use win::{
     capture_native_offer, capture_offer, prepare_shortcut_paste, publish_editor_clipboard, publish_editor_clipboard_owner, shortcut_text,
 };
+#[cfg(windows)]
+pub use win::{check_clipboard, prepare_paste};
 
 /// The pixels of a PNG Copy offers, from which the system clipboard makes the platform's bitmap
 /// formats.
@@ -171,7 +173,7 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
         return win::has(mimes);
         #[cfg(not(windows))]
         {
-            self.system.has(mimes) || (takes_files(mimes) && self.system.has(&[craft::platform::clipboard::URI_LIST]))
+            self.system.has(mimes) || (takes_files(mimes) && self.system.has(&[URI_LIST]))
         }
     }
 
@@ -180,7 +182,7 @@ impl<B: ClipboardBackend> ClipboardBackend for Clipboard<B> {
         return win::has(mimes);
         #[cfg(not(windows))]
         {
-            self.system.has_in_background(mimes) || (takes_files(mimes) && self.system.has_in_background(&[craft::platform::clipboard::URI_LIST]))
+            self.system.has_in_background(mimes) || (takes_files(mimes) && self.system.has_in_background(&[URI_LIST]))
         }
     }
 
@@ -289,10 +291,11 @@ fn within_limit(f: Flavor, limit: u64) -> Result<Flavor, ClipboardError> {
 /// data) names none.
 const MAX_URIS: usize = 1024;
 
-/// Whether a paste of one of `mimes` can take a copied file: one of them is neither text nor a
-/// copy ([`COPIES`]), which no file is, and [`FORMATS_ONLY`] isn't one.
+/// Whether a paste of one of `mimes` can take a copied file: one of them is neither text, nor a
+/// copy ([`COPIES`]), which no file is, nor the list of the files itself ([`URI_LIST`]), and none is
+/// [`FORMATS_ONLY`].
 fn takes_files(mimes: &[&str]) -> bool {
-    !mimes.contains(&FORMATS_ONLY) && mimes.iter().any(|&m| m != TEXT && !COPIES.contains(&m))
+    !mimes.contains(&FORMATS_ONLY) && mimes.iter().any(|&m| m != TEXT && m != URI_LIST && !COPIES.contains(&m))
 }
 
 /// The copied files `list` reads when a paste of `mimes` can take one ([`takes_files`]), with the
@@ -631,6 +634,13 @@ mod win {
             Err(_) => (stamp(None), true),
         };
         prepare_shortcut_paste(Arc::new(copied), available)
+    }
+
+    /// Reads the first of `mimes` on the UI thread, busy after about 50 ms (`Services::clipboard_check`).
+    /// Like the paste worker's reads, it records a format the other app supplies for it, so a
+    /// captured offer stays valid ([`with_unchanged`]).
+    pub fn check_clipboard(mimes: &[&str]) -> Result<Option<Flavor>, ClipboardReadError> {
+        read_offer(&mut SystemClipboard::new(), mimes, None, OpenMode::Try)
     }
 
     /// Captures an offer without waiting for the clipboard or requesting data.
@@ -1174,7 +1184,8 @@ mod tests {
         assert_eq!(later().unwrap().map(|f| f.mime.to_string()).as_deref(), Some(SVG));
         let listed = cb.system.file_reads;
         assert_eq!(read_mime(&mut cb, &[TEXT]).as_deref(), Some(TEXT));
-        assert_eq!(cb.system.file_reads, listed, "a paste of text doesn't list the files");
+        assert_eq!(read_mime(&mut cb, &[URI_LIST]), None);
+        assert_eq!(cb.system.file_reads, listed, "neither a paste of text nor a read of the list alone looks for art in the files");
         assert_eq!(read_mime(&mut cb, &[BITMAP]).as_deref(), Some(PNG));
         #[cfg(not(windows))]
         assert!(cb.has(&[SVG]));

@@ -301,6 +301,152 @@ fn shift_clicking_rows_selects_several_artboards() {
     assert_eq!((app.session.tool_id(), picked(&app, 4), selected(&app, 4)), ("artboard", vec![1, 2, 3], 3));
 }
 
+/// The Artboards panel over `boards` artboards with the Selection tool in use, and the preference
+/// `artboardsPanelSelectsTool` set to `on`.
+fn click_panel(boards: usize, on: bool) -> crate::tests::panel_harness::Panel {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 150, "artboards": boards})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "artboardsPanelSelectsTool", "value": on})).unwrap();
+    app.select_tool("selection");
+    crate::tests::panel_harness::Panel::new(app, show)
+}
+
+/// The tool in use and the active artboard's row.
+fn tool_and_row(panel: &crate::tests::panel_harness::Panel) -> (&'static str, usize) {
+    let app = panel.app();
+    let n = app.session.active().unwrap().doc.artboards.len();
+    (app.session.tool_id(), selected(&app, n))
+}
+
+/// The preference `artboardsPanelSelectsTool` is off by default, and a row click then keeps the tool. With it on, a
+/// plain click chooses the Artboard tool on the clicked artboard, the active one included, without an undo step.
+#[test]
+fn a_row_click_chooses_the_artboard_tool_only_with_the_preference_on() {
+    assert!(!vectorcraft_engine::Prefs::default().artboards_panel_selects_tool);
+    let mut panel = click_panel(3, false);
+    panel.click("Artboard 2");
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "off, the click only makes the artboard active");
+
+    let mut panel = click_panel(3, true);
+    let steps = undo_steps(&panel.app());
+    panel.click("Artboard 2");
+    assert_eq!(tool_and_row(&panel), ("artboard", 1));
+    assert_eq!(picked(&panel.app(), 3), [1], "the tool starts on the clicked artboard");
+    panel.advance(1.0);
+    panel.click("Artboard 2");
+    assert_eq!((tool_and_row(&panel), picked(&panel.app(), 3)), (("artboard", 1), vec![1]), "a second click changes nothing");
+    panel.app().select_tool("selection");
+    panel.advance(1.0);
+    panel.click("Artboard 2");
+    assert_eq!(tool_and_row(&panel), ("artboard", 1), "the active artboard's row chooses the tool too");
+    assert_eq!(undo_steps(&panel.app()), steps);
+
+    // The release ends the click, not the press.
+    panel.app().select_tool("selection");
+    panel.advance(1.0);
+    panel.press("Artboard 1");
+    assert_eq!(tool_and_row(&panel), ("selection", 0), "the press makes the artboard active");
+    panel.release();
+    assert_eq!(tool_and_row(&panel), ("artboard", 0), "and the release chooses the tool");
+
+    // A click whose press and release come in one frame counts too.
+    panel.app().select_tool("selection");
+    panel.advance(1.0);
+    let at = panel.rect("Artboard 3").center();
+    panel.click_at_next_frame(at);
+    panel.frame();
+    panel.frame();
+    assert_eq!(tool_and_row(&panel), ("artboard", 2));
+}
+
+/// With the preference on, the pointer may leave the row in the frame that brings the release: the click counts when the
+/// pointer moves on after the button came up, and not when it moved away and back before.
+#[test]
+fn a_row_click_counts_by_where_the_pointer_went_before_the_release() {
+    let moved_to = |at: egui::Pos2| egui::Event::PointerMoved(at + egui::vec2(0.0, 200.0));
+    let up = |pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+
+    let mut panel = click_panel(2, true);
+    let at = panel.rect("Artboard 2").center();
+    panel.press("Artboard 2");
+    panel.frame_with(vec![up(at), moved_to(at)]);
+    assert_eq!(tool_and_row(&panel), ("artboard", 1), "the pointer moved on after the release");
+
+    let mut panel = click_panel(2, true);
+    panel.press("Artboard 2");
+    panel.frame_with(vec![moved_to(at), egui::Event::PointerMoved(at), up(at)]);
+    panel.frame();
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "the pointer moved away and back before the release");
+}
+
+/// With the preference on, what is not a plain click on an unlocked artboard's row keeps the tool: a locked artboard's
+/// row, a row's lock and options icons, a right-click, an arrow key, a drag of a row, a click with Alt held and a press
+/// that Escape cancels.
+#[test]
+fn the_click_preference_leaves_other_row_gestures_alone() {
+    let mut panel = click_panel(3, true);
+    panel.app().session.execute("artboard.setProps", &json!({"index": 2, "locked": true})).unwrap();
+    panel.click("Artboard 3");
+    assert_eq!(tool_and_row(&panel), ("selection", 2), "a locked artboard becomes active and the tool stays");
+
+    panel.advance(1.0);
+    panel.click("Lock Artboard 2");
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "the lock click keeps the tool");
+    assert!(panel.app().session.active().unwrap().doc.artboards[1].locked, "and locks the artboard");
+    panel.advance(1.0);
+    panel.click("Unlock Artboard 2");
+    assert_eq!(tool_and_row(&panel), ("selection", 1));
+
+    panel.advance(1.0);
+    panel.key(egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(tool_and_row(&panel), ("selection", 0), "an arrow key moves the active row and keeps the tool");
+
+    panel.advance(1.0);
+    panel.click_with("Artboard 2", egui::Modifiers::ALT);
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "a click with Alt held is not a plain click");
+
+    let mut panel = click_panel(3, true);
+    // The options icon is the first trailing part of a `PageList` row.
+    panel.click_part("Artboard 2", TrailingPart::new(0).part(), egui::Modifiers::NONE);
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "the options icon of another row makes it active and keeps the tool");
+
+    let mut panel = click_panel(3, true);
+    panel.press("Artboard 2");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.release();
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "a press canceled with Escape is no click");
+
+    // Escape, or the window losing focus, in the frame that brings the release.
+    let none = egui::Modifiers::NONE;
+    let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: none };
+    for cancel in [escape, egui::Event::WindowFocused(false)] {
+        let mut panel = click_panel(3, true);
+        let pos = panel.rect("Artboard 2").center();
+        panel.press("Artboard 2");
+        let up = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: none };
+        panel.frame_with(vec![cancel.clone(), up]);
+        panel.frame();
+        assert_eq!(tool_and_row(&panel), ("selection", 1), "{cancel:?} cancels the press");
+    }
+
+    let mut panel = click_panel(3, true);
+    panel.press("Artboard 2");
+    panel.advance(MAX_CLICK_TIME * 2.0);
+    panel.release();
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "a row held until the list drags it is no click");
+
+    let mut panel = click_panel(3, true);
+    panel.secondary_click("Artboard 2");
+    assert_eq!(tool_and_row(&panel), ("selection", 1), "a right-click opens the row's menu and keeps the tool");
+
+    let mut panel = click_panel(3, true);
+    let last = panel.rect("Artboard 3");
+    let lower_half = last.center().lerp(last.center_bottom(), 0.5);
+    panel.drag_to("Artboard 1", lower_half, egui::Modifiers::NONE);
+    assert_eq!(tool_and_row(&panel).0, "selection", "a drag of a row keeps the tool");
+    assert_eq!(board_names(&panel.app()), ["Artboard 2", "Artboard 3", "Artboard 1"], "CONTROL: the drag moved the row");
+}
+
 /// With artboards 1, 3 and 4 selected with the Artboard tool, the panel menu's Rename opens the name
 /// field on the active artboard's row, and the name typed there goes to all three, numbered in panel
 /// order, in one undo step. With one artboard selected, Rename gives it the name as typed.

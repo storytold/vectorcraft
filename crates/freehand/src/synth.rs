@@ -25,11 +25,11 @@ impl Buf {
         self.u32(n as u32);
     }
     fn id(&mut self, v: u32) {
-        if v < 0xFFFF {
+        // Past 0xFF00 the id is a negative 32-bit number that counts from there.
+        if v <= 0xFF00 {
             self.u16(v as u16);
         } else {
-            self.u16(0xFFFF);
-            self.u16(0x1_FF00u32.wrapping_sub(v) as u16);
+            self.u32(0xFF00u32.wrapping_sub(v));
         }
     }
     fn zeros(&mut self, n: usize) {
@@ -379,20 +379,15 @@ fn pack_at<S: AsRef<str>>(records: &[(S, Vec<u8>)], block_id: u32, props_id: u32
     for (_, rec) in records {
         body.extend_from_slice(rec);
     }
-    let mut tail = vec![0u8; 0x22];
-    let block_n = u16::try_from(block_id).unwrap_or(0);
-    let props_n = u16::try_from(props_id).unwrap_or(0);
-    if let Some(slot) = tail.get_mut(..2) {
-        slot.copy_from_slice(&block_n.to_be_bytes());
-    }
-    if let Some(slot) = tail.get_mut(2..4) {
-        slot.copy_from_slice(&props_n.to_be_bytes());
-    }
+    let mut tail = Buf(Vec::new());
+    tail.id(block_id);
+    tail.id(props_id);
+    tail.id(0);
+    tail.zeros(20);
     // A trailer page size that must lose to the real page record.
-    let bogus = ((50.0_f64) * 65536.0) as u32;
-    tail[0x1A..0x1E].copy_from_slice(&bogus.to_be_bytes());
-    tail[0x1E..0x22].copy_from_slice(&bogus.to_be_bytes());
-    body.extend_from_slice(&tail);
+    tail.fixed(50.0);
+    tail.fixed(50.0);
+    body.extend_from_slice(&tail.0);
 
     let payload = if version <= 8 {
         body
@@ -658,9 +653,19 @@ fn text_column(story: u32) -> Vec<u8> {
 }
 
 /// One text on a path and, stored after its letter placement, one triangle, in the layout of
-/// FreeHand `version` (8, 9, 10 or 11). The placement record is 46 bytes in every version here,
-/// so a version 8 file is only for checking that the reader refuses it.
+/// FreeHand `version` (8, 9, 10 or 11). The path runs from (20, 50) to (120, 50) and the text's
+/// own transform moves it by (30, 40) on a page of 200 by 200. The placement record is 46 bytes in
+/// every version here, so a version 8 file is only for checking that the reader refuses it.
 pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
+    path_text(text, version, true)
+}
+
+/// [`text_on_path`] in FreeHand 9, with the path's id naming the text's story.
+pub fn text_off_its_path(text: &str) -> Vec<u8> {
+    path_text(text, 9, false)
+}
+
+fn path_text(text: &str, version: u8, has_path: bool) -> Vec<u8> {
     let version = version.clamp(8, 11);
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
     records.push(("MName".into(), mname("pages")));
@@ -670,7 +675,9 @@ pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
     let story = push(&mut records, "TString", tstring(&[para]));
     // No byte is zero, so a reader that takes a different size misreads the next record.
     let placement = push(&mut records, "PathTextLineInfo", vec![0x5A; 46]);
-    let line = push(&mut records, "TFOnPath", text_in_path(story, placement));
+    let moved = push(&mut records, "Xform", xform_at(30.0, 40.0, version));
+    let track = push(&mut records, "Path", path(0, 0, &[[20.0, 50.0], [120.0, 50.0]]));
+    let line = push(&mut records, "TFOnPath", path_text_object(moved, story, placement, if has_path { track } else { story }));
     let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
     let layer_list = push(&mut records, "MList", list(&[line, triangle]));
     let layer = push(&mut records, "Layer", layer(layer_list, 2));
@@ -682,22 +689,24 @@ pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
     pack_at(&records, block_id, props, version)
 }
 
-/// A path text object with the id of its letter placement and no frame.
-fn text_in_path(story: u32, placement: u32) -> Vec<u8> {
+/// A path text object with the ids of its letter placement and its path, and no frame.
+fn path_text_object(xform: u32, story: u32, placement: u32, track: u32) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.zeros(4);
-    w.u16(1);
+    w.u16(2);
     w.u16(0);
     w.id(0);
     w.id(0);
     w.zeros(8);
-    w.id(0);
+    w.id(xform);
     w.id(story);
     w.id(0);
     // Kind 2 is a record id.
-    w.u16(2);
-    w.u16(0x1399);
-    w.id(placement);
+    for (id, record) in [(0x1399, placement), (0x13D1, track)] {
+        w.u16(2);
+        w.u16(id);
+        w.id(record);
+    }
     w.0
 }
 
@@ -831,6 +840,105 @@ pub fn demo() -> Vec<u8> {
     demo_at(9)
 }
 
+/// A 200 by 200 pt page with the image file `file` placed twice, and one triangle stored after the
+/// image, in the layout of FreeHand `version` (8, 9, 10 or 11). The picture is 40 by 30 pt and
+/// turned a quarter to the left: its top-left corner is 50 pt from the left of the page and 170 pt
+/// from the top. A group repeats it 60 pt to the right. The file is cut into pieces of 32 bytes,
+/// or longer ones when a data list cannot count that many, stored last piece first.
+pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let size = file.len().div_ceil(usize::from(u16::MAX)).max(32);
+    let mut pieces: Vec<u32> = file.rchunks(size).map(|piece| push(&mut records, "Data", data(piece))).collect();
+    pieces.reverse();
+    let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
+    let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));
+    let image = push(&mut records, "ImageImport", image_import(data, turn, [10.0, 20.0, 40.0, 30.0], version));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    let shift = push(&mut records, "Xform", xform_at(60.0, 0.0, version));
+    let again = push(&mut records, "MList", list(&[image]));
+    let group = push(&mut records, "Group", group(again, shift));
+    let layer_list = push(&mut records, "MList", list(&[image, group, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// `piece` in a Data record, which is padded to whole 4-byte blocks.
+fn data(piece: &[u8]) -> Vec<u8> {
+    let blocks = piece.len().div_ceil(4);
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(blocks).unwrap_or(0));
+    w.u32(u32::try_from(piece.len()).unwrap_or(0));
+    w.0.extend_from_slice(piece);
+    w.zeros(blocks * 4 - piece.len());
+    w.0
+}
+
+fn data_list(pieces: &[u32], size: usize) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(pieces.len()).unwrap_or(0));
+    w.u32(u32::try_from(size).unwrap_or(0));
+    w.u32(0);
+    for id in pieces {
+        w.id(*id);
+    }
+    w.0
+}
+
+/// `m11, m12, m13, m21, m22, m23` with all six numbers stored.
+fn matrix_at([a, b, x, c, d, y]: [f64; 6], version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    if version <= 8 {
+        w.zeros(2);
+    } else {
+        w.u8(0x03);
+        w.u8(0x60);
+    }
+    for v in [a, c, b, d, x, y] {
+        w.fixed(v);
+    }
+    if version <= 8 {
+        w.zeros(26);
+    } else {
+        // The reader skips the inverse, so an identity stands in for it.
+        w.u8(0x04);
+        w.u8(0);
+    }
+    w.0
+}
+
+fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    if version > 8 {
+        w.id(0);
+    }
+    w.id(data);
+    w.id(0);
+    w.id(xform);
+    for v in b {
+        w.fixed(v);
+    }
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.0.extend_from_slice(&[0x5A; 18]);
+    if version > 8 {
+        w.0.extend_from_slice(b"BMP\0");
+    }
+    if version >= 11 {
+        w.0.extend_from_slice(&[0x5A; 2]);
+    }
+    w.0
+}
+
 /// A FreeHand 8 Data record whose opaque bytes match the positional PICT probe.
 /// Returns an error when the supplied picture cannot fit the record's 16-bit block count.
 pub fn with_pict_header(picture: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -853,6 +961,117 @@ pub fn demo_at(version: u8) -> Vec<u8> {
     pack_at(&demo_records(version), 26, 25, version)
 }
 
+/// A drawing whose records come after `filler` records that nothing names, so that their ids can
+/// need the four-byte form. It has a compound path of two squares. The first square is filled with
+/// a red tint of a blue color, and the second is in a compound path of its own.
+pub fn far_ids(filler: u32, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    records.push(("MName".into(), mname("fill")));
+    for _ in 0..filler.min(300_000) {
+        records.push(("MName".into(), mname("x")));
+    }
+    let base = push(&mut records, "Color6", color6_at(0, 0, 65535, version));
+    let tint = push(&mut records, "TintColor6", tint6_at([65535, 0, 0], base, version));
+    let fill = push(&mut records, "BasicFill", basic_fill(tint));
+    let style = push(&mut records, "ElemPropLst", elem_at(&[(3, fill)], version));
+    let square = |at: f64| [[at, at], [at + 10.0, at], [at + 10.0, at + 10.0], [at, at + 10.0]];
+    let outer = push(&mut records, "Path", path(style, 1, &square(10.0)));
+    let inner = push(&mut records, "Path", path(0, 1, &square(50.0)));
+    let inner_list = push(&mut records, "MList", list(&[inner]));
+    let nested = push(&mut records, "CompositePath", composite(0, inner_list));
+    let both = push(&mut records, "MList", list(&[outer, nested]));
+    let compound = push(&mut records, "CompositePath", composite(0, both));
+    let layer_list = push(&mut records, "MList", list(&[compound]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+fn tint6_at([r, g, b]: [u16; 3], base: u32, version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(0);
+    w.id(0);
+    w.u16(r);
+    w.u16(g);
+    w.u16(b);
+    w.zeros(6);
+    w.id(base);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.0.extend(std::iter::repeat_n(0x5A, if version >= 10 { 20 } else { 18 }));
+    w.0
+}
+
+/// A blend of two groups, with a triangle on top of it. As in a FreeHand file, the record names
+/// the two groups, then the paths of the first group and those of the second, and has an entry
+/// for each of those paths. The triangle and the layer are stored after the blend.
+pub fn blend_of_groups(version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let square = |x: f64, y: f64| path(0, 1, &[[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]]);
+    let mut groups = Vec::new();
+    let mut paths = Vec::new();
+    for x in [10.0, 100.0] {
+        let own = [20.0, 40.0].map(|y| push(&mut records, "Path", square(x, y)));
+        let children = push(&mut records, "MList", list(&own));
+        groups.push(push(&mut records, "Group", group(children, 0)));
+        let copies = [20.0, 40.0].map(|y| push(&mut records, "Path", square(x, y)));
+        paths.push(push(&mut records, "List", list(&copies)));
+    }
+    let objects = push(&mut records, "MList", list(&groups));
+    let blend = push(&mut records, "MultiBlend", multi_blend(1, [objects, paths[0], paths[1]], 4));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [30.0, 0.0], [15.0, 40.0]]));
+    let layer_list = push(&mut records, "MList", list(&[blend, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+pub(crate) fn multi_blend(parent: u32, lists: [u32; 3], paths: u16) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(paths);
+    w.id(0);
+    w.id(parent);
+    w.zeros(8);
+    for id in lists {
+        w.id(id);
+    }
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.0.extend(std::iter::repeat_n(0x5A, 32 + 6 * usize::from(paths)));
+    w.0
+}
+
+/// A compound path that names itself.
+pub fn cyclic_compound() -> Vec<u8> {
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let corner = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    // The compound path is the record after this list.
+    let children = push(&mut records, "MList", list(&[corner, 5]));
+    let compound = push(&mut records, "CompositePath", composite(0, children));
+    let layer_list = push(&mut records, "MList", list(&[compound]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 100.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block(layers));
+    pack(&records, block_id, props)
+}
+
 /// Named synthetic inputs for the reader fuzz target.
 pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds: Vec<_> = (8..=11).map(|v| (format!("demo-v{v}.fh"), demo_at(v))).collect();
@@ -865,6 +1084,11 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("many-paths.fh".into(), many_paths(32, 4)),
         ("compound-children.fh".into(), compound_children(32, 4)),
         ("text-on-path.fh".into(), text_on_path("Curved", 9)),
+        ("placed-image.fh".into(), placed_image(b"any image file", 9)),
+        ("near-ids.fh".into(), far_ids(0, 10)),
+        ("far-ids.fh".into(), far_ids(65_300, 9)),
+        ("blend-of-groups.fh".into(), blend_of_groups(9)),
+        ("cyclic-compound.fh".into(), cyclic_compound()),
     ]);
     seeds
 }

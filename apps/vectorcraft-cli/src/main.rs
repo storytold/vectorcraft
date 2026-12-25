@@ -161,7 +161,7 @@ USAGE:
       even where that draws differently from its PDF part or page (which can be older), as long as
       it can be read. --legacy-name-encoding reads the names in a .ai's or an EPS's editing data
       that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
-      swatches, brushes, symbols, variables and data sets, and data sets' text values) in
+      swatches, brushes, symbols, variables and data sets, and data sets' text values and graph labels) in
       windows-1252 (the default), macintosh, windows-949, shift_jis, gbk or big5. A PDF OUT omits the embedded native document unless --preserve-editing is
       given (the app's Save As PDF still defaults to keeping it). With --preserve-editing, when the
       attachment is written the result's warnings say so (it is left out, with its own warning, for
@@ -317,7 +317,8 @@ fn main() -> ExitCode {
 /// (`script.listInstalled`) and finds its Startup Scripts folder (`script.startup.run`, never run on its own), keeps each
 /// script's `Folder.userData` in the Script Data folder there, keeps File Info's
 /// metadata templates there and starts new documents from the New Document profiles there. `VECTORCRAFT_NO_PREFS` and
-/// `VECTORCRAFT_CONFIG_DIR` apply as they do there.
+/// `VECTORCRAFT_CONFIG_DIR` apply as they do there. `document.installFont` installs into the font store the Craft apps
+/// share.
 fn with_stores(mut h: Headless) -> Headless {
     prefs_dir::attach_scripts_dir(&mut h.session);
     prefs_dir::attach_startup_scripts_dir(&mut h.session);
@@ -332,6 +333,7 @@ fn with_stores(mut h: Headless) -> Headless {
     prefs_dir::attach_custom_dictionary(&mut h.session);
     prefs_dir::attach_arrowheads(&mut h.session);
     prefs_dir::attach_bevels(&mut h.session);
+    prefs_dir::attach_own_fonts(&mut h.session);
     h
 }
 
