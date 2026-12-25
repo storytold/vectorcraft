@@ -1970,6 +1970,15 @@ const BLACK_AND_S: &str = "[/DeviceN [/Black (S) cvn] /DeviceCMYK { 0 exch 0 4 -
 /// The same inks, S shown by the square of its tint.
 const SQUARED_S: &str = "[/DeviceN [/Black (S) cvn] /DeviceCMYK { dup mul 0 exch 0 4 -1 roll }]";
 
+/// An image whose matrix has no area is left out, and its pixels stop counting.
+#[test]
+fn a_skipped_devicen_image_releases_its_pixel_bytes() {
+    let image = devicen_image(BLACK_AND_S, 2, (2, 2), "", "8080").replace("[2 0 0 -2 0 2]", "[2 0 0 0 0 2]");
+    let without_image = image.replace(">> image", ">> pop");
+    let used = |body: &str| super::tests::run_looking(body, |it| it.used().0);
+    assert_eq!(used(&image), used(&without_image));
+}
+
 /// The image EPS export writes for art flattened with its spot inks, a DeviceN image whose tint
 /// transform adds its inks up: it opens as a separated image with each ink's plate, and each spot
 /// ink as a swatch of its color. It came in as RGB, its inks lost.

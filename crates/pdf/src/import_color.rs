@@ -56,8 +56,8 @@ const MAX_PROJECTION_STACK: usize = 16;
 const MAX_RASTER_INKS: usize = 32;
 /// Maximum number of distinct pixels a raster check remembers.
 const MAX_SHOWN_PIXELS: usize = 1 << 20;
-/// Number of tint evaluations between cancellation checks.
-const SHOWN_CANCEL_EVERY: usize = 4096;
+/// Number of pixels between cancellation checks.
+pub(crate) const SHOWN_CANCEL_EVERY: usize = 4096;
 
 /// The plates of a mixed-ink raster in source order, before their samples are read.
 pub(crate) struct RasterInks {
@@ -100,16 +100,14 @@ impl RasterInks {
             return false;
         }
         let mut seen = HashSet::new();
-        let mut evaluated = 0usize;
-        samples.chunks_exact(n).all(|px| {
+        samples.chunks_exact(n).enumerate().all(|(visited, px)| {
+            if visited.is_multiple_of(SHOWN_CANCEL_EVERY) && vectorcraft_doc::cancel::is_cancelled() {
+                return false;
+            }
             let key = px.iter().fold(0u32, |k, &v| (k << 8) | u32::from(v));
             if seen.contains(&key) {
                 return true;
             }
-            if evaluated.is_multiple_of(SHOWN_CANCEL_EVERY) && vectorcraft_doc::cancel::is_cancelled() {
-                return false;
-            }
-            evaluated += 1;
             if seen.len() < MAX_SHOWN_PIXELS {
                 seen.insert(key);
             }
@@ -131,8 +129,10 @@ impl RasterInks {
         // Equal source samples have equal tints under the same Decode array.
         let mut seen: HashSet<&[u8]> = HashSet::new();
         let mut last = None;
-        let mut evaluated = 0usize;
-        samples.pixels_with_tints().zip(amounts.chunks_exact(n)).all(|((px, tints), stored)| {
+        samples.pixels_with_tints().zip(amounts.chunks_exact(n)).enumerate().all(|(visited, ((px, tints), stored))| {
+            if visited.is_multiple_of(SHOWN_CANCEL_EVERY) && vectorcraft_doc::cancel::is_cancelled() {
+                return false;
+            }
             if last == Some(px) {
                 return true;
             }
@@ -140,10 +140,6 @@ impl RasterInks {
             if seen.contains(px) {
                 return true;
             }
-            if evaluated.is_multiple_of(SHOWN_CANCEL_EVERY) && vectorcraft_doc::cancel::is_cancelled() {
-                return false;
-            }
-            evaluated += 1;
             if seen.len() < MAX_SHOWN_PIXELS {
                 seen.insert(px);
             }

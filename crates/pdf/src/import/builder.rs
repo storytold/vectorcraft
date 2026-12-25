@@ -2239,6 +2239,7 @@ impl<'p> Builder<'p> {
     /// such an image can't be kept that way: the caller then draws its alternate appearance. A
     /// drawing context that can't keep it (overprint, blending, opacity, masks, groups) is decided
     /// apart from a plain one, so the same image drawn plainly elsewhere still keeps its plates.
+    /// Returns `true` when cancellation stops the raster so the caller skips its fallback.
     pub(super) fn draw_mixed_raster(
         &mut self,
         key: u128,
@@ -2316,6 +2317,9 @@ impl<'p> Builder<'p> {
             }
             drop(samples);
             let separated = Separated::new(w, h, plates).ok_or(unread)?;
+            if vectorcraft_doc::cancel::is_cancelled() {
+                return Ok(None);
+            }
             let blob = ImageBlob::separated_tiff(&separated, None, &[]).ok_or(unread)?;
             let alpha = match alpha {
                 Some(a) if a.data.iter().any(|&v| v != 255) => {
@@ -2323,10 +2327,12 @@ impl<'p> Builder<'p> {
                 }
                 _ => None,
             };
-            Ok((blob, alpha, any_mask, spots, scales))
+            Ok(Some((blob, alpha, any_mask, spots, scales)))
         })();
         let (blob, alpha, any_mask, spots, (sx, sy)) = match read {
-            Ok(image) => image,
+            Ok(Some(image)) => image,
+            Ok(None) => return true,
+            Err(_) if vectorcraft_doc::cancel::is_cancelled() => return true,
             Err(why) => {
                 self.mixed_raster_declines.insert((key, plain));
                 self.warn(why);

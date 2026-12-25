@@ -1634,16 +1634,12 @@ impl Interp<'_> {
     /// Place decoded pixels in user space (its unit square through the image matrix).
     fn place_image(&mut self, mut img: Pixels) -> Res {
         let m = img.matrix;
-        if m.determinant().abs() < 1e-12 {
+        let xf = (!self.g.null && m.determinant().abs() >= 1e-12).then(|| self.xf() * m.inverse());
+        let Some(xf) = xf.filter(|xf| xf.as_coeffs().iter().all(|v| v.is_finite()) && xf.determinant().abs() >= 1e-12) else {
+            let mask_bytes = img.fine_mask.as_ref().map_or(0, |(alpha, _, _)| alpha.len());
+            self.unalloc(img.bytes() + mask_bytes);
             return Ok(());
-        }
-        let xf = self.xf() * m.inverse();
-        if !xf.as_coeffs().iter().all(|v| v.is_finite()) || xf.determinant().abs() < 1e-12 {
-            return Ok(());
-        }
-        if self.g.null {
-            return Ok(());
-        }
+        };
         // A coarse image is drawn with hard pixels, and so is its mask, each by its own samples
         // and `Interpolate`. A file VectorCraft wrote says `Interpolate false` for its pixelated
         // images, whatever their size, and nothing for the others.

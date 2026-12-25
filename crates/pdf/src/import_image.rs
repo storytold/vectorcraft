@@ -38,7 +38,7 @@ use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_ic
 use vectorcraft_doc::separated::Separated;
 
 use crate::images::{MAX_ICC, valid_icc};
-use crate::import_color::ink_names;
+use crate::import_color::{SHOWN_CANCEL_EVERY, ink_names};
 
 /// A CMYK image read as RGB: why.
 pub(crate) const UNREAD: &str = "CMYK images whose samples couldn't be read in CMYK were imported in RGB";
@@ -618,15 +618,18 @@ fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<Im
 
 /// The ink amounts of DeviceN image `st` of `comps` colorants (`width` × `height` pixels), a byte
 /// per colorant, interleaved, with the decoded samples retained for checking the alternate.
-/// Returns `None` if the samples can't be read or fit ([`plates_fit`]), or the soft mask declares
-/// a Matte color ([`has_matte`]).
+/// Returns `None` on cancellation, if the samples can't be read or fit ([`plates_fit`]),
+/// or if the soft mask declares a Matte color ([`has_matte`]).
 pub(crate) fn ink_amounts<'a>(st: &Stream<'a>, comps: usize, width: u32, height: u32) -> Option<(DeviceNSamples<'a>, Vec<u8>)> {
     if has_matte(st) || !plates_fit(width, height, comps) {
         return None;
     }
     let samples = devicen_samples(st, comps, width, height)?;
     let mut amounts = reserved(samples.pixels.checked_mul(comps)?).ok()?;
-    for tints in samples.tints() {
+    for (visited, tints) in samples.tints().enumerate() {
+        if visited.is_multiple_of(SHOWN_CANCEL_EVERY) && vectorcraft_doc::cancel::is_cancelled() {
+            return None;
+        }
         amounts.extend(tints.map(|t| (t.clamp(0.0, 1.0) * 255.0).round() as u8));
     }
     Some((samples, amounts))
