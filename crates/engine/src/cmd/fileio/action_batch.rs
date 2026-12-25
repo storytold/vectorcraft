@@ -728,7 +728,8 @@ impl SameDocument {
     /// with the name that was placed counts.
     fn still_placed(&self, st: &crate::DocState) -> Vec<vectorcraft_doc::NodeId> {
         let restored = st.history_restores != self.restores;
-        let same = |n: &vectorcraft_doc::Node, name: &String| matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }) && n.name.as_ref() == Some(name);
+        let same =
+            |n: &vectorcraft_doc::Node, name: &String| matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }) && n.name.as_ref() == Some(name);
         let placed = self.placed.borrow();
         placed.iter().filter(|(id, name)| st.doc.node(*id).is_some_and(|n| !restored || same(n, name))).map(|(id, _)| *id).collect()
     }
