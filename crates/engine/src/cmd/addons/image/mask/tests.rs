@@ -1,6 +1,7 @@
 use craft_geom::Rect;
 use image::DynamicImage;
 use serde_json::{Value, json};
+use vectorcraft_color::cms::Model;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
@@ -341,7 +342,7 @@ fn own_pixel(d: &Document, id: NodeId, x: usize, y: usize) -> [u8; 4] {
 fn a_recolor_keeps_the_hidden_pixels_hidden() {
     for (command, params) in [
         ("edit.colors.invert", json!({})),
-        ("edit.colors.toCMYK", json!({})),
+        ("edit.colors.adjustBalance", json!({"mode": "cmyk", "k": 20, "convert": true})),
         ("edit.colors.toGrayscale", json!({})),
         ("recolor.apply", json!({"map": {"#00ff00": "#0000ff", "#c80000": "#ffff00"}})),
     ] {
@@ -674,15 +675,25 @@ fn a_recolor_into_the_key_color_hides_nothing_more() {
     }
 }
 
-/// An image with pixels a mask hides stays RGB in Convert to CMYK, so its mask can still be
-/// changed. With a mask that hides nothing it becomes a CMYK image.
+/// Convert to CMYK leaves an image with pixels a mask hides, and its mask, as they are, however often
+/// it runs, so the mask can still be changed. With a mask that hides nothing the image becomes a
+/// CMYK image, and the mask's key color is converted with it.
 #[test]
-fn convert_to_cmyk_keeps_a_masked_image_rgb() {
+fn convert_to_cmyk_leaves_a_masked_image_as_it_is() {
     for (back, cmyk) in [([0, 255, 0], false), ([255, 255, 255], true)] {
         let (mut s, id) = open(&png(on_color(back)));
         s.execute(COLOR_MASK, &hide_green()).unwrap();
-        s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+        let (before, steps) = (doc(&s).clone(), undo_len(&s));
+        for changed in [usize::from(cmyk), 0] {
+            let r = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+            assert_eq!(r["changed"], changed, "{back:?}");
+            assert_eq!(r.get("warning").is_none(), cmyk, "{back:?}: an image left as it is gives a warning: {r}");
+        }
+        assert_eq!(undo_len(&s), steps + usize::from(cmyk), "{back:?}");
         let d = doc(&s);
+        assert_eq!(d.layers == before.layers, !cmyk, "{back:?}");
+        let [r, g, b, _] = Color::rgb8(0, 255, 0).in_model(Model::Cmyk).to_rgba8(1.0);
+        assert_eq!(mask_of(d, id).unwrap().colors, [if cmyk { [r, g, b] } else { [0, 255, 0] }], "{back:?}: the key color");
         assert_eq!(d.images[&image_of(d, id).key].is_cmyk(), cmyk, "{back:?}");
         assert_eq!(drawn(d, id, 4, 4)[3], 255, "{back:?}");
         assert_eq!(s.execute(COLOR_MASK, &hide_white()).is_err(), cmyk, "{back:?}: a CMYK image can't be masked");

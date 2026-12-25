@@ -24,7 +24,7 @@ use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind, source_icc};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind, NotCmyk, source_icc};
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
 use vectorcraft_render::encode::quantize::{Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_to};
@@ -61,9 +61,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to CMYK",
             ["Edit", "Edit Colors"],
             None,
-            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) → {changed, notChanged, warning?}",
+            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert; an RGB image with transparent pixels, or with pixels a Color Mask hides, can't be stored as CMYK, stays as it is and is counted in the warning) → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is, warningDetails? (with images that stayed: the same warnings as separate strings)}",
             has_selection,
-            |s, p| recolor(s, p, "edit.colors.toCMYK", "Convert to CMYK", &to_cmyk)
+            |s, p| recolor_to_cmyk(s, p, "edit.colors.toCMYK", "Convert to CMYK", &to_cmyk)
         ),
         cmd!(
             "edit.colors.toGrayscale",
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Adjust Color Balance…",
             ["Edit", "Edit Colors"],
             None,
-            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
+            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
             has_selection,
             adjust_balance
         ),
@@ -254,16 +254,8 @@ fn to_cmy(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let kept = Cell::new(0);
     let images = InkImages { pixel: &pixel, kept: Some(&kept) };
-    let mut out = run_pass(s, p, C, "Convert to CMY", Recolor { ink_images: Some(images), ..Recolor::with_links(Scope::of(p, C)?, &color, &paint) })?;
-    let images = match kept.get() {
-        0 => return Ok(out),
-        1 => "1 image that can't be stored as CMYK, such as one with transparent pixels, was left unchanged".to_string(),
-        n => format!("{n} images that can't be stored as CMYK, such as ones with transparent pixels, were left unchanged"),
-    };
-    let warnings: Vec<String> = out.get("warning").and_then(Value::as_str).map(str::to_string).into_iter().chain([images]).collect();
-    out["warning"] = json!(warnings.join(". "));
-    out["warningDetails"] = json!(warnings);
-    Ok(out)
+    let out = run_pass(s, p, C, "Convert to CMY", Recolor { ink_images: Some(images), ..Recolor::with_links(Scope::of(p, C)?, &color, &paint) })?;
+    Ok(with_kept_images(out, kept.get()))
 }
 
 pub(crate) fn to_gray(c: Color) -> Color {
@@ -297,15 +289,18 @@ struct InkImages<'a> {
 }
 
 impl InkImages<'_> {
-    /// The CMYK copy of `blob`, `Ok(None)` when it prints no black already and `Err` when it stays
-    /// as it is because it can't be stored without black.
-    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<ImageBlob>, ()> {
-        match blob.map_colors(use_embedded_profile, self.pixel) {
+    /// The CMYK copy of `blob`, `Ok(None)` when it prints no black already and [`NotCmyk`] when it
+    /// stays as it is because it can't be stored without black.
+    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<ImageBlob>, NotCmyk> {
+        // A CMYK file whose inks can't be read is taken by the colors it shows, to drop its black.
+        let new =
+            if blob.is_cmyk() { blob.map_colors(use_embedded_profile, self.pixel) } else { blob.convert_to_cmyk(use_embedded_profile, self.pixel)? };
+        match new {
             Some(new) if new.is_cmyk() => Ok(Some(new)),
-            // Transparent pixels made it an RGB copy.
-            Some(_) => Err(()),
+            // The transparent pixels of a CMYK image made it an RGB copy.
+            Some(_) => Err(NotCmyk),
             None if blob.has_black() == Some(false) => Ok(None),
-            None => Self::without_faint_black(blob).map(Some).ok_or(()),
+            None => Self::without_faint_black(blob).map(Some).ok_or(NotCmyk),
         }
     }
 
@@ -323,13 +318,6 @@ impl InkImages<'_> {
         // `cmyk_icc_profile` reads none from a TIFF of 32-bit samples.
         let icc = blob.cmyk_icc_profile().or_else(|| tiff_icc_profile(&blob.bytes));
         ImageBlob::cmyk_tiff_with_icc_at(&inks, icc.as_deref(), vectorcraft_doc::ppi::resolution(&blob.bytes))
-    }
-
-    /// Count an image that stays as it is.
-    fn keep(self) {
-        if let Some(kept) = self.kept {
-            kept.set(kept.get() + 1);
-        }
     }
 }
 
@@ -381,13 +369,18 @@ pub(crate) struct Recolor<'a> {
     scope: Scope,
     /// Recolored images are stored with one gray channel ([`ImageBlob::map_gray`]).
     gray_images: bool,
+    /// `f` only converts colors to CMYK: an image that can't be stored as a CMYK image keeps its
+    /// pixels ([`ImageBlob::convert_to_cmyk`]), so running the pass again changes nothing, and is
+    /// counted here, except in a [`Self::trial`] pass.
+    to_cmyk: Option<&'a Cell<usize>>,
     /// Makes each embedded image's new copy in place of `f` (`None`: it stays as it is).
     remake: Option<&'a Remake<'a>>,
     /// Stores embedded images only as CMYK images, mapped in place of `f`.
     ink_images: Option<InkImages<'a>>,
     /// Image key, embedded-profile policy and whether a color mask hides pixels → the key of its
-    /// recolored copy (`None`: unchanged), and whether `ink_images` counts it as kept.
-    images: HashMap<(String, bool, bool), (Option<String>, bool)>,
+    /// recolored copy (`None`: unchanged, [`NotCmyk`]: unchanged and counted in `to_cmyk` or by
+    /// `ink_images`).
+    images: HashMap<(String, bool, bool), std::result::Result<Option<String>, NotCmyk>>,
     /// Key of a recolored image and the color mask its original had (as text) → its new color mask.
     masks: HashMap<(String, String), ColorMask>,
     /// The pass only finds out what it would change ([`Self::would_change`]): color masks stay.
@@ -408,6 +401,7 @@ impl<'a> Recolor<'a> {
             links: None,
             scope,
             gray_images: false,
+            to_cmyk: None,
             remake: None,
             ink_images: None,
             images: HashMap::new(),
@@ -438,6 +432,7 @@ impl<'a> Recolor<'a> {
         Self {
             links: self.links,
             gray_images: self.gray_images,
+            to_cmyk: self.to_cmyk,
             remake: self.remake,
             ink_images: self.ink_images.map(|i| InkImages { kept: None, ..i }),
             skip: self.skip.clone(),
@@ -551,36 +546,41 @@ impl<'a> Recolor<'a> {
     fn image(&mut self, d: &Document, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
         let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
         let cache_key = (key.to_owned(), use_embedded_profile, masked);
-        if let Some((done, stays)) = self.images.get(&cache_key) {
-            if *stays && let Some(images) = self.ink_images {
-                images.keep();
-            }
-            return done.clone();
-        }
-        let blob = d.images.get(key)?;
-        let mut stays = false;
-        let new = if let Some(images) = self.ink_images {
-            let new = if masked { Err(()) } else { images.convert(blob, use_embedded_profile) };
-            stays = new.is_err();
-            if stays {
-                images.keep();
-            }
-            new.unwrap_or_default()
+        let new = if let Some(done) = self.images.get(&cache_key) {
+            done.clone()
         } else {
-            self.recoloured(blob, use_embedded_profile, masked)
+            let blob = d.images.get(key)?;
+            let new = if masked && (self.ink_images.is_some() || self.to_cmyk.is_some()) {
+                Err(NotCmyk)
+            } else if let Some(images) = self.ink_images {
+                images.convert(blob, use_embedded_profile)
+            } else if self.to_cmyk.is_some() {
+                blob.convert_to_cmyk(use_embedded_profile, self.f)
+            } else {
+                Ok(self.recoloured(blob, use_embedded_profile, masked))
+            };
+            let new = new.map(|copy| {
+                copy.map(|blob| {
+                    let k = blob.content_key();
+                    self.new_images.push((k.clone(), blob));
+                    k
+                })
+            });
+            self.images.insert(cache_key, new.clone());
+            new
         };
-        let new = new.map(|blob| {
-            let k = blob.content_key();
-            self.new_images.push((k.clone(), blob));
-            k
-        });
-        self.images.insert(cache_key, (new.clone(), stays));
-        new
+        if new.is_err()
+            && !self.trial
+            && let Some(kept) = self.to_cmyk.or_else(|| self.ink_images.and_then(|i| i.kept))
+        {
+            kept.set(kept.get() + 1);
+        }
+        new.unwrap_or_default()
     }
 
-    /// Image `blob` recoloured, `None` when no pixel changes (`masked`: see [`Self::image`]). A
-    /// pass with `ink_images` converts whole images there ([`InkImages::convert`]), and only the
-    /// key colors of color masks here.
+    /// Image `blob` recoloured, `None` when no pixel changes (`masked`: see [`Self::image`]). An
+    /// image that isn't stored as CMYK shows its new inks in RGB. A pass with `ink_images` converts
+    /// whole images there ([`InkImages::convert`]), and only the key colors of color masks here.
     fn recoloured(&self, blob: &ImageBlob, use_embedded_profile: bool, masked: bool) -> Option<ImageBlob> {
         let f = self.ink_images.map_or(self.f, |images| images.pixel);
         if let Some(remake) = self.remake {
@@ -765,6 +765,29 @@ pub(crate) fn recolor_except(s: &mut Session, p: &Value, cmd: &str, label: &str,
 /// [`recolor`] where `f` gives gray colors, so embedded images are stored with one gray channel.
 fn recolor_gray(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(Color) -> Color) -> Result<Value> {
     run_pass(s, p, cmd, label, Recolor { gray_images: true, ..Recolor::new(Scope::of(p, cmd)?, f) })
+}
+
+/// [`recolor`] where `f` only converts colors to CMYK, so an embedded image that can't be stored as
+/// a CMYK image stays as it is and is counted in the reply ([`with_kept_images`]).
+fn recolor_to_cmyk(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(Color) -> Color) -> Result<Value> {
+    let kept = Cell::new(0);
+    let out = run_pass(s, p, cmd, label, Recolor { to_cmyk: Some(&kept), ..Recolor::new(Scope::of(p, cmd)?, f) })?;
+    Ok(with_kept_images(out, kept.get()))
+}
+
+/// The reply `out` of a pass that left `kept` images as they are because they can't be stored as
+/// CMYK images: its `warning` counts them, and its `warningDetails` then lists each warning on its
+/// own.
+fn with_kept_images(mut out: Value, kept: usize) -> Value {
+    let images = match kept {
+        0 => return out,
+        1 => "1 image that can't be stored as CMYK, such as one with transparent pixels, was left unchanged".to_string(),
+        n => format!("{n} images that can't be stored as CMYK, such as ones with transparent pixels, were left unchanged"),
+    };
+    let warnings: Vec<String> = out.get("warning").and_then(Value::as_str).map(str::to_string).into_iter().chain([images]).collect();
+    out["warning"] = json!(warnings.join(". "));
+    out["warningDetails"] = json!(warnings);
+    out
 }
 
 /// [`recolor`] with solid colours and gradient stops mapped through `links`, with their swatch
@@ -1180,7 +1203,12 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         let out = adjust(c);
         if convert { out } else { keep_model(c, out) }
     };
-    if convert && mode == "gray" { recolor_gray(s, p, C, "Adjust Colors", &f) } else { recolor(s, p, C, "Adjust Colors", &f) }
+    match mode.as_str() {
+        "gray" if convert => recolor_gray(s, p, C, "Adjust Colors", &f),
+        // With no ink moved, only the conversion is left.
+        "cmyk" if convert && ["c", "m", "y", "k"].iter().all(|k| g(k) == 0.0) => recolor_to_cmyk(s, p, C, "Adjust Colors", &f),
+        _ => recolor(s, p, C, "Adjust Colors", &f),
+    }
 }
 
 enum BlendOrder {
