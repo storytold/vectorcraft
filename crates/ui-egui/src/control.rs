@@ -1683,6 +1683,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
             }
+            // The app's own commands are not in that check: params that aren't an object would run them
+            // with their defaults.
+            if let Err(e) = vectorcraft_engine::cmd::params::check_object(id, &params) {
+                return err(e.to_string());
+            }
             if method == "ui.menu.invoke"
                 && let Some(reply) = invoke_as_menu(app, ctx, id, &params)
             {
@@ -1991,7 +1996,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
         },
         "app.save" | "app.export" => {
-            let mut p = if p.is_object() { p.clone() } else { json!({}) };
+            // The key check below refuses params that aren't an object.
+            let mut p = if p.is_null() { json!({}) } else { p.clone() };
             // `wait: true`: the file is written before the reply, whatever Background Save and
             // Background Export are set to, so the reply is the written file or the error.
             let wait = match crate::menus::opt_bool(&p, "wait") {

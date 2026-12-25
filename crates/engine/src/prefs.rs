@@ -286,6 +286,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
+    /// Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers Panel (VectorCraft's own, off
+    /// by default): a click on a row of the Layers panel leaves the arrow keys with the canvas, where they nudge the
+    /// selected art. Off, they move the highlight through the rows. A click there that selects art leaves them with the
+    /// canvas either way, and a click after it on the square or circle of a row with no art to select leaves them there
+    /// unless Tab gave them to the rows in between.
+    pub arrow_keys_nudge_after_layers_click: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
@@ -500,7 +506,7 @@ pub struct Prefs {
     pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
-    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
+    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes document tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
@@ -1080,6 +1086,7 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
+            arrow_keys_nudge_after_layers_click: false,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
             cmd_drag_scales_handles: false,

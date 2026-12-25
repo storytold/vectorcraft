@@ -65,7 +65,7 @@ use std::collections::BTreeSet;
 
 use craft_geom::{BezPath, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, Unit};
 
@@ -173,6 +173,12 @@ pub struct HoverTarget {
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// The press `ev`, made on the document `shown` while an edit the press entered (a length typed in a panel) has
+    /// already made it `now`. The selection tools, Free Transform, Magic Wand and Eyedropper pick from `shown`, where the
+    /// press was aimed, and drag the art as it is `now`. Other tools press on the document as it is now.
+    fn press_shown(&mut self, _shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(now, ev)
+    }
     /// Cmd/Ctrl was released during the current press.
     fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
@@ -183,6 +189,17 @@ pub trait Tool: Send {
     /// Escape, as during a drag.
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.key(cx, ToolKey::Escape, Mods::default())
+    }
+    /// Does a press of the tool, let go outside the app's window, sample the color on the screen
+    /// there ([`Self::screen_sample`])? The frontend then gives the tool the press only once it is
+    /// let go inside the window.
+    fn samples_screen(&self) -> bool {
+        false
+    }
+    /// Where a color sampled from the screen goes: the params of `paint.sampleColor` besides the
+    /// color. By default it becomes the active fill or stroke of the selection.
+    fn screen_sample(&self, _cx: &ToolContext) -> Value {
+        json!({})
     }
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
@@ -1145,6 +1162,12 @@ mod cursor_tests {
             ("symbolScreener", Cursor::SymbolScreener),
             ("symbolStyler", Cursor::SymbolStyler),
             ("mesh", Cursor::MeshAdd),
+            ("lineSegment", Cursor::LineSegment),
+            ("arc", Cursor::Arc),
+            (three_point_arc::ID, Cursor::ThreePointArc),
+            ("spiral", Cursor::Spiral),
+            ("rectangularGrid", Cursor::RectangularGrid),
+            ("polarGrid", Cursor::PolarGrid),
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");

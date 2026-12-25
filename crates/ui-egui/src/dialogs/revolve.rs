@@ -5,12 +5,12 @@
 
 use std::sync::{Arc, RwLock};
 
-use craft::behavior::{DisplayOrder, IconId, ItemSource, Mixed, SelectionChange};
+use craft::behavior::{DisplayOrder, IconId, ItemSource, Mixed};
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Swatch;
 use craft::ui::contract::Entry;
-use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
 use craft::ui::dialog::FieldRefusal;
 use craft::ui::form::SliderFieldLayout;
 use craft::ui::layout_components::{Row, Stack};
@@ -27,6 +27,7 @@ use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_RE
 use super::form::json_of;
 use super::three_d::Data;
 use crate::VectorcraftApp;
+use crate::tab_picks::picked_tab;
 
 /// Where the rows are shown: the dialog has the gizmos' companions (Show axis, Reset all); the panel adds Materials.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,22 +93,21 @@ impl ItemSource<usize> for Titles {}
 /// The row of page tabs; a pick writes `__page`.
 fn page_row(pages: Vec<(&'static str, &'static str)>) -> Param {
     Param::custom("__page", "", move |ui, fields, _| {
-        let titles = Titles(pages.iter().map(|(_, t)| (*t).to_string()).collect());
-        let out = TabStrip::new(tl!("Page")).id_salt("three-d-page").kind(TabKind::Text).shown(page_at(fields, &pages)).show_items(
-            ui,
-            &titles,
-            &mut |k, _| Tab::new(titles.0[*k].clone()).id_salt(("tab", *k)),
-        );
-        let picked = out.response.events.into_iter().find_map(|e| match e {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
-            _ => None,
-        });
-        if let Some((key, _)) = picked.and_then(|k| pages.get(k)) {
-            fields.set("__page", (*key).to_string());
-        }
+        page_tabs(ui, fields, &pages);
         ui.response()
     })
     .full_width()
+}
+
+/// The strip of page tabs over `fields`.
+fn page_tabs(ui: &mut egui::Ui, fields: &mut DialogFields, pages: &[(&'static str, &'static str)]) {
+    let titles = Titles(pages.iter().map(|(_, t)| (*t).to_string()).collect());
+    let shown = page_at(fields, pages);
+    let strip = TabStrip::new(tl!("Page")).id_salt("three-d-page").kind(TabKind::Text).shown(shown);
+    let out = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.0[*k].clone()).id_salt(("tab", *k)));
+    if let Some((key, _)) = picked_tab(out, Some(&shown)).and_then(|k| pages.get(k)) {
+        fields.set("__page", (*key).to_string());
+    }
 }
 
 /// A field's value as JSON: structured values as stored, scalars by their kind.
@@ -596,8 +596,24 @@ fn lighting_rows(data: &Data, fields: &DialogFields, rows: &Rows, place: Place, 
         shaded(lighting_presets_row(effect)),
         shaded(light_editor(data, place, false)),
         shaded(place.lighting_row(rows.percent("ambient", tl!("Ambient Light"), (0.0, 200.0)))),
-        shaded(rows.flag("shadow", tl!("Shadows"))),
     ];
+    let environment = [
+        shaded(rows.choice(effect, "environment", tl!("Environment")).tooltip(tl!(
+            "The surroundings the surface reflects, scaled by Ambient Light. A rendered image shows Studio as even light without reflections."
+        ))),
+        shaded(place.lighting_row(rows.degrees("environmentRotation", tl!("Environment Rotation"), (-180.0, 180.0), 1))),
+        shaded(place.lighting_row(rows.percent("environmentIntensity", tl!("Environment Intensity"), (0.0, 200.0)))),
+    ];
+    if place == Place::Panel {
+        // A frame's rows have a label column of their own: in the page's, these long labels would put every label of the
+        // page above its slider at the width the panel opens at.
+        out.push(Param::framed(""));
+        out.extend(environment);
+        out.push(Param::section_end("environmentEnd"));
+    } else {
+        out.extend(environment);
+    }
+    out.push(shaded(rows.flag("shadow", tl!("Shadows"))));
     if fields.bool("shadow").unwrap_or(false) || fields.is_mixed("shadow") {
         out.push(shaded(rows.choice(effect, "shadowPosition", tl!("Position"))));
         out.push(shaded(place.lighting_row(rows.percent("shadowDistance", tl!("Distance from Object"), (0.0, 100.0)))));
