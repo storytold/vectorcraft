@@ -11,6 +11,7 @@ use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeId, NodeKind
 use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
 use super::{MAX_NEST, Writer, Xy};
+use crate::ai_editing::AiVersion;
 use crate::import::MAX_SYMBOLS;
 use crate::ps;
 
@@ -112,18 +113,19 @@ impl OmissionFacts {
 }
 
 /// Has `n` a shown stroke that is written as its filled outline or its brush's art: one that a plain
-/// line can't draw, and in version 14 data (`v14`) one with a gradient ([`Writer::direct_stroke`])?
-/// A gradient the data can't hold is written as its average color ([`Writer::items`]), which a plain
-/// line draws. One along or across the stroke doesn't count here either: [`holds_gradient_art`]
-/// tells of it.
-fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
+/// line can't draw, and in the data of a `version` before 16 one with a gradient
+/// ([`Writer::direct_stroke`])? A gradient the data can't hold is written as its average color
+/// ([`Writer::items`]), which a plain line draws. One along or across the stroke doesn't count here
+/// either: [`holds_gradient_art`] tells of it.
+fn outlines_a_stroke(n: &Node, version: AiVersion) -> bool {
+    let outlined = !version.holds(16);
     super::visible_items(n).into_iter().any(|i| {
         let AppearanceItem::Stroke(s) = i else { return false };
         if s.path_gradient().is_some() {
             let averaged = StrokeLayer { paint: Paint::solid(Color::BLACK), ..s.clone() };
             return !crate::ai_ops::plain_stroke(&averaged);
         }
-        !crate::ai_ops::plain_stroke(s) || (v14 && matches!(&s.paint, Paint::Gradient(g) if super::paints::writable_gradient(&g.gradient)))
+        !crate::ai_ops::plain_stroke(s) || (outlined && matches!(&s.paint, Paint::Gradient(g) if super::paints::writable_gradient(&g.gradient)))
     })
 }
 
@@ -133,9 +135,9 @@ fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
 /// of their own: its fills come before the other children and move them, and its strokes come after
 /// them. The clipping path itself is then unpainted. A gradient written as art is one it can't
 /// paint, but under an opacity mask it is the average color, which the path can.
-fn moved_in_clip(first: &Node, i: usize, count: usize, v14: bool) -> bool {
-    let gradient_art = first.extras().mask.is_none() && holds_gradient_art(first, v14);
-    let apart = gradient_art || super::splits(first) || outlines_a_stroke(first, v14);
+fn moved_in_clip(first: &Node, i: usize, count: usize, version: AiVersion) -> bool {
+    let gradient_art = first.extras().mask.is_none() && holds_gradient_art(first, version);
+    let apart = gradient_art || super::splits(first) || outlines_a_stroke(first, version);
     super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
 }
 
@@ -169,11 +171,16 @@ fn serialized(overrides: &[vectorcraft_doc::SymbolOverride], most: usize) -> Opt
     Some(json.bytes)
 }
 
-/// Whether the targets of the changes `overrides` to `art` remain safe after import. `v14`: the data
-/// is version 14's.
-fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omissions: &mut HashMap<*const Node, OmissionFacts>, v14: bool) -> bool {
+/// Whether the targets of the changes `overrides` to `art` remain safe after import. `version`: the
+/// data's.
+fn changes_kept(
+    art: &Node,
+    overrides: &[vectorcraft_doc::SymbolOverride],
+    omissions: &mut HashMap<*const Node, OmissionFacts>,
+    version: AiVersion,
+) -> bool {
     for o in overrides {
-        let Some(n) = kept_part(art, &o.path, !o.is_empty(), omissions, v14) else { return false };
+        let Some(n) = kept_part(art, &o.path, !o.is_empty(), omissions, version) else { return false };
         // A part written as several objects is a group, and one with a stroke alone written as its
         // outline is a filled path: it takes a change of its opacity or blending mode, but none of its
         // fill or stroke, and a path past the part names an object in the group. A single fill's or
@@ -181,7 +188,7 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !o.is_empty() {
             let kept = match super::visible_items(n).as_slice() {
                 [one] if super::translucent(one) => false,
-                _ if super::splits(n) || outlines_a_stroke(n, v14) => {
+                _ if super::splits(n) || outlines_a_stroke(n, version) => {
                     o.fill.is_none() && o.stroke.is_none() && vectorcraft_doc::symbol_overrides::part(art, &o.path).is_some()
                 }
                 _ => true,
@@ -193,7 +200,7 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
         // A part painted with such a gradient is a group in the definition, which a new fill or
         // stroke would paint over, and a path past the part names an object in the group.
         if !o.is_empty()
-            && holds_gradient_art(n, v14)
+            && holds_gradient_art(n, version)
             && (o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none())
         {
             return false;
@@ -309,8 +316,14 @@ pub(super) fn asked_symbols<'a: 'd, 'd>(
 
 /// The object of `art` that `path` names, or the last one on the way to it; `None` when the path
 /// names another object once the editing data is read back. `used`: something is kept for the object,
-/// so its place in a clipping group counts ([`moved_in_clip`]). `v14`: the data is version 14's.
-fn kept_part<'n>(art: &'n Node, path: &[u32], used: bool, omissions: &mut HashMap<*const Node, OmissionFacts>, v14: bool) -> Option<&'n Node> {
+/// so its place in a clipping group counts ([`moved_in_clip`]). `version`: the data's.
+fn kept_part<'n>(
+    art: &'n Node,
+    path: &[u32],
+    used: bool,
+    omissions: &mut HashMap<*const Node, OmissionFacts>,
+    version: AiVersion,
+) -> Option<&'n Node> {
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }
@@ -320,7 +333,7 @@ fn kept_part<'n>(art: &'n Node, path: &[u32], used: bool, omissions: &mut HashMa
     let mut n = art;
     for &i in path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
         let Some(kids) = group_kids(n) else { break };
-        if n.clips() && used && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
+        if n.clips() && used && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), version)) {
             return None;
         }
         let Some(c) = kids.get(i as usize) else { break };
@@ -387,7 +400,7 @@ impl Writer<'_> {
                 }
                 return false;
             };
-            if !changes_kept(&sym.art, overrides, &mut self.symbol_omissions, self.v14) {
+            if !changes_kept(&sym.art, overrides, &mut self.symbol_omissions, self.version) {
                 return false;
             }
             let changes = hex_encode(&json);
@@ -425,7 +438,7 @@ impl Writer<'_> {
         let v = doc.symbol_variant(name)?;
         let base = doc.symbols.iter().find(|s| s.name == v.of)?;
         let json = serde_json::to_vec(&v).ok()?;
-        let kept = v.swaps.iter().all(|s| kept_part(&base.art, &s.path, true, &mut self.symbol_omissions, self.v14).is_some());
+        let kept = v.swaps.iter().all(|s| kept_part(&base.art, &s.path, true, &mut self.symbol_omissions, self.version).is_some());
         (kept && json.len() <= MAX_OVERRIDES_BYTES).then_some(json)
     }
 
@@ -737,7 +750,7 @@ impl Writer<'_> {
         if scale > 1.0 {
             self.symbol_scales.insert(name.to_string(), scale);
         }
-        let ae = if self.v14 { "" } else { "0 Ae\n" };
+        let ae = if self.version.number().is_some() { "" } else { "0 Ae\n" };
         let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n{ae}{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
         self.defined_symbols.insert(name.to_string());
         self.typed_definitions += usize::from(self.texts.added_since(texts));
@@ -770,12 +783,12 @@ impl Writer<'_> {
 
     /// The symbol list, after the palette: the names of the symbols defined in the document's order
     /// (the Symbols panel's), between `%AI24_BeginSymbolList` and `%AI24_EndSymbolList`
-    /// (`%AI10_BeginSymbolList` and `%AI10_EndSymbolList` in version 14 data) in a non-printing block.
+    /// (`%AI10_BeginSymbolList` and `%AI10_EndSymbolList` in an older version's data) in a non-printing block.
     pub(in crate::ai_editing) fn symbol_list(&self, s: &mut String) {
         if self.symbol_defs.is_empty() {
             return;
         }
-        let since = if self.v14 { 10 } else { 24 };
+        let since = if self.version.number().is_some() { 10 } else { 24 };
         let _ = writeln!(s, "%AI5_Begin_NonPrinting\nNp\n%AI{since}_BeginSymbolList");
         for sym in &self.symbol_doc.symbols {
             if self.defined_symbols.contains(&sym.name) {
