@@ -3250,9 +3250,13 @@ mod tests {
         let before = vectorcraft_doc::swatches::swatch_scans();
         clip.import_used(&mut d, &used, &SwatchChoices::default(), false).unwrap();
         assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, 0);
-        let expected: BTreeSet<String> = (0..N).map(|i| if i < 2 { format!("Dots{i} 2") } else { format!("Dots{i}") }).collect();
-        assert_eq!(d.patterns.iter().skip(1).map(|p| p.name.clone()).collect::<BTreeSet<_>>(), expected);
-        assert_eq!(d.swatches.iter().skip(1).map(|w| w.name.clone()).collect::<BTreeSet<_>>(), expected);
+        let sorted = |mut names: Vec<String>| {
+            names.sort_unstable();
+            names
+        };
+        let expected = sorted((0..N).map(|i| if i < 2 { format!("Dots{i} 2") } else { format!("Dots{i}") }).collect());
+        assert_eq!(sorted(d.patterns.iter().skip(1).map(|p| p.name.clone()).collect()), expected);
+        assert_eq!(sorted(d.swatches.iter().skip(1).map(|w| w.name.clone()).collect()), expected);
         // Pasted again, each is the one the first paste added.
         let again = clip.import_used(&mut d, &used, &SwatchChoices::default(), false).unwrap();
         assert_eq!((again.added, d.patterns.len()), (0, N + 1));
