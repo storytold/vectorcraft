@@ -49,7 +49,7 @@ use super::Live;
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_event, commit_panel_preview, end_preview, removed_preview_may_commit, settle_open_preview, settle_other_preview};
 use crate::font_menu;
-use crate::panels::{pstate, set_pstate};
+use crate::panels::{option_rows, pstate, set_pstate};
 
 /// The stored character style: the selected range's (or the caret's) while the Type
 /// tool edits text, else the first selected text object's first run (including groups). With it, the paragraph
@@ -2443,9 +2443,11 @@ fn position_toggle(position: &str, p: &str) -> Value {
     json!({"position": if position == p { "normal" } else { p }})
 }
 
-/// A panel menu row: a command with its label and state, a separator, or a submenu.
+/// A panel menu row: a command with its label and state, a command that takes both from the command catalog
+/// ([`option_rows`]), a separator, or a submenu.
 enum Item {
     Row(CommandRef, String, CommandState),
+    Option(&'static str),
     Separator,
     Submenu(String, Vec<Item>),
 }
@@ -2553,6 +2555,8 @@ fn menu_items(app: &VectorcraftApp) -> Vec<Item> {
         option("options", !app.ui.character_hide_options, tl!("Hide Options"), tl!("Show Options")),
         option("snapToGlyph", app.ui.snap_to_glyph_options, tl!("Hide Snap to Glyph Options"), tl!("Show Snap to Glyph Options")),
         option("fontHeight", app.ui.character_font_height, tl!("Hide Font Height Options"), tl!("Show Font Height Options")),
+        Item::Option(option_rows::EAST_ASIAN),
+        Item::Option(option_rows::INDIC),
         Item::Separator,
         toggle("allCaps", tl!("All Caps"), has),
         toggle("underline", tl!("Underline"), has),
@@ -2607,6 +2611,7 @@ fn panel_rows(items: Vec<Item>) -> Vec<PanelRow> {
         .into_iter()
         .map(|item| match item {
             Item::Row(command, ..) => PanelRow::Command(command),
+            Item::Option(id) => option_rows::row(id),
             Item::Separator => PanelRow::Separator,
             Item::Submenu(label, rows) => PanelRow::Submenu(label.into(), panel_rows(rows)),
         })
@@ -2618,14 +2623,15 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     panel_rows(menu_items(app))
 }
 
-/// Gives each row of the Character panel menu its label, check and enabled state.
+/// Gives each row of the Character panel menu its label, check and enabled state, except the ones the command catalog
+/// gives theirs.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     fn record(items: Vec<Item>, states: &mut CommandStates) {
         for item in items {
             match item {
                 Item::Row(command, label, state) => states.set(command, state.title(label)),
                 Item::Submenu(_, rows) => record(rows, states),
-                Item::Separator => {}
+                Item::Option(_) | Item::Separator => {}
             }
         }
     }

@@ -3,6 +3,7 @@ use super::state::{command_shortcuts, hidden_when_disabled};
 use super::tree::menu_tree;
 use super::ui_commands::UI_COMMANDS;
 use super::{Node, Value, VectorcraftApp, unbound};
+use crate::panels::option_rows;
 use craft::keymap::{Chord, CommandRef};
 use vectorcraft_engine::cmd::prefscmds::PREF_CATEGORIES;
 
@@ -18,8 +19,9 @@ pub fn dynamic_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
 /// the state is off, and the state.
 type Flip = (&'static str, &'static str, &'static str, fn(&VectorcraftApp) -> bool);
 
-/// The View and Type menu items whose label flips between Hide and Show (Outline and Preview, Lock and Unlock
-/// Guides, …). In checkmark mode, their off-state label stays visible and the check shows the state.
+/// The View and Type menu items and the panel menu rows ([`option_rows`]) whose label flips between Hide and Show
+/// (Outline and Preview, Lock and Unlock Guides, …). In checkmark mode, their off-state label stays visible and the
+/// check shows the state.
 const FLIPS: &[Flip] = &[
     ("view.outline", "Preview", "Outline", |app| app.outline_view()),
     ("view.edges", "Hide Edges", "Show Edges", |app| app.ui.view.edges),
@@ -48,6 +50,11 @@ const FLIPS: &[Flip] = &[
     ("perspective.grid.show", "Hide Grid", "Show Grid", |app| perspective_grid(app).is_some_and(|g| g.visible)),
     ("perspective.grid.rulers", "Hide Rulers", "Show Rulers", |app| perspective_grid(app).is_some_and(|g| g.rulers)),
     ("perspective.grid.lock", "Unlock Grid", "Lock Grid", |app| perspective_grid(app).is_some_and(|g| g.locked)),
+    (option_rows::CONTOUR_GRADIENT, "Hide Contour Gradient Type", "Show Contour Gradient Type", |app| app.session.prefs.show_contour_gradient),
+    (option_rows::OUTSIDE_EDGES, "Hide Outside Edge Align Buttons", "Show Outside Edge Align Buttons", |app| app.session.prefs.align_outside_edges),
+    (option_rows::PUSH_TOGETHER, "Hide Push Together Buttons", "Show Push Together Buttons", |app| app.session.prefs.align_push_together),
+    (option_rows::EAST_ASIAN, "Hide East Asian Options", "Show East Asian Options", |app| app.session.prefs.show_east_asian_options),
+    (option_rows::INDIC, "Hide Indic Options", "Show Indic Options", |app| app.session.prefs.show_indic_options),
 ];
 
 /// The [`FLIPS`] entry of item `id`.
@@ -433,6 +440,16 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Redo",
     "Unlock Grid",
     "Lock Grid",
+    "Hide Contour Gradient Type",
+    "Show Contour Gradient Type",
+    "Hide Outside Edge Align Buttons",
+    "Show Outside Edge Align Buttons",
+    "Hide Push Together Buttons",
+    "Show Push Together Buttons",
+    "Hide East Asian Options",
+    "Show East Asian Options",
+    "Hide Indic Options",
+    "Show Indic Options",
     "Basic",
     "Advanced",
 ];

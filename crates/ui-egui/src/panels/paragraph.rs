@@ -34,6 +34,7 @@ use vectorcraft_doc::{
 };
 
 use super::character::{Metric, Shared, apply_text_event, doc_unit, edited_doc, paragraph_target, text_style};
+use super::option_rows;
 use crate::VectorcraftApp;
 
 pub const ALIGNMENTS: [(Justify, &str, &str, &str); 7] = [
@@ -1045,11 +1046,14 @@ fn composers() -> [(&'static str, Composer); 6] {
     ]
 }
 
-/// The Paragraph panel menu's rows; [`menu_states`] names them, and the chords come from the commands' catalogue entries.
+/// The Paragraph panel menu's rows; [`menu_states`] names them, except the ones of [`option_rows`], which the command
+/// catalog names. The chords come from the commands' catalogue entries.
 pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     let cmd = |r: CommandRef| PanelRow::Command(r);
     let mut rows = vec![
         cmd(show_ref()),
+        option_rows::row(option_rows::EAST_ASIAN),
+        option_rows::row(option_rows::INDIC),
         PanelRow::Separator,
         cmd(toggle_ref("romanHangingPunctuation")),
         cmd(CommandRef::new("ui.justification")),

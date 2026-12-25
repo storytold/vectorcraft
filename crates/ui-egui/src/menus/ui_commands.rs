@@ -284,6 +284,36 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle General › Use Precise Cursors: the drawing tools' pointers become a crosshair → true when on",
     ),
     (
+        "ui.gradient.contourType",
+        "Show Contour Gradient Type",
+        "",
+        "{on?: bool} show or hide the Contour type in the Gradient panel's Type row: the preference `showContourGradient`; without `on` it toggles; returns the new state. Showing it also ends the panel's Hide Options. Art that has a contour gradient shows its type either way",
+    ),
+    (
+        "ui.align.outsideEdgeButtons",
+        "Show Outside Edge Align Buttons",
+        "",
+        "{on?: bool} show or hide the outside edge buttons under Align Objects in the Align panel: the preference `alignOutsideEdges`; without `on` it toggles; returns the new state",
+    ),
+    (
+        "ui.align.pushTogetherButtons",
+        "Show Push Together Buttons",
+        "",
+        "{on?: bool} show or hide the Push Together buttons under Distribute Spacing in the Align panel: the preference `alignPushTogether`; without `on` it toggles; returns the new state. Showing them also ends the panel's Hide Options",
+    ),
+    (
+        "type.eastAsianOptions",
+        "Show East Asian Options",
+        "",
+        "{on?: bool} show or hide the East Asian type options, in the Character and Paragraph panels and everywhere else the preference `showEastAsianOptions` shows them; without `on` it toggles; returns the new state. Showing them also ends Hide Options in both panels",
+    ),
+    (
+        "type.indicOptions",
+        "Show Indic Options",
+        "",
+        "{on?: bool} show or hide the Indic and Middle Eastern type options, in the Character and Paragraph panels and everywhere else the preference `showIndicOptions` shows them; without `on` it toggles; returns the new state. Showing them also ends Hide Options in both panels",
+    ),
+    (
         "imageTrace.preview",
         "Image Trace Preview",
         "",

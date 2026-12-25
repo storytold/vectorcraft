@@ -66,7 +66,7 @@ use vectorcraft_tools::params::stops_json;
 // PLAN: assumed hub-w2's `panels::{proxy(app, ui), part_hidden(app, key), set_part_hidden(app, key, on), live_run, Live}` (co.A2, op.A5).
 use super::color::{indicator_color, indicator_gradient};
 use super::rename_key::fixed_presets;
-use super::{Live, active_paint, live_run, part_hidden, set_part_hidden};
+use super::{Live, active_paint, live_run, option_rows, part_hidden, set_part_hidden};
 use crate::VectorcraftApp;
 // PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Opener(Rect)}` (co.A5).
 use crate::dialogs::gradient_stop::{self, Anchor};
@@ -2291,12 +2291,19 @@ fn open_popover(app: &mut VectorcraftApp, i: usize, opener: egui::Rect) {
     gradient_stop::open_at(app, i, Anchor::Opener(opener));
 }
 
+/// Ends Hide Options, which takes away the Type row.
+pub(super) fn show_options(app: &mut VectorcraftApp) {
+    set_part_hidden(app, HIDE_OPTIONS, false);
+}
+
 /// The panel menu's rows, in the reference panel's order; each row is a `ui.gradient.*` command
-/// whose label and enabled state [`menu_states`] gives and which [`run`] runs.
+/// whose label and enabled state [`menu_states`] gives and which [`run`] runs. Show Contour
+/// Gradient Type is a command of [`option_rows`].
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     let row = |id: &str| PanelRow::Command(CommandRef::new(id));
     vec![
         row(MENU_OPTIONS),
+        option_rows::row(option_rows::CONTOUR_GRADIENT),
         PanelRow::Separator,
         row(MENU_ADD_TO_SWATCHES),
         row(MENU_REVERSE),

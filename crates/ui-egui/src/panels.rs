@@ -38,6 +38,7 @@ pub mod magic_wand;
 pub(crate) mod memo;
 pub mod navigator;
 pub mod opentype;
+pub(crate) mod option_rows;
 pub mod paragraph;
 pub mod path_length;
 pub mod pathfinder;
@@ -964,7 +965,7 @@ pub(crate) fn run_menu_command(app: &mut VectorcraftApp, id: &str, params: &Valu
     if id == "ui.libraryPanel.add" {
         return Some(library_panel::run(app, id, params));
     }
-    PANEL_MENUS.iter().find_map(|menu| (menu.run)(app, id, params))
+    option_rows::run(app, id, params).or_else(|| PANEL_MENUS.iter().find_map(|menu| (menu.run)(app, id, params)))
 }
 
 pub fn libraries(app: &mut VectorcraftApp, ui: &mut Ui) {

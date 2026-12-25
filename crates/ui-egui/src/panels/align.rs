@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 // PLAN: assumed `part_hidden(app, key)` and `set_part_hidden(app, key, on)` (op.A5, hub-w2) live in `panels.rs`.
-use super::{part_hidden, selection_len, set_part_hidden};
+use super::{option_rows, part_hidden, selection_len, set_part_hidden};
 use crate::VectorcraftApp;
 
 /// The `hidden_parts` key of the Align panel's Hide Options state; `panel_docking/sizes.rs` reads it too.
@@ -652,10 +652,17 @@ fn button_groups(ui: &mut Ui, groups: &[&[(&'static str, Button)]]) {
     });
 }
 
+/// Ends Hide Options, which takes away the Distribute Spacing row and its Push Together buttons.
+pub(super) fn show_options(app: &mut VectorcraftApp) {
+    set_part_hidden(app, HIDE_OPTIONS, false);
+}
+
 /// The rows of the Align panel's menu.
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     vec![
         PanelRow::Command(CommandRef::new("ui.align.hideOptions")),
+        option_rows::row(option_rows::OUTSIDE_EDGES),
+        option_rows::row(option_rows::PUSH_TOGETHER),
         PanelRow::Command(CommandRef::new("ui.align.usePreviewBounds")),
         // Cancel Key Object clears the key, and Align To shows its stored choice again.
         PanelRow::Command(CommandRef::new("ui.align.cancelKeyObject")),
@@ -669,7 +676,7 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// The state of the panel menu's rows: Hide Options reads Show Options while the options are
 /// hidden. The measurement rows reflect their preferences, and Cancel Key Object is available
-/// while there is a key.
+/// while there is a key. The rows of [`option_rows`] take theirs from the command catalog.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let hidden = part_hidden(app, HIDE_OPTIONS);
     let prefs = &app.session.prefs;
