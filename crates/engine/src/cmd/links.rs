@@ -1068,6 +1068,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
         OutputArt::AllWithReadableLinks(checks) if search != OutputSearch::Primary => Some(checks),
         _ => None,
     };
+    decoded.key_hashes.clear();
     // The art of the stored brushes draws its images too.
     with_brush_art(d).visit_stored_where(
         |n, mask, symbol_root| art.includes(n, mask, symbol_root),
@@ -1076,6 +1077,11 @@ pub(super) fn output_linked_images_with_cache<'a>(
             let Some(blob) = d.image_blob(im).filter(|_| im.link.is_some()) else { return };
             if blob.is_proxy() {
                 keys.insert(im.key.clone());
+                let hash = im.link.as_ref().and_then(|link| link.hash.clone());
+                let recorded = decoded.key_hashes.entry(im.key.clone()).or_insert_with(|| hash.clone());
+                if *recorded != hash {
+                    *recorded = None;
+                }
             }
             if svg_checks.is_some() && d.shown_image(n, im).link.is_some() {
                 let plates = svg_plates.entry(im.key.clone()).or_insert_with(|| Arc::new(blob.plate_files()));
@@ -1120,6 +1126,10 @@ pub(super) fn output_linked_images_with_cache<'a>(
             }
         }
     }
+    // The images are chosen: from here on, each link's own file is checked against its own hash, also
+    // one that was turned down because the links of its key record different files.
+    let hashes = std::mem::take(&mut decoded.key_hashes);
+    decoded.svg_plate_checks.retain(|(key, _), verified| *verified || hashes.get(key) != Some(&None));
     let mut out = Cow::Borrowed(d);
     let mut warnings = vec![];
     if !recovered.is_empty() || !svg_candidates.is_empty() {
@@ -1413,8 +1423,9 @@ fn readable_svg_href(link: &LinkInfo, base: LinkBase<'_>, reads: &mut OutputImag
     })
 }
 
-/// Read a linked raster for output. An alternate link must still draw the exact image the shared
-/// key represents, including any renamed spot plates.
+/// Read a linked raster for output. An alternate file must draw the exact image the shared key
+/// represents, including any renamed spot plates, or have the bytes that every link drawing the key
+/// records.
 fn output_image(
     key: &str,
     link: &LinkInfo,
@@ -1455,6 +1466,10 @@ pub(super) struct OutputImageCache {
     svg_reads: Option<BTreeMap<String, Option<String>>>,
     svg_dcs_sources: BTreeMap<String, Option<bool>>,
     svg_plate_checks: BTreeMap<SvgPlateCheck, bool>,
+    /// While the image to output for each key is looked for, the hash that all the links drawing the
+    /// key record; `None` when they record different ones or none. A file that doesn't reproduce the
+    /// key stands for all of them only with that hash.
+    key_hashes: BTreeMap<String, Option<String>>,
 }
 
 impl OutputImageCache {
@@ -1465,6 +1480,7 @@ impl OutputImageCache {
             svg_reads: None,
             svg_dcs_sources: BTreeMap::new(),
             svg_plate_checks: BTreeMap::new(),
+            key_hashes: BTreeMap::new(),
         }
     }
 
@@ -1575,6 +1591,7 @@ fn recover_output_image(
     decoded: &mut OutputImageCache,
 ) -> Option<RecoveredImage> {
     let svg = decoded.svg_reads.is_some();
+    let key_hash = decoded.key_hashes.get(key).filter(|_| !svg_link_key(key)).cloned();
     let decoded = decoded.cached(&mut file)?;
     let mut img = decoded.image.clone();
     let original = &decoded.image.blob;
@@ -1598,9 +1615,11 @@ fn recover_output_image(
         && (check != OutputImageCheck::Original || sidecars || saved_dcs)
         && !matches_output_image(key, link, original, blob, proxy_bytes)
     {
-        // SVG imports key the stored pixels and the path separately. The stored link hash
-        // identifies the source even when the importer converted the pixels before storing them.
-        let same_svg_source = !sidecars && !saved_dcs && svg_link_key(key) && link.hash.as_ref() == Some(hash);
+        // The stored link hash identifies the source even when its pixels were converted another
+        // way before they were stored, and in SVG imports, which key the stored pixels and the
+        // path separately. Every link that draws the key has to record it.
+        let recorded = link.hash.as_ref() == Some(hash) && key_hash.is_none_or(|all| all.as_ref() == Some(hash));
+        let same_source = !sidecars && !saved_dcs && recorded;
         // Legacy previews lack the timestamps needed to reproduce the TIFF key. Print can use
         // readable plates at the original path, but SVG must warn when it cannot verify the href.
         let legacy_original = check == OutputImageCheck::Original
@@ -1610,7 +1629,7 @@ fn recover_output_image(
             && proxy_bytes.is_some_and(|p| p.starts_with(b"\x89PNG\r\n\x1a\n"))
             && !saved_dcs
             && link.hash.as_ref() == Some(hash);
-        if !same_svg_source && !legacy_original {
+        if !same_source && !legacy_original {
             return None;
         }
     }
@@ -5598,6 +5617,102 @@ mod tests {
         let found = read_output_image(&key, &link, file(), None, OutputImageCheck::Alternate, &mut cache).unwrap();
         assert_eq!(found.image.blob.content_key(), key);
         assert!(Arc::ptr_eq(&first, &cache.cached(&mut file()).unwrap()));
+    }
+
+    /// A file found away from its stored path is the source when its bytes hash as the link's do,
+    /// though its pixels were stored under another key; one with other bytes isn't.
+    #[test]
+    fn output_takes_an_alternate_file_with_the_links_hash() {
+        let dir = Folder::new("output-alternate-hash");
+        let path = dir.file("photo.png");
+        let bytes = png(40, 20, RED);
+        write(&path, &bytes);
+        let mut cache = OutputImageCache::new();
+        let mut read = |hash: String| {
+            let link = LinkInfo { hash: Some(hash), ..LinkInfo::new(path.clone()) };
+            read_output_image("img0123456789abcdef", &link, found_at(path.clone()).unwrap(), None, OutputImageCheck::Alternate, &mut cache)
+        };
+        assert_eq!(read(hash_bytes(&bytes)).unwrap().image.key, "img0123456789abcdef");
+        assert!(read(hash_bytes(b"another file")).is_none());
+    }
+
+    /// An image key that no test file's pixels have, as one stored under an older conversion.
+    const OLD_KEY: &str = "img0123456789abcdef";
+
+    /// A document of linked images that share [`OLD_KEY`] and a 4 × 2 preview: one of the file at each
+    /// path in `dir`, recording the hash of the bytes given with it. The last one is searched first.
+    fn linked_under_old_key(dir: &Folder, links: &[(&str, &[u8])]) -> Document {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.default_layer();
+        let preview = Arc::new(png(4, 2, RED));
+        d.images.insert(OLD_KEY.into(), ImageBlob { proxy: Some(preview.clone()), bytes: preview, ..ImageBlob::png(vec![]) });
+        for (name, bytes) in links {
+            let link = LinkInfo { hash: Some(hash_bytes(bytes)), ..LinkInfo::new(dir.file(name)) };
+            let im = ImageObject {
+                key: OLD_KEY.into(),
+                width: 40,
+                height: 20,
+                xf: Affine::IDENTITY,
+                link: Some(link),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = d.alloc_id();
+            d.insert(layer, 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        }
+        d
+    }
+
+    /// A DCS file in place is verified against its own link's hash for an SVG href, though it can't
+    /// stand for the other link that shares its key.
+    #[test]
+    fn a_shared_key_does_not_count_against_the_svg_href_of_a_dcs_file() {
+        let dir = Folder::new("svg-shared-key");
+        let bytes = crate::tests::dcs::two_plates();
+        let path = dir.file("two.eps");
+        write(&path, &bytes);
+        let d = linked_under_old_key(&dir, &[("two.eps", &bytes), ("missing.eps", b"another file")]);
+        let checks = SvgLinkChecks::default();
+        let art = OutputArt::AllWithReadableLinks(&checks);
+        let mut cache = OutputImageCache::for_art(art);
+        let base = dir.file("art.vectorcraft");
+        let (out, _) = output_linked_images_with_cache(&d, &d, LinkBase::file(Some(&base)), false, art, OutputSearch::All, &mut cache);
+        assert!(out.images[OLD_KEY].is_proxy(), "the two links record different files");
+        let checked = cache.svg_plate_checks.iter().find(|((_, (href, ..)), _)| *href == path).map(|(_, verified)| *verified);
+        assert_eq!(checked, Some(true));
+    }
+
+    /// Links that share an image key stored under an older conversion take a moved file only when all
+    /// of them record its bytes, those of the exported art and not of the rest of the document. When
+    /// they record different files, one can't stand for the other, and they keep the preview, with a
+    /// warning. A link whose own file is where it was keeps its path.
+    #[test]
+    fn output_takes_a_moved_file_only_when_every_link_of_its_key_records_it() {
+        let dir = Folder::new("output-shared-key");
+        let (one, two) = (png(40, 20, RED), png(40, 20, [0, 0, 255]));
+        write(&dir.file("one.png"), &one);
+        write(&dir.file("two.png"), &two);
+        let base = dir.file("art.vectorcraft");
+        let linked = |links: &[(&str, &[u8])]| linked_under_old_key(&dir, links);
+        let output = |d: &Document, sources: &Document| {
+            let (out, warnings) = full_linked_images(d, sources, LinkBase::file(Some(&base)));
+            let mut paths = vec![];
+            out.visit_images(|_, im| paths.extend(im.link.as_ref().map(|link| link.path.clone())));
+            paths.sort();
+            (out.images[OLD_KEY].bytes.to_vec(), warnings.len(), paths)
+        };
+        let same = linked(&[("moved/one.png", &one), ("moved/two.png", &one)]);
+        let (bytes, warnings, _) = output(&same, &same);
+        assert!(bytes == one && warnings == 0, "both record the file that is found");
+        let mixed = linked(&[("moved/one.png", &one), ("moved/two.png", &two)]);
+        let (bytes, warnings, _) = output(&mixed, &mixed);
+        assert!(bytes == png(4, 2, RED) && warnings == 1, "they record different files");
+        let in_place = linked(&[("one.png", &one), ("two.png", &two)]);
+        let (_, warnings, paths) = output(&in_place, &in_place);
+        assert_eq!((warnings, paths), (0, vec![dir.file("one.png"), dir.file("two.png")]), "each keeps its own path");
+        std::fs::remove_file(dir.file("two.png")).unwrap();
+        let (bytes, warnings, _) = output(&linked(&[("moved/two.png", &two)]), &mixed);
+        assert!(bytes == png(4, 2, RED) && warnings == 1, "the file of a link that isn't exported");
     }
 
     #[test]

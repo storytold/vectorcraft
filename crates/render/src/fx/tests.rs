@@ -2113,6 +2113,26 @@ fn a_brushed_stroke_beside_a_fills_3d_effect_is_measured_with_its_brush() {
     }
 }
 
+/// Beside a fill's own 3D effect, an 8 pt stroke with a shadow of 20 pt reaches 24 pt past its path:
+/// Object › Rasterize takes no room for miters longer than the square's corners have.
+#[test]
+fn a_stroke_with_a_shadow_beside_a_fills_3d_effect_is_measured_as_drawn() {
+    let square = Rect::new(40.0, 40.0, 60.0, 60.0);
+    let mut d = doc_with(square, Color::BLACK, vec![]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects =
+        vec![Effect { id: "threeD.extrude".into(), params: json!({"depth": 20.0, "position": "isometricTop"}), visible: true }];
+    let solid = crate::drawn_bounds(&d, d.node(id).unwrap()).unwrap();
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 8.0);
+    stroke.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 20, "y": 0, "blur": 0}), visible: true });
+    d.node_mut(id).unwrap().appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    let shadowed = square.inflate(24.0, 24.0);
+    let drawn = crate::drawn_bounds(&d, d.node(id).unwrap()).unwrap();
+    assert!(drawn.inflate(1e-6, 1e-6).contains_rect(shadowed), "{drawn:?} holds the stroke's shadow {shadowed:?}");
+    let most = solid.union(shadowed).inflate(1.0, 1.0);
+    assert!(most.contains_rect(drawn), "{drawn:?} is no more than the solid and the stroke's shadow {most:?}");
+}
+
 /// The renderer measures a 3D object with Crop Marks as the free measure does: by the marks and
 /// the object, which paints its own shadow inside them, counted once.
 #[test]
@@ -2318,6 +2338,33 @@ fn a_measuring_pass_sweeps_the_bounds_of_held_art_as_they_double() {
     let held: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| r.measured_fx_art(&d.symbol_boxes(), n)).collect();
     assert_eq!((held.len(), r.three_d_bounds.len()), (3000, 3000));
     assert!(r.three_d_sweeps <= 2, "{} sweeps", r.three_d_sweeps);
+}
+
+/// The boxes kept for objects with a guide that the view hides are swept each time they double, not on
+/// every new box past a size, and a sweep lets go of the boxes of objects that are gone.
+#[test]
+fn the_boxes_of_objects_with_hidden_guides_are_swept_as_they_double() {
+    let mut d = Document::new(100.0, 100.0);
+    let hidden = crate::view_items::ViewItems { templates: false, guides: true };
+    let mut groups = Vec::new();
+    for _ in 0..3000 {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), black);
+        let mut guide = Node { id: d.alloc_id(), ..square.clone() };
+        let vectorcraft_doc::NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+        *is_guide = true;
+        groups.push(Arc::new(Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(guide)])));
+    }
+    let symbols = d.symbol_boxes();
+    let mut r = Renderer::new();
+    for n in &groups {
+        assert!(r.shown_bounds(&symbols, n, n, hidden, true).is_some(), "the square is drawn");
+    }
+    assert_eq!(r.shown_bounds.len(), 3000);
+    assert!(r.shown_sweeps <= 2, "{} sweeps", r.shown_sweeps);
+    groups.truncate(100);
+    r.let_go_of_measured();
+    assert_eq!((r.shown_bounds.len(), r.shown_kept), (100, 100));
 }
 
 /// A renderer checks the brush library between frames only once it has measured 3D art, and again
