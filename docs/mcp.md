@@ -7281,9 +7281,18 @@ rules for these objects:
   `deleteProperty`, `doesPropertyExist`, `countArrayItems`, `getArrayItem`, `appendArrayItem`, `insertArrayItem`,
   `setArrayItem`, `deleteArrayItem`, `doesArrayItemExist`, `getLocalizedText` and `setLocalizedText`, and the
   functions `XMPMeta.registerNamespace`, `getNamespacePrefix` and `getNamespaceURI`. A path is a property name or
-  `prefix:name`, and either can have steps after it: `[n]` (from 1), `[last()]`, `[@xml:lang="fr"]` or
-  `[prefix:field="text"]` for an array item, `/prefix:name` for a structure field, and `/?prefix:name` or `/@xml:lang` for
-  a qualifier. A field or qualifier needs a registered prefix, and a path has at most 64 steps. `insertArrayItem` with
+  `prefix:name`, and either can have steps after it: `[n]` (from 1), `[last()]`, `[@xml:lang="fr"]`,
+  `[?prefix:qualifier="text"]` or `[prefix:field="text"]` for an array item, `/prefix:name` for a structure field, and
+  `/?prefix:name` or `/@xml:lang` for a qualifier. A field or qualifier needs a registered prefix, and a path has at most 64 steps.
+  A selector with a text gives the first item that has that text in its language, qualifier or field. Case counts, except
+  in a language. The text goes in double or single quotes, and a quote of the same kind inside it is written twice. `@` and
+  `?` mean the same. When no item matches, `getProperty` gives `undefined`, `deleteProperty` does nothing, and
+  `setProperty`, `setStructField` and `setQualifier` throw `… does not exist`, since a selector makes no item. When no item
+  of an existing array matches, `countArrayItems` gives 0, `insertArrayItem` and `setArrayItem` throw `… is not an array`,
+  `deleteArrayItem` throws that the index is out of range, and `appendArrayItem` throws `… does not exist` with array options
+  and `… is not an array` without them. A selector in any other form throws `… is not a valid property name`, and
+  so does one with a prefix that is not registered or a name in the RDF or XML namespace other than the qualifier
+  `xml:lang`. `insertArrayItem` with
   `XMPConst.ARRAY_LAST_ITEM` inserts before the last existing item and rejects an empty array. `insertArrayItem`
   and `setArrayItem` store `null` as an empty item value. An array item can be a structure or an array
   (`appendArrayItem(ns, name, XMPConst.PROP_IS_STRUCT, null, XMPConst.PROP_IS_ARRAY)`). A structure
@@ -7309,7 +7318,7 @@ rules for these objects:
   parts of a value can be read and changed when it holds at most 65,536 values and qualifiers in at most 262,144 XML elements;
   a larger value throws `… the XMP data is too large` and can still be read, deleted and serialized whole. An array
   property whose items are only texts, each with or without an `xml:lang`, can hold more, and its items are still read one at a
-  time by position or language, unless the array itself has a qualifier such as `xml:lang`, or a packet gives the array or one of its items in the `rdf:value` form. The `options` of a value describe the value and not its items: an unordered array of
+  time by position or language, also by an iterator that starts at one of them, unless the array itself has a qualifier such as `xml:lang`, or a packet gives the array or one of its items in the `rdf:value` form. The `options` of a value describe the value and not its items: an unordered array of
   structures gives 0x200. The bits 0x10 and 0x40 say that the value itself has qualifiers and an `xml:lang`. A value in an RDF form without
   parts, such as `rdf:parseType="Literal"`, throws `… is not available yet` when a path goes into it.
 - `new XMPDateTime()` is a zero date, `new XMPDateTime(date)` takes a script's `Date` in local time or
