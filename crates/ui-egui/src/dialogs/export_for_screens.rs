@@ -498,6 +498,12 @@ pub(super) fn folders(fields: &Map<String, Value>) -> &'static str {
     }
 }
 
+/// Whether the Format Settings of a format show in place of the export options.
+fn settings_shown(fields: &Map<String, Value>) -> bool {
+    let wanted = text(fields, "__settings");
+    SETTINGS.iter().any(|(id, _)| *id == wanted)
+}
+
 /// Whether the export settings contain a PDF row.
 fn has_pdf_row(settings: &Map<String, Value>) -> bool {
     settings.get("formats").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(is_pdf_row))
@@ -1070,8 +1076,7 @@ impl ExportForScreensDialog {
     /// The right column: Select, Export to, Export PDFs As, the format rows and Save Preset's name; or
     /// the Format Settings while `__settings` names a format.
     fn options_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
-        let wanted = text(fields, "__settings");
-        if SETTINGS.iter().any(|(id, _)| *id == wanted) {
+        if settings_shown(fields) {
             let picking = screen_formats::settings(ui, fields, &self.pdf_presets, self.drawn_colors.as_ref());
             // A second pass of the frame has no press: only a request replaces what the first pass asked for.
             if picking.is_some() {
@@ -1472,6 +1477,8 @@ impl StackDialog for ExportForScreensDialog {
                     .icon(IconId::new("chevron_down"))
                     .on_icon(IconId::new("chevron_up"))
                     .tooltip(crate::prefs_dialog::moved::description("exportForScreensExtended"))
+                    // The options it opens are not on the page of Format Settings.
+                    .enabled(!settings_shown(fields))
                     .show(ui);
                 // A second pass of the frame has no press: only a press replaces what the first pass asked for.
                 if let Some(&on) = more.value() {

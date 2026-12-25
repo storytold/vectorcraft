@@ -140,6 +140,17 @@ fn a_closed_more_options_names_the_choices_still_in_use() {
     assert_eq!(line(&panel), None, "the standard controls show every choice");
 }
 
+/// Format Settings show in place of the options that More Options opens, so the button is dimmed there.
+#[test]
+fn more_options_is_dimmed_while_format_settings_show() {
+    let mut panel = panel(false);
+    for (settings, enabled) in [("", true), ("png", false), ("", true)] {
+        set(&panel, "__settings", json!(settings));
+        panel.frame();
+        assert_eq!(panel.enabled("More Options"), enabled, "{settings:?}");
+    }
+}
+
 /// With More Options closed, item folders select neither Scale nor Format, and a click on either one replaces them.
 #[test]
 fn scale_and_format_replace_item_folders_with_more_options_closed() {

@@ -181,9 +181,10 @@ fn a_setting_on_one_page_is_a_recent_pick_of_its_panel() {
         CommandPalette::remember(recent, CommandRef::new(format!("test.earlier{at}")));
     }
     CommandPalette::remember(recent, panel.clone());
-    let full = recent.clone();
+    let moved = recent.clone();
+    recent.swap(0, 1);
     window.pick_typed(query, 0);
-    assert_eq!(window.app.ui.recent_commands, full);
+    assert_eq!(window.app.ui.recent_commands, moved);
 }
 
 /// The name of a setting in a tool's options finds the tool while settings have no results of their own.

@@ -20641,7 +20641,8 @@ Batch exports (#1935):
   Create Sub-folders), Insert (adds a token to the end of the filename pattern), Start at (`counterStart`, a whole
   number from 0 to 999999), an example of the first file's name, and a Preset list for the format rows (Custom, or the
   mobile or density rows). With it off, the dialog shows its standard controls only, and a line names
-  item folders and a counter start other than 1 that the export still uses. Whatever the preference, `ui.dialog.set` on the dialog takes `folders`
+  the choices the export still uses: item folders, and a counter start other than 1 when the filename pattern has a
+  counter (`#`). Whatever the preference, `ui.dialog.set` on the dialog takes `folders`
   (one of the five modes) and `counterStart` (a whole number from 0 to 999999) and refuses other values, and
   `ui.inspect` reports the folder mode in effect as `folders`.
 
