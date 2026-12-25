@@ -2316,7 +2316,7 @@ mod tests {
     #[test]
     fn the_result_of_an_install_scrolls_into_view_in_a_short_window() {
         let (mut panel, _fonts, _dir) = window();
-        panel.exact_window(egui::vec2(800., 260.)).frame();
+        panel.exact_window(egui::vec2(800., 300.)).frame();
         settle(&mut panel);
         let in_sight =
             |panel: &Panel, text: &str| panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(rect.shrink(0.5)));

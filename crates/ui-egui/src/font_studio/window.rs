@@ -1,12 +1,13 @@
-//! What the Create Font window shows: the sample and its preview, the settings on tabs, and the check and export row.
+//! What the Create Font window shows: the preview and its sample, the settings on tabs, and the check and export row.
 
 use craft::behavior::IconId;
 use craft::theme::variant::{Emphasis, Variant};
 use craft::ui::buttons::{IconButton, SplitButton};
-use craft::ui::contract::{FieldLayout, PopupKind, Trigger};
+use craft::ui::contract::{FieldLayout, Gap, PopupKind, Trigger};
 use craft::ui::display::Text;
 use craft::ui::layout::RowAlign;
 use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::primitives::IconSpec;
 use craft::ui::tabs::{Tab as TabItem, TabKind, TabStrip};
 use serde_json::Value;
 
@@ -37,15 +38,11 @@ const TABS: [(Tab, &str); 6] = [
 /// The formats of the Export format menu, in the order shown.
 const EXPORTS: [&str; 11] = ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png", "pdf", "web", "ttc", "otc"];
 
-/// The footer width under which the install status takes a line above the buttons.
-#[cfg(not(target_arch = "wasm32"))]
-const NARROW_FOOTER: f32 = 480.;
+/// The width of the contents under which the preview is lower and the install status takes a line above the buttons.
+pub(super) const NARROW: f32 = 480.;
 
-/// The size of a line of the preview at its full width.
-const PREVIEW_LINE: egui::Vec2 = egui::vec2(420., 90.);
-
-/// The preview lines that show without scrolling.
-const PREVIEW_LINES: usize = 2;
+/// The lines the sample field grows to before it scrolls.
+const SAMPLE_LINES: usize = 3;
 
 /// What the Create Font window shows while the app runs. Each drawing keeps its own settings; the tab stays when the
 /// active drawing changes.
@@ -250,15 +247,17 @@ impl Contents<'_> {
         self.messages(ui, true);
     }
 
-    /// The part above the settings: an import or export error, the sample with its preview, and the tabs.
+    /// The part above the settings: an import or export error, the preview with its sample under it, and the tabs.
     fn header(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         self.panel_error(ui, scrolls);
         let label = self.tr("Sample");
-        let hint = self.tr("The preview shows up to 80 characters per line and clips text at the right edge.");
+        let hint = self.tr("The preview shows up to 80 characters per line.");
         let before = self.s.sample.clone();
-        fitted_field(ui, label).show(ui, |ui, _| {
-            let sample = TextField::new(label, Bind::bound(&mut self.s.sample)).lines(2).tab_inserts(false).escape_keeps().limit(None);
-            sample.tooltip(hint).show(ui);
+        Stack::new().fill_width().gap(Gap::Inline).show(ui, |ui, _| {
+            preview_well::show(ui, self.tr("Font preview"), self.s.live.shown.as_ref());
+            let sample = TextField::new(label, Bind::bound(&mut self.s.sample)).lines(1).max_lines(SAMPLE_LINES);
+            let sample = sample.leading(IconSpec::svg(IconId::new("text"))).placeholder(label).sizing(Sizing::FillWidth);
+            sample.tab_inserts(false).escape_keeps().limit(None).tooltip(hint).show(ui);
         });
         if self.s.sample != before {
             self.s.settings_changed();
@@ -266,7 +265,7 @@ impl Contents<'_> {
         if self.manual_preview && Button::new(self.tr("Preview")).show(ui).clicked() {
             self.asked.preview = true;
         }
-        self.preview(ui);
+        self.preview_error(ui);
         self.tabs(ui);
     }
 
@@ -295,42 +294,25 @@ impl Contents<'_> {
         }
     }
 
-    /// Shows the last picture in a view one to two lines tall, keeping its height while redrawing, and any build error.
-    fn preview(&self, ui: &mut egui::Ui) {
-        let line = PREVIEW_LINE * (ui.available_width() / PREVIEW_LINE.x).clamp(0., 1.);
+    /// Shows why the settings could not be drawn; the last picture stays in the well. Where the preview waits for its
+    /// button, an error shows only for the settings it was drawn with.
+    fn preview_error(&self, ui: &mut egui::Ui) {
         let live = &self.s.live;
-        let error = |ui: &mut egui::Ui| {
-            // Where the preview waits for its button, an error shows only for the settings it was drawn with.
-            if let Some(error) = live.error.as_ref().filter(|_| live.settled || !self.manual_preview) {
-                let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
-                notice.announce(Politeness::Polite).show(ui);
-            }
-        };
-        let gaps = (PREVIEW_LINES - 1) as f32 * ui.spacing().item_spacing.y;
-        let height = PREVIEW_LINES as f32 * line.y + gaps;
-        egui::ScrollArea::vertical().id_salt("font-preview").max_height(height).min_scrolled_height(line.y).show(ui, |ui| {
-            let line = PREVIEW_LINE * (ui.available_width() / PREVIEW_LINE.x).clamp(0., 1.);
-            ui.set_min_height(line.y);
-            let Some(picture) = &live.shown else { return error(ui) };
-            for (index, (image, text)) in picture.rows.iter().zip(&picture.lines).enumerate() {
-                let id = egui::Id::unique(("font-proof", index));
-                let texture = ui.ctx().load_texture_cached("font-proof", id, image.clone(), egui::TextureOptions::LINEAR);
-                ui.add(egui::Image::new((texture.id(), line)).alt_text(format!("{} {text}", self.tr("Font preview"))));
-            }
-        });
-        if live.shown.is_some() {
-            error(ui);
+        if let Some(error) = live.error.as_ref().filter(|_| live.settled || !self.manual_preview) {
+            let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
+            notice.announce(Politeness::Polite).show(ui);
         }
     }
 
-    /// Shows the settings tabs and picks the active tab, also from the More tabs menu of a strip too narrow for them all.
+    /// Shows the settings tabs and picks the active tab, also from the More tabs menu, which lists every tab where the
+    /// strip is too narrow for them all.
     fn tabs(&mut self, ui: &mut egui::Ui) {
         let keys: [usize; TABS.len()] = std::array::from_fn(|index| index);
         let lang = self.lang;
         // The menu names its rows with this text.
         let source = keyed(&keys, |key: &usize| *key).with_text(|key| std::borrow::Cow::Borrowed(crate::i18n::tr(lang, TABS[*key].1)));
         let shown = TABS.iter().position(|(tab, _)| *tab == self.state.font_studio_view.tab).unwrap_or(0);
-        let strip = TabStrip::new(self.tr("Font settings")).kind(TabKind::Panel).shown(shown);
+        let strip = TabStrip::new(self.tr("Font settings")).kind(TabKind::Text).shown(shown);
         let out = strip.show_items(ui, &source, &mut |key, _| TabItem::new(self.tr(TABS[*key].1)));
         let picked = out.picked.or_else(|| crate::panels::learn::picked(out.response.events));
         if let Some((tab, _)) = picked.and_then(|index| TABS.get(index)) {
@@ -857,7 +839,7 @@ impl Contents<'_> {
         if let Some(shown) = self.install.clone() {
             let lang = self.lang;
             let mut status = egui::Rect::NOTHING;
-            if ui.available_width() < NARROW_FOOTER || shown.wants_a_line() {
+            if ui.available_width() < NARROW || shown.wants_a_line() {
                 status = install::status(ui, &shown, lang);
                 Row::new().fill_width().align(RowAlign::End).wrap(true).show(ui, |ui, _| self.buttons(ui, Some(&shown)));
             } else {
@@ -1089,7 +1071,7 @@ mod tests {
         }
     }
 
-    /// In a narrow window, the More tabs menu lists the tabs that do not fit by name, and picking one opens it.
+    /// In a narrow window, the More tabs menu lists every tab by name, and picking one that does not fit opens it.
     #[test]
     fn the_more_tabs_menu_opens_a_tab_that_does_not_fit() {
         let mut panel = studio_with_a_clean_glyph();
@@ -1098,11 +1080,28 @@ mod tests {
         assert!(!panel.shows_role("Info", Role::TAB), "the Info tab does not fit");
         panel.click("More tabs");
         panel.frame();
-        assert!(!panel.shows_role("Glyphs", Role::MENU_ITEM), "the menu leaves out the tabs that show");
+        assert!(panel.shows_role("Glyphs", Role::MENU_ITEM_CHECK_BOX), "the menu marks the tab shown");
+        for name in ["Spacing", "Kerning", "Style", "Features", "Info"] {
+            assert!(panel.shows_role(name, Role::MENU_ITEM), "the menu lists {name}");
+        }
         panel.click_role("Info", Role::MENU_ITEM);
         panel.advance(1.);
         panel.frame();
         assert!(panel.shows("Font metadata") && !panel.shows("Glyph coverage"), "the Info tab shows its settings");
+    }
+
+    /// The sample field starts with one line and grows with its text to three.
+    #[test]
+    fn the_sample_field_grows_with_its_lines() {
+        let mut panel = studio_with_a_clean_glyph();
+        let mut height = |lines: usize| {
+            panel.set_text("Sample", &["A"].repeat(lines).join("\n"));
+            panel.frame();
+            panel.rect("Sample").height()
+        };
+        let heights = [1, 2, SAMPLE_LINES, 2 * SAMPLE_LINES].map(&mut height);
+        assert!(heights.is_sorted() && heights[0] < heights[1] && heights[1] < heights[2], "{heights:?}");
+        assert!((heights[3] - heights[2]).abs() < 1., "a longer sample scrolls in the field: {heights:?}");
     }
 
     /// The tab stays when another drawing becomes active.
@@ -1280,7 +1279,7 @@ mod tests {
     #[test]
     fn an_export_warning_scrolls_into_view_when_its_drawing_is_back() {
         let mut panel = studio_with_a_clean_glyph();
-        panel.exact_window(egui::vec2(800., 260.)).frame();
+        panel.exact_window(egui::vec2(800., 300.)).frame();
         let settle = |panel: &mut Panel| {
             for _ in 0..5 {
                 panel.advance(1.);

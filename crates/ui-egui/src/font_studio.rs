@@ -35,6 +35,7 @@ use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZ
 mod install;
 mod live_preview;
 mod master_view;
+mod preview_well;
 mod window;
 
 pub(crate) use window::View;
@@ -222,7 +223,7 @@ pub(crate) struct Studio {
     outline_error: Option<String>,
     /// The picture of the settings shown; `None` while they have not been drawn.
     #[serde(skip)]
-    preview: Option<Vec<std::sync::Arc<egui::ColorImage>>>,
+    preview: Option<std::sync::Arc<vectorcraft_engine::font_sample::SampleArt>>,
     /// The live preview of the drawing and font settings.
     #[serde(skip)]
     live: live_preview::LivePreview,
@@ -846,11 +847,8 @@ impl Studio {
     /// The font of `letters` as TTF bytes and the picture of the sample set in it.
     fn proof_picture(&self, letters: &Letters) -> Result<(Vec<u8>, live_preview::Picture), String> {
         let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
-        let image = vectorcraft_engine::font_export::proof_sample(&bytes, self.sample_text(), letters, &self.features)?;
-        let width = image.width() as usize;
-        let rows = image.data().chunks(width * 180 * 4).map(|row| egui::ColorImage::from_rgba_premultiplied([width, 180], row).into()).collect();
-        let lines = self.sample_text().split('\n').map(|line| line.trim_end_matches('\r').chars().take(80).collect()).collect();
-        Ok((bytes, live_preview::Picture { rows, lines }))
+        let art = vectorcraft_engine::font_sample::SampleArt::new(&bytes, self.sample_text(), letters, &self.features)?;
+        Ok((bytes, live_preview::Picture::new(art)))
     }
 
     /// Checks the outlines, then whether the font builds as TTF. The outline report shows also when the font does not
@@ -1138,7 +1136,7 @@ impl Studio {
                 self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, self.sample_text(), &letters, &self.features)?);
                 self.show_results = Some(Results::SpacingProof);
             }
-            self.preview = Some(picture.rows.clone());
+            self.preview = Some(picture.art.clone());
             self.live.settle(Ok(picture));
             return Ok(());
         }
@@ -6213,6 +6211,17 @@ mod tests {
 
     /// The Create Font dialog on a document with one glyph that has no outline issues.
     pub(super) fn studio_with_a_clean_glyph() -> crate::tests::panel_harness::Panel {
+        clean_glyph_panel(clean_glyph_app())
+    }
+
+    /// [`studio_with_a_clean_glyph`] whose background work runs on `jobs`, that of the picture stores included.
+    pub(super) fn studio_with_jobs(jobs: std::sync::Arc<dyn craft::host::Jobs>) -> crate::tests::panel_harness::Panel {
+        let mut app = clean_glyph_app();
+        app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs).build());
+        clean_glyph_panel(app)
+    }
+
+    fn clean_glyph_app() -> VectorcraftApp {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut doc = Document::new(300., 500.);
         doc.artboards[0].name = "A".into();
@@ -6224,6 +6233,10 @@ mod tests {
         let mut app = VectorcraftApp::new(session, Default::default());
         let uid = app.session.active().map(|st| st.uid);
         app.ui.font_studio = Some(Studio { open: true, uid, family: "Proof".into(), margin: 50, ..Default::default() });
+        app
+    }
+
+    fn clean_glyph_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
         let mut panel = crate::tests::panel_harness::Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         panel
