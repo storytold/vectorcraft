@@ -3165,8 +3165,8 @@ mod tests {
         let corner = Point::new(200.0, 200.0);
         let (q, reference) = t.snap_linear(&c, Point::new(201.2, 200.9));
         assert!(q == corner && reference.is_some(), "{q:?}");
-        let guides = t.snap.guides();
-        assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == corner && text == "anchor"), "{guides:?}");
+        let guides = drawn_smart_guides(&t, &c);
+        assert!(matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == corner && text == "anchor"), "{guides:?}");
     }
 
     /// After a first point picked on an anchor, the second point still lands on the construction

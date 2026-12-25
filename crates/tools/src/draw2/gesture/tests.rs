@@ -130,13 +130,13 @@ fn pencil_ends_on_whole_pixels_show_no_smart_guides() {
             [(PointerKind::Move, 100.2, 99.8), (PointerKind::Down, 100.2, 99.8), (PointerKind::Drag, 151.4, 300.0), (PointerKind::Drag, 200.3, 199.9)]
         {
             t.pointer(&c, &PointerEvent::new(kind, x, y).with_mods(mods));
-            assert!(t.snap.guides().is_empty(), "alt={alt} {kind:?}: {:?}", t.snap.guides());
+            assert!(t.overlays(&c).is_empty(), "alt={alt} {kind:?}: {:?}", t.overlays(&c));
         }
         let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.3, 199.9).with_mods(mods));
         let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
         let points = v["points"].as_array().unwrap();
         assert_eq!(points.last(), Some(&json!([200.0, 200.0])), "alt={alt}: {v}");
-        assert!(t.snap.guides().is_empty(), "alt={alt}: {:?}", t.snap.guides());
+        assert!(t.overlays(&c).is_empty(), "alt={alt}: {:?}", t.overlays(&c));
     }
 }
 

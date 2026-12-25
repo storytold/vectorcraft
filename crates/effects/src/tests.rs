@@ -1883,13 +1883,14 @@ fn zigzag_ridge_count_and_amplitude() {
     assert_eq!(out.anchor_count(), 4 * 5);
     let b = out.bounds().unwrap();
     assert!(b.width() > 100.0 && b.width() <= 120.0 + 1e-6, "{b:?}");
-    // Four ridges to a side, a fifth of it apart, each 10 from the side and across it from the one before.
+    // Four ridges to a side, a fifth of it apart, each 10 straight out from the side and across it from the one before.
     let corners: Vec<Point> = square().subpaths[0].anchors.iter().map(|a| a.p).collect();
     let ridges: Vec<Point> = out.subpaths[0].anchors.iter().map(|a| a.p).collect();
     for (side, own) in ridges.chunks(5).enumerate() {
         let (from, to) = (corners[side], corners[(side + 1) % 4]);
+        let along = (to - from).normalize();
         let off: Vec<_> = (1..5).map(|j| own[j] - from.lerp(to, j as f64 / 5.0)).collect();
-        assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3)), "side {side}: {own:?}");
+        assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3) && close(v.dot(along), 0.0, 1e-3)), "side {side}: {own:?}");
         assert!(off.windows(2).all(|pair| pair[0].dot(pair[1]) < 0.0), "side {side}: {own:?}");
     }
 }

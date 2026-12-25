@@ -17,7 +17,8 @@
 //! - a function or a closure of the test's file that calls one of these.
 //!
 //! A function that sets the limit and runs a closure it is given counts too, at the calls that give it
-//! one of these calls.
+//! one of these calls in that closure. The body of a closure or a nested function counts where it runs, not
+//! where it is written.
 //!
 //! The rule leaves out a function that is in another folder of the crate than the limit, as reading a
 //! file (`src/import`) does not come to a limit of writing one (`src/export`), and one that calls
@@ -27,19 +28,39 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::flow::{Callable, Source, Span, arguments, callables, called, holder, path_start, source, unborrowed, value_of};
+use super::flow::{
+    Callable, Source, Span, arguments, callables, called, holder, locals, path_start, runs, source, unborrowed, unnamed, value_of, value_runs,
+};
 use super::{
-    File, Hit, Rule, calls_at, crate_of, in_regions, is_ident, is_test_file, mask, matching, norm, parallel, skip_ws, test_regions, tests_in, words,
+    File, Hit, Rule, calls_at, crate_of, in_regions, is_ident, is_test_file, mask, matching, norm, parallel, skip_ws, statement_end, test_regions,
+    tests_in, words,
 };
 
 /// The functions that run a closure on a thread of its own.
 const DEEP: &[&str] = &["with_deep_stack", "with_stack"];
 
-/// How many functions of the test's file a call is followed through.
+/// How many functions of the test's file a call is followed through, and how many closures around it.
 const STEPS: usize = 4;
 
-/// Names of functions or `static`s, each with the folder of the crate that it is in ([`folder`]).
-type Names = BTreeMap<String, String>;
+/// The `thread_local!` values by name.
+type Limits = BTreeMap<String, Limit>;
+
+#[derive(Default)]
+struct Limit {
+    /// The folder of the crate that it is in ([`folder`]).
+    folder: String,
+    /// The type and the value that its declaration gives it.
+    declared: String,
+}
+
+/// A function that sets a limit while it runs a closure it is given.
+#[derive(Default)]
+struct Scoped {
+    /// The folder of the limit.
+    folder: String,
+    /// The indexes of the parameters it runs then.
+    runs: Vec<usize>,
+}
 
 /// What the rule knows of each crate ([`crate_of`]).
 pub type Threads = HashMap<String, Known>;
@@ -47,12 +68,11 @@ pub type Threads = HashMap<String, Known>;
 #[derive(Default)]
 pub struct Known {
     /// The `thread_local!` values that only test builds have.
-    limits: Names,
-    /// The functions that do their work on another thread.
-    entries: Names,
-    /// The functions that set one of the limits while they run a closure they are given, with the folder of
-    /// that limit.
-    scoped: Names,
+    limits: Limits,
+    /// The functions that do their work on another thread, each with the folder of the crate that it is in.
+    entries: BTreeMap<String, String>,
+    /// The functions that set one of the limits while they run a closure they are given.
+    scoped: BTreeMap<String, Scoped>,
     /// The other functions with the name of one of `entries`, each as `module::name`.
     others: HashSet<String>,
 }
@@ -71,7 +91,12 @@ pub(super) fn threads(files: &[(String, String)]) -> Threads {
     });
     for ((path, _), (limits, entries)) in files.iter().zip(read) {
         let known = found.entry(crate_of(path)).or_default();
-        known.limits.extend(limits.into_iter().map(|name| (name, folder(path))));
+        for (name, declared) in limits {
+            let own = known.limits.entry(name).or_default();
+            own.folder = folder(path);
+            // Another file can declare one of the same name.
+            own.declared.push_str(&declared);
+        }
         known.entries.extend(entries.into_iter().map(|name| (name, folder(path))));
     }
     // A crate without a limit has nothing to report.
@@ -92,7 +117,11 @@ pub(super) fn threads(files: &[(String, String)]) -> Threads {
     });
     for ((path, _), (scoped, others)) in files.iter().zip(more) {
         if let Some(known) = found.get_mut(&crate_of(path)) {
-            known.scoped.extend(scoped);
+            for (name, Scoped { folder, runs }) in scoped {
+                let own = known.scoped.entry(name).or_default();
+                own.folder = folder;
+                own.runs.extend(runs);
+            }
             known.others.extend(others);
         }
     }
@@ -116,8 +145,9 @@ fn is_method(c: &Callable) -> bool {
     c.params.first().is_some_and(|first| first.ends_with("self"))
 }
 
-/// The names of the `static`s in the `thread_local!` blocks of test code.
-fn limits(path: &str, m: &[u8]) -> Vec<String> {
+/// The names of the `static`s in the `thread_local!` blocks of test code, each with the rest of its
+/// declaration.
+fn limits(path: &str, m: &[u8]) -> Vec<(String, String)> {
     let regions = test_regions(path, m, &tests_in(m));
     let mut names = vec![];
     for at in words(m, b"thread_local", 0, m.len()).into_iter().filter(|&at| in_regions(&regions, at)) {
@@ -125,7 +155,9 @@ fn limits(path: &str, m: &[u8]) -> Vec<String> {
         let Some(close) = (m.get(bang) == Some(&b'!')).then(|| matching(m, skip_ws(m, bang + 1))).flatten() else { continue };
         names.extend(words(m, b"static", bang, close).into_iter().map(|at| {
             let from = skip_ws(m, at + "static".len());
-            String::from_utf8_lossy(&m[from..from + m[from..].iter().take_while(|&&c| is_ident(c)).count()]).into_owned()
+            let end = from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
+            let text = |from: usize, to: usize| String::from_utf8_lossy(&m[from..to]).into_owned();
+            (text(from, end), text(end, statement_end(m, end).clamp(end, close)))
         }));
     }
     names
@@ -162,14 +194,18 @@ fn loops(m: &[u8], c: &Callable) -> bool {
     [&b"loop"[..], b"while", b"for"].iter().any(|word| !words(m, word, c.body.0, c.body.1).is_empty())
 }
 
-/// The functions and closures that run a parameter of theirs (`f()`) while one of `limits` is set, with
-/// the folder of the limit.
-fn scoped(m: &[u8], all: &[Callable], limits: &Names) -> Vec<(String, String)> {
+/// The functions and closures that run a parameter of theirs (`f()`), or give it to something that can
+/// (`each(f)`), while one of `limits` is set.
+fn scoped(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(String, Scoped)> {
     let mut found = vec![];
     for (limit, (from, to)) in spans(m, all, limits) {
         let Some(own) = holder(all, from).map(|own| &all[own]) else { continue };
-        if calls_at(m, from, to).iter().any(|(_, name, method)| !method && own.params.contains(name)) {
-            found.push((own.name.clone(), limits[&limit].clone()));
+        let called = calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method).map(|(_, name, _)| name);
+        // The statement that sets the limit reads the value of it.
+        let given = locals(m, (statement_end(m, from).min(to), to)).into_iter().map(|(_, name)| name);
+        let runs: Vec<usize> = called.chain(given).filter_map(|name| own.params.iter().position(|param| *param == name)).collect();
+        if !runs.is_empty() {
+            found.push((own.name.clone(), Scoped { folder: limits[&limit].folder.clone(), runs }));
         }
     }
     found
@@ -186,13 +222,13 @@ enum Use {
 
 /// The code that runs while a limit of the test is in effect, or between two reads of a counter, with the
 /// name of the limit.
-fn spans(m: &[u8], all: &[Callable], limits: &Names) -> Vec<(String, Span)> {
+fn spans(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(String, Span)> {
     let mut found = vec![];
-    for name in limits.keys() {
+    for (name, limit) in limits {
         // The uses in each function or closure, in order.
         let mut uses: BTreeMap<usize, Vec<(usize, Use)>> = BTreeMap::new();
         for at in words(m, name.as_bytes(), 0, m.len()) {
-            if let (Some(own), Some(used)) = (holder(all, at), used(m, all, name, at)) {
+            if let (Some(own), Some(used)) = (holder(all, at), used(m, all, (name, limit), at)) {
                 uses.entry(own).or_default().push((at, used));
             }
         }
@@ -218,7 +254,7 @@ fn spans(m: &[u8], all: &[Callable], limits: &Names) -> Vec<(String, Span)> {
 
 /// What the mention of the limit `name` at `at` does: `N.set(1)`, `N.with(|n| n.replace(1))`, `N.get()`.
 /// `None` for an import, the declaration and a borrow.
-fn used(m: &[u8], all: &[Callable], name: &str, at: usize) -> Option<Use> {
+fn used(m: &[u8], all: &[Callable], (name, limit): (&str, &Limit), at: usize) -> Option<Use> {
     let dot = skip_ws(m, at + name.len());
     let method = skip_ws(m, dot + 1);
     if m.get(dot) != Some(&b'.') {
@@ -241,8 +277,11 @@ fn used(m: &[u8], all: &[Callable], name: &str, at: usize) -> Option<Use> {
     let Some(&value) = arguments(m, set).first() else { return Some(Use::Set) };
     let text = norm(&m[value.0..value.1]);
     let last = text.rsplit("::").next().unwrap_or_default();
-    // `None`, the usual value (`MAX_OBJECTS`), a field of a guard (`self.0`), or a local that a call on the limit gave.
-    let constant = last.bytes().any(|c| c.is_ascii_uppercase()) && last.bytes().all(|c| is_ident(c) && !c.is_ascii_lowercase());
+    // `None`, the constant that the limit is declared with (`MAX_OBJECTS`), a field of a guard (`self.0`), or a
+    // local that a call on the limit gave.
+    let constant = last.bytes().any(|c| c.is_ascii_uppercase())
+        && last.bytes().all(|c| is_ident(c) && !c.is_ascii_lowercase())
+        && !words(limit.declared.as_bytes(), last.as_bytes(), 0, limit.declared.len()).is_empty();
     let before = || match source(m, all, &text, value.0) {
         Some(Source::Let((from, to))) => !words(m, name.as_bytes(), from, to).is_empty(),
         _ => false,
@@ -267,15 +306,16 @@ pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
         hits.push(hit);
     };
     for (name, span) in spans(m, &all, &known.limits).into_iter().filter(|(_, span)| in_regions(&file.regions, span.0)) {
-        report(span, &format!("`{name}`"), &known.limits[&name]);
+        report(span, &format!("`{name}`"), &known.limits[&name].folder);
     }
     for (at, name, method) in calls_at(m, 0, m.len()) {
-        let Some(folder) = known.scoped.get(&name).filter(|_| !method && in_regions(&file.regions, at)) else { continue };
+        let Some(scoped) = known.scoped.get(&name).filter(|_| !method && in_regions(&file.regions, at)) else { continue };
         if m[..at].trim_ascii_end().ends_with(b"fn") {
             continue;
         }
-        for span in arguments(m, at) {
-            report(span, &format!("the limit of `{name}`"), folder);
+        // The other arguments are read before the function sets the limit.
+        for (_, span) in arguments(m, at).into_iter().enumerate().filter(|(i, _)| scoped.runs.contains(i)) {
+            report(span, &format!("the limit of `{name}`"), &scoped.folder);
         }
     }
     hits.sort();
@@ -287,7 +327,18 @@ pub(super) fn hits(file: &File, threads: &Threads) -> Vec<Hit> {
 /// the file that lead there. The limit is in `limit_folder`.
 fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (from, to): Span, steps: usize) -> Option<(usize, String, Vec<Span>)> {
     let m = &file.m;
-    calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method).find_map(|(at, name, _)| {
+    // The functions of the file that the name at `at` leads through.
+    let through = |name: &str, at: usize, helpers: Vec<usize>| {
+        helpers.into_iter().find_map(|own| {
+            let Callable { body, span, .. } = &all[own];
+            // Not the function around the code itself, nor one that goes back and forth.
+            let followed = steps < STEPS && !(span.0 <= at && at <= body.1) && !(loops(m, &all[own]) && goes_deep(m, &all[own]));
+            let (_, _, mut through) = followed.then(|| goes_away(file, all, known, limit_folder, *body, steps + 1)).flatten()?;
+            through.push(*span);
+            Some((at, name.to_owned(), through))
+        })
+    };
+    let leads = |(at, name, _): (usize, String, bool)| {
         let helpers = called(file, all, &name, at);
         if helpers.is_empty() {
             let path = String::from_utf8_lossy(&m[path_start(m, at)..at]);
@@ -300,17 +351,35 @@ fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (
             let away = DEEP.contains(&name.as_str()) || known.entries.get(&name).is_some_and(reaches) && !kind && !other;
             return away.then(|| (at, name, vec![]));
         }
-        let inside = |&own: &usize| {
-            let Callable { body, span, .. } = &all[own];
-            // Not the function around the code itself, nor one that goes back and forth.
-            let followed = steps < STEPS && !(body.0 <= at && at <= body.1) && !(loops(m, &all[own]) && goes_deep(m, &all[own]));
-            let (_, _, mut through) = followed.then(|| goes_away(file, all, known, limit_folder, *body, steps + 1)).flatten()?;
-            through.push(*span);
-            Some(through)
-        };
-        let through = helpers.iter().find_map(inside)?;
-        Some((at, name, through))
-    })
+        through(&name, at, helpers)
+    };
+    let calls = calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method);
+    let call = calls.filter_map(leads).find(|&(at, ..)| happens(file, all, at, (from, to), 0));
+    // `each(later)` gives the closure to something that can run it.
+    let given = |(at, name): (usize, String)| {
+        let runs = || value_runs(file, all, (at, at + name.len()), 0).into_iter().any(|run| happens(file, all, run, (from, to), 0));
+        through(&name, at, called(file, all, &name, at)).filter(|_| runs())
+    };
+    let closure = |(_, name): &(usize, String)| all.iter().any(|c| c.scope.is_some() && c.name == *name);
+    call.or_else(|| locals(m, (from, to)).into_iter().filter(closure).find_map(given))
+}
+
+/// Whether the code at `at` runs in the code `span`: for a closure or a function that is written there, where
+/// it is called or given to something that can run it. A method counts where it is written.
+fn happens(file: &File, all: &[Callable], at: usize, span: Span, steps: usize) -> bool {
+    if steps > STEPS {
+        return true;
+    }
+    // `drop` and the methods of other traits are called without their name.
+    let method = |own: usize| is_method(&all[own]).then(|| vec![all[own].span.0]);
+    let from = if let Some(own) = unnamed(&file.m, all, at).filter(|own| span.0 <= own.0) {
+        value_runs(file, all, own, 0)
+    } else if let Some(own) = holder(all, at).filter(|&own| span.0 <= all[own].span.0) {
+        method(own).unwrap_or_else(|| runs(file, all, own))
+    } else {
+        return span.0 <= at && at <= span.1;
+    };
+    from.into_iter().any(|at| happens(file, all, at, span, steps + 1))
 }
 
 #[cfg(test)]
@@ -375,6 +444,42 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_that_is_not_the_usual_value_is_a_limit_of_the_test() {
+        let set =
+            |value: &str| hits(&format!("const LOW: usize = 2;\n    let old = TEST_MAX.replace({value});\n    open(&b);\n    TEST_MAX.set(old);"));
+        assert_eq!(set("LOW").len(), 1);
+        assert_eq!(set("Self::LOW").len(), 1);
+        assert_eq!(set("MAX"), []);
+    }
+
+    #[test]
+    fn a_closure_counts_where_it_runs() {
+        let bad = [
+            "let later = || open(&b);\n    later();\n    TEST_MAX.set(old);",
+            "let later = || open(&b);\n    TEST_MAX.set(3);\n    later();\n    TEST_MAX.set(old);",
+            "let later = || open(&b);\n    each(later);\n    TEST_MAX.set(old);",
+            "let later = || open(&b);\n    TEST_MAX.set(3);\n    each(later);\n    TEST_MAX.set(old);",
+            "struct Kit;\n    impl Drop for Kit {\n        fn drop(&mut self) {\n            open(&[]);\n        }\n    }\n    drop(Kit);\n    TEST_MAX.set(old);",
+            "let inner = || open(&b);\n    let later = || inner();\n    later();\n    TEST_MAX.set(old);",
+            "fn later() {\n        open(&[]);\n    }\n    later();\n    TEST_MAX.set(old);",
+            "let r = list.iter().map(|b| open(b)).count();\n    TEST_MAX.set(old);",
+        ];
+        for body in bad {
+            assert_eq!(hits(&format!("let old = TEST_MAX.replace(2);\n    {body}")).len(), 1, "{body}");
+        }
+        let good = [
+            "let later = || open(&b);\n    TEST_MAX.set(old);\n    later();",
+            "let later = Some(|| open(&b));\n    TEST_MAX.set(old);\n    later.unwrap()();",
+            "let later = || open(&b);\n    TEST_MAX.set(old);\n    each(later);",
+            "let inner = || open(&b);\n    let later = || inner();\n    TEST_MAX.set(old);\n    later();",
+            "fn later() {\n        open(&[]);\n    }\n    TEST_MAX.set(old);\n    later();",
+        ];
+        for body in good {
+            assert_eq!(hits(&format!("let old = TEST_MAX.replace(2);\n    {body}")), [], "{body}");
+        }
+    }
+
+    #[test]
     fn a_counter_that_the_other_thread_does_not_reach_is_found() {
         assert_eq!(hits("READS.set(0);\n    open(&b);\n    assert_eq!(READS.get(), 0);").len(), 1);
         assert_eq!(hits("let before = READS.with(Cell::get);\n    open(&b);\n    assert_eq!(READS.get(), before);").len(), 1);
@@ -396,5 +501,13 @@ mod tests {
         assert_eq!(hits(&closure.replace("open(&b)", "read(&b, 0)")), []);
         assert_eq!(hits("let d = crate::entry::within(2, || open(&b));").len(), 1);
         assert_eq!(hits("let d = crate::entry::within(2, || read(&b, 0));\n    open(&b);"), []);
+        // The number is read before `within` sets the limit.
+        assert_eq!(hits("let d = within({ let _ = open(&b); 2 }, || read(&b, 0));"), []);
+        assert_eq!(hits("let d = within({ let _ = read(&b, 0); 2 }, || open(&b));").len(), 1);
+        assert_eq!(hits("let later = || open(&b);\n    let d = within(2, later);").len(), 1);
+        let both = "fn both(n: usize, f: impl Fn(), g: impl Fn()) {\n    let old = TEST_MAX.replace(n);\n    f();\n    each(g);\n    \
+                    TEST_MAX.set(old);\n}\n#[test]\nfn t() {\n    both(2, || read(&b, 0), || open(&b));\n}\n";
+        assert_eq!(hits_in(both).len(), 1);
+        assert_eq!(hits_in(&both.replace("open(", "read(")), []);
     }
 }

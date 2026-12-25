@@ -6,11 +6,11 @@
 //! another guide or none.
 //!
 //! The rule reports a test that reads `….snap.guides()` of a value and calls `overlays` nowhere, itself or
-//! through a function of the file. The tests of the snapping itself, which have no tool around it
+//! through a function of the file. A nested function or a closure that the test never uses does not count. The tests of the snapping itself, which have no tool around it
 //! (`snap.guides()`), are left out.
 
 use super::flow::receiver;
-use super::reach::Functions;
+use super::reach::{Functions, run_code};
 use super::{File, Hit, Rule, calls_at, contains, norm};
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
@@ -26,7 +26,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             *method && name == "guides" && norm(&m[from..to]).ends_with(".snap")
         });
         let Some((at, ..)) = private else { continue };
-        let functions = functions.get_or_insert_with(|| Functions::of(m));
+        let functions = functions.get_or_insert_with(|| Functions::of(&run_code(m)));
         let drawn = |body| functions.calls_in(body).iter().any(|call| call.method && call.name == "overlays");
         if !functions.reached((t.open, t.close)).into_iter().any(drawn) {
             let note = "checks the private guides of the tool's snapping, and not what the tool draws".to_owned();
@@ -63,5 +63,16 @@ mod tests {
         }
         let helper = format!("fn shown(t: &Tool) -> Vec<Overlay> {{\n    t.overlays(&cx())\n}}\n{}", test("assert_eq!(shown(&t), t.snap.guides());"));
         assert_eq!(hits(&helper), []);
+    }
+
+    #[test]
+    fn overlays_in_a_function_or_a_closure_that_never_runs_do_not_count() {
+        let test = |body: &str| format!("#[test]\nfn t() {{\n    {body}\n    assert!(!t.snap.guides().is_empty());\n}}\n");
+        let nested = "fn shown(t: &Tool) -> Vec<Overlay> {\n        t.overlays(&cx())\n    }";
+        let closure = "let shown = |t: &Tool| t.overlays(&cx);";
+        for unused in [nested, closure] {
+            assert_eq!(hits(&test(unused)).len(), 1, "{unused}");
+            assert_eq!(hits(&test(&format!("{unused}\n    assert_eq!(shown(&t).len(), 1);"))), [], "{unused}");
+        }
     }
 }
