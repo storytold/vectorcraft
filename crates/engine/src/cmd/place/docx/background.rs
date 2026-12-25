@@ -30,22 +30,33 @@ fn shows(n: &El) -> bool {
     let color = match attr(n, "color").filter(|v| !v.trim().eq_ignore_ascii_case("auto")) {
         // The color that the theme's was when the document was saved.
         Some(color) => !white(color),
-        None => theme.is_some_and(|color| !matches!(color, "background1" | "light1")),
+        // A shade below FF makes the theme's white darker.
+        None => theme.is_some_and(|color| !matches!(color, "background1" | "light1") || shaded(n)),
     };
     // A drawing, and the VML element, can be in alternate content.
     color || n.descendants().any(|c| local(c) == Some("drawing") || (c.name == "v:background" && filled(c)))
+}
+
+/// Is the theme color of the background `n` darker than the theme's own (`w:themeShade`, a byte in
+/// hexadecimal that is FF for the color itself)?
+///
+/// <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.documentbackground.themeshade>
+fn shaded(n: &El) -> bool {
+    attr(n, "themeShade").and_then(|v| u8::from_str_radix(v.trim(), 16).ok()).is_some_and(|shade| shade < u8::MAX)
 }
 
 /// Is the VML background `n` filled with something other than plain white?
 ///
 /// It says whether it is filled as `fill` instead of `filled`:
 /// <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/96eb7103-c671-4831-9281-22e64798c2e5>.
+/// The `on` of its `v:fill` goes before that: <https://www.w3.org/TR/NOTE-VML>.
 fn filled(n: &El) -> bool {
-    if ["fill", "filled"].into_iter().any(|name| off(n.attr(name))) {
-        return false;
-    }
     let fill = n.elements().find(|c| c.name == "v:fill");
-    if fill.is_some_and(|fill| off(fill.attr("on"))) {
+    let unfilled = match fill.and_then(|fill| fill.attr("on")) {
+        Some(on) => off(Some(on)),
+        None => ["fill", "filled"].into_iter().any(|name| off(n.attr(name))),
+    };
+    if unfilled {
         return false;
     }
     // A fill without a type is a solid color.

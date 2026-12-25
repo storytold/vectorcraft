@@ -188,6 +188,27 @@ fn a_picture_bullet_is_the_first_picture_that_can_be_placed() {
     }
 }
 
+/// The shapes of a bullet are filled as the shape types of the numbering part say, and the shapes in the
+/// text after it as those of the main part do, when both have a type of one id.
+#[test]
+fn the_shape_types_of_a_picture_bullet_are_those_of_its_part() {
+    let kind = |filled: &str| format!(r#"<v:shapetype id="box" filled="{filled}"><v:path/></v:shapetype>"#);
+    let shape = |side: u32| format!(r##"<v:shape type="#box" style="width:{side}pt;height:{side}pt"><v:fill r:id="rId1" type="frame"/></v:shape>"##);
+    let image = r#"<v:shape style="width:6pt;height:6pt"><v:imagedata r:id="rId1"/></v:shape>"#;
+    // Whether the shapes of each part's type are filled, and the sides of the pictures placed.
+    for (numbering, main, sides) in [("f", "t", vec![6.0, 12.0]), ("t", "f", vec![9.0]), ("t", "t", vec![9.0, 12.0]), ("f", "f", vec![6.0])] {
+        let bullets = format!(r#"<w:numPicBullet w:numPicBulletId="0"><w:pict>{}{}{image}</w:pict></w:numPicBullet>"#, kind(numbering), shape(9));
+        let text = [words("One"), run(&format!("<w:pict>{}{}</w:pict>", kind(main), shape(12)))].concat();
+        let (t, warnings) = place(&mut session(), &document(&item(0, &text), &bullets, &level(0, "\u{F0B7}", 0, "")));
+        assert_eq!(warnings, Vec::<String>::new(), "{numbering} {main}");
+        let art = drawn(&t);
+        assert_eq!(art.len(), sides.len(), "{numbering} {main}");
+        for ((size, ..), side) in art.iter().zip(sides) {
+            assert_size(*size, (side, side));
+        }
+    }
+}
+
 /// A picture bullet follows the rules of the markers placed as text: an empty paragraph has none
 /// outside a table, a cell's has a space after it, and a hidden one isn't placed. The picture of one
 /// that no paragraph shows isn't read, so a damaged one has no warning.
