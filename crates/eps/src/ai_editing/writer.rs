@@ -622,7 +622,9 @@ pub(super) struct Writer<'a> {
     /// those may hold: as much as the reader checks in one file.
     copies_left: crate::import::CopyChecks,
     /// How many more such objects may be drawn to see whether their last copy shows, and how much
-    /// they may hold: twice what the reader checks in one file, written or not.
+    /// they may hold: three times what the reader checks in one file, written or not. A member of a
+    /// group with live effects in another one is drawn for the outer group, for its own group when
+    /// that one is taken out again, and alone.
     copy_draws: crate::import::CopyChecks,
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
@@ -800,7 +802,7 @@ impl<'a> Writer<'a> {
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             copies_left: crate::import::CopyChecks::ALL,
-            copy_draws: crate::import::CopyChecks::ALL.plus(crate::import::CopyChecks::ALL),
+            copy_draws: crate::import::CopyChecks::ALL.plus(crate::import::CopyChecks::ALL).plus(crate::import::CopyChecks::ALL),
             objects: 0,
             painted: 0,
             undistorted: 0,

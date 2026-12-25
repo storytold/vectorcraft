@@ -15738,23 +15738,33 @@ fn a_group_with_an_effect_holds_whole_threads() {
     }
 }
 
-/// A group with an effect over both frames of a thread, one of them with an effect of its own, loses
-/// its effect with the warning. The thread stays type, and that frame keeps its own effect.
+/// A group with an effect over both frames of a thread, one of them with an effect or a hidden fill of
+/// its own, loses its effect with the warning. The thread stays type, and that frame keeps its own
+/// appearance.
 #[test]
-fn a_group_over_a_thread_with_an_effect_on_a_frame_keeps_the_frames_effect() {
-    for styled in [0, 1] {
-        let mut doc = one_swatch_document(200.0, 100.0);
-        let mut frames = threaded_frames(&mut doc).to_vec();
-        frames[styled].appearance.effects.push(drop_shadow());
-        let held = group(&mut doc, frames, false);
-        put(&mut doc, with_effects(held, &[drop_shadow()]));
-        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
-        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "frame {styled}: {warnings:?}");
-        assert!(!warnings.iter().any(|w| w == writer::TYPE), "frame {styled}: {warnings:?}");
-        assert_eq!(program.matches("/AI11Text :").count(), 2, "frame {styled}: {program}");
-        let [thread] = back.text_threads.as_slice() else { panic!("frame {styled}: {:?}", back.text_threads) };
-        let effects: Vec<usize> = thread.iter().map(|id| back.node(*id).unwrap().appearance.effects.len()).collect();
-        assert_eq!(effects, [usize::from(styled == 0), usize::from(styled == 1)], "frame {styled}");
+fn a_group_over_a_thread_with_a_frame_of_its_own_appearance_keeps_that_appearance() {
+    let shadow = Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+    let fill = FillLayer { visible: false, ..FillLayer::new(solid(SKY)) };
+    let hidden = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
+    for (what, own) in [("a shadow", shadow), ("a hidden fill", hidden)] {
+        for styled in [0, 1] {
+            let what = format!("{what} on frame {styled}");
+            let mut doc = one_swatch_document(200.0, 100.0);
+            let mut frames = threaded_frames(&mut doc).to_vec();
+            frames[styled].appearance = own.clone().into();
+            let held = group(&mut doc, frames, false);
+            put(&mut doc, with_effects(held, &[drop_shadow()]));
+            let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+            assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            assert!(!warnings.iter().any(|w| w == writer::TYPE), "{what}: {warnings:?}");
+            assert_eq!(program.matches("/AI11Text :").count(), 2, "{what}: {program}");
+            let [thread] = back.text_threads.as_slice() else { panic!("{what}: {:?}", back.text_threads) };
+            for (i, id) in thread.iter().enumerate() {
+                let got = &back.node(*id).unwrap().appearance;
+                let want = if i == styled { own.clone() } else { Appearance::default() };
+                assert!(writer::same_appearance(got, &want), "{what}, frame {i}: {got:?}");
+            }
+        }
     }
 }
 
@@ -20115,6 +20125,26 @@ fn objects_with_copies_past_the_readers_checks_are_written_without_their_link() 
         assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), left_out, "{count}: {:?}", out.warnings);
         assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), most, "{count}");
     }
+}
+
+/// Objects whose Transform makes copies keep their link in two groups with effects that are both
+/// written without them, as the inner one holds type that the text document can't hold: each object
+/// is looked at for the outer group, for the inner one and alone.
+#[test]
+fn objects_with_copies_in_two_groups_written_without_their_effects_keep_their_link() {
+    let count = 180;
+    let mut doc = repeated_squares(0);
+    let linked = repeated_squares(1).layers[0].children().unwrap()[0].clone();
+    let mut members: Vec<Node> = (0..count).map(|_| Node { id: doc.alloc_id(), ..(*linked).clone() }).collect();
+    let mut mirrored = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 40.0), "Back", style(12.0, Color::BLACK));
+    mirrored.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 40.0]);
+    members.push(text_node(&mut doc, mirrored));
+    let inner = group(&mut doc, members, false);
+    let outer = group(&mut doc, vec![with_effects(inner, &[drop_shadow()])], false);
+    put(&mut doc, with_effects(outer, &[drop_shadow()]));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), count);
 }
 
 /// An object whose last copy lies under the rest of it opens as its drawn look, so it is written as

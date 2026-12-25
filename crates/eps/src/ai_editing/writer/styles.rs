@@ -1725,12 +1725,18 @@ impl Writer<'_> {
     /// appearance ([`Self::object_style`], kept in [`Styles::frames`]). As for type outside a thread
     /// ([`Self::styled_type`]), such a frame's text has no attributes that the text document leaves
     /// out. A frame in a graph gets no style: the graph may be written as a graph. Nor does one in a
-    /// group being written with an art style, which is written again without it when a frame needs one
-    /// ([`Self::member_lost`]). False, with no story and no style left behind, when the thread isn't one
-    /// story of type: all its frames are then written as their outlines.
+    /// group being written with an art style, which is written again without it when a frame has fills,
+    /// strokes or effects of its own, shown or hidden ([`Self::member_lost`]). False, with no story and
+    /// no style left behind, when the thread isn't one story of type: all its frames are then written
+    /// as their outlines.
     fn plan_thread(&mut self, thread: &[NodeId]) -> bool {
         let doc = self.doc;
         let at_group = self.at_group();
+        // A frame that only has a link to a graphic style loses it in such a group.
+        let needs_own = |n: &Arc<Node>| painted_type(n) || !n.appearance.effects.is_empty();
+        if at_group && thread.iter().filter_map(|id| self.styled.get(id)).any(needs_own) {
+            return false;
+        }
         // On the layers (objects of opacity masks' art are in `styled` too), outside graphs.
         let on_layers = |id: NodeId| doc.ancestry(id).is_some_and(|ids| !ids.iter().filter_map(|a| doc.node(*a)).any(|a| a.extras().graph.is_some()));
         // The frames that may have a style, as they are before baking.
