@@ -304,6 +304,20 @@ struct Body {
     blobs: BTreeMap<String, ImageBlob>,
     /// Images only linked images show (see [`Document::linked_only_images`]).
     linked: std::collections::BTreeSet<String>,
+    limited: Limited,
+}
+
+/// The effect settings, a hidden effect's too, that the version [`save_to`] wrote can't hold: the
+/// file has the nearest value the apps of that version take, so its art looks different there and
+/// when it opens here again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limited {
+    /// A Pucker & Bloat amount past 100% either way, before version [`LIVE_STAR_SINCE`]
+    /// ([`Document::store_legacy_pucker_bloat`]).
+    pub pucker_bloat: bool,
+    /// A Color Halftone radius outside 4 to 127 pt, before version [`PLACED_SINCE`]
+    /// ([`Document::halftone_radii_to_points`]).
+    pub halftone_radius: bool,
 }
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
@@ -342,14 +356,15 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // Every app that doesn't read version 5 moves an anchor half its Pucker & Bloat amount. (So do
     // VectorCraft 0.25.3 to 0.27.0, which read version 5 with the amounts as they are.) Before the
     // conversions below, which mark the document a still earlier version.
+    let mut limited = Limited::default();
     if version < LIVE_STAR_SINCE {
-        d.store_legacy_pucker_bloat();
+        limited.pucker_bloat = d.store_legacy_pucker_bloat();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
     // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
     // document of version 3 or later, and the Twist one then marks it version 1.
     if version < PLACED_SINCE {
-        d.halftone_radii_to_points();
+        limited.halftone_radius = d.halftone_radii_to_points();
         d.store_legacy_twist_angles();
     }
     // Older apps don't know live stars: they get the outline a star draws as a plain path.
@@ -364,7 +379,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     } else {
         None
     };
-    Ok(Body { d, v1, blobs, linked })
+    Ok(Body { d, v1, blobs, linked, limited })
 }
 
 /// `f` run on `d` with the art of its stored brushes set on it with the ids it is stored with
@@ -442,11 +457,12 @@ const JSON_CHUNK: usize = 64 << 10;
 /// [`save_with`], written to `w` as it is made: the JSON is serialized straight into it (through
 /// the compressor when compressing) and the images are copied in from the document, so the file
 /// is never held in memory as a whole. Give it a buffered writer. On an error `w` has part of a
-/// file: write to a temporary file ([`write_atomic_with`]).
-pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<(), FormatError> {
+/// file: write to a temporary file ([`write_atomic_with`]). Returns the settings that the version
+/// written can't hold.
+pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited, FormatError> {
     o.check()?;
     let pretty = o.pretty && !o.compress;
-    let Body { d, v1, blobs, linked } = body(doc, o)?;
+    let Body { d, v1, blobs, linked, limited } = body(doc, o)?;
     let entries = Entries { blobs: &blobs, linked: &linked, include_linked: o.include_linked };
     let mut out_blobs = Tail::new(o.version);
     // Images are only referenced by image objects' `key` (wherever the objects are: layers,
@@ -514,7 +530,8 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<(), For
         }
     }
     out_blobs.write_to_with(&mut out, |out, mime| out.packed(is_packed(mime))).map_err(encode_err)?;
-    out.finish().map_err(encode_err)
+    out.finish().map_err(encode_err)?;
+    Ok(limited)
 }
 
 /// The images a file lists, from the document's blobs.
@@ -1389,16 +1406,18 @@ mod tests {
         assert_eq!(styles.values.as_ref().unwrap().small_caps, Some(200.0));
 
         let mut char_doc = Document::new(200.0, 200.0);
-        char_doc
-            .char_styles
-            .push(TextStyleDef { name: "C".into(), attrs: serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone() });
+        char_doc.char_styles.push(TextStyleDef::new("C", serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone()));
         let loaded = load_with_type_checks(&char_doc);
         assert_eq!(loaded.char_styles[0].attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
         assert_eq!(loaded.char_styles[0].attrs["small_caps"].as_f64(), Some(200.0));
 
         let mut para_doc = Document::new(200.0, 200.0);
-        para_doc.para_styles.push(TextStyleDef { name: "P".into(), attrs: serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone() });
+        let mut para = TextStyleDef::new("P", serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone());
+        para.char_attrs = serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone();
+        para_doc.para_styles.push(para);
         let loaded = load_with_type_checks(&para_doc);
+        assert_eq!(loaded.para_styles[0].char_attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
+        assert_eq!(loaded.para_styles[0].char_attrs["small_caps"].as_f64(), Some(200.0));
         assert_eq!(loaded.para_styles[0].attrs["left_indent"].as_f64(), Some(vectorcraft_doc::MAX_COORD));
     }
 

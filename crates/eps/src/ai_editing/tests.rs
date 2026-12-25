@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod copies;
 mod on_path;
 mod v14;
 
@@ -719,17 +720,21 @@ fn averages_lab_spot_stops_and_lab_type_strokes_read_back_as_the_same_color_in_a
         let (a, b) = (a.to_rgb(), b.to_rgb());
         [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0)
     };
-    // Every solid paint of the art read back, in order.
+    // Every solid paint of the art read back, in order. A compound path's members hold its paint
+    // again, so they aren't counted.
+    fn paints(n: &Node, out: &mut Vec<Color>) {
+        if let NodeKind::Path { .. } | NodeKind::Compound { .. } = n.kind {
+            out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
+                Paint::Solid { color, .. } => Some(*color),
+                _ => None,
+            }));
+            return;
+        }
+        n.children().into_iter().flatten().for_each(|c| paints(c, out));
+    }
     let solids = |doc: &Document| {
         let mut out = vec![];
-        read_back(doc).walk(|n| {
-            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-                out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
-                    Paint::Solid { color, .. } => Some(*color),
-                    _ => None,
-                }));
-            }
-        });
+        read_back(doc).layers.iter().for_each(|l| paints(l, &mut out));
         out
     };
     // A gradient along a stroke whose brush the document doesn't have: the stroke's outline in its
@@ -5820,7 +5825,7 @@ fn a_gradient_too_dense_for_a_piece_beside_a_bend_is_written_as_its_average_colo
 
 /// A freeform gradient's mesh and the pieces of a stroke are written only when all of them fit
 /// within the object limit, in art cut to a clipping object too: with less room, the shape or the
-/// stroke's outline is painted whole in the gradient's average color.
+/// stroke's outline is painted whole in the gradient's average color. The mesh counts as its patches.
 #[test]
 fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
     let red_to_blue = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
@@ -5851,10 +5856,18 @@ fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
         assert!(all.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{what}: {:?}", all.warnings);
         let read = crate::import::objects_read(&all.program).unwrap();
         assert!(read > around + 2, "{what}: {read} objects");
-        for max in around + 1..read {
+        // The reader counts a mesh as one object, the writer the gradient's as its patches.
+        let meshes = meshes_in(&crate::ai_alone(&all.program).unwrap().0);
+        let need = meshes.iter().fold(read, |need, n| match &n.kind {
+            NodeKind::Mesh(m) => need - 1 + (m.rows * m.cols) as usize,
+            _ => need,
+        });
+        let whole = export_within(&doc, &opts(), need).unwrap();
+        assert_eq!(whole.warnings, all.warnings, "{what}, room for {need}");
+        for max in around + 1..need {
             let out = export_within(&doc, &opts(), max).unwrap();
             for w in [writer::OBJECT_LIMIT, writer::GRADIENTS] {
-                assert!(out.warnings.iter().any(|x| x == w), "{what}, room for {max} of {read}: {:?}", out.warnings);
+                assert!(out.warnings.iter().any(|x| x == w), "{what}, room for {max} of {need}: {:?}", out.warnings);
             }
             let (back, mut paints) = (crate::ai_alone(&out.program).unwrap().0, vec![]);
             for layer in &back.layers {
@@ -5864,7 +5877,7 @@ fn a_gradient_past_the_object_limit_is_written_as_its_average_color() {
                     }
                 });
             }
-            assert!(matches!(paints.as_slice(), [Paint::Solid { .. }]), "{what}, room for {max} of {read}: {paints:?}");
+            assert!(matches!(paints.as_slice(), [Paint::Solid { .. }]), "{what}, room for {max} of {need}: {paints:?}");
         }
     }
 }
@@ -9688,7 +9701,7 @@ fn in_paragraph_styles(size: (f64, f64), styles: &[(&str, serde_json::Value)], p
     let mut doc = Document::new(size.0, size.1);
     doc.para_styles = styles
         .iter()
-        .map(|(name, attrs)| vectorcraft_doc::TextStyleDef { name: name.to_string(), attrs: attrs.as_object().unwrap().clone() })
+        .map(|(name, attrs)| vectorcraft_doc::TextStyleDef::new(name.to_string(), attrs.as_object().unwrap().clone()))
         .collect::<Vec<_>>()
         .into();
     let lines: Vec<String> = (0..paras.len()).map(|i| format!("Line {i}")).collect();
@@ -9715,6 +9728,33 @@ fn paragraph_style_names(doc: &Document) -> Vec<&str> {
 /// Attribute `key` of `doc`'s paragraph style `name`.
 fn paragraph_style_attr(doc: &Document, name: &str, key: &str) -> serde_json::Value {
     doc.para_styles.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}")).attrs[key].clone()
+}
+
+/// The attributes the style `name` of `styles` sets, their numbers as [`numbers`] gives them.
+fn set_attributes(styles: &[vectorcraft_doc::TextStyleDef], name: &str) -> serde_json::Value {
+    let style = styles.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}"));
+    numbers(&serde_json::Value::Object(style.attrs.clone()))
+}
+
+/// `v` with each number in it as [`r3`] writes it.
+fn numbers(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Number(n) => Value::String(r3(n.as_f64().unwrap())),
+        Value::Array(all) => Value::Array(all.iter().map(numbers).collect()),
+        Value::Object(all) => Value::Object(all.iter().map(|(k, v)| (k.clone(), numbers(v))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `doc`, a page of 200 by 100 points, as its editing data gives it each way the data is read:
+/// alone, beside the art of its page, which `page` holds, and on the size of its page.
+fn read_every_way(doc: &Document, page: Document) -> [(&'static str, Document); 3] {
+    let (p, _) = private_data(doc, &opts()).unwrap();
+    let (beside, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.0).unwrap();
+    assert!(layers, "{notes:?}");
+    let (on_page, _) = crate::ai_alone_on_page(&p.data, (200.0, 100.0), 1.0, crate::NameEncoding::default()).unwrap();
+    [("alone", read_back(doc)), ("beside its page", beside), ("on its page's size", on_page)]
 }
 
 /// Named paragraph styles come back with the attributes they set, those no type uses too, names
@@ -9762,7 +9802,8 @@ fn named_paragraph_styles_come_back_with_their_links_and_overrides() {
             assert_eq!(paragraph_style_attr(&back, name, key), *value, "{name}: {key}");
         }
     }
-    assert_eq!(paragraph_style_attr(&back, "heading", "space_after"), json!(0.0), "the attributes of another case's style stay its own");
+    let set = json!({"left_indent": 12.0, "right_indent": 3.0, "kinsoku": Kinsoku::Soft, "kinsoku_set": null});
+    assert_eq!(set_attributes(&back.para_styles, "heading"), numbers(&set), "the attributes of another case's style stay its own");
     let held = |p: &ParaStyle| {
         let lengths = [p.left_indent, p.right_indent, p.first_line_indent, p.space_before, p.space_after].map(r3);
         (p.style_name.clone(), p.justify, lengths, p.hyphenate, p.kinsoku)
@@ -9814,23 +9855,63 @@ fn paragraph_styles_the_reader_would_not_take_are_reported() {
 }
 
 /// Attributes of a paragraph style that the text document doesn't hold, and values it can't read,
-/// are reported, and the style's other attributes come back.
+/// are reported and left out, and the style's other attributes come back.
 #[test]
 fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     use serde_json::json;
     use vectorcraft_doc::{ParaDirection, ParaStyle};
-    for (attrs, left_indent) in [
-        (json!({"roman_hanging": true, "left_indent": 7.0, "space_after": 4.0}), 7.0),
-        (json!({"direction": ParaDirection::LeftToRight, "left_indent": 7.0, "space_after": 4.0}), 7.0),
-        (json!({"left_indent": "wide", "space_after": 4.0}), 0.0),
-        (json!({"left_indent": 1e9, "space_after": 4.0}), 0.0),
-        (json!({"left_indent": 7.0, "no_such_attribute": 1, "space_after": 4.0}), 7.0),
+    for (attrs, set) in [
+        (json!({"roman_hanging": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
+        (
+            json!({"direction": ParaDirection::LeftToRight, "left_indent": 7.0, "space_after": 4.0}),
+            json!({"direction": null, "justify": "Left", "left_indent": 7.0, "space_after": 4.0}),
+        ),
+        (json!({"left_indent": "wide", "space_after": 4.0}), json!({"space_after": 4.0})),
+        (json!({"left_indent": 1e9, "space_after": 4.0}), json!({"space_after": 4.0})),
+        (json!({"left_indent": 7.0, "no_such_attribute": 1, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
     ] {
         let doc = in_paragraph_styles((200.0, 100.0), &[("Body", attrs.clone())], &[ParaStyle::default()]);
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES], "{attrs}");
-        let back = read_back(&doc);
-        let read = |key: &str| paragraph_style_attr(&back, "Body", key);
-        assert_eq!((read("left_indent"), read("space_after")), (json!(left_indent), json!(4.0)), "{attrs}");
+        assert_eq!(set_attributes(&read_back(&doc).para_styles, "Body"), numbers(&set), "{attrs}");
+    }
+}
+
+/// A paragraph style comes back with the attributes it sets and no others, each alone, so that
+/// paragraphs in it follow Normal for the rest: in the editing data read alone, beside the page and
+/// on the size of its page. The data holds a direction with the alignment.
+#[test]
+fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
+    use serde_json::json;
+    use vectorcraft_doc::{Burasagari, Kinsoku, KinsokuShoriType, ParaDirection};
+    let styles = [
+        ("Justify", json!({"justify": "Center"}), json!({"justify": "Center"})),
+        ("First", json!({"first_line_indent": 5.0}), json!({"first_line_indent": 5.0})),
+        ("Left", json!({"left_indent": 6.0}), json!({"left_indent": 6.0})),
+        ("Right", json!({"right_indent": 7.0}), json!({"right_indent": 7.0})),
+        ("Before", json!({"space_before": 8.0}), json!({"space_before": 8.0})),
+        ("After", json!({"space_after": 0.0}), json!({"space_after": 0.0})),
+        ("Hyphenate", json!({"hyphenate": true}), json!({"hyphenate": true})),
+        ("Bunri", json!({"bunri_kinshi": true}), json!({"bunri_kinshi": true})),
+        ("Burasagari", json!({"burasagari": Burasagari::Forced}), json!({"burasagari": Burasagari::Forced})),
+        ("Type", json!({"kinsoku_type": KinsokuShoriType::PushInFirst}), json!({"kinsoku_type": KinsokuShoriType::PushInFirst})),
+        ("Kinsoku", json!({"kinsoku": Kinsoku::Soft}), json!({"kinsoku": Kinsoku::Soft, "kinsoku_set": null})),
+        ("Direction", json!({"direction": ParaDirection::RightToLeft}), json!({"direction": ParaDirection::RightToLeft, "justify": "Left"})),
+        ("None", json!({}), json!({})),
+    ];
+    let mut defs: Vec<_> = styles.iter().map(|(name, set, _)| (*name, set.clone())).collect();
+    // Normal's own space after differs from the 0 that After sets.
+    defs.push((NORMAL_PARAGRAPH, json!({"space_after": 9.0})));
+    let mut doc = Document::new(200.0, 100.0);
+    add_rect(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let page = doc.clone();
+    doc.para_styles = in_paragraph_styles((200.0, 100.0), &defs, &[]).para_styles;
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (form, back) in read_every_way(&doc, page) {
+        for (name, _, set) in &styles {
+            assert_eq!(set_attributes(&back.para_styles, name), numbers(set), "{form}: {name}");
+        }
+        assert_eq!(paragraph_style_attr(&back, NORMAL_PARAGRAPH, "space_after"), json!(9.0), "{form}");
     }
 }
 
@@ -9862,15 +9943,15 @@ fn a_right_to_left_normal_paragraph_style_comes_back() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     let back = read_back(&doc);
     assert_eq!(paragraph_style_names(&back), [NORMAL_PARAGRAPH, "Arabic", "Latin", "Indented"]);
-    let defined: Vec<_> = back.para_styles.iter().map(|s| ["direction", "justify", "space_before"].map(|key| s.attrs[key].clone())).collect();
-    let right_to_left = json!(ParaDirection::RightToLeft);
+    let defined: Vec<_> = back.para_styles.iter().map(|s| ["direction", "justify", "space_before"].map(|key| s.attrs.get(key).cloned())).collect();
+    let right_to_left = Some(json!(ParaDirection::RightToLeft));
     assert_eq!(
         defined,
         [
-            [right_to_left.clone(), json!(Justify::Left), json!(3.0)],
-            [right_to_left.clone(), json!(Justify::Right), json!(3.0)],
-            [json!(null), json!(Justify::Left), json!(3.0)],
-            [right_to_left, json!(Justify::Left), json!(3.0)],
+            [right_to_left.clone(), Some(json!(Justify::Left)), Some(json!(3.0))],
+            [right_to_left, Some(json!(Justify::Right)), None],
+            [Some(json!(null)), Some(json!(Justify::Left)), None],
+            [None, None, None],
         ]
     );
     let held = |p: &ParaStyle| (p.style_name.clone(), p.direction, p.justify, r3(p.space_before), r3(p.left_indent));
@@ -10076,11 +10157,32 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     let read: Vec<_> = first_type(&back).runs.iter().map(|r| (r.style.style_name.clone(), r3(r.style.size))).collect();
     assert_eq!(read, [(Some(longest), r3(2.0)), (None, r3(3.0)), (Some("Twice".into()), r3(5.0))]);
 
-    let lab = solid(Color::Lab { l: 80.0, a: -40.0, b: 10.0 });
+    let (lab, red) = (solid(Color::Lab { l: 80.0, a: -40.0, b: 10.0 }), solid(Color::rgb(1.0, 0.0, 0.0)));
     for (attrs, set) in [
         (json!({"underline": true}), vec![]),
-        (json!({"leading": 30.0}), vec![]),
+        // Leading that type can't have.
+        (json!({"leading": -30.0}), vec![]),
+        // Manual kerning, whichever automatic kerning is beside it.
+        (json!({"kerning": 50.0}), vec![]),
+        (json!({"kerning": 50.0, "opticalKerning": true}), vec![]),
+        // Small caps, superscript and subscript at other proportions than Document Setup's.
+        (json!({"small_caps": 60.0}), vec![]),
+        (json!({"position": {"kind": "superscript", "size": 50.0, "position": 40.0}}), vec![]),
+        (json!({"position": {"kind": "subscript", "size": 50.0, "position": 40.0}}), vec![]),
+        // All Caps and small caps, which one key holds.
+        (json!({"all_caps": true, "small_caps": 70.0}), vec!["all_caps", "small_caps"]),
+        (json!({"tateChuYoko": true, "standardVerticalRoman": true}), vec!["standardVerticalRoman", "tateChuYoko"]),
+        // Written without its whole turn.
+        (json!({"rotation": 400.0}), vec!["rotation"]),
+        (json!({"akiLeft": 5000.0, "akiRight": 20.0}), vec!["akiRight"]),
+        // A stroke's attributes without a stroke.
         (json!({"stroke_width": 2.0}), vec![]),
+        (json!({"stroke_cap": "Round"}), vec![]),
+        (json!({"stroke_join": "Bevel"}), vec![]),
+        (json!({"stroke_miter_limit": 3.0}), vec![]),
+        (json!({"overprint_stroke": true}), vec![]),
+        (json!({"stroke": Paint::None, "stroke_width": 2.0, "stroke_cap": "Round"}), vec!["stroke", "stroke_width"]),
+        (json!({"stroke": red, "stroke_miter_limit": 0.5}), vec!["stroke", "stroke_width"]),
         // Written as an RGB color.
         (json!({"fill": lab}), vec!["fill"]),
         (json!({"size": 1e9}), vec![]),
@@ -10093,12 +10195,142 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     }
 
     // Attributes the sheets don't hold, set to the values type has without them, are left out without
-    // a warning: type in the style looks the same.
-    let attrs = json!({"tracking": 5.0, "leading": null, "stroke_dash": null, "features": [], "warichuLines": 2, "noBreak": false});
+    // a warning: type in the style looks the same. So are a stroke's attributes without a stroke.
+    let attrs = json!({
+        "tracking": 5.0, "stroke_dash": null, "features": [], "warichuLines": 2, "noBreak": false,
+        "stroke_width": 0.0, "stroke_cap": "Butt", "overprint_stroke": false,
+    });
     let doc = in_character_styles((200.0, 100.0), &[("Body", attrs)], vec![]);
     let warned = warnings(&doc);
     assert!(warned.is_empty(), "{warned:?}");
     assert_eq!(character_style_attributes(&read_back(&doc), "Body"), ["tracking"]);
+
+    // Optical kerning over a Normal style without automatic kerning, which one key holds.
+    let styles = [("Body", json!({"tracking": 5.0, "opticalKerning": true})), (NORMAL_CHARACTER, json!({"kerning": 0.0}))];
+    let doc = in_character_styles((200.0, 100.0), &styles, vec![]);
+    assert_eq!(warnings(&doc), [writer::CHARACTER_STYLES]);
+    assert_eq!(character_style_attributes(&read_back(&doc), "Body"), ["tracking"]);
+
+    // The data has no Standard Vertical Roman Alignment of the Normal style's own.
+    let doc = in_character_styles((200.0, 100.0), &[(NORMAL_CHARACTER, json!({"standardVerticalRoman": true}))], vec![]);
+    assert_eq!(warnings(&doc), [writer::CHARACTER_STYLES]);
+    assert!(!character_style_attributes(&read_back(&doc), NORMAL_CHARACTER).contains(&"standardVerticalRoman"));
+}
+
+/// A character style comes back with the attributes it sets and no others, each alone, over a Normal
+/// style that has other values for them: in the editing data read alone, beside the page and on the
+/// size of its page. The data holds the two kinds of kerning, of capitals and of baseline direction
+/// together, so a style that sets one comes back setting both.
+#[test]
+fn a_character_style_comes_back_setting_only_what_it_sets() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharPosition, LineCap, LineJoin};
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let setup = Document::new(200.0, 100.0).setup;
+    let same = |attrs: serde_json::Value| (attrs.clone(), attrs);
+    let styles = [
+        same(json!({"leading": 30.5})),
+        same(json!({"leading": null})),
+        same(json!({"rotation": -15.0})),
+        same(json!({"rotation": 0.0})),
+        (json!({"kerning": 0.0}), json!({"kerning": 0.0, "opticalKerning": false})),
+        (json!({"opticalKerning": true}), json!({"kerning": null, "opticalKerning": true})),
+        (json!({"opticalKerning": false}), json!({"kerning": null, "opticalKerning": false})),
+        (json!({"all_caps": true}), json!({"all_caps": true, "small_caps": null})),
+        (json!({"small_caps": setup.small_caps_size}), json!({"all_caps": false, "small_caps": setup.small_caps_size})),
+        same(json!({"position": CharPosition::Superscript(setup.superscript)})),
+        same(json!({"position": CharPosition::Subscript(setup.subscript)})),
+        same(json!({"position": CharPosition::Normal})),
+        (json!({"tateChuYoko": true}), json!({"tateChuYoko": true, "standardVerticalRoman": false})),
+        (json!({"standardVerticalRoman": true}), json!({"tateChuYoko": false, "standardVerticalRoman": true})),
+        (json!({"tateChuYoko": false}), json!({"tateChuYoko": false, "standardVerticalRoman": false})),
+        same(json!({"akiLeft": 0.0})),
+        same(json!({"akiRight": 500.0})),
+        same(json!({"stroke_width": 3.0})),
+        same(json!({"stroke_cap": LineCap::Square})),
+        same(json!({"stroke_join": LineJoin::Bevel})),
+        same(json!({"stroke_miter_limit": 4.0})),
+        same(json!({"overprint_stroke": false})),
+    ];
+    let normal = json!({
+        "leading": 20.0, "rotation": 30.0, "opticalKerning": true, "akiLeft": 100.0, "stroke": red, "stroke_width": 2.0,
+        "stroke_cap": LineCap::Round, "overprint_stroke": true,
+    });
+    let names: Vec<String> = (0..styles.len()).map(|i| format!("Style {i}")).collect();
+    let mut defs: Vec<_> = names.iter().zip(&styles).map(|(name, (set, _))| (name.as_str(), set.clone())).collect();
+    defs.push((NORMAL_CHARACTER, normal.clone()));
+    let mut doc = Document::new(200.0, 100.0);
+    add_rect(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let page = doc.clone();
+    doc.char_styles = in_character_styles((200.0, 100.0), &defs, vec![]).char_styles;
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (form, back) in read_every_way(&doc, page) {
+        for (name, (set, read)) in names.iter().zip(&styles) {
+            assert_eq!(set_attributes(&back.char_styles, name), numbers(read), "{form}: {set}");
+        }
+        let read = set_attributes(&back.char_styles, NORMAL_CHARACTER);
+        for (key, value) in normal.as_object().unwrap() {
+            assert_eq!(read[key], numbers(value), "{form}: Normal's {key}");
+        }
+    }
+}
+
+/// Type at the values it has without a style's rotation, kerning, aki and overprint keeps them in a
+/// style that sets others, in one that follows a Normal style which does, and under that Normal style
+/// alone. Type at its style's values writes none of its own.
+#[test]
+fn type_keeps_its_attributes_over_a_character_style_that_sets_others() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, LineCap, LineJoin};
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let turned = CharStyle {
+        leading: Some(20.5),
+        rotation: 30.0,
+        kerning: Some(0.0),
+        aki_left: 100.0,
+        aki_right: 50.0,
+        stroke: red.clone(),
+        stroke_width: 2.0,
+        stroke_cap: LineCap::Round,
+        stroke_join: LineJoin::Bevel,
+        stroke_miter_limit: 4.0,
+        overprint_stroke: true,
+        ..CharStyle::default()
+    };
+    let upright = CharStyle { stroke: red.clone(), stroke_width: 2.0, ..CharStyle::default() };
+    let set = json!({
+        "leading": 20.5, "rotation": 30.0, "kerning": 0.0, "akiLeft": 100.0, "akiRight": 50.0, "stroke": red, "stroke_width": 2.0,
+        "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Bevel, "stroke_miter_limit": 4.0, "overprint_stroke": true,
+    });
+    let held = |s: &CharStyle| {
+        let numbers = [s.leading.unwrap_or(-1.0), s.rotation, s.kerning.unwrap_or(-1.0), s.aki_left, s.aki_right, s.stroke_width].map(r3);
+        (s.style_name.clone(), numbers, s.stroke_cap, s.stroke_join, r3(s.stroke_miter_limit), s.overprint_stroke, paint(&s.stroke))
+    };
+    let linked = |st: &CharStyle| CharStyle { style_name: Some("Body".into()), ..st.clone() };
+    let tracked = |st: &CharStyle| CharStyle { tracking: 5.0, ..st.clone() };
+    for (styles, runs) in [
+        // The style sets them.
+        (vec![("Body", set.clone())], vec![linked(&turned), linked(&upright), upright.clone(), linked(&CharStyle::default())]),
+        // Normal sets them, and the style follows it.
+        (
+            vec![(NORMAL_CHARACTER, set), ("Body", json!({"tracking": 5.0}))],
+            vec![linked(&tracked(&turned)), linked(&tracked(&upright)), upright.clone(), turned.clone(), CharStyle::default()],
+        ),
+    ] {
+        let normal = styles[0].0;
+        let doc = in_character_styles((400.0, 100.0), &styles, runs.clone());
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{normal}: {warnings:?}");
+        let read: Vec<_> = first_type(&read_back(&doc)).runs.iter().map(|r| held(&r.style)).collect();
+        assert_eq!(read, runs.iter().map(held).collect::<Vec<_>>(), "{normal}");
+        // The sheet that sets them writes them, and so does the type at the same values in no style.
+        let decoded = text_document(&program(&doc));
+        let writers = 1 + runs.iter().filter(|r| r.rotation == 30.0 && r.style_name.is_none()).count();
+        for key in ["/10 30.0 ", "/49 100.0 ", "/50 50.0 ", "/60 true "] {
+            assert_eq!(decoded.matches(key).count(), writers, "{normal}: {key}: {decoded}");
+        }
+    }
 }
 
 /// A character style that sets a font of its own keeps it where Normal's font is one that isn't
@@ -10111,6 +10343,29 @@ fn a_character_style_keeps_its_font_over_a_missing_normal_one() {
     let back = read_back(&in_character_styles((200.0, 100.0), &styles, vec![]));
     let font = |key: &str| character_style_attr(&back, "Body", key);
     assert_eq!((font("font_family"), font("font_style"), font("font_postscript")), (json!("Source Sans 3"), json!("Bold"), json!(null)));
+}
+
+/// The Variable Font settings of the Normal character style are in the font that new type starts in and
+/// in the font of a style that names the same one, and a Normal style that sets nothing else is
+/// written. The reader takes no such setting back, so the save reports them, as it does for type.
+#[test]
+fn normals_variable_font_settings_are_in_the_fonts_of_the_styles() {
+    use serde_json::json;
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, variable_font};
+    vectorcraft_text::FontDb::global().add_font(variable_font().unwrap());
+    let normal = json!({"font_family": VARIABLE_FAMILY, "font_style": "Bold", "fontAxes": {"wght": 650.0}});
+    let styles = [(NORMAL_CHARACTER, normal), ("Body", json!({"font_family": VARIABLE_FAMILY}))];
+    let doc = in_character_styles((200.0, 100.0), &styles, vec![]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::CHARACTER_STYLES]);
+    let decoded = text_document(&program(&doc));
+    // 650 × 65536, and not Bold's own 700 × 65536.
+    assert!(decoded.contains("VaritestSans-Bold) /2 1 /4 [ 42598400 ]"), "{decoded}");
+    assert!(!decoded.contains("[ 45875200 ]"), "no style is in Bold's own weight: {decoded}");
+
+    let doc = in_character_styles((200.0, 100.0), &[(NORMAL_CHARACTER, json!({"fontAxes": {"wght": 650.0}}))], vec![]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::CHARACTER_STYLES]);
+    assert!(String::from_utf8_lossy(&out.program).contains("%AI11_BeginTextDocument"), "a Normal style of the document's own is written");
 }
 
 /// Type of a large canvas document in the canvas's units, drawn larger by its matrix, as it is once
@@ -10182,7 +10437,7 @@ fn patterned_type_in_a_patterned_character_style_keeps_its_pattern_and_style() {
     let dots = patterned("Dots", Affine::translate((3.0, 7.0)));
     let mut doc = named_patterns(&["Dots"], vec![]);
     let attrs = json!({"fill": dots, "stroke": dots, "tracking": 5.0});
-    doc.char_styles = vec![vectorcraft_doc::TextStyleDef { name: "Body".into(), attrs: attrs.as_object().unwrap().clone() }].into();
+    doc.char_styles = vec![vectorcraft_doc::TextStyleDef::new("Body", attrs.as_object().unwrap().clone())].into();
     let run =
         vectorcraft_doc::CharStyle { style_name: Some("Body".into()), fill: dots.clone(), stroke: dots, tracking: 5.0, ..style(24.0, Color::BLACK) };
     let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", run));
@@ -10253,6 +10508,53 @@ fn character_styles_come_back_without_type() {
         assert_eq!(character_style_number(&read_back(&doc), NORMAL_CHARACTER, "size"), r3(12.0));
     }
     assert_eq!(text_document(&program(&in_character_styles((200.0, 100.0), &[], vec![]))), "");
+}
+
+/// Character styles past the size the text document has for styles, by one font name or by several
+/// together, are left out and reported, and the other styles and the type come back.
+#[test]
+fn styles_too_large_for_the_text_document_are_left_out() {
+    use serde_json::json;
+    let font = |letter: &str, len: usize| json!({"font_family": "Gone", "font_postscript": letter.repeat(len)});
+    let small = json!({"size": 30.0});
+    let paragraphs = in_paragraph_styles((200.0, 100.0), &[("Lead", json!({"left_indent": 4.0}))], &[]).para_styles;
+    let read = |styles: &[(&str, serde_json::Value)], runs: Vec<vectorcraft_doc::CharStyle>| {
+        let mut doc = in_character_styles((200.0, 100.0), styles, runs);
+        doc.para_styles = paragraphs.clone();
+        (export_ai_editing(&doc, &opts()).unwrap().warnings, read_back(&doc))
+    };
+    // Eight million characters are 16 MB of UTF-16, more than the reader reads.
+    let (warnings, back) = read(&[("Huge", font("H", 8_000_000)), ("Small", small.clone())], vec![]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    assert_eq!(character_style_number(&back, "Small", "size"), r3(30.0));
+    assert_eq!(paragraph_style_names(&back), [NORMAL_PARAGRAPH, "Lead"]);
+
+    // Of two names of 4 MB or more the first alone has room, unless its escapes put it past the
+    // size by itself: a parenthesis takes three bytes, another letter two.
+    for (letter, written) in [("H", "First"), ("(", "Second")] {
+        let styles = [("First", font(letter, 2_200_000)), ("Second", font("S", 2_000_000)), ("Small", small.clone())];
+        let (warnings, back) = read(&styles, vec![]);
+        assert_eq!(warnings, [writer::CHARACTER_STYLES], "{letter}");
+        assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, written, "Small"], "{letter}");
+    }
+
+    // Of two styles named alike the app applies the first. Without room for it the second isn't written
+    // in its place, and type in the style keeps its look without a style, which is reported too.
+    let run = vectorcraft_doc::CharStyle { style_name: Some("Body".into()), size: 24.0, ..style(12.0, Color::BLACK) };
+    let (warnings, back) = read(&[("Body", font("H", 8_000_000)), ("Body", small.clone()), ("Small", small.clone())], vec![run]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES, writer::TYPE_ATTRIBUTES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    let run = &first_type(&back).runs[0].style;
+    assert_eq!((run.style_name.as_deref(), r3(run.size)), (None, r3(24.0)));
+
+    // Type beside them is written as type, and a Normal style without room for its font is the app's.
+    let run = vectorcraft_doc::CharStyle { style_name: Some("Small".into()), size: 30.0, ..style(12.0, Color::BLACK) };
+    let (warnings, back) = read(&[(NORMAL_CHARACTER, font("H", 8_000_000)), ("Small", small)], vec![run]);
+    assert_eq!(warnings, [writer::CHARACTER_STYLES]);
+    assert_eq!(character_style_names(&back), [NORMAL_CHARACTER, "Small"]);
+    assert_eq!(character_style_number(&back, NORMAL_CHARACTER, "size"), r3(12.0));
+    assert_eq!(first_type(&back).runs[0].style.style_name.as_deref(), Some("Small"));
 }
 
 /// A story longer than the reader reads is written as its outlines.
@@ -14648,9 +14950,9 @@ fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
     let operations = [
         ("pathfinder.divide", json!({}), false),
         ("pathfinder.outline", json!({}), false),
-        ("pathfinder.trim", json!({}), true),
-        ("pathfinder.merge", json!({}), true),
-        ("pathfinder.crop", json!({}), true),
+        ("pathfinder.trim", json!({"precision": 1.0}), true),
+        ("pathfinder.merge", json!({"precision": 1.0}), true),
+        ("pathfinder.crop", json!({"precision": 1.0}), true),
         ("pathfinder.add", json!({"precision": 1.0}), true),
         ("pathfinder.divide", json!({"precision": 1.0}), true),
         // Written with its traps beside the members.
@@ -14872,7 +15174,8 @@ fn an_applied_pathfinder_group_a_style_cannot_hold_is_warned_about() {
 #[test]
 fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
     use serde_json::json;
-    for (id, params) in [("pathfinder.trim", json!({})), ("pathfinder.merge", json!({})), ("pathfinder.add", json!({"precision": 1.0}))] {
+    let params = json!({"precision": 1.0});
+    for id in ["pathfinder.trim", "pathfinder.merge", "pathfinder.add"] {
         for shadow in [false, true] {
             let mut effects = vec![fx(id, params.clone())];
             effects.extend(shadow.then(drop_shadow));
@@ -15026,7 +15329,7 @@ fn an_applied_pathfinder_group_with_a_variable_keeps_its_binding() {
     use vectorcraft_doc::{Variable, VariableKind};
     for member in [false, true] {
         let mut doc = Document::new(200.0, 100.0);
-        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", serde_json::json!({"precision": 1.0})), drop_shadow()]);
         let g = with_hidden(&mut doc, g, "Unseen", false);
         let id = if member { g.children().unwrap().last().unwrap().id } else { g.id };
         put(&mut doc, g);
@@ -26313,6 +26616,160 @@ fn dynamic_symbols_and_their_instance_changes_survive_a_round_trip() {
     assert_eq!(got, want);
     assert_ne!(got[0], got[1]);
     assert!(got[2].is_empty());
+}
+
+/// A document with symbols "Dot", "Star" and dynamic "Card" (a group of an empty path when `empty`,
+/// an instance of Dot and a square), and "Card variant", Card with Star in Dot's place, which its
+/// one instance draws.
+fn variant_doc(empty: bool) -> Document {
+    variant_doc_at(empty, Affine::translate((-20.0, 0.0)))
+}
+
+/// [`variant_doc`] with the instance of Dot placed by `xf`.
+fn variant_doc_at(empty: bool, xf: Affine) -> Document {
+    let path = |doc: &mut Document| empty.then(|| Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0)));
+    variant_doc_with(path, false, xf)
+}
+
+/// [`variant_doc_at`] with Card a group of the object that `first` makes, when it makes one, the
+/// instance of Dot and the square: a clipping group when `clip`.
+fn variant_doc_with(first: impl FnOnce(&mut Document) -> Option<Node>, clip: bool, xf: Affine) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    for (name, r) in [("Dot", Rect::new(-10.0, -10.0, 10.0, 10.0)), ("Star", Rect::new(-5.0, -5.0, 5.0, 5.0))] {
+        let art = square(&mut doc, r, LEAF);
+        doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let nested = instance(&mut doc, "Dot", xf);
+    let beside = square(&mut doc, Rect::new(0.0, -10.0, 20.0, 10.0), LEAF);
+    let mut kids: Vec<Node> = first(&mut doc).into_iter().collect();
+    let at = vec![kids.len() as u32];
+    kids.extend([nested, beside]);
+    let art = Arc::new(group(&mut doc, kids, clip));
+    let swaps = vec![vectorcraft_doc::SymbolSwap { path: at, symbol: "Star".into(), scale: [0.5, 0.5] }];
+    let own = doc.art_with_swaps(&art, &swaps);
+    let own = Arc::new(doc.reid(&own));
+    doc.symbols.push(Symbol { dynamic: true, name: "Card".into(), art });
+    doc.symbols.push(Symbol { dynamic: true, name: "Card variant".into(), art: own });
+    doc.set_symbol_variant("Card variant", Some(&vectorcraft_doc::SymbolVariant { of: "Card".into(), swaps }));
+    let layer = doc.layers[0].id;
+    let i = instance(&mut doc, "Card variant", Affine::translate((50.0, 50.0)));
+    doc.insert(Some(layer), usize::MAX, i).unwrap();
+    doc
+}
+
+/// An instance whose nested symbol is replaced comes back so: it draws the variant, which still
+/// belongs to its base symbol.
+#[test]
+fn a_replaced_nested_symbol_survives_a_round_trip() {
+    let doc = variant_doc(false);
+    let back = read_back(&doc);
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert_eq!(back.symbol_variants(), doc.symbol_variants());
+    assert_eq!(back.listed_symbols().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Dot", "Star", "Card"]);
+    let kids = back.layers[0].children().unwrap();
+    assert!(matches!(&kids[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Card variant"));
+    // The art worked out again from the record places Star as the art that was read does.
+    let art = |name: &str| back.symbols.iter().find(|s| s.name == name).unwrap().art.clone();
+    let star = |art: &Node| match &art.children().unwrap()[0].kind {
+        NodeKind::SymbolInstance { symbol, xf } => (symbol.clone(), xf.as_coeffs()),
+        _ => panic!("an instance"),
+    };
+    let again = star(&back.art_with_swaps(&art("Card"), &back.symbol_variant("Card variant").unwrap().swaps));
+    assert_eq!(again, star(&art("Card variant")));
+    assert_eq!(again, ("Star".to_string(), [0.5, 0.0, 0.0, 0.5, -20.0, 0.0]));
+}
+
+/// A replacement stays linked where its matrix takes more decimals than the file keeps.
+#[test]
+fn a_replacement_at_a_rounded_place_survives_a_round_trip() {
+    let doc = variant_doc_at(false, Affine::translate((-20.0 / 3.0, 1.0 / 7.0)) * Affine::rotate(0.3) * Affine::scale(1.0 / 3.0));
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert_eq!(read_back(&doc).symbol_variants(), doc.symbol_variants());
+}
+
+/// A record that would place the replacement elsewhere than the variant's art does leaves an
+/// ordinary symbol, which draws as the file does.
+#[test]
+fn a_record_that_does_not_match_the_art_leaves_an_ordinary_symbol() {
+    let mut doc = variant_doc(false);
+    let mut v = doc.symbol_variant("Card variant").unwrap();
+    v.swaps[0].scale = [1.0, 1.0];
+    doc.set_symbol_variant("Card variant", Some(&v));
+    assert!(program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    match &own.art.children().unwrap()[0].kind {
+        NodeKind::SymbolInstance { symbol, xf } => assert_eq!((symbol.as_str(), xf.as_coeffs()), ("Star", [0.5, 0.0, 0.0, 0.5, -20.0, 0.0])),
+        _ => panic!("an instance"),
+    }
+}
+
+/// A record whose base symbol is static in the file leaves an ordinary symbol, which draws as the
+/// file does.
+#[test]
+fn a_record_of_a_static_symbol_leaves_an_ordinary_symbol() {
+    let mut doc = variant_doc(false);
+    doc.symbols.iter_mut().find(|s| s.name == "Card").unwrap().dynamic = false;
+    assert!(program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    assert!(matches!(&own.art.children().unwrap()[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Star"));
+}
+
+/// The record is the symbol's only in the dictionary after its whole art: one after the first of two
+/// objects leaves an ordinary symbol.
+#[test]
+fn a_record_after_one_of_two_objects_is_not_the_symbols() {
+    let doc = variant_doc(false);
+    let p = program(&doc);
+    let start = p.find("%AI14_BeginSymbol\n(Card variant)\n").unwrap();
+    let start = start + p[start..].find("\nu\n").unwrap() + 1;
+    let end = start + p[start..].find("%AI10_EndSymbol").unwrap();
+    // The art's group goes, and its dictionary moves behind the instance, the group's first object.
+    let (objects, record) = p[start + "u\n".len()..end].rsplit_once("U\n%_/ArtDictionary :\n").unwrap();
+    assert!(record.contains("VectorCraftSymbolVariant"), "{record}");
+    let (instance, beside) = objects.split_once("9 () XW\n").unwrap();
+    let moved = format!("{}{instance}%_/ArtDictionary :\n{record}{beside}{}", &p[..start], &p[end..]);
+    let (back, _) = crate::ai_alone(moved.as_bytes()).unwrap();
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    let kids = own.art.children().unwrap();
+    assert_eq!(kids.len(), 2);
+    assert!(matches!(&kids[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Star"));
+}
+
+/// The reader leaves empty paths out of a symbol's art, so a replacement after one would name
+/// another object: the variant is written as an ordinary symbol, which draws the same.
+#[test]
+fn a_replacement_whose_path_would_move_leaves_an_ordinary_symbol() {
+    let doc = variant_doc(true);
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert!(!program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    assert!(back.listed_symbols().any(|s| s.name == "Card variant"));
+}
+
+/// The two fills of a clipping path are written as paths before the other objects of its group, so a
+/// replacement in the group would name another object: the variant is written as an ordinary symbol.
+/// Under an unpainted clipping path it keeps its record.
+#[test]
+fn a_replacement_in_a_clipping_group_keeps_its_record_only_in_its_place() {
+    for (fills, kept) in [(0, true), (2, false)] {
+        let clip = |doc: &mut Document| {
+            let mut clip = clipping(doc, shapes::rectangle(Rect::new(-30.0, -10.0, 20.0, 10.0)));
+            let fill = Appearance::basic(solid(LEAF), Paint::None, 0.0).items[0].clone();
+            clip.appearance = Appearance { items: vec![fill; fills], ..Appearance::default() }.into();
+            Some(clip)
+        };
+        let doc = variant_doc_with(clip, true, Affine::translate((-20.0, 0.0)));
+        assert_eq!(doc.symbol_variants().len(), 1);
+        let p = program(&doc);
+        assert!(p.contains("(Card variant)"), "{fills} fills: {p}");
+        assert_eq!(p.contains("VectorCraftSymbolVariant"), kept, "{fills} fills: {p}");
+    }
 }
 
 /// A document with one instance of dynamic symbol "Leaf", whose art is `art`, with changes `overrides`.
