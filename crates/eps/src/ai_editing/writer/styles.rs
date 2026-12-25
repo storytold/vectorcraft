@@ -1166,7 +1166,7 @@ impl Writer<'_> {
     }
 
     /// Is `name` an Art brush written live ([`Self::live_brush`])?
-    fn art_brush(&self, name: &str) -> bool {
+    pub(super) fn art_brush(&self, name: &str) -> bool {
         self.live_brush(name).is_some_and(|b| matches!(b.brush.kind, BrushKind::Art(_)))
     }
 
@@ -1239,17 +1239,19 @@ impl Writer<'_> {
         if on_layers && self.type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            // Gradients and patterns are defined for the style only with room for the objects it is
-            // written on beside them, which [`Self::styled_object`] and [`Self::outlined_text`]
-            // count again.
-            let defines = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_) | Paint::Pattern { .. }));
+            // Gradients and patterns are defined, and the art of Art brushes written, for the style
+            // only with room for the objects it is written on beside them, which
+            // [`Self::styled_object`] and [`Self::outlined_text`] count again.
+            let defines = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_) | Paint::Pattern { .. }))
+                || !self.art_brushes(orig).is_empty();
             let own = if defines { 1 + texts::stub_objects(t) } else { 0 };
             if defines && !self.take_objects(own) {
                 return true;
             }
             let before = self.texts.written();
             let typed = self.styled_type(orig.id, t);
-            name = if typed.is_some() && self.art_reads(n, orig) { self.object_style(n, orig) } else { None };
+            let reads = typed.is_some() && self.art_reads(n, orig) && self.brush_art_held(orig);
+            name = if reads { self.object_style(n, orig) } else { None };
             self.objects -= own;
             self.painted -= own;
             let written = match (&name, &typed) {
@@ -1324,7 +1326,10 @@ impl Writer<'_> {
         let on_layers = |id: NodeId| doc.ancestry(id).is_some_and(|ids| !ids.iter().filter_map(|a| doc.node(*a)).any(|a| a.extras().graph.is_some()));
         // The frames that may have a style, as they are before baking.
         let frames: Vec<Arc<Node>> = thread.iter().filter_map(|id| self.styled.get(id).cloned()).collect();
-        let own: HashMap<NodeId, Arc<Node>> = frames.into_iter().filter(|n| on_layers(n.id) && self.type_style_reads(n)).map(|n| (n.id, n)).collect();
+        // The art of their brushes stays written whatever the thread is written as, as the Brushes
+        // panel holds it: it isn't taken back with the definitions below.
+        let own: HashMap<NodeId, Arc<Node>> =
+            frames.into_iter().filter(|n| on_layers(n.id) && self.type_style_reads(n) && self.brush_art_held(n)).map(|n| (n.id, n)).collect();
         let member = |id: &NodeId| own.get(id).map(|n| &**n).or_else(|| doc.node(*id));
         let texts: Vec<&TextObject> = thread.iter().filter_map(member).filter_map(type_of).collect();
         if !self.paints_held(&texts, in_document) {
