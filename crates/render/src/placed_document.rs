@@ -464,16 +464,19 @@ impl LayerMode {
     /// Draw and measure in this mode on this thread until the guard returned is dropped.
     pub(crate) fn enter(self) -> InMode {
         let crossed = vectorcraft_doc::placed_document::Crossed::set(self.outline && !self.images);
-        InMode { was: MODE.with(|m| m.replace(Some(self))), _crossed: crossed }
+        let brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+        InMode { was: MODE.with(|m| m.replace(Some(self))), _crossed: crossed, _brushes: brushes }
     }
 }
 
-/// While alive: art on this thread is drawn and measured in a [`LayerMode`]; once dropped, in the
-/// mode before it.
+/// While alive: art on this thread is drawn and measured in a [`LayerMode`], and the art made of a
+/// placed document with the brushes of its file ([`vectorcraft_doc::placed_document::BrushOwners`]);
+/// once dropped, in the mode before it.
 #[must_use]
 pub(crate) struct InMode {
     was: Option<LayerMode>,
     _crossed: vectorcraft_doc::placed_document::Crossed,
+    _brushes: vectorcraft_doc::placed_document::BrushOwners,
 }
 
 impl Drop for InMode {
@@ -849,7 +852,7 @@ pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Doc
 /// the art of the patterns that objects paint with counts too. Patterns that the tiles paint with
 /// stay fills, so their art does not, unless another such envelope around that one makes their tiles
 /// part of its art.
-fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
+pub(crate) fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
     /// Whether `around` is the first or the largest number given for `name`.
     fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
         let rises = most.get(name).is_none_or(|m| *m < around);

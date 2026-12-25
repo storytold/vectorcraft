@@ -732,6 +732,8 @@ pub struct SavedFile {
     pub metadata: std::fs::Metadata,
     /// The SHA-256 of the bytes written.
     pub digest: [u8; 32],
+    /// The automation roots it was saved under ([`crate::file_access::ScopeHandle::capture_roots`]).
+    pub scope: crate::file_access::ScopeHandle,
 }
 
 /// A writer that hashes the bytes its inner writer takes.
@@ -1588,7 +1590,7 @@ pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> 
     let mut out = job.write_streamed(&mut write)?;
     job.complete(s, uid);
     if let (Some(path), Some((metadata, digest))) = (target, wrote) {
-        s.note_saved_file(SavedFile { uid, path, metadata, digest });
+        s.note_saved_file(SavedFile { uid, path, metadata, digest, scope: crate::file_access::ScopeHandle::capture_roots() });
     }
     leave_out_unreadable_save_paths(&mut out, str_param(p, "path"));
     Ok(out)
