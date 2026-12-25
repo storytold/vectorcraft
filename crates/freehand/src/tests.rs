@@ -781,7 +781,7 @@ fn text_of(doc: &crate::Document) -> String {
 /// reader took the whole placement record.
 #[test]
 fn text_on_a_path_opens_with_the_art_stored_after_it() {
-    for version in 9..=11u8 {
+    for version in 8..=11u8 {
         let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         assert_eq!(text_of(&doc), "Curved", "v{version}");
         let paths: Vec<_> = doc.layers.iter().flat_map(|layer| &layer.items).filter(|item| matches!(item, Item::Path(_))).collect();
@@ -807,7 +807,7 @@ fn only_text(doc: &crate::Document) -> &Text {
 /// transform moves it by (30, 40).
 #[test]
 fn text_on_a_path_follows_its_path_through_its_own_transform() {
-    for version in 9..=11u8 {
+    for version in 8..=11u8 {
         let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         let text = only_text(&doc);
         assert!(near(text.x, 50.0) && near(text.y, 110.0), "v{version}: {} {}", text.x, text.y);
@@ -830,11 +830,6 @@ fn text_that_lost_its_path_stays_on_the_page_with_a_warning() {
     let lost = |w: &&String| w.starts_with("text whose path could not be read");
     assert_eq!(doc.warnings.iter().filter(lost).count(), 1, "{:?}", doc.warnings);
     assert!(!doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "{:?}", doc.warnings);
-}
-
-#[test]
-fn text_on_a_path_in_freehand_8_is_refused_by_name() {
-    assert_eq!(message(&synth::text_on_path("Curved", 8)), "the FreeHand file has text on a path, which cannot be read from this FreeHand version");
 }
 
 /// The triangle is stored after the image, so it only comes back right when the reader took the
