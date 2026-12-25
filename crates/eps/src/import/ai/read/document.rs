@@ -40,9 +40,10 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
 }
 
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
-/// gives it when `taken` holds the document's swatch and colour group names, a long `base` cut to
-/// make room for the number ([`obj::numbered_name`]); `taken` takes the name returned. `next` has the
-/// number to try first for each [`obj::numbered_stem`] numbered before.
+/// gives it when `taken` holds the document's swatch and colour group names (or its pattern names,
+/// for a pattern), a long `base` cut to make room for the number ([`obj::numbered_name`]); `taken`
+/// takes the name returned. `next` has the number to try first for each [`obj::numbered_stem`]
+/// numbered before.
 fn free_swatch_name(taken: &mut std::collections::HashSet<String>, next: &mut HashMap<String, usize>, base: &str) -> String {
     let name = if taken.contains(base) {
         let next = next.entry(obj::numbered_stem(base).to_string()).or_insert(2);
@@ -572,15 +573,13 @@ pub struct PaletteSwatches {
 /// variant (`Pattern 1 2`). The art of each pattern paints with the names they got. Also the names
 /// changed, old to new. The same `defined` and `have` always give the same names.
 fn beside(mut defined: Vec<PatternDef>, have: &[PatternDef]) -> (Vec<PatternDef>, std::collections::BTreeMap<String, String>) {
-    let mut renamed = std::collections::BTreeMap::new();
-    let mut taken: std::collections::BTreeSet<String> = have.iter().chain(&defined).map(|p| p.name.clone()).collect();
-    let tries = taken.len() + 2;
+    let (mut renamed, mut next) = (std::collections::BTreeMap::new(), HashMap::new());
+    let mut taken: std::collections::HashSet<String> = have.iter().chain(&defined).map(|p| p.name.clone()).collect();
     for d in &mut defined {
         if !have.iter().any(|p| p.name == d.name) {
             continue;
         }
-        let Some(name) = (2..=tries).map(|i| obj::numbered_name(&d.name, i)).find(|n| !taken.contains(n)) else { continue };
-        taken.insert(name.clone());
+        let name = free_swatch_name(&mut taken, &mut next, &d.name);
         renamed.insert(std::mem::replace(&mut d.name, name.clone()), name);
     }
     if !renamed.is_empty() {
@@ -2752,6 +2751,23 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    /// Patterns whose names the page's patterns have take free numbers, also where long names that
+    /// start alike share them.
+    #[test]
+    fn patterns_beside_the_pages_take_free_numbers() {
+        let long = "x".repeat(1003);
+        let pattern = |name: &String| PatternDef::new(name, vec![]);
+        for (stem, given) in [(long.as_str(), [4, 5]), ("Dots", [2, 2])] {
+            let names = [2, 3].map(|i| format!("{stem} {i}"));
+            let patterns: Vec<PatternDef> = names.iter().map(pattern).collect();
+            let (defined, renamed) = beside(patterns.clone(), &patterns);
+            let base = |name: &str| if stem == long { stem.to_string() } else { name.to_string() };
+            let want = [format!("{} {}", base(&names[0]), given[0]), format!("{} {}", base(&names[1]), given[1])];
+            assert_eq!(defined.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), want);
+            assert_eq!(renamed.into_iter().collect::<Vec<_>>(), names.into_iter().zip(want).collect::<Vec<_>>());
+        }
+    }
 
     /// A crop area's numbers may be split across strings anywhere, in a number too. An entry of
     /// another form, without area or with numbers that aren't finite is no artboard, and a pixel
