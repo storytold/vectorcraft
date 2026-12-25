@@ -1744,31 +1744,7 @@ impl Writer<'_> {
                     self.checks_left = self.checks_left.saturating_sub(1);
                 }
             }
-            // Its look already lost a member: the group is taken out again.
-            NodeKind::Group { .. } if self.member_lost => {}
-            NodeKind::Group { children, clip } => {
-                // Members with live effects of their own are written after their drawn look, which is as
-                // baking left them; effects of the group that change its members' outlines are only in
-                // the group's drawn look.
-                let children = match &n.kind {
-                    NodeKind::Group { children: baked, .. } if self.member_styles => baked,
-                    _ => children,
-                };
-                if orig.extras().objects_on_path.is_some() {
-                    self.warn(super::on_path::ON_PATH);
-                }
-                let at_q = self.state;
-                self.line(if *clip { "q" } else { "u" });
-                if *clip {
-                    self.clipped(children);
-                    self.state = at_q;
-                } else {
-                    for c in children {
-                        self.node(c);
-                    }
-                }
-                self.line(if *clip { "Q" } else { "U" });
-            }
+            NodeKind::Group { .. } => self.styled_members(n, orig),
             NodeKind::SymbolInstance { symbol, xf } => self.instance_record(orig, symbol, *xf),
             _ => {
                 if let Some(typed) = typed {
@@ -1839,6 +1815,37 @@ impl Writer<'_> {
             return false;
         }
         true
+    }
+
+    /// The group of [`Self::styled_object`] itself (`n` as baking left it, `orig` before baking) with its
+    /// members, on `%_` lines after its drawn look. Nothing when the look already lost a member: the
+    /// group is taken out again.
+    fn styled_members(&mut self, n: &Node, orig: &Node) {
+        let NodeKind::Group { children, clip } = &orig.kind else { return };
+        if self.member_lost {
+            return;
+        }
+        // Members with live effects of their own are written after their drawn look, which is as
+        // baking left them; effects of the group that change its members' outlines are only in
+        // the group's drawn look.
+        let children = match &n.kind {
+            NodeKind::Group { children: baked, .. } if self.member_styles => baked,
+            _ => children,
+        };
+        if orig.extras().objects_on_path.is_some() {
+            self.warn(super::on_path::ON_PATH);
+        }
+        let at_q = self.state;
+        self.line(if *clip { "q" } else { "u" });
+        if *clip {
+            self.clipped(children);
+            self.state = at_q;
+        } else {
+            for c in children {
+                self.node(c);
+            }
+        }
+        self.line(if *clip { "Q" } else { "U" });
     }
 
     /// The art of the drawn look of object `n`, as baking left it, or of live art `live`: without the
