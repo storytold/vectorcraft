@@ -799,8 +799,8 @@ fn anchored_lines_that_end_in_spaces_stay_where_a_reader_draws_them() {
         let (left, right) = line_edges(t)[0];
         let want = 200.0 - share * (right - left);
         assert!(close(left, want, 1e-6), "{attributes} {text:?}: the advance spans {left}..{right}, so it does not start at {want}");
-        // Right-to-left type is exported as outlines.
-        if attributes.contains("rtl") || !text.is_ascii() {
+        // A right-to-left line with letter spacing is exported as outlines.
+        if attributes.contains("rtl") && attributes.contains("letter-spacing") {
             continue;
         }
         let back = import(&vectorcraft_svg::export(&d, &vectorcraft_svg::ExportOptions::default())).unwrap();
