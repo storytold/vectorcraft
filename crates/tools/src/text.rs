@@ -968,17 +968,22 @@ impl TypeTool {
         }
     }
 
-    /// Byte under `p` in the edited text if `p` is inside it (frame, path band or layout bounds).
+    /// Byte under `p` in the edited text if `p` is inside it: area type's frame, or the layout bounds
+    /// of other type. In area type and type on a path also outside these, on the letters and their
+    /// strokes, where a click would edit this type ([`Self::type_under`]) and not type in front.
     fn hit_edited(&self, cx: &ToolContext, p: Point) -> Option<usize> {
         let t = self.current(cx)?;
-        let local = Self::layout_point(cx, self.editing?, &t, p)?;
+        let editing = self.editing?;
+        let local = Self::layout_point(cx, editing, &t, p)?;
         let lay = self.layout(&t);
         let tol = cx.tol(4.0);
+        let within = |b: Rect| b.inflate(tol, tol).contains(local);
         let inside = match &t.kind {
-            TextKind::Area { frame } => frame.bounds().is_some_and(|b| b.inflate(tol, tol).contains(local)),
-            _ => lay.bounds.inflate(tol, tol).contains(local),
+            TextKind::Area { frame } => frame.bounds().is_some_and(within),
+            _ => within(lay.bounds),
         };
-        inside.then(|| vectorcraft_text::hit_byte(&lay, local))
+        let inside = inside || !matches!(t.kind, TextKind::Point) && Self::type_under(cx, p).is_some_and(|(id, _)| id == editing);
+        inside.then(|| vectorcraft_text::hit_byte_of(&t, &lay, local))
     }
 
     fn select_word_or_para(&mut self, cx: &ToolContext, para: bool) {
@@ -1051,14 +1056,14 @@ impl TypeTool {
         if !same_story {
             let fonts = missing::unavailable_fonts(cx.doc, id);
             if !fonts.0.is_empty() {
-                let byte = vectorcraft_text::hit_byte(&vectorcraft_text::layout(FontDb::global(), t), local);
+                let byte = vectorcraft_text::hit_byte_of(t, &vectorcraft_text::layout(FontDb::global(), t), local);
                 let token = next_edit_session();
                 self.pending_edit = Some(PendingEdit { token, revision: cx.revision, id, byte, accepted: false });
                 self.clicks = (None, 0);
                 return Some(vec![Action::Dialog(MISSING_FONT_EDIT.into(), missing::question(token, id, &fonts))]);
             }
         }
-        let byte = vectorcraft_text::hit_byte(&self.layout(t), local);
+        let byte = vectorcraft_text::hit_byte_of(t, &self.layout(t), local);
         Some(self.begin_edit(cx, id, byte, p))
     }
 

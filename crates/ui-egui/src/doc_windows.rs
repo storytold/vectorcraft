@@ -587,7 +587,7 @@ fn take_window_ppi(
     let following = crate::canvas::panes::follows_fit(app, win, size);
     // A zoom set as a percentage (View › Zoom, Actual Size) is not a fit, and the first reading
     // keeps its percentage.
-    let fit = following && view(app, win).is_some_and(|v| v.fit_zoom == Some(v.zoom));
+    let fit = following && view(app, win).is_some_and(|v| v.fit_zoom.is_some_and(|zoom| v.has_zoom(zoom)));
     app.settle_window_ppi(win, !(fit && (first || fitted_now)));
     // A view that still fits its window keeps fitting it at the zoom the new density gave it.
     if following {

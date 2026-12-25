@@ -176,6 +176,15 @@ pub(crate) fn import(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Resul
     import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|(doc, warnings, _)| (doc, warnings))
 }
 
+/// How deep `src`, the text usvg reads, nests: `height`, that of the SVG as it came, unless its ids
+/// repeat and `src` differs from it. A link can lead to another element in `src` then.
+fn height_as_read(src: &str, differs: bool, repeats_ids: bool, height: usize) -> Result<usize, SvgError> {
+    if !(repeats_ids && differs) {
+        return Ok(height);
+    }
+    depth::height(&parse(src)?, depth::MAX_ELEMENT_DEPTH).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))
+}
+
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
 /// object named after it), by element id.
 pub(crate) fn import_finding(
@@ -195,6 +204,7 @@ pub(crate) fn import_finding(
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
+    let repeats_ids = depth::repeats_ids(&xml);
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
     // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
     // with a custom property.
@@ -223,6 +233,7 @@ pub(crate) fn import_finding(
     };
     let files = found.files;
     files.spent_by_svg(spent);
+    let height = height_as_read(&src, rewritten | (src != svg), repeats_ids, height)?;
     let tree = {
         let opt = usvg::Options {
             dpi: units.dpi as f32,

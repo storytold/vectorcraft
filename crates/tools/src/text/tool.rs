@@ -116,7 +116,7 @@ impl Tool for TypeTool {
                         && let Some(local) = Self::layout_point(cx, id, &t, ev.pos)
                     {
                         let lay = self.layout(&t);
-                        self.caret = vectorcraft_text::hit_byte(&lay, local);
+                        self.caret = vectorcraft_text::hit_byte_of(&t, &lay, local);
                         self.clicks = (None, 0);
                     }
                 } else if self.press.is_some() {

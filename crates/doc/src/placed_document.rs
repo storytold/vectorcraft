@@ -781,6 +781,53 @@ impl Document {
         });
         PlacedReadScope(PREPARED.with(|reads| reads.replace(Some(prepared))), std::marker::PhantomData)
     }
+
+    /// The art of placed document `p` of this document read from its file: the read this output
+    /// document keeps, else the file's bytes read now. `None` when only the preview can be had.
+    pub fn read_placed_file(&self, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
+        if let Some((read, _)) = self.placed_reads.get(&p.key) {
+            return read.clone().filter(|e| !e.preview);
+        }
+        if let Some(read) = prepared_read(&p.key, None).or_else(|| self.prepared_placed.get(&p.key).cloned()) {
+            return (!read.preview).then_some(read);
+        }
+        read(p, &full_bytes(p, self.images.get(&p.key)?)?)
+    }
+
+    /// Keep the reads that the file of `read` has for the placed documents in its art, which joined
+    /// this document, here and in the scope in use ([`Self::use_prepared_placed_reads`]), and which
+    /// of the file's images are saved previews. `renamed`: the keys that changed when the art
+    /// joined, each with its new one. Reads of the same key that are there already stay.
+    pub fn keep_placed_reads_of(&mut self, read: &ReadDocument, renamed: &BTreeMap<String, String>) {
+        let images = &self.images;
+        // A file's image that no art uses did not join, and its key can be another image's here.
+        let joined = |keys: &BTreeSet<String>| {
+            let joined = keys.iter().filter_map(|key| {
+                let here = renamed.get(key).unwrap_or(key);
+                (images.get(here)? == read.doc.images.get(key)?).then(|| here.clone())
+            });
+            joined.collect::<Vec<_>>()
+        };
+        self.placed_preview_keys.extend(joined(&read.doc.placed_preview_keys));
+        self.placed_preview_read_limit.extend(joined(&read.doc.placed_preview_read_limit));
+        self.image_preview_read_limit.extend(joined(&read.doc.image_preview_read_limit));
+        let inner = &read.doc.prepared_placed;
+        if inner.is_empty() {
+            return;
+        }
+        let add = |reads: &mut PreparedReads| {
+            let reads = Arc::make_mut(reads);
+            for (key, e) in inner.iter() {
+                reads.entry(renamed.get(key).unwrap_or(key).clone()).or_insert_with(|| e.clone());
+            }
+        };
+        add(&mut self.prepared_placed);
+        PREPARED.with_borrow_mut(|scope| {
+            if let Some(scope) = scope {
+                add(&mut scope.verified);
+            }
+        });
+    }
 }
 
 fn prepared_read(key: &str, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
@@ -1537,6 +1584,12 @@ impl Document {
         self.placed_reads.files.get(&p.key)?.as_ref()
     }
 
+    /// The art of the file this prepared document read under `key`, and what the names that art
+    /// uses start with in this document.
+    pub(crate) fn mounted_art(&self, key: &str) -> Option<(&Arc<Node>, String)> {
+        Some((&self.placed_reads.files.get(key)?.as_ref()?.art, prefix(key)))
+    }
+
     /// Whether placement preparation visited this key, even if the file could not be read.
     pub fn prepared_placement(&self, key: &str) -> bool {
         self.placed_reads.files.contains_key(key)
@@ -1706,6 +1759,32 @@ mod tests {
             height: 40.0,
             xf: Affine::translate((10.0, 10.0)),
             placement: Default::default(),
+        }
+    }
+
+    /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the
+    /// file is read; one in a symbol of the file that its art doesn't use never does.
+    #[test]
+    fn overprints_of_a_placed_document_count_once_it_is_read() {
+        let square = |overprint: bool| {
+            let mut look = crate::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+            look.items.iter_mut().for_each(|i| *i.overprint_mut() = overprint);
+            Arc::new(Node::path(NodeId(9), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        for (key, own, symbol) in [("overprint-none", false, false), ("overprint-art", true, false), ("overprint-symbol", false, true)] {
+            let mut file = Document::new(40.0, 20.0);
+            file.symbols.push(Symbol { name: "Badge".into(), art: square(symbol), dynamic: false });
+            file.symbols.push(Symbol { name: "Unused".into(), art: square(true), dynamic: false });
+            let frame = file.artboards[0].rect;
+            let badge = Node::new(NodeId(51), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+            let art = Node::group(NodeId(0), vec![square(own), Arc::new(badge)]);
+            let p = placed(key);
+            let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+            prime(&p, blob.bytes.clone(), (file, art, frame));
+            let mut host = Document::new(200.0, 200.0);
+            host.images.insert(p.key.clone(), blob);
+            host.insert(Some(host.layers[0].id), 0, Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p)))).unwrap();
+            assert_eq!(host.with_placed_art().has_overprint(), own || symbol, "{key}");
         }
     }
 
@@ -2336,6 +2415,43 @@ mod tests {
         let mut saved = prepared.into_owned();
         saved.drop_placed_resources();
         assert_eq!((saved.symbols.len(), saved.images.len()), (1, 1));
+    }
+
+    /// Images that joined a document from a placed file stay marked as the previews they are, under
+    /// the keys they got. The key of one that did not join marks no other image.
+    #[test]
+    fn previews_in_an_opened_file_stay_marked_under_their_new_keys() {
+        let blob = |bytes: &[u8]| ImageBlob::new("image/png", bytes.to_vec());
+        let mut file = Document::new(40.0, 20.0);
+        for key in ["kept", "clash", "unused", "photo"] {
+            file.images.insert(key.into(), blob(key.as_bytes()));
+        }
+        let previews: BTreeSet<String> = ["kept", "clash", "unused"].map(String::from).into();
+        file.placed_preview_keys = previews.clone();
+        file.placed_preview_read_limit = previews.clone();
+        file.image_preview_read_limit = previews;
+        let read = ReadDocument {
+            key: "file".into(),
+            preview: false,
+            bytes: Default::default(),
+            frame: Rect::new(0.0, 0.0, 40.0, 20.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(file),
+            linked: None,
+            named: Default::default(),
+        };
+        let mut d = Document::new(200.0, 200.0);
+        for (key, bytes) in [("kept", "kept"), ("clash", "other"), ("clash 2", "clash"), ("unused", "other"), ("photo", "photo")] {
+            d.images.insert(key.into(), blob(bytes.as_bytes()));
+        }
+        d.keep_placed_reads_of(&read, &BTreeMap::from([("clash".into(), "clash 2".into())]));
+        for (what, keys) in [
+            ("preview", &d.placed_preview_keys),
+            ("placed read limit", &d.placed_preview_read_limit),
+            ("image read limit", &d.image_preview_read_limit),
+        ] {
+            assert_eq!(keys.iter().collect::<Vec<_>>(), ["clash 2", "kept"], "{what}");
+        }
     }
 
     #[test]

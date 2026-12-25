@@ -770,6 +770,64 @@ fn remove_all_type_refuses_type_on_a_locked_artboard() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// The `textFrames` of a document, a layer and a group read with a name give what `getByName`
+/// gives, the topmost type object of that name, and a name nothing in them has throws as it does and
+/// is not `in` them.
+#[test]
+fn text_frames_read_with_a_name_give_the_named_type() {
+    let (mut s, id) = doc_with("one");
+    let mut ids = vec![id];
+    for y in [150, 200] {
+        ids.push(NodeId(s.execute("text.create", &json!({"x": 20, "y": y, "text": "more"})).unwrap()["id"].as_u64().unwrap()));
+    }
+    s.execute("select.set", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.groupItems[0], m = [];\
+         g.textFrames[0].name = 'Twin'; g.textFrames[1].name = 'Twin'; d.layers[0].textFrames[0].name = '-1';\
+         var all = [d.textFrames, d.layers[0].textFrames, g.textFrames];\
+         vc.log([all[0].length, all[1].length, all[2].length]);\
+         vc.log([all[0]['Twin'] === all[0].getByName('Twin'), all[2]['Twin'] === all[2][0], all[0]['-1'] === all[1]['-1'], all[1]['-1'] === all[1][0]]);\
+         vc.log(['Twin' in all[0], 'Twin' in all[1], 'Twin' in all[2], '-1' in all[1], '-1' in all[2], all[2]['-1'] === undefined]);\
+         try { all[1]['Twin']; } catch (e) { m.push(e.message); }\
+         try { all[0]['']; } catch (e) { m.push(e.message); }\
+         try { all[0]['no such'] = 1; } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(
+        out,
+        [
+            json!([3, 1, 2]),
+            json!([true, true, true, true]),
+            json!([true, false, true, true, false, true]),
+            json!(["Not found", "Not found", "Not found"])
+        ]
+    );
+}
+
+/// `app.textFonts` read with a name gives the font `getByName` gives, and a name no font has throws
+/// as it does and is not `in` the collection.
+#[test]
+fn text_fonts_read_with_a_name_give_the_named_font() {
+    let loaded = vectorcraft_text::FontDb::global().loaded_faces();
+    let face = loaded.into_iter().find(|f| f.family == "Source Sans 3").expect("Source Sans 3 is bundled");
+    let ps = face.postscript_name();
+    let (mut s, _) = doc_with("abc");
+    let out = log(
+        &mut s,
+        &format!(
+            "var f = app.textFonts, k = f['{ps}'], m = []; vc.log([k.family, k.style, k.name]);\
+             vc.log(['{ps}' in f, 'No Such Font Anywhere' in f, f['-1'] === undefined, f[f.length] === undefined]);\
+             try {{ f['No Such Font Anywhere']; }} catch (e) {{ m.push(e.message); }}\
+             try {{ f['No Such Font Anywhere'] = 1; }} catch (e) {{ m.push(e.message); }}\
+             vc.log(m);"
+        ),
+    );
+    assert_eq!(out, [json!([face.family, face.style, ps]), json!([true, false, true, true]), json!(["Not found", "Not found"])]);
+}
+
 #[test]
 fn collections_of_text_add_words_characters_and_paragraphs() {
     let cases = [

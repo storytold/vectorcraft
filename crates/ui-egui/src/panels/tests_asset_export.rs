@@ -155,8 +155,19 @@ fn apply_preset(p: &Panel, name: &str) {
     run(p, APPLY_PRESET, json!({"name": name}));
 }
 
+/// The params of the panel menu's row for the preset `name` ("" for Custom).
+fn preset_row(name: &str) -> Value {
+    if name.is_empty() { json!({"name": ""}) } else { json!({"name": name, "toggle": true}) }
+}
+
+/// Picks the panel menu's row for the preset `name` ("" for Custom).
+fn pick_preset(p: &Panel, name: &str) {
+    assert!(has_row(p, APPLY_PRESET, preset_row(name)), "the menu lists {name:?}");
+    run(p, APPLY_PRESET, preset_row(name));
+}
+
 fn preset_checked(p: &Panel, name: &str) -> bool {
-    check(p, APPLY_PRESET, json!({"name": name})) == Some(true)
+    check(p, APPLY_PRESET, preset_row(name)) == Some(true)
 }
 
 fn save_changes(p: &Panel) {
@@ -290,7 +301,7 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     // A preset file opened while the panel shows (the web's Import) is in its menu.
     let data = run(&p, "document.exportPresets.export", json!({"names": ["Mine"]}))["data"].as_str().unwrap().to_string();
     crate::io::open_bytes(&mut p.app(), "pack.vcexportpresets", data.as_bytes(), None).unwrap();
-    assert!(has_row(&p, APPLY_PRESET, json!({"name": "Mine 2"})));
+    assert!(has_row(&p, APPLY_PRESET, preset_row("Mine 2")));
     // A mobile preset with no sub-folders is saved again with no sub-folders.
     run(&p, "document.exportPresets.save", json!({"name": "Flat", "settings": {"preset": "mobile", "folders": "none"}}));
     apply_preset(&p, "Flat");
@@ -472,6 +483,118 @@ fn asset_export_preserves_applied_mobile_preset_folder_choice() {
     let saved = saved_preset(&p, "Mobile by Format");
     assert_eq!(saved.get("folders"), Some(&json!("format")));
     assert_eq!(saved.get("subfolders"), Some(&json!(false)));
+}
+
+/// Custom, and the checked preset chosen again, turn the preset off: Custom is then the checked row, the commands
+/// that act on the preset are off, and the settings stay as they are, later changes included.
+#[test]
+fn custom_or_the_checked_preset_turns_the_preset_off() {
+    let (mut app, _, _) = app(true);
+    app.run("document.exportPresets.save", json!({"name": "Pack", "settings": {"formats": [{"format": "svg"}]}})).unwrap();
+    let p = panel(app);
+    let enabled = |name: &str| {
+        let mut states = CommandStates::new();
+        menu_states(&p.app(), &mut states);
+        states.get(&CommandRef::new(format!("ui.assetExport.{name}"))).is_some_and(|s| s.is_enabled())
+    };
+    assert!(preset_checked(&p, ""), "no preset is applied at first");
+    for (name, off) in [("Logo Package", "Logo Package"), ("Pack", "Pack"), ("Logo Package", ""), ("Pack", "")] {
+        pick_preset(&p, name);
+        assert!(preset_checked(&p, name) && !preset_checked(&p, ""), "{name} is applied");
+        assert!(enabled("exportPreset"), "{name} can be exported");
+        run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
+        let before = settings(&p);
+        pick_preset(&p, off);
+        assert!(preset_checked(&p, "") && !preset_checked(&p, name), "{name} is turned off by {off:?}");
+        assert_eq!(settings(&p), before, "turning {name} off by {off:?} keeps the settings");
+        for command in ["saveChanges", "deletePreset", "exportPreset"] {
+            assert!(!enabled(command), "{command} has no preset to act on");
+        }
+    }
+}
+
+/// Without `toggle`, `ui.assetExport.applyPreset` applies the preset it names again and sets its rows back.
+#[test]
+fn applying_the_applied_preset_again_restores_its_settings() {
+    let (app, _, _) = app(true);
+    let p = panel(app);
+    apply_preset(&p, "Logo Package");
+    let applied = settings(&p);
+    run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
+    assert_ne!(settings(&p), applied);
+    apply_preset(&p, "Logo Package");
+    assert!(preset_checked(&p, "Logo Package"));
+    assert_eq!(settings(&p), applied);
+}
+
+/// Deleting a saved preset turns it off in every document that had it applied, so a preset saved later under the same
+/// name is not checked there and picking it applies it.
+#[test]
+fn a_deleted_preset_is_turned_off_in_every_document() {
+    let (mut app, _, _) = app(true);
+    let pack = |format: &str| json!({"name": "Pack", "settings": {"formats": [{"format": format}]}});
+    app.run("document.exportPresets.save", pack("svg")).unwrap();
+    let p = panel(app);
+    let first = p.app().session.active_index().unwrap();
+    pick_preset(&p, "Pack");
+    run(&p, "file.new", json!({"width": 200, "height": 100}));
+    pick_preset(&p, "Pack");
+    run(&p, "document.exportPresets.delete", json!({"name": "Pack"}));
+    assert!(preset_checked(&p, ""));
+    run(&p, "document.exportPresets.save", pack("pdf"));
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "the active document has no preset applied");
+    p.app().session.set_active(first);
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "nor has the other one");
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
+}
+
+/// A batch that deletes the applied preset and saves another under its name turns the preset off, so the next pick
+/// applies the new one. So does a batch that ran straight on the session before that pick.
+#[test]
+fn a_preset_replaced_in_a_batch_is_turned_off() {
+    let (mut app, _, _) = app(true);
+    let pack = |format: &str| json!({"name": "Pack", "settings": {"formats": [{"format": format}]}});
+    let replace = |format: &str| {
+        json!({"commands": [
+            {"command": "document.exportPresets.delete", "params": {"name": "Pack"}},
+            {"command": "document.exportPresets.save", "params": pack(format)}
+        ]})
+    };
+    app.run("document.exportPresets.save", pack("svg")).unwrap();
+    let p = panel(app);
+    pick_preset(&p, "Pack");
+    run(&p, "command.batch", replace("pdf"));
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "the new preset is not applied yet");
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
+
+    p.app().session.execute("command.batch", &replace("jpg")).unwrap();
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "jpg", "the pick after a batch outside the app's own run");
+}
+
+/// The menu command refuses params without a preset name, a name that is no preset's and a `toggle` that is not a
+/// boolean (null included), and keeps the applied preset.
+#[test]
+fn applying_a_preset_with_bad_params_is_an_error() {
+    let (app, _, _) = app(true);
+    let p = panel(app);
+    apply_preset(&p, "Logo Package");
+    for bad in [
+        json!({}),
+        json!({"name": 3}),
+        json!({"name": "Never saved"}),
+        json!({"name": "Logo Package", "toggle": "yes"}),
+        json!({"name": "Logo Package", "toggle": null}),
+        json!({"name": "", "toggle": null}),
+    ] {
+        assert!(p.app().run(APPLY_PRESET, bad.clone()).is_err(), "{bad}");
+        assert!(preset_checked(&p, "Logo Package"), "{bad} keeps the preset");
+    }
 }
 
 #[test]
@@ -1223,6 +1346,36 @@ fn tile_menu_rename_opens_the_clicked_assets_inline_field() {
     p.type_text("Renamed");
     p.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(assets(&mut p.app())[0]["name"], "Renamed");
+}
+
+/// A rename that a double click started ends without a focus ring around the assets (#14275). The next arrow key shows
+/// the ring.
+#[test]
+fn a_rename_a_double_click_started_leaves_no_ring_around_the_assets() {
+    use craft::ui::contract::Role;
+    let (mut app, _, [a, b]) = app(true);
+    app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Other"})).unwrap();
+    let mut p = panel(app);
+    // Whether a focus ring, a stroke at least two points wide, is drawn around the whole grid.
+    let ringed = |p: &mut Panel| {
+        let shapes = p.clipped_shapes();
+        let grid = p.rect_role("Assets", Role::LIST_BOX);
+        shapes
+            .iter()
+            .any(|(_, shape)| matches!(shape, egui::Shape::Rect(ring) if ring.stroke.width >= 2.0 && ring.rect.expand(1.0).contains_rect(grid)))
+    };
+    p.double_click("Badge");
+    p.frame();
+    assert!(p.focused_role("Badge", Role::TEXT_INPUT), "the double click opens the asset's name field");
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("Renamed");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let names: Vec<Value> = assets(&mut p.app()).iter().map(|asset| asset["name"].clone()).collect();
+    assert_eq!(names, ["Renamed", "Other"]);
+    assert!(!ringed(&mut p), "the rename leaves no ring around the assets");
+    p.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert!(ringed(&mut p), "the assets have the focus, and an arrow key shows the ring");
 }
 
 #[test]

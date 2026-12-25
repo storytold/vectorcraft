@@ -45,6 +45,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod atomic;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+mod folder_flush;
 mod legacy;
 mod stream;
 mod unpack;

@@ -1452,6 +1452,11 @@ fn frames_index(h: &Host, a: &[Data]) -> Answer {
     }
 }
 
+/// `textFrames[key]`: a position, or a name as `getByName` reads it.
+fn frames_key(h: &Host, a: &[Data]) -> Answer {
+    super::at_key(a, |a| frames_at(h, a), |a| frames_by_name(h, a))
+}
+
 /// `TextOrientation` as `text.create`'s `vertical`, `undefined` horizontal.
 fn vertical_of(d: &Data) -> std::result::Result<bool, HostError> {
     match d {
@@ -1647,9 +1652,15 @@ fn fonts_at(h: &Host, a: &[Data]) -> Answer {
 /// `textFonts.getByName(name)`: the PostScript name of a bundled or installed face, then the family
 /// and style with a space.
 fn fonts_by_name(h: &Host, a: &[Data]) -> Answer {
+    font_named(h, a, false)
+}
+
+/// The font [`fonts_by_name`] gives. For `name in app.textFonts` (`probe`), a face the font menu does
+/// not list gives `true` and is not added to the run's list.
+fn font_named(h: &Host, a: &[Data], probe: bool) -> Answer {
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     if name.len() > super::MAX_TEXT_BYTES {
-        return Err(HostError::Range("the name is too long".into()));
+        return Err(HostError::Range(super::NAME_TOO_LONG.into()));
     }
     let named = vectorcraft_text::FontDb::global().find_postscript(name).map(|f| (f.family.clone(), f.style.clone()));
     let i = with_fonts(h, |l| {
@@ -1659,6 +1670,7 @@ fn fonts_by_name(h: &Host, a: &[Data]) -> Answer {
     })?;
     match (i, named) {
         (Some(i), _) => Ok(host_ref("TextFont", &[float(h.run), float(i as u64)])),
+        (None, Some(_)) if probe => Ok(Data::Bool(true)),
         (None, Some((family, style))) => Ok(font_ref(h, &family, &style)),
         (None, None) => Err(HostError::Error(NOT_FOUND.into())),
     }
@@ -1673,6 +1685,11 @@ fn fonts_index(h: &Host, a: &[Data]) -> Answer {
         },
         _ => Err(HostError::Type("give a name or an index".into())),
     }
+}
+
+/// `app.textFonts[key]`: a position, or a name as `getByName` reads it.
+fn fonts_key(h: &Host, a: &[Data]) -> Answer {
+    super::at_key(a, |a| fonts_at(h, a), |a| font_named(h, a, super::probing(a)))
 }
 
 fn font_family(h: &Host, a: &[Data]) -> Answer {
@@ -1973,7 +1990,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ),
                 ("removeAll", method(l, frames_remove_all), returns("undefined", &[])),
             ]),
-            Some(function(l, frames_at)),
+            Some(function(l, frames_key)),
         ),
         class(
             "TextFonts",
@@ -1985,7 +2002,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("index", method(l, fonts_index), returns("number", &[("itemKey", "*")])),
                 ("getByName", method(l, fonts_by_name), returns("TextFont", &[("name", "string")])),
             ]),
-            Some(function(l, fonts_at)),
+            Some(function(l, fonts_key)),
         ),
         class(
             "TextFont",
