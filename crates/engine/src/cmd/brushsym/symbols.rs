@@ -249,6 +249,14 @@ pub(super) fn art_symbols(n: &Node, out: &mut Vec<String>) {
     });
 }
 
+/// `base`, or the first "`base` N" (N from 2), that no symbol has and nothing in the document names.
+/// A 3D object keeps the name of a graphic whose symbol was deleted, so a new symbol of that name
+/// would be drawn on it.
+pub(crate) fn unreferenced_symbol_name(d: &Document, base: &str) -> String {
+    let taken = super::variants::placed_symbols(d, d.symbols.iter().map(|symbol| symbol.name.clone()).collect());
+    std::iter::once(base.to_string()).chain((2..).map(|i| format!("{base} {i}"))).find(|name| !taken.contains(name)).unwrap_or_default()
+}
+
 /// Select All Unused (#4918): the symbols nothing places. Instances in the art (opacity masks
 /// included), graph designs, pattern tiles and the tiles that pattern editing's Cancel puts back,
 /// and the art of the document's brushes count, and so do the instances in the art of every symbol
@@ -614,7 +622,10 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     let at = Point::new(number_or(p, "x", centre.x, "symbol.place")?, number_or(p, "y", centre.y, "symbol.place")?);
     let size = natural_size(d, &name);
     let reg = d.symbol_registration(&name);
-    let spot = Placement::of(s)?;
+    let spot = match crate::cmd::create::art_parent(s, p, "symbol.place")? {
+        Some(parent) => Placement { parent: Some(parent), behind: false, anchor: None },
+        None => Placement::of(s)?,
+    };
     let id = s.edit("Place Symbol Instance", |d, sel| {
         let id = d.alloc_id();
         spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: name.clone(), xf: place_xf(at, size, reg) }))?;
