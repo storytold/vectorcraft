@@ -996,7 +996,9 @@ impl<'s, 'a> Search<'s, 'a> {
     /// Whether the tiles and brush art of the object's fills and strokes show what is sought on
     /// `page`, or when drawn elsewhere without one.
     fn rows(&mut self, n: &Node, page: Option<Rect>, at: At, text: Option<&TextArt<'_>>) -> bool {
-        n.appearance.items.iter().filter(|i| i.visible()).any(|i| match i {
+        // A paint at opacity 0 draws nothing that blends or overprints.
+        let shown = self.sought == Sought::Transparency;
+        n.appearance.items.iter().filter(|i| i.visible() && (shown || i.opacity() > 0.0)).any(|i| match i {
             AppearanceItem::Fill(fl) => {
                 matches!(fl.paint, Paint::Pattern { .. }) && text.is_none_or(|text| text.reaches(page, 0.0)) && self.paint(&fl.paint, fl.opacity, at)
             }

@@ -436,13 +436,14 @@ fn an_isolating_overprinting_object_opens_no_group_without_overprint_or_in_pdf_1
 /// Isolate Blending on an object in which nothing blends or overprints opens no isolated group: a
 /// path, one whose overprinting fill is hidden or a white that knocks out, one whose fill has a blend
 /// mode and no paint, one whose stroke has a blend mode and no width, one whose second fill has a blend
-/// mode at opacity 0, and a symbol instance, also with a fill in a blend mode, on it or on an instance
-/// in its art, which only stains the symbol's art.
+/// mode at opacity 0, one whose second fill is a pattern at opacity 0 with a tile that overprints, and
+/// a symbol instance, also with a fill in a blend mode, on it or on an instance in its art, which only
+/// stains the symbol's art.
 #[test]
 fn an_isolating_object_without_blending_inside_opens_no_group() {
     use std::sync::Arc;
 
-    let paths = ["path", "hidden overprint", "white overprint", "clear paint", "stroke without a width", "fill at opacity 0"];
+    let paths = ["path", "hidden overprint", "white overprint", "clear paint", "stroke without a width", "fill at opacity 0", "pattern at opacity 0"];
     for case in paths.into_iter().chain(["symbol", "stained symbol", "stained symbol in a symbol"]) {
         let mut d = orange();
         assert!(d.setup.discard_white_overprint);
@@ -461,6 +462,15 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
             "fill at opacity 0" => {
                 let mut clear = fill.clone();
                 (clear.blend, clear.opacity) = (BlendMode::Multiply, 0.0);
+                n.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(clear));
+            }
+            "pattern at opacity 0" => {
+                let mut tile = rect(Rect::new(0.0, 0.0, 5.0, 5.0), (0.0, 0.0, 0.0));
+                tile.appearance.fill_mut().unwrap().overprint = true;
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+                let mut clear = fill.clone();
+                clear.paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+                clear.opacity = 0.0;
                 n.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(clear));
             }
             "symbol" | "stained symbol" | "stained symbol in a symbol" => {
