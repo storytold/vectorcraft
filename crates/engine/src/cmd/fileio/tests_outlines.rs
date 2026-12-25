@@ -258,9 +258,42 @@ fn stroked_type_in_a_scaled_symbol_stays_type() {
     }
 }
 
+/// A group with type of two colors, painted by `ap`, whose fill or stroke at `row` has `effect`.
+fn two_colors(d: &mut Document, mut ap: Appearance, row: usize, effect: Effect) -> Node {
+    let mut word = label(d, "Hi", (0.0, 40.0), Color::BLACK);
+    let NodeKind::Text(t) = &mut word.kind else { panic!("type") };
+    let style = CharStyle { fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..t.runs[0].style.clone() };
+    t.runs.push(TextRun::new("lo", style));
+    ap.items[row].effects_mut().push(effect);
+    let mut art = group(d, vec![word]);
+    art.appearance = ap.into();
+    art
+}
+
+/// The Transform effect that turns by 30 degrees.
+fn turn(visible: bool) -> Effect {
+    Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible }
+}
+
+/// Type becomes outlines in a group whose fill has a hidden effect, or whose stroke has an effect and
+/// no paint.
+#[test]
+fn type_under_an_effect_that_draws_nothing_becomes_outlines() {
+    for (row, visible) in [(0, false), (1, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let art = two_colors(&mut d, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0), row, turn(visible));
+        let d = with_word(d, art, Affine::translate((20.0, 20.0)));
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), 0, "row {row}");
+        assert!(warnings.is_empty(), "row {row}: {warnings:?}");
+        same_look("no effect", &page(&d), &page(&out)).unwrap();
+    }
+}
+
 /// In a symbol, characters with a pattern, whose tiles move with the type, type under the gradient
-/// of a group, which fits its box, stroked type in an envelope or in a mask there, type with crop
-/// marks and type in a Blend stay type.
+/// of a group, which fits its box, type of two colors that an effect of a group's fill or stroke
+/// takes as one shape, stroked type in an envelope or in a mask there, type with crop marks and type
+/// in a Blend stay type.
 #[test]
 fn type_that_patterns_gradients_envelopes_and_blends_draw_otherwise_stays_type() {
     let hi = |d: &mut Document, x: f64| label(d, "Hi", (x, 40.0), Color::BLACK);
@@ -280,6 +313,15 @@ fn type_that_patterns_gradients_envelopes_and_blends_draw_otherwise_stays_type()
     let fade = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
     art.appearance = Appearance::basic(fade, Paint::None, 0.0).into();
     cases.push(("gradient", d, art, 1));
+
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+    for (what, row, effect) in [("turned fill", 0, turn(true)), ("turned stroke", 1, turn(true)), ("fill with a shadow", 0, shadow)] {
+        let mut d = Document::new(200.0, 200.0);
+        let black = Paint::solid(Color::BLACK);
+        let (fill, stroke) = if row == 0 { (black, Paint::None) } else { (Paint::None, black) };
+        let art = two_colors(&mut d, Appearance::basic(fill, stroke, 1.0), row, effect);
+        cases.push((what, d, art, 1));
+    }
 
     let mut d = Document::new(200.0, 200.0);
     let mut word = hi(&mut d, 0.0);

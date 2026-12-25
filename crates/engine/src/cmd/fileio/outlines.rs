@@ -10,7 +10,7 @@ use serde_json::Value;
 use vectorcraft_brush::{Brush, BrushKind, DOC_KEY};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, GraphDesign, Node, NodeId, NodeKind, PatternDef, symbol_overrides};
+use vectorcraft_doc::{AppearanceItem, Document, GraphDesign, Node, NodeId, NodeKind, PatternDef, symbol_overrides};
 use vectorcraft_render::effects;
 
 use crate::cmd::expand::has_seeded;
@@ -55,7 +55,8 @@ struct Around {
     copies: Option<NodeId>,
     /// An envelope, which bends the strokes and pattern tiles of outlines and not those of type.
     bent: bool,
-    /// An object whose gradient or effects fit the box of its members.
+    /// An object whose gradient or effects fit the box of its members, or whose fill or stroke has
+    /// an effect.
     fitted: bool,
 }
 
@@ -300,10 +301,17 @@ fn types(n: &Node, around: Around, used: Use, out: &mut Vec<Type>) {
         let differs = runs || around.fitted || has_seeded(n) || effects::has_crop_marks(n) || (used.totals && holds_total(n));
         out.push(Type { id: n.id, copies: around.copies, differs });
     }
+    // The effects of a fill or stroke work on type as one shape, and on each piece of its outlines
+    // (such as those of a run of another color) by itself.
+    let painted_with_effects = |item: &AppearanceItem| effects::paints(item) && item.effects().iter().any(|e| e.visible);
+    let fits = n.appearance.has_unplaced_gradient()
+        || effects::has_geometry(&n.appearance.effects)
+        || effects::has_crop_marks(n)
+        || n.appearance.items.iter().any(painted_with_effects);
     let inside = Around {
         copies: around.copies.or(places_by_box(n).then_some(n.id)),
         bent: around.bent || matches!(n.kind, NodeKind::Envelope { .. }),
-        fitted: around.fitted || n.appearance.has_unplaced_gradient() || effects::has_geometry(&n.appearance.effects) || effects::has_crop_marks(n),
+        fitted: around.fitted || fits,
     };
     for child in n.children().into_iter().flatten() {
         types(child, inside, used, out);

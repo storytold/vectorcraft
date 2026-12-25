@@ -38,7 +38,8 @@ pub struct Loaded {
     /// only, not `textAsDefault`.
     pub editor_copy: bool,
     /// What a PDF's text became: `textAs`, or `textAsDefault` where it applies
-    /// ([`LoadOptions::text_as_for`]); other formats keep `textAs` as given.
+    /// ([`LoadOptions::text_as_for`]); other formats keep `textAs` as given. It is the choice the
+    /// file was read with, which Revert reads it with again: a restored document keeps its type.
     pub text_as: vectorcraft_pdf::TextAs,
     /// Whether the native source declared a PDF; other formats carry no native save preference.
     pub native_pdf_compatible: Option<bool>,
