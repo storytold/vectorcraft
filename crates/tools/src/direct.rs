@@ -84,7 +84,7 @@ use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
 use crate::distort::perspective::PerspectiveGrid;
 use crate::guides::{HandleSnap, Leave, PointSnap, Targets};
-use crate::meshedit::{EditPoints, MeshEdit};
+use crate::meshedit::{EditPoints, MeshEdit, is_gradient_mesh, moved_grid_at};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
 use crate::select::{
@@ -1716,7 +1716,14 @@ impl Tool for DirectSelectionTool {
                     self.state = State::Idle;
                     return out;
                 }
-                if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
+                let hit = hit_test(cx.doc, p, cx.selection_hit_options());
+                let leaf = hit.as_ref().map(|h| h.leaf);
+                if let Some(id) = moved_grid_at(cx.doc, cx.selection, p, cx.selection_hit_options(), leaf, is_gradient_mesh)
+                    && let Some(out) = self.press_mesh_part(cx, ev, p, tol, id)
+                {
+                    return out;
+                }
+                if let Some(h) = hit {
                     return self.press_segment_or_object(cx, ev, tol, h);
                 }
                 if let Some(out) = self.press_hidden(cx, ev, p) {
@@ -2655,6 +2662,25 @@ impl DirectSelectionTool {
         }
         vec![Action::Exec("select.toggle".into(), json!({"id": id.0}))]
     }
+    /// A press on gradient mesh `id` picks the point, the mesh line's two ends or the four points
+    /// around the patch under it (Shift toggles them), and selects the mesh; a drag moves the picked
+    /// points. `None` with Alt, off the mesh's grid and on any other object.
+    fn press_mesh_part(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64, id: NodeId) -> Option<Vec<Action>> {
+        if ev.mods.alt {
+            return None;
+        }
+        let NodeKind::Mesh(m) = &cx.doc.node(id)?.kind else { return None };
+        let points = crate::meshedit::part_points(m, to_stored(cx, id) * p, cx.point_tol(), tol)?;
+        let mut out = match (ev.mods.shift, cx.selection.contains(id)) {
+            (true, false) => vec![Action::Exec("select.add".into(), json!({"ids": [id.0]}))],
+            (false, false) => vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))],
+            _ => vec![],
+        };
+        self.frame.clear();
+        out.extend(self.mesh.press_points(cx, &cx.selection.objects, id, &points, p, ev.mods.shift));
+        self.state = State::Mesh;
+        Some(out)
+    }
     fn press_object(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64, mut h: vectorcraft_doc::hit::Hit) -> Vec<Action> {
         if let Some(part) = compound_part_hit(cx.doc, h.leaf, p, tol) {
             h.ancestry.push(part);
@@ -2680,22 +2706,7 @@ impl DirectSelectionTool {
             }
             return vec![Action::Exec("symbol.instance.selectPart".into(), json!({"id": h.leaf.0, "path": path}))];
         }
-        // On a gradient mesh a click picks the point, the mesh line's two ends or the four points
-        // around the patch under it (Shift toggles them), and selects the mesh; a drag moves the
-        // picked points.
-        if !ev.mods.alt
-            && let Some(NodeKind::Mesh(m)) = cx.doc.node(h.leaf).map(|n| &n.kind)
-            && let Some(points) = crate::meshedit::part_points(m, to_stored(cx, h.leaf) * p, cx.point_tol(), tol)
-        {
-            let id = h.leaf;
-            let mut out = match (ev.mods.shift, cx.selection.contains(id)) {
-                (true, false) => vec![Action::Exec("select.add".into(), json!({"ids": [id.0]}))],
-                (false, false) => vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))],
-                _ => vec![],
-            };
-            self.frame.clear();
-            out.extend(self.mesh.press_points(cx, &cx.selection.objects, id, &points, p, ev.mods.shift));
-            self.state = State::Mesh;
+        if let Some(out) = self.press_mesh_part(cx, ev, p, tol, h.leaf) {
             return out;
         }
         // A segment pick keeps its endpoints available for movement without selecting

@@ -1183,6 +1183,15 @@ pub fn reads_revision() -> u64 {
     READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What, besides the objects themselves, the art of the placed documents in `doc` depends on on this
+/// thread: the reads kept ([`reads_revision`]), and whether [`BrushOwners`] or [`Crossed`] is on.
+/// Art evaluated from the same objects at an equal state is the same. `None` where the art comes from
+/// reads of an output document ([`Document::use_prepared_placed_reads`]) instead.
+pub(crate) fn art_state(doc: &Document) -> Option<(u64, bool, bool)> {
+    let prepared = PREPARED.with_borrow(Option::is_some) || !doc.placed_reads.files.is_empty() || !doc.placed_reads.named.is_empty();
+    (!prepared).then(|| (reads_revision(), names_brush_owners(), crossed()))
+}
+
 fn cache() -> MutexGuard<'static, Cache> {
     // A panic while the cache was held leaves it whole (entries are only inserted and removed).
     CACHE.lock().unwrap_or_else(PoisonError::into_inner)

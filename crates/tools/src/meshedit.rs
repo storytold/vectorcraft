@@ -15,9 +15,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_doc::hit::{HitOptions, drawn_transform, hits_without_own_effects};
 use vectorcraft_doc::live::{GradientMesh, envelope_grid, envelope_outline, outline_anchor, outline_handles, warp_grid};
-use vectorcraft_doc::{Document, EnvelopeKind, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, EnvelopeKind, Node, NodeId, NodeKind, Selection};
 
 use crate::drawn::on_canvas;
 use crate::{Action, Mods, Overlay, ToolContext, ToolKey};
@@ -201,6 +201,31 @@ pub fn color_points(m: &GradientMesh, p: Point, point_tol: f64) -> Option<Vec<us
     }
     let (r, c, ..) = m.locate(p)?;
     Some(vec![m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)])
+}
+
+/// The frontmost of the selected objects that `counts` holds for whose own place a click at `p` lands
+/// on, when geometry effects of its own draw it away from there ([`hits_without_own_effects`]): the
+/// place where the grid of a gradient mesh or an envelope is shown and edited. `None` when `hit`, the
+/// object drawn under `p`, is that object or lies in front of it.
+pub fn moved_grid_at(
+    doc: &Document,
+    selection: &Selection,
+    p: Point,
+    opt: HitOptions,
+    hit: Option<NodeId>,
+    counts: fn(&Node) -> bool,
+) -> Option<NodeId> {
+    let takes = |id: &NodeId| doc.node(*id).is_some_and(counts) && doc.is_editable(*id) && hits_without_own_effects(doc, *id, p, opt) == Some(true);
+    let found: Vec<NodeId> = selection.objects.iter().copied().filter(takes).collect();
+    if found.is_empty() {
+        return None;
+    }
+    doc.paint_order(found.into_iter().chain(hit)).last().copied().filter(|id| hit != Some(*id))
+}
+
+/// Is `n` a gradient mesh?
+pub fn is_gradient_mesh(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Mesh(_))
 }
 
 /// What a press on a mesh grabs: the mesh, the point and (on the focused point) a handle.
@@ -618,7 +643,6 @@ mod tests {
     use crate::{PointerEvent, PointerKind, Tool};
     use craft_geom::{Affine, Rect, Shape as _};
     use vectorcraft_doc::live::{EnvelopeOptions, grid_points};
-    use vectorcraft_doc::{Document, Selection};
 
     #[test]
     fn selection_results_keep_contiguous_mesh_runs_in_input_order() {
@@ -1173,6 +1197,88 @@ mod tests {
         let mut t = crate::create("groupSelection");
         t.set_option("meshPoints", &points);
         assert!(picked(&*t).is_empty(), "Group Selection");
+    }
+
+    /// Transform on a selected mesh or mesh envelope draws it away from its grid: the Mesh tool still
+    /// adds lines at the grid, and Direct Selection still picks a gradient mesh's patches there. An
+    /// unselected mesh and an object in front of the grid are clicked where they are drawn.
+    #[test]
+    fn a_selected_mesh_its_own_transform_moves_is_edited_on_its_grid() {
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_effects::has_geometry(&n.appearance.effects));
+        let p = paint();
+        let down = PointerEvent::new(PointerKind::Down, 125.0, 125.0);
+        for (kind, (mut d, id)) in [("mesh", doc_with_mesh()), ("envelope", doc_with_envelope())] {
+            let transform = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true };
+            d.node_mut(id).unwrap().appearance.effects.push(transform);
+            let mut s = Selection::default();
+            assert!(crate::create("mesh").pointer(&cx(&d, &s, &p), &down).is_empty(), "{kind}: unselected, nothing is drawn at the grid");
+            s.set([id]);
+            let added = crate::create("mesh").pointer(&cx(&d, &s, &p), &down);
+            assert!(
+                matches!(&added[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.addLine" && v["id"] == json!(id.0) && v["x"] == json!(125.0)),
+                "{kind}: {added:?}"
+            );
+            if kind == "mesh" {
+                let mut direct = crate::create("directSelection");
+                direct.pointer(&cx(&d, &s, &p), &down);
+                assert_eq!(picked(&*direct), [0, 1, 3, 4], "the patch under the press");
+            }
+            // Where it is drawn, off its grid, a click selects it and adds nothing.
+            let drawn = PointerEvent::new(PointerKind::Down, 325.0, 125.0);
+            let none = Selection::default();
+            let selects = vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))];
+            assert_eq!(crate::create("mesh").pointer(&cx(&d, &none, &p), &drawn), selects, "{kind}: where it is drawn");
+            assert!(crate::create("mesh").pointer(&cx(&d, &s, &p), &drawn).is_empty(), "{kind}: selected, where it is drawn");
+            // On a layer whose Preview is off the canvas draws no effects, and no fill takes the press.
+            let mut outlined = d.clone();
+            let layer = outlined.layers[0].id;
+            let NodeKind::Layer { preview, .. } = &mut outlined.node_mut(layer).unwrap().kind else { panic!("a layer") };
+            *preview = false;
+            let opt = HitOptions::default();
+            let at = Point::new(125.0, 125.0);
+            assert_eq!(moved_grid_at(&d, &s, at, opt, None, may_have_grid), Some(id), "{kind}");
+            assert_eq!(moved_grid_at(&outlined, &s, at, opt, None, may_have_grid), None, "{kind}: Preview off");
+            let front = d.alloc_id();
+            let cover = craft_geom::shapes::rectangle(Rect::new(110.0, 110.0, 140.0, 140.0));
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), usize::MAX, Node::path(front, cover, vectorcraft_doc::Appearance::default_art())).unwrap();
+            let made = crate::create("mesh").pointer(&cx(&d, &s, &p), &down);
+            assert!(
+                matches!(&made[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.create" && v["ids"] == json!([front.0])),
+                "{kind}: the object in front takes the click: {made:?}"
+            );
+        }
+    }
+
+    /// Where the grids of two selected objects that their own effects move overlap, the one in front
+    /// takes the click, whatever the order they were selected in, and a gradient mesh behind an
+    /// envelope takes it from the tools that edit gradient meshes alone.
+    #[test]
+    fn the_front_one_of_two_moved_grids_takes_the_click() {
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_effects::has_geometry(&n.appearance.effects));
+        let (mut d, mesh) = doc_with_mesh();
+        let (mut other, envelope) = doc_with_envelope();
+        let mut front = other.remove(envelope).map(|n| (*n).clone()).unwrap();
+        front.id = d.alloc_id();
+        let NodeKind::Envelope { content, .. } = &mut front.kind else { panic!("an envelope") };
+        let id = d.alloc_id();
+        content.iter_mut().for_each(|c| Arc::make_mut(c).id = id);
+        let envelope = front.id;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, front).unwrap();
+        for id in [mesh, envelope] {
+            let transform = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true };
+            d.node_mut(id).unwrap().appearance.effects.push(transform);
+        }
+        for order in [[mesh, envelope], [envelope, mesh]] {
+            let mut s = Selection::default();
+            s.set(order);
+            let at = |counts| moved_grid_at(&d, &s, Point::new(125.0, 125.0), HitOptions::default(), None, counts);
+            assert_eq!(at(may_have_grid), Some(envelope), "{order:?}");
+            assert_eq!(at(is_gradient_mesh), Some(mesh), "{order:?}");
+        }
     }
 
     #[test]

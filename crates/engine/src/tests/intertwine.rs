@@ -658,6 +658,38 @@ fn a_click_keeps_the_woven_order_under_effects_of_the_group_and_a_member() {
     assert_eq!((hit(&s, 50.0, 30.0), hit(&s, 50.0, 70.0)), (Some(a), Some(b)));
 }
 
+/// In a group that a Transform effect of its own moves, a click on the raised part of an Intertwine
+/// group takes the object drawn on top there, also with a group between the two and with an effect
+/// of the Intertwine group's own.
+#[test]
+fn a_click_on_a_raised_part_in_a_moved_group_takes_the_object_on_top() {
+    let down = json!({"moveV": 10});
+    for (nested, woven_moves) in [(false, false), (true, false), (false, true)] {
+        let case = format!("nested {nested}, an effect of the Intertwine group {woven_moves}");
+        let mut s = session();
+        let (g, a, b) = intertwined(&mut s);
+        arrange(&mut s, json!({"at": [50, 30]}));
+        let move_down = |s: &mut Session, id: NodeId| {
+            select(s, &[id]);
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "item": null, "params": down})).unwrap();
+        };
+        if woven_moves {
+            move_down(&mut s, g);
+        }
+        let mut outer = g;
+        for _ in 0..1 + usize::from(nested) {
+            select(&mut s, &[outer]);
+            outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+        }
+        move_down(&mut s, outer);
+        let by = if woven_moves { 20 } else { 10 };
+        let (r, y) = (render(&s), f64::from(by));
+        assert!(red(&r, 50, 30 + by) && blue(&r, 50, 70 + by), "the woven rings are {by} pt lower: {case}");
+        assert_eq!(hit(&s, 50.0, 30.0 + y), Some(a), "A is on top in the raised part: {case}");
+        assert_eq!(hit(&s, 50.0, 70.0 + y), Some(b), "B is on top elsewhere: {case}");
+    }
+}
+
 /// Object › Expand with an effect of the group's own leaves the drawing as it was, in one undo
 /// step that brings back the live group with its effect.
 #[test]

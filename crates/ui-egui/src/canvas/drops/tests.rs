@@ -924,6 +924,25 @@ fn a_color_dropped_on_a_selected_mesh_recolors_the_point_or_patch_under_it() {
     assert_eq!(mesh(&app).unwrap().points[4].paint(), Paint::solid(gold.color().unwrap()), "foreign proxy links are removed");
 }
 
+/// A selected mesh that its own Transform draws elsewhere takes a dropped color on its grid.
+#[test]
+fn a_color_dropped_on_the_grid_of_a_mesh_its_own_transform_moves_recolors_it() {
+    let (mut app, _ctx) = app_with_canvas();
+    let id = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.mesh.create", json!({"ids": [id.0], "rows": 2, "columns": 2})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("effect.apply", json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 300}})).unwrap();
+    let center = |app: &VectorcraftApp| {
+        let NodeKind::Mesh(m) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("a mesh") };
+        m.points[4].clone()
+    };
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    assert_ne!(center(&app).color, red);
+    let at = center(&app).p;
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint(Paint::solid(red))), at, DropOperation::Move).unwrap();
+    assert_eq!(center(&app).color, red);
+}
+
 /// Mesh drops resolve row identity locally and discard proxy links from another document.
 #[test]
 fn mesh_drops_keep_only_the_destination_documents_links() {

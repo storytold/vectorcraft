@@ -817,6 +817,216 @@ fn selection_edge_pending_shear_drops_after_external_translation() {
     assert_eq!(s.doc().unwrap().doc.node(a).unwrap(), &original, "no shear undo step was added");
 }
 
+/// The live objects [`live_object`] makes.
+const LIVE_KINDS: [&str; 5] = ["blend", "envelope", "repeat", "mesh", "placed document"];
+
+/// A red live object of `kind` ([`LIVE_KINDS`]) whose art covers (20, 20) to (40, 40).
+fn live_object(s: &mut Session, kind: &str) -> NodeId {
+    if kind == "placed document" {
+        return placed_red_square(s);
+    }
+    let a = rect(s, 20.0, 20.0, 20.0, 20.0, "#ff0000");
+    match kind {
+        "blend" => {
+            let b = rect(s, 20.0, 100.0, 20.0, 20.0, "#ff0000");
+            id_of(&run(s, "object.blend.make", json!({"ids": [a.0, b.0], "steps": 1})))
+        }
+        "envelope" => id_of(&run(s, "object.envelope.makeWithWarp", json!({"ids": [a.0], "style": "arc", "bend": 0}))),
+        "repeat" => id_of(&run(s, "object.repeat.grid", json!({"ids": [a.0], "rows": 2, "cols": 1}))),
+        _ => {
+            run(s, "object.mesh.create", json!({"ids": [a.0], "rows": 1, "cols": 1}));
+            a
+        }
+    }
+}
+
+/// A placed document, read from memory, that shows a red square from (20, 20) to (40, 40).
+fn placed_red_square(s: &mut Session) -> NodeId {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
+
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/moved-red-square.vectorcraft"),
+        key: "moved-red-square".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 20.0,
+        height: 20.0,
+        xf: craft_geom::Affine::translate((20.0, 20.0)),
+        placement: Default::default(),
+    };
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let art = Node::group(NodeId(0), vec![std::sync::Arc::new(Node::path(NodeId(0), square, red))]);
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap()
+}
+
+/// Gives `id` the effects `effects` of its own, ids with their params, all visible or all hidden.
+fn give_effects(s: &mut Session, id: NodeId, effects: &[(&str, Value)], visible: bool) {
+    let made = effects.iter().map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible });
+    let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    node.appearance.effects = made.collect();
+}
+
+/// What a click with the Selection tool selects, with nothing selected before it.
+fn fresh_click(s: &mut Session, x: f64, y: f64) -> Vec<NodeId> {
+    run(s, "select.none", json!({}));
+    click(s, x, y)
+}
+
+/// What a marquee with the Selection tool across the top left corner of a square at (`x`, 20)
+/// selects, with nothing selected before it.
+fn fresh_marquee(s: &mut Session, x: f64) -> Vec<NodeId> {
+    run(s, "select.none", json!({}));
+    marquee(s, "selection", (x - 8.0, 12.0), (x + 8.0, 28.0)).objects
+}
+
+/// A Transform effect of its own moves a blend, an envelope, a repeat, a mesh and a placed document
+/// 100 pt to the right: a click and a marquee select the object there and nothing at the empty place
+/// it was made at. With the effect hidden they select it at that place.
+#[test]
+fn a_live_object_moved_by_its_own_transform_is_selected_where_it_is_drawn() {
+    for kind in LIVE_KINDS {
+        let mut s = session();
+        let id = live_object(&mut s, kind);
+        give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100}))], true);
+        assert_ne!(pixel(&s, 130, 30), WHITE, "{kind}: drawn 100 pt to the right");
+        assert_eq!(pixel(&s, 30, 30), WHITE, "{kind}: nothing at its own place");
+        assert_eq!(fresh_click(&mut s, 130.0, 30.0), [id], "{kind}: a click where it is drawn");
+        assert!(fresh_click(&mut s, 30.0, 30.0).is_empty(), "{kind}: a click at its own place");
+        assert_eq!(fresh_marquee(&mut s, 120.0), [id], "{kind}: a marquee where it is drawn");
+        assert!(fresh_marquee(&mut s, 20.0).is_empty(), "{kind}: a marquee at its own place");
+
+        give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100}))], false);
+        assert_eq!(fresh_click(&mut s, 30.0, 30.0), [id], "{kind}: a click with the effect hidden");
+        assert!(fresh_click(&mut s, 130.0, 30.0).is_empty(), "{kind}: nothing is drawn there with the effect hidden");
+        assert_eq!(fresh_marquee(&mut s, 20.0), [id], "{kind}: a marquee with the effect hidden");
+    }
+}
+
+/// Offset Path on a blend, an envelope or a repeat makes the area a click hits larger, as it makes
+/// the art larger.
+#[test]
+fn offset_path_on_a_live_object_makes_its_hit_area_larger() {
+    for kind in ["blend", "envelope", "repeat"] {
+        let mut s = session();
+        let id = live_object(&mut s, kind);
+        assert!(fresh_click(&mut s, 12.0, 30.0).is_empty(), "{kind}: beside the art");
+        give_effects(&mut s, id, &[("path.offsetPath", json!({"offset": 12}))], true);
+        assert_ne!(pixel(&s, 12, 30), WHITE, "{kind}: the art reaches there");
+        assert_eq!(fresh_click(&mut s, 12.0, 30.0), [id], "{kind}: on the larger art");
+        assert!(fresh_click(&mut s, 1.0, 30.0).is_empty(), "{kind}: beside the larger art");
+    }
+}
+
+/// A blend, a placed document and a mesh that a Transform effect of their own moves keep taking
+/// clicks and marquees anywhere in their box, where they are drawn: between a blend's steps, on an
+/// empty part of a placed page, and with a marquee that lies wholly inside.
+#[test]
+fn a_moved_live_object_is_selected_anywhere_in_the_box_it_is_drawn_in() {
+    for (kind, y) in [("blend", 50.0), ("placed document", 30.0), ("mesh", 30.0)] {
+        let mut s = session();
+        let id = live_object(&mut s, kind);
+        give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100}))], true);
+        assert_eq!(fresh_click(&mut s, 130.0, y), [id], "{kind}: a click");
+        let inside = Rect::new(126.0, y - 4.0, 134.0, y + 4.0);
+        assert_eq!(vectorcraft_doc::hit::marquee(&s.doc().unwrap().doc, inside, None, false), [id], "{kind}: a marquee inside");
+        assert!(fresh_click(&mut s, 30.0, y).is_empty(), "{kind}: a click at its own place");
+    }
+}
+
+/// With Object Selection by Path Only, a mesh that a Transform effect of its own moves is hit on the
+/// outline of the area it paints, and not on the edges between the pieces its colors are drawn with.
+#[test]
+fn path_only_hits_a_moved_mesh_on_its_outline_alone() {
+    let mut s = session();
+    let id = live_object(&mut s, "mesh");
+    give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100}))], true);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let vectorcraft_doc::NodeKind::Mesh(mesh) = &mut doc.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    mesh.points[0].color = vectorcraft_color::Color::rgb(0.0, 0.0, 1.0);
+    let opt = vectorcraft_doc::hit::HitOptions { path_only: true, tol: 1.0, ..Default::default() };
+    let at = |x: f64, y: f64| vectorcraft_doc::hit::hit_test(doc, Point::new(x, y), opt).map(|h| h.leaf);
+    for (x, y) in [(120.2, 30.0), (139.8, 30.0), (130.0, 20.2), (130.0, 39.8)] {
+        assert_eq!(at(x, y), Some(id), "on the outline at ({x}, {y})");
+    }
+    for x in 123..138 {
+        for y in 23..38 {
+            assert_eq!(at(f64::from(x), f64::from(y)), None, "inside at ({x}, {y})");
+        }
+    }
+    let opt = vectorcraft_doc::hit::PathTouchOptions { ignore_fills: true, ..Default::default() };
+    let along = |points: &[(f64, f64)]| {
+        let points: Vec<Point> = points.iter().map(|&(x, y)| Point::new(x, y)).collect();
+        vectorcraft_doc::hit::touched_by_path(doc, &points, opt)
+    };
+    assert!(along(&[(122.0, 22.0), (138.0, 25.0), (123.0, 37.0)]).is_empty(), "a line inside");
+    assert!(along(&[(110.0, 15.0), (150.0, 15.0)]).is_empty(), "a line past it");
+    assert_eq!(along(&[(115.0, 30.0), (130.0, 30.0)]), [id], "a line into it");
+    assert_eq!(along(&[(115.0, 30.0), (145.0, 31.0)]), [id], "a line across it");
+    assert_eq!(along(&[(110.0, 30.0), (120.0, 30.0)]), [id], "a line that ends on its edge");
+    assert_eq!(along(&[(125.0, 40.0), (135.0, 40.0)]), [id], "a line along its edge");
+}
+
+/// The empty space between a placed document or a blend and the copy that its own Transform makes
+/// takes no click and no marquee; the object and its copy do.
+#[test]
+fn the_space_between_the_copies_of_a_live_object_takes_no_click() {
+    for kind in ["blend", "placed document"] {
+        let mut s = session();
+        let id = live_object(&mut s, kind);
+        give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100, "copies": 1}))], true);
+        assert_eq!(fresh_click(&mut s, 30.0, 30.0), [id], "{kind}: the object");
+        assert_eq!(fresh_click(&mut s, 130.0, 30.0), [id], "{kind}: its copy");
+        assert!(fresh_click(&mut s, 80.0, 30.0).is_empty(), "{kind}: a click between them");
+        let between = Rect::new(76.0, 26.0, 84.0, 34.0);
+        assert!(vectorcraft_doc::hit::marquee(&s.doc().unwrap().doc, between, None, false).is_empty(), "{kind}: a marquee between them");
+    }
+}
+
+/// A marquee in the art of a clip group touches a turned placed document that a Transform effect of
+/// its own moves where the page is drawn, and not in a corner of the box round it.
+#[test]
+fn a_marquee_under_a_mask_leaves_the_box_corners_of_a_moved_turned_page() {
+    use vectorcraft_doc::{Appearance, Node, NodeKind};
+    let mut s = session();
+    let id = live_object(&mut s, "placed document");
+    give_effects(&mut s, id, &[("distort.transform", json!({"moveH": 100}))], true);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let mut page = (*doc.remove(id).unwrap()).clone();
+    let NodeKind::PlacedDocument(placed) = &mut page.kind else { panic!("a placed document") };
+    // Drawn as a square on its corner: 28 pt wide and high round (130, 34).
+    placed.xf = craft_geom::Affine::translate((30.0, 20.0)) * craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let clip = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::default());
+    let mut group = Node::group(doc.alloc_id(), vec![clip.into(), page.into()]);
+    group.set_clips(true);
+    doc.insert(Some(layer), 0, group).unwrap();
+    let touched = |x: f64, y: f64| vectorcraft_doc::hit::marquee(doc, Rect::new(x, y, x + 3.0, y + 3.0), None, true);
+    assert_eq!(touched(128.0, 32.0), [id], "on the page");
+    assert!(touched(117.0, 21.0).is_empty(), "a corner of its box");
+    assert!(touched(28.0, 32.0).is_empty(), "its own place");
+}
+
+/// Direct Selection takes a key of a blend that a Transform effect of the blend moves where the key
+/// is drawn, and nothing at the place it is stored.
+#[test]
+fn direct_selection_takes_a_moved_blends_key_where_it_is_drawn() {
+    let mut s = session();
+    let blend = live_object(&mut s, "blend");
+    let key = s.doc().unwrap().doc.node(blend).unwrap().children().unwrap()[0].id;
+    give_effects(&mut s, blend, &[("distort.transform", json!({"moveH": 100}))], true);
+    let mut take = |x: f64| {
+        run(&mut s, "select.none", json!({}));
+        press(&mut s, "directSelection", (x, 30.0), (x, 30.0), Mods::default())
+    };
+    assert_eq!(take(130.0), [key]);
+    assert!(take(30.0).is_empty());
+}
+
 #[test]
 fn selection_edge_hidden_appearance_leaf_shadow_leaves_blank_strip_shearing() {
     selection_edge_unpainted_leaf_shadow_still_shears(true);
