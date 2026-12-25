@@ -15,6 +15,7 @@ use craft::ui::patterns::language_packs::{
 use craft::ui::runtime::env::Env;
 use egui::Ui;
 use serde_json::json;
+use vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING;
 use vectorcraft_engine::packs::{self, Missing, Pack};
 
 use crate::VectorcraftApp;
@@ -122,7 +123,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !ended.is_empty() {
         for locale in ended {
             // The status bar is a live region: the end is announced wherever focus is.
-            announce_end(app, &locale, status.errors.get(&locale).map(String::as_str));
+            announce_end(app, &locale, status.errors.get(&locale).map(String::as_str), None);
         }
         app.language_packs.missing = None;
     }
@@ -166,20 +167,30 @@ fn consent(app: &mut VectorcraftApp, ui: &Ui, injected: bool, key: &str) -> bool
 fn install(app: &mut VectorcraftApp, locale: &str) {
     app.language_packs.clear(locale);
     match app.run("proof.installPack", json!({ "locale": locale })) {
-        Ok(r) if r["installed"] == true => announce_end(app, locale, None),
+        Ok(r) if r["installed"] == true => announce_end(app, locale, None, r["warning"].as_str()),
         Ok(_) => {
             app.language_packs.running.insert(locale.to_string());
         }
         Err(e) => {
             app.language_packs.fail(locale.to_string(), shown_error(&e));
-            announce_end(app, locale, Some(&e));
+            announce_end(app, locale, Some(&e), None);
         }
     }
     app.language_packs.missing = None;
 }
 
+/// Shows `message` about a pack in the status bar with the `warning` of the command's reply. An install in the
+/// background has no such reply: a warning that the bar shows about type its pack laid out again stays beside `message`.
+fn announce(app: &mut VectorcraftApp, message: &str, warning: Option<&str>) {
+    let shown = app.ui.status.ends_with(FONT_REFLOW_SELECTION_WARNING).then_some(FONT_REFLOW_SELECTION_WARNING);
+    match warning.or(shown) {
+        Some(warning) => app.status_with_command_warnings(&[message, warning]),
+        None => app.status(message),
+    }
+}
+
 /// Says in the status bar, a live region, that the install of `locale` ended: installed, or its `error`.
-fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>) {
+fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>, warning: Option<&str>) {
     let own = packs::installed().into_iter().find(|i| i.locale == locale).map(|i| i.name);
     let name = language_name(locale, own.as_deref());
     let message = match error {
@@ -188,7 +199,7 @@ fn announce_end(app: &mut VectorcraftApp, locale: &str, error: Option<&str>) {
         }
         None => crate::i18n::fmt(tl!("The {language} Language pack is installed."), &[("language", &name)]),
     };
-    app.status(message);
+    announce(app, &message, warning);
 }
 
 /// Removes through `proof.removePack`; a failure is kept for its row and announced.
@@ -196,15 +207,16 @@ fn remove(app: &mut VectorcraftApp, locale: &str) {
     app.language_packs.clear(locale);
     let own = packs::installed().into_iter().find(|p| p.locale == locale).map(|p| p.name);
     let name = language_name(locale, own.as_deref());
-    let message = match app.run("proof.removePack", json!({ "locale": locale })) {
+    let removed = app.run("proof.removePack", json!({ "locale": locale }));
+    let message = match &removed {
         Ok(_) => crate::i18n::fmt(tl!("The {language} Language pack is removed."), &[("language", &name)]),
         Err(e) => {
-            let error = shown_error(&e);
+            let error = shown_error(e);
             app.language_packs.fail(locale.to_string(), error.clone());
             crate::i18n::fmt(tl!("Couldn't remove the {language} Language pack: {error}"), &[("language", &name), ("error", &error)])
         }
     };
-    app.status(message);
+    announce(app, &message, removed.as_ref().ok().and_then(|r| r["warning"].as_str()));
     app.language_packs.missing = None;
 }
 

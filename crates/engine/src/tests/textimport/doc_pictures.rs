@@ -1,5 +1,5 @@
-//! The inline pictures of a placed Word 97-2003 document (File → Place), as inline graphics of its
-//! text.
+//! The inline and floating pictures of a placed Word 97-2003 document (File → Place), as inline
+//! graphics of its text.
 
 use std::io::Write;
 
@@ -9,14 +9,16 @@ use vectorcraft_doc::{ImageObject, NodeKind, TextObject};
 
 use super::super::docx_pictures::{ART, assert_near, assert_size, drawn, images, picture_symbols, shown, symbol};
 use super::super::links::png;
-use super::{Word97, prls, prm0, session};
+use super::{HEADERS_PLACED, HEADERS_UNUSED, Word97, prls, prm0, session, with_headers};
 use crate::*;
 
 const RED: [u8; 3] = [220, 30, 30];
 const DAMAGED: &str = "1 picture in the Word document was left out: missing from the document or damaged";
 const LINKED: &str = "1 picture in the Word document was left out: linked to a file outside the document";
 const FORMAT: &str = "1 picture in the Word document was left out: in a format that isn't placed from a Word document";
-const FLOATING: &str = "the Word document's floating pictures and drawn shapes were left out";
+const SHAPES: &str = "the Word document's drawn shapes, and floating pictures in a group or filling a shape, were left out";
+const UNREAD: &str = "the Word document's floating pictures and shapes that can't be read were left out";
+const BLUE: [u8; 3] = [30, 60, 220];
 
 /// The shape property that says which BLIP the picture is.
 pub(crate) const PIB: (u16, i32) = (0x4104, 1);
@@ -138,6 +140,52 @@ fn letter(text: &'static str, pictures: &[Stored]) -> Word97 {
     Word97 { pieces: vec![(text, true)], chpx, data, ..Word97::default() }
 }
 
+/// A shape with the identifier `id`, the flags `flags`, the properties `props` and the data `held` of
+/// those whose value is its size.
+pub(crate) fn shape(id: u32, flags: u32, props: &[(u16, i32)], held: &[u8]) -> Vec<u8> {
+    let entries: Vec<u8> = props.iter().flat_map(|(id, op)| [&id.to_le_bytes()[..], &op.to_le_bytes()].concat()).collect();
+    let table = record(props.len() as u16, 0xF00B, &[&entries[..], held].concat());
+    record(0, 0xF004, &[record(75, 0xF00A, &[id.to_le_bytes(), flags.to_le_bytes()].concat()), table].concat())
+}
+
+/// An FBSE that holds `file` and gives the place `place` in the WordDocument stream.
+fn entry(place: u32, file: &[u8]) -> Vec<u8> {
+    record(6, 0xF007, &[&[0; 28][..], &place.to_le_bytes(), &[0; 4], file].concat())
+}
+
+/// The OfficeArtContent of a document whose drawings share the files `store`: one of the headers and
+/// footers with a shape that has the identifier 1025, then the main text's with `shapes`.
+pub(crate) fn drawing(store: &[Vec<u8>], shapes: &[Vec<u8>]) -> Vec<u8> {
+    drawings(store, &[shape(1025, 0, &[(0x4104, 9)], &[])], shapes)
+}
+
+/// The OfficeArtContent of a document whose drawings share the files `store`: the one of the headers
+/// and footers with the shapes `headers`, then the main text's with `shapes`.
+fn drawings(store: &[Vec<u8>], headers: &[Vec<u8>], shapes: &[Vec<u8>]) -> Vec<u8> {
+    let of = |shapes: &[Vec<u8>]| {
+        // The group of all shapes, whose first shape stands for it.
+        let all = record(0, 0xF003, &[shape(1024, 5, &[], &[]), shapes.concat()].concat());
+        record(0, 0xF002, &[record(1, 0xF008, &[0; 8]), all].concat())
+    };
+    let files = record(store.len() as u16, 0xF001, &store.concat());
+    let all = record(0, 0xF000, &[record(0, 0xF006, &[0; 16]), files].concat());
+    [all, vec![1], of(headers), vec![0], of(shapes)].concat()
+}
+
+/// A document whose main text is `text`, each U+0008 of it the anchor of a shape 72 by 36 points, whose
+/// identifiers go from 1025 on, with the drawing of `store` and `shapes`.
+fn floating(text: &'static str, store: &[Vec<u8>], shapes: &[Vec<u8>]) -> Word97 {
+    let places = text.chars().enumerate().filter(|(_, c)| *c == '\u{8}').map(|(at, _)| at as u32);
+    let anchors: Vec<_> = places.zip(1025..).collect();
+    Word97 {
+        pieces: vec![(text, true)],
+        rects: vec![[-100, 200, 1340, 920]; anchors.len()],
+        anchors,
+        drawing: drawing(store, shapes),
+        ..Word97::default()
+    }
+}
+
 /// The type `doc` places in `s`, and the command's warnings.
 fn place(s: &mut Session, doc: &Word97) -> (TextObject, Vec<String>) {
     let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
@@ -244,6 +292,23 @@ fn only_the_pictures_of_a_doc_that_show_are_placed() {
             "the Word document's tracked changes were accepted: deleted text was left out and inserted text kept",
         ]
     );
+}
+
+#[test]
+fn a_picture_of_a_doc_in_a_footnote_is_placed_in_the_note() {
+    let picture = Stored::of(png_blip(&png(20, 10, RED)));
+    let doc = Word97 {
+        ccp_text: Some(3),
+        stories: [5, 0, 0, 0, 0, 0],
+        note_refs: [vec![(1, 1)], vec![]],
+        note_cps: [vec![0, 4, 5], vec![]],
+        ..letter("a\u{2}\r\u{2} \u{1}\r\r", &[picture])
+    };
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &doc);
+    assert_eq!(t.plain_text(), format!("a1\n1 {ART}"));
+    assert_eq!(shown(&t), ["Picture"]);
+    assert_eq!(warnings, ["the Word document's footnotes were placed after its text, numbered from 1"]);
 }
 
 /// A picture alone in a table cell is separated from the cell before it, and one that ends a
@@ -372,17 +437,250 @@ fn a_picture_of_a_doc_cropped_away_is_left_out_without_a_warning() {
     }
 }
 
-/// A shape that is no picture and the anchor of a floating one are left out with one warning, and a
-/// hidden picture without any.
+/// A floating picture is one character of the text where its anchor is, as large as the anchor's
+/// rectangle. Its shape is that of the main text's drawing, not the one of the headers with the same
+/// identifier.
 #[test]
-fn drawn_shapes_and_floating_pictures_of_a_doc_are_left_out() {
+fn a_floating_picture_of_a_doc_is_placed_where_its_anchor_is() {
+    let mut s = session();
+    let doc = floating("Before \u{8} after\r", &[entry(u32::MAX, &png_blip(&png(20, 10, RED)))], &[shape(1025, 0, &[PIB], &[])]);
+    let (t, warnings) = place(&mut s, &doc);
+    assert_eq!((t.plain_text(), warnings), (format!("Before {ART} after"), vec![]));
+    assert_eq!(shown(&t), ["Picture"]);
+    let art = drawn(&t);
+    let [(bounds, baseline)] = art[..] else { panic!("one graphic: {art:?}") };
+    assert_size(bounds, (72.0, 36.0));
+    assert_near(bounds.y1, baseline);
+    let pictures = images(&symbol(&s, "Picture"));
+    let [image] = &pictures[..] else { panic!("one image: {pictures:?}") };
+    assert_eq!((image.width, image.height), (20, 10));
+    // Without a rectangle, the picture has the size of its file: 20 by 10 pixels.
+    let inline = letter("\u{1}\r", &[Stored { goal: [0, 0], ..Stored::of(png_blip(&png(20, 10, RED))) }]);
+    let natural = drawn(&place(&mut s, &inline).0)[0].0;
+    let (t, warnings) = place(&mut s, &Word97 { rects: vec![], ..doc });
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_size(drawn(&t)[0].0, (natural.width(), natural.height()));
+}
+
+/// The document's store has a picture's file itself, in an FBSE or at the place in the WordDocument
+/// stream that an FBSE gives; several pictures can show one of them. A shape can also hold its file.
+#[test]
+fn the_floating_pictures_of_a_doc_are_read_from_each_place_they_are_stored_in() {
+    let (red, blue) = (png_blip(&png(20, 10, RED)), png_blip(&png(8, 4, BLUE)));
+    // The stream has the files from its byte 900 on, the second one inside another FBSE.
+    let store = [entry(900, &[]), blue.clone(), entry(900 + red.len() as u32, &[])];
+    let held = (0xC104, blue.len() as i32);
+    let shapes = [
+        shape(1025, 0, &[(0x4104, 1)], &[]),
+        shape(1026, 0, &[(0x4104, 2)], &[]),
+        shape(1027, 0, &[(0x4104, 1)], &[]),
+        shape(1028, 0, &[(0x4104, 3)], &[]),
+        // Other data comes before the file.
+        shape(1029, 0, &[(0x8080, 3), held], &[&[1, 2, 3][..], &blue].concat()),
+    ];
+    let widths = [20.0, 30.0, 40.0, 50.0, 60.0];
+    let doc = Word97 {
+        delayed: [&red[..], &entry(u32::MAX, &png_blip(&png(6, 3, RED)))].concat(),
+        rects: widths.iter().map(|w| [0, 0, *w as i32 * 20, 400]).collect(),
+        ..floating("a\u{8}b\u{8}c\u{8}\u{8}d\u{8}\r", &store, &shapes)
+    };
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &doc);
+    assert_eq!((t.plain_text(), warnings), (format!("a{ART}b{ART}c{ART}{ART}d{ART}"), vec![]));
+    let names = shown(&t);
+    assert_eq!(names, ["Picture", "Picture 2", "Picture 3", "Picture 4", "Picture 5"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 5);
+    for ((bounds, _), w) in art.iter().zip(widths) {
+        assert_size(*bounds, (w, 20.0));
+    }
+    let sizes: Vec<Vec<_>> = names.iter().map(|name| images(&symbol(&s, name)).iter().map(|im| (im.width, im.height)).collect()).collect();
+    assert_eq!(sizes, [vec![(20, 10)], vec![(8, 4)], vec![(20, 10)], vec![(6, 3)], vec![(8, 4)]]);
+}
+
+/// A crop shows part of the image at the size of the anchor's rectangle, a turn turns the rectangle,
+/// and a flip mirrors it.
+#[test]
+fn a_floating_picture_of_a_doc_is_cropped_turned_and_flipped() {
+    let shapes = [
+        // A quarter off the left and half off the bottom; a quarter turn; fFlipH.
+        shape(1025, 0, &[(0x0102, 0x4000), (0x0101, 0x8000), PIB], &[]),
+        shape(1026, 0, &[(0x0004, 90 << 16), PIB], &[]),
+        shape(1027, 0x40, &[PIB], &[]),
+    ];
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &floating("\u{8}\r\u{8}\r\u{8}\r", &[png_blip(&png(20, 10, RED))], &shapes));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shown(&t), ["Picture", "Picture 2", "Picture 3"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 3);
+    for ((bounds, _), size) in art.iter().zip([(72.0, 36.0), (36.0, 72.0), (72.0, 36.0)]) {
+        assert_size(*bounds, size);
+    }
+    let image = |name: &str| images(&symbol(&s, name))[0].clone();
+    // The picture shows three quarters of the image's width and half its height.
+    let cropped = image("Picture");
+    let whole = cropped.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(cropped.width), f64::from(cropped.height)));
+    assert_size(whole, (96.0, 72.0));
+    assert_near(whole.x1, 36.0);
+    assert_near(whole.y0, -18.0);
+    // Turned clockwise, the image's left side is at the top; flipped, it is on the right.
+    assert_near((image("Picture 2").xf * craft_geom::Point::new(0.0, 5.0)).y, -36.0);
+    assert_near((image("Picture 3").xf * craft_geom::Point::new(0.0, 5.0)).x, 36.0);
+}
+
+/// Of two anchors next to each other, that of a text box places it after the text and that of a picture
+/// places the picture in the text.
+#[test]
+fn a_floating_picture_of_a_doc_next_to_the_anchor_of_a_text_box_is_placed() {
+    let shapes = [shape(1025, 0, &[], &[]), shape(1026, 0, &[PIB], &[])];
+    let doc = Word97 {
+        ccp_text: Some(5),
+        stories: [0, 0, 0, 0, 5, 0],
+        box_cps: vec![0, 4, 5],
+        boxes: vec![(0, 1025), (1, 0)],
+        ..floating("a\u{8}\u{8}b\rBox\r\r", &[png_blip(&png(20, 10, RED))], &shapes)
+    };
+    let (t, warnings) = place(&mut session(), &doc);
+    assert_eq!(t.plain_text(), format!("a{ART}b\nBox"));
+    assert_eq!(warnings, ["the Word document's text boxes were placed after its text"]);
+}
+
+/// The floating pictures of headers and footers are placed in their text. Their anchors and shapes have
+/// lists of their own, whose identifiers can be those of the main text's shapes.
+#[test]
+fn the_floating_pictures_of_the_headers_and_footers_of_a_doc_are_placed_in_them() {
+    let store = [png_blip(&png(20, 10, RED)), png_blip(&png(8, 4, BLUE))];
+    let of = |id: u32, file: i32| shape(id, 0, &[(0x4104, file)], &[]);
+    // In the header document, the odd pages' header is 5 to 9 with an anchor at 6, their footer 9 to 12
+    // with one at 9, and the first page's header, which is not used, starts at 12 with one at 13.
+    let doc = Word97 {
+        anchors: vec![(2, 1025)],
+        header_anchors: vec![(6, 1025), (9, 1026), (13, 1027)],
+        rects: vec![[0, 0, 1440, 720], [0, 0, 1200, 400], [0, 0, 600, 200]],
+        drawing: drawings(&store, &[of(1025, 2), of(1026, 1), of(1027, 1)], &[of(1025, 1)]),
+        ..with_headers("Ma\u{8}in\r", &[["", "o\u{8}\r", "", "\u{8}\r", "f\u{8}\r", ""]])
+    };
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &doc);
+    assert_eq!(t.plain_text(), format!("Ma{ART}in\no{ART}\n{ART}"));
+    assert_eq!(warnings, [HEADERS_PLACED, HEADERS_UNUSED]);
+    let names = shown(&t);
+    assert_eq!(names, ["Picture", "Picture 2", "Picture 3"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 3);
+    for ((bounds, _), size) in art.iter().zip([(72.0, 36.0), (60.0, 20.0), (30.0, 10.0)]) {
+        assert_size(*bounds, size);
+    }
+    let sizes: Vec<Vec<_>> = names.iter().map(|name| images(&symbol(&s, name)).iter().map(|im| (im.width, im.height)).collect()).collect();
+    assert_eq!(sizes, [vec![(20, 10)], vec![(8, 4)], vec![(20, 10)]]);
+    // Without the list of their anchors, only the main text's is placed.
+    let (t, warnings) = place(&mut s, &Word97 { header_anchors: vec![], ..doc });
+    assert_eq!(t.plain_text(), format!("Ma{ART}in\no"));
+    assert_eq!(warnings, [UNREAD, HEADERS_PLACED, HEADERS_UNUSED]);
+}
+
+/// A shape of the main text and one of a header that have the same identifier and each hold a file show
+/// their own.
+#[test]
+fn floating_pictures_of_a_doc_that_hold_their_files_show_their_own_in_a_header() {
+    let of = |color: [u8; 3], width: u32| {
+        let file = png_blip(&png(width, 4, color));
+        shape(1025, 0, &[(0xC104, file.len() as i32)], &file)
+    };
+    let doc = Word97 {
+        anchors: vec![(1, 1025)],
+        header_anchors: vec![(6, 1025)],
+        rects: vec![[0, 0, 1440, 720]; 2],
+        drawing: drawings(&[], &[of(BLUE, 8)], &[of(RED, 20)]),
+        ..with_headers("M\u{8}\r", &[["", "o\u{8}\r", "", "", "", ""]])
+    };
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &doc);
+    assert_eq!((t.plain_text(), warnings), (format!("M{ART}\no{ART}"), vec![HEADERS_PLACED.to_string()]));
+    let names = shown(&t);
+    assert_eq!(names, ["Picture", "Picture 2"]);
+    let widths: Vec<Vec<_>> = names.iter().map(|name| images(&symbol(&s, name)).iter().map(|im| im.width).collect()).collect();
+    assert_eq!(widths, [[20], [8]]);
+}
+
+/// A floating picture anchored in hidden or deleted text or in a field's instructions is left out with
+/// the text, without a warning of its own.
+#[test]
+fn only_the_floating_pictures_of_a_doc_that_show_are_placed() {
+    // Anchors at 1 in hidden text, at 3 in deleted text, at 7 in a field's instructions, at 9 in its
+    // result and at 12.
+    let shapes: Vec<_> = (1025..1030).map(|id| shape(id, 0, &[PIB], &[])).collect();
+    let doc = Word97 {
+        chpx: vec![(1, 2, prls(&[(0x083C, &[1])])), (3, 4, prls(&[(0x0800, &[1])]))],
+        ..floating("a\u{8}b\u{8}\u{13} X\u{8}\u{14}\u{8}\u{15}c\u{8}\r", &[png_blip(&png(20, 10, RED))], &shapes)
+    };
+    let (t, warnings) = place(&mut session(), &doc);
+    assert_eq!(t.plain_text(), format!("ab{ART}c{ART}"));
+    assert_eq!(shown(&t), ["Picture", "Picture"], "a picture shown twice is one symbol");
+    assert_eq!(
+        warnings,
+        [
+            "the Word document's fields were placed as the text of their results",
+            "the Word document's tracked changes were accepted: deleted text was left out and inserted text kept",
+        ]
+    );
+}
+
+/// A floating shape that can't be placed is left out with a warning that says why, and the text is
+/// placed.
+#[test]
+fn floating_shapes_of_a_doc_that_cant_be_placed_are_left_out() {
+    let good = png_blip(&png(20, 10, RED));
+    let of = |props: &[(u16, i32)]| shape(1025, 0, props, &[]);
+    let linked = (0x0106, 0xC);
+    let group = record(0, 0xF003, &[shape(1025, 1, &[], &[]), shape(1026, 2, &[PIB], &[])].concat());
+    // The shape's own two records and 255 after them: one more than are read.
+    let long = [of(&[PIB]), record(0, 0xF011, &[]).repeat(255)].concat();
+    let mut s = session();
+    for (case, file, shape, warning) in [
+        ("only linked", good.clone(), of(&[(0x4104, 0), linked]), Some(LINKED)),
+        ("only linked, without a pib", good.clone(), of(&[linked]), Some(LINKED)),
+        ("only linked, with an FBSE", entry(u32::MAX, &[]), of(&[PIB, linked]), Some(LINKED)),
+        ("a pib of 0", good.clone(), of(&[(0x4104, 0)]), Some(SHAPES)),
+        ("a pib one past the store", good.clone(), of(&[(0x4104, 2)]), Some(DAMAGED)),
+        ("a negative pib", good.clone(), of(&[(0x4104, -1)]), Some(DAMAGED)),
+        ("a pib that holds more than there is", good.clone(), of(&[(0xC104, 90)]), Some(DAMAGED)),
+        ("an FBSE without a file", entry(u32::MAX, &[]), of(&[PIB]), Some(DAMAGED)),
+        ("a file past the end of the stream", entry(1 << 30, &[]), of(&[PIB]), Some(DAMAGED)),
+        ("a place without a file", entry(0, &[]), of(&[PIB]), Some(DAMAGED)),
+        ("another record in the store", record(0, 0xF00A, &[0; 40]), of(&[PIB]), Some(DAMAGED)),
+        ("a PDF file", png_blip(b"%PDF-1.4"), of(&[PIB]), Some(FORMAT)),
+        ("a drawn shape", good.clone(), of(&[]), Some(SHAPES)),
+        ("a shape that a picture fills", good.clone(), of(&[(0x4186, 1)]), Some(SHAPES)),
+        ("a group with a picture", good.clone(), group, Some(SHAPES)),
+        ("a hidden picture", good.clone(), of(&[PIB, (0x03BF, 0x2_0002)]), None),
+        ("a picture cropped away", good.clone(), of(&[(0x0100, 0x8000), (0x0101, 0x8000), PIB]), None),
+        ("a deleted shape", good.clone(), shape(1025, 8, &[PIB], &[]), Some(UNREAD)),
+        ("a shape of another anchor", good.clone(), shape(1026, 0, &[PIB], &[]), Some(UNREAD)),
+        ("a shape of too many records", good.clone(), record(0, 0xF004, &long[8..]), Some(UNREAD)),
+    ] {
+        let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &[file], &[shape]));
+        let expected: Vec<String> = warning.into_iter().map(str::to_string).collect();
+        assert_eq!((t.plain_text().as_str(), warnings), ("ab", expected), "{case}");
+    }
+    // With one record less the shape is read.
+    let fits = record(0, 0xF004, &long[8..long.len() - 8]);
+    let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &[good], &[fits]));
+    assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
+}
+
+/// A shape that is no picture and the anchor of one that the document doesn't have are left out with
+/// a warning, and a hidden picture without any.
+#[test]
+fn drawn_shapes_and_anchors_without_a_shape_of_a_doc_are_left_out() {
     let good = Stored::of(png_blip(&png(20, 10, RED)));
     let drawn = Stored { props: vec![], files: vec![], ..good.clone() };
     // fUsefHidden and fHidden, and then another flag alone.
     let hidden = Stored { props: vec![PIB, (0x03BF, 0x2_0002)], tertiary: vec![(0x03BF, 0x1_0001)], ..good };
     let mut s = session();
     for (text, pictures, expected) in
-        [("a\u{1}b\r", vec![drawn], vec![FLOATING]), ("a\u{8}b\r", vec![], vec![FLOATING]), ("a\u{1}b\r", vec![hidden], vec![])]
+        [("a\u{1}b\r", vec![drawn], vec![SHAPES]), ("a\u{8}b\r", vec![], vec![UNREAD]), ("a\u{1}b\r", vec![hidden], vec![])]
     {
         let (t, warnings) = place(&mut s, &letter(text, &pictures));
         assert_eq!((t.plain_text().as_str(), warnings), ("ab", expected.into_iter().map(str::to_string).collect()), "{text:?}");

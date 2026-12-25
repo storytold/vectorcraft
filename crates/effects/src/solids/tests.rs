@@ -258,7 +258,7 @@ fn a_fills_walls_are_drawn_before_the_stroke_faces_over_them() {
 /// from and whether it is a stroke's.
 fn drawn_parts(n: &Node, id: &str, params: &Value) -> Vec<(Facet, usize, bool)> {
     let (path, rule) = profile(n).unwrap();
-    let shapes = [Profile { path, rule, items: solid_paints(n), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(path, rule, solid_paints(n))];
     let p = crate::merged_params(id, params);
     let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
     let mut solids = vec![];
@@ -310,6 +310,7 @@ fn wrong_on_top(faces: &[(Facet, bool)]) -> Vec<Point> {
         polygons.iter().flat_map(|f| f.contours.iter().flatten()).fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |r, p| r.union_pt(*p));
     let mut wrong = vec![];
     let mut y = extent.y0.floor() + 0.5;
+    #[allow(clippy::while_float, reason = "1 pt steps across the small solids of these tests")]
     while y < extent.y1 {
         let mut x = extent.x0.floor() + 0.5;
         while x < extent.x1 {
@@ -345,6 +346,7 @@ fn misdrawn(faces: &[(Facet, usize, bool)]) -> Vec<Point> {
         faces.iter().flat_map(|(f, ..)| f.contours.iter().flatten()).fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |r, p| r.union_pt(*p));
     let mut wrong = vec![];
     let mut y = extent.y0.floor() + 0.5;
+    #[allow(clippy::while_float, reason = "1 pt steps across the small solids of these tests")]
     while y < extent.y1 {
         let mut x = extent.x0.floor() + 0.5;
         while x < extent.x1 {
@@ -1521,7 +1523,7 @@ fn a_stroke_past_the_limits_is_left_out() {
 /// Each solid [`built_solids`] gives for effect `id` on `n` within `limit` faces together, as its
 /// face count (`None` for a stroke left out) or the error, every result the iterator gives.
 fn solid_faces(id: &str, n: &Node, limit: usize) -> Vec<Result<Option<usize>, String>> {
-    let shapes = [Profile { path: profile(n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(n), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(profile(n).unwrap().0, FillRule::NonZero, solid_paints(n))];
     let p = crate::merged_params(id, &json!({}));
     let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
     built_solids(id, &p, &parts, bounds, limit).map(|r| r.map(|f| f.map(|f| f.len()))).collect()
@@ -1651,10 +1653,10 @@ fn polygon_node(id: u64, corners: usize) -> Node {
 /// Sets the faces the solids of one object keep together ([`OBJECT_FACE_LIMIT`]) to a lower limit
 /// on this thread, and sets [`MAX_OBJECT_FACES`] again when dropped, so that a test of the limit
 /// builds small solids.
-struct FaceLimit(usize);
+pub(super) struct FaceLimit(usize);
 
 impl FaceLimit {
-    fn set(limit: usize) -> Self {
+    pub(super) fn set(limit: usize) -> Self {
         Self(OBJECT_FACE_LIMIT.with(|l| l.replace(limit)))
     }
 }
@@ -2270,7 +2272,7 @@ fn colored_solids_past_the_face_limit_draw_as_composites() {
     base.appearance.effects.push(fx(INFLATE, lights.clone()));
     let stroke = base.appearance.items.iter().find(|i| matches!(i, AppearanceItem::Stroke(_))).cloned().unwrap();
     // The facets each solid draws under these lights. Strokes alike each build the same solid.
-    let shapes = [Profile { path: profile(&base).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&base), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(profile(&base).unwrap().0, FillRule::NonZero, solid_paints(&base))];
     let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
     let counts: Vec<usize> = built_solids(INFLATE, &crate::merged_params(INFLATE, &lights), &parts, bounds, MAX_OBJECT_FACES)
         .map(|f| f.unwrap().map_or(0, |f| f.len()))

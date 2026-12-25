@@ -193,6 +193,8 @@ pub struct Archive<'a> {
     entries: Vec<Entry>,
     /// The number in `entries` of the first file of each name, in ASCII lowercase.
     names: HashMap<String, usize>,
+    /// The bytes of the central directory's file records, when the directory ends at its end record.
+    directory: Option<usize>,
 }
 
 impl<'a> Archive<'a> {
@@ -242,7 +244,21 @@ impl<'a> Archive<'a> {
         for (i, e) in entries.iter().enumerate() {
             names.entry(e.name.to_ascii_lowercase()).or_insert(i);
         }
-        Ok(Self { zip, entries, names })
+        let start = start as usize;
+        let joined = u32_at(end + 12).and_then(|size| start.checked_add(size as usize)) == Some(end);
+        Ok(Self { zip, entries, names, directory: joined.then_some(at - start) })
+    }
+
+    /// The bytes of the records that list the archive's files: what listing the archive again
+    /// goes through. `None` when the archive says that its list of files doesn't end where its end
+    /// record starts: another reader may then find another list.
+    pub fn directory_size(&self) -> Option<usize> {
+        self.directory
+    }
+
+    /// The bytes by which the archive's files are larger packed than unpacked, added up.
+    pub fn padding(&self) -> u64 {
+        self.entries.iter().map(|e| e.packed.saturating_sub(e.size) as u64).sum()
     }
 
     /// The file `name`, matched in any ASCII case.
@@ -258,6 +274,11 @@ impl<'a> Archive<'a> {
     /// The size the file `name` (in any ASCII case) unpacks to, as the archive gives it.
     pub fn size(&self, name: &str) -> Option<usize> {
         self.entry(name).map(|e| e.size)
+    }
+
+    /// The size the first file named exactly `name` unpacks to, as the archive gives it.
+    pub fn exact_size(&self, name: &str) -> Option<usize> {
+        self.entries.iter().find(|e| e.name == name).map(|e| e.size)
     }
 
     /// The most bytes that reading the file `name` (in any ASCII case) goes through, packed or
@@ -379,5 +400,31 @@ mod limit_tests {
         }
         assert_eq!(archive.size("A/Ü.XML"), Some(5));
         assert!(!archive.contains("a/ü.xml"));
+    }
+
+    /// The directory's size is the one the archive's end record gives, 10 bytes from its end.
+    #[test]
+    fn the_directory_size_is_the_one_the_archive_records() {
+        for files in [&[("a.txt", "first")][..], &[("a.txt", "first"), ("a longer name.txt", "")], &[]] {
+            let zip = store(files).unwrap();
+            let recorded = zip.last_chunk::<10>().and_then(|end| end.first_chunk::<4>()).copied().map(u32::from_le_bytes);
+            assert_eq!(Archive::open(&zip, 8).unwrap().directory_size(), Some(recorded.unwrap() as usize));
+        }
+        // A byte between the list and the end record.
+        let mut zip = store(&[("a.txt", "first")]).unwrap();
+        zip.insert(zip.len() - 22, 0);
+        assert_eq!(Archive::open(&zip, 8).unwrap().directory_size(), None);
+    }
+
+    /// Only what a file is larger packed than unpacked counts, for each file.
+    #[test]
+    fn the_padding_is_what_files_are_larger_packed() {
+        assert_eq!(Archive::open(&store(&[("a", "first"), ("b", "second")]).unwrap(), 8).unwrap().padding(), 0);
+        let mut zip = deflate(&[("a", &[0; 100][..]), ("b", b"second")], FIXED_TIME, || false).unwrap();
+        assert_eq!(Archive::open(&zip, 8).unwrap().padding(), 0, "a file that packs smaller takes nothing off");
+        // The size of the last file, 24 bytes into its record: a 46-byte header and a 1-byte name.
+        let at = zip.len() - 22 - 47 + 24;
+        zip[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(Archive::open(&zip, 8).unwrap().padding(), 4);
     }
 }

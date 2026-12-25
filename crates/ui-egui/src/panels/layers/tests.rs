@@ -529,6 +529,23 @@ fn cancelling_a_sweep_restores_mixed_flags_and_the_next_click_only_edits_its_row
     assert_eq!(undo_len(&app), before + 1);
 }
 
+/// The lock key pressed while a drag down the eye column runs changes no lock and leaves the drag's rows to its release.
+#[test]
+fn a_key_toggle_during_a_sweep_leaves_the_sweep_its_rows() {
+    let (mut app, layer, [a, b]) = two_rects();
+    let rows = [layer, a, b, a];
+    let before = undo_len(&app);
+    let id = GestureId::new(1);
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a], EditEvent::begin(id, Mixed::Same(true), "Sweep".into(), None));
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a, b], EditEvent::update(id, false));
+    toggle_rows(&mut app, LayerColumn::Lock, &[layer], EditEvent::set(Mixed::Same(false), true, "Lock".into(), None));
+    assert_eq!(own_toggle_state(&app, rows, LayerColumn::Lock), [false; 4]);
+    assert_eq!(undo_len(&app), before, "the drag is still on");
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a], EditEvent::commit(id, Mixed::Same(true), false));
+    assert_eq!(own_toggle_state(&app, rows, LayerColumn::Visibility), [true, false, false, false]);
+    assert_eq!(undo_len(&app), before + 1);
+}
+
 #[test]
 fn a_sweep_release_does_not_apply_to_the_next_document() {
     let (mut app, layer, [a, _]) = two_rects();
@@ -895,7 +912,7 @@ fn footer_disables_unavailable_actions_and_enables_valid_targets() {
 }
 
 /// Names object `id` `name`, so its target circle is "Target {name}".
-fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
+pub(super) fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
 }
 

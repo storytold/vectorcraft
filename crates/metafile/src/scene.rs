@@ -48,7 +48,6 @@ const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all 
 const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
 const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
 const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
-const COLORED_IMAGES: &str = "images colored with a fill are written in their own colors";
 const OVERLAPPING_IMAGES: &str = "the opacity of overlapping images or gradients in one object is applied to each of them";
 const KNOCKOUT: &str = "knockout groups, and distorted images with clear pixels, are written without their knockout";
 const NESTED: &str = "symbols nested more than 8 deep are left out, and brush strokes that deep are written plain";
@@ -63,7 +62,7 @@ const INSIDE_TOL: f64 = 1e-6;
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 /// The warnings about how images are written, which don't apply where images are left out.
-pub(crate) const IMAGE_NOTES: [&str; 2] = [DISTORTED_IMAGES, COLORED_IMAGES];
+pub(crate) const IMAGE_NOTES: [&str; 1] = [DISTORTED_IMAGES];
 
 /// Whether a picture written with `warning` shows the art as it looks: type written as outlines and
 /// patterns written as their tiles are drawn the same. Any other warning counts as a difference that
@@ -211,8 +210,9 @@ pub(crate) struct Scene<'a> {
     outline_pen: bool,
     ops: Vec<Op>,
     warnings: Vec<String>,
-    /// Decoded images by key (`None`: can't be decoded, left out).
-    images: HashMap<String, Option<Arc<Image>>>,
+    /// Decoded images by key and the color they are written in ([`ImageColor::key`]), if a fill
+    /// gives them one (`None`: can't be decoded, left out).
+    images: HashMap<(String, Option<String>), Option<Arc<Image>>>,
     brushes: vectorcraft_brush::BrushLookup,
     /// The opacity of the containers around the current object.
     opacity: f32,
@@ -408,9 +408,9 @@ impl<'a> Scene<'a> {
                 }
                 Some(xf) => {
                     self.warn(DISTORTED_IMAGES);
-                    self.image(&ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() });
+                    self.image(n, &ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() });
                 }
-                None => self.image(&self.doc.shown_image(n, im)),
+                None => self.image(n, &self.doc.shown_image(n, im)),
             },
             NodeKind::SymbolInstance { symbol, .. } if self.nest >= MAX_NEST => {
                 if self.symbols.symbol(symbol).is_some() {
@@ -537,14 +537,6 @@ impl<'a> Scene<'a> {
         }
         if painted && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
-        }
-        // An image colorized while its pixels take the paint (`colorize`); a preview may not.
-        if painted
-            && let NodeKind::Image(im) = &n.kind
-            && n.extras().colorize.as_deref().is_some_and(|p| p.color().is_some())
-            && self.doc.image_blob(&self.doc.shown_image(n, im)).is_none_or(ImageBlob::takes_colorize)
-        {
-            self.warn(COLORED_IMAGES);
         }
         // Asked until the first warning: it can take the art of brushes.
         if !self.warned(RASTER_FX) {
@@ -894,9 +886,10 @@ impl<'a> Scene<'a> {
         Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
-    /// A placed image, decoded once per image.
-    fn image(&mut self, im: &ImageObject) {
-        let Some(img) = self.decoded(im) else { return };
+    /// Image `im` of node `n`, decoded once for each color it is written in ([`ImageColor`]).
+    fn image(&mut self, n: &Node, im: &ImageObject) {
+        let color = ImageColor::of(self.doc, n, im);
+        let Some(img) = self.decoded(im, color) else { return };
         let (dw, dh) = (f64::from(img.width), f64::from(img.height));
         let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)) / dw, f64::from(im.height.max(1)) / dh);
         let (img, xf) = match self.crop.flatten() {
@@ -910,12 +903,12 @@ impl<'a> Scene<'a> {
         self.paint(Op::Image { image: img, xf, opacity: self.opacity.clamp(0.0, 1.0) });
     }
 
-    /// Image `im`'s pixels in sRGB, converted from the profile it embeds, as a metafile carries none
-    /// (scaled down to what a metafile stores). `None` with a warning when it has none or can't be
-    /// decoded.
-    fn decoded(&mut self, im: &ImageObject) -> Option<Arc<Image>> {
-        let key = im.key.as_str();
-        if let Some(i) = self.images.get(key).cloned() {
+    /// Image `im`'s pixels in `color`, or in their own colors without one, in sRGB, converted from
+    /// the profile it embeds, as a metafile carries none (scaled down to what a metafile stores).
+    /// `None` with a warning when it has none or can't be decoded.
+    fn decoded(&mut self, im: &ImageObject, color: Option<ImageColor>) -> Option<Arc<Image>> {
+        let key = (im.key.clone(), color.map(ImageColor::key));
+        if let Some(i) = self.images.get(&key).cloned() {
             // Warnings can be cut back after an image was decoded (a pattern's tiles written
             // again), so a cached failure reports itself again.
             if i.is_none() {
@@ -925,16 +918,88 @@ impl<'a> Scene<'a> {
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
-            .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
-            .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i)))
+            .and_then(|b| match color {
+                Some(color) => color.pixels(b),
+                None => {
+                    let i = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok()?;
+                    image::RgbaImage::from_raw(i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i))
+                }
+            })
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)
             .map(Arc::new);
         if img.is_none() {
             self.warn(UNDECODED);
         }
-        self.images.insert(key.to_string(), img.clone());
+        self.images.insert(key, img.clone());
         img
+    }
+}
+
+/// The color a fill gives an image ([`vectorcraft_doc::NodeExtras::colorize`]).
+#[derive(Clone, Copy, Debug)]
+struct ImageColor {
+    color: Color,
+    /// The image's white pixels are paper white instead of clear ([`Node::colorize_opaque`]), also
+    /// where the canvas draws them clear ([`Node::colorize_clear_on_screen`]), as in every export.
+    opaque: bool,
+}
+
+impl ImageColor {
+    /// The color image node `n` of `doc` is drawn in, `im` being the image it shows; `None` when
+    /// it shows its own colors, as a preview that doesn't take the paint does
+    /// ([`ImageBlob::takes_colorize`]).
+    fn of(doc: &Document, n: &Node, im: &ImageObject) -> Option<Self> {
+        let color = n.extras().colorize.as_deref()?.color()?;
+        doc.image_blob(im).is_none_or(ImageBlob::takes_colorize).then(|| Self { color, opaque: n.colorize_opaque() })
+    }
+
+    /// A key that tells apart the colors that give an image different pixels.
+    fn key(self) -> String {
+        format!("{self:?}")
+    }
+
+    /// The pixels of `blob` in this color, as a raster export draws them: each as opaque as it is
+    /// dark, or with [`Self::opaque`] in the tint its darkness gives, with its own alpha. The
+    /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
+    /// embeds. `None` when the image can't be decoded.
+    fn pixels(self, blob: &ImageBlob) -> Option<image::RgbaImage> {
+        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, rgba16_in_srgb, source_profile};
+        // Not turned upright, as the canvas reads the pixels.
+        let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
+        let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).ok()?;
+        let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
+        // Pixels that can't be converted stay as they are, as on the canvas.
+        let mut rgba = match source_profile(img.icc.as_deref(), !gray) {
+            // 16-bit samples are converted before they lose their low byte, which keeps the steps of
+            // dark tones that a profile spreads apart.
+            Some(profile) if img.sample_type() == craft_image_codecs::SampleType::U16 => {
+                let mut deep = img.to_rgba16();
+                let _converted = rgba16_in_srgb(deep.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+                deep.into_iter().map(|v| (v >> 8) as u8).collect()
+            }
+            Some(profile) => {
+                let mut rgba = img.to_rgba8();
+                let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+                rgba
+            }
+            None => img.to_rgba8(),
+        };
+        let pixels = rgba.as_chunks_mut::<4>().0;
+        let full = rgb_of(&self.color);
+        // The color is tinted in its own model, then converted, once for each darkness.
+        let tints: Option<[[u8; 3]; 256]> = self.opaque.then(|| std::array::from_fn(|dark| rgb_of(&self.color.tinted(dark as f32 / 255.0))));
+        for p in pixels {
+            let [r, g, b, a] = *p;
+            let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+            let dark = (255.0 - luma).clamp(0.0, 255.0);
+            let ([r, g, b], a) = match &tints {
+                Some(tints) => (tints.get(dark.round() as usize).copied().unwrap_or(full), a),
+                None => (full, (dark * f32::from(a) / 255.0).round() as u8),
+            };
+            *p = [r, g, b, a];
+        }
+        image::RgbaImage::from_raw(w, h, rgba)
     }
 }
 
