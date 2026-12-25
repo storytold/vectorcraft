@@ -178,9 +178,9 @@ pub(super) fn named_fonts_draw(t: &TextObject, lay: &TextLayout) -> bool {
     drawn.all(|g| faces.get(g.run).copied().flatten() == Some(g.font_id))
 }
 
-/// Whether the feature settings written for `t`, which are those of each run's own font, are also the
-/// ones that every other font drawing characters of the run in `lay` needs, where the file holds that
-/// font whole. A subset has no features.
+/// Whether the settings written for `t`, which are those of each run's own font, are also the ones that
+/// every other font drawing characters of the run in `lay` needs, where the file holds that font whole.
+/// A subset has no features and no axes.
 pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> bool {
     let db = FontDb::global();
     let carried = super::carried_faces(db, t);
@@ -199,7 +199,7 @@ pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> boo
         }
         let Some(drawn) = db.face_by_id(g.font_id) else { return true };
         let whole = drawn.embedding() == Embedding::Whole && drawn.variations().is_empty();
-        !whole || settings_suit(st, own.as_deref(), &drawn)
+        !whole || settings_suit(st, own.as_ref(), &drawn)
     })
 }
 
