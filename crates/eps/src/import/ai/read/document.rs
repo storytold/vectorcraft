@@ -2031,7 +2031,22 @@ impl<'a> Reader<'a> {
         let (bindings, bindings_skipped) = (variables.bindings, variables.bindings_skipped);
         // Symbols that hold instances of themselves can't be drawn: those instances go before the
         // layers are compared with the page.
+        let mut frames_of_left_keys = vec![];
         if !doc.symbols.is_empty() {
+            // Merging objects would leave the own art of a blend that waits for its type, hidden, among
+            // the art round it: that art leaves first, and the blends keep their drawn steps.
+            if !self.typed_blends.is_empty() && doc.layers_too_deep() {
+                let waiting = super::super::blend::TypedBlends { blends: std::mem::take(&mut self.typed_blends), budget: 0 };
+                let slots = waiting.slots();
+                doc.walk(|n| {
+                    let name = n.name.as_deref().filter(|_| slots.contains(&n.id));
+                    frames_of_left_keys.extend(slot_of(name).flatten().map(|story| (story, slot_frame(name))));
+                });
+                let drawn = super::super::blend::DRAWN;
+                if waiting.settle(&mut doc, Some) > 0 && !warnings.iter().any(|w| w == drawn) {
+                    warnings.push(drawn.to_string());
+                }
+            }
             doc.limit_depth_noting(&mut warnings);
         }
         warnings.extend(self.names.notes());
@@ -2081,6 +2096,7 @@ impl<'a> Reader<'a> {
                 type_clips: self.type_clips,
             },
             typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget },
+            frames_of_left_keys,
             styles_read,
             text_paints,
             page_widths: Default::default(),

@@ -283,7 +283,7 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     collect_slots(&structure.doc.layers, true, &mut infos);
     let of_keys = structure.typed_blends.slots();
     infos.iter_mut().for_each(|i| i.key = of_keys.contains(&i.id));
-    let broken = stories_broken_by_keys(&infos);
+    let broken = stories_broken_by_keys(&infos, &structure.frames_of_left_keys);
     infos.retain(|i| !i.key);
     if !infos.iter().any(|i| i.shown) || infos.iter().any(|i| i.look.is_some()) {
         return false;
@@ -528,6 +528,7 @@ pub(super) fn build_weighing(
         bindings_skipped,
         warped_type,
         mut typed_blends,
+        frames_of_left_keys,
         mixed_inks,
         mut warnings,
     } = *structure;
@@ -664,7 +665,7 @@ pub(super) fn build_weighing(
     collect_slots(&doc.layers, true, &mut infos);
     let of_keys = typed_blends.slots();
     infos.iter_mut().for_each(|i| i.key = of_keys.contains(&i.id));
-    let broken = stories_broken_by_keys(&infos);
+    let broken = stories_broken_by_keys(&infos, &frames_of_left_keys);
     blends_sharing_no_story(&mut typed_blends, &mut doc, &mut infos, &mut warnings);
     super::slots::limit_look_slots(&mut doc.layers, &mut infos, shown.len(), outlined);
     place_frames(&mut infos, &slot_frames, text.frames(data), to_doc);
@@ -943,11 +944,12 @@ fn settle_typed_blends(blends: ai::TypedBlends, doc: &mut Document, filled: &std
 
 /// The stories that flow from a frame that only a blend's key object holds into a later frame outside
 /// the keys: once the key objects are gone, the frames left no longer show what they do in the file.
-fn stories_broken_by_keys(infos: &[SlotInfo]) -> BTreeSet<u32> {
+/// `left` has the frames of the key objects that are gone already ([`Structure::frames_of_left_keys`]).
+fn stories_broken_by_keys(infos: &[SlotInfo], left: &[(u32, usize)]) -> BTreeSet<u32> {
     let frames = |key: bool| infos.iter().filter(move |i| i.key == key).filter_map(|i| Some((i.story?, i.frame)));
     let others: BTreeSet<(u32, usize)> = frames(false).collect();
     let breaks = |at: &(u32, usize)| !others.contains(at) && others.range(*at..=(at.0, usize::MAX)).next().is_some();
-    frames(true).filter(breaks).map(|(story, _)| story).collect()
+    frames(true).chain(left.iter().copied()).filter(breaks).map(|(story, _)| story).collect()
 }
 
 /// Take the story out of each of `infos` that is a later frame of one of the stories `broken`
@@ -1008,7 +1010,7 @@ fn slots_within_limits(
 }
 
 /// The blends of type of `doc` that still wait once it is about to be brought within the depth limit:
-/// all of them, or none when it is too deep. Merging objects would leave a blend's own art, hidden,
+/// all of them, or none when its layers are too deep. Merging objects would leave a blend's own art, hidden,
 /// among the art round it, so that art leaves first and the blends keep their drawn steps.
 fn blends_left_waiting(
     blends: ai::TypedBlends,
@@ -1016,7 +1018,7 @@ fn blends_left_waiting(
     filled: &std::collections::HashMap<NodeId, Filled>,
     notes: &mut Vec<String>,
 ) -> ai::TypedBlends {
-    if blends.is_empty() || !doc.too_deep(None) {
+    if blends.is_empty() || !doc.layers_too_deep() {
         return blends;
     }
     settle_typed_blends(blends.left_as_drawn(), doc, filled, notes);
@@ -5251,6 +5253,19 @@ mod candidate_tests {
             assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
             let built = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None);
             assert!(built.is_err(), "opened without the page, typed steps {typed}");
+            // In a file with a symbol, where the key objects are too deep to stay, they leave as the
+            // layers are read.
+            let symbol = crate::import::tests_native::symbol_def("Dot", "0 0 1 0 k\n0 0 m\n4 0 L\n4 4 L\nf\n", 5);
+            let groups = vectorcraft_doc::MAX_DEPTH - 2;
+            let deep = crate::import::tests_native::story_from_a_blends_key(typed)
+                .replacen("%AI5_BeginLayer", &format!("%AI5_Begin_NonPrinting\n{symbol}%AI5_End_NonPrinting--\n%AI5_BeginLayer"), 1)
+                .replacen("(Art) Ln\n", &format!("(Art) Ln\n{}", "u\n".repeat(groups)), 1)
+                .replacen("\nLB\n", &format!("\n{}LB\n", "U\n".repeat(groups)), 1)
+                .into_bytes();
+            let structure = ai::read_over_page(&deep, false, ai::NameEncoding::default()).unwrap();
+            assert_eq!(structure.doc.symbols.len(), 1);
+            assert_eq!((structure.typed_blends.is_empty(), &structure.frames_of_left_keys[..]), (true, &[(0, 0), (1, 0)][..]));
+            assert!(!type_all_made(&structure, &deep, &mut ReadText::default()), "typed steps {typed}");
         }
     }
 
@@ -5268,13 +5283,17 @@ mod candidate_tests {
             group: None,
             key,
         };
-        let broken = |infos: &[SlotInfo]| stories_broken_by_keys(infos).into_iter().collect::<Vec<_>>();
+        let broken = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[]).into_iter().collect::<Vec<_>>();
         assert_eq!(broken(&[slot(1, 0, true), slot(1, 1, false)]), [1]);
         assert_eq!(broken(&[slot(1, 2, true), slot(1, 0, false), slot(1, 1, false), slot(1, 3, false)]), [1]);
         // The last frame, a frame another object has too, and a story only keys have.
         assert!(broken(&[slot(1, 0, false), slot(1, 1, true)]).is_empty());
         assert!(broken(&[slot(1, 0, true), slot(1, 0, false), slot(1, 1, false)]).is_empty());
         assert!(broken(&[slot(1, 0, true), slot(1, 1, true), slot(2, 1, false)]).is_empty());
+        // The key objects that are gone already count as those that wait.
+        let left = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[(1, 0)]).into_iter().collect::<Vec<_>>();
+        assert_eq!(left(&[slot(1, 1, false), slot(2, 1, false)]), [1]);
+        assert!(left(&[slot(1, 0, false), slot(1, 1, false)]).is_empty());
         let infos = [slot(1, 0, false), slot(1, 1, false), slot(2, 1, false), slot(3, 1, false)];
         let mut stories = ["One", "One", " \r", "Two"].map(Story::of_characters).map(Arc::new).map(Some);
         leave_later_frames(&infos, &[1, 2].into(), &mut stories);

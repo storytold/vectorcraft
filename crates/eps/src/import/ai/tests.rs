@@ -14643,6 +14643,32 @@ fn a_blend_with_type_that_a_look_draws_in_its_keys_keeps_its_steps() {
     }
 }
 
+/// Where the document has symbols, its objects are brought within the depth limit as the layers are read.
+/// A blend of type that would merge into the group round it then keeps its drawn steps, and its key objects
+/// don't stay hidden in the document. A symbol that holds an instance of itself has the blend wait.
+#[test]
+fn a_waiting_blend_merged_at_the_depth_limit_leaves_no_key_objects() {
+    let body = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']))
+        .replacen(&square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), &commented(&slot_object(0)), 1)
+        .replacen(&square(100.0, 40.0, 20.0, [0.0, 0.0, 1.0], true), &commented(&slot_object(1)), 1);
+    assert_eq!(body.matches("/StoryIndex").count(), 2, "{body}");
+    let in_itself = dot() + &instance("Dot", [1.0, 0.0, 0.0, 1.0, 5.0, 5.0]);
+    for (groups, art, waits) in [(1, dot(), true), (1, in_itself, true), (vectorcraft_doc::MAX_DEPTH - 2, dot(), false)] {
+        let deep = format!("{}{body}{}", "u\n".repeat(groups), "U\n".repeat(groups));
+        let r = read_ok(&format!("{}{}", symbols(&symbol("Dot", &art, 5)), layer(&deep)));
+        assert_eq!(r.doc.symbols.len(), 1, "{groups} groups");
+        assert_eq!(r.warnings.contains(&vectorcraft_doc::depth::symbols_note()), art != dot(), "{:?}", r.warnings);
+        assert_eq!(r.typed_blends.is_empty(), !waits, "{groups} groups");
+        assert_eq!(r.warnings.iter().any(|w| w == super::blend::DRAWN), !waits, "{groups} groups: {:?}", r.warnings);
+        let (mut hidden, mut steps) = (0, 0);
+        r.doc.walk(|n| {
+            hidden += usize::from(!n.visible);
+            steps += usize::from(n.visible && matches!(n.kind, NodeKind::Path { .. }));
+        });
+        assert_eq!((hidden > 0, steps), (waits, 5), "{groups} groups: {:#?}", r.doc.layers);
+    }
+}
+
 /// A blend in an opacity mask's art is written on `%_` lines, its record's hex digits on `%_%`
 /// lines: it comes in live there too.
 #[test]
