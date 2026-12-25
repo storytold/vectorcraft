@@ -2021,8 +2021,9 @@ pub(crate) fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, boo
 /// Whether `shown`, a paint on graph art, is the paint `kept` that its graph keeps for it, gradients without their
 /// placement, which follows the art's box. Document Color Mode and Convert to Grayscale convert the default black and grays
 /// that the art shows like any color, and those a graph keeps in black ink not at all or to the other color mode's: the
-/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]).
-/// Beside a kept solid black ink, another black counts only when it is what the color settings of `doc` make of RGB black.
+/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and
+/// so does the gray that Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black
+/// counts only when it is what the color settings of `doc` make of RGB black.
 fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
     if crate::cmd::gradient::unplaced(kept) == crate::cmd::gradient::unplaced(shown) {
         return true;
@@ -2039,8 +2040,19 @@ fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
         let cms = crate::cmd::colormgmt::doc_cms(doc);
         return Intent::ALL.into_iter().any(|intent| near_cmyk(&cms.convert(&default, Model::Cmyk, intent), ink));
     }
+    // The gray that the ink shows as can be lighter than the gray of the RGB default.
+    if let (Paint::Solid { color: kept, .. }, Paint::Solid { color: Color::Gray { k }, swatch: None, .. }) = (kept, shown)
+        && is_gray_of(kept, *k)
+    {
+        return true;
+    }
     let default = Paint::solid(default);
     default == *shown || is_converted(&default, shown)
+}
+
+/// Is `k` the ink that Convert to Grayscale gives `color`?
+fn is_gray_of(color: &Color, k: f32) -> bool {
+    matches!(color.in_model(vectorcraft_color::cms::Model::Gray), Color::Gray { k: converted } if (k - converted).abs() < 0.005)
 }
 
 /// The RGB black or gray that a graph draws by default in place of `ink`, one of its default black inks.
@@ -2069,7 +2081,7 @@ fn is_converted(kept: &Paint, shown: &Paint) -> bool {
         return false;
     };
     if let Color::Gray { k } = shown {
-        return matches!(kept.in_model(Model::Gray), Color::Gray { k: converted } if (k - converted).abs() < 0.005);
+        return is_gray_of(kept, *k);
     }
     if *kept == Color::BLACK && vectorcraft_doc::overprint::is_black_ink(shown, MIN_K, true) {
         return true;
