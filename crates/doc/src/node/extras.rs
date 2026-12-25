@@ -56,6 +56,17 @@ pub enum BentType {
     Frame,
 }
 
+/// What a shape in evaluated art is from ([`NodeExtras::shape_source`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeSource {
+    /// The object it is an outline of: a number of its own for each type object, and for each path
+    /// without a fill whose strokes become shapes.
+    pub object: Option<u32>,
+    /// It draws only strokes: a stroke outlined as a filled path, or a shape apart from the object's
+    /// fills that its strokes paint.
+    pub stroke: bool,
+}
+
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,6 +141,9 @@ pub struct NodeExtras {
     /// effects still use the stroke row after an Envelope maps this path. Documents do not save
     /// this flag.
     pub outlined_text_stroke: bool,
+    /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
+    /// its members. Copies keep it. Documents do not save it.
+    pub shape_source: Option<ShapeSource>,
     /// The fills of clipping type that an envelope takes apart: the strokes of its characters only
     /// give an Outline Stroke effect their settings, and its glyph outlines get them as hidden
     /// strokes. Documents do not save this flag.
@@ -275,13 +289,17 @@ pub struct NodeExtras {
     /// save it.
     pub repeater_copies: bool,
     /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
-    /// path with a pattern fill as its tiles. The object's Pathfinder effects combine the faces built
-    /// from the pieces, and leave the pieces apart when none can be built. Documents do not save it.
+    /// path with a pattern fill as its tiles, a live object as its art. The object's Pathfinder effects
+    /// combine the faces built from the pieces, and leave the pieces apart when none can be built.
+    /// Documents do not save it.
     pub object_pieces: bool,
     /// The object is the outlines of type that an envelope bends, or one of them. A 3D effect builds
     /// the faces of the group as those of one object, as it does for the type outside an envelope.
     /// Documents do not save it.
     pub bent_type: Option<BentType>,
+    /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
+    /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
+    pub pattern_tiles: bool,
     /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
     /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
     /// keeps such groups in the document, so files save it.
@@ -326,6 +344,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     inline_art: false,
     converted_type: false,
     outlined_text_stroke: false,
+    shape_source: None,
     hidden_text_strokes: false,
     pixelated: false,
     shaper: None,
@@ -372,6 +391,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     repeater_copies: false,
     object_pieces: false,
     bent_type: None,
+    pattern_tiles: false,
     instance_art: false,
     placed_around: None,
     slicing_box: None,

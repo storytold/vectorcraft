@@ -1790,11 +1790,10 @@ fn zigzag_spaces_ridges_evenly_along_a_straight_line() {
 }
 
 /// #2343: Smooth points make a continuous wave, not a zigzag with rounded tips. Every peak and
-/// valley is a smooth point whose handles run parallel to the line, and the curve between them
-/// follows a cosine, even where the ridges are much taller than they are apart.
+/// valley is a smooth point whose handles run parallel to the line and reach halfway to the next
+/// ridge, even where the ridges are much taller than they are apart.
 #[test]
 fn zigzag_smooth_is_a_wave() {
-    use craft_geom::kurbo::ParamCurve;
     let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false));
     for size in [3.0, 30.0] {
         let out = run("distort.zigZag", json!({"ridges": 9, "points": "smooth", "size": size}), &line);
@@ -1803,13 +1802,140 @@ fn zigzag_smooth_is_a_wave() {
         for a in &sp.anchors {
             assert!(close(a.h_in.y, a.p.y, 1e-9) && close(a.h_out.y, a.p.y, 1e-9), "size {size}: handles not level at {a:?}");
         }
-        for i in 0..sp.segment_count() {
-            let c = sp.segment(i);
-            for k in 0..=20 {
-                let q = c.eval(k as f64 / 20.0);
-                let want = -size * (std::f64::consts::PI * q.x / 10.0).cos();
-                assert!((q.y - want).abs() < 0.03 * size, "size {size}: {q:?} off the wave ({want})");
+        for (i, a) in sp.anchors.iter().enumerate() {
+            let (x, up) = (10.0 * i as f64, if i.is_multiple_of(2) { -size } else { size });
+            assert!(close(a.p.x, x, 1e-3) && close(a.p.y, up, 1e-9), "size {size}: ridge {i} at {:?}", a.p);
+            let before = if i == 0 { x } else { x - 5.0 };
+            let after = if i == 10 { x } else { x + 5.0 };
+            assert!(close(a.h_in.x, before, 1e-3) && close(a.h_out.x, after, 1e-3), "size {size}: handles of ridge {i}: {a:?}");
+        }
+    }
+}
+
+/// The ridge on a corner between straight sides stands square to the line between the points one step
+/// before and after it: on a 100 by 50 pt rectangle it leans toward the short side.
+#[test]
+fn zigzag_on_a_corner_stands_square_to_the_steps_beside_it() {
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+    for points in ["corner", "smooth"] {
+        // With 5 points a side, the corners' ridges point outward and inward in turn.
+        let out = run("distort.zigZag", json!({"ridges": 4, "points": points, "size": 2}), &rect);
+        let sp = &out.subpaths[0];
+        assert_eq!(sp.anchors.len(), 20, "{points}");
+        let unit = 1.0 / 5f64.sqrt();
+        let mut before = 0.0;
+        for (side, corner) in rect.subpaths[0].anchors.iter().enumerate() {
+            let a = &sp.anchors[side * 5];
+            let out_x = if corner.p.x > 50.0 { 1.0 } else { -1.0 };
+            let out_y = if corner.p.y > 25.0 { 1.0 } else { -1.0 };
+            let off = a.p - corner.p;
+            // The steps are 20 pt along the long sides and 10 pt along the short ones.
+            assert!(close(off.x.abs(), 2.0 * unit, 1e-3) && close(off.y.abs(), 4.0 * unit, 1e-3), "{points}: corner {side} moved by {off:?}");
+            assert!(off.x * out_x * off.y * out_y > 0.0, "{points}: corner {side} moves straight out or in: {off:?}");
+            let outward = off.x * out_x + off.y * out_y;
+            assert!(side == 0 || outward * before < 0.0, "{points}: corner {side} moves the same way as the one before: {off:?}");
+            before = outward;
+            if points == "smooth" {
+                // Its handles run along that line, half a step long each.
+                let (h_in, h_out) = ((a.h_in - a.p).hypot(), (a.h_out - a.p).hypot());
+                let (short, long) = (h_in.min(h_out), h_in.max(h_out));
+                assert!(close(short, 5.0, 1e-3) && close(long, 10.0, 1e-3), "corner {side}: handles of {h_in} and {h_out}");
+                assert!((a.h_out - a.p).dot(off).abs() < 1e-3 && (a.h_in - a.p).dot(off).abs() < 1e-3, "corner {side}: {a:?}");
             }
+        }
+    }
+}
+
+/// The ridge on a smooth point stands square to the path, not to the line between the points beside
+/// it, where a straight side runs into a curve. A size of 0 then leaves the path as it is.
+#[test]
+fn zigzag_on_a_smooth_point_stands_square_to_the_path() {
+    use craft_geom::Anchor;
+    use craft_geom::kurbo::{ParamCurve, ParamCurveNearest};
+    // 40 pt along the x axis, then a quarter of a circle of 20 pt that turns down the page.
+    let (a, joint, b) = (Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(60.0, 20.0));
+    let path = PathData::single(SubPath::new(
+        vec![
+            Anchor::with_handles(a, a, a),
+            Anchor::with_handles(joint, joint, Point::new(51.046, 0.0)),
+            Anchor::with_handles(b, Point::new(60.0, 8.954), b),
+        ],
+        false,
+    ));
+    for points in ["corner", "smooth"] {
+        let out = run("distort.zigZag", json!({"ridges": 4, "points": points, "size": 6}), &path);
+        assert_eq!(out.anchor_count(), 11, "{points}");
+        let off = out.subpaths[0].anchors[5].p - joint;
+        assert!(close(off.x, 0.0, 2e-3) && close(off.y.abs(), 6.0, 1e-3), "{points}: moved by {off:?}");
+    }
+    let out = run("distort.zigZag", json!({"ridges": 4, "points": "smooth", "size": 0}), &path);
+    let sp = &out.subpaths[0];
+    assert_eq!(sp.segment_count(), 10);
+    for i in 0..sp.segment_count() {
+        let (piece, whole) = (sp.segment(i), path.subpaths[0].segment(i / 5));
+        for k in 0..=10 {
+            let q = piece.eval(k as f64 / 10.0);
+            let off = whole.nearest(q, 1e-9).distance_sq.sqrt();
+            assert!(off < 2e-3, "piece {i}: {q:?} lies {off} pt off the path");
+        }
+    }
+}
+
+/// Smooth ridges of no size leave a curve as it is: their handles are those of its pieces.
+#[test]
+fn zigzag_smooth_of_no_size_keeps_a_curve() {
+    use craft_geom::kurbo::{ParamCurve, ParamCurveNearest};
+    let oval = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 50.0));
+    let out = run("distort.zigZag", json!({"ridges": 4, "points": "smooth", "size": 0}), &oval);
+    let sp = &out.subpaths[0];
+    assert_eq!(sp.anchors.len(), 20);
+    for i in 0..sp.segment_count() {
+        let (piece, whole) = (sp.segment(i), oval.subpaths[0].segment(i / 5));
+        for k in 0..=10 {
+            let q = piece.eval(k as f64 / 10.0);
+            let off = whole.nearest(q, 1e-9).distance_sq.sqrt();
+            assert!(off < 2e-3, "piece {i}: {q:?} lies {off} pt off the oval");
+        }
+    }
+}
+
+/// A curve that starts at a retracted or a very short handle still gets smooth ridges: the first one
+/// has a handle a sixth of the step long.
+#[test]
+fn zigzag_smooth_gives_a_retracted_end_a_handle() {
+    use craft_geom::kurbo::ParamCurveArclen;
+    let (a, b) = (Point::new(0.0, 0.0), Point::new(90.0, 30.0));
+    for start in [a, Point::new(0.0, 0.001)] {
+        let curve = PathData::single(SubPath::new(
+            vec![craft_geom::Anchor::with_handles(a, a, start), craft_geom::Anchor::with_handles(b, Point::new(60.0, 60.0), b)],
+            false,
+        ));
+        let len = curve.subpaths[0].segment(0).arclen(1e-6);
+        let out = run("distort.zigZag", json!({"ridges": 2, "points": "smooth", "size": 6}), &curve);
+        let first = &out.subpaths[0].anchors[0];
+        assert!(close((first.h_out - first.p).hypot(), len / 18.0, 1e-3), "{start:?}: {first:?}");
+    }
+}
+
+/// A line whose anchors have handles along it, rounded as a file writes them, gets the same wave as
+/// one without.
+#[test]
+fn zigzag_smooth_treats_a_line_with_handles_as_a_line() {
+    let (a, b) = (Point::new(0.0, 0.0), Point::new(100.0, 37.0));
+    let line = PathData::single(SubPath::polyline(&[a, b], false));
+    let wave = |p: &PathData| run("distort.zigZag", json!({"ridges": 9, "points": "smooth", "size": 5}), p);
+    let plain = wave(&line);
+    assert_eq!(plain.anchor_count(), 11);
+    for (out, back) in [
+        (Point::new(33.3333, 12.3333), Point::new(66.6667, 24.6667)),
+        (Point::new(33.333, 12.334), Point::new(66.667, 24.666)),
+        (Point::new(33.33, 12.34), Point::new(66.67, 24.66)),
+    ] {
+        let anchors = vec![craft_geom::Anchor::with_handles(a, a, out), craft_geom::Anchor::with_handles(b, back, b)];
+        let with_handles = wave(&PathData::single(SubPath::new(anchors, false)));
+        for (p, q) in plain.subpaths[0].anchors.iter().zip(&with_handles.subpaths[0].anchors) {
+            let off = [(p.p, q.p), (p.h_in, q.h_in), (p.h_out, q.h_out)].map(|(p, q)| (p - q).hypot());
+            assert!(off.iter().all(|d| *d < 0.02), "{out:?}: {p:?} and {q:?}");
         }
     }
 }
@@ -1849,6 +1975,106 @@ fn zigzag_spaces_ridges_by_length_on_an_uneven_curve() {
     assert_eq!(along.len(), 5);
     for (k, share) in along.iter().enumerate() {
         assert!(close(*share, k as f64 / 4.0, 1e-3), "{along:?}");
+    }
+}
+
+/// Segments as long as Free Distort can make them are divided by their length too: kurbo's search
+/// for the points never ends on them.
+#[test]
+fn zigzag_and_roughen_divide_a_far_segment_by_its_length() {
+    use craft_geom::Anchor;
+    let (a, b) = (Point::ZERO, Point::new(4e17, 0.0));
+    let uneven = vec![Anchor::with_handles(a, a, Point::new(4e16, 0.0)), Anchor::with_handles(b, Point::new(8e16, 0.0), b)];
+    // Roughen makes two pieces, as each may be 2.5e17 pt long.
+    let zig_zag = json!({"ridges": 1, "points": "corner", "size": 0});
+    let roughen = json!({"size": 0, "detail": 72.0 / 2.5e17});
+    for ends in [uneven, vec![Anchor::corner(a), Anchor::corner(b)]] {
+        let path = PathData::single(SubPath::new(ends, false));
+        for (id, params) in [("distort.zigZag", &zig_zag), ("distort.roughen", &roughen)] {
+            let out = run(id, params.clone(), &path);
+            let xs: Vec<f64> = out.subpaths[0].anchors.iter().map(|q| q.p.x / 4e17).collect();
+            assert!(matches!(xs[..], [x0, x1, x2] if x0 == 0.0 && close(x1, 0.5, 1e-9) && x2 == 1.0), "{id}: {xs:?}");
+        }
+    }
+}
+
+/// Twice the length of this segment is past the largest number, and Roughen still places its
+/// second point two thirds of the way along.
+#[test]
+fn roughen_divides_a_segment_near_the_largest_length_evenly() {
+    use craft_geom::Anchor;
+    let ends = vec![Anchor::corner(Point::new(-5e307, 0.0)), Anchor::corner(Point::new(5e307, 0.0))];
+    let path = PathData::single(SubPath::new(ends, false));
+    // Three pieces, as each may be 4e307 pt long.
+    let params = json!({"size": 0, "detail": 72.0 / 4e307});
+    let out = crate::distort::roughen(&path, Rect::new(-5e307, 0.0, 5e307, 0.0), &params, 100);
+    let xs: Vec<f64> = out.subpaths[0].anchors.iter().map(|q| q.p.x / 1e308).collect();
+    let even = matches!(xs[..], [x0, x1, x2, x3] if x0 == -0.5 && close(x1, -1.0 / 6.0, 1e-9) && close(x2, 1.0 / 6.0, 1e-9) && x3 == 0.5);
+    assert!(even, "{xs:?}");
+}
+
+/// The sums and squares of these coordinates pass the largest number, though every point, normal and
+/// handle the effects make is within it. An ordinary line in the same path keeps its ridges too.
+#[test]
+fn zigzag_and_roughen_keep_real_points_on_very_far_segments() {
+    use craft_geom::Anchor;
+    let line = |a: f64, b: f64| SubPath::new(vec![Anchor::corner(Point::new(a, 0.0)), Anchor::corner(Point::new(b, 0.0))], false);
+    let finite = |out: &PathData| out.subpaths[0].anchors.iter().all(|q| q.p.is_finite() && q.h_in.is_finite() && q.h_out.is_finite());
+    // Twice 1.5e308 pt counts as the largest number, about 1.8e308, so Roughen makes fewer pieces.
+    for (far, pieces) in [(1.5e200, 5), (1.5e308, 3)] {
+        let path = PathData::new(vec![line(-far, far), line(0.0, 100.0)]);
+        let bounds = Rect::new(-far, 0.0, far, 0.0);
+        // Both effects find a length to 1e-4 pt, which is 1e-6 of the ordinary line.
+        let at = |out: &PathData, sub: usize, size: f64, xs: &[f64]| {
+            let anchors = &out.subpaths[sub].anchors;
+            anchors.len() == xs.len() && anchors.iter().zip(xs).all(|(q, x)| close(q.p.x / size, *x, (2e-4 / size).max(1e-9)))
+        };
+        let share = |j: usize| j as f64 / pieces as f64;
+        let detail = 72.0 / (far / 1.5 * 0.7);
+        for points in ["corner", "smooth"] {
+            let out = crate::distort::zig_zag(&path, bounds, &json!({"ridges": 3, "size": 10, "points": points}), 100);
+            assert!(finite(&out) && at(&out, 0, far, &[-1.0, -0.5, 0.0, 0.5, 1.0]), "{far:e} {points}: {out:?}");
+            assert!(at(&out, 1, 100.0, &[0.0, 0.25, 0.5, 0.75, 1.0]), "{far:e} {points}: {out:?}");
+            for sub in &out.subpaths {
+                let ys: Vec<f64> = sub.anchors.iter().map(|q| q.p.y).collect();
+                assert_eq!(ys, [-10.0, 10.0, -10.0, 10.0, -10.0], "{far:e} {points}");
+                let handles = sub.anchors[1].h_out != sub.anchors[1].p;
+                assert_eq!(handles, points == "smooth", "{far:e} {points}: {sub:?}");
+            }
+
+            // Moved points sit at even parameters.
+            let params = json!({"size": 10, "relative": false, "detail": detail, "points": points});
+            let moved = crate::distort::roughen(&path, bounds, &params, 100);
+            let xs: Vec<f64> = (0..=pieces).map(share).map(|t| 2.0 * (3.0 * t * t - 2.0 * t * t * t) - 1.0).collect();
+            assert!(finite(&moved) && at(&moved, 0, far, &xs), "{far:e} {points}: {moved:?}");
+            assert!(moved.subpaths[0].anchors.iter().any(|q| q.p.y != 0.0), "{far:e} {points}: {moved:?}");
+            let relative = crate::distort::roughen(&path, bounds, &json!({"size": 1, "detail": detail, "points": points}), 100);
+            assert!(finite(&relative), "{far:e} {points}: {relative:?}");
+        }
+        let split = crate::distort::roughen(&path, bounds, &json!({"size": 0, "detail": detail}), 100);
+        let xs: Vec<f64> = (0..=pieces).map(share).map(|s| 2.0 * s - 1.0).collect();
+        assert!(finite(&split) && at(&split, 0, far, &xs), "{far:e}: {split:?}");
+    }
+}
+
+/// A short line far out has a normal and its ridges are spaced along it, so smooth ridges keep their
+/// handles.
+#[test]
+fn zigzag_keeps_the_normals_and_handles_of_a_short_line_far_out() {
+    use craft_geom::{Anchor, CubicBez, Vec2};
+    for x in [2.0f64.powi(512), 1e200, 1.5e308] {
+        let (a, b) = (Point::new(x, 0.0), Point::new(x, 100.0));
+        for t in [0.0, 0.5, 1.0] {
+            let n = crate::util::normal_at(&CubicBez::new(a, a, b, b), t);
+            assert!((n - Vec2::new(1.0, 0.0)).hypot() < 1e-12, "{x:e} at {t}: {n:?}");
+        }
+        let path = PathData::single(SubPath::new(vec![Anchor::corner(a), Anchor::corner(b)], false));
+        let out = crate::distort::zig_zag(&path, Rect::new(x, 0.0, x, 100.0), &json!({"ridges": 1, "size": 10, "points": "smooth"}), 100);
+        let anchors = &out.subpaths[0].anchors;
+        let ys: Vec<f64> = anchors.iter().map(|q| q.p.y).collect();
+        assert!(matches!(ys[..], [y0, y1, y2] if y0 == 0.0 && close(y1, 50.0, 1e-3) && y2 == 100.0), "{x:e}: {ys:?}");
+        // A third of the 50 pt to the next ridge.
+        assert!(close(anchors[1].h_out.y - ys[1], 50.0 / 3.0, 1e-3), "{x:e}: {:?}", anchors[1]);
     }
 }
 

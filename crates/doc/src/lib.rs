@@ -94,6 +94,7 @@ pub mod repeater_shapes;
 pub mod repeater_sources;
 pub mod repeater_template;
 pub mod resample;
+pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;
@@ -150,7 +151,7 @@ pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
     BentType, ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind,
-    OpacityMask,
+    OpacityMask, ShapeSource,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;

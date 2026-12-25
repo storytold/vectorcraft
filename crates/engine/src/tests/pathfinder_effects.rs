@@ -279,6 +279,25 @@ fn a_result_takes_the_name_of_the_member_the_effect_leaves() {
     }
 }
 
+/// Each piece that Merge leaves has the name of a member that shows in it, not that of another member
+/// with the same fill, which lies elsewhere or is hidden behind the art in front.
+#[test]
+fn a_piece_that_merge_leaves_has_the_name_of_a_member_that_shows_in_it() {
+    // The red bars are at 0 to 20 and 60 to 80; the blue bar covers the first one or lies between.
+    for (left, right, want) in [(30.0, 50.0, vec!["back", "between", "front"]), (0.0, 50.0, vec!["between", "front"])] {
+        let mut s = session();
+        let members = [bar(&mut s, 0.0, 20.0, red()), bar(&mut s, left, right, blue()), bar(&mut s, 60.0, 80.0, red())];
+        for (id, name) in members.iter().zip(["back", "between", "front"]) {
+            edit(&mut s, *id, |n| n.name = Some(name.into()));
+        }
+        let g = group(&mut s, &members, "pathfinder.merge");
+        let pieces = operated_leaves(&s.doc().unwrap().doc, &node(&s, g)).unwrap();
+        let mut names: Vec<&str> = pieces.iter().filter_map(|p| p.name.as_deref()).collect();
+        names.sort_unstable();
+        assert_eq!(names, want, "the blue bar from {left} to {right}: {pieces:?}");
+    }
+}
+
 /// A Shaper group with `original` as the original shape it keeps, drawing `face`.
 fn shaper_group(s: &mut Session, original: NodeId, face: NodeId) -> NodeId {
     select(s, &[original, face]);
@@ -603,11 +622,10 @@ fn taking_an_object_apart_does_not_combine_its_art_by_the_objects_effect() {
     }
 }
 
-/// An envelope or a repeat draws flat with a 3D effect, which gives a Pathfinder effect no faces to
-/// combine, so the group that takes its place carries the 3D effect alone. The faces of a blend are
-/// combined, and its group carries both.
+/// The Pathfinder effect of an envelope, a blend or a repeat combines the faces that its 3D effect
+/// builds, and the group that takes its place carries both effects.
 #[test]
-fn taking_an_object_with_a_3d_effect_apart_combines_only_the_faces_of_a_blend() {
+fn taking_an_object_with_a_3d_effect_apart_keeps_its_faces_combined() {
     for (command, make, _) in TAKEN_APART {
         let mut s = session();
         let id = make(&mut s);
@@ -617,10 +635,8 @@ fn taking_an_object_with_a_3d_effect_apart_combines_only_the_faces_of_a_blend() 
         s.execute(command, &json!({})).unwrap();
         let mut listed = vec![];
         s.doc().unwrap().doc.walk(|n| listed.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
-        let blend = command.starts_with("object.blend.");
-        let kept: &[&str] = if blend { &["threeD.extrude", "pathfinder.add"] } else { &["threeD.extrude"] };
-        assert_eq!(listed, kept, "{command}");
-        assert_eq!(combining(&s), usize::from(blend), "{command}");
+        assert_eq!(listed, ["threeD.extrude", "pathfinder.add"], "{command}");
+        assert_eq!(combining(&s), 1, "{command}");
     }
 }
 

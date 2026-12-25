@@ -159,7 +159,7 @@ mod tests {
         let max = vectorcraft_doc::MAX_COORD;
         // CreatePenIndirect: a solid black pen 1,000 units wide, 1,000 to the inch.
         let wmf = wmf_rectangle_with(1000, vec![0x02FA, 0, 1000, 0, 0, 0]);
-        for (stretch, want) in [(2.0, 144.0), (20_000.0, max)] {
+        for (stretch, want) in [(2.0, 144.0), (60_000.0, max)] {
             let doc = metafile_doc(&wmf, Rect::new(0.0, 0.0, 72.0 * stretch, 72.0 * stretch)).unwrap();
             let mut widths = vec![];
             doc.walk(|n| widths.extend(n.appearance.stroke().map(|st| st.width)));
