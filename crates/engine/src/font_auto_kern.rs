@@ -40,7 +40,7 @@ const MOST_CLEARANCE: u16 = 100;
 const MAX_RECORD: usize = 4 * MAX_PAIRS;
 /// The adjustment that marks a pair in the record as deleted by a person.
 const DELETED: i16 = i16::MIN;
-/// The adjustment that marks a pair in the record as set by a person.
+/// The adjustment that marks a pair in the record as set by a person. A deleted pair can have it after an import.
 const SET_BY_HAND: i16 = i16::MIN + 1;
 
 type Pair = (char, char);
@@ -150,12 +150,17 @@ pub(crate) fn parse_record(automatic: &str) -> Result<Vec<Kern>, String> {
 pub fn record_after_import(before: &str, after: &str, automatic: &str) -> String {
     let present = |pairs: &str| parse_pairs(pairs).map(|pairs| pairs.into_iter().map(|(a, b, _)| (a, b)).collect::<BTreeSet<Pair>>());
     let (Ok(after), Ok(mut automatic)) = (present(after), parse_record(automatic)) else { return String::new() };
-    let before = present(before).ok().filter(|before| !before.is_empty() || !left_pairs(&automatic));
+    let run_left_pairs = left_pairs(&automatic);
+    let before = present(before).ok().filter(|before| !before.is_empty() || !run_left_pairs);
     let is_deleted = |pair: &Pair| before.as_ref().is_some_and(|before| !before.contains(pair));
     automatic.retain(|&(a, b, _)| after.contains(&(a, b)) || is_deleted(&(a, b)));
     if after.is_empty() {
         // The next run must not take a list that the import left empty for one that a person cleared.
         automatic.iter_mut().for_each(|(.., delta)| *delta = DELETED);
+    } else if run_left_pairs && !left_pairs(&automatic) {
+        // Only deleted pairs are left in the record. They take the other mark, so that the next run still starts over
+        // when a person clears the imported pairs. Until then they stay deleted, because the font does not have them.
+        automatic.iter_mut().for_each(|(.., delta)| *delta = SET_BY_HAND);
     }
     pairs_text(&automatic)
 }
@@ -426,6 +431,8 @@ fn kern(font: &Font, margin: u16, clearance: u16, settled: &BTreeMap<Pair, i16>,
         for left in &lefts {
             let Some(gap) = right.side.room(&left.side).filter(|gap| *gap >= LEAST) else { continue };
             for &a in &right.members {
+                // Two large groups have many pairs.
+                cancel::check()?;
                 for &b in &left.members {
                     let widths = [advance(a), advance(b)];
                     // Digits of one width line up in columns.
@@ -728,6 +735,25 @@ mod tests {
         assert_eq!(record_after_import("AV", "", "VA -32768"), "", "the pairs before cannot be read");
     }
 
+    /// VA was deleted by hand, and AV is the only pair that the run left.
+    #[test]
+    fn a_cleared_import_starts_over_when_the_record_has_only_deleted_pairs() {
+        let record = "AV -9, VA -32768";
+        let removed = |pairs, automatic: &str| Kept::read(pairs, automatic).unwrap().removed;
+        let replaced = record_after_import("AV -9", "HH 5", record);
+        assert_eq!(removed("HH 5", &replaced), [('V', 'A')], "VA stays deleted while the font has the imported pairs");
+        assert!(removed("", &replaced).is_empty(), "a person cleared the imported pairs: {replaced}");
+        // A second import keeps both, and one that empties the list is not a person who clears it.
+        let again = record_after_import("HH 5", "To -8", &replaced);
+        assert_eq!(removed("To -8", &again), [('V', 'A')]);
+        assert!(removed("", &again).is_empty(), "{again}");
+        assert_eq!(removed("", &record_after_import("HH 5", "", &replaced)), [('V', 'A')]);
+        // The list was cleared before the import, which brings VA back.
+        let back = record_after_import("", "VA 5", record);
+        assert_eq!(Kept::read("VA 5", &back).unwrap().by_hand, [('V', 'A', 5)]);
+        assert!(removed("", &back).is_empty(), "{back}");
+    }
+
     #[test]
     fn too_many_deleted_pairs_name_the_way_out() {
         let session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
@@ -799,6 +825,28 @@ mod tests {
         assert_eq!(canceled_at, reports);
         assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
         assert_eq!(saved, Value::Null);
+    }
+
+    /// The report for the last group of right sides comes after that group's own look at the token.
+    #[test]
+    fn a_run_canceled_among_the_pairs_of_a_group_stops_there() {
+        let session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
+        let settings: Settings = serde_json::from_value(json!({"family": "Proof"})).unwrap();
+        let font = Font::collect(&session.active().unwrap().doc, &settings).unwrap();
+        let pairs = || kern(&font, 50, 50, &BTreeMap::new(), MAX_PAIRS);
+        assert!(pairs().unwrap().0.iter().any(|&(a, b, _)| (a, b) == ('V', 'A')), "the last group has a pair");
+        let token = cancel::CancelToken::new();
+        let sink: cancel::ProgressSink = {
+            let token = token.clone();
+            Rc::new(move |done, total, _| {
+                if done + 1 == total {
+                    token.cancel();
+                }
+            })
+        };
+        let result = cancel::scope(&token, Some(sink), pairs);
+        assert!(token.is_cancelled(), "the last group was reported");
+        assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
     }
 
     #[test]
