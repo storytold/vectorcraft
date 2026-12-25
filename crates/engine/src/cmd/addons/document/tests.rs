@@ -527,7 +527,7 @@ fn flood_fill_action_batch_rejects_non_object_params_at_preflight() {
         for error in [s.check_params("action.batch", &batch).unwrap_err(), s.execute("action.batch", &batch).unwrap_err()] {
             let error = error.to_string();
             assert!(error.contains("action step 1 (`addon.document.floodFillArtboards`)"), "{error}");
-            assert!(error.contains("params must be an object or null"), "{error}");
+            assert!(error.contains("the params must be an object"), "{error}");
         }
         assert_eq!(*s.doc().unwrap().doc, *before.0);
         assert_eq!(s.doc().unwrap().history.undo.len(), before.1);
