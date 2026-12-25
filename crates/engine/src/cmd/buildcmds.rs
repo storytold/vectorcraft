@@ -53,7 +53,7 @@ use trace::{
 pub use trace_enlarge::{ENLARGE_FAILED, EnlargeFault, EnlargeOutcome, TraceEnlarger, trace_not_enlarged};
 
 /// Name of an Image Trace group.
-pub const TRACE_NAME: &str = "Image Trace";
+pub use vectorcraft_doc::TRACE_NAME;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![

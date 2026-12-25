@@ -59,8 +59,10 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    /// Can a stroke with this brush take its size from its width points
+    /// (`StrokeLayer::brush_uses_width_profile`)?
     pub fn takes_width_profile(&self) -> bool {
-        matches!(self, Self::Art(_) | Self::Pattern(_))
+        matches!(self, Self::Art(_) | Self::Pattern(_) | Self::Calligraphic(_))
     }
 
     pub fn label(&self) -> &'static str {
@@ -1698,6 +1700,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
             // must draw that root as a child while respecting its descendants' visibility.
             art.visible = true;
             materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
+            n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
             n.visible = false;
@@ -1992,15 +1995,7 @@ pub fn reach(n: &Node) -> f64 {
     if !items().any(paints) {
         return 0.0;
     }
-    let w = items()
-        .filter_map(|i| {
-            if let AppearanceItem::Stroke(s) = i {
-                Some(s.width * if s.brush_uses_width_profile { s.profile_max().max(1.0) } else { 1.0 })
-            } else {
-                None
-            }
-        })
-        .fold(1.0, f64::max);
+    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None }).fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 

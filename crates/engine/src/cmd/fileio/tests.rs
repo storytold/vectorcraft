@@ -959,7 +959,7 @@ fn fit_to_artwork_bounds_leaves_template_sublayers_out_of_a_layers_appearance() 
 #[test]
 fn a_legacy_page_of_the_arts_bounds_holds_the_template_sublayers_it_draws() {
     let doc = dressed_layer("distort.transform", Sublayer::Template).0;
-    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
+    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), false, |_| false).unwrap().unwrap().0;
     let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
     assert_eq!(page.artboards[0].rect, held);
     assert_ne!(held, vectorcraft_render::encode::art_bounds(&doc).unwrap(), "the effect reads the template");
@@ -1629,7 +1629,11 @@ fn take_saved_files_lists_the_saves_of_a_documents_own_file() {
     let then_copied = paths(json!([save, save_copy(&copy)]));
     let copied = paths(json!([save_copy(&copy)]));
     let over_own = paths(json!([save_copy(&alias)]));
+    let roots = crate::file_access::AutomationRoots::new(&[&d], &[&d]).unwrap();
+    crate::file_access::confine(roots.as_ref(), || s.execute("document.save", &json!({}))).unwrap();
+    let confined = s.take_saved_files();
     let _ = std::fs::remove_dir_all(&d);
+    assert!(!first[0].scope.is_confined() && confined[0].scope.is_confined(), "each lists the roots it was saved under");
     assert_eq!(first.iter().map(|f| (f.path.as_str(), f.digest)).collect::<Vec<_>>(), [(own.as_str(), digest)]);
     assert_eq!(then_copied, [own.as_str()], "a copy saved to another file leaves the document's own save listed");
     assert!(copied.is_empty(), "a copy saved to another file is not the document's own: {copied:?}");
@@ -1811,7 +1815,7 @@ fn first_pixel_at(orientation: u16) -> (bool, bool) {
 /// A little-endian EXIF block (a TIFF header and directory, as a PNG `eXIf` chunk or a WebP
 /// `EXIF` chunk holds it) with an Orientation of `orientation` and an XResolution and YResolution
 /// of `x` and `y` pixels per inch.
-fn exif_block(orientation: u16, (x, y): (u32, u32)) -> Vec<u8> {
+pub(super) fn exif_block(orientation: u16, (x, y): (u32, u32)) -> Vec<u8> {
     let entry = |tag: u16, kind: u16, value: u32| [&tag.to_le_bytes()[..], &kind.to_le_bytes(), &1u32.to_le_bytes(), &value.to_le_bytes()].concat();
     // Orientation, XResolution, YResolution, ResolutionUnit inches; the two rationals follow.
     [

@@ -6,8 +6,8 @@ use super::entry::{
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, paints, round3, same_stroke, stroke_layer,
-    touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, opacity_in_range, paints, round3, same_stroke,
+    stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
@@ -17,7 +17,7 @@ use super::{
     luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::in_reading_order;
+use crate::import_text::{in_reading_order, outlines_glyph};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_text::FileFontInfo;
 
@@ -86,8 +86,10 @@ impl<'p> Builder<'p> {
             parked: vec![],
             held: vec![],
             lost: None,
+            fill_pass: Default::default(),
             text_as,
             embedded_fonts: true,
+            strokes_in_range: true,
             actual: Default::default(),
             images: HashMap::new(),
             image_keys: HashMap::new(),
@@ -134,6 +136,7 @@ impl<'p> Builder<'p> {
             white_images: false,
             last_fill: None,
             lines: HashMap::new(),
+            pages: Default::default(),
         }
     }
 
@@ -197,6 +200,7 @@ impl<'p> Builder<'p> {
         self.parked.clear();
         self.held.clear();
         self.lost = None;
+        self.fill_pass.clear();
         self.mask = None;
         self.masked.clear();
         self.marked.clear();
@@ -675,7 +679,7 @@ impl<'p> Builder<'p> {
                 ap.items.push(AppearanceItem::Fill(f));
             }
             Some(p) => {
-                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale);
+                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale, self.strokes_in_range);
                 st.overprint = run.overprint;
                 ap.items.push(AppearanceItem::Stroke(st));
             }
@@ -694,6 +698,7 @@ impl<'p> Builder<'p> {
     pub(super) fn flush_text(&mut self) {
         self.finish_text();
         self.lost = None;
+        self.fill_pass.clear();
     }
 
     /// Finish the open line of type ([`Self::end_text`]) and the outlines it was kept as. Unlike
@@ -714,6 +719,9 @@ impl<'p> Builder<'p> {
     pub(super) fn end_text(&mut self) -> bool {
         self.settle_strokes();
         self.release_parked(usize::MAX);
+        // A path in a span, or its next glyph on another line, ends a line whose characters its
+        // glyphs may not have drawn yet: the file doesn't draw them here.
+        self.note_undrawn();
         let glyphs = std::mem::take(&mut self.text_glyphs);
         let Some(line) = self.text.take() else { return false };
         self.end_line(line, glyphs)
@@ -873,8 +881,10 @@ impl<'p> Builder<'p> {
     /// order they were filled: each stroke goes over the last glyph it may go over that is filled
     /// before the one the stroke after it goes over. So a `TJ` that draws a glyph twice at the
     /// same place strokes each where it filled it, and a glyph filled and stroked where one
-    /// filled before it stands strokes the one filled last (#8015, #8543).
+    /// filled before it stands strokes the one filled last (#8015, #8543). Glyphs of a span that
+    /// wait for its end are placed first ([`Self::place_span`]): something else is drawn after them.
     pub(super) fn settle_strokes(&mut self) {
+        self.place_span();
         self.settle(true);
     }
 
@@ -988,11 +998,8 @@ impl<'p> Builder<'p> {
     /// it was kept as them ([`Self::end_text`]).
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) -> bool {
         let held = std::mem::take(&mut line.held);
-        // A line ending inside a span whose replacement names characters its glyphs haven't drawn
-        // (a path in the span, or its next glyph on another line, ends it) shows them though the
-        // file doesn't draw them here (#13142).
         let line_file_font = line.file_font;
-        let line_conflict = line.file_conflict || (line_file_font && self.actual.undrawn());
+        let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
         let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
@@ -1100,18 +1107,16 @@ impl<'p> Builder<'p> {
         }
         let (p, opacity) = self.paint(paint, true, walked);
         let Some(line) = &self.text else { return false };
-        let Some(ink) = line.ink.last() else { return false };
+        let (Some(ink), Some(area)) = (line.ink.last(), line.ink_areas.last()) else { return false };
         if line.held.len() + 1 != line.ink.len() || opacity < 0.999 || !line.last_fill().is_some_and(|f| *f == p) {
             return false;
         }
         let mut bp = path.clone();
         bp.apply_affine(transform);
-        let b = bp.bounding_box();
-        let tol = 0.01 * (ink.width() + ink.height()) + 0.01;
-        if ![(b.x0, ink.x0), (b.y0, ink.y0), (b.x1, ink.x1), (b.y1, ink.y1)].iter().all(|(a, c)| (a - c).abs() <= tol) {
+        if !outlines_glyph(&bp, *ink, area) {
             return false;
         }
-        let mut st = stroke_layer(p, opacity, props, mean_scale(transform));
+        let mut st = stroke_layer(p, opacity, props, mean_scale(transform), self.strokes_in_range);
         // Every painted path takes its turn in the scan's overprint list, a held one too.
         st.overprint = self.path_overprint();
         let n = Node::path(self.id(), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
@@ -1136,13 +1141,14 @@ impl<'p> Builder<'p> {
                 Pattern::Shading(sp) => {
                     // The ink names outlive the walk's borrow of `self`.
                     let inks = inks.map(<[String]>::to_vec);
+                    let opacity = opacity_in_range(sp.opacity);
                     match self.function_shading(sp, inks.as_deref()) {
-                        Some(paint) => (paint, sp.opacity),
+                        Some(paint) => (paint, opacity),
                         None => match shading_gradient(sp, &mut self.colors, inks.as_deref()) {
-                            Some((g, _)) => (Paint::Gradient(Box::new(g)), sp.opacity),
+                            Some((g, _)) => (Paint::Gradient(Box::new(g)), opacity),
                             None => {
                                 self.warn("shadings that can't be read as a gradient or gradient mesh (such as very large meshes) are imported as a flat grey");
-                                (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), sp.opacity)
+                                (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), opacity)
                             }
                         },
                     }
@@ -1152,7 +1158,7 @@ impl<'p> Builder<'p> {
                         self.warn("tiling patterns nested too deeply are imported as a flat grey");
                         Paint::solid(Color::rgb(0.5, 0.5, 0.5))
                     });
-                    (paint, t.opacity)
+                    (paint, opacity_in_range(t.opacity))
                 }
             },
         }
@@ -1763,7 +1769,7 @@ impl<'p> Builder<'p> {
         &mut self,
         t3: &craft::pdf::interpret::font::Type3Glyph<'_>,
         m: Affine,
-        scale: f64,
+        ctm: Affine,
         paint: Option<&craft::pdf::interpret::Paint<'_>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
@@ -1809,7 +1815,7 @@ impl<'p> Builder<'p> {
             }
             None => (None, 1.0),
         };
-        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, scale));
+        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, ctm));
         let look = Look {
             font: font_key,
             family: info.family,
@@ -1823,10 +1829,11 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_type3_glyph(font_key, at, look, opacity, advance);
+            self.actual_type3_glyph(font_key, at, look, opacity, advance, text);
+            return true;
         }
         let text = visual_glyph_text(text);
-        let place = |line: &mut TextLine| line.push(&look, at, opacity, advance, &text);
+        let place = |line: &mut TextLine| !line.over_fill && line.push(&look, at, opacity, advance, &text);
         self.flush_glyphs();
         self.flush_type3();
         if let (Some(s), Some(line)) = (&look.stroke, &mut self.text)
@@ -1850,12 +1857,12 @@ impl<'p> Builder<'p> {
     /// Glyph `o` as type: added to the line being gathered (or starting one). `false`: it keeps
     /// its outline (no Unicode text, mirrored, not type mode, or in a span whose ActualText is
     /// empty). No `paint`: invisible text,
-    /// type with neither fill nor stroke.
+    /// type with neither fill nor stroke. It is placed by `m`, its `stroke` by `ctm` alone.
     pub(super) fn type_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
-        scale: f64,
+        ctm: Affine,
         paint: Option<&craft::pdf::interpret::Paint<'_>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
@@ -1863,6 +1870,7 @@ impl<'p> Builder<'p> {
         if self.text_as != TextAs::Text || self.nested > 0 || self.actual.textless() {
             return false;
         }
+        let scale = mean_scale(ctm);
         let authored = self.actual.active();
         let key = o.font_cache_key();
         let glyph = o.glyph_id().to_u32();
@@ -1958,7 +1966,7 @@ impl<'p> Builder<'p> {
         };
         // What the glyph is drawn with as an outline, should its line be kept so.
         let drawn = paint.clone().map(|p| (p, stroke.cloned()));
-        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, scale));
+        let stroke = stroke.zip(paint.clone()).map(|(p, paint)| type_stroke(paint, p, ctm));
         let look = Look {
             font: key,
             family: info.family,
@@ -1972,7 +1980,9 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: &text, drawn, scale, overprint, upright });
+            let stroke = drawn.and_then(|(_, stroke)| stroke);
+            self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, scale, overprint, upright });
+            return true;
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         // A glyph set vertically is drawn from its origin, which the file puts the position
@@ -1991,6 +2001,12 @@ impl<'p> Builder<'p> {
             None => line.push(&look, at, opacity, advance, &text),
         };
         let stroking = look.fill.is_none() && look.stroke.is_some();
+        // A see-through stroke, or one over a see-through fill, goes on a line of such strokes
+        // alone: [`import_lines`] makes one object of it and the line filled below it.
+        let over_fill = stroking && self.fill_pass.stroke(key, at, opacity, &text);
+        if look.fill.is_some() {
+            self.fill_pass.fill(key, at, opacity, &text);
+        }
         // A stroke over a glyph filled before it, on the open line or one the same operator's
         // kerning finished: matched once its stroke pass ends.
         if let Some(s) = &look.stroke
@@ -2017,9 +2033,10 @@ impl<'p> Builder<'p> {
         if stroking {
             self.end_fills();
         }
-        if !self.text.as_mut().is_some_and(place) {
+        if !self.text.as_mut().is_some_and(|line| line.over_fill == over_fill && place(line)) {
             self.park_text(!stroking);
             let mut line = TextLine::new(at, opacity);
+            line.over_fill = over_fill;
             place(&mut line);
             self.text = Some(line);
         }
@@ -2049,7 +2066,7 @@ impl<'p> Builder<'p> {
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
-            line.ink.push(ink.bounding_box());
+            line.add_ink(&ink);
             line.has_painted_ink |= painted;
         }
         true

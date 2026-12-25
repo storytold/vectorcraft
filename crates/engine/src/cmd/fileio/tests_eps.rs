@@ -248,10 +248,14 @@ fn selected_level2_eps_keeps_the_flattener_raster_fringe() {
 /// document of `s` and what the EPS `bytes` prints, both drawn over white at 1 px per point, and
 /// that pixel.
 fn printed_difference(s: &Session, bytes: &[u8], area: craft_geom::Rect, edge: impl Fn(f64, f64) -> bool) -> (u8, (u32, u32)) {
+    drawn_difference(s, &vectorcraft_eps::import_with(bytes, false).unwrap().document, area, edge)
+}
+
+/// [`printed_difference`] for a file read back as `back`.
+fn drawn_difference(s: &Session, back: &vectorcraft_doc::Document, area: craft_geom::Rect, edge: impl Fn(f64, f64) -> bool) -> (u8, (u32, u32)) {
     let page = craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0);
-    let back = vectorcraft_eps::import_with(bytes, false).unwrap().document;
     let want = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, page, 1.0, true);
-    let got = vectorcraft_render::Renderer::new().render_region(&back, page, 1.0, true);
+    let got = vectorcraft_render::Renderer::new().render_region(back, page, 1.0, true);
     let mut most = (0, (0, 0));
     for y in area.y0 as u32..area.y1 as u32 {
         for x in area.x0 as u32..area.x1 as u32 {
@@ -266,6 +270,41 @@ fn printed_difference(s: &Session, bytes: &[u8], area: craft_geom::Rect, edge: i
         }
     }
     most
+}
+
+/// The translucent steps of a live blend are flattened as the canvas shows them, in EPS and in
+/// PDF 1.3: they knock each other out when the blend knocks out or is neutral in a knockout group,
+/// where the art below shows through the steps, and show through each other when it does not.
+#[test]
+fn the_steps_of_a_live_blend_are_flattened_as_on_the_canvas() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (knockout, grouped) in [("on", false), ("off", false), ("neutral", true)] {
+        let mut s = session(400.0, 200.0, 1);
+        let mut square = |x: u32, width: u32, color: &str| {
+            let id = s.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            s.execute("paint.setFill", &json!({"ids": [id], "color": color})).unwrap();
+            id
+        };
+        let below = square(10, 300, "#20c040");
+        // The five steps between the keys move 30 pt each.
+        let keys = [square(20, 80, "#ff0000"), square(200, 80, "#0000ff")];
+        s.execute("object.setProps", &json!({"ids": [keys[1]], "opacity": 20})).unwrap();
+        let blend = s.execute("object.blend.make", &json!({"ids": keys, "steps": 5})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [blend], "knockout": knockout})).unwrap();
+        if grouped {
+            let group = s.execute("object.group", &json!({"ids": [below, blend]})).unwrap()["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+        }
+        let (eps, _, _) = flat_eps(&mut s, "medium");
+        let pdf = s.execute("document.exportPdf", &json!({"artboards": [0], "compatibility": "1.3", "preserveEditing": false})).unwrap();
+        let files = [("EPS", vectorcraft_eps::import_with(&eps, false).unwrap().document), ("PDF 1.3", vectorcraft_pdf::import(&b64(&pdf)).unwrap())];
+        // The sides of the steps are at multiples of 10 pt.
+        let side = |x: f64, _: f64| (x % 10.0 - 5.0).abs() > 4.0;
+        for (format, back) in files {
+            let (off, at) = drawn_difference(&s, &back, craft_geom::Rect::new(24.0, 44.0, 276.0, 136.0), side);
+            assert!(off <= 3, "{format}, knockout {knockout}, grouped {grouped}: colors {off}/255 off at {at:?}");
+        }
+    }
 }
 
 /// A gradient whose end stop is half transparent is written as a smooth shading of the colors it
@@ -393,6 +432,277 @@ fn flattening_cropped_art_keeps_the_art_under_its_hidden_part() {
         assert_eq!(lost(&canvas, &drawn(&back)), 0, "{preset}: art went missing");
         let sizes = shown_image_sizes(&back);
         assert!(!sizes.is_empty() && sizes.iter().all(|(w, h)| *w <= CROP[2] + 1.0 && *h <= CROP[3] + 1.0), "{preset}: the images show {sizes:?}");
+    }
+}
+
+/// A red PNG `w` by `h` pixels whose alpha at column x is `alpha(x)`.
+fn red_png(w: u32, h: u32, alpha: impl Fn(u32) -> u8) -> Vec<u8> {
+    let pixels = (0..h).flat_map(|_| (0..w).flat_map(|x| [220, 20, 40, alpha(x)])).collect();
+    let layout = craft_image_codecs::ChannelLayout::Rgba;
+    let img = craft_image_codecs::Image::from_raw(w, h, layout, craft_image_codecs::SampleType::U8, pixels).unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap()
+}
+
+/// The alpha of a 120 pixel wide image that fades from opaque on the left to nearly clear.
+fn fade(x: u32) -> u8 {
+    250 - 2 * x as u8
+}
+
+/// Places `png` over (40, 40)–(160, 100), above a yellow rectangle `under` (x, y, width, height).
+/// → the image's id.
+fn image_over_yellow(s: &mut Session, png: &[u8], under: [f64; 4]) -> u64 {
+    filled_rect(s, under, "#ffdd00");
+    place_red(s, png, [40.0, 40.0, 120.0, 60.0])
+}
+
+/// A rectangle (x, y, width, height) filled with `color`, not selected.
+fn filled_rect(s: &mut Session, [x, y, width, height]: [f64; 4], color: &str) {
+    let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": color})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+}
+
+/// A rectangle (x, y, width, height) without fill and stroke, not selected.
+fn unpainted_rect(s: &mut Session, [x, y, width, height]: [f64; 4]) {
+    let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(vectorcraft_doc::NodeId(id)).unwrap().appearance = Default::default();
+    s.execute("select.none", &json!({})).unwrap();
+}
+
+/// Places `png` over `rect` (x, y, width, height). → its id.
+fn place_red(s: &mut Session, png: &[u8], rect: [f64; 4]) -> u64 {
+    let placed = json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(png), "rect": rect});
+    s.execute("file.place", &placed).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let mut image = None;
+    doc.layers.iter().for_each(|l| {
+        l.walk(&mut |n| {
+            if matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                image = Some(n.id.0);
+            }
+        });
+    });
+    image.unwrap()
+}
+
+/// Whether a warning says transparency was flattened, and whether one says that image pixels were
+/// written white or over white.
+fn image_notes(w: &[String]) -> (bool, bool) {
+    (w.iter().any(|w| w.contains("transparency is flattened")), w.iter().any(|w| w.contains("image pixels are written")))
+}
+
+/// #14641: the art under an image that fades out shows through it at both language levels, and the
+/// document in the file keeps the image as placed.
+#[test]
+fn a_fading_image_shows_the_art_under_it() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let png = red_png(120, 60, fade);
+    for (level, preset) in [(2, "medium"), (2, "high"), (3, "medium"), (3, "high")] {
+        let mut s = session(400.0, 200.0, 1);
+        image_over_yellow(&mut s, &png, [20.0, 20.0, 200.0, 120.0]);
+        let (bytes, _, w) = flat_eps_with(&mut s, preset, json!({"level": level}));
+        assert_eq!(image_notes(&w), (true, false), "level {level}, {preset}: {w:?}");
+        let edge = |x: f64, y: f64| (x - 40.0).abs() < 2.0 || (x - 160.0).abs() < 2.0 || (y - 40.0).abs() < 2.0 || (y - 100.0).abs() < 2.0;
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 216.0, 136.0), edge);
+        assert!(off <= 6, "level {level}, {preset}: the file prints colors {off}/255 off at {at:?}");
+        let native = vectorcraft_format::load(&vectorcraft_eps::native(&bytes).unwrap()).unwrap();
+        assert!(native.images.values().any(|b| *b.bytes == png), "level {level}, {preset}: the document lost its image");
+    }
+}
+
+/// Art under a fading image that only the fill of its layer paints is still in the file.
+#[test]
+fn a_fading_image_over_art_painted_by_its_layer_keeps_that_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    unpainted_rect(&mut s, [20.0, 20.0, 60.0, 120.0]);
+    place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let yellow = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 221, 0));
+    std::sync::Arc::make_mut(&mut doc.layers[0]).appearance = vectorcraft_doc::Appearance::basic(yellow, vectorcraft_color::Paint::None, 0.0).into();
+    let (bytes, _, _) = flat_eps(&mut s, "medium");
+    let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(22.0, 22.0, 38.0, 138.0), |_, _| false);
+    assert!(off <= 6, "the file prints colors {off}/255 off at {at:?}");
+}
+
+/// Where a fading image reaches past the art under it, it fades into the white paper, also with a
+/// preset that has Anti-alias off.
+#[test]
+fn a_fading_image_keeps_its_fade_past_the_art_under_it() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for preset in ["medium", "high"] {
+        let mut s = session(400.0, 200.0, 1);
+        image_over_yellow(&mut s, &red_png(120, 60, fade), [20.0, 20.0, 60.0, 120.0]);
+        let (bytes, _, w) = flat_eps(&mut s, preset);
+        assert!(image_notes(&w).0, "{preset}: {w:?}");
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(84.0, 44.0, 156.0, 96.0), |_, _| false);
+        assert!(off <= 6, "{preset}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
+/// An image whose pixels are opaque or clear keeps its pixels and its mask at Level 3. Level 2 has
+/// no such mask, so the image is flattened with the art its clear pixels show.
+#[test]
+fn an_image_with_clear_pixels_is_masked_at_level_3_and_flattened_at_level_2() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let png = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    for level in [2, 3] {
+        let mut s = session(400.0, 200.0, 1);
+        image_over_yellow(&mut s, &png, [20.0, 20.0, 200.0, 120.0]);
+        let (bytes, code, w) = flat_eps_with(&mut s, "medium", json!({"level": level}));
+        assert_eq!(image_notes(&w), (level == 2, false), "level {level}: {w:?}");
+        assert_eq!(code.contains("/MaskColor") && code.contains("/Width 120"), level == 3, "level {level}: {code}");
+        let edge = |x: f64, _: f64| (x - 100.0).abs() < 2.0;
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(44.0, 44.0, 156.0, 96.0), edge);
+        assert!(off <= 6, "level {level}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
+/// A fading image with no art under it is written with its own pixels over white, on its own, in a
+/// clip group, in a symbol, below other art and over a path without fill and stroke.
+#[test]
+fn a_fading_image_with_nothing_under_it_is_not_flattened() {
+    for case in ["alone", "clipped", "symbol", "below other art", "over an unpainted path"] {
+        let mut s = session(400.0, 200.0, 1);
+        // The art beside the image doesn't touch it.
+        filled_rect(&mut s, [220.0, 20.0, 40.0, 40.0], "#ffdd00");
+        if case == "over an unpainted path" {
+            unpainted_rect(&mut s, [30.0, 30.0, 140.0, 80.0]);
+        }
+        let image = place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+        match case {
+            "clipped" => {
+                let clip = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
+                s.execute("object.clippingMask.make", &json!({"ids": [image, clip]})).unwrap();
+            }
+            "symbol" => {
+                s.execute("symbol.new", &json!({"name": "Mark", "ids": [image]})).unwrap();
+            }
+            "below other art" => filled_rect(&mut s, [60.0, 60.0, 50.0, 10.0], "#0000ff"),
+            _ => {}
+        }
+        // Outlining a stroke elsewhere doesn't count as flattening the image either.
+        s.execute("select.none", &json!({})).unwrap();
+        let stroked = s.execute("shape.rectangle", &json!({"x": 300, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [stroked], "color": "#000000"})).unwrap();
+        let (_, code, w) = flat_eps_with(&mut s, "medium", json!({"flattener": {"strokesToOutlines": true}}));
+        assert_eq!(image_notes(&w), (false, true), "{case}: {w:?}");
+        assert!(code.contains("/Width 120"), "{case}: {code}");
+    }
+}
+
+/// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
+/// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
+#[test]
+fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
+    use std::sync::Arc;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rect = |s: &mut Session, x: f64, y: f64, width: f64, height: f64| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": "#ffdd00"})).unwrap();
+        id
+    };
+    for (layer, shown, flattened) in [(false, 10.0, false), (false, 60.0, true), (true, 10.0, false), (true, 60.0, true)] {
+        let mut s = session(400.0, 200.0, 1);
+        let art = rect(&mut s, 20.0, 20.0, 200.0, 120.0);
+        let clip = rect(&mut s, 20.0, 20.0, shown, 120.0);
+        let clipped = s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let bar = rect(&mut s, 25.0, 20.0, 30.0, 19.0);
+        s.execute("select.none", &json!({})).unwrap();
+        let image = place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+        if layer {
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let mut above = vectorcraft_doc::Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+            let below = Arc::make_mut(&mut doc.layers[0]);
+            let members = below.children_mut().unwrap();
+            *above.children_mut().unwrap() = members.split_off(1);
+            let mut group = members.pop().unwrap();
+            *members = std::mem::take(Arc::make_mut(&mut group).children_mut().unwrap());
+            below.set_clips(true);
+            doc.layers.push(Arc::new(above));
+        } else {
+            s.execute("object.group", &json!({"ids": [clipped, bar, image]})).unwrap();
+        }
+        let (_, code, w) = flat_eps(&mut s, "medium");
+        assert_eq!(image_notes(&w), (flattened, !flattened), "clipping layer {layer}, {shown} pt shown: {w:?}");
+        assert!(flattened || code.contains("/Width 120"), "clipping layer {layer}: {code}");
+    }
+}
+
+/// A canceled export stops looking for see-through images.
+#[test]
+fn a_canceled_export_stops_at_the_images() {
+    let mut s = session(400.0, 200.0, 1);
+    place_red(&mut s, &red_png(120, 60, fade), [40.0, 40.0, 120.0, 60.0]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let doc = &s.doc().unwrap().doc;
+    let found = vectorcraft_doc::cancel::scope(&token, None, || crate::cmd::flatten::OverWhite::of(doc, true));
+    assert!(matches!(found, Err(crate::EngineError::Cancelled)));
+}
+
+/// At Level 2, which writes clear pixels white, flattening two images that a bar joins leaves the
+/// art in the space between them uncovered.
+#[test]
+fn flattening_images_at_level_2_leaves_the_art_between_them() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    filled_rect(&mut s, [100.0, 100.0, 40.0, 30.0], "#00aa00");
+    filled_rect(&mut s, [60.0, 60.0, 160.0, 6.0], "#ffdd00");
+    let png = red_png(40, 40, |x| if x < 20 { 255 } else { 0 });
+    place_red(&mut s, &png, [40.0, 40.0, 40.0, 40.0]);
+    place_red(&mut s, &png, [200.0, 60.0, 80.0, 80.0]);
+    let (bytes, _, w) = flat_eps_with(&mut s, "medium", json!({"level": 2}));
+    assert!(image_notes(&w).0, "{w:?}");
+    let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(102.0, 102.0, 138.0, 128.0), |_, _| false);
+    assert!(off <= 6, "the file prints colors {off}/255 off at {at:?}");
+}
+
+/// The art under a see-through image shows when the image is in a clip group or a symbol.
+#[test]
+fn a_see_through_image_in_a_clip_group_or_a_symbol_shows_the_art_under_it() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for symbol in [false, true] {
+        let mut s = session(400.0, 200.0, 1);
+        let image = image_over_yellow(&mut s, &red_png(120, 60, |_| 128), [20.0, 20.0, 200.0, 120.0]);
+        if symbol {
+            s.execute("symbol.new", &json!({"name": "Mark", "ids": [image]})).unwrap();
+        } else {
+            let clip = s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 140, "height": 80})).unwrap()["id"].as_u64().unwrap();
+            s.execute("object.clippingMask.make", &json!({"ids": [image, clip]})).unwrap();
+        }
+        let (bytes, _, w) = flat_eps(&mut s, "medium");
+        assert_eq!(image_notes(&w), (true, false), "symbol {symbol}: {w:?}");
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(44.0, 44.0, 156.0, 96.0), |_, _| false);
+        assert!(off <= 6, "symbol {symbol}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
+/// The art under a pattern fill shows through the see-through image in its tile, and in a symbol
+/// the image's pale color stays with a preset that has Anti-alias off.
+#[test]
+fn a_see_through_image_in_a_pattern_tile_shows_the_art_under_it() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tile = vectorcraft_format::base64_encode(&red_png(32, 32, |_| 100));
+    let yellow = r##"<rect x="32" y="32" width="128" height="96" fill="#ffdd00"/>"##;
+    for (under, preset, symbol) in [(yellow, "medium", false), ("", "high", true)] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200" viewBox="0 0 400 200"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32"><image width="32" height="32" xlink:href="data:image/png;base64,{tile}"/></pattern></defs>{under}<rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##
+        );
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "p.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+        if symbol {
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+        }
+        let (bytes, _, w) = flat_eps(&mut s, preset);
+        assert!(image_notes(&w).0, "symbol {symbol}: {w:?}");
+        // Tiles meet every 32 points.
+        let seam = |x: f64, y: f64| [x, y].iter().any(|v| (v + 2.0) % 32.0 < 4.0);
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(36.0, 36.0, 156.0, 124.0), seam);
+        assert!(off <= 6, "symbol {symbol}: the file prints colors {off}/255 off at {at:?}");
     }
 }
 
@@ -741,9 +1051,18 @@ fn gradient_warnings_in_effect_groups_follow_gradient_extents() {
     let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     for format in ["eps", "pdf"] {
         for whole in [false, true] {
-            for (distance, clipped) in [(80.0, false), (2.0, false), (80.0, true)] {
+            let shadow = || json!({"effect": "stylize.dropShadow"});
+            // Glass takes colors from up to 60 pt away.
+            let glass = || json!({"effect": "distort.glass", "params": {"distortion": 20}});
+            for (mut effect, solid, distance, clipped, warned) in [
+                (shadow(), 10.0, 80.0, false, false),
+                (shadow(), 10.0, 2.0, false, true),
+                (shadow(), 10.0, 80.0, true, false),
+                (glass(), 180.0, 80.0, false, false),
+                (glass(), 180.0, 30.0, false, true),
+            ] {
                 let mut s = session(200.0, 100.0, 2);
-                let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+                let solid = s.execute("shape.rectangle", &json!({"x": solid, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
                 let g = s.execute("shape.rectangle", &json!({"x": 200.0 + distance, "y": 20, "width": 30, "height": 30})).unwrap()["id"].clone();
                 s.execute(
                     "paint.setFill",
@@ -757,7 +1076,8 @@ fn gradient_warnings_in_effect_groups_follow_gradient_extents() {
                 } else {
                     s.execute("object.group", &json!({"ids": [solid, g]})).unwrap()["id"].clone()
                 };
-                s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow"})).unwrap();
+                effect["ids"] = json!([group]);
+                s.execute("effect.apply", &effect).unwrap();
                 let mut options = json!({"artboards": [0], "thumbnails": false,
                     "flattener": {"balance": if whole {0} else {100}, "clipComplexRegions": !whole}});
                 if format == "eps" {
@@ -770,8 +1090,8 @@ fn gradient_warnings_in_effect_groups_follow_gradient_extents() {
                 let first = s.execute(cmd, &options).unwrap();
                 assert_eq!(
                     warnings(&first).iter().any(|w| w.contains("gradients or meshes")),
-                    distance < 10.0 && !clipped,
-                    "{format}, whole {whole}, distance {distance}, clipped {clipped}: {:?}",
+                    warned,
+                    "{format}, {effect}, whole {whole}, distance {distance}, clipped {clipped}: {:?}",
                     warnings(&first)
                 );
                 options["artboards"] = json!([0, 1]);
