@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Magic Wand",
             [],
             None,
-            "{id, mode?: set|add|subtract} select objects similar to `id` by the Magic Wand settings; subtract takes one inside a selected group out too, and the rest of that group stays selected → {count}",
+            "{id, mode?: set|add|subtract} select objects similar to `id` by the Magic Wand settings; subtract takes one inside a selected group out too, and the rest of that group stays selected; with add and subtract, the selected paths that do not match keep their picked points and segments → {count}",
             has_doc,
             magic_wand
         ),
@@ -238,12 +238,16 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|i| inside.as_ref().is_none_or(|set| set.contains(i)))
         .filter(|i| st.doc.node(*i).is_some_and(|n| w.matches(&reference, n, mode)))
         .collect();
-    let ids: Vec<NodeId> = match str_param(p, "mode").unwrap_or("set") {
+    let change = str_param(p, "mode").unwrap_or("set");
+    if change == "subtract" {
+        hits.retain(|id| !locked_guide_path(&st.doc, *id, s.menu.guides_locked));
+    }
+    let matching: HashSet<NodeId> = hits.iter().copied().collect();
+    let ids: Vec<NodeId> = match change {
         "add" => added(&st.selection.objects, hits),
         // A hit inside a selected group leaves the rest of it selected.
         "subtract" => {
             let mut selection = st.selection.clone();
-            hits.retain(|id| !locked_guide_path(&st.doc, *id, s.menu.guides_locked));
             open_groups(&st.doc, &mut selection, &hits);
             subtracted(&selection.objects, hits)
         }
@@ -251,7 +255,16 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad("select.magicWand", format!("unknown mode `{other}` (set, add, subtract)"))),
     };
     let n = ids.len();
-    s.select(|_, sel| sel.set(ids))?;
+    // The paths left as they were keep their picked points and segments. A hit is selected as a whole object.
+    let kept: HashSet<NodeId> = ids.iter().copied().filter(|id| !matching.contains(id)).collect();
+    s.select(|_, sel| {
+        let (mut anchors, mut segments) = (std::mem::take(&mut sel.anchors), std::mem::take(&mut sel.segments));
+        let key_anchor = sel.key_anchor.filter(|(id, _)| kept.contains(id));
+        sel.set(ids);
+        anchors.retain(|id, _| kept.contains(id));
+        segments.retain(|id, _| kept.contains(id));
+        (sel.anchors, sel.segments, sel.key_anchor) = (anchors, segments, key_anchor);
+    })?;
     Ok(json!({ "count": n }))
 }
 
@@ -316,6 +329,37 @@ mod tests {
         s.execute("select.set", &json!({"ids": [group, other]})).unwrap();
         s.execute("select.magicWand", &json!({"id": other, "mode": "subtract"})).unwrap();
         assert_eq!(selected(&s), [group]);
+    }
+
+    /// With add and subtract, the selected paths that do not match keep their picked points and segments and the key
+    /// anchor. The matching objects, and every object with set, are selected as whole objects.
+    #[test]
+    fn add_and_subtract_keep_the_picks_on_the_other_selected_paths() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+        let a = rect(&mut s, 0.0, "#0000ff", 1.0);
+        let b = rect(&mut s, 20.0, "#ff0000", 1.0);
+        let c = rect(&mut s, 40.0, "#ff0000", 1.0);
+        let d = rect(&mut s, 60.0, "#0000ff", 1.0);
+        for (mode, want) in [("add", vec![a, b, c, d]), ("subtract", vec![a, d]), ("set", vec![b, c])] {
+            s.select(|_, sel| {
+                sel.set([a, b, d].map(NodeId));
+                sel.anchors.insert(NodeId(a), [(0, 0), (0, 1)].into());
+                sel.anchors.insert(NodeId(b), [(0, 2)].into());
+                sel.anchors.insert(NodeId(d), [(0, 1), (0, 2)].into());
+                sel.segments.insert(NodeId(d), [(0, 1)].into());
+                sel.key_anchor = Some((NodeId(a), (0, 1)));
+            })
+            .unwrap();
+            s.execute("select.magicWand", &json!({"id": c, "mode": mode})).unwrap();
+            assert_eq!(selected(&s), want, "{mode}");
+            let selection = &s.doc().unwrap().selection;
+            let keeps = mode != "set";
+            let anchors: Vec<u64> = selection.anchors.keys().map(|id| id.0).collect();
+            assert_eq!(anchors, if keeps { vec![a, d] } else { vec![] }, "{mode}: the paths with picked points");
+            assert_eq!(selection.segments.contains_key(&NodeId(d)), keeps, "{mode}: the picked segment");
+            assert_eq!(selection.key_anchor, keeps.then_some((NodeId(a), (0, 1))), "{mode}: the key anchor");
+        }
     }
 
     #[test]

@@ -71,7 +71,7 @@ pub fn open(app: &mut VectorcraftApp, f: &Format, params: Value) {
 /// [`open`] for Export Selection when `selection`: the size shown is the selection's crop.
 pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value, selection: bool) {
     let size = app.session.active().and_then(|st| match selection {
-        true => vectorcraft_engine::cmd::fileio::selection_doc(st, "document.exportSelection", false).ok().map(|(_, r)| (r.width(), r.height())),
+        true => vectorcraft_engine::cmd::fileio::selection_doc(st, "document.exportSelection", f.id).ok().map(|(_, r)| (r.width(), r.height())),
         false => export_size(&st.doc, &params),
     });
     if let Some(o) = params.as_object_mut() {
@@ -152,7 +152,7 @@ fn export_size(doc: &vectorcraft_doc::Document, p: &Value) -> Option<(f64, f64)>
     let pick = ArtboardPick::deserialize(p).ok()?;
     let n = doc.artboards.len();
     let r = match p["useArtboards"].as_bool() {
-        Some(false) => vectorcraft_render::encode::art_bounds(doc)?,
+        Some(false) => vectorcraft_render::encode::output_bounds(doc)?,
         Some(true) => match pick.resolve(n).ok()?.as_deref() {
             Some([i]) => doc.artboards.get(*i)?.rect,
             None if n == 1 => doc.artboards.first()?.rect,

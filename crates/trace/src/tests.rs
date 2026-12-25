@@ -1499,7 +1499,191 @@ fn create_settings_parse_with_defaults() {
     let p: TraceParams = serde_json::from_value(serde_json::json!({ "strokes": true, "strokeWidth": 4 })).unwrap();
     assert!(p.fills && p.strokes && p.stroke_width == 4.0);
     let d = TraceParams::default();
-    assert!(d.fills && !d.strokes && d.stroke_width == 10.0);
+    assert!(d.fills && !d.strokes && d.stroke_width == 10.0 && !d.variable_width);
+}
+
+/// In a horizontal bar from x 20 to 180 about `y0`, `from` px wide at its left end and `to` at its right.
+fn bar(x: f64, y: f64, y0: f64, from: f64, to: f64) -> bool {
+    let width = from + (to - from) * (x - 20.0) / 160.0;
+    (20.0..180.0).contains(&x) && (y - y0).abs() <= width / 2.0
+}
+
+fn varying(stroke_width: f64) -> TraceParams {
+    TraceParams { variable_width: true, stroke_width, ..strokes(true) }
+}
+
+/// The width of `p` at each of its profile's positions, with the point of the path there.
+fn widths_along(p: &TracedPath) -> Vec<(Point, f64)> {
+    use craft_geom::ParamCurve;
+    let [sp] = p.path.subpaths.as_slice() else { panic!("one subpath: {:?}", p.path) };
+    let pts: Vec<Point> = (0..sp.segment_count()).flat_map(|i| (0..=200).map(move |k| sp.segment(i).eval(f64::from(k) / 200.0))).collect();
+    let mut along = vec![0.0];
+    for w in pts.windows(2) {
+        along.push(along[along.len() - 1] + w[0].distance(w[1]));
+    }
+    let length = along[along.len() - 1];
+    assert!(p.widths.len() >= 2 && p.widths[0].0 == 0.0 && p.widths[p.widths.len() - 1].0 == 1.0, "{:?}", p.widths);
+    assert!(p.widths.windows(2).all(|w| w[0].0 < w[1].0), "{:?}", p.widths);
+    let at = |t: f64| pts[along.partition_point(|&s| s < t * length).min(pts.len() - 1)];
+    p.widths.iter().map(|&(t, factor)| (at(t), factor * p.stroke.unwrap())).collect()
+}
+
+#[test]
+fn a_tapering_line_keeps_its_widths() {
+    let img = soft(200, 80, |x, y| bar(x, y, 40.0, 10.0, 2.0));
+    let one = trace(&img, &TraceParams { variable_width: false, ..varying(12.0) });
+    assert_eq!(one.paths.len(), 1);
+    assert!(one.paths[0].widths.is_empty() && (5.0..=7.0).contains(&one.paths[0].stroke.unwrap()), "{:?}", one.paths[0]);
+
+    let res = trace(&img, &varying(12.0));
+    assert_eq!(res.paths.len(), 1);
+    let along = widths_along(&res.paths[0]);
+    for &(at, width) in &along {
+        let drawn = 10.0 - 8.0 * (at.x - 20.0) / 160.0;
+        assert!((width - drawn).abs() < 0.8, "{width} px wide at {at:?}, drawn {drawn}");
+    }
+    let (first, last) = (along[0].1, along[along.len() - 1].1);
+    assert!(first.max(last) > 8.8 && first.min(last) < 2.8, "{first} … {last}");
+    assert!(res.paths[0].widths.iter().any(|w| w.1 == 1.0), "the stroke is as wide as the widest point");
+}
+
+#[test]
+fn a_line_of_one_width_traces_the_same_with_variable_width() {
+    let even = soft(200, 80, |x, y| bar(x, y, 40.0, 5.0, 5.0));
+    let ring = soft(120, 120, |x, y| ((x - 60.0).hypot(y - 60.0) - 40.0).abs() <= 3.0);
+    // At a corner, a row or column of pixels runs along the other side.
+    let square = soft(120, 120, |x, y| (35.3..=40.3).contains(&(x - 60.0).abs().max((y - 60.0).abs())));
+    let bend = soft(110, 120, |x, y| (20.0..=80.0).contains(&x) && ((y - 60.0).abs() - (80.0 - x) * 2.0 / 3.0).abs() <= 3.0);
+    for img in [even, ring, square, bend] {
+        let res = trace(&img, &varying(12.0));
+        assert!(res.paths.iter().any(|p| p.stroke.is_some()) && res.paths.iter().all(|p| p.widths.is_empty()), "{:?}", res.paths);
+        assert_eq!(res, trace(&img, &TraceParams { variable_width: false, ..varying(12.0) }));
+    }
+}
+
+#[test]
+fn a_line_beside_another_colour_has_one_width_with_variable_width() {
+    // A black line 4.5 px wide with white on both sides, then with red below it: level, and going
+    // down so little that the count of its pixels changes every 15 or 20.
+    for slope in [0.0, 1.0 / 30.0, 1.0 / 40.0] {
+        let img = Raster::from_fn(200, 80, |x, y| {
+            let below = f64::from(y) + 0.5 - 30.0 - slope * f64::from(x);
+            match x {
+                20..180 if (0.0..4.5).contains(&below) => BLACK,
+                100..180 if (4.5..30.0).contains(&below) => [220, 30, 30, 255],
+                _ => WHITE,
+            }
+        });
+        let res = trace(&img, &TraceParams { mode: Mode::Color, colors: 3, ..varying(12.0) });
+        let lines: Vec<_> = res.paths.iter().filter(|p| p.stroke.is_some()).collect();
+        assert_eq!(lines.len(), 1, "{:?}", res.paths);
+        assert!(lines[0].widths.is_empty(), "slope {slope}: {:?}", lines[0]);
+    }
+}
+
+#[test]
+fn shading_fading_and_close_lines_do_not_change_a_lines_width() {
+    let gray = |v: f64| [v.round() as u8, v.round() as u8, v.round() as u8, 255];
+    // A line 5 px wide, over shading in its right half that goes from gray to white below it.
+    let shaded = Raster::from_fn(200, 90, |x, y| match (x, y) {
+        (20..180, 40..45) => BLACK,
+        (100..180, 45..57) => gray(f64::from(140 + 10 * (y - 45)).min(255.0)),
+        _ => WHITE,
+    });
+    // A line 6 px wide whose ink fades from black to gray along it.
+    let faded = Raster::from_fn(200, 90, |x, y| if (20..180).contains(&x) && (40..46).contains(&y) { gray(f64::from(x - 20) * 0.6) } else { WHITE });
+    // A line 1.8 px wide with two more like it 1.2 px away along its right half.
+    let hatched = soft(200, 90, |x, y| {
+        (20.0..180.0).contains(&x)
+            && [(40.6, 20.0), (37.6, 100.0), (43.6, 100.0)].iter().any(|&(top, from)| x >= from && (top..top + 1.8).contains(&y))
+    });
+    for (name, img, count) in [("shaded", shaded, 1), ("faded", faded, 1), ("hatched", hatched, 3)] {
+        let res = trace(&img, &varying(12.0));
+        assert_eq!(res.paths.iter().filter(|p| p.stroke.is_some()).count(), count, "{name}: {:?}", res.paths);
+        assert!(res.paths.iter().all(|p| p.widths.is_empty()), "{name}: {:?}", res.paths);
+    }
+}
+
+#[test]
+fn a_blurred_taper_keeps_its_widths() {
+    // From 20 px wide to 12, with edges that fade over 10 px.
+    let img = Raster::from_fn(200, 80, |x, y| {
+        let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let inside = 10.0 - 4.0 * (x - 20.0) / 160.0 - (y - 40.0).abs();
+        let ink = if (20.0..180.0).contains(&x) { (0.5 + inside / 10.0).clamp(0.0, 1.0) } else { 0.0 };
+        let v = (255.0 * (1.0 - ink)).round() as u8;
+        [v, v, v, 255]
+    });
+    let res = trace(&img, &varying(30.0));
+    assert_eq!(res.paths.len(), 1);
+    for (at, width) in widths_along(&res.paths[0]) {
+        let drawn = 20.0 - 8.0 * (at.x - 20.0) / 160.0;
+        assert!((width - drawn).abs() < 1.2, "{width} px wide at {at:?}, drawn {drawn}");
+    }
+}
+
+#[test]
+fn a_broad_slanted_drop_keeps_its_wide_end() {
+    // Discs from 25 px in radius to 1, along 110 px at 40 degrees.
+    let (sin, cos) = 40f64.to_radians().sin_cos();
+    let img = soft(180, 160, |x, y| {
+        let (dx, dy) = (x - 45.0, y - 45.0);
+        let (s, off) = (dx * cos + dy * sin, dy * cos - dx * sin);
+        // (The nearest edge lies a little toward the narrow end.)
+        let s = (s + off.abs() * 24.0 / 110.0).clamp(0.0, 110.0);
+        (dx - s * cos).hypot(dy - s * sin) <= 25.0 - 24.0 * s / 110.0
+    });
+    let res = trace(&img, &varying(100.0));
+    assert_eq!(res.paths.len(), 1);
+    let widths = widths_along(&res.paths[0]);
+    let (narrow, wide) = widths.iter().fold((f64::MAX, 0.0f64), |(lo, hi), w| (lo.min(w.1), hi.max(w.1)));
+    assert!((44.0..=56.0).contains(&wide) && narrow < 6.0, "{narrow} to {wide}");
+}
+
+#[test]
+fn a_bridge_between_varying_lines_keeps_its_own_width() {
+    // Two bars that taper from 9 px wide to 3, joined by a bridge 4 px wide and 12 long.
+    let img = soft(200, 90, |x, y| bar(x, y, 30.0, 9.0, 3.0) || bar(x, y, 48.0, 9.0, 3.0) || ((x - 100.0).abs() <= 2.0 && (30.0..48.0).contains(&y)));
+    let res = trace(&img, &varying(12.0));
+    let bridge: Vec<_> = res.paths.iter().filter(|p| p.path.bounds().unwrap().width() < 20.0).collect();
+    assert_eq!((res.paths.len(), bridge.len()), (5, 1), "{:?}", res.paths);
+    assert!(bridge[0].widths.is_empty() && (3.4..=4.6).contains(&bridge[0].stroke.unwrap()), "{:?}", bridge[0]);
+}
+
+#[test]
+fn a_ring_that_swells_keeps_its_widths_around() {
+    // From 5 px wide on the right to 11 on the left.
+    let img = soft(120, 120, |x, y| (x - 60.0).hypot(y - 60.0) <= 40.0 && (x - 63.0).hypot(y - 60.0) >= 32.0);
+    let res = trace(&img, &TraceParams { ignore_white: true, ..varying(14.0) });
+    let lines: Vec<_> = res.paths.iter().filter(|p| p.stroke.is_some()).collect();
+    assert_eq!(lines.len(), 1, "{:?}", res.paths);
+    assert!(lines[0].path.subpaths[0].closed);
+    assert_eq!(lines[0].widths[0].1, lines[0].widths[lines[0].widths.len() - 1].1, "the ends of a closed path meet");
+    for (at, width) in widths_along(lines[0]) {
+        // (The ring's middle runs along a circle about x 61.5.)
+        let drawn = 8.0 - 3.0 * (at.x - 61.5) / 36.0;
+        assert!((width - drawn).abs() < 1.0, "{width} px wide at {at:?}, drawn {drawn}");
+    }
+}
+
+#[test]
+fn lines_that_meet_and_vary_are_a_path_each() {
+    // A tapering bar with an even stem down from its middle.
+    let img = soft(200, 120, |x, y| bar(x, y, 30.0, 9.0, 3.0) || ((x - 100.0).abs() <= 2.0 && (30.0..100.0).contains(&y)));
+    let one = trace(&img, &TraceParams { variable_width: false, ..varying(12.0) });
+    assert_eq!((one.paths.len(), one.paths[0].path.subpaths.len()), (1, 3), "{:?}", one.paths);
+
+    let res = trace(&img, &varying(12.0));
+    assert_eq!(res.paths.len(), 3, "{:?}", res.paths);
+    let stem: Vec<_> = res.paths.iter().filter(|p| p.path.bounds().unwrap().y1 > 80.0).collect();
+    assert_eq!(stem.len(), 1);
+    assert!(stem[0].widths.is_empty() && (3.4..=4.6).contains(&stem[0].stroke.unwrap()), "{:?}", stem[0]);
+    for p in res.paths.iter().filter(|p| p.path.bounds().unwrap().y1 <= 80.0) {
+        for (at, width) in widths_along(p) {
+            let drawn = 9.0 - 6.0 * (at.x - 20.0) / 160.0;
+            assert!((width - drawn).abs() < 1.0, "{width} px wide at {at:?}, drawn {drawn}");
+        }
+    }
 }
 
 #[test]
@@ -1516,9 +1700,14 @@ fn create_strokes_survives_noise_and_tiny_images() {
     for img in [noise, Raster::from_fn(1, 1, |_, _| BLACK), Raster::from_fn(3, 2, |x, _| if x == 1 { BLACK } else { WHITE })] {
         for (fills, width) in [(true, 1.0), (false, 4.0), (true, 100.0)] {
             for noise in [0, 1, 4] {
-                let p = TraceParams { strokes: true, fills, stroke_width: width, noise, ..TraceParams::default() };
-                for t in trace(&img, &p).paths {
-                    assert!(t.stroke.is_none_or(|w| w.is_finite() && w >= 0.25), "{:?}", t.stroke);
+                for variable_width in [false, true] {
+                    let p = TraceParams { strokes: true, fills, stroke_width: width, variable_width, noise, ..TraceParams::default() };
+                    for t in trace(&img, &p).paths {
+                        assert!(t.stroke.is_none_or(|w| w.is_finite() && w >= 0.25), "{:?}", t.stroke);
+                        assert!(t.widths.is_empty() || (variable_width && t.path.subpaths.len() == 1), "{t:?}");
+                        assert!(t.widths.iter().all(|w| w.1 > 0.0 && w.1 <= 1.0), "{:?}", t.widths);
+                        assert!(t.widths.windows(2).all(|w| w[0].0 < w[1].0), "{:?}", t.widths);
+                    }
                 }
             }
         }

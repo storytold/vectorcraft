@@ -278,6 +278,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
+    p!(
+        "arrowKeysNudgeAfterLayersClick",
+        "Selection & Anchor Display",
+        "Selection",
+        "Arrow Keys Nudge Artwork After a Click in the Layers Panel",
+        bool
+    ),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),

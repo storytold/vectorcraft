@@ -1506,7 +1506,7 @@ fn cid_glyph_groups_take_the_fonts_name() {
 }
 
 /// One show of a long string through a CMap with many mappings stops at the operation budget,
-/// not after decoding the whole string.
+/// not after decoding the whole string. What the show holds of the string fits the memory budget.
 #[test]
 fn one_long_show_through_a_large_cmap_runs_out_of_the_budget() {
     super::tests::runs_out_of_budget(
@@ -1516,7 +1516,7 @@ fn one_long_show_through_a_large_cmap_runs_out_of_the_budget() {
          16000 begincidrange mk endcidrange 16000 begincidrange mk endcidrange 16000 begincidrange mk endcidrange 16000 begincidrange mk endcidrange\n\
          16000 beginnotdefrange mk endnotdefrange 16000 beginnotdefrange mk endnotdefrange 16000 beginnotdefrange mk endnotdefrange 16000 beginnotdefrange mk endnotdefrange\n\
          endcmap CMapName currentdict /CMap defineresource pop end end\n\
-         /Big /Big-H [/NotInFile] composefont 50 scalefont setfont 4000000 string stringwidth pop pop",
+         /Big /Big-H [/NotInFile] composefont 50 scalefont setfont 1000000 string stringwidth pop pop",
     );
 }
 
