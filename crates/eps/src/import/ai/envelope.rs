@@ -830,10 +830,18 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Opt
     Some((any, solid, inked))
 }
 
+/// The shares of a page, of pixels that differ at all and of those whose neighbors all differ too,
+/// that type under a Warp always has beside live envelopes, images with a Warp and compared paths
+/// ([`bends_path`]): a quarter of what the page check allows, however much the others, compared
+/// first, spent of their half ([`Spent`]).
+/// The page check itself leaves the box of such type's look out ([`super::Structure::restyled`]).
+const TYPE_SHARES: (f64, f64) = (MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
+
 /// The differences from their drawn art that the live envelopes and warped type of one import may
 /// add up to on each page the art may be compared with, as shares of that page drawn as the page
 /// check draws it: half of what that check allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]),
-/// so they never make the file open from its PDF part instead. Each page has its own share.
+/// or up to three quarters where warped type takes the shares kept for it ([`TYPE_SHARES`]), so they
+/// never make the file open from its PDF part instead. Each page has its own share.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Spent {
     /// Each page with the shares of it spent so far: of pixels that differ at all, and of those
@@ -854,6 +862,13 @@ impl Spent {
         match self.pages.iter_mut().find(|(p, ..)| *p == page) {
             Some(spent) => *spent = (page, any, solid),
             None => self.pages.push((page, any, solid)),
+        }
+    }
+
+    /// Leave type under a Warp at least [`TYPE_SHARES`] of every page.
+    fn keep_type_shares(&mut self) {
+        for (_, any, solid) in &mut self.pages {
+            (*any, *solid) = (any.min(MAX_DIFFERENCE / 2.0 - TYPE_SHARES.0), solid.min(MAX_SOLID_DIFFERENCE / 2.0 - TYPE_SHARES.1));
         }
     }
 }
@@ -892,9 +907,9 @@ impl WarpedTypeSave {
     /// one page, and an envelope or image with a Warp for each of `others`: the box it draws in, or
     /// `None` for one that may be on any page. `paths` are the boxes of the paths compared
     /// ([`bends_path`]). For each of both, a check and a comparison with every page it is on are kept
-    /// from the type, and for all those on a page half of what the comparisons may differ by there. The
-    /// paths have that half, or half of it on a page that one of `others` is on, and the comparisons
-    /// `others` leave.
+    /// from the type. Type on a page with any of those has [`TYPE_SHARES`] of it, as in
+    /// [`WarpedType::settle`]. The paths have a quarter of what the page check allows, or half of that
+    /// on a page that one of `others` is on, and the comparisons `others` leave.
     pub(crate) fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
         let mut pages: Vec<Rect> = vec![];
         for page in boxes {
@@ -911,7 +926,7 @@ impl WarpedTypeSave {
             let (before, warped) = (there(others), there(paths));
             if before + warped > 0 {
                 spent.compared = spent.compared.saturating_add(before + warped);
-                spent.set(page, MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
+                spent.set(page, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0);
             }
             // One limit holds the comparisons with every page, with a path on it or not.
             own.compared = own.compared.saturating_add(before);
@@ -921,6 +936,7 @@ impl WarpedTypeSave {
                 own.set(page, MAX_DIFFERENCE * kept, MAX_SOLID_DIFFERENCE * kept);
             }
         }
+        spent.keep_type_shares();
         Self { pages, spent, paths: own, tried: None, tried_path: None, left: MAX_CHECKED, room, compared: 0, brushes: Brushes::default() }
     }
 
@@ -1421,8 +1437,8 @@ impl WarpedType {
     /// without it, and a look without a mask, on it or in it, takes it with the type's place. A
     /// frame in `threaded` stays type, since the frames of a thread share one story. A replaced
     /// object's box goes back into the comparisons with the page (out of `restyled`), and only what
-    /// `doc` shows counts against the share of the budget of each page it is on. Returns how many
-    /// were replaced.
+    /// `doc` shows counts against the share of the budget of each page it is on, of which the type has
+    /// at least [`TYPE_SHARES`]. Returns how many were replaced.
     pub(crate) fn settle(
         self,
         doc: &mut Document,
@@ -1431,6 +1447,7 @@ impl WarpedType {
         restyled: &mut Vec<Rect>,
     ) -> usize {
         let Self { looks, mut checks, mut spent, pages, .. } = self;
+        spent.keep_type_shares();
         let mut shown_ids = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown_ids));
         let mut replaced = 0;

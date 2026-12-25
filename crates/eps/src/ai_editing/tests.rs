@@ -12299,6 +12299,52 @@ fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
     }
 }
 
+/// An envelope in art that a scaled symbol instance is written as is compared with every artboard
+/// it is on, also where a clipping path in the symbol leaves only a corner of it off them all. With
+/// 16 artboards, 64 such envelopes take all 1,024 comparisons, so type with a Warp is written as its
+/// outlines, with the warning, instead of opening as them without one. Whole envelopes that lie off
+/// the artboards leave it their comparisons.
+#[test]
+fn clipped_envelopes_of_scaled_instances_keep_their_comparisons_with_artboards() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let points = [(30.0, 0.0), (410.0, 0.0), (30.0, 410.0), (410.0, 410.0)].map(kurbo::Point::from).to_vec();
+    let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    let many = crate::import::ENVELOPE_CHECKS / 4;
+    for (instances, clip, stays) in [(1, true, true), (many, true, false), (many, false, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        for i in 1..16 {
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+            doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "First");
+        n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+        put(&mut doc, n);
+        // The clipping path shows the envelope from (207.5, 202.5) to (212.5, 207.5), past the artboards.
+        let cut = shapes::rectangle(Rect::new(395.0, 395.0, 405.0, 405.0));
+        let cut = Node::path(doc.alloc_id(), cut, Appearance::default());
+        let envelope = envelope_node(&mut doc, kind.clone(), 50.0, false, EnvelopeOptions::NEW);
+        let art = if clip {
+            Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(cut), Arc::new(envelope)], clip })
+        } else {
+            // A clipping group beside the envelope doesn't cut it.
+            let beside = square(&mut doc, Rect::new(390.0, 390.0, 400.0, 400.0), Color::BLACK);
+            let beside = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(cut), Arc::new(beside)], clip: true });
+            Node::group(doc.alloc_id(), vec![Arc::new(beside), Arc::new(envelope)])
+        };
+        doc.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(art) });
+        let down = if clip { 5.0 } else { 205.0 };
+        for _ in 0..instances {
+            let n = instance(&mut doc, "Bent", Affine::translate((10.0, down)) * Affine::scale(0.5));
+            put(&mut doc, n);
+        }
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(!warnings.iter().any(|w| w == writer::TYPE), stays, "{instances} {clip}: {warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        let typed = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count();
+        assert_eq!(typed, usize::from(stays), "{instances} {clip}: {notes:?}");
+    }
+}
+
 /// A radial gradient of two stops, the outer one see-through.
 fn glow() -> Gradient {
     ramp(GradientKind::Radial, &[(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 0.25, 0.5)])
