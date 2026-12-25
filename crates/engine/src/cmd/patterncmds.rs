@@ -368,9 +368,7 @@ pub(crate) fn set_pattern(
                 def.art = art;
             } else if let Some(sized) = sized {
                 // The type in the stored art shows its inline symbols at the sizes they had before.
-                for n in &mut def.art {
-                    sized.resolve_tree_inline_art_with(n, &mut super::typecmd::refresh_bounds);
-                }
+                sized.resolve_trees_inline_art_with(&mut def.art, &mut super::typecmd::refresh_bounds);
             }
             set(&mut def, sized.unwrap_or(d));
             if let Some(old) = d.pattern_mut(name) {
