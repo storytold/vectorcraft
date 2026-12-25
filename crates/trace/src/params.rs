@@ -123,6 +123,10 @@ pub struct TraceParams {
     pub strokes: bool,
     /// Stroke: the widest feature (px) traced as a stroke.
     pub stroke_width: f64,
+    /// Variable Width: with `strokes`, a line whose width changes along it keeps its widths as the
+    /// stroke's width profile ([`TracedPath::widths`]) instead of one middle width, and where such
+    /// lines meet, each run between ends and junctions is a path of its own.
+    pub variable_width: bool,
     /// Flat Logo mode: the flat colours (`#rrggbb`) to use; empty finds them automatically. White is
     /// traced on its own and cannot be named unless [`logo_white`](Self::logo_white) is off, colours
     /// closer than about 12 (RGB distance) count as one, and at most ten are used. Whether the image
@@ -165,6 +169,7 @@ impl Default for TraceParams {
             fills: true,
             strokes: false,
             stroke_width: 10.0,
+            variable_width: false,
             logo_colors: Vec::new(),
             logo_white: true,
         }

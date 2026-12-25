@@ -1915,6 +1915,78 @@ fn info_readout_follows_space_and_alt() {
     assert_eq!(t.readout(&cx), drag_readout(0.0, 70.0));
 }
 
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, not what the whole pixel
+/// beside it lines up with, from the hover through the press: an end of the path being drawn, and
+/// while none is drawn also a middle anchor, which the click deletes.
+#[test]
+fn an_anchor_a_press_takes_is_labeled_with_snap_to_pixel() {
+    let anchors = [Point::new(250.0, 300.0), Point::new(350.0, 350.0), Point::new(400.0, 250.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&anchors, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (drawing, at) in [(true, anchors[0]), (true, anchors[2]), (false, anchors[1])] {
+        let path = drawing.then_some(id);
+        let mut t = PenTool { drawing, path, subpath: path.map(|_| 0), ..PenTool::default() };
+        for kind in [PointerKind::Move, PointerKind::Down] {
+            t.pointer(&c, &PointerEvent::new(kind, at.x + 3.2, at.y + 0.1));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "{kind:?} at {at:?}: {guides:?}");
+            assert_eq!(labels(&t, &c), [(at, "anchor".into())], "{kind:?} at {at:?}");
+        }
+    }
+}
+
+/// The labels the canvas draws for `t`.
+fn labels(t: &PenTool, cx: &ToolContext) -> Vec<(Point, String)> {
+    let label = |o| if let Overlay::Label { p, text, .. } = o { Some((p, text)) } else { None };
+    t.overlays(cx).into_iter().filter_map(label).collect()
+}
+
+/// With Alt over an anchor of the path being drawn, the label is at the anchor that the press
+/// converts, also beside the path's last one, and at the first anchor, where the press closes the
+/// path. Without Alt it is at the last anchor, whose handle the press pulls out.
+#[test]
+fn an_anchor_alt_converts_is_labeled_before_the_last_one() {
+    let anchors = [Point::new(250.0, 300.0), Point::new(398.0, 300.0), Point::new(400.0, 300.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&anchors, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (alt, over, at) in [(true, anchors[1], anchors[1]), (false, anchors[1], anchors[2]), (true, anchors[0], anchors[0])] {
+        let mut t = PenTool { drawing: true, path: Some(id), subpath: Some(0), ..PenTool::default() };
+        let mods = Mods { alt, ..Mods::default() };
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, over.x, over.y).with_mods(mods));
+        assert_eq!(labels(&t, &c), [(at, "anchor".into())], "alt={alt} over {over:?}");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, over.x, over.y).with_mods(mods));
+        assert_eq!(t.convert.is_some(), alt && over == anchors[1], "alt={alt} over {over:?}");
+    }
+}
+
+/// Halfway between the ends of a short path, the label names the end that the press takes: the first
+/// one, which closes the path being drawn, and the last one, from which a selected path goes on. With
+/// Alt the press converts the first anchor of a selected path instead, and from the press on the
+/// Anchor Point tool's own guides show in place of the label, as with Snap to Pixel off.
+#[test]
+fn an_end_as_near_as_the_other_is_labeled_where_the_press_takes_it() {
+    let ends = [Point::new(300.0, 300.0), Point::new(308.0, 300.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&ends, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (drawing, alt, at) in [(true, false, ends[0]), (false, false, ends[1]), (false, true, ends[0])] {
+        let path = drawing.then_some(id);
+        let mut t = PenTool { drawing, path, subpath: path.map(|_| 0), ..PenTool::default() };
+        for kind in [PointerKind::Move, PointerKind::Down] {
+            let actions = t.pointer(&c, &PointerEvent::new(kind, 304.0, 300.0).with_mods(Mods { alt, ..Mods::default() }));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "{kind:?} at {at:?}: {guides:?}");
+            let drawn = if alt && kind == PointerKind::Down { vec![] } else { vec![(at, "anchor".to_owned())] };
+            assert_eq!(labels(&t, &c), drawn, "{kind:?} at {at:?}");
+            // Going on from the first end would reverse the path, and closing it begins an edit.
+            assert_eq!(actions.is_empty(), kind == PointerKind::Move || !drawing, "{kind:?} at {at:?}: {actions:?}");
+        }
+        assert_eq!(t.convert.is_some(), alt, "with Alt the press converts the anchor");
+    }
+}
+
 /// A dropped press and switching tools clear the readout.
 #[test]
 fn info_readout_clears_on_a_dropped_press_and_deactivate() {

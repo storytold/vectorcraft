@@ -439,8 +439,8 @@ fn bare(g: &Node) -> bool {
 /// leaves one as ordinary art. Then each of `left` (the Intertwine groups objects came from) that
 /// has fewer than two members is taken apart: its one member goes in its place without areas, and
 /// an empty one is removed. A group with one member and something of its own ([`bare`]) becomes a
-/// plain group of that member instead, keeping its id and all it has. The other members keep their
-/// areas.
+/// plain group of that member instead, keeping its id and all it has but its visible Pathfinder
+/// effects, which do nothing on an Intertwine group. The other members keep their areas.
 pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>)], left: &[NodeId]) -> Result<()> {
     for (id, from) in placed {
         if d.node(*id).is_some_and(|n| n.extras().intertwine.is_some() || !n.extras().intertwine_tiers.is_empty())
@@ -464,6 +464,7 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
                     Arc::new(c)
                 })
                 .collect();
+            n.appearance.effects = n.effects_as_group();
             n.kind = NodeKind::Group { children, clip: false };
         }
     }
@@ -544,13 +545,16 @@ pub(super) fn evaluated_for(d: &Document, id: NodeId, evaluate: impl FnOnce() ->
 
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
-/// clip group), keeping everything about the group itself; the generated art gets ids of its own.
+/// clip group), keeping everything about the group itself but its visible Pathfinder effects, which
+/// do nothing on an Intertwine group and would combine its art; the generated art gets ids of its own.
 fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(g) = d.node(id).cloned() else { return Ok(()) };
     let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };
     let mut g = evaluated_for(d, id, || {
         let art = vectorcraft_doc::intertwine::expand(children).into_iter().map(Arc::new).collect();
-        Ok(Node { kind: NodeKind::Group { children: art, clip: false }, ..g.clone() })
+        let mut art = Node { kind: NodeKind::Group { children: art, clip: false }, ..g.clone() };
+        art.appearance.effects = g.effects_as_group();
+        Ok(art)
     })?;
     super::live::fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
@@ -861,16 +865,52 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::sync::Arc;
 
-    use craft_geom::Point;
+    use craft_geom::{Point, Rect, shapes};
     use serde_json::json;
     use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec};
-    use vectorcraft_doc::{Node, NodeId, NodeKind};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
+    use vectorcraft_render::effects::has_pathfinder;
 
-    use super::{Arrivals, refused_in_symbol};
+    use super::{Arrivals, expand_intertwines, refused_in_symbol, settle_members};
     use crate::Session;
+
+    /// The plain group that Object › Expand makes of an Intertwine group, and the one that stays
+    /// when a single member is left, carry the group's effects but for its visible Pathfinder
+    /// effects. A member that is a group keeps its own.
+    #[test]
+    fn a_plain_group_for_an_intertwine_group_leaves_out_its_pathfinder_effects() {
+        let effect = |id: &str, visible| Effect { id: id.into(), params: json!({}), visible };
+        let hidden = effect("pathfinder.divide", false);
+        for members in [1, 2] {
+            let mut d = Document::new(200.0, 100.0);
+            let children = (0..members)
+                .map(|i| {
+                    let x = f64::from(i) * 50.0;
+                    let look = Appearance::default_art();
+                    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look);
+                    let mut member = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+                    member.appearance.effects = vec![effect("pathfinder.add", true)];
+                    Arc::new(member)
+                })
+                .collect();
+            let id = d.alloc_id();
+            let mut group = Node::new(id, NodeKind::Intertwine { children });
+            group.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
+            d.insert(d.default_layer(), 0, group).unwrap();
+            if members == 1 {
+                settle_members(&mut d, &[], &[id]).unwrap();
+            } else {
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &mut 100).unwrap(), 1);
+            }
+            let made = d.node(id).unwrap();
+            assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{members}");
+            assert_eq!(made.appearance.effects, std::slice::from_ref(&hidden), "{members}");
+            assert!(has_pathfinder(&made.children().unwrap()[0]), "{members}: the member still combines its own art");
+        }
+    }
 
     /// A symbol that places another symbol's instance holds what that symbol's art holds.
     #[test]

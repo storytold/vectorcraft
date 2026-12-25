@@ -182,6 +182,7 @@ mod types;
 
 pub(crate) use art::join_and;
 use art::{included_document, preview_png};
+pub(crate) use containers::with_parts;
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
@@ -409,6 +410,14 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
     let mut r = Reader::with_names(data, NameEncoding::default());
     r.run()?;
     Ok(r.nodes)
+}
+
+/// [`read`] with room for `left` bytes of the styles of legacy type.
+#[cfg(test)]
+pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Structure>, String> {
+    let mut r = Reader::boxed(data, NameEncoding::default(), &[]);
+    r.type_state.totals = legacy_text::TypeTotals::with_styles_left(left);
+    r.read_as(true, false)
 }
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
@@ -788,6 +797,9 @@ struct Reader<'a> {
     symbol_bounds: HashMap<String, Rect>,
     /// The symbols read, by their name in the file → their name in the document.
     symbol_names: HashMap<String, String>,
+    /// The variants among the symbols read, by their name in the document, with the symbols they
+    /// name as the file does ([`Reader::keep_variants`]).
+    symbol_variants: Vec<(String, vectorcraft_doc::SymbolVariant)>,
     /// The heads of the arrowhead symbols the art styles' strokes name, by the symbol's name in
     /// the file (`None`: not a symbol read, or not one read as a head), read with the styles
     /// ([`Reader::read_arrowheads`]).
@@ -925,8 +937,8 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
     /// with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
-    /// [`Structure::type_left_plain`].
-    type_left_plain: Vec<TypeLeftPlain>,
+    /// [`Structure::type_left_plain`]: the [`TypeLeftPlain::beside`] list of each slot.
+    type_left_plain: HashMap<NodeId, Vec<NodeId>>,
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
     type_beside: usize,
     /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
@@ -1243,6 +1255,7 @@ impl<'a> Reader<'a> {
             unread: UnreadMarks::default(),
             symbol_bounds: HashMap::new(),
             symbol_names: HashMap::new(),
+            symbol_variants: Vec::new(),
             arrowheads: HashMap::new(),
             symbol_taken: HashSet::new(),
             symbol_suffix: HashMap::new(),
@@ -1293,7 +1306,7 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
-            type_left_plain: Vec::new(),
+            type_left_plain: HashMap::new(),
             type_beside: types::MAX_NODES,
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),

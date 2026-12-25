@@ -7,6 +7,7 @@ use std::ops::ControlFlow;
 
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{
     AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, Quotes, TabAlign, TabStop, TextKind, TextObject,
     TextRun,
@@ -2139,9 +2140,13 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut fonts = BTreeSet::new();
     s.edit("Typing", |d, _| {
+        let styles = TypeStyles::of(d);
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let own = t.runs.last().map_or_else(CharStyle::default, |r| r.style.clone());
+            let len = vectorcraft_text::edit::runs_len(&t.runs);
+            // After a last paragraph break the text starts an empty paragraph, which can be in another style.
+            let own = vectorcraft_text::edit::ParagraphEdit::of(t, len, len).inserted(own, || styles.clone());
             if let Some(font) = &font {
                 let run = TextRun::new(text.clone(), in_font(font, own));
                 fonts.extend(super::fonts::run_fonts(&run));
@@ -2149,9 +2154,9 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
                 vectorcraft_text::edit::normalize(&mut t.runs);
             } else {
                 match t.runs.last_mut() {
-                    Some(r) if r.inline.is_none() => r.text.push_str(&text),
-                    // After an inline graphic: a run of its own, in its style.
-                    _ => t.runs.push(TextRun::new(text.clone(), own)),
+                    Some(r) if r.inline.is_none() && (text.is_empty() || r.style == own) => r.text.push_str(&text),
+                    // After an inline graphic, or in a paragraph in another style: a run of its own.
+                    _ => t.runs.push(TextRun::new(text.clone(), CharStyle { glyph_alternate: None, ..own })),
                 }
             }
             refresh_bounds(t);
@@ -2220,7 +2225,8 @@ fn insert_at_type_caret(s: &mut Session, text: &str, font: Option<&CharChange>) 
     if text.is_empty() && a == b && clear.is_empty() {
         return Ok(Some(ids_json(&[id])));
     }
-    let run = font.filter(|_| !text.is_empty()).map(|font| TextRun::new(text, in_font(font, vectorcraft_text::edit::insertion_style(&t.runs, a, b))));
+    let own = || vectorcraft_text::edit::typed_style(t, a, b, || TypeStyles::of(d));
+    let run = font.filter(|_| !text.is_empty()).map(|font| TextRun::new(text, in_font(font, own())));
     // The frame's place in the story once the edit has cleared the frames in `clear`.
     let start: usize =
         super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(&f.0)).map(|(_, n)| n).sum();
@@ -2327,17 +2333,15 @@ impl Query {
         Ok(Self { find, match_case: switch_or(p, "matchCase", false, c)?, whole_word: switch_or(p, "wholeWord", false, c)? })
     }
 
-    /// The matches in `t`, in reading order, each as (run, start, end) with `start..end` the bytes
-    /// of the match in the object's plain text. A match stays inside one style run, and an inline
-    /// graphic is art, not characters to find.
-    fn matches(&self, t: &TextObject) -> Vec<(usize, usize, usize)> {
+    /// The matches in `t`, in reading order, each as (start, end), the bytes of the match in the
+    /// object's plain text. A match stays inside one style run, and an inline graphic is art, not
+    /// characters to find.
+    fn matches(&self, t: &TextObject) -> Vec<(usize, usize)> {
         let mut hits = vec![];
         let mut base = 0;
         for (ri, r) in t.runs.iter().enumerate() {
             if r.inline.is_none() {
-                hits.extend(
-                    find_in_run(&t.runs, ri, &self.find, self.match_case, self.whole_word).into_iter().map(|(a, b)| (ri, base + a, base + b)),
-                );
+                hits.extend(find_in_run(&t.runs, ri, &self.find, self.match_case, self.whole_word).into_iter().map(|(a, b)| (base + a, base + b)));
             }
             base += r.text.len();
         }
@@ -2345,20 +2349,35 @@ impl Query {
     }
 }
 
-/// Replace bytes `start..end` of the plain text of `t`, which lie inside run `run`, with `rep`.
-/// The paragraph styles and the ruby follow the edit, as `text.editRange` moves them. The caller
-/// refreshes the bounds.
-fn replace_match(t: &mut TextObject, run: usize, start: usize, end: usize, rep: &str) {
-    let base: usize = t.runs.iter().take(run).map(|r| r.text.len()).sum();
-    let (Some(a), Some(b)) = (start.checked_sub(base), end.checked_sub(base)) else { return };
+/// Replace the match at bytes `start..end` of the plain text of `t`, which lies inside one run,
+/// with `rep`. The run is looked up by the bytes: replacing a later match can restyle characters,
+/// which drops empty runs and joins runs of one style. The paragraph styles and the ruby follow
+/// the edit, as `text.editRange` moves them, and so does the look of the characters that a
+/// paragraph break put in or taken out moves to another paragraph (`styles`: the document's type
+/// styles). The caller refreshes the bounds.
+fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
+    let mut base = 0;
+    let run = t.runs.iter().position(|r| {
+        let holds = start < base + r.text.len();
+        if !holds {
+            base += r.text.len();
+        }
+        holds
+    });
+    let (Some(run), Some(a), Some(b)) = (run, start.checked_sub(base), end.checked_sub(base)) else { return };
     if !t.runs.get(run).is_some_and(|r| a <= b && r.text.is_char_boundary(a) && r.text.is_char_boundary(b)) {
         return;
     }
+    let breaks = rep.contains('\n') || t.runs.get(run).and_then(|r| r.text.get(a..b)).is_some_and(|m| m.contains('\n'));
+    let around = (breaks && styles.holds_chars()).then(|| vectorcraft_text::edit::ParagraphEdit::of(t, start, end));
     t.splice_paras(start, end, rep);
     if let Some(r) = t.runs.get_mut(run) {
         r.text.replace_range(a..b, rep);
     }
     t.ruby_after_replace(start, end, rep.len());
+    if let Some(around) = around {
+        around.follow(t, start + rep.len(), true, styles);
+    }
 }
 
 fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2378,7 +2397,7 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
             NodeKind::Text(t) => {
                 let plain = t.plain_text();
                 let hits = q.matches(t);
-                Some((hits.len(), hits.iter().filter(|(_, a, b)| plain.get(*a..*b) != Some(rep.as_str())).count()))
+                Some((hits.len(), hits.iter().filter(|(a, b)| plain.get(*a..*b) != Some(rep.as_str())).count()))
             }
             _ => None,
         })
@@ -2388,16 +2407,17 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::overprint::edit_counted(s, "Replace", |d| {
         let mut changed = 0;
+        let styles = TypeStyles::of(d);
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let plain = t.plain_text();
-            let hits: Vec<_> = q.matches(t).into_iter().filter(|(_, a, b)| plain.get(*a..*b) != Some(rep.as_str())).collect();
+            let hits: Vec<_> = q.matches(t).into_iter().filter(|(a, b)| plain.get(*a..*b) != Some(rep.as_str())).collect();
             if hits.is_empty() {
                 continue;
             }
             // Last match first, so the offsets of earlier ones stay valid.
-            for (ri, a, b) in hits.into_iter().rev() {
-                replace_match(t, ri, a, b, &rep);
+            for (a, b) in hits.into_iter().rev() {
+                replace_match(t, a, b, &rep, &styles);
             }
             changed += 1;
             refresh_bounds(t);
@@ -2454,7 +2474,7 @@ fn find_next(s: &mut Session, p: &Value) -> Result<Value> {
         if backwards {
             hits.reverse();
         }
-        all.extend(hits.into_iter().map(|(_, start, end)| (place, Match { id: *id, start, end })));
+        all.extend(hits.into_iter().map(|(start, end)| (place, Match { id: *id, start, end })));
     }
     if all.is_empty() {
         return Ok(json!({ "id": null, "count": 0 }));
@@ -2498,16 +2518,17 @@ fn replace_one(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, format!("node {} is not text", m.id.0))),
         None => return Err(EngineError::NoNode(m.id)),
     };
-    let Some((run, ..)) = q.matches(t).into_iter().find(|(_, a, b)| (*a, *b) == (m.start, m.end)) else {
+    if !q.matches(t).contains(&(m.start, m.end)) {
         return Err(bad(C, format!("no match of `find` at bytes {}..{} of object {}", m.start, m.end, m.id.0)));
-    };
+    }
     let end = m.start + rep.len();
     if t.plain_text().get(m.start..m.end) == Some(rep.as_str()) {
         return Ok(json!({ "id": m.id.0, "start": m.start, "end": end, "replaced": false }));
     }
     s.edit("Replace", |d, _| {
+        let styles = TypeStyles::of(d);
         let Some(NodeKind::Text(t)) = d.node_mut(m.id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(m.id)) };
-        replace_match(t, run, m.start, m.end, &rep);
+        replace_match(t, m.start, m.end, &rep, &styles);
         refresh_bounds(t);
         Ok(())
     })?;

@@ -644,7 +644,7 @@ font-technology	Variable	Biến thiên
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Màu CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	Màu CMYK in theo giá trị riêng; khi tắt, chúng cũng đi qua cài đặt màu.
+	CMYK colors print with their own values; off, they go through the color settings too.	Màu CMYK in theo giá trị riêng; khi tắt, chúng cũng đi qua cài đặt màu.
 	CMYK Equivalents	Tương đương CMYK
 	CMYK profile in effect	Hồ sơ CMYK đang có hiệu lực
 	CMYK:	CMYK:
@@ -766,7 +766,7 @@ font-technology	Variable	Biến thiên
 	Compatible Gradient and Gradient Mesh Printing	In chuyển sắc và lưới chuyển sắc tương thích
 	Complement	Bù màu
 	Complexity:	Độ phức tạp:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Màu tổng hợp được chuyển sang đây; tách màu sẽ tách với nó khi là hồ sơ CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Màu tổng hợp được chuyển sang đây; tách màu sẽ tách với nó khi là hồ sơ CMYK.
 	Compound Path	Đường dẫn phức
 	Compound Shape	Hình phức hợp
 	Compress (RLE)	Nén (RLE)
@@ -1760,6 +1760,176 @@ file-filter	Templates	Mẫu
 	Variable Font	Phông chữ biến thiên
 	Font:	Phông:
 	Fonts	Phông chữ
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Áp dụng {style}
+	Available to all apps	Dùng được trong mọi ứng dụng
+	Cancel the download	Hủy tải xuống
+	Cancel the download of {style}	Hủy tải xuống {style}
+	Couldn't save where this family should be available: {error}	Không thể lưu phạm vi sử dụng của họ phông này: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Được giữ lại trong thư mục phông chữ của hệ thống vì các bản sao đã thay đổi: {files}
+	Couldn't copy to your system's fonts folder: {error}	Không thể sao chép vào thư mục phông chữ của hệ thống: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Chưa sao chép vào thư mục phông chữ của hệ thống: đã có tệp trùng tên {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Chưa sao chép vào thư mục phông chữ của hệ thống: {file} đã dùng tên phông {name}
+	Couldn't download	Không thể tải xuống
+	Couldn't install	Không thể cài đặt
+	Couldn't remove	Không thể gỡ
+	Couldn't update system fonts	Không thể cập nhật phông chữ hệ thống
+	Designed by {designer}	Thiết kế: {designer}
+	Downloading	Đang tải xuống
+	Install All	Cài đặt tất cả
+	Install for All Apps	Cài đặt cho mọi ứng dụng
+	More Install All options	Tùy chọn khác cho Cài đặt tất cả
+	Install for Craft Apps Only	Chỉ cài đặt cho ứng dụng Craft
+	Install {style}	Cài đặt {style}
+	Installed on this system	Đã cài đặt trên hệ thống này
+	Installing	Đang cài đặt
+	Keep in Craft apps only	Chỉ giữ trong ứng dụng Craft
+	Kept in Craft apps only	Đang chỉ giữ trong ứng dụng Craft
+	Languages · {n}	Ngôn ngữ · {n}
+	{list} and {n} more	{list} và {n} mục khác
+	License	Giấy phép
+	License text	Nội dung giấy phép
+	Loading…	Đang tải…
+	Make available to all apps	Cho phép dùng trong mọi ứng dụng
+	No styles	Không có kiểu nào
+	Not curated	Chưa được thẩm định
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Họ phông này đến từ nguồn bạn đã thêm ({url}). Craft không thẩm định phông chữ hay giấy phép của nguồn này.
+	Select a font to see its styles.	Chọn một phông chữ để xem các kiểu của phông đó.
+	Notice	Thông báo pháp lý
+	Only in Craft apps: {reason}	Chỉ dùng được trong ứng dụng Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Xem trước sẽ tải phông chữ này ({size}) xuống cho phiên làm việc này mà không cài đặt.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Gỡ tất cả
+	Remove {style}	Gỡ {style}
+	Removing	Đang gỡ
+	Retry	Thử lại
+	Show License Text	Hiện nội dung giấy phép
+	Show Notice	Hiện thông báo pháp lý
+@plural	{n} style|{n} styles	{n} kiểu
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	Đã cài đặt {n} kiểu
+	Some styles haven't been copied to your system's fonts folder yet	Một số kiểu chưa được sao chép vào thư mục phông chữ của hệ thống
+	System fonts are removed with your system's own font tools.	Phông chữ hệ thống được gỡ bằng công cụ phông chữ của chính hệ thống.
+	Remove it with your system's font tools	Hãy gỡ bằng công cụ phông chữ của hệ thống
+	Updating system fonts	Đang cập nhật phông chữ hệ thống
+	Upstream: {url}	Dự án gốc: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Không thể gỡ các bản sao khỏi thư mục phông chữ của hệ thống: {error}
+	Preview of {family} unavailable	Không thể xem trước {family}
+	Unavailable	Không khả dụng
+	Add a source	Thêm nguồn
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Nguồn bạn thêm không được thẩm định: chỉ thêm những chỉ mục bạn tin cậy. Mọi phông chữ vẫn được đối chiếu với chỉ mục của nguồn trước khi sử dụng.
+	Added. It downloads once downloads are allowed.	Đã thêm. Nguồn sẽ được tải xuống khi bạn cho phép tải xuống.
+	Allow downloads to update	Cho phép tải xuống để cập nhật
+	Changed since added	Đã thay đổi kể từ khi thêm
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Chỉ mục tại địa chỉ này không phải là chỉ mục được tải xuống lần đầu. Hãy kiểm tra nguồn trước khi cài đặt từ đó.
+	The source couldn't be added: {error}	Không thể thêm nguồn: {error}
+	The source couldn't be removed: {error}	Không thể gỡ nguồn: {error}
+	Downloading the sources…	Đang tải các nguồn xuống…
+@plural	{n} family|{n} families	{n} họ phông
+	Index address	Địa chỉ chỉ mục
+	Font list from {date}	Danh sách phông chữ ngày {date}
+	Remove {source}	Gỡ {source}
+	Font sources	Nguồn phông chữ
+	Update sources	Cập nhật nguồn
+	All categories	Tất cả thể loại
+	All sources	Tất cả nguồn
+	Allow Downloads	Cho phép tải xuống
+	Allow font downloads	Cho phép tải phông chữ xuống
+	Alphabet	Bảng chữ cái
+	Answer the question about downloads first.	Trước tiên, hãy trả lời câu hỏi về việc tải xuống.
+	Any language	Mọi ngôn ngữ
+	Any script	Mọi hệ chữ viết
+	Apply {family}	Áp dụng {family}
+	Cancel the download of {family}	Hủy tải xuống {family}
+	Families	Họ phông
+	Clear Filters	Xóa bộ lọc
+	Clear Search	Xóa tìm kiếm
+	Keep fonts in Craft apps only	Chỉ giữ phông chữ trong ứng dụng Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Khi tắt: việc cài đặt cũng sao chép phông chữ vào thư mục phông chữ của hệ thống để mọi ứng dụng dùng được. Phông chữ đã cài đặt vẫn giữ thiết lập riêng.
+	From each font's source, only when you install or preview a font.	Từ nguồn của từng phông chữ, chỉ khi bạn cài đặt hoặc xem trước phông.
+	Downloads are off	Tải xuống đang tắt
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Phông chữ chưa cài đặt sẽ hiện mẫu khi bạn xem trước. Không có gì được tải xuống cho đến khi bạn cho phép.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Bộ lọc đang thu hẹp danh sách. Hãy xóa bộ lọc để tìm trong mọi phông chữ.
+@plural	Filters: {n} on|Filters: {n} on	Bộ lọc: đang bật {n}
+	Hide installed fonts	Ẩn phông chữ đã cài đặt
+	The font indexes can't be read: {error}	Không thể đọc các chỉ mục phông chữ: {error}
+	Install {family}	Cài đặt {family}
+	Fonts you install from Browse go here, for every Craft app.	Phông chữ bạn cài đặt từ “Duyệt” nằm ở đây, dùng được trong mọi ứng dụng Craft.
+	Installed from {source}	Đã cài đặt từ {source}
+	The {source} family of this name is installed. Install offers to replace it.	Họ phông cùng tên của {source} đã được cài đặt. Khi bạn chọn “Cài đặt”, ứng dụng sẽ hỏi có thay thế không.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Mọi ứng dụng Craft đều dùng phông chữ trong kho phông chữ. Phông chữ hệ thống được thêm và gỡ bằng công cụ phông chữ của chính hệ thống.
+	Nothing is installed until you allow downloads.	Không có gì được cài đặt cho đến khi bạn cho phép tải xuống.
+	Can't open the font list	Không thể mở danh sách phông chữ
+	The list on this computer is damaged. Your installed fonts still work.	Danh sách trên máy tính này bị hỏng. Các phông chữ đã cài đặt vẫn dùng được.
+	A newer font list couldn't be used in full, so the list in use stays.	Không thể dùng toàn bộ danh sách phông chữ mới hơn, nên danh sách hiện tại được giữ nguyên.
+	A newer font list needs an app update.	Cần cập nhật ứng dụng để dùng danh sách phông chữ mới hơn.
+	A newer font list failed its check, so it wasn't used.	Danh sách phông chữ mới hơn không vượt qua bước kiểm tra nên không được dùng.
+	The font list offered is older than the one in use, so it wasn't used.	Danh sách phông chữ nhận được cũ hơn danh sách đang dùng nên không được dùng.
+	Couldn't check for a newer font list. Showing the built-in list.	Không thể kiểm tra danh sách phông chữ mới hơn. Đang hiện danh sách tích hợp sẵn.
+	Couldn't check for a newer font list. Showing the list from {date}.	Không thể kiểm tra danh sách phông chữ mới hơn. Đang hiện danh sách ngày {date}.
+	Loading fonts…	Đang tải phông chữ…
+	Looking for installed fonts…	Đang tìm phông chữ đã cài đặt…
+	More options for {family}	Tùy chọn khác cho {family}
+	{shown} of {total} families	{shown} trong số {total} họ phông
+	No installed fonts match	Không có phông chữ đã cài đặt nào khớp
+	No fonts match	Không có phông chữ nào khớp
+	No fonts match “{text}”	Không có phông chữ nào khớp với “{text}”
+	This family comes from a source you added. Craft doesn't review it.	Họ phông này đến từ nguồn bạn đã thêm. Craft không thẩm định họ phông này.
+	You're offline	Bạn đang ngoại tuyến
+	Samples load when you reconnect.	Mẫu sẽ được tải khi bạn kết nối lại.
+	Font previews are unavailable	Không thể xem trước phông chữ
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Không thể kết nối với máy chủ xem trước {server}: {error}. Hãy kiểm tra địa chỉ trong Cài đặt → Nâng cao.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {percent}% trong tổng số {size}
+	Remove…	Gỡ…
+	Try {family} again	Thử lại {family}
+	Same name installed	Đã cài đặt phông trùng tên
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Một phông chữ được cài đặt bên ngoài kho phông chữ đã có tên này. Hãy gỡ phông đó bằng công cụ phông chữ của hệ thống để cài đặt phông này.
+	Sample Text	Văn bản mẫu
+@id	fontsBrowse.script	Hệ chữ viết
+	Search fonts	Tìm phông chữ
+	Search installed fonts	Tìm phông chữ đã cài đặt
+	Selected text	Văn bản đã chọn
+	Sentence	Câu
+	Show Details	Hiện chi tiết
+	Show Installed	Hiện phông chữ đã cài đặt
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	Không thể tải {n} nguồn phông chữ
+	Try Again	Thử lại
+	Try another name.	Hãy thử tên khác.
+	Your text	Văn bản của bạn
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} ({size}) sẽ được tải xuống từ {source}. Lựa chọn của bạn áp dụng cho mọi ứng dụng ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} ({size}) sẽ được tải xuống từ {host}, máy chủ của {source}, một nguồn bạn đã thêm. Lựa chọn của bạn áp dụng cho mọi ứng dụng ArtCraft.
+	Allow font downloads?	Cho phép tải phông chữ xuống?
+	Downloads stay allowed until you turn them off.	Việc tải xuống vẫn được cho phép cho đến khi bạn tắt.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager tải {family} ({size}) xuống từ {source} và kiểm tra mọi tệp trước khi sử dụng.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager tải {family} ({size}) xuống từ {host}, máy chủ của {source}, một nguồn bạn đã thêm, và kiểm tra mọi tệp trước khi sử dụng.
+	Download from {source}?	Tải xuống từ {source}?
+	The Craft apps only setting couldn't be applied: {error}	Không thể áp dụng thiết lập chỉ giữ trong ứng dụng Craft: {error}
+	Download canceled.	Đã hủy tải xuống.
+	{family} is installed.	Đã cài đặt {family}.
+	Font store	Kho phông chữ
+	Handwriting	Chữ viết tay
+	Monospace	Đơn cách
+	There are no font files to remove.	Không có tệp phông chữ nào để gỡ.
+	Not Now	Để sau
+	Only you can make this change, with your own click or key press. An automation client can't.	Chỉ bạn mới có thể thực hiện thay đổi này, bằng cách tự nhấp chuột hoặc nhấn phím. Ứng dụng khách tự động hóa không thể thực hiện.
+	{family} couldn't be removed: {error}	Không thể gỡ {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Các ứng dụng Craft sẽ ngừng dùng phông chữ này. Tài liệu dùng phông này sẽ hiện bằng phông khác thay thế.
+	Remove {family}?	Gỡ {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} đã được cài đặt từ {installed}. Thay thế bằng phiên bản của {source}?
+	Replace {family}?	Thay thế {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	Đang cài đặt {family} từ {installed}. Khi hoàn tất, bạn có thể thay thế bằng phiên bản của {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Đang gỡ một phông chữ từ {installed}. Hãy thử lại khi hoàn tất.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Một phông chữ được cài đặt bên ngoài kho phông chữ đã có tên của {family} hoặc của một trong các kiểu thuộc họ phông này, và kho phông chữ không thể thay thế phông đó. Để cài đặt phiên bản của {source}, trước tiên hãy gỡ phông đó bằng công cụ phông chữ của hệ thống.
+	{family} can't be installed	Không thể cài đặt {family}
+	Sans serif	Không chân
+	Serif	Có chân
+	The download setting couldn't be saved: {error}	Không thể lưu thiết lập tải xuống: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Không thể cập nhật phông chữ của {families} trong thư mục phông chữ của hệ thống. Hãy mở một họ phông để xem lý do.
+	Your system's fonts folder couldn't be updated: {error}	Không thể cập nhật thư mục phông chữ của hệ thống: {error}
 	Fonts in Document	Phông trong tài liệu
 	Fonts in Document: {count}	Phông trong tài liệu: {count}
 	fonts not copied: {fonts}	phông chữ chưa được sao chép: {fonts}
@@ -2175,7 +2345,7 @@ digits	Hindi	Hindi
 	Horizontal Plane	Mặt phẳng ngang
 	Horizontal Scale %	Tỷ lệ ngang %
 	Horizontal:	Ngang:
-	How colours outside the press's gamut are separated.	Cách tách màu ngoài dải màu của máy in.
+	How colors outside the press's gamut are separated.	Cách tách màu ngoài dải màu của máy in.
 	Hue	Sắc độ
 	Hue Shift	Dịch chuyển sắc độ
 	Hue/Saturation…	Sắc độ/Độ bão hòa…

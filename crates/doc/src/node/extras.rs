@@ -291,6 +291,11 @@ pub struct NodeExtras {
     /// [`crate::intertwine::MarkRaised`] has the mark. Documents save it, for the copies that Expand
     /// leaves in a compound shape or in a group with a Pathfinder effect.
     pub raised_copy: bool,
+    /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
+    /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
+    /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
+    /// pieces, and leave the pieces apart when none can be built. Documents do not save it.
+    pub object_pieces: bool,
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
@@ -387,6 +392,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clipping: false,
     repeater_copies: false,
     raised_copy: false,
+    object_pieces: false,
     pattern_tiles: false,
     instance_art: false,
     placed_around: None,
