@@ -2233,12 +2233,12 @@ impl<'p> Builder<'p> {
     }
 
     /// Place a DeviceN image that mixes spot inks with other colorants as one native separated TIFF,
-    /// a plate per ink in source order ([`crate::import_color::Colors::mixed_raster_inks`] says
-    /// which images it keeps). `false` when the image's space doesn't mix a spot ink with
-    /// other colorants, and, with a warning, when such an image can't be kept that way: the caller
-    /// then draws its alternate appearance. A drawing context
-    /// that can't keep it (overprint, blending, opacity, masks, groups) is decided apart from
-    /// a plain one, so the same image drawn plainly elsewhere still keeps its plates.
+    /// a plate per ink in source order ([`crate::import_color::Colors::defined_raster_inks`] and
+    /// [`crate::import_color::Colors::mixed_raster_inks`] say which images it keeps). `false` when
+    /// the image's space doesn't mix a spot ink with other colorants, and, with a warning, when
+    /// such an image can't be kept that way: the caller then draws its alternate appearance. A
+    /// drawing context that can't keep it (overprint, blending, opacity, masks, groups) is decided
+    /// apart from a plain one, so the same image drawn plainly elsewhere still keeps its plates.
     pub(super) fn draw_mixed_raster(
         &mut self,
         key: u128,
@@ -2246,7 +2246,8 @@ impl<'p> Builder<'p> {
         transform: Affine,
         space: Option<&craft::pdf::syntax::object::Object<'_>>,
     ) -> bool {
-        use crate::import_image::{mixed_ink_pixels, mixed_ink_samples, mixed_ink_space};
+        use crate::import_image::{has_mask, ink_amounts, mixed_ink_pixels, mixed_ink_samples, mixed_ink_space};
+        use vectorcraft_doc::cmyk::reserved;
         use vectorcraft_doc::separated::Separated;
 
         let key = key ^ 0xf183_5fd4_52cf_a495_d59b_ea39_86e3_1c79;
@@ -2265,7 +2266,8 @@ impl<'p> Builder<'p> {
                 _ => true,
             });
         let color_override = self.scan.cmyk_defaults.get(&r.stream().dict().obj_id()) != Some(&false);
-        let plain = plain && !color_override;
+        // Transfer functions change the alternate appearance, not the ink amounts.
+        let plain = plain && !color_override && !self.scan.has_transfer_images;
         let (w, h) = (r.width(), r.height());
         if plain && let Some(&(sx, sy)) = self.raster_scales.get(&key) {
             let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
@@ -2287,35 +2289,43 @@ impl<'p> Builder<'p> {
                 return Err("mixed DeviceN images with unsupported graphics state use their alternate appearance");
             }
             let bad_samples = "mixed DeviceN images with unsupported or unreadable samples or masks use their alternate appearance";
-            let pixels = mixed_ink_pixels(r, names.len()).ok_or(bad_samples)?;
             let unsupported =
                 "mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance";
-            let inks = self.colors.mixed_raster_inks(&space, &names).ok_or(unsupported)?;
-            let img = mixed_ink_samples(r, &names, pixels).ok_or(bad_samples)?;
-            if !inks.shows(&img.samples) {
-                return Err(unsupported);
-            }
-            let crate::import_color::RasterInks { mut plates, spots, .. } = inks;
-            for plate in &mut plates {
-                plate.data.reserve_exact(pixels);
-            }
-            for px in img.samples.chunks_exact(names.len()) {
-                for (plate, &v) in plates.iter_mut().zip(px) {
-                    plate.data.push(v);
-                }
-            }
             let unread = "mixed DeviceN images whose separated image could not be stored use their alternate appearance";
+            let defined = if r.default_color_space().is_none() { self.colors.defined_raster_inks(&space, &names) } else { None };
+            let (inks, samples, alpha, scales) = match defined {
+                // Its mask, of any kind, is read once its plates are kept.
+                Some(inks) => {
+                    let (decoded, samples) = ink_amounts(r.stream(), names.len(), w, h).ok_or(bad_samples)?;
+                    inks.shows_mix(&decoded, &samples).then_some(()).ok_or(unsupported)?;
+                    (inks, samples, None, (1.0, 1.0))
+                }
+                None => {
+                    let pixels = mixed_ink_pixels(r, names.len()).ok_or(bad_samples)?;
+                    let inks = self.colors.mixed_raster_inks(&space, &names).ok_or(unsupported)?;
+                    let img = mixed_ink_samples(r, &names, pixels).ok_or(bad_samples)?;
+                    inks.shows(&img.samples).then_some(()).ok_or(unsupported)?;
+                    (inks, img.samples, img.alpha, img.scale_factors)
+                }
+            };
+            let any_mask = inks.defined() && has_mask(r.stream());
+            let crate::import_color::RasterInks { mut plates, spots, .. } = inks;
+            for (i, plate) in plates.iter_mut().enumerate() {
+                plate.data = reserved(samples.len() / names.len()).map_err(|_| unread)?;
+                plate.data.extend(samples.iter().skip(i).step_by(names.len()));
+            }
+            drop(samples);
             let separated = Separated::new(w, h, plates).ok_or(unread)?;
             let blob = ImageBlob::separated_tiff(&separated, None, &[]).ok_or(unread)?;
-            let alpha = match img.alpha {
+            let alpha = match alpha {
                 Some(a) if a.data.iter().any(|&v| v != 255) => {
                     Some(ImageBlob::new("image/png", super::state::gray_png(a.data, a.width, a.height).ok_or(unread)?))
                 }
                 _ => None,
             };
-            Ok((blob, alpha, spots, img.scale_factors))
+            Ok((blob, alpha, any_mask, spots, scales))
         })();
-        let (blob, alpha, spots, (sx, sy)) = match read {
+        let (blob, alpha, any_mask, spots, (sx, sy)) = match read {
             Ok(image) => image,
             Err(why) => {
                 self.mixed_raster_declines.insert((key, plain));
@@ -2329,7 +2339,13 @@ impl<'p> Builder<'p> {
             self.image_keys.insert(mkey, (k, w, h));
         }
         let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
-        let mask = self.placed_alpha_mask(mkey, w, h, xf);
+        let mask = if any_mask {
+            // When it can't be decoded for its mask it is left out, with a warning, as a CMYK image is.
+            let Ok(mask) = self.alpha_mask(key, r, w, h, xf) else { return true };
+            mask
+        } else {
+            self.placed_alpha_mask(mkey, w, h, xf)
+        };
         for (source, name, color) in spots {
             self.colors.mark_raster_ink(&source, &name, color);
         }

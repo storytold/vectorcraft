@@ -20,7 +20,9 @@ use craft::pdf::syntax::reader::{Reader, ReaderExt};
 use smallvec::SmallVec;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
-use vectorcraft_doc::separated::{InkPlate, MAX_NAME};
+use vectorcraft_doc::separated::{InkPlate, MAX_NAME, mixes_inks};
+
+use crate::import_image::DeviceNSamples;
 
 /// The longest `Debug` text read: a colour whose space is longer (a big sampled tint transform)
 /// imports as RGB.
@@ -50,10 +52,11 @@ const MAX_PROJECTION_PROGRAM: usize = 512;
 const MAX_PROJECTION_DICT: usize = 4096;
 const MAX_PROJECTION_TOKENS: usize = 32;
 const MAX_PROJECTION_STACK: usize = 16;
-/// The most distinct pixels [`RasterInks::shows`] remembers; past it, a pixel is evaluated each
-/// time it comes.
+/// Most inks of a mixed raster whose space defines its spot inks: PDF's own limit for DeviceN.
+const MAX_RASTER_INKS: usize = 32;
+/// Maximum number of distinct pixels a raster check remembers.
 const MAX_SHOWN_PIXELS: usize = 1 << 20;
-/// Pixels [`RasterInks::shows`] evaluates between checks for a cancelled import.
+/// Number of tint evaluations between cancellation checks.
 const SHOWN_CANCEL_EVERY: usize = 4096;
 
 /// The plates of a mixed-ink raster in source order, before their samples are read.
@@ -62,19 +65,36 @@ pub(crate) struct RasterInks {
     /// Each spot ink's name in the file, the swatch name proposed for it (its plate's) and its
     /// color at 100 %, reserved and marked used once the raster is stored.
     pub spots: Vec<(String, String, Color)>,
-    /// For three or more inks: the tint transform and the ink each CMYK channel copies, which
-    /// every pixel of the image must agree with ([`RasterInks::shows`]).
-    check: Option<(Function, [Option<usize>; 4])>,
+    /// How to check the alternate against the plates.
+    check: RasterCheck,
+}
+
+/// How the tint transform of a mixed-ink raster's space is known to show its inks.
+enum RasterCheck {
+    /// Proven for every pixel: a duotone's projection.
+    Proven,
+    /// It must copy each ink into CMYK channels of its own: the ink each channel copies.
+    Copies(Function, [Option<usize>; 4]),
+    /// The space defines its spot inks: it must mix the inks' CMYK equivalents ([`mixes_inks`]).
+    Mixes(Function),
 }
 
 impl RasterInks {
-    /// Does the tint transform show every pixel of `samples` (a byte per ink, interleaved) as the
-    /// plates' composite does? Always for a duotone, whose transform is proven a projection. For
-    /// more inks, each distinct pixel is evaluated once: the transform must copy each ink into its
-    /// channels there and leave the other channels empty. A cancelled import stops the check and
-    /// gets `false`: the image takes its alternate, and the import drops its result.
+    /// Does the raster's space define its spot inks itself ([`Colors::defined_raster_inks`])? Its
+    /// samples are then read whatever filters and Decode array they have.
+    pub fn defined(&self) -> bool {
+        matches!(self.check, RasterCheck::Mixes(_))
+    }
+
+    /// Does the transform project each ink into its own channels and leave other channels empty?
+    /// A duotone's projection is already proven. For other strict rasters, check the interleaved
+    /// 8-bit samples and return `false` on cancellation.
     pub fn shows(&self, samples: &[u8]) -> bool {
-        let Some((function, projection)) = &self.check else { return true };
+        let (function, projection) = match &self.check {
+            RasterCheck::Proven => return true,
+            RasterCheck::Copies(function, projection) => (function, projection),
+            RasterCheck::Mixes(_) => return false,
+        };
         let n = self.plates.len();
         if !(1..=PROCESS.len()).contains(&n) {
             return false;
@@ -94,17 +114,68 @@ impl RasterInks {
                 seen.insert(key);
             }
             let input: SmallVec<[f32; 4]> = px.iter().map(|&v| f32::from(v) / 255.0).collect();
-            eval_cmyk(function, &input).is_some_and(|out| out.iter().zip(projection).all(|(&v, input)| v == input.map_or(0, |i| px[i])))
+            eval_cmyk(function, &input)
+                .is_some_and(|out| out.iter().zip(projection).all(|(&v, input)| Some(v) == input.map_or(Some(0), |i| px.get(i).copied())))
+        })
+    }
+
+    /// Does the alternate at each decoded pixel agree with its stored plate amounts?
+    /// The amounts must come from the same samples. Returns `false` on cancellation.
+    pub fn shows_mix(&self, samples: &DeviceNSamples<'_>, amounts: &[u8]) -> bool {
+        let RasterCheck::Mixes(function) = &self.check else { return false };
+        let equivalents: Vec<[f32; 4]> = self.plates.iter().map(|p| p.cmyk).collect();
+        let n = equivalents.len();
+        if !(2..=MAX_RASTER_INKS).contains(&n) {
+            return false;
+        }
+        // Equal source samples have equal tints under the same Decode array.
+        let mut seen: HashSet<&[u8]> = HashSet::new();
+        let mut last = None;
+        let mut evaluated = 0usize;
+        samples.pixels_with_tints().zip(amounts.chunks_exact(n)).all(|((px, tints), stored)| {
+            if last == Some(px) {
+                return true;
+            }
+            last = Some(px);
+            if seen.contains(px) {
+                return true;
+            }
+            if evaluated.is_multiple_of(SHOWN_CANCEL_EVERY) && vectorcraft_doc::cancel::is_cancelled() {
+                return false;
+            }
+            evaluated += 1;
+            if seen.len() < MAX_SHOWN_PIXELS {
+                seen.insert(px);
+            }
+            let input: Tints = tints.collect();
+            let stored: Tints = stored.iter().map(|&v| f32::from(v) / 255.0).collect();
+            alternate_cmyk(function, &input).is_some_and(|shown| mixes_inks(&stored, &equivalents, shown))
         })
     }
 }
 
-/// The CMYK a tint transform gives `input`, in 8-bit steps; `None` when it gives other than four
-/// components or one that isn't a number.
+/// The CMYK a tint transform gives `input`, in 8-bit steps; `None` as for [`alternate_cmyk`].
 fn eval_cmyk(function: &Function, input: &[f32]) -> Option<[u8; 4]> {
+    alternate_cmyk(function, input).map(|out| out.map(|v| (v * 255.0).round() as u8))
+}
+
+/// The CMYK (0..1) a tint transform gives `input`; `None` when it gives other than four components
+/// or one that isn't a number.
+fn alternate_cmyk(function: &Function, input: &[f32]) -> Option<[f32; 4]> {
     let out = function.eval(input.iter().copied().collect())?;
     let out: [f32; 4] = out.as_slice().try_into().ok()?;
-    out.iter().all(|v| v.is_finite()).then(|| out.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+    out.iter().all(|v| v.is_finite()).then(|| out.map(|v| v.clamp(0.0, 1.0)))
+}
+
+/// Are the process inks `a` and `b` the same within half an 8-bit step?
+fn same_inks(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.5 / 255.0)
+}
+
+/// Can a mixed raster have a plate named `name`, a colorant of its space? Not `None`, which paints
+/// nothing, nor `All`, which prints on every plate.
+fn plate_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME && name != "None" && name != "All"
 }
 
 /// Does `dict` give `key` as a direct array of exactly `count` intervals `0 1`, as the two-ink
@@ -477,7 +548,7 @@ impl<'p> Colors<'p> {
             return self.projected_raster_inks(a, names);
         }
         let [first, second] = names else { return None };
-        if first == second || names.iter().any(|n| n.is_empty() || n.len() > MAX_NAME || n == "None" || n == "All") {
+        if first == second || !names.iter().all(|n| plate_name(n)) {
             return None;
         }
         let process = [first, second].map(|n| PROCESS.iter().position(|p| *p == n.as_str()));
@@ -512,7 +583,7 @@ impl<'p> Colors<'p> {
                 InkPlate { name, cmyk, data: Vec::new() }
             })
             .collect();
-        Some(RasterInks { plates, spots: vec![(source.clone(), name, color)], check: None })
+        Some(RasterInks { plates, spots: vec![(source.clone(), name, color)], check: RasterCheck::Proven })
     }
 
     /// [`Colors::mixed_raster_inks`] for three or four inks (each needs a process channel of its
@@ -522,9 +593,7 @@ impl<'p> Colors<'p> {
     /// a spot ink's channels make its color. The image's own pixels are checked later.
     fn projected_raster_inks(&mut self, a: &Array<'_>, names: &[String]) -> Option<RasterInks> {
         let mut unique = HashSet::new();
-        if names.len() > PROCESS.len()
-            || names.iter().any(|n| n.is_empty() || n.len() > MAX_NAME || n == "None" || n == "All" || !unique.insert(n.as_str()))
-        {
+        if names.len() > PROCESS.len() || !names.iter().all(|n| plate_name(n) && unique.insert(n.as_str())) {
             return None;
         }
         let process: Vec<Option<usize>> = names.iter().map(|n| PROCESS.iter().position(|p| *p == n.as_str())).collect();
@@ -582,7 +651,75 @@ impl<'p> Colors<'p> {
             };
             plates.push(InkPlate { name, cmyk, data: Vec::new() });
         }
-        Some(RasterInks { plates, spots, check: Some((function, projection)) })
+        Some(RasterInks { plates, spots, check: RasterCheck::Copies(function, projection) })
+    }
+
+    /// The plates of DeviceN space `a` of inks `names` in source order, and its spots to mark used
+    /// once the raster is stored, when the space's attributes define each spot ink as a Separation
+    /// space of its own (`/Colorants`, ISO 32000-1 §8.6.6.5) and its alternate is DeviceCMYK. Each plate
+    /// stands for the CMYK the tint transform (of any type, whatever filters it has) gives its ink
+    /// alone at 100 %. `None`, too, when the transform shows color for no ink, shows a process ink
+    /// as anything but itself, or gives a spot ink another CMYK color than the file defines it as.
+    /// The image's own pixels are checked later ([`RasterInks::shows_mix`]).
+    pub fn defined_raster_inks(&mut self, a: &Array<'_>, names: &[String]) -> Option<RasterInks> {
+        let mut unique = HashSet::new();
+        if !(2..=MAX_RASTER_INKS).contains(&names.len())
+            || a.data().len() > MAX_RASTER_SPACE_BYTES
+            || !names.iter().all(|n| plate_name(n) && unique.insert(n.as_str()))
+        {
+            return None;
+        }
+        let mut it = a.flex_iter();
+        it.next::<Name<'_>>()?;
+        let listed = it.next::<Array<'_>>()?;
+        if items(&listed).count() != names.len() || listed.iter::<Name<'_>>().any(|n| std::str::from_utf8(n.as_ref()).is_err()) {
+            return None;
+        }
+        // A separated image has no place for the profile of an ICC-based alternate.
+        if it.next::<Name<'_>>()?.as_ref() != b"DeviceCMYK" {
+            return None;
+        }
+        let function = Function::new(&it.next::<Object<'_>>()?)?;
+        let defined = it.next::<Dict<'_>>()?.get::<Dict<'_>>(b"Colorants")?;
+        let mut alone: Tints = names.iter().map(|_| 0.0).collect();
+        if !same_inks(alternate_cmyk(&function, &alone)?, [0.0; 4]) {
+            return None;
+        }
+        self.scan();
+        let mut plates = Vec::with_capacity(names.len());
+        let mut spots = Vec::new();
+        // The names this raster's plates take, so that no two get the same one.
+        let mut here: Vec<String> = names.iter().filter(|n| PROCESS.contains(&n.as_str())).cloned().collect();
+        for (i, source) in names.iter().enumerate() {
+            alone[i] = 1.0;
+            let shown = alternate_cmyk(&function, &alone)?.map(round3);
+            alone[i] = 0.0;
+            if let Some(channel) = PROCESS.iter().position(|p| *p == source.as_str()) {
+                let mut own = [0.0; 4];
+                own[channel] = 1.0;
+                if !same_inks(shown, own) {
+                    return None;
+                }
+                plates.push(InkPlate { name: source.clone(), cmyk: own, data: Vec::new() });
+                continue;
+            }
+            let separation = separation_color(&defined.get::<Array<'_>>(source.as_bytes())?, source)?;
+            let ink = self.inks.iter().find(|ink| ink.source == *source);
+            let color = ink.map_or(separation, |ink| ink.color);
+            // A definition in another model shows the ink its own way; the plates keep the CMYK.
+            let agrees = |color: Color| match color {
+                Color::Cmyk { c, m, y, k } => same_inks([c, m, y, k], shown),
+                _ => true,
+            };
+            if !agrees(separation) || !agrees(color) {
+                return None;
+            }
+            let name = self.raster_spot_name(source, color, &here)?;
+            here.push(name.clone());
+            spots.push((source.clone(), name.clone(), color));
+            plates.push(InkPlate { name, cmyk: shown, data: Vec::new() });
+        }
+        (!spots.is_empty()).then_some(RasterInks { plates, spots, check: RasterCheck::Mixes(function) })
     }
 
     /// Is the file's one definition of spot ink `source` the raster's space `a` (the same array, or
@@ -1174,6 +1311,19 @@ fn raster_tint<'a>(a: &Array<'a>, n: usize) -> Option<(Object<'a>, &'a [u8])> {
     }
     let std::borrow::Cow::Borrowed(program) = function.raw_data() else { return None };
     Some((tint, program))
+}
+
+/// The color at 100 % of the ink `name` in its Separation space `a`; `None` for another space, one
+/// of another ink, and one whose color can't be told.
+fn separation_color(a: &Array<'_>, name: &str) -> Option<Color> {
+    let mut it = a.flex_iter();
+    let (device_n, names) = ink_names(&mut it)?;
+    if device_n || names != [name] {
+        return None;
+    }
+    let alt = alt_model(&it.next::<Object<'_>>()?)?;
+    let full = Function::new(&it.next::<Object<'_>>()?)?.eval([1.0].into_iter().collect())?;
+    alt_color(alt, &full)
 }
 
 /// The ordered colorants and tint function of a DeviceN definition of two or more colorants with
