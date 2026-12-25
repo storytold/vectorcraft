@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_color::swatch::Swatch;
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
     Appearance, ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, Document, Fractions, GraphDesign, GraphKind, GraphSpec, MAX_GRAPH_CATEGORIES,
     MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PatternDef, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide,
@@ -276,11 +277,13 @@ pub(crate) fn settle_label_styles(doc: &mut Document, labels: GraphLabels, notes
     if unused.is_empty() {
         return;
     }
-    doc.walk(|n| {
-        for name in n.extras().graph.as_deref().map(designs).into_iter().flatten() {
-            unused.remove(&name);
-        }
-    });
+    for layer in &doc.layers {
+        walk_with_masks(layer, &mut |n| {
+            for name in n.extras().graph.as_deref().map(designs).into_iter().flatten() {
+                unused.remove(&name);
+            }
+        });
+    }
     doc.graph_designs.retain(|d| !unused.contains(&d.name));
     let mut free = doc.free_swatch_names();
     let mut taken: HashSet<String> = doc.patterns.iter().map(|p| p.name.clone()).collect();
@@ -1203,6 +1206,8 @@ impl<'a> Reader<'a> {
         });
         let (spec, designs) = spec.map(|(spec, tags, designs)| ((spec, tags), designs)).unzip();
         let axes_painted = live.as_ref().is_some_and(|r| r.axes_painted);
+        // [`settle_label_styles`] doesn't reach the graphs in opacity masks.
+        let in_mask = self.in_mask();
         let attached = spec.is_some_and(|(mut spec, tags)| {
             let Some(f) = self.frames.last_mut() else { return false };
             let at = only_kept(&f.children, g.siblings, &self.legacy_left_out);
@@ -1241,6 +1246,9 @@ impl<'a> Reader<'a> {
             spec.placed_art = art.children().and_then(|c| vectorcraft_doc::graph::graph_art_without_type(c));
             if let Some(labels) = live.as_ref().map(|r| r.labels).filter(|labels| labels.any()) {
                 if holds_text_slot(art, 0) {
+                    if in_mask {
+                        return false;
+                    }
                     // The labels come from the text document, which the import reads after the art.
                     self.graph_labels.styled.push((art.id, labels));
                 } else if !labels.keep(art, &mut spec, &|n| tags.contains_key(&n.id)) {

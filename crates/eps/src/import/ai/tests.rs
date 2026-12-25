@@ -20323,6 +20323,36 @@ fn a_graph_whose_labels_dont_show_their_style_later_is_plain_art_without_its_des
     assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars", "Bars 2"]);
     let painted = s.doc.swatches_iter().any(|s| matches!(&s.paint, Paint::Pattern { pattern, .. } if pattern == "Bars 2"));
     assert!(painted, "the swatch paints with the design's pattern");
+    // A graph in an opacity mask keeps the design it uses.
+    let both = format!("{labeled}{}", designed_columns(design));
+    let mut s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &both));
+    let layer = Arc::make_mut(&mut s.doc.layers[0]);
+    let graph = layer.children_mut().and_then(Vec::pop).expect("the graph without label styles");
+    assert!(graph.extras().graph.is_some(), "{graph:#?}");
+    layer.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Arc::unwrap_or_clone(graph), false)));
+    settle_label_styles(&mut s.doc, s.graph_labels, &mut vec![]);
+    assert_eq!((live_graphs(&s.doc).0.len(), s.doc.graph_designs.len(), s.doc.patterns.len()), (0, 1, 0));
+}
+
+/// A graph in a group of an opacity mask is live, but one whose labels are type of the text document and have a
+/// style comes in as its art, with the note: only the graphs of the layers get such styles later.
+#[test]
+fn a_graph_in_an_opacity_mask_with_styled_labels_of_the_text_document_is_plain_art() {
+    let slot = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let styled = plain_columns("%_0 0 Gx\n%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n");
+    for (graph, live) in [(live_graph(), 1), (styled, 0)] {
+        let graph = with_edges(&graph, &format!("{LEFT_EDGE}{slot}"));
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\nu\n{graph}U\nX+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        // The graph's records are on `%_` lines already.
+        let mask = on_hidden_lines(&mask).replace("%_%_", "%_");
+        let r = read(stream7(&layer7("Graph", &format!("{RED}{}f\n{mask}", rect_path(100.0, 100.0, 300.0, 200.0)))).as_bytes()).unwrap();
+        assert_eq!(r.warnings.iter().filter(|w| *w == GRAPH_PLAIN).count(), 1 - live, "{:?}", r.warnings);
+        let mut found = 0;
+        for layer in &r.doc.layers {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| found += usize::from(n.extras().graph.is_some()));
+        }
+        assert_eq!(found, live);
+    }
 }
 
 /// The pattern that such a design becomes again links to the file's graphic styles, and to the numbered name of
