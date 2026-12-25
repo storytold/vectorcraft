@@ -156,6 +156,7 @@ pollster = "1"
 # Every selection that holds this crate, as one for a change to the engine or the panels does, keeps
 # them. `cargo xtask shards` names a missing feature. `cargo build` leaves dev-dependencies out, so
 # the app ships without them.
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-svg = { workspace = true, features = ["tree-text"] }
 getrandom = { version = "0.4", features = ["std", "sys_rng"] }

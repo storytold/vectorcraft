@@ -52,6 +52,8 @@ pub struct Running {
     enlarging: Option<Arc<ai_enlarge::Progress>>,
     /// The Image Trace panel started it, and takes its result ([`crate::panels::image_trace::traced`]).
     from_panel: bool,
+    /// The command a person traces with and its params, for [`set_enlarge`].
+    asked: Option<(String, Value)>,
     /// Continue in Background: the progress window no longer shows it.
     pub hidden: bool,
     done: Receiver<Done>,
@@ -145,7 +147,8 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         })
         .map_err(|e| e.to_string())?;
     let started = crate::export_progress::now(app);
-    app.trace_runs.running.push(Running { started, doc, target, token, superseded: false, steps, enlarging, from_panel, hidden: false, done });
+    let asked = person.then(|| (command.to_string(), p));
+    app.trace_runs.running.push(Running { started, doc, target, token, superseded: false, steps, enlarging, from_panel, asked, hidden: false, done });
     // This frame may have asked for its next one before the trace started (`tick`): ask now.
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
@@ -153,6 +156,21 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
     let status = format!("{}…", crate::i18n::msg(LABEL));
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
+}
+
+/// The person set AI Enlarge to `on` while the object `target` of the document `doc` is traced for them: the trace
+/// starts again with it, with the rest of its params as they were.
+pub(crate) fn set_enlarge(app: &mut VectorcraftApp, doc: u64, target: NodeId, on: bool) {
+    let mut of_target = app.trace_runs.running.iter().filter(|r| r.doc == doc && r.target == target && !r.token.is_cancelled());
+    let Some((from_panel, Some((command, mut p)))) = of_target.next_back().map(|r| (r.from_panel, r.asked.clone())) else { return };
+    // (Without a value the preset may have its own.)
+    if p["params"]["enlarge"] == on {
+        return;
+    }
+    p["params"]["enlarge"] = json!(on);
+    if let Err(e) = start(app, &command, p, from_panel) {
+        app.status(e);
+    }
 }
 
 /// Applies the traces that are done (each frame), in the order they were started. Not while a

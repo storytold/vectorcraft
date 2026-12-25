@@ -499,8 +499,8 @@ pub(crate) fn access(app: &VectorcraftApp) -> Access {
 }
 
 /// Whether nobody is signed in, for a part of the window that shows it before the page has read the account. Then the
-/// shared list of accounts says it. The list is read once and may be unreadable, which counts as nobody. That sends
-/// nothing, and the password storage asks for nothing.
+/// shared list of accounts says it. The list is read once, and again after the window got the focus ([`tick`]). One that
+/// can't be read counts as nobody. That sends nothing, and the password storage asks for nothing.
 pub(crate) fn signed_out(app: &mut VectorcraftApp) -> bool {
     if let Some(account) = &app.artcraft_account.account {
         return !matches!(account, Account::SignedIn(_));
@@ -1148,6 +1148,10 @@ fn clear_copied_link(app: &mut VectorcraftApp) {
 pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     if app.services.artcraft.is_none() {
         return;
+    }
+    // Another Craft app may have signed in or out while the person was there.
+    if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+        app.artcraft_account.listed = None;
     }
     prefs_dialog::with_nested(app, |app, mut nested| {
         if nested.is_none() {

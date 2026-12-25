@@ -212,6 +212,7 @@ traced at its own size:
 - The settings trace photos, such as High Fidelity Photo.
 - The settings can't trace the enlarged picture. Flat Logo refuses some pictures.
 - The picture could not be enlarged. Try Again traces it again.
+- The picture was traced before the person signed in. Try Again traces it again.
 - The model's file was not downloaded. Try Again allows the download once more.
 
 The first trace that uses it downloads the model's file (19 MB) once. Cancel in the progress window stops

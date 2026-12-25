@@ -51,12 +51,9 @@ impl PictureEnlarger for Stand {
     fn enlarge(&self, picture: &TraceImage, may_download: bool, report: &(dyn Fn(EnlargeStep) -> bool + Sync)) -> Result<TraceImage, EnlargeError> {
         self.asked.lock().unwrap().push(may_download);
         let until_stopped = |step| {
-            let mut going = report(step);
+            let going = report(step);
             let _ = self.began.send(());
-            while going {
-                std::thread::yield_now();
-                going = report(step);
-            }
+            vectorcraft_testkit::wait_until("the enlarging to be stopped", || !going || !report(step));
             Err(EnlargeError::Stopped)
         };
         let does = *self.does.lock().unwrap();

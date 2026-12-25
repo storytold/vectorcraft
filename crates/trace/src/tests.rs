@@ -1048,7 +1048,7 @@ fn an_enlarged_image_keeps_the_rare_colors_its_own_size_keeps() {
     let specks = small(1, 5);
     let (own, large) = (paths(&specks, &p), enlarged(&specks));
     assert_eq!(own, 2);
-    assert!(paths(&large, &TraceParams { pixel_area: 1, ..p.enlarged(4) }) > own, "each speck is 16 pixels of the enlarged picture");
+    assert!(paths(&large, &TraceParams { enlarged_by: 1, ..p.enlarged(4) }) > own, "each speck is 16 pixels of the enlarged picture");
     assert_eq!(paths(&large, &p.enlarged(4)), own);
     // Patches of nine pixels are one of its colors, below Noise as they are.
     let patches = small(3, 4);
@@ -1060,21 +1060,39 @@ fn an_enlarged_image_keeps_the_rare_colors_its_own_size_keeps() {
     assert_eq!(paths(&enlarged(&both), &p.enlarged(4)), 6);
 }
 
+/// However loose Paths is, a round shape of an enlarged image keeps its curves.
+#[test]
+fn an_enlarged_image_keeps_its_curves_at_a_loose_paths() {
+    // With soft edges and with hard ones.
+    let lobed = |soft: bool| {
+        Raster::from_fn(480, 480, |x, y| {
+            let (dx, dy) = (f64::from(x) - 240.0, f64::from(y) - 240.0);
+            let outside = (dx.hypot(dy) - 150.0 - 40.0 * (3.0 * dy.atan2(dx)).cos() + 0.5).clamp(0.0, 1.0);
+            let light = (255.0 * if soft { outside } else { outside.round() }) as u8;
+            [light, light, light, 255]
+        })
+    };
+    for (paths, soft) in [(0.0, true), (0.0, false), (30.0, true), (30.0, false)] {
+        let p = TraceParams { paths, colors: 2, ignore_white: true, ..preset("6 Colors").unwrap() }.enlarged(4);
+        let made = trace(&lobed(soft), &p);
+        let straight = made.paths.iter().flat_map(|p| &p.path.subpaths).flat_map(|sp| &sp.anchors).filter(|a| a.h_out == a.p).count();
+        assert_eq!((made.paths.len(), straight), (1, 0), "Paths {paths}, soft {soft}: {} anchors", made.anchor_count());
+    }
+}
+
 #[test]
 fn an_enlarged_image_is_fitted_as_closely_as_its_own_size() {
     let tol = |p: &TraceParams| p.outline_style().tol;
-    let p = TraceParams { paths: 92.0, ..preset("6 Colors").unwrap() };
-    let large = p.enlarged(4);
-    assert!((tol(&large) - 4.0 * tol(&p)).abs() < 1e-9, "{} and {}", tol(&large), tol(&p));
-    // Looser than Paths can say: as loose as it goes.
-    assert_eq!(TraceParams { paths: 10.0, ..p.clone() }.enlarged(4).paths, 0.0);
-    let logo_tol = |paths: f64| crate::params::logo_tol(1.0 - paths / 100.0);
-    let logo = TraceParams { paths: 96.0, ..preset("Flat Logo").unwrap() };
-    assert!((logo_tol(logo.enlarged(4).paths) - 4.0 * logo_tol(96.0)).abs() < 1e-9);
+    let p = preset("6 Colors").unwrap();
+    // At every Paths, so that each step of it still counts.
+    for paths in [0.0, 50.0, 92.0] {
+        let p = TraceParams { paths, ..p.clone() };
+        assert_eq!(tol(&p.enlarged(4)), 4.0 * tol(&p), "Paths {paths}");
+    }
     // The stroke width is a length in every mode; Black and White keeps the rest.
-    let line = TraceParams { paths: 92.0, ..preset("Outline").unwrap() };
+    let line = preset("Outline").unwrap();
     let large = line.enlarged(4);
-    assert_eq!((large.noise, large.paths), (line.noise, line.paths));
+    assert_eq!((large.noise, tol(&large)), (line.noise, tol(&line)));
     assert_eq!(large.stroke_width, 4.0 * line.stroke_width);
     // A Noise near the top of its range does not wrap around.
     assert_eq!(TraceParams { noise: u32::MAX / 2, ..p }.enlarged(4).noise, u32::MAX);

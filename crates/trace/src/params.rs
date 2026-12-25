@@ -141,15 +141,19 @@ pub struct TraceParams {
     /// say nothing about it, which are saved without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enlarge: Option<bool>,
-    /// How many pixels of the image traced one pixel of the original is: 1, or more in settings that
-    /// [`enlarged`](Self::enlarged) made. The Automatic palette's least sizes of a rare color count
-    /// pixels of the original. Never read or saved.
+    /// How many times larger than the original the image is, across and down: 1, or more in settings
+    /// that [`enlarged`](Self::enlarged) made. The tolerance Paths stands for (not in Black and
+    /// White) and the Automatic palette's least sizes of a rare color count pixels of the original,
+    /// and the seam fills are wider. Never read or saved.
     #[serde(skip)]
-    pub pixel_area: u32,
+    pub enlarged_by: u32,
 }
 
 /// The longest side in pixels of an image that AI Enlarge enlarges.
 pub const ENLARGE_MAX_SIDE: u32 = 512;
+
+/// The tolerance of Paths 0, in pixels, for an image at its own size.
+pub(crate) const LOOSEST_TOL: f64 = 0.78;
 
 /// Why AI Enlarge leaves an image at its own size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,26 +162,6 @@ pub enum NotEnlarged {
     TooLarge,
     /// The settings trace a photo's tones ([`TraceParams::for_photos`]).
     Photo,
-}
-
-/// The farthest a fitted outline may be from the edge, in pixels, at `loose` (Paths 100 is 0, Paths 0 is 1).
-fn outline_tol(loose: f64) -> f64 {
-    0.08 + 0.7 * loose.powf(1.5)
-}
-
-/// [`outline_tol`] for Flat Logo.
-pub(crate) fn logo_tol(loose: f64) -> f64 {
-    0.04 + 0.2 * loose
-}
-
-/// The Paths setting whose tolerance is `tol`: the inverse of [`outline_tol`], or of [`logo_tol`] in
-/// Flat Logo mode. 0 when no setting is that loose.
-fn paths_for_tol(mode: Mode, tol: f64) -> f64 {
-    let loose = match mode {
-        Mode::Logo => (tol - 0.04) / 0.2,
-        _ => ((tol - 0.08).max(0.0) / 0.7).powf(2.0 / 3.0),
-    };
-    100.0 * (1.0 - loose.clamp(0.0, 1.0))
 }
 
 impl Default for TraceParams {
@@ -210,7 +194,7 @@ impl Default for TraceParams {
             logo_colors: Vec::new(),
             logo_white: true,
             enlarge: None,
-            pixel_area: 1,
+            enlarged_by: 1,
         }
     }
 }
@@ -238,28 +222,27 @@ impl TraceParams {
     }
 
     /// These settings for the same image `scale` times larger, so that the trace keeps the detail
-    /// asked for: Noise and the least size of a rare color grow with the area, the stroke width and
-    /// the tolerance Paths stands for with the side. Paths stops at 0, the loosest it goes. Black and
-    /// White keeps its Noise and Paths: the finer edges are what its trace gains.
+    /// asked for: Noise and the least size of a rare color grow with the area, the stroke width, the
+    /// tolerance Paths stands for and the seam fills with the side. Black and White keeps its Noise
+    /// and its tolerance: the finer edges are what its trace gains.
     #[must_use]
     pub fn enlarged(&self, scale: u32) -> Self {
-        let by = f64::from(scale.max(1));
-        let area = scale.max(1).saturating_pow(2);
-        let mut p = Self { stroke_width: self.stroke_width * by, pixel_area: self.pixel_area.saturating_mul(area), ..self.clone() };
+        let scale = scale.max(1);
+        let mut p =
+            Self { stroke_width: self.stroke_width * f64::from(scale), enlarged_by: self.enlarged_by.max(1).saturating_mul(scale), ..self.clone() };
         if self.mode != Mode::BlackAndWhite {
-            let unit = |default: f64| if self.paths.is_finite() { (self.paths / 100.0).clamp(0.0, 1.0) } else { default };
-            let tol = match self.mode {
-                Mode::Logo => logo_tol(1.0 - unit(0.6)),
-                _ => outline_tol(1.0 - unit(0.5)),
-            };
-            p.noise = self.noise.saturating_mul(area);
-            p.paths = paths_for_tol(self.mode, tol * by);
+            p.noise = self.noise.saturating_mul(scale.saturating_pow(2));
         }
         p
     }
 
+    /// How many pixels of the image one of the original's is ([`enlarged_by`](Self::enlarged_by)).
+    pub(crate) fn pixel_area(&self) -> usize {
+        (self.enlarged_by.max(1) as usize).saturating_pow(2)
+    }
+
     /// How outlines are fitted: Paths sets how closely the curves follow the edge (0.08 px at 100,
-    /// 0.33 px at 50, 0.78 px at 0) and, in Black and White below 100, how long the bumps along an
+    /// 0.33 px at 50, 0.78 px at 0; pixels of the original in an enlarged image) and, in Black and White below 100, how long the bumps along an
     /// edge are that are smoothed away (longer on a larger image), Corners the turn that makes a
     /// corner (35° at 100, 90° at 0).
     /// Straight edges are always lines; Snap Curves To Lines also straightens slightly curved ones,
@@ -268,9 +251,15 @@ impl TraceParams {
         // Parameters come from users and agents: a NaN or infinity must not reach the geometry.
         let unit = |v: f64, default: f64| if v.is_finite() { (v / 100.0).clamp(0.0, 1.0) } else { default };
         let snap = self.snap_curves_to_lines;
+        let pixel = if self.mode == Mode::BlackAndWhite { 1.0 } else { f64::from(self.enlarged_by.max(1)) };
+        let tol = pixel * (0.08 + 0.7 * (1.0 - unit(self.paths, 0.5)).powf(1.5));
+        let max_dev = logo::Style::default().max_dev;
         logo::Style {
             step: 0.25,
-            tol: outline_tol(1.0 - unit(self.paths, 0.5)),
+            tol,
+            // A looser tolerance than Paths 0 gives without an enlargement needs as much more room, or its fits would
+            // count as strayed.
+            max_dev: max_dev.max(max_dev * tol / LOOSEST_TOL),
             corner_deg: 90.0 - 55.0 * unit(self.corners, 0.75),
             snap: true,
             arcs: snap,

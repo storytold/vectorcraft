@@ -39,6 +39,8 @@ pub(crate) enum Line {
     Photo,
     /// The enlarged picture could not be traced with these settings.
     Refused,
+    /// This trace was made before the person signed in.
+    WasSignedOut,
     /// This trace could not enlarge its picture.
     Failed,
     /// The model's file could not be had, so the next trace will not enlarge its picture.
@@ -58,14 +60,19 @@ impl Line {
             ),
             Line::Photo => tl!("These settings trace photos, which AI Enlarge leaves at their own size.").into(),
             Line::Refused => tl!("These settings can't trace the enlarged picture, so it was traced at its own size.").into(),
+            Line::WasSignedOut => tl!("Traced without AI Enlarge, since nobody was signed in.").into(),
             Line::Failed => crate::i18n::msg(ENLARGE_FAILED),
             Line::NoModel => tl!("AI Enlarge was not downloaded, so pictures are traced at their own size.").into(),
         }
     }
 
-    /// Whether it is a warning, with Try Again beside the checkbox.
     fn is_warning(self) -> bool {
         matches!(self, Line::Failed | Line::NoModel)
+    }
+
+    /// Whether Try Again is beside the checkbox.
+    fn offers_another_try(self) -> bool {
+        self.is_warning() || self == Line::WasSignedOut
     }
 
     fn show(self, ui: &mut Ui) {
@@ -148,6 +155,7 @@ pub(super) fn row(app: &mut VectorcraftApp, target: &Target, params: &Value) -> 
             Some(EnlargeOutcome::Refused) => Line::Refused,
             Some(EnlargeOutcome::Used) => idle,
             _ if ai_enlarge::gave_up(app) => Line::NoModel,
+            Some(EnlargeOutcome::SignedOut) => Line::WasSignedOut,
             _ => idle,
         },
     };
@@ -168,13 +176,13 @@ pub(super) fn show(ui: &mut Ui, row: EnlargeRow) -> Option<Asked> {
                 if Button::new(tl!("Sign In")).tooltip(tl!("Sign in to ArtCraft in your browser")).show(ui).clicked() {
                     asked = Some(Asked::SignIn);
                 }
-            } else if row.line.is_warning() && Button::new(tl!("Try Again")).show(ui).clicked() {
+            } else if row.line.offers_another_try() && Button::new(tl!("Try Again")).show(ui).clicked() {
                 asked = Some(Asked::TryAgain);
             }
         });
         Stack::new().fill_width().indent(INDENT).show(ui, |ui, _| {
             let width = ui.available_width();
-            let lines = [Line::About, Line::SignIn, Line::TooLarge, Line::Photo, Line::Refused, Line::Failed, Line::NoModel];
+            let lines = [Line::About, Line::SignIn, Line::TooLarge, Line::Photo, Line::Refused, Line::WasSignedOut, Line::Failed, Line::NoModel];
             ui.set_min_height(lines.iter().map(|line| line.height(ui, width)).fold(0.0, f32::max));
             row.line.show(ui);
         });
@@ -182,12 +190,21 @@ pub(super) fn show(ui: &mut Ui, row: EnlargeRow) -> Option<Asked> {
     asked
 }
 
-/// The person set the checkbox: an image that is not traced yet starts with this from now on. Checking it also tries a
-/// download that failed once more.
+/// The person set the checkbox: an image that is not traced yet starts with this from now on, also one whose first trace
+/// is running. Checking it also tries a download that failed once more.
 pub(super) fn set(app: &mut VectorcraftApp, on: bool) {
     app.ui.image_trace_enlarge = on;
     if on {
         ai_enlarge::try_again(app);
+    }
+    let target = target(app);
+    // (An Image Trace object is traced again by the caller.)
+    if let Some((doc, id)) = target.object.filter(|_| !target.is_trace) {
+        // The panel shows the same box for this picture, also after a preset with a setting of its own.
+        if let Some(params) = app.ui.image_trace_panel.shown.params.as_object_mut() {
+            params.remove("enlarge");
+        }
+        crate::trace_runs::set_enlarge(app, doc, id, on);
     }
 }
 

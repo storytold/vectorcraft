@@ -146,7 +146,7 @@ pub(crate) fn quantize_keeping(img: &Raster, params: &TraceParams) -> (Quantized
                 // that color and of the color on the other side of it (see `rare_colours`).
                 let mut traced_as: Vec<TracedAs> = vec![];
                 if flat_auto {
-                    let (found, blends) = rare_colours(img, &own_choosing, &choose, &hk, &centers, params.pixel_area.max(1) as usize);
+                    let (found, blends) = rare_colours(img, &own_choosing, &choose, &hk, &centers, params.pixel_area());
                     if !found.is_empty() {
                         let common = centers.len();
                         traced_as = blends;

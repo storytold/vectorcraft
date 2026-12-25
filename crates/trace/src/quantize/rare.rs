@@ -68,7 +68,7 @@ struct RasterGroups<'a> {
     choose: &'a [bool],
     hk: &'a HistKey,
     group_of: &'a [u16],
-    /// How many of its pixels are one of the original's ([`TraceParams::pixel_area`](crate::TraceParams::pixel_area)).
+    /// How many of its pixels are one of the original's ([`TraceParams::enlarged_by`](crate::TraceParams::enlarged_by)).
     pixel_area: usize,
 }
 

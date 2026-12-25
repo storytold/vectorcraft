@@ -40,7 +40,7 @@ fn line(width: u32, signed_in: bool, preset: &str) -> Line {
 }
 
 /// Before the account page has read the account, the shared list says whether somebody is signed in. The list is asked
-/// once, and the account is left for the page to read.
+/// once each time the window gets the focus, and the account is left for the page to read.
 #[test]
 fn the_row_asks_the_shared_list_while_the_account_is_not_read() {
     for (listed, line) in [(true, Line::About), (false, Line::SignIn)] {
@@ -50,6 +50,9 @@ fn the_row_asks_the_shared_list_while_the_account_is_not_read() {
         assert_eq!((shown.line, shown.signed_out), (line, !listed));
         stand_in::unread(&mut app, !listed);
         assert_eq!(row_of_selection(&mut app), Some(shown), "asked once");
+        let input = egui::RawInput { events: vec![egui::Event::WindowFocused(true)], ..Default::default() };
+        egui::Context::default().run_ui(input, |ui| artcraft_account::tick(&mut app, ui.ctx())).textures_delta.clear();
+        assert_eq!(row_of_selection(&mut app).unwrap().signed_out, listed, "another app signed in or out");
     }
 }
 
@@ -137,6 +140,64 @@ fn signed_out_the_row_offers_the_sign_in_and_trace_works() {
     assert!(stand.asked.lock().unwrap().is_empty());
     panel.click("Sign In");
     assert_eq!(crate::prefs_dialog::page(&panel.app()), Some(artcraft_account::PAGE));
+}
+
+/// Signing in does not trace again by itself: the row says that this trace went without it, and offers to.
+#[test]
+fn a_trace_from_before_the_sign_in_can_be_made_again() {
+    let (app, _) = app(20, false, Does::Enlarges);
+    let mut panel = Panel::new(app, super::super::show);
+    panel.click("Trace");
+    stand_in::person(&mut panel.app(), true);
+    ai_enlarge::tick(&mut panel.app());
+    panel.frame();
+    assert!(panel.shows("Traced without AI Enlarge, since nobody was signed in."));
+    panel.click("Try Again");
+    assert_eq!(stored(&panel)["info"]["enlarge"], "used");
+    assert!(!panel.shows("Try Again"));
+}
+
+/// The box counts for the first trace of a picture while it runs: the trace starts again with it.
+#[test]
+fn the_box_changes_the_first_trace_while_it_runs() {
+    let (app, stand) = app(20, true, Does::Takes);
+    let mut panel = Panel::new(app, super::super::show);
+    panel.app().trace_runs.off_the_ui_thread = true;
+    panel.click("Enhanced");
+    panel.click("Trace");
+    panel.click(ROW);
+    assert!(!on(&panel));
+    assert!(crate::trace_runs::wait_until_done(&mut panel.app(), GIVE_UP), "the traces end");
+    crate::trace_runs::poll(&mut panel.app());
+    panel.frame();
+    let made = stored(&panel);
+    assert_eq!((&made["params"]["enlarge"], &made["info"]["enlarge"], &made["preset"]), (&json!(false), &Value::Null, &json!("Default")));
+    assert!(!on(&panel));
+    assert_eq!(panel.toggled("Enhanced"), Some(Mixed::Same(true)), "the rest of its settings stay");
+    assert!(stand.asked.lock().unwrap().len() <= 1);
+}
+
+/// So it does for a trace with a preset that has AI Enlarge on, and for the box outside the panel that started it.
+#[test]
+fn the_box_goes_over_the_preset_of_a_running_trace() {
+    for from_panel in [false, true] {
+        let (mut app, _) = app(20, true, Does::Takes);
+        app.trace_runs.off_the_ui_thread = true;
+        app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"enlarge": true}})).unwrap();
+        let mut panel = Panel::new(app, super::super::show);
+        if from_panel {
+            panel.click("Preset");
+            panel.click("Mine");
+            panel.click("Trace");
+        } else {
+            crate::trace_runs::start(&mut panel.app(), "imageTrace.make", json!({"preset": "Mine"}), false).unwrap();
+        }
+        set(&mut panel.app(), false);
+        assert!(crate::trace_runs::wait_until_done(&mut panel.app(), GIVE_UP), "the traces end");
+        crate::trace_runs::poll(&mut panel.app());
+        panel.frame();
+        assert_eq!((&stored(&panel)["params"]["enlarge"], on(&panel)), (&json!(false), false), "{from_panel}");
+    }
 }
 
 /// Automation can't start a sign-in from the row.

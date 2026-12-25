@@ -9409,6 +9409,7 @@ name = "vectorcraft"
 version = "0.25.3"
 dependencies = [
  "block2 0.6.2",
+ "chacha20",
  "clipboard-win",
  "craft",
  "craft-ai-client",
