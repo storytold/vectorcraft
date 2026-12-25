@@ -271,8 +271,8 @@ fn a_clip_round_a_layer_that_does_not_print_is_split_by_layer() {
     };
     let clips =
         |d: &Document, name: &str| d.layers.iter().filter(|l| l.name.as_deref() == Some(name)).flat_map(|l| clip_groups(l)).collect::<Vec<_>>();
-    // The four objects drawn, and the second clip group.
-    let (split, warned) = read(5);
+    // The four objects drawn, and the two more clip groups that a split can take.
+    let (split, warned) = read(6);
     assert!(!warned);
     assert_eq!(clips(&split, "Hidden"), [((40.0, 40.0), 2)]);
     assert_eq!(clips(&split, "Page 1"), [((40.0, 40.0), 2)]);
@@ -282,7 +282,7 @@ fn a_clip_round_a_layer_that_does_not_print_is_split_by_layer() {
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), count, "each object has its own id");
-    let (whole, warned) = read(4);
+    let (whole, warned) = read(5);
     assert!(warned);
     assert_eq!((clips(&whole, "Hidden"), clips(&whole, "Page 1")), (vec![], vec![((40.0, 40.0), 4)]));
 }
@@ -319,7 +319,8 @@ fn a_transparency_group_with_art_outside_the_groups_prints_whole() {
 }
 
 /// The art of a hidden layer stays hidden, and the other art in one transparency or clip group with
-/// it stays visible: on the layer that doesn't print when all of it is on that layer.
+/// it stays visible: on the layer that doesn't print when all of it is on that layer. A clip leaves
+/// the hidden art on its own layer.
 #[test]
 fn art_of_a_hidden_layer_stays_hidden_in_one_group_with_other_art() {
     let hidden = ocg("Off", "/Usage << /View << /ViewState /OFF >> >>");
@@ -347,6 +348,8 @@ fn art_of_a_hidden_layer_stays_hidden_in_one_group_with_other_art() {
         let printed: Vec<Color> = colors_by_print(&r.document).into_iter().filter(|(_, prints)| *prints).map(|(c, _)| c).collect();
         assert_eq!(printed, shows[shows.len() - prints..], "{content}");
         assert_eq!(r.warnings.iter().any(|w| w.contains(PRINTS)), warns, "{content}");
+        let own = r.document.layers.iter().find(|l| l.name.as_deref() == Some("Off")).map_or(vec![], |l| clip_groups(l));
+        assert_eq!(own, if opacity < 1.0 { vec![] } else { vec![((40.0, 40.0), 1)] }, "{content}");
     }
 }
 

@@ -7,8 +7,8 @@ use super::entry::{
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MixedClip, PatternReading, Saved, TextElement, WithheldArt, bounds,
-    gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MORE_WAYS_TO_SHOW, MixedClip, PatternReading, Saved, Shows, TextElement,
+    bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
@@ -333,73 +333,35 @@ impl<'p> Builder<'p> {
     /// the art there. Not one that is hidden or doesn't print, which would hide it or leave it out
     /// of prints: then it stays outside the groups.
     fn shown_group(&self, group: Option<usize>) -> Option<usize> {
-        group.or_else(|| self.current_group()).filter(|g| !self.withheld(Some(*g)))
+        group.or_else(|| self.current_group()).filter(|g| self.shows(Some(*g)) == Shows::Printed)
     }
 
-    /// Whether the layer of `group` is hidden or doesn't print.
-    fn withheld(&self, group: Option<usize>) -> bool {
-        group.is_some_and(|g| g == UNSORTED || self.scan.withheld.contains(&g))
-    }
-
-    /// Whether the layer of `group` shows but doesn't print.
-    fn shows_only(&self, group: Option<usize>) -> bool {
-        group.is_some_and(|g| self.scan.withheld.contains(&g) && !self.scan.hidden.contains(&g))
-    }
-
-    /// The group that art drawn in the groups `drawn`, all on layers that are hidden or don't print,
-    /// goes to as one object: a visible one if there is one, so that its art still shows.
-    fn withheld_group(&self, drawn: &[Option<usize>]) -> Option<usize> {
-        drawn.iter().copied().find(|g| self.shows_only(*g)).or_else(|| drawn.first().copied()).flatten()
-    }
-
-    /// Hide each of `art`, drawn in its group of `drawn`, whose layer is hidden: the object they are
-    /// in goes to a visible layer.
-    fn hide_hidden(&self, art: &mut [Arc<Node>], drawn: &[Option<usize>]) {
-        for (n, g) in art.iter_mut().zip(drawn) {
-            if g.is_some_and(|g| g == UNSORTED || self.scan.hidden.contains(&g)) {
-                Arc::make_mut(n).visible = false;
-            }
+    /// Where the art drawn in `group` shows, by its layer. Art whose layer can't be told goes to a
+    /// hidden one.
+    fn shows(&self, group: Option<usize>) -> Shows {
+        match group {
+            Some(g) if g == UNSORTED || self.scan.hidden.contains(&g) => Shows::Nowhere,
+            Some(g) if self.scan.withheld.contains(&g) => Shows::OnScreen,
+            _ => Shows::Printed,
         }
     }
 
     /// The group that a clip or form kept as one object goes to: `group`, its own, else
-    /// [`Self::shown_group`]. `drawn`: the group each object in it was drawn in. When some of them
-    /// are on layers that are hidden or don't print, or `group` is such a layer, it goes where its
-    /// other art goes, so that art still shows and prints.
+    /// [`Self::shown_group`]. `drawn`: the group each object in it was drawn in. When `group` or one
+    /// of them is on a layer that is hidden or doesn't print, it goes to the first of the layers of
+    /// its art that shows most, so that art still shows and prints.
     fn frame_group(&self, group: Option<usize>, drawn: &[Option<usize>]) -> Option<usize> {
         let rest = self.shown_group(group);
-        if !self.withheld(group) && !drawn.iter().any(|g| self.withheld(*g)) {
+        if drawn.iter().chain([&group]).all(|g| self.shows(*g) == Shows::Printed) {
             return group.or(rest);
         }
-        if drawn.iter().all(|g| self.withheld(*g)) {
-            return self.withheld_group(drawn);
-        }
-        drawn.iter().copied().find(|g| g.is_some() && !self.withheld(*g)).flatten().or(rest)
+        drawn.iter().copied().min_by_key(|g| (self.shows(*g), g.is_none())).flatten().or(rest)
     }
 
-    /// [`Self::hide_hidden`] when `art` goes to a visible layer that doesn't print
-    /// ([`Self::withheld_group`]).
-    fn hide_beside(&self, art: &mut [Arc<Node>], drawn: &[Option<usize>]) {
-        if drawn.iter().any(|g| self.shows_only(*g)) {
-            self.hide_hidden(art, drawn);
-        }
-    }
-
-    /// `art`, each drawn in its group of `drawn`, stays in one transparency group, which composites
-    /// it together and so can't be split by layer.
-    fn settle_group(&mut self, art: &mut [Arc<Node>], drawn: &[Option<usize>]) {
-        if self.is_mixed(art, drawn) {
-            self.keep_whole(art, drawn);
-        } else {
-            self.hide_beside(art, drawn);
-        }
-    }
-
-    /// Whether `art`, each drawn in its group of `drawn`, is partly on layers that are hidden or
-    /// don't print, and partly not, also inside its clip groups.
+    /// Whether `art`, each drawn in its group of `drawn`, is on layers that don't all show alike
+    /// ([`Self::shows`]), also inside its clip groups.
     fn is_mixed(&self, art: &[Arc<Node>], drawn: &[Option<usize>]) -> bool {
-        let apart = drawn.iter().filter(|g| self.withheld(**g)).count();
-        (apart > 0 && apart < drawn.len()) || art.iter().any(|n| self.mixed.contains_key(&n.id))
+        drawn.windows(2).any(|g| self.shows(g[0]) != self.shows(g[1])) || art.iter().any(|n| self.mixed.contains_key(&n.id))
     }
 
     /// Note the clip group `n`, whose art was drawn in the groups `drawn`, when its art is mixed
@@ -408,7 +370,6 @@ impl<'p> Builder<'p> {
         let NodeKind::Group { children, clip: true } = &mut n.kind else { return };
         let [_, art @ ..] = children.as_mut_slice() else { return };
         if !self.is_mixed(art, &drawn) {
-            self.hide_beside(art, &drawn);
             return;
         }
         let depth = art.iter().filter_map(|c| self.mixed.get(&c.id)).map(|m| m.depth + 1).max().unwrap_or_default();
@@ -419,12 +380,19 @@ impl<'p> Builder<'p> {
         self.mixed.insert(n.id, MixedClip { drawn, depth });
     }
 
-    /// Keep `art`, each drawn in its group of `drawn`, in one object on a layer that shows and
-    /// prints: its art on hidden layers is hidden, also inside its clip groups, and art on layers
-    /// that don't print is warned about.
+    /// Keep `art`, each drawn in its group of `drawn`, in one object on the layer of
+    /// [`Self::frame_group`], when it is mixed ([`Self::is_mixed`]): its art on hidden layers is
+    /// hidden, also inside its clip groups, and art that prints there but not on its own layer is
+    /// warned about.
     fn keep_whole(&mut self, art: &mut [Arc<Node>], drawn: &[Option<usize>]) {
-        self.hide_hidden(art, drawn);
-        if drawn.iter().any(|g| self.shows_only(*g)) {
+        if !self.is_mixed(art, drawn) {
+            return;
+        }
+        let shows: Vec<Shows> = drawn.iter().map(|g| self.shows(*g)).collect();
+        for (n, _) in art.iter_mut().zip(&shows).filter(|(_, s)| **s == Shows::Nowhere) {
+            Arc::make_mut(n).visible = false;
+        }
+        if shows.contains(&Shows::Printed) && shows.contains(&Shows::OnScreen) {
             self.warn(WITHHELD_ART_PRINTS);
         }
         for n in art {
@@ -436,56 +404,46 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// Split the clip group `n` that [`Self::note_mixed`] noted in two, one for each layer: its art
-    /// on layers that show and print, and the rest. Anything else stays as it is.
-    fn split_mixed(&mut self, mut n: Arc<Node>) -> (Arc<Node>, Option<WithheldArt>) {
-        let Some(MixedClip { drawn, .. }) = self.mixed.remove(&n.id) else { return (n, None) };
-        // The second group is one the file doesn't draw, so it counts as an object too.
-        let Some(left) = self.objects_left.checked_sub(1) else {
+    /// `n`, drawn in `group`, or when it is a clip group that [`Self::note_mixed`] noted, a clip
+    /// group for each way its art shows ([`Self::shows`]), in the order each is first drawn. Each
+    /// comes with the group whose layer it goes to.
+    fn split_mixed(&mut self, mut n: Arc<Node>, group: Option<usize>) -> Vec<(Arc<Node>, Option<usize>)> {
+        let Some(MixedClip { drawn, .. }) = self.mixed.remove(&n.id) else { return vec![(n, group)] };
+        // The groups after the first are ones the file doesn't draw, so each counts as an object too.
+        let Some(left) = self.objects_left.checked_sub(MORE_WAYS_TO_SHOW) else {
             if let Some([_, art @ ..]) = Arc::make_mut(&mut n).children_mut().map(Vec::as_mut_slice) {
                 self.keep_whole(art, &drawn);
             }
-            return (n, None);
+            return vec![(n, group)];
         };
         self.objects_left = left;
-        let mut shown = Arc::unwrap_or_clone(n);
-        let mut art = shown.children_mut().map(std::mem::take).unwrap_or_default().into_iter();
-        let clip = art.next();
-        let (mut kept, mut apart, mut groups) = (vec![], vec![], vec![]);
-        let mut first = None;
+        let mut first = Arc::unwrap_or_clone(n);
+        let mut art = first.children_mut().map(std::mem::take).unwrap_or_default().into_iter();
+        let Some(clip) = art.next() else { return vec![] };
+        let mut parts: Vec<(Shows, Option<usize>, Vec<Arc<Node>>)> = vec![];
         for (child, g) in art.zip(drawn) {
-            if self.withheld(g) {
-                first.get_or_insert(true);
-                groups.push(g);
-                apart.push(child);
-                continue;
-            }
-            let (child, inner) = self.split_mixed(child);
-            first.get_or_insert(inner.as_ref().is_some_and(|w| w.first));
-            kept.push(child);
-            if let Some(w) = inner {
-                groups.push(w.group);
-                apart.push(w.art);
+            for (child, g) in self.split_mixed(child, g) {
+                let shows = self.shows(g);
+                match parts.iter_mut().find(|(s, ..)| *s == shows) {
+                    Some((.., art)) => art.push(child),
+                    None => parts.push((shows, if self.shows(group) == shows { group } else { g }, vec![child])),
+                }
             }
         }
-        let group = self.withheld_group(&groups);
-        self.hide_beside(&mut apart, &groups);
-        let withheld = (!apart.is_empty()).then(|| {
-            let mut other = shown.clone();
-            other.id = self.id();
-            let again = clip.as_deref().cloned().map(|mut c| {
-                c.id = self.id();
-                Arc::new(c)
-            });
-            if let Some(children) = other.children_mut() {
-                *children = again.into_iter().chain(apart).collect();
+        self.objects_left += (MORE_WAYS_TO_SHOW + 1).saturating_sub(parts.len());
+        let mut split = Vec::with_capacity(parts.len());
+        for (i, (_, group, art)) in parts.into_iter().enumerate() {
+            let (mut n, mut clip) = (first.clone(), clip.clone());
+            if i > 0 {
+                n.id = self.id();
+                Arc::make_mut(&mut clip).id = self.id();
             }
-            WithheldArt { art: Arc::new(other), group, first: first.unwrap_or_default() }
-        });
-        if let Some(children) = shown.children_mut() {
-            *children = clip.into_iter().chain(kept).collect();
+            if let Some(children) = n.children_mut() {
+                *children = std::iter::once(clip).chain(art).collect();
+            }
+            split.push((Arc::new(n), group));
         }
-        (Arc::new(shown), withheld)
+        split
     }
 
     /// Add `n` to the open frame; `group`: the optional content group it was drawn in, if it
@@ -497,13 +455,9 @@ impl<'p> Builder<'p> {
     /// Add `n`, drawn in `group` (`None`: outside every optional content group), to the open frame.
     fn emit_in(&mut self, n: Arc<Node>, group: Option<usize>) {
         if self.stack.len() == 1 {
-            let (n, withheld) = self.split_mixed(n);
-            let (below, above) = match withheld {
-                Some(w) if w.first => (Some((w.art, w.group)), None),
-                w => (None, w.map(|w| (w.art, w.group))),
-            };
+            let split = self.split_mixed(n, group);
             let Some(f) = self.stack.last_mut() else { return };
-            for (n, g) in below.into_iter().chain([(n, group)]).chain(above) {
+            for (n, g) in split {
                 f.children.push(n);
                 self.root_groups.push(g);
             }
@@ -684,7 +638,7 @@ impl<'p> Builder<'p> {
                 let knockout = knockout && children.len() > 1;
                 if knockout {
                     // Before its elements change places, while each has its group.
-                    self.settle_group(&mut children, &f.child_groups);
+                    self.keep_whole(&mut children, &f.child_groups);
                     children = self.knockout_elements(children);
                     children.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
                 }
@@ -727,8 +681,9 @@ impl<'p> Builder<'p> {
                     (only.opacity, only.blend, only.isolate) = (opacity, blend, isolate);
                     Some(only)
                 } else {
+                    // The group composites its art together, so it can't be split by layer.
                     if !knockout {
-                        self.settle_group(&mut children, &f.child_groups);
+                        self.keep_whole(&mut children, &f.child_groups);
                     }
                     let mut g = Node::group(self.id(), children);
                     (g.opacity, g.blend, g.isolate) = (opacity, blend, isolate);
