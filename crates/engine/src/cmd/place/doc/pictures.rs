@@ -144,7 +144,7 @@ impl<'a> Inline<'a> {
             return None;
         }
         let Some(blip) = shape.blip else {
-            return unless_cropped(shape.picture.crop, if shape.linked { LeftOut::Linked } else { LeftOut::Unreadable });
+            return unless_cropped(Ok(shape.picture), if shape.linked { LeftOut::Linked } else { LeftOut::Unreadable });
         };
         // The name its notes give it.
         let name = format!("image{}", self.found.len() + 1);
@@ -219,7 +219,7 @@ impl<'d> Shape<'d> {
         let mut rest = picf.get(PICF + name..).ok_or(broken)?;
         let container = record(&mut rest).filter(|r| r.kind == SP_CONTAINER).ok_or(broken)?;
         let mut shape = Self {
-            picture: Picture { art: 0, size: size_of_picture(picf), crop: [0.0; 4], turn: 0.0, flip: (false, false) },
+            picture: Picture { art: 0, size: size_of_picture(picf), crop: [0.0; 4], turn: 0.0, flip: (false, false), opacity: 1.0 },
             hidden: false,
             linked,
             has_picture: false,
