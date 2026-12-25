@@ -678,7 +678,7 @@ impl Rule {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
             Rule::UnheldAnswer => {
-                "set `hold_answers = true` before the save or the pick that starts the comparison, and take the answer with `wait_for_checks` after the assertion: the thread can answer first"
+                "set `hold_answers = true` before the save or the pick that starts the comparison, make the assertion before the next frame, and then take the answer with `wait_for_checks`: the thread can answer first"
             }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
