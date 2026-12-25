@@ -1193,6 +1193,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=10a2210e256944596640f82f25c2198a44741dce#10a2210e256944596640f82f25c2198a44741dce"
 dependencies = [
  "craft-agent",
+ "craft-artcraft-account",
  "craft-artcraft-ui",
  "craft-audio",
  "craft-automation",
@@ -1223,6 +1224,7 @@ dependencies = [
  "craft-quit",
  "craft-review",
  "craft-settings",
+ "craft-suite-account",
  "craft-table",
  "craft-tablet",
  "craft-text",
@@ -1288,6 +1290,19 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
+]
+
+[[package]]
+name = "craft-artcraft-account"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=10a2210e256944596640f82f25c2198a44741dce#10a2210e256944596640f82f25c2198a44741dce"
+dependencies = [
+ "craft-image-codecs",
+ "craft-suite-account",
+ "jiff",
+ "log",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -2100,6 +2115,8 @@ name = "craft-metafile"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=10a2210e256944596640f82f25c2198a44741dce#10a2210e256944596640f82f25c2198a44741dce"
 dependencies = [
+ "craft-geom",
+ "craft-pathops",
  "encoding_rs",
  "image",
  "kurbo 0.13.1",
@@ -2446,6 +2463,22 @@ dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-suite-account"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=10a2210e256944596640f82f25c2198a44741dce#10a2210e256944596640f82f25c2198a44741dce"
+dependencies = [
+ "craft-platform",
+ "dirs",
+ "keyring",
+ "keyring-core",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]
@@ -5231,6 +5264,18 @@ checksum = "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
+]
+
+[[package]]
+name = "keyring"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2270074a3d26bcac93c1dc5d2845eb4c089e8d761ccf6e0ea266a16004640627"
+dependencies = [
+ "apple-native-keyring-store",
+ "keyring-core",
+ "windows-native-keyring-store",
+ "zbus-secret-service-keyring-store",
 ]
 
 [[package]]
@@ -8504,9 +8549,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.0"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0c168a474b95bfecfe908a65d4bdffc523144b649a74c09c286afb35d53e0bc"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "pin-project-lite",
 ]

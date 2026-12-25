@@ -74,7 +74,11 @@ pub(crate) fn setting_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> im
         let shown = crate::i18n::tr(lang, english);
         (crate::language_packs::PAGE, english.to_string(), shown.to_string())
     });
-    placed.chain(packs).chain(agent_names(app, lang))
+    let artcraft = crate::artcraft_account::setting_names(app).iter().map(move |english| {
+        let shown = crate::i18n::tr(lang, english);
+        (crate::artcraft_account::PAGE, english.to_string(), shown.to_string())
+    });
+    placed.chain(packs).chain(artcraft).chain(agent_names(app, lang))
 }
 
 /// The settings of the AI Integrations page as it shows them now ([`launcher_decides`]), for [`setting_names`]: the
@@ -126,6 +130,7 @@ pub(crate) struct SettingsHost {
     prints: bool,
     mac_modifiers: bool,
     language_packs: bool,
+    artcraft_account: bool,
     export_for_screens_extended: bool,
     /// Whether text panels offer East Asian settings.
     show_east_asian_options: bool,
@@ -145,6 +150,7 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
         prints: app.services.print.is_some(),
         mac_modifiers: crate::keymap::platform().is_mac(),
         language_packs: !crate::language_packs::setting_names().is_empty(),
+        artcraft_account: crate::artcraft_account::available(app),
         export_for_screens_extended: app.session.prefs.export_for_screens_extended,
         show_east_asian_options: app.session.prefs.show_east_asian_options,
         show_indic_options: app.session.prefs.show_indic_options,
@@ -194,6 +200,8 @@ pub struct PrefsWindow {
     /// The folder New from Template… and Save as Template… use while `templatesFolder` is empty, read when the window
     /// opens; `None` where there is no home folder (the web).
     templates_default: Option<String>,
+    /// The page a link on another page goes to, once the running pass has given the page state back.
+    go_to: Option<&'static str>,
 }
 
 impl PrefsWindow {
@@ -335,9 +343,10 @@ impl PrefsWindow {
     }
 }
 
-/// The English names of the window's pages: the preference categories, then AI Integrations where agents may use the
-/// window (the desktop app with preferences).
+/// The English names of the window's pages: the preference categories, then ArtCraft Account where the host keeps a
+/// sign-in and AI Integrations where agents may use the window (the desktop app with preferences).
 fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
+    let artcraft = crate::artcraft_account::available(app).then_some(crate::artcraft_account::PAGE);
     #[cfg(not(target_arch = "wasm32"))]
     let agents = app.agents.is_some().then_some(crate::agents::PAGE_TITLE);
     #[cfg(target_arch = "wasm32")]
@@ -345,7 +354,7 @@ fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
         let _ = app;
         None
     };
-    PREF_CATEGORIES.iter().copied().chain([crate::language_packs::PAGE]).chain(agents)
+    PREF_CATEGORIES.iter().copied().chain([crate::language_packs::PAGE]).chain(artcraft).chain(agents)
 }
 
 /// The agent settings as the AI Integrations page edits them; `None` where the window has no such page.
@@ -417,6 +426,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         script_access,
         automated: false,
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
+        go_to: None,
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -445,6 +455,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             .show(ui, &mut live)
     };
     w.state = state;
+    if let Some(page) = w.go_to.take() {
+        w.state.selected = page.to_string();
+        // A search would keep the page it found in view.
+        w.state.search.clear();
+        ui.ctx().request_repaint();
+    }
     if let Some(request) = out.pick_color {
         w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));
     }
@@ -476,6 +492,15 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) {
 /// Whether the window is open.
 pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
     app.prefs.is_some()
+}
+
+/// Runs `work` with the app and the dialogs of the open window; `None` in their place while it is closed. The window
+/// leaves `app` meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_nested(app: &mut VectorcraftApp, work: impl FnOnce(&mut VectorcraftApp, Option<&mut DialogHost>)) {
+    let mut window = app.prefs.take();
+    work(app, window.as_mut().map(|w| &mut w.nested));
+    app.prefs = window;
 }
 
 /// The viewport the open window drew in last pass; `None` while it is closed or before its first pass.

@@ -8,8 +8,8 @@
 //! has data, the art draws the plot's left and bottom edges (a pie graph's, the wedges of its pies in
 //! the plot), and each series' group is tagged, is one of the graph's own groups and paints its paths
 //! with one fill and one stroke, which the graph keeps as the series' paint, with the stroke's weight,
-//! caps, joins, miter limit and dashes. A line or scatter graph's series may instead have the line the
-//! graph draws by default beside marks without a stroke.
+//! caps, joins, miter limit and dashes and the overprint of both. A line or scatter graph's series may
+//! instead have the line the graph draws by default beside marks without a stroke.
 //! Any other graph stays plain art, with a note.
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +25,7 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    Line, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_lines, one_stroke, pie_layout, square,
+    Line, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_lines, one_stroke, pie_layout, series_overprint, square,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -476,8 +476,8 @@ fn tags_groups(n: &Node, tags: &HashMap<NodeId, u32>) -> bool {
 
 /// The paint of the shown fill (`fill`) or stroke of `p`, with a stroke's weight, caps, joins, miter
 /// limit and dashes; `None` when it has none. `Err` when it has more than one, or that fill or stroke
-/// overprints, or has an opacity, a blend mode, effects, or stroke settings of its own that a series'
-/// paint doesn't hold ([`SeriesStrokeStyle::holds`]).
+/// has an opacity, a blend mode, effects, or stroke settings of its own that a series' paint doesn't
+/// hold ([`SeriesStrokeStyle::holds`]).
 fn shown(p: &Node, fill: bool) -> Result<Option<Line>, ()> {
     let mut items = p.appearance.items.iter().filter(|it| it.is_fill() == fill && it.visible());
     let Some(item) = items.next() else { return Ok(None) };
@@ -490,7 +490,6 @@ fn shown(p: &Node, fill: bool) -> Result<Option<Line>, ()> {
     let (width, style) = match item {
         AppearanceItem::Stroke(s) if !SeriesStrokeStyle::holds(s) => return Err(()),
         AppearanceItem::Stroke(s) => (s.width, SeriesStrokeStyle::of(s)),
-        AppearanceItem::Fill(f) if f.overprint => return Err(()),
         AppearanceItem::Fill(_) => (0.0, None),
     };
     Ok(Some((item.paint().clone(), width, style)))
@@ -504,10 +503,11 @@ fn as_drawn(n: &Node) -> bool {
 
 /// Each series' fill and stroke, read from its group (`tags`), which holds paths only, one at
 /// least: the paths with a fill share it, and every path has the same stroke, caps, joins, miter limit
-/// and dashes included, or none. Only a line or scatter graph (`line`) has paths without a fill: its
-/// lines. With filled lines (`bands`), a filled path outlined as [`band_outline`] says is a band or a mark
-/// drawn like one and gives no stroke; any other filled path but a [`square`] marker or legend swatch is a
-/// band outlined otherwise. The other paths give the series' stroke, and without them the series has none.
+/// and dashes included, or none. The series keeps the overprint its marks share ([`series_overprint`]).
+/// Only a line or scatter graph (`line`) has paths without a fill: its lines. With filled lines
+/// (`bands`), a filled path outlined as [`band_outline`] says is a band or a mark drawn like one and
+/// gives no stroke; any other filled path but a [`square`] marker or legend swatch is a band outlined
+/// otherwise. The other paths give the series' stroke, and without them the series has none.
 /// A line or scatter graph's series whose lines, if any, and marks have the strokes the graph draws by
 /// default ([`default_strokes`], [`drawn_line_style`]), and a series with a band and no stroke on its other
 /// paths, keep no stroke at all: the graph draws their lines in its own color and 1 pt wide, and their
@@ -521,6 +521,8 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
         (as_drawn(group) && *group.appearance == Appearance::default()).then_some(())?;
         let paths: Vec<&Arc<Node>> = group.children().into_iter().flatten().collect();
         (!paths.is_empty() && paths.iter().all(|p| matches!(p.kind, NodeKind::Path { .. }))).then_some(())?;
+        slot.fill_overprint = series_overprint(group.children()?, true)?;
+        slot.stroke_overprint = series_overprint(group.children()?, false)?;
         let (mut fills, mut lines, mut marks, mut banded) = (vec![], vec![], vec![], false);
         for p in &paths {
             as_drawn(p).then_some(())?;
@@ -878,8 +880,8 @@ mod tests {
         Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), marks.collect()))])
     }
 
-    /// Marks that share a setting a series keeps no value for have no series paint: the graph would draw them again
-    /// without it. An overprinting fill is one, as the stroke settings are.
+    /// Marks that share a stroke setting a series keeps no value for have no series paint: the graph would draw them again
+    /// without it.
     #[test]
     fn marks_with_a_setting_a_series_does_not_keep_have_no_series_paint() {
         use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
@@ -905,17 +907,54 @@ mod tests {
         assert!(!stroke(&|st| st.end_arrow = Some(Arrowhead::Triangle)), "an end arrowhead");
         assert!(!stroke(&|st| st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.0, 0.0)] })), "a width profile");
         assert!(!stroke(&|st| st.brush = Some("Charcoal".into())), "a brush");
-        assert!(!stroke(&|st| st.overprint = true), "an overprinting stroke");
+    }
 
-        let filled = |overprint: bool| {
-            let mut ap = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
-            for item in ap.items.iter_mut().filter(|it| it.is_fill()) {
-                *item.overprint_mut() = overprint;
+    /// A series keeps the overprint of its marks' fills and strokes when they all have it, each kind of row on its own.
+    /// Marks that overprint beside marks that don't have no series paint.
+    #[test]
+    fn a_series_keeps_the_overprint_its_marks_share() {
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let read = |marks: [(bool, bool); 2]| {
+            let mut art = stroked_marks(
+                &marks.map(|(_, stroke)| Some(StrokeLayer { overprint: stroke, ..StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0) })),
+            );
+            let group = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+            for (mark, (fill, _)) in group.children_mut().unwrap().iter_mut().zip(marks) {
+                *Arc::make_mut(mark).appearance.items[0].overprint_mut() = fill;
             }
-            kept(&art(ap, |_| {}))
+            series_paints(&art, &tags, false, false).map(|paints| (paints[0].fill_overprint, paints[0].stroke_overprint))
         };
-        assert!(filled(false), "a plain fill");
-        assert!(!filled(true), "an overprinting fill");
+        assert_eq!(read([(false, false); 2]), Some((false, false)));
+        assert_eq!(read([(true, false); 2]), Some((true, false)), "overprinting fills");
+        assert_eq!(read([(false, true); 2]), Some((false, true)), "overprinting strokes");
+        assert_eq!(read([(true, true); 2]), Some((true, true)), "both");
+        assert_eq!(read([(true, false), (false, false)]), None, "one overprinting fill of two");
+        assert_eq!(read([(false, false), (false, true)]), None, "one overprinting stroke of two");
+    }
+
+    /// With filled lines, a band's outline counts as a stroke of its series: the series keeps the overprint the outline and
+    /// the markers' strokes share, and no paint when they differ.
+    #[test]
+    fn a_series_keeps_the_overprint_its_band_and_markers_share() {
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let read = |outline: bool, marker: bool| {
+            let mut band = Appearance::basic(red(), Paint::solid(Color::BLACK), FILLED_LINE_OUTLINE_WIDTH);
+            let mut square = Appearance::basic(red(), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0);
+            for (ap, on) in [(&mut band, outline), (&mut square, marker)] {
+                *ap.items.iter_mut().find(|it| !it.is_fill()).unwrap().overprint_mut() = on;
+            }
+            let marks = vec![
+                Arc::new(Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 3.0)), band)),
+                Arc::new(Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), square)),
+            ];
+            let art = Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), marks))]);
+            series_paints(&art, &tags, true, true).map(|paints| paints[0].stroke_overprint)
+        };
+        assert_eq!(read(false, false), Some(false));
+        assert_eq!(read(true, true), Some(true));
+        assert_eq!(read(true, false), None, "only the band's outline overprints");
+        assert_eq!(read(false, true), None, "only the marker's stroke overprints");
     }
 
     /// A series keeps the caps, joins, miter limit and dashes its marks share. Marks that differ in one of them have no

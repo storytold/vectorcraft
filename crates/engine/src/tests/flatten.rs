@@ -813,6 +813,98 @@ fn a_hidden_blurred_fill_is_not_rasterized_and_reaches_nothing() {
     assert!(exists(&s, near), "the opaque object beside it stays");
 }
 
+/// In a file without transparency, art that only the fill of its group or layer paints is still
+/// drawn when a see-through object elsewhere is flattened.
+#[test]
+fn a_file_without_transparency_keeps_the_fill_of_a_group_or_layer() {
+    let _settings = settings_lock();
+    for by_layer in [false, true] {
+        let mut s = session();
+        let id = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#00ff00");
+        let half = rect(&mut s, 120.0, 120.0, 40.0, 40.0, "#ff0000");
+        run(&mut s, "transparency.set", json!({"ids": [half], "opacity": 50}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let group = doc.alloc_id();
+        let member = doc.node_mut(NodeId(id)).unwrap();
+        member.appearance = Default::default();
+        let member = std::sync::Arc::new(member.clone());
+        *doc.node_mut(NodeId(id)).unwrap() = Node::group(group, vec![member]);
+        let owner = if by_layer { doc.layers[0].id } else { group };
+        let blue = Paint::solid(Color::rgb8(0, 0, 255));
+        doc.node_mut(owner).unwrap().appearance = vectorcraft_doc::Appearance::basic(blue, Paint::None, 0.0).into();
+        let o = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+        let flat = crate::cmd::flatten::flatten_document(doc, &o).unwrap().unwrap();
+        let flat = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        let shown = pixel(&flat, Point::new(40.5, 40.5));
+        assert!(shown[0] <= 2 && shown[1] <= 2 && shown[2] >= 253, "layer {by_layer}: the fill draws {shown:?}");
+    }
+}
+
+/// A see-through object in a layer with a fill of its own is flattened with the art that it reaches.
+/// Type of that layer beside it stays type, painted by the fill of the layer.
+#[test]
+fn a_see_through_object_leaves_the_type_beside_it_in_a_painted_layer() {
+    let _settings = settings_lock();
+    for over_type in [false, true] {
+        let mut s = session();
+        run(&mut s, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}));
+        let half = rect(&mut s, if over_type { 5.0 } else { 120.0 }, if over_type { 120.0 } else { 20.0 }, 50.0, 50.0, "#ff0000");
+        run(&mut s, "transparency.set", json!({"ids": [half], "opacity": 50}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut fill = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+        fill.set_contents_at(1);
+        let layer = doc.layers[0].id;
+        doc.node_mut(layer).unwrap().appearance = fill.into();
+        let flat = crate::cmd::flatten::flatten_document(doc, &Default::default()).unwrap().unwrap();
+        assert!(!flat.layers.iter().any(|l| l.shows_transparency()), "over type {over_type}: the object is flattened");
+        assert_eq!(flat.any_node(|n| matches!(n.kind, NodeKind::Text(_))), !over_type, "over type {over_type}");
+        let painted = flat.any_node(|n| {
+            matches!(n.kind, NodeKind::Group { .. })
+                && n.children().is_some_and(|c| c.iter().any(|c| matches!(c.kind, NodeKind::Text(_))))
+                && n.appearance.fill().is_some()
+        });
+        assert_eq!(painted, !over_type, "over type {over_type}: the fill of the layer paints the type");
+    }
+}
+
+/// The gradient and the random Transform effect of a layer draw as before once its art is in a group
+/// that they paint, also beside a hidden object, which neither the gradient nor the effect measures.
+#[test]
+fn a_flattened_document_draws_the_gradient_and_random_effect_of_a_layer_as_before() {
+    let _settings = settings_lock();
+    for random in [false, true] {
+        let mut s = session();
+        rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#00ff00");
+        let hidden = rect(&mut s, 140.0, 20.0, 40.0, 40.0, "#00ff00");
+        let half = rect(&mut s, 20.0, 140.0, 40.0, 40.0, "#ff0000");
+        run(&mut s, "transparency.set", json!({"ids": [half], "opacity": 50}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(NodeId(hidden)).unwrap().visible = false;
+        let mut above = Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        *above.children_mut().unwrap() = vec![layer.children_mut().unwrap().pop().unwrap()];
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default())));
+        let mut look = vectorcraft_doc::Appearance::basic(gradient, Paint::None, 0.0);
+        if random {
+            let params = json!({"moveH": 60, "rotate": 90, "random": true});
+            look.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        }
+        layer.appearance = look.into();
+        doc.layers.push(std::sync::Arc::new(above));
+        let flat = crate::cmd::flatten::flatten_document(doc, &Default::default()).unwrap().unwrap();
+        let after = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        let before = picture(&s);
+        // The band that the painted square can reach. Only its antialiased edges can differ.
+        let off = (0..200)
+            .flat_map(|x| (22..58).map(move |y| (x, y)))
+            .filter(|&(x, y)| before.pixel(x, y).iter().zip(&after.pixel(x, y)).any(|(a, b)| a.abs_diff(*b) > 8));
+        let off = off.count();
+        assert!(off <= 200, "random {random}: {off} pixels differ");
+        let white = (0..200).filter(|&x| before.pixel(x, 40) == [255; 4]).count();
+        assert!(white < 180, "random {random}: the square is on the page");
+    }
+}
+
 #[test]
 fn objects_without_transparency_stay_unless_outlined() {
     let _settings = settings_lock();
