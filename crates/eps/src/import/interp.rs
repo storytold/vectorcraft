@@ -152,6 +152,9 @@ pub(crate) struct Interp<'a> {
     /// `bind` in chapter 8), so a procedure bound when it was defined keeps the names it didn't
     /// bind then, whatever operators they name by the time a later procedure that holds it is bound.
     readonly: HashSet<Shared<Obj>>,
+    /// The interpreter's own strings, `product` and `version`: read-only, whatever dictionary or
+    /// interval a program reaches them through (see [`Interp::write_str`]).
+    own_strings: [Shared<u8>; 2],
 }
 
 /// Where a PostScript error was raised: the operator that raised it (none for an unknown name)
@@ -232,6 +235,9 @@ impl<'a> Interp<'a> {
         // The standard encodings are also instances of the Encoding category, the same arrays
         // (PLRM 3rd ed., §3.9.2 and `findencoding`, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>).
         let encodings = new_dict();
+        let (product, version) = (Shared::new(b"VectorCraft".to_vec()), Shared::new(b"3010".to_vec()));
+        let own_strings = [product.clone(), version.clone()];
+        let (product, version, revision) = (Obj::Str(product), Obj::Str(version), Obj::Int(1));
         {
             let mut d = system.borrow_mut();
             for (op, name) in Op::ALL.iter().filter(|(op, _)| !Op::PROCSET.contains(op)) {
@@ -242,9 +248,21 @@ impl<'a> Interp<'a> {
                 d.insert(Key::name(name), e.clone());
                 encodings.borrow_mut().insert(Key::name(name), e);
             }
-            // An integer, as interpreters have it (`systemdict /languagelevel get 2 ge`): run, the
+            // The constants, and what the interpreter is, as values (PLRM 3rd ed., §8.2): `get` and
+            // `load` find the value itself (`systemdict /languagelevel get 2 ge`), and run, the
             // name pushes it all the same.
-            d.insert(Key::name("languagelevel"), Obj::Int(3));
+            for (name, v) in [
+                ("true", Obj::Bool(true)),
+                ("false", Obj::Bool(false)),
+                ("null", Obj::Null),
+                ("languagelevel", Obj::Int(3)),
+                ("version", version),
+                ("product", product.clone()),
+                ("revision", revision.clone()),
+                ("serialnumber", Obj::Int(0)),
+            ] {
+                d.insert(Key::name(name), v);
+            }
         }
         // Each category's implementation dictionary (`/Generic /Category findresource`).
         let categories: Dict =
@@ -273,6 +291,10 @@ impl<'a> Interp<'a> {
             system.borrow_mut().insert(Key::name(name), Obj::Dict(fonts.clone()));
         }
         let (user, global, status, error) = (new_dict(), new_dict(), new_dict(), new_dict());
+        // Programs older than language level 2 ask statusdict for these, with the same values as
+        // systemdict's (PostScript Language Reference Supplement for versions 3010 and 3011, §6.2,
+        // <https://web.archive.org/web/2016/http://partners.adobe.com/public/developer/en/ps/PS3010and3011.Supplement.pdf>).
+        status.borrow_mut().extend([(Key::name("product"), product), (Key::name("revision"), revision)]);
         // Errors don't reach the program's handler, but prologs wrap the one they find.
         error.borrow_mut().insert(Key::name("handleerror"), Obj::proc(vec![]));
         // The standard dictionaries are values in systemdict, so `get`, `load` and `where` find
@@ -328,6 +350,7 @@ impl<'a> Interp<'a> {
             out,
             illustrator: false,
             readonly: HashSet::new(),
+            own_strings,
         }
     }
 
@@ -451,6 +474,24 @@ impl<'a> Interp<'a> {
             Obj::Str(s) | Obj::ExecStr(s) => Ok(s),
             _ => ps_err("typecheck", "a string"),
         }
+    }
+
+    /// Is `s` one of the interpreter's own strings, or part of one?
+    fn is_own_string(&self, s: &Shared<u8>) -> bool {
+        self.own_strings.iter().any(|own| own.shares(s))
+    }
+
+    /// `invalidaccess` when string `s` is the interpreter's own (`product` is read-only, PLRM 3rd
+    /// ed., §8.2).
+    pub fn check_writable(&self, s: &Shared<u8>) -> Res {
+        if self.is_own_string(s) { ps_err("invalidaccess", "") } else { Ok(()) }
+    }
+
+    /// Write `bytes` into string `s` from `at` ([`Self::write`]): `rangecheck` when they don't fit,
+    /// `invalidaccess` when it is read-only ([`Self::check_writable`]).
+    pub fn write_str(&mut self, s: &Shared<u8>, at: usize, bytes: &[u8]) -> Res {
+        self.check_writable(s)?;
+        if self.write(s, at, bytes, Undo::Bytes)? { Ok(()) } else { ps_err("rangecheck", "") }
     }
 
     /// An array or procedure.
@@ -1093,9 +1134,6 @@ impl<'a> Interp<'a> {
                 let r = if s >= 0 { v.checked_shl(s.min(63) as u32) } else { v.checked_shr(s.saturating_neg().min(63) as u32) };
                 self.push(Obj::Int(r.unwrap_or(0)))?;
             }
-            True => self.push(Obj::Bool(true))?,
-            False => self.push(Obj::Bool(false))?,
-            Null => self.push(Obj::Null)?,
             Exec => {
                 let o = self.pop()?;
                 self.call(o)?;
@@ -1197,18 +1235,20 @@ impl<'a> Interp<'a> {
                 } else {
                     show_text(&self.pop()?)
                 };
-                if !self.write(&s, 0, text.as_bytes(), Undo::Bytes)? {
-                    return ps_err("rangecheck", "");
-                }
+                self.write_str(&s, 0, text.as_bytes())?;
                 self.push_interval(Obj::Str(s), 0, text.len())?;
             }
             ReadOnly | ExecuteOnly | NoAccess => self.restrict_access(),
             SetPacking | SetGlobal | SetObjectFormat => {
                 self.pop()?;
             }
-            Rcheck | Wcheck => {
+            Rcheck => {
                 self.pop()?;
                 self.push(Obj::Bool(true))?;
+            }
+            Wcheck => {
+                let writable = !matches!(self.pop()?, Obj::Str(s) | Obj::ExecStr(s) if self.is_own_string(&s));
+                self.push(Obj::Bool(writable))?;
             }
             CurrentPacking | CurrentGlobal => self.push(Obj::Bool(false))?,
             NewArray => {
@@ -1263,7 +1303,8 @@ impl<'a> Interp<'a> {
                     Obj::Array { items, .. } => self.write(&items, index(&k)?, std::slice::from_ref(&v), Undo::Items)?,
                     Obj::Str(s) => {
                         let b = v.as_num().ok_or(PsError::Ps("typecheck", String::new()))?;
-                        self.write(&s, index(&k)?, &[b as i64 as u8], Undo::Bytes)?
+                        self.write_str(&s, index(&k)?, &[b as i64 as u8])?;
+                        true
                     }
                     Obj::Dict(d) => {
                         let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
@@ -1292,7 +1333,8 @@ impl<'a> Interp<'a> {
                     }
                     (Obj::Str(s), Obj::Str(from)) => {
                         self.spend_bytes(from.len())?;
-                        self.write(&s, at, &from.to_vec(), Undo::Bytes)?
+                        self.write_str(&s, at, &from.to_vec())?;
+                        true
                     }
                     _ => return ps_err("typecheck", ""),
                 };
@@ -1432,10 +1474,6 @@ impl<'a> Interp<'a> {
                     self.push(Obj::Int(v))?;
                 }
             }
-            Version => self.push(Obj::string(b"3010".to_vec()))?,
-            Revision => self.push(Obj::Int(1))?,
-            SerialNumber => self.push(Obj::Int(0))?,
-            Product => self.push(Obj::string(b"VectorCraft".to_vec()))?,
             RealTime | UserTime => self.push(Obj::Int(0))?,
             Print | EqPrint | EqEqPrint => {
                 self.pop()?;
@@ -1533,9 +1571,7 @@ impl<'a> Interp<'a> {
             Obj::Str(s) => {
                 let from = self.pop_str()?.to_vec();
                 self.spend_bytes(from.len())?;
-                if !self.write(&s, 0, &from, Undo::Bytes)? {
-                    return ps_err("rangecheck", "copy");
-                }
+                self.write_str(&s, 0, &from)?;
                 self.push_interval(Obj::Str(s), 0, from.len())?;
             }
             Obj::Dict(d) => {
@@ -1729,9 +1765,7 @@ impl<'a> Interp<'a> {
             if !self.matches(&template, &name)? {
                 continue;
             }
-            if !scratch.write(0, &name) {
-                return ps_err("rangecheck", "resourceforall");
-            }
+            self.write_str(&scratch, 0, &name)?;
             self.push_interval(Obj::Str(scratch.clone()), 0, name.len())?;
             if !self.body(&p)? {
                 break;

@@ -225,6 +225,7 @@ impl Dsc {
 /// and leaves the error's name out.
 pub const POSTSCRIPT_ERRORS: &[(&str, &str)] = &[
     ("dictstackunderflow", "the program ends a dictionary it didn't begin"),
+    ("invalidaccess", "the program writes into a string that is read-only"),
     ("invalidfileaccess", "the program opens a file, which the reader can't do"),
     ("invalidrestore", "the program restores a saved state that was already restored"),
     ("ioerror", "data the program reads is damaged or cut short, or the program asks for a position in a file that has none"),
