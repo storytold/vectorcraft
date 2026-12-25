@@ -460,6 +460,7 @@ fn paste_without_formatting_takes_surrounding_style() {
     let t2 = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id2)).unwrap();
     let vectorcraft_doc::NodeKind::Text(t2) = &t2.kind else { panic!() };
     assert_eq!(t2.plain_text(), "Small: Big Red");
+    assert!(!t2.runs.is_empty());
     assert!(t2.runs.iter().all(|r| r.style.size == 10.0), "all runs take 10 pt size: {:?}", t2.runs);
 }
 

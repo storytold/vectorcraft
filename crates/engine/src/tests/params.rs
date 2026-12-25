@@ -707,7 +707,7 @@ fn effect_params_are_the_effects_own() {
 /// Listed texture frames survive reapplication, while invalid edits leave the document intact.
 #[test]
 fn texture_basis_params_round_trip_and_reject_invalid_edits() {
-    for effect in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+    for effect in vectorcraft_render::effects::pixel::TEXTURE_BASIS_EFFECTS {
         for command in ["effect.apply", "appearance.addEffect"] {
             let mut s = Session::new();
             s.execute("file.new", &json!({})).unwrap();
@@ -752,6 +752,54 @@ fn texture_basis_params_round_trip_and_reject_invalid_edits() {
     assert!(check_effect_params("effect.apply", "blur.gaussian", &json!({"_textureBasis": [1, 0, 0, 1]})).is_err());
 }
 
+/// A Transform effect takes the raster effects stored for its reference point and the Transform
+/// effects between them. Any other value is refused, a list inside a list included, and no other
+/// effect takes one.
+#[test]
+fn stored_raster_effects_are_raster_and_transform_effects_on_a_transform() {
+    let check = |v: serde_json::Value| check_effect_params("effect.apply", "distort.transform", &json!({"_rasterEffects": v}));
+    let shadow = json!({"id": "stylize.dropShadow", "params": {"x": 10}, "visible": true});
+    let turn = json!({"id": "distort.transform", "params": {"rotate": 90}, "visible": true});
+    assert!(check(json!([shadow, turn])).is_ok());
+    let nested = json!([{"id": "distort.transform", "params": {"_rasterEffects": [shadow]}}]);
+    for bad in [json!(null), json!("shadow"), json!([10]), json!([{"params": {}}]), json!([{"id": "distort.twist", "params": {}}]), nested] {
+        let error = check(bad.clone()).unwrap_err().to_string();
+        assert!(error.contains("_rasterEffects"), "{bad}: {error}");
+    }
+    assert!(check_effect_params("effect.apply", "distort.twist", &json!({"_rasterEffects": [shadow]})).is_err());
+}
+
+/// Scaling an object with its effects stores the sizes of Mosaic Tiles that this takes past their
+/// ranges. The stored parameters can be applied again and edited, and others than sizes are refused.
+#[test]
+fn a_scaled_effects_stored_sizes_survive_reapplication_and_edits() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "texture.mosaicTiles", "params": {"tileSize": 60, "groutWidth": 10}})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200, "strokes": true})).unwrap();
+    let effect = |s: &mut Session, i: usize| s.execute("effect.list", &json!({})).unwrap()["applied"][0]["effects"][i]["params"].clone();
+    let scaled = effect(&mut s, 0);
+    let past = json!({"tileSize": 120.0, "groutWidth": 20.0});
+    assert_eq!((scaled["tileSize"].as_f64(), &scaled["_scaled"]), (Some(120.0), &past));
+    s.execute("effect.apply", &json!({"effect": "texture.mosaicTiles", "params": scaled})).unwrap();
+    assert_eq!(effect(&mut s, 1)["_scaled"], past);
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"lightenGrout": 4}})).unwrap();
+    assert_eq!(effect(&mut s, 0)["_scaled"], past);
+    let doc = s.doc().unwrap().doc.clone();
+    for sizes in [json!(2), json!(null), json!({"relief": 2}), json!({"tileSize": "2"})] {
+        for (command, args) in [
+            ("effect.apply", json!({"effect": "texture.patchwork", "params": {"_scaled": sizes}})),
+            ("effect.setParams", json!({"index": 0, "params": {"_scaled": sizes}})),
+        ] {
+            let error = s.execute(command, &args).unwrap_err().to_string();
+            assert!(error.contains("`_scaled` must be an object of the effect's sizes as numbers"), "{command} {sizes}: {error}");
+        }
+    }
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert!(check_effect_params("effect.apply", "texture.craquelure", &json!({"_scaled": {"crackSpacing": 200}})).is_err());
+}
+
 /// An effect parameter that only the effect's params description names, with no dialog default,
 /// is held to the type the effect reads: the earlier 3D Perspective and light, Scribble's
 /// `variation` and an Outline Stroke's `width` are numbers, and a Gaussian Blur's `linear` is true
@@ -762,14 +810,19 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
     use crate::cmd::params::undefaulted_type;
     use vectorcraft_render::effects::effect_catalog;
     // Read by checks of their own: a stored texture or a texture to load, a stored texture frame,
-    // an SVG filter and its axes, a Warp's map, the style of Crop Marks and a custom bevel's name and points.
+    // stored scaled sizes, a Transform's stored raster effects, an SVG filter and its axes, a Warp's
+    // map, the style of Crop Marks, a custom bevel's name and points and the maps a placement gave a
+    // Transform effect.
     let own_check = |effect: &str, key: &str| match key {
         "textureImage" | "name" | "xml" => true,
         "axes" => effect == "svg.filter",
-        "_textureBasis" => matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer"),
+        "_textureBasis" => vectorcraft_render::effects::pixel::TEXTURE_BASIS_EFFECTS.contains(&effect),
+        "_scaled" => matches!(effect, "texture.mosaicTiles" | "texture.patchwork"),
+        "_rasterEffects" => effect == "distort.transform",
         "version" => effect.starts_with("warp."),
         "style" => effect == "cropMarks",
         "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),
+        "moveMap" | "referenceMap" => effect == "distort.transform",
         _ => false,
     };
     let mut unlisted = vec![];
@@ -793,6 +846,9 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("cropMarks", json!({"style": "bogus"}), "`style` must be roman or japanese"),
         ("cropMarks", json!({"style": 1}), "`style` must be roman or japanese"),
         ("cropMarks", json!({"style": null}), "`style` must be roman or japanese"),
+        ("distort.transform", json!({"moveMap": [1, 0, 0]}), "`moveMap` must be four finite coefficients [a, b, c, d]"),
+        ("distort.transform", json!({"referenceMap": "x"}), "`referenceMap` must be four finite coefficients [a, b, c, d]"),
+        ("distort.transform", json!({"scaleSharesSwapped": 1}), "`scaleSharesSwapped` must be true or false"),
     ] {
         assert_eq!(refusal("effect.apply", apply(effect, params.clone())), why, "{effect} {params}");
         assert_eq!(refusal("appearance.addEffect", apply(effect, params.clone())), why, "{effect} {params}");
@@ -805,6 +861,8 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("blur.gaussian", json!({})),
         ("cropMarks", json!({"style": "japanese"})),
         ("cropMarks", json!({})),
+        // What a placement stores can be read and given again.
+        ("distort.transform", json!({"moveMap": [1, 0, 0, 1], "scaleSharesSwapped": true, "referenceMap": [0.8, 0.6, -0.6, 0.8]})),
     ] {
         assert!(check_params("effect.apply", &apply(effect, params.clone())).is_ok(), "{effect} {params}");
     }

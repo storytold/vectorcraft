@@ -468,10 +468,14 @@ mod tests {
             assert_eq!(visible(&n), [true, false, true]);
         }
         app.ui.psd_import = json!({"layers": false, "hiddenLayers": true});
-        assert!(place_two(&mut app, false).iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
+        let placed = place_two(&mut app, false);
+        assert_eq!(placed.len(), 2);
+        assert!(placed.iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
         // Placed with Link, the files keep their flat images.
         app.ui.psd_import = json!({"layers": true, "hiddenLayers": false});
-        assert!(place_two(&mut app, true).iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
+        let linked = place_two(&mut app, true);
+        assert_eq!(linked.len(), 2);
+        assert!(linked.iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
         std::fs::remove_dir_all(&dir).ok();
     }
 

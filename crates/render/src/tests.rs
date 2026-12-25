@@ -22,6 +22,7 @@ mod framebuffer;
 mod freeform;
 mod fxzoom;
 mod guardband;
+mod inksupersample;
 mod isolation;
 mod keptpath;
 mod knockout;
@@ -50,8 +51,30 @@ mod tileedge;
 mod typeedges;
 mod viewraster;
 mod widelayer;
+mod widenedcull;
 mod widthzoom;
 mod words;
+
+/// Runs the test `name` (its path in the crate) alone in a child test process, for a test that loads or removes a color
+/// profile. The loaded profiles are the whole process's, and a change to them makes the active color settings again
+/// ([`vectorcraft_color::cms::profiles_generation`]), which effect rasters are kept for: a profile loaded in this
+/// process while another test draws makes that test's renderer draw its rasters again. In the child it returns `true`,
+/// and the test goes on. Here it waits for the child, fails when the child's test fails, and returns `false`.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
 
 fn rect_node(d: &mut Document, r: Rect, fill: Paint, stroke: Paint, w: f64) -> Node {
     let id = d.alloc_id();
@@ -83,10 +106,34 @@ fn raster_size_limits() {
     assert_eq!(raster_size(r, 0.001), Ok((1, 1)));
     assert_eq!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64, 1.0), 1.0), Ok((MAX_RASTER_SIDE, 1)));
     assert!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64 + 1.0, 1.0), 1.0).is_err());
-    assert!(raster_size(Rect::new(0.0, 0.0, 20_000.0, 20_000.0), 1.0).is_err(), "400 megapixels");
+    let side = f64::from(MAX_RASTER_SIDE);
+    assert!(raster_size(Rect::new(0.0, 0.0, side, side), 1.0).is_err(), "each side fits, the total does not");
     assert!(raster_size(r, f64::NAN).is_err());
     assert!(raster_size(r, f64::INFINITY).is_err());
     assert!(raster_size(r, 0.0).is_err());
+}
+
+/// The memory is given, so the outcome doesn't depend on the computer that runs the test.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_raster_that_does_not_fit_the_memory_is_refused() {
+    use crate::options::{EXPORT_PEAK_BYTES, PSD_PEAK_BYTES, check_raster_memory};
+    let check = |(w, h), gib: Option<u64>, peak| check_raster_memory(w, h, peak, gib.map(|g| g << 30));
+    // A 60 inch print at 300 ppi, 452 megapixels.
+    let print = (25_106, 18_000);
+    assert!(check(print, Some(8), EXPORT_PEAK_BYTES).unwrap_err().contains("megapixels"));
+    assert!(check(print, None, EXPORT_PEAK_BYTES).is_err(), "unknown memory");
+    assert_eq!(check(print, Some(16), EXPORT_PEAK_BYTES), Ok(()));
+    assert!(check(print, Some(16), PSD_PEAK_BYTES).is_err(), "a PSD needs more");
+    assert_eq!(check(print, Some(32), PSD_PEAK_BYTES), Ok(()));
+    // No memory lifts the ceiling, and what every computer could export before still passes.
+    assert!(check((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024), EXPORT_PEAK_BYTES).is_err());
+    assert_eq!(check((16_384, 16_384), Some(2), PSD_PEAK_BYTES), Ok(()));
+    // A side too long is refused with the computer's limit, as a total too large is.
+    let limit = |size, gib| check(size, gib, EXPORT_PEAK_BYTES).unwrap_err().rsplit_once(" and ").map(|(_, limit)| limit.to_owned());
+    let long = (MAX_RASTER_SIDE + 1, 1);
+    assert_eq!(limit(long, Some(1024)), limit((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024)));
+    assert_ne!(limit(long, Some(1024)), limit(long, None));
 }
 
 #[test]
@@ -305,6 +352,220 @@ fn an_instance_is_culled_by_the_effects_in_its_art() {
     d.insert(Some(l), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((-5.0, 20.0)) })).unwrap();
     let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
     assert!(img.pixel(3, 20)[3] > 0, "{:?}", img.pixel(3, 20));
+}
+
+#[test]
+fn an_instance_is_culled_by_the_effects_on_the_paints_it_overrides() {
+    use vectorcraft_doc::{Effect, NodeId, RepeatKind, RepeatSpec, Symbol, SymbolOverride};
+    // The art, (-1, -1) to (1, 1), has a fill and a 4 pt stroke without paint, each with a drop
+    // shadow 8 pt to the right. An instance at (-5, 20) lies left of the view, and only the paint
+    // it gives one of them draws a shadow that reaches into it.
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = rect_node(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), Paint::None, Paint::None, 4.0);
+    for item in &mut art.appearance.items {
+        item.effects_mut().push(shadow.clone());
+    }
+    // Symbol `Full` is the same art with paint in its fill.
+    let mut full = art.clone();
+    full.appearance.set_fill(Paint::solid(Color::BLACK));
+    for (name, art) in [("Dot", art), ("Full", full)] {
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+    }
+    let instance = |id: u64, symbol: &str, overrides: Vec<SymbolOverride>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((-5.0, 20.0)) });
+        n.extras_mut().symbol_overrides = overrides;
+        n
+    };
+    let black = || Some(Paint::solid(Color::BLACK));
+    let fill = SymbolOverride { fill: black(), ..Default::default() };
+    let stroke = SymbolOverride { stroke: black(), ..Default::default() };
+    let clear = SymbolOverride { fill: Some(Paint::None), ..Default::default() };
+    // The shadow of the fill ends at x = 4, and the one of the stroke, 2 pt wider, at x = 6.
+    for (what, change, least) in [("fill", fill, 4.0), ("stroke", stroke, 6.0)] {
+        let changed = instance(9001, "Dot", vec![change]);
+        let mut nested = d.clone();
+        let group = Node::group(NodeId(9002), vec![Arc::new(changed.clone())]);
+        nested.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(group) });
+        let outer = Node::new(NodeId(9003), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+        let kind = RepeatKind::Grid {
+            h_spacing: 0.0,
+            v_spacing: 0.0,
+            rows: 1,
+            cols: 1,
+            grid_type: vectorcraft_doc::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let repeat = Node::new(NodeId(9004), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(changed.clone())] }));
+        for (place, n) in [("alone", changed.clone()), ("in other symbol art", outer), ("in a repeat", repeat)] {
+            let mut page = nested.clone();
+            let layer = page.layers[0].id;
+            page.insert(Some(layer), 0, n).unwrap();
+            let img = Renderer::new().render(&page, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+            assert!(img.pixel(3, 20)[3] > 0, "{what} {place}: {:?}", img.pixel(3, 20));
+        }
+        // One set of boxes measures the instances without paint, whose shadows are not drawn, apart
+        // from the painted one.
+        let symbols = d.symbol_boxes();
+        let right = |n: &Node| crate::fx::cull_bounds(&symbols, n).unwrap().x1;
+        let (plain, cleared) = (instance(9005, "Dot", vec![]), instance(9006, "Full", vec![clear.clone()]));
+        assert!(right(&plain) < 0.0, "{what}, not painted: {}", right(&plain));
+        assert!(right(&cleared) < 0.0, "{what}, paint taken away: {}", right(&cleared));
+        assert!(right(&changed) >= least, "{what}, painted: {}", right(&changed));
+    }
+}
+
+#[test]
+fn an_overridden_paint_does_not_give_an_instance_room_for_hidden_art() {
+    use vectorcraft_doc::{Effect, NodeId, Symbol, SymbolOverride};
+    // The art is a square with a drop shadow 8 pt to the right and a hidden square 1,000 pt away.
+    let mut d = Document::new(100.0, 100.0);
+    let mut square = rect_node(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    square.appearance.effects.push(shadow);
+    let mut far = rect_node(&mut d, Rect::new(1000.0, -1.0, 1002.0, 1.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    far.visible = false;
+    let group = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(far)]);
+    d.symbols.push(Symbol { dynamic: true, name: "Pair".into(), art: Arc::new(group) });
+    let mut n = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::WHITE)), ..Default::default() }];
+    let right = crate::fx::cull_bounds(&d.symbol_boxes(), &n).unwrap().x1;
+    assert!(right < 100.0, "{right}");
+    assert!(right >= 9.0, "the shadow ends at x = 9: {right}");
+}
+
+#[test]
+fn a_hidden_object_around_the_art_does_not_take_in_the_room_of_its_shadow() {
+    use vectorcraft_doc::{Effect, NodeId, Symbol, SymbolOverride};
+    // The art is a square from (-1, -1) to (1, 1) with a drop shadow 8 pt to the right, inside a
+    // hidden square 1,000 pt larger on every side, which the instance's own box leaves out.
+    let mut d = Document::new(100.0, 100.0);
+    let mut square = rect_node(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    square.appearance.effects.push(shadow);
+    let mut around = rect_node(&mut d, Rect::new(-1001.0, -1001.0, 1001.0, 1001.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    around.visible = false;
+    let group = Node::group(d.alloc_id(), vec![Arc::new(around), Arc::new(square)]);
+    d.symbols.push(Symbol { dynamic: true, name: "Pair".into(), art: Arc::new(group) });
+    let plain = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    // The override names the square by its place in the art, hidden members counted.
+    let mut changed = plain.clone();
+    changed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], fill: Some(Paint::solid(Color::WHITE)), ..Default::default() }];
+    for (what, n) in [("plain", plain), ("overridden", changed)] {
+        let right = crate::fx::cull_bounds(&d.symbol_boxes(), &n).unwrap().x1;
+        assert!((9.0..100.0).contains(&right), "{what}, the shadow ends at x = 9: {right}");
+    }
+}
+
+#[test]
+fn a_clip_group_that_only_one_paint_draws_gives_an_instance_no_other_room() {
+    use vectorcraft_doc::{Effect, NodeId, Symbol, SymbolOverride};
+    // A clip group whose only member is hidden draws nothing but the fill of its clipping path.
+    let mut d = Document::new(100.0, 100.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    let square = |d: &mut Document, x: f64, fill: Paint, visible: bool| {
+        let mut n = rect_node(d, Rect::new(x, 0.0, x + 10.0, 10.0), fill, Paint::None, 0.0);
+        n.visible = visible;
+        n
+    };
+    let black = Paint::solid(Color::BLACK);
+    let symbol = |d: &mut Document, name: &str, x: f64, fill: Paint, mut other: Node| {
+        let mut clip = square(d, x, fill, true);
+        let shadowed = if other.visible { &mut other } else { &mut clip };
+        shadowed.appearance.effects.push(shadow.clone());
+        let content = square(d, x, black.clone(), false);
+        let mut masked = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(content)]);
+        masked.set_clips(true);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(other), Arc::new(masked)]);
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+    };
+    let changed = |name: &str, fill: Paint| {
+        let mut n = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1, 0], fill: Some(fill), ..Default::default() }];
+        n
+    };
+    // The instance paints a clip group 1,000 pt from a visible square with a shadow.
+    let near = square(&mut d, 0.0, black.clone(), true);
+    symbol(&mut d, "Painted", 1000.0, Paint::None, near);
+    let r = crate::fx::cull_bounds(&d.symbol_boxes(), &changed("Painted", black.clone())).unwrap();
+    assert!(r.x0 > -100.0 && (1010.0..1100.0).contains(&r.x1), "the clip group ends at x = 1010: {r:?}");
+    // The instance takes the paint from the only thing drawn, 1,000 pt from a hidden square.
+    let far = square(&mut d, 1000.0, black.clone(), false);
+    symbol(&mut d, "Unpainted", 0.0, black.clone(), far);
+    let r = crate::fx::cull_bounds(&d.symbol_boxes(), &changed("Unpainted", Paint::None)).unwrap();
+    assert!(r.x0 > -100.0 && r.x1 < 100.0, "the hidden square is at x = 1000: {r:?}");
+    // The instance takes the paint from a clip group around the shadow of a visible square. With
+    // scaled strokes, its own box leaves the clip group out.
+    let near = square(&mut d, 0.0, black.clone(), true);
+    symbol(&mut d, "Covered", 8.0, black.clone(), near);
+    let mut n = changed("Covered", Paint::None);
+    n.scale_art_strokes(2.0);
+    let r = crate::fx::cull_bounds(&d.symbol_boxes(), &n).unwrap();
+    assert!((18.0..100.0).contains(&r.x1), "the shadow ends at x = 18: {r:?}");
+}
+
+#[test]
+fn an_instance_has_the_room_of_a_3d_shadow_that_only_opaque_art_casts() {
+    use vectorcraft_doc::{NodeId, Symbol, SymbolOverride};
+    // The art is a group with a 3D effect that casts a shadow far past the solid. A member at 0%
+    // opacity casts none. The square of symbol `Opaque` is opaque and the one of `Clear` is not drawn.
+    let mut d = Document::new(400.0, 400.0);
+    for (name, opacity) in [("Opaque", 1.0), ("Clear", 0.0)] {
+        let mut square = rect_node(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        square.opacity = opacity;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+        let lit = serde_json::json!({"depth": 10, "shadow": true, "shadowDistance": 100});
+        group.appearance.effects.push(vectorcraft_effects::new_effect(vectorcraft_effects::EXTRUDE, &lit).unwrap());
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(group) });
+    }
+    let instance = |symbol: &str, opacity: f32, fill: Option<Paint>| {
+        let mut n = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill, opacity: Some(opacity), ..Default::default() }];
+        n
+    };
+    for symbol in ["Opaque", "Clear"] {
+        for fill in [None, Some(Paint::solid(Color::WHITE))] {
+            let (clear, opaque) = (instance(symbol, 0.0, fill.clone()), instance(symbol, 1.0, fill.clone()));
+            let alone = |n: &Node| crate::fx::cull_bounds(&d.symbol_boxes(), n).unwrap().x1;
+            let (without, with) = (alone(&clear), alone(&opaque));
+            assert!(with > without + 10.0, "{symbol} {fill:?}: {without} and with the shadow {with}");
+            // One set of boxes gives each its own room, whichever is measured first.
+            for order in [[&clear, &opaque], [&opaque, &clear]] {
+                let symbols = d.symbol_boxes();
+                let found = order.map(|n| crate::fx::cull_bounds(&symbols, n).unwrap().x1);
+                assert_eq!(found, order.map(alone), "{symbol} {fill:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn outline_view_measures_the_effects_on_an_overridden_paint_in_a_template_layer_of_symbol_art() {
+    use vectorcraft_doc::{Effect, LayerColor, NodeId, Symbol, SymbolOverride};
+    // The art holds a template layer, which Outline view draws as Preview does, with a square from
+    // (-1, -1) to (1, 1) whose fill has no paint and a drop shadow 8 pt to the right.
+    let mut d = Document::new(100.0, 100.0);
+    let mut square = rect_node(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), Paint::None, Paint::None, 0.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    square.appearance.items[0].effects_mut().push(shadow);
+    let mut traced = Node::layer(d.alloc_id(), "Template", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut traced.kind {
+        children.push(Arc::new(square));
+        *template = true;
+    }
+    let group = Node::group(d.alloc_id(), vec![Arc::new(traced)]);
+    d.symbols.push(Symbol { dynamic: true, name: "Traced".into(), art: Arc::new(group) });
+    let plain = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Traced".into(), xf: Affine::IDENTITY });
+    let mut changed = plain.clone();
+    let fill = SymbolOverride { path: vec![0, 0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+    changed.extras_mut().symbol_overrides = vec![fill];
+    let symbols = d.symbol_boxes();
+    // Only a view that Layer Options apply to keeps a template layer in Preview.
+    let _outline = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+    let right = |n: &Node| crate::fx::cull_bounds(&symbols, n).unwrap().x1;
+    assert!(right(&plain) < 2.0, "no shadow without paint: {}", right(&plain));
+    assert!(right(&changed) >= 9.0, "the shadow ends at x = 9: {}", right(&changed));
 }
 
 #[test]
@@ -2022,6 +2283,14 @@ fn images_take_their_nearest_pixel_without_smoothing() {
     // A pixelated image (an envelope's with Anti-Alias off) takes its nearest pixel either way.
     d.node_mut(id).unwrap().extras_mut().pixelated = true;
     assert_eq!(greys(&d, true), 0, "pixelated: black, then white");
+    // The import's page checks draw it smoothed, as the same image without the mark: with mips too.
+    let checked = |d: &Document, image_mips| {
+        let opts = RenderOptions { hard_image_masks: false, image_mips, ..Default::default() };
+        [1.0, 0.2].map(|zoom| Renderer::new().render(d, 40, 20, Affine::scale(zoom), &opts).pixels)
+    };
+    let marked = [false, true].map(|mips| checked(&d, mips));
+    d.node_mut(id).unwrap().extras_mut().pixelated = false;
+    assert!(marked == [false, true].map(|mips| checked(&d, mips)), "page checks: the mark changes nothing");
 }
 
 /// An image masked by one white shape with Clip on draws as an image clipped by that shape, with
@@ -2444,6 +2713,33 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
     assert_eq!(supersample_factor(40_000, 10), None);
 }
 
+/// A frame drawn by ink planes is drawn finer to resolve fine images (#10546), never coarser than
+/// other exports, no finer than the cap however fine the images, and within the same pixel budget
+/// at any size.
+#[test]
+fn ink_plane_supersampling_follows_fine_images_within_its_limits() {
+    use crate::options::{MAX_INK_SUPERSAMPLE, MAX_SUPERSAMPLED_PIXELS, ink_supersample_factor};
+    for (w, h) in [(16, 16), (100, 100), (2000, 2000), (3000, 3000), (40_000, 10)] {
+        let base = supersample_factor(w, h);
+        assert_eq!(ink_supersample_factor(w, h, None), base, "{w}×{h}: no image, the usual factor");
+        let mut last = base;
+        for finest in [1.0, 0.5, 0.25, 0.1, 1e-3, 1e-9] {
+            let k = ink_supersample_factor(w, h, Some(finest));
+            assert!(k >= last, "{w}×{h}: finer images, no coarser frame ({finest}: {k:?} after {last:?})");
+            if let Some(k) = k {
+                assert!(k <= MAX_INK_SUPERSAMPLE, "{w}×{h}: capped, got {k}");
+                assert!(u64::from(w * k) * u64::from(h * k) <= MAX_SUPERSAMPLED_PIXELS, "{w}×{h} at {k}: over the pixel budget");
+            }
+            last = k;
+        }
+    }
+    // Within the limits, just fine enough that each image pixel covers a pixel of the frame.
+    for finest in [0.3, 0.2, 0.1, 0.07] {
+        let k = ink_supersample_factor(16, 16, Some(finest)).map_or(0.0, f64::from);
+        assert!(k * finest >= 1.0 && (k - 1.0) * finest < 1.0, "{finest}: got {k}");
+    }
+}
+
 /// A supersampled render draws Outline view's lines one output pixel wide, as an unsupersampled
 /// one does, instead of a quarter of a pixel: the line down x = 50.5 draws darker than 64 of 255
 /// either way, and no wider than one pixel. So does a dotted guide along y = 90.5. Live type,
@@ -2575,6 +2871,7 @@ fn dashed_stroke_opacity_folds_into_its_colour() {
     let layered = render(&doc(1.0, 0.6));
     assert_ne!(folded.pixel(20, 40), [255, 255, 255, 255], "the stroke is drawn");
     for (a, b) in folded.pixels.chunks(4).zip(layered.pixels.chunks(4)) {
+        // test-lint: allow all-unguarded a pixel is always four channels
         assert!(a.iter().zip(b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 1), "folded {a:?} vs layered {b:?}");
     }
 }

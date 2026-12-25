@@ -90,6 +90,11 @@ fn a_search_looks_for_fonts_to_download_when_no_font_matches_every_shape() {
     assert_eq!(r["similar"]["searching"], true, "{r}");
     step(&mut app);
     assert_eq!(similar(&mut app)["searching"], false);
+    // Similar fonts are found by the shapes of Latin letters: none are looked for in Japanese.
+    app.run("retype.setScript", json!({"script": "japanese"})).unwrap();
+    let r = app.run("retype.find", json!({"installed": false})).unwrap();
+    assert_ne!(r["fonts"][0]["matched"], r["shapes"], "{r}");
+    assert_eq!((&r["searched"], &r["similar"]["searching"]), (&json!(true), &json!(false)), "{r}");
     assert_eq!((store.access(), installed(&store)), (Access::NotChosen, vec![]));
 }
 
@@ -310,28 +315,39 @@ fn clearing_the_list_keeps_a_download_that_was_asked_for() {
 /// No dialog is open, which stops the Missing Fonts dialog's own downloads.
 #[test]
 fn a_download_runs_until_it_ends_or_is_stopped() {
-    let store = Fake::new(Access::On);
-    let gate = store.gated();
-    let mut app = listed(&store, &[("Zz Static", "Bold"), ("Zz Variable", "Bold")]);
-    ask(&mut app, "Zz Static", "Bold").unwrap();
-    // The list was released after the lookup: it is read again before the download starts.
-    frame(&mut app);
-    app.font_downloads.join();
-    frame(&mut app);
-    gate.wait_for_an_install();
-    frame(&mut app);
-    let list = similar(&mut app);
-    assert_eq!((&list["downloading"], &list["downloadProgress"]), (&json!(true), &json!({"done": 500, "total": 1000})));
-    assert!(!app.font_downloads.progress().unwrap().stopping);
-    assert_eq!(ask(&mut app, "Zz Variable", "Bold").unwrap_err(), font_downloads::BUSY);
-    app.run("retype.reset", json!({})).unwrap();
-    frame(&mut app);
-    assert!(!app.font_downloads.progress().unwrap().stopping, "a cleared list leaves the download running");
-    app.run("retype.stopDownload", json!({})).unwrap();
-    assert!(app.font_downloads.progress().unwrap().stopping);
-    gate.go_on();
-    step(&mut app);
-    assert_eq!(similar(&mut app)["downloading"], false);
+    // The font list was released after the lookup and is read again: it may be ready in the first frame, which then
+    // starts the download, or only in a later one.
+    for list_ready in [false, true] {
+        let store = Fake::new(Access::On);
+        let gate = store.gated();
+        let mut app = listed(&store, &[("Zz Static", "Bold"), ("Zz Variable", "Bold")]);
+        ask(&mut app, "Zz Static", "Bold").unwrap();
+        if list_ready {
+            app.font_downloads.index().unwrap();
+            app.font_downloads.join_list();
+        }
+        frame(&mut app);
+        app.font_downloads.join_list();
+        frame(&mut app);
+        gate.wait_for_an_install();
+        frame(&mut app);
+        let list = similar(&mut app);
+        assert_eq!(
+            (&list["downloading"], &list["downloadProgress"]),
+            (&json!(true), &json!({"done": 500, "total": 1000})),
+            "list ready: {list_ready}"
+        );
+        assert!(!app.font_downloads.progress().unwrap().stopping);
+        assert_eq!(ask(&mut app, "Zz Variable", "Bold").unwrap_err(), font_downloads::BUSY);
+        app.run("retype.reset", json!({})).unwrap();
+        frame(&mut app);
+        assert!(!app.font_downloads.progress().unwrap().stopping, "a cleared list leaves the download running");
+        app.run("retype.stopDownload", json!({})).unwrap();
+        assert!(app.font_downloads.progress().unwrap().stopping);
+        gate.go_on();
+        step(&mut app);
+        assert_eq!(similar(&mut app)["downloading"], false);
+    }
 }
 
 #[test]

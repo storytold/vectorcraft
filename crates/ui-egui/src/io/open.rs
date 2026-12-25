@@ -236,6 +236,13 @@ pub(crate) fn caller_notes_recent(name: &str) -> bool {
 /// before writing over it), else the first note, and keeps the notes in that order for its hover.
 /// A line about the document's linked files comes before the notes ([`show_opened`]).
 pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
+    follow_opened(app, r);
+    let notes = open_notes(app, r);
+    crate::dialogs::missing_links::after_open(app, r, notes);
+}
+
+/// The views follow the document just opened (`r`), and Save compares its file with the version read.
+fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
     app.sync_views();
     let index = r["index"].as_u64().and_then(|i| usize::try_from(i).ok());
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
@@ -254,8 +261,57 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
             app.saves.known_now(st.uid, Path::new(path));
         }
     }
-    let notes = open_notes(app, r);
-    crate::dialogs::missing_links::after_open(app, r, notes);
+}
+
+/// Whether the file `path` (`canonical`: its resolved form) is being read to open. A file that waits
+/// for its profile question, asked or queued, is being read too.
+fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
+    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
+    app.opening.pending.iter().any(|p| same(&p.path))
+        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
+        || dialogs::profile_mismatch::waits_for(app, same)
+}
+
+/// Opens the document at `path`, or shows it when it is open, for a program that answers no
+/// question → `document.open`'s result. Where File › Open asks, it opens with `document.open`'s
+/// defaults, the saved import choices and Color Settings' policy. Missing fonts and linked files
+/// are not asked about: the status bar shows the open's notes. A file that opens as no document
+/// ([`opens_as`]) is an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value, String> {
+    vectorcraft_engine::file_access::check_read(path)?;
+    app.session.finish_plugin_loads();
+    // Checked again after the wait, as in [`open_file_with`].
+    vectorcraft_engine::file_access::check_read(path)?;
+    let canonical = std::fs::canonicalize(path).ok();
+    if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
+        return Ok(r);
+    }
+    // A second read would open a second copy.
+    if being_read(app, path, canonical.as_deref()) {
+        return Err("the file is already opening".into());
+    }
+    const NO_DOCUMENT: &str = "the file is not a document";
+    // Only a zip's contents tell whether it is a material.
+    if opens_as(path).is_some() && fileio::extension(path) != "zip" {
+        return Err(NO_DOCUMENT.into());
+    }
+    check_import_size(path, false)?;
+    let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
+    if opens_as_content(path, &bytes).is_some() {
+        return Err(NO_DOCUMENT.into());
+    }
+    let p = app.session.prefs.with_open_import_choices(&Value::Null);
+    let p = dialogs::import_pdf::with_preferred_text_as(app, p);
+    let update_links = app.session.prefs.update_links == "automatically";
+    let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
+    let file = fileio::read_for_open(path, &bytes, Some(path.to_string()), &p, update_links, low_res_proxy_eps).map_err(|e| e.to_string())?;
+    let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
+    follow_opened(app, &r);
+    note_recent(app, path);
+    let notes = open_notes(app, &r);
+    show_opened(app, None, notes);
+    Ok(r)
 }
 
 /// Show what an open says in the status bar: `notice`, a line about the document's linked files,
@@ -453,6 +509,7 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
         Some(permissions::Permission::Events) => tl!("Run on its own when the selection, a document or a layer changes"),
         Some(permissions::Permission::UiPanel) => tl!("Show a panel of its own in Window › Plug-ins"),
         Some(permissions::Permission::UiTool) => tl!("Add a tool to the toolbar and see where you point while you use it"),
+        Some(permissions::Permission::FilesRead) => tl!("Read the files you choose for it in its dialog, for that run only"),
         None => return permissions::display_text(name, permissions::MAX_SHOWN_FIELD),
     };
     words.to_string()
@@ -615,11 +672,7 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     app.session.finish_plugin_loads();
     let request = PickRequest {
         kind: PickKind::OpenMany,
-        ..open_request(
-            "document",
-            open_dialog_folder(app),
-            fileio::open_filters().chain(std::iter::once(("3D materials", &["zip", "mtlx", "gltf", "glb"][..]))),
-        )
+        ..open_request("document", open_dialog_folder(app), fileio::open_filters_with([("3D materials", &["zip", "mtlx", "gltf", "glb"][..])]))
     };
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
@@ -909,20 +962,14 @@ pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, Str
 /// A file already open in a tab is not opened again: its tab comes to the front, unsaved edits
 /// and all (#3455), without the questions asked after an open (missing links and fonts), and
 /// `path` goes to the top of the recent files as an open puts it there.
-/// → `{activated: true, …}` as `document.open`'s result, or None.
+/// → [`vectorcraft_engine::Session::activated_reply`], or None when no tab is open from the file.
 fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Result<Option<Value>, String> {
     let Some(index) = document_index_for_path(app, path, canonical) else {
         return Ok(None);
     };
-    let st = &app.session.documents()[index];
-    let r = json!({
-        "index": index,
-        "title": st.title(),
-        "format": st.format,
-        "warnings": [],
-        "restored": false,
-        "activated": true,
-    });
+    let Some(r) = app.session.activated_reply(index) else {
+        return Ok(None);
+    };
     app.run("document.activate", json!({ "index": index }))?;
     app.sync_views();
     // Home, shown over the document that was already active, gives way to it too.
@@ -932,9 +979,9 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
 }
 
 /// The tab of the document opened from the file `path` (`canonical`: its resolved form, made once
-/// by the caller).
+/// by the caller); of several, the active one if it is among them.
 fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
-    app.session.documents().iter().position(|st| st.path.as_deref().is_some_and(|p| same_file(Path::new(p), Path::new(path), canonical)))
+    app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical))
 }
 
 fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
@@ -943,7 +990,7 @@ fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
 
 /// Use the engine's content-first decision before reading past the FreeHand limit.
 /// The desktop keeps the same file open so a replacement cannot bypass the probe.
-fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
     read_document(app, path, limit, Some(vectorcraft_plugins::import::Mode::Import))
 }
 
@@ -954,22 +1001,34 @@ fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<ve
     let Some(head) = &app.services.read_head else {
         return read(app, path);
     };
+    if let Some(max) = fileio::importer_probe(path, limit, mode) {
+        let probe = head(path, max + 1)?;
+        // The probe holds the whole file.
+        if probe.len() <= max {
+            return Ok(probe);
+        }
+        if fileio::past_importer_limit(path, &probe, mode) {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
+    }
     let bytes = head(path, limit + 1)?;
     if bytes.len() <= limit {
         return Ok(bytes);
     }
     let cap = fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
     drop(bytes);
-    if let Some(max) = cap {
+    if let Some(max) = cap.or_else(|| fileio::importer_reach(path, limit, mode)) {
         let bytes = head(path, max + 1)?;
-        if bytes.len() > max {
-            return Err(vectorcraft_plugins::import::too_large().to_string());
-        }
         // A head-only service may have reopened a replaced file.
         if bytes.len() > limit {
             fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
         }
-        return Ok(bytes);
+        if bytes.len() <= max {
+            return Ok(bytes);
+        }
+        if cap.is_some() || fileio::past_importer_limit(path, &bytes, mode) {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
     }
     read(app, path)
 }
@@ -1025,12 +1084,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
-    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
-    // A file that waits for its profile question, asked or queued, is being read too.
-    if app.opening.pending.iter().any(|p| same(&p.path))
-        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
-        || dialogs::profile_mismatch::waits_for(app, same)
-    {
+    if being_read(app, path, canonical.as_deref()) {
         return Ok(Value::Null);
     }
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.
@@ -1434,19 +1488,14 @@ pub fn recent_files(app: &VectorcraftApp) -> &[String] {
     &r[..r.len().min(app.session.prefs.recent_files_count as usize)]
 }
 
-/// File → Revert: ask first; OK runs `file.revert` with `confirmed`, which goes to the engine.
+/// File → Revert: ask first ([`dialogs::confirm::ask_revert`]); Revert runs `file.revert` with `confirmed`, which goes
+/// to the engine.
 pub fn ask_revert(app: &mut VectorcraftApp) -> Result<Value, String> {
     let c = vectorcraft_engine::find_command("file.revert").ok_or("no revert command")?;
     (c.enabled)(&app.session)?;
     let name = app.session.active().map(|d| d.title()).unwrap_or_default();
     let message = crate::i18n::fmt(tl!("Revert to the saved version of “{name}”?"), &[("name", &name)]);
-    dialogs::confirm::ask_in_document(
-        app,
-        &message,
-        tl!("Changes made since it was last saved will be lost."),
-        "file.revert",
-        json!({ "confirmed": true }),
-    );
+    dialogs::confirm::ask_revert(app, &message, tl!("Changes made since it was last saved will be lost."));
     Ok(json!({ "pending": dialogs::confirm::KIND }))
 }
 

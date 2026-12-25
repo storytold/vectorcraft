@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
 
+use crate::pattern::MaskScope;
 use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 /// Angles closer than this (degrees) are the same.
@@ -85,6 +86,14 @@ pub fn transformed_angle(angle: f64, a: Affine) -> f64 {
     if !len.is_finite() || len <= 1e-12 {
         return angle;
     }
+    // A scale that leaves the x axis far shorter than the y axis can turn it by a rounding error alone.
+    // In a real turn the y axis leaves its line as well, at right angles to the x axis.
+    let w = Vec2::new(m2 * c - m0 * s, m3 * c - m1 * s);
+    let rounding = 4.0 * f64::EPSILON * (m0.abs() + m1.abs() + m2.abs() + m3.abs());
+    let turned = (w.x * c + w.y * s).abs() > rounding && v.dot(w).abs() <= 1e-9 * len * w.hypot();
+    if !turned && (v.x * s - v.y * c).abs() <= rounding && (v.x * c + v.y * s > 0.0 || a.determinant() < 0.0) {
+        return angle;
+    }
     let mut out = normalize_deg(-v.y.atan2(v.x).to_degrees());
     let dist = |x: f64| normalize_deg(x - angle).abs();
     if a.determinant() < 0.0 {
@@ -104,6 +113,14 @@ pub fn transformed_angle(angle: f64, a: Affine) -> f64 {
     }
 }
 
+/// Whether `xf` tilts its axes out of perpendicular (a shear / skew).
+pub fn has_shear(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    let lx = a.hypot(b);
+    let ly = c.hypot(d);
+    lx > 1e-9 && ly > 1e-9 && (a * c + b * d).abs() > 1e-6 * lx * ly
+}
+
 /// The turn (counter-clockwise degrees) from the boxes of art placed by a symbol instance's
 /// transform `xf` to the instance's own box at `angle`: 0 while the box turns with the transform,
 /// otherwise the change Reset Bounding Box made to it. Under a mirroring `xf` the instance's box can
@@ -114,23 +131,32 @@ pub fn placed_turn(angle: f64, xf: Affine) -> f64 {
     if turn.is_finite() && turn.abs() > EPS_DEG { turn } else { 0.0 }
 }
 
+impl MaskScope {
+    /// [`Node::turn_boxes`] of `n`, taken from this scope: the boxes that [`MaskScope::transform`]
+    /// turns.
+    pub fn turn_boxes(self, n: &mut Node, by: f64) {
+        let scope = self.at(n);
+        if !n.is_layer() {
+            let a = normalize_deg(n.bbox_angle + by);
+            n.bbox_angle = if a.abs() <= EPS_DEG { 0.0 } else { a };
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            scope.turn_boxes(Arc::make_mut(c), by);
+        }
+        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+            && scope.moves(m)
+        {
+            scope.mask_art().turn_boxes(Arc::make_mut(&mut m.art), by);
+        }
+    }
+}
+
 impl Node {
     /// Turns the box of this object, and of every object that turns with it ([`Node::transform`]:
-    /// its children and the art of a linked opacity mask), by `by` degrees counter-clockwise.
-    /// Layers have no box.
+    /// its children and the art of the opacity masks that move with it, [`MaskScope`]), by `by`
+    /// degrees counter-clockwise. Layers have no box.
     pub fn turn_boxes(&mut self, by: f64) {
-        if !self.is_layer() {
-            let a = normalize_deg(self.bbox_angle + by);
-            self.bbox_angle = if a.abs() <= EPS_DEG { 0.0 } else { a };
-        }
-        for c in self.children_mut().into_iter().flatten() {
-            Arc::make_mut(c).turn_boxes(by);
-        }
-        if let Some(m) = self.extras_if_any().and_then(|e| e.mask.as_mut())
-            && m.linked
-        {
-            Arc::make_mut(&mut m.art).turn_boxes(by);
-        }
+        MaskScope::default().turn_boxes(self, by);
     }
 
     /// This object's center point (Attributes panel › Show Center), symbol instances measured by
@@ -342,7 +368,11 @@ impl Node {
                     path.bounds()
                 });
                 if visual {
-                    crate::blend::visual_bounds(children, spine, keys, Some(symbols), |key| key.bounds_after_transform(symbols, a, false, frame))
+                    let turned = spec.turns_steps() || !crate::pattern::keeps_axes(a);
+                    let outset = crate::live::max_outset_turned(children, Some(symbols), turned);
+                    crate::blend::visual_bounds(children, spine, keys, outset, Some(symbols), |key| {
+                        key.bounds_after_transform(symbols, a, false, frame)
+                    })
                 } else {
                     union_opt(keys, spine)
                 }
@@ -544,6 +574,25 @@ mod tests {
         // A flip along the object's own axis keeps the box too.
         let b = OrientedBox { angle: 135.0, rect: Rect::ZERO };
         assert_eq!(transformed_angle(135.0, b.conjugate(Affine::scale_non_uniform(-1.0, 1.0))), 135.0);
+        // So does a scale that leaves the x axis so short that rounding turns it.
+        let b = OrientedBox { angle: 30.0, rect: Rect::ZERO };
+        for x in [1e-7, -1e-7] {
+            assert_eq!(transformed_angle(30.0, b.conjugate(Affine::scale_non_uniform(x, 2e6))), 30.0, "{x}");
+        }
+        // So does one along the page's axes for a box at a quarter turn, whose sine or cosine is not exactly 0.
+        for (angle, x, y) in [(90.0, 2e6, 1e-7), (-90.0, 2e6, 1e-7), (180.0, 1e-7, 2e6)] {
+            assert_eq!(transformed_angle(angle, Affine::scale_non_uniform(x, y)), angle, "{angle}°");
+        }
+        // So does one worked out through a turned placement, which leaves rounding errors as large as the long side's.
+        let placement = OrientedBox { angle: 20.0, rect: Rect::ZERO };
+        let drawn = placement.conjugate(Affine::scale_non_uniform(1e-7, 2e6));
+        assert_eq!(transformed_angle(0.0, rot(20.0).inverse() * drawn * rot(20.0)), 0.0);
+        // So does one that also slants the y axis along the x axis.
+        assert_eq!(transformed_angle(30.0, b.conjugate(Affine::new([1e-7, 0.0, 1e6, 2e6, 0.0, 0.0]))), 30.0);
+        // A real turn of an axis that short still turns the box.
+        assert!((transformed_angle(0.0, rot(20.0) * Affine::scale_non_uniform(1e-7, 1.0)) - 20.0).abs() < 1e-6);
+        // So does a small one, however long the y axis is.
+        assert!((transformed_angle(0.0, rot(0.1) * Affine::scale_non_uniform(1e-7, 2e6)) - 0.1).abs() < 1e-6);
     }
 
     #[test]
@@ -594,6 +643,43 @@ mod tests {
         assert!(close(g.bbox_angle, -170.0), "wraps to (-180, 180]");
         assert!(close(g.children().unwrap()[0].bbox_angle, 20.0));
         assert!(close(g.extras().mask.as_ref().unwrap().art.bbox_angle, 20.0));
+    }
+
+    #[test]
+    fn turn_boxes_turns_the_unlinked_masks_of_design_copies_in_a_graph() {
+        let mut d = Document::new(500.0, 500.0);
+        let mut path = || Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let unlinked = |art: Node| {
+            let mut mask = crate::OpacityMask::new(art, true);
+            mask.linked = false;
+            Some(Box::new(mask))
+        };
+        // The mask of `n` and the mask inside its art.
+        let mask_angles = |n: &Node| {
+            let art = &n.extras().mask.as_ref().unwrap().art;
+            (art.bbox_angle, art.extras().mask.as_ref().unwrap().art.bbox_angle)
+        };
+        let (mut held, mut copy) = (path(), path());
+        held.extras_mut().mask = unlinked(path());
+        copy.extras_mut().mask = unlinked(held);
+        let plain = copy.clone();
+        copy.extras_mut().graph_design_art = true;
+        for (n, turned) in [(&copy, 20.0), (&plain, 0.0)] {
+            let mut graph = Node::group(NodeId(900), vec![Arc::new(n.clone())]);
+            graph.extras_mut().graph = Some(Box::default());
+            graph.turn_boxes(20.0);
+            let member = &graph.children().unwrap()[0];
+            assert!(close(graph.bbox_angle, 20.0) && close(member.bbox_angle, 20.0));
+            assert_eq!(mask_angles(member), (turned, turned), "in a graph");
+
+            let mut child = n.clone();
+            MaskScope::GRAPH.turn_boxes(&mut child, 20.0);
+            assert_eq!((child.bbox_angle, mask_angles(&child)), (20.0, (turned, turned)), "a graph's child");
+
+            let mut alone = n.clone();
+            alone.turn_boxes(20.0);
+            assert_eq!((alone.bbox_angle, mask_angles(&alone)), (20.0, (0.0, 0.0)), "on its own");
+        }
     }
 
     #[test]
@@ -740,5 +826,27 @@ mod tests {
         assert!(close(b.angle, 30.0));
         assert!(close(b.rect.width(), 40.0) && close(b.rect.height(), 10.0), "the bar, not the 20 × 20 square: {b:?}");
         assert!(b.center().distance(c) < 1e-9);
+    }
+
+    /// `Scaling::keep_box_angle` keeps the box angle through a shear, and its absence tracks the
+    /// x-axis image as before: shear operations opt in, everything else is unchanged.
+    #[test]
+    fn keep_box_angle_freezes_the_box_angle() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let shear =
+            Affine::translate(Vec2::new(100.0, 50.0)) * Affine::new([1.0, 0.2, 0.0, 1.0, 0.0, 0.0]) * Affine::translate(-Vec2::new(100.0, 50.0));
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        let keep = crate::node::Scaling { keep_box_angle: true, ..Default::default() };
+        d.node_mut(id).unwrap().transform(shear, keep);
+        let b = d.oriented_bounds(&[id], false).unwrap();
+        assert_eq!(b.angle, 0.0);
+        assert!(close(b.rect.width(), 100.0) && close(b.rect.height(), 120.0), "{b:?}");
+        // Without the flag the box tracks the shear, as before.
+        let id2 = d.alloc_id();
+        d.insert(Some(l), 1, Node::path(id2, shapes::rectangle(Rect::new(200.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        d.node_mut(id2).unwrap().transform(shear, crate::node::Scaling::default());
+        assert!(close(d.oriented_bounds(&[id2], false).unwrap().angle, -(0.2f64).atan().to_degrees()));
     }
 }

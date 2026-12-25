@@ -30,6 +30,13 @@ pub(crate) struct Writer {
     /// The document's images the exporters wrote, by key, gathered from the exporters
     /// ([`Self::absorb`]): [`Self::finish`] finds the key of an image the writer couldn't decode.
     images: Vec<(String, Image)>,
+    /// How many pages were drawn.
+    pages: usize,
+    /// The pages (counted from 0) whose only transparency is the soft masks of long paths. In a CMYK file
+    /// they need a page group too, which is written around the art before those masks are known:
+    /// [`Self::page`] adds each page it finds out about, and groups the ones already here
+    /// ([`super::entry::grouping_masked_pages`]).
+    pub masked_pages: HashSet<usize>,
 }
 
 /// What [`Writer::finish`] gives: the file, the warnings of its drawing, and the notes on the
@@ -66,6 +73,29 @@ pub(crate) struct Sheet<'a> {
     pub negative: bool,
     /// The objects' URLs are written as links over them ([`super::links`]).
     pub links: bool,
+}
+
+impl Sheet<'_> {
+    /// A box, in document space, around the parts of [`Self::area`] that the copies show on the page
+    /// and in the window. `None`: no copy shows any of it, or a copy that shows none of it can still
+    /// show art that reaches past it.
+    fn shown(&self) -> Option<Rect> {
+        let (w, h) = self.size;
+        let least = 1.0 / self.unit;
+        let paper = self.view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, w.max(least), h.max(least)));
+        let paper = self.window.map_or(paper, |r| r.intersect(paper));
+        let moves = if self.copies.is_empty() { &[Vec2::ZERO][..] } else { self.copies };
+        let mut shown: Option<Rect> = None;
+        for m in moves {
+            let part = self.place.inverse().transform_rect_bbox(paper - *m).intersect(self.area);
+            if part.x0 < part.x1 && part.y0 < part.y1 {
+                shown = Some(shown.map_or(part, |all| all.union(part)));
+            } else if !self.clip {
+                return None;
+            }
+        }
+        shown
+    }
 }
 
 impl Writer {
@@ -133,6 +163,8 @@ impl Writer {
             rgb_in_cmyk: RgbInCmyk::default(),
             pdf13: set.pdf13(),
             images: vec![],
+            pages: 0,
+            masked_pages: HashSet::new(),
         })
     }
 
@@ -160,6 +192,7 @@ impl Writer {
         }
         ex.page_unit = sheet.unit;
         ex.page_height = h;
+        ex.shown = sheet.shown();
         let r = sheet.area;
         // Page Isolated Blending / Page Knockout Group: the page content is one group (the PDF
         // writer has no page group attributes; a flat PDF 1.3 file has none). In CMYK, transparency
@@ -172,8 +205,17 @@ impl Writer {
         // ([`vectorcraft_doc::MAX_SYMBOL_NODES`]), so every copy leaves out the same instances.
         let limit = ex.symbol_limit;
         let share = limit.saturating_sub(ex.symbol_nodes) / moves.len() as u64;
-        let cmyk_page_group = fits && !self.pdf13 && self.cmyk && !page_group && ex.shows_transparency(r, share);
+        let index = self.pages;
+        self.pages += 1;
+        let groups_cmyk = fits && !self.pdf13 && self.cmyk && !page_group;
+        let flattened = ex.flattened;
+        let shows_transparency = fits && (groups_cmyk || flattened) && ex.shows_transparency(r, share);
+        let cmyk_page_group = groups_cmyk && (shows_transparency || self.masked_pages.contains(&index));
         let isolated = page_group || (cmyk_page_group && !ex.blends_with_paper(r, share));
+        // What the flattener leaves see-through, as overprints on plates and images with alpha, is written
+        // live, so a page with some may hold masks too.
+        ex.flattened = flattened && !shows_transparency;
+        ex.masked = false;
         for m in moves {
             ex.symbol_limit = ex.symbol_nodes.saturating_add(share);
             let place = place_at(*m);
@@ -207,14 +249,18 @@ impl Writer {
             }
         }
         ex.symbol_limit = limit;
+        ex.flattened = flattened;
+        if groups_cmyk && !cmyk_page_group && ex.masked {
+            self.masked_pages.insert(index);
+        }
         if fits && let Some(art) = sheet.marks {
             // The drawing space the page shows (the marks' area).
             let shown = sheet.view.inverse().transform_rect_bbox(paper);
             let shown = sheet.window.map_or(shown, |r| r.intersect(shown));
             let knockout = std::mem::replace(&mut ex.knockout, false);
-            // Marks keep their inks: they aren't converted to the destination. The page
-            // information is drawn as glyph shapes, like the other marks, not as text.
-            let convert = std::mem::replace(&mut ex.convert, false);
+            // Marks keep their inks: they aren't converted to the destination, except in a plain RGB
+            // file. The page information is drawn as glyph shapes, like the other marks, not as text.
+            let convert = std::mem::replace(&mut ex.convert, ex.plain_rgb);
             let outline = std::mem::replace(&mut ex.outline_text, true);
             // Nor is it in the structure tree: printer's marks are artifacts.
             let tagging = std::mem::take(&mut ex.tagging);
@@ -260,7 +306,10 @@ impl Writer {
                 self.warnings.push(w);
             }
         }
-        self.rgb_in_cmyk.merge(ex.rgb_in_cmyk);
+        // A plain RGB file writes no CMYK for the warning to name.
+        if !ex.plain_rgb {
+            self.rgb_in_cmyk.merge(ex.rgb_in_cmyk);
+        }
         for spot in ex.lab_spots {
             if !self.lab_spots.iter().any(|(n, _)| *n == spot.0) {
                 self.lab_spots.push(spot);

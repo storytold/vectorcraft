@@ -319,6 +319,7 @@ fn character_attributes_paint_only_their_own_characters() {
     assert_eq!(b.1, Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
     assert_eq!(b.2, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
     assert!(b.3 > 1.0);
+    assert_eq!(runs.iter().filter(|r| r.0 != "b").count(), 2);
     assert!(runs.iter().filter(|r| r.0 != "b").all(|r| r.1 != b.1 && r.2 == Paint::None), "{runs:?}");
     assert!(undo_steps(&s) > before);
 
@@ -326,6 +327,7 @@ fn character_attributes_paint_only_their_own_characters() {
     log(&mut s, "var b = app.activeDocument.textFrames[0].textRange.characters[1]; b.fillColor = b.fillColor; b.strokeWeight = b.strokeWeight;");
     assert_eq!(undo_steps(&s), steps, "setting the paint a range has records no undo step");
     log(&mut s, "app.activeDocument.textFrames[0].textRange.characters[1].strokeColor = new NoColor();");
+    assert_eq!(paints(&s, id).len(), 3);
     assert!(paints(&s, id).iter().all(|r| r.2 == Paint::None), "a NoColor takes the stroke away");
 }
 
@@ -359,6 +361,7 @@ fn an_rgb_paint_on_text_in_a_background_rgb_document_is_kept_as_rgb() {
     assert_eq!(out[0], json!("RGBColor"), "the RGB document keeps the RGB color it is given: {out:?}");
     let rgb = s.documents().iter().find(|d| d.doc.color_mode == vectorcraft_doc::ColorMode::Rgb).expect("the RGB document");
     let NodeKind::Text(t) = &rgb.doc.node(id).expect("the RGB document's text").kind else { panic!("not text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| r.style.fill == Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{:?}", t.runs);
 }
 
@@ -660,13 +663,13 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 #[test]
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].lines;");
-    assert!(e.contains("TextFrame.lines is not available yet"), "{e}");
-    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.lines;");
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textPath;");
+    assert!(e.contains("TextFrame.textPath is not available yet"), "{e}");
+    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textPath;");
     assert!(e.contains("Stale page item"), "{e}");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.lines;");
-    assert!(e.contains("TextRange.lines is not available yet"), "{e}");
-    for member in ["r.lines", "r.start = 1"] {
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");
+    assert!(e.contains("TextRange.kerning is not available yet"), "{e}");
+    for member in ["r.kerning", "r.lines", "r.start = 1"] {
         let source =
             format!("var r = app.activeDocument.textFrames[0].textRange; vc.run('text.setText', {{id: {}, text: 'other'}}); {member};", id.0);
         let e = failure(&mut s, &source);
@@ -1003,6 +1006,64 @@ fn remove_all_type_refuses_type_on_a_locked_artboard() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// The `textFrames` of a document, a layer and a group read with a name give what `getByName`
+/// gives, the topmost type object of that name, and a name nothing in them has throws as it does and
+/// is not `in` them.
+#[test]
+fn text_frames_read_with_a_name_give_the_named_type() {
+    let (mut s, id) = doc_with("one");
+    let mut ids = vec![id];
+    for y in [150, 200] {
+        ids.push(NodeId(s.execute("text.create", &json!({"x": 20, "y": y, "text": "more"})).unwrap()["id"].as_u64().unwrap()));
+    }
+    s.execute("select.set", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.groupItems[0], m = [];\
+         g.textFrames[0].name = 'Twin'; g.textFrames[1].name = 'Twin'; d.layers[0].textFrames[0].name = '-1';\
+         var all = [d.textFrames, d.layers[0].textFrames, g.textFrames];\
+         vc.log([all[0].length, all[1].length, all[2].length]);\
+         vc.log([all[0]['Twin'] === all[0].getByName('Twin'), all[2]['Twin'] === all[2][0], all[0]['-1'] === all[1]['-1'], all[1]['-1'] === all[1][0]]);\
+         vc.log(['Twin' in all[0], 'Twin' in all[1], 'Twin' in all[2], '-1' in all[1], '-1' in all[2], all[2]['-1'] === undefined]);\
+         try { all[1]['Twin']; } catch (e) { m.push(e.message); }\
+         try { all[0]['']; } catch (e) { m.push(e.message); }\
+         try { all[0]['no such'] = 1; } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(
+        out,
+        [
+            json!([3, 1, 2]),
+            json!([true, true, true, true]),
+            json!([true, false, true, true, false, true]),
+            json!(["Not found", "Not found", "Not found"])
+        ]
+    );
+}
+
+/// `app.textFonts` read with a name gives the font `getByName` gives, and a name no font has throws
+/// as it does and is not `in` the collection.
+#[test]
+fn text_fonts_read_with_a_name_give_the_named_font() {
+    let loaded = vectorcraft_text::FontDb::global().loaded_faces();
+    let face = loaded.into_iter().find(|f| f.family == "Source Sans 3").expect("Source Sans 3 is bundled");
+    let ps = face.postscript_name();
+    let (mut s, _) = doc_with("abc");
+    let out = log(
+        &mut s,
+        &format!(
+            "var f = app.textFonts, k = f['{ps}'], m = []; vc.log([k.family, k.style, k.name]);\
+             vc.log(['{ps}' in f, 'No Such Font Anywhere' in f, f['-1'] === undefined, f[f.length] === undefined]);\
+             try {{ f['No Such Font Anywhere']; }} catch (e) {{ m.push(e.message); }}\
+             try {{ f['No Such Font Anywhere'] = 1; }} catch (e) {{ m.push(e.message); }}\
+             vc.log(m);"
+        ),
+    );
+    assert_eq!(out, [json!([face.family, face.style, ps]), json!([true, false, true, true]), json!(["Not found", "Not found"])]);
+}
+
 #[test]
 fn collections_of_text_add_words_characters_and_paragraphs() {
     let cases = [
@@ -1020,6 +1081,9 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
         ("t.paragraphs.add('end')", "one\ntwo", "one\ntwo\nend", "end"),
         ("t.paragraphs[0].paragraphs.add('mid')", "one\ntwo", "one\nmid\ntwo", "mid"),
         ("t.paragraphs.addBefore('top')", "one", "top\none", "top"),
+        // The break after "one" ends the paragraph added there, and an empty paragraph stays.
+        ("t.paragraphs.add('mid', t.words[0])", "one\ntwo", "one\nmid\ntwo", "mid"),
+        ("t.paragraphs[1].paragraphs.addBefore('mid')", "one\n\ntwo", "one\nmid\n\ntwo", "mid"),
     ];
     for (call, text, after, added) in cases {
         let (mut s, id) = doc_with(text);
