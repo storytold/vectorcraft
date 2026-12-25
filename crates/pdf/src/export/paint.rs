@@ -25,15 +25,11 @@ pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) 
     opacity <= 0.0 || g.has_only_transparent_stops()
 }
 
-/// Whether paint `p` at `opacity` shows anything: it isn't clear or a gradient of clear stops. A
-/// freeform gradient, colored by its points, counts as shown.
+/// Whether paint `p` at `opacity` shows anything: it isn't clear, or a gradient whose stops (a freeform
+/// one's own points, when it has them) are all clear. Without stops, only a freeform gradient shows.
 pub(super) fn paint_shows(p: &Paint, opacity: f32) -> bool {
-    opacity > 0.0
-        && match p {
-            Paint::None => false,
-            Paint::Gradient(g) => g.gradient.kind == GradientKind::Freeform || g.gradient.stops.iter().any(|stop| stop.opacity > 0.0),
-            _ => true,
-        }
+    let unpainted = matches!(p, Paint::Gradient(g) if g.gradient.stops.is_empty() && g.gradient.kind != GradientKind::Freeform);
+    opacity > 0.0 && !unpainted && vectorcraft_doc::coverage::draws_color(p)
 }
 
 /// Whether fill or stroke `item` shows anything where its path is. Brush art can have colors of its
@@ -1040,7 +1036,7 @@ impl Exporter<'_> {
         if let Some(incomplete) = &mut self.image_left_out {
             *incomplete = true;
             self.warn("a contour gradient could not be rasterized in an opacity mask");
-        } else if let Some(stop) = stops.first().filter(|stop| stop.opacity > 0.0) {
+        } else if let Some(stop) = stops.first().filter(|stop| stop.opacity > 0.0 && !self.unseen_art) {
             if self.pdf13 && stop.opacity < 1.0 {
                 self.translucent_contour = true;
                 return;

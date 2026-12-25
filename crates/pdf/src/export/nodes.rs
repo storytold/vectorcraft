@@ -116,6 +116,8 @@ pub(super) struct DrawnMask {
     /// The space and the page it is drawn for.
     transform: Transform,
     page: Rect,
+    /// It is drawn for art that shows nothing ([`Exporter::unseen_art`]), and may lack part of its art.
+    unseen: bool,
     /// `None` when it can't be drawn whole ([`Exporter::soft_mask`]).
     stream: Option<krilla::stream::Stream>,
 }
@@ -211,7 +213,9 @@ impl Exporter<'_> {
         let knockout = std::mem::take(&mut self.knockout);
         let overprint = std::mem::take(&mut self.overprint);
         let darken = std::mem::take(&mut self.darken_overprints);
-        let image_left_out = self.image_left_out.replace(false);
+        // Nothing is noted for the mask of art that shows nothing: it is drawn without what can't be
+        // written.
+        let image_left_out = std::mem::replace(&mut self.image_left_out, (!self.unseen_art).then_some(false));
         let (brush_plate, brush_colors) = (self.brush_plate.take(), self.brush_colors.take());
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // Blending in the art doesn't reach the backdrop. An isolated group keeps it in, also where no
@@ -245,6 +249,21 @@ impl Exporter<'_> {
         ms.pop();
         ms.finish();
         Some(sb.finish())
+    }
+
+    /// Draw with `draw` art that shows nothing when `unseen`: what of it can't be written is not noted
+    /// ([`Exporter::unseen_art`]).
+    #[inline(never)]
+    fn with_unseen(&mut self, unseen: bool, draw: impl FnOnce(&mut Self)) {
+        if !unseen || self.unseen_art {
+            draw(self);
+            return;
+        }
+        let image_left_out = self.image_left_out.take();
+        self.unseen_art = true;
+        draw(self);
+        self.unseen_art = false;
+        self.image_left_out = image_left_out;
     }
 
     /// The children of a group, as the elements of a knockout group when it is one.
@@ -303,6 +322,8 @@ impl Exporter<'_> {
             }
             return;
         }
+        // The lowest element has nothing below it to knock out: a clear one shows nothing.
+        let clear_lowest = |i: usize, c: &Node| i == 0 && c.opacity <= 0.0;
         let several = elements.len() > 1;
         // A PDF knockout group (`/K`) knocks out by the area each element paints. Where an element
         // above another knocks out by less (its opacity or mask defines its knockout shape, or it
@@ -316,12 +337,12 @@ impl Exporter<'_> {
             if isolated {
                 s.push_isolated();
             }
-            for ((c, m), mask) in elements.iter().zip(masks) {
+            for (i, ((c, m), mask)) in elements.iter().zip(masks).enumerate() {
                 let masked = mask.is_some();
                 if let Some(mask) = mask {
                     s.push_mask(mask);
                 }
-                self.measured_node(s, c, page, false, Some(m));
+                self.with_unseen(clear_lowest(i, c), |ex| ex.measured_node(s, c, page, false, Some(m)));
                 if masked {
                     s.pop();
                 }
@@ -336,8 +357,6 @@ impl Exporter<'_> {
             s.push_group(krilla::blend::GroupOptions { isolated, knockout: several });
         }
         for (i, (c, m)) in elements.iter().enumerate() {
-            // The lowest element has nothing below it to knock out: a clear one shows nothing.
-            let left_out = if i == 0 && c.opacity <= 0.0 { self.image_left_out.take() } else { None };
             // In a PDF knockout group each painting operation knocks out the ones before it. An
             // element drawn with several is one non-isolated group (drawn through a full alpha
             // mask), so that its own fills and strokes don't knock each other out; its opacity
@@ -347,8 +366,7 @@ impl Exporter<'_> {
                 let all = constant_mask(s, page, 1.0);
                 s.push_mask(all);
             }
-            self.measured_node(s, c, page, false, Some(m));
-            self.image_left_out = self.image_left_out.or(left_out);
+            self.with_unseen(clear_lowest(i, c), |ex| ex.measured_node(s, c, page, false, Some(m)));
             if unit {
                 s.pop();
             }
@@ -750,14 +768,10 @@ impl Exporter<'_> {
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
     fn measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
-        // Clear mask art hides nothing, whether or not all of it is written. In a knockout group it
-        // still knocks out what is below it.
-        if n.opacity <= 0.0
-            && !self.knockout
-            && let Some(left_out) = self.image_left_out.take()
-        {
-            self.measured_node(s, n, page, force, measured);
-            self.image_left_out = Some(left_out);
+        // Clear art shows nothing, whether or not all of it is written. In a knockout group it still
+        // knocks out what is below it.
+        if n.opacity <= 0.0 && !self.knockout && !self.unseen_art {
+            self.with_unseen(true, |ex| ex.measured_node(s, n, page, force, measured));
             return;
         }
         if self.layers
@@ -862,13 +876,14 @@ impl Exporter<'_> {
     #[inline(never)]
     fn push_soft_mask(&mut self, s: &mut Surface, m: &OpacityMask, page: Rect) -> bool {
         let (id, transform) = (m.id(), s.group_transform());
-        let drawn = self.shared_masks.get(&id).and_then(Option::as_ref).filter(|d| (d.transform, d.page) == (transform, page));
+        let unseen = self.unseen_art;
+        let drawn = self.shared_masks.get(&id).and_then(Option::as_ref).filter(|d| (d.transform, d.page, d.unseen) == (transform, page, unseen));
         let stream = match drawn {
             Some(d) => d.stream.clone(),
             None => {
                 let stream = self.soft_mask(s, m, page);
                 if let Some(shared) = self.shared_masks.get_mut(&id) {
-                    *shared = Some(DrawnMask { transform, page, stream: stream.clone() });
+                    *shared = Some(DrawnMask { transform, page, unseen, stream: stream.clone() });
                 }
                 stream
             }
@@ -1393,9 +1408,7 @@ impl Exporter<'_> {
         if let Paint::Pattern { pattern, xf } = p {
             // The tiles of a clear pattern, or of one off the page, show nothing.
             let unseen = opacity <= 0.0 || !rects_overlap(area, page);
-            let left_out = if unseen { self.image_left_out.take() } else { None };
-            self.pattern_area(s, ((geometry, clip), rule), (pattern.as_str(), *xf), (opacity, mode), area, page);
-            self.image_left_out = self.image_left_out.or(left_out);
+            self.with_unseen(unseen, |ex| ex.pattern_area(s, ((geometry, clip), rule), (pattern.as_str(), *xf), (opacity, mode), area, page));
             return true;
         }
         let pushes = self.clip_area(s, ((geometry, clip), rule), (opacity, mode), page);
@@ -1605,11 +1618,8 @@ impl Exporter<'_> {
         transform: Option<&Transform>,
     ) {
         // A transform that flattens the stroke draws nothing, whether or not all of it is written.
-        if transform.is_some_and(|t| crate::surface::affine(*t).determinant().abs() <= 0.0)
-            && let Some(left_out) = self.image_left_out.take()
-        {
-            self.stroke(s, (bp, source), path, r, st, page, bounds, overprint, transform);
-            self.image_left_out = Some(left_out);
+        if !self.unseen_art && transform.is_some_and(|t| crate::surface::affine(*t).determinant().abs() <= 0.0) {
+            self.with_unseen(true, |ex| ex.stroke(s, (bp, source), path, r, st, page, bounds, overprint, transform));
             return;
         }
         if !stroke::is_plain(st) && self.brush_art(s, (bp, source), st, page, overprint, transform) {
@@ -1684,7 +1694,7 @@ impl Exporter<'_> {
         if let Some(incomplete) = &mut self.image_left_out {
             *incomplete = true;
             self.warn("a contour stroke outline could not be written in an opacity mask");
-        } else {
+        } else if !self.unseen_art {
             self.warn("a contour stroke outline could not be written and was left out");
         }
     }
@@ -1927,11 +1937,11 @@ impl Exporter<'_> {
             }
             let tagging = std::mem::take(&mut ex.tagging);
             // The brush art of a clear stroke shows nothing.
-            let left_out = if st.opacity <= 0.0 { ex.image_left_out.take() } else { None };
-            for piece in &art {
-                ex.node(s, piece, page, false);
-            }
-            ex.image_left_out = ex.image_left_out.or(left_out);
+            ex.with_unseen(st.opacity <= 0.0, |ex| {
+                for piece in &art {
+                    ex.node(s, piece, page, false);
+                }
+            });
             ex.tagging = tagging;
             ex.tagging.spell_out();
             for _ in 0..pushes {
