@@ -110,17 +110,21 @@ fn check(h: &Host, w: &Whole, a: usize, b: usize) -> std::result::Result<(), Hos
         return refuse_protected(h, w.item, "TextFrame");
     }
     let spans = with_doc(h, w.item.doc, |_, st| spans_of(st, &w.frames));
-    let target = if a == b { frame_before(&spans, a).map(|(f, ..)| *f) } else { None };
+    let target = if a == b { frame_at(&spans, &w.index.text, a).map(|(f, ..)| *f) } else { None };
     for &(id, _, _) in spans.iter().filter(|&&(f, x, y)| target == Some(f) || (x < y && x < b && a < y && a < b)) {
         refuse_protected(h, Item { doc: w.item.doc, id }, "TextFrame")?;
     }
     Ok(())
 }
 
-/// The frame of `spans` that holds the character before byte `at` of the story's text, or the first
-/// frame at the start of the text.
-fn frame_before(spans: &[(NodeId, usize, usize)], at: usize) -> Option<&(NodeId, usize, usize)> {
-    spans.iter().find(|(_, x, y)| *x < at && at <= *y).or(spans.first())
+/// The frame of `spans` that takes text put at byte `at` of the story's `text`: the one that holds
+/// the character before it, the next one with text when a paragraph break ends that frame there, as
+/// [`threads::replace`] puts text, or the first frame at the start of the text.
+fn frame_at<'a>(spans: &'a [(NodeId, usize, usize)], text: &str, at: usize) -> Option<&'a (NodeId, usize, usize)> {
+    let next = || spans.iter().find(|(_, x, y)| *x == at && at < *y);
+    let after_break = at.checked_sub(1).is_some_and(|i| text.as_bytes().get(i) == Some(&b'\n'));
+    let before = spans.iter().find(|(_, x, y)| *x < at && at <= *y).or(spans.first());
+    if after_break { next().or(before) } else { before }
 }
 
 /// Runs `f`, whose commands edit `item`'s document, as one change and one undo step.
@@ -243,12 +247,12 @@ fn copied(h: &Host, p: &Place) -> TypeFragment {
 }
 
 /// Puts `f` at byte `at` of the story's text, in the frame `w` is the text of or, for a story, in
-/// the frame that holds the character before it, with `text.editRange`. The attributes of its
+/// the frame that takes text there ([`frame_at`]), with `text.editRange`. The attributes of its
 /// paragraphs join the text around it as those of type pasted there do.
 fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
         let spans = spans_of(st, &w.frames);
-        let target = if w.story { frame_before(&spans, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
+        let target = if w.story { frame_at(&spans, &w.index.text, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
         let &(id, x, _) = target?;
         let (t, at) = (text_of(st, id)?, at.checked_sub(x)?);
         let next = w.frames.iter().skip_while(|f| **f != id).nth(1).and_then(|f| text_of(st, *f));
