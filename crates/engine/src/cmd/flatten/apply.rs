@@ -2078,7 +2078,7 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
     let group = match &n.kind {
         NodeKind::Text(_) => {
             let graphics = !clipping && holds_graphics(n);
-            if let Some(outline) = if clipping { outlined_clipping_text(n) } else { outlined_text_as_drawn(doc, n) } {
+            if let Some(outline) = if clipping { outlined_clipping_text(doc, n) } else { outlined_text_as_drawn(doc, n) } {
                 *n = outline;
                 // Inline graphics whose art passes a limit are symbol instances in the outlines.
                 if graphics {
