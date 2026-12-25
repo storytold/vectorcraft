@@ -1663,17 +1663,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                         brought.push(from, to);
                     }
                     // An import adds its swatches after the ungrouped ones, under names not taken.
-                    let mut came: HashSet<String> = d.swatches.iter().skip(had).map(|x| x.name.clone()).collect();
-                    if let Some(name) = library_pattern_swatch(d, w, &target).filter(|n| !came.contains(n)) {
+                    let mut came: HashMap<String, usize> = d.swatches.iter().enumerate().skip(had).map(|(i, x)| (x.name.clone(), i)).collect();
+                    if let Some(name) = library_pattern_swatch(d, w, &target).filter(|n| !came.contains_key(n)) {
                         reused.push((w.name.clone(), name));
-                        taken.extend(came);
+                        taken.extend(came.into_keys());
                         continue;
                     }
-                    let made = patternlib::pattern_swatch(d, &target).filter(|n| came.remove(n));
-                    if let Some(i) = made.as_ref().and_then(|made| d.swatches.iter().rposition(|x| x.name == *made)) {
+                    let made = patternlib::pattern_swatch(d, &target).and_then(|n| came.remove_entry(&n));
+                    let made = made.map(|(name, i)| {
                         d.swatches.remove(i);
-                    }
-                    taken.extend(came);
+                        name
+                    });
+                    taken.extend(came.into_keys());
                     let name = pattern_swatch_name(w, &target, made, &mut taken, &lib_by_name);
                     taken.insert(name.clone());
                     // The library swatch's placement of its pattern is kept.
