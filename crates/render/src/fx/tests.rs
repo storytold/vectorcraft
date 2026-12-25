@@ -312,16 +312,184 @@ fn a_wide_blur_at_a_high_zoom_is_filtered_within_the_pixel_budget() {
     // A 100 pt square at 3200 % and at 6400 %, blurred by 1000 pt, in a 1600 × 1000 view.
     for zoom in [32.0, 64.0] {
         let reach = Rect::new(0.0, 0.0, 100.0 * zoom, 100.0 * zoom);
-        let (x0, y0, w, h, k) = filter_region(reach, (1600, 1000), 1000.0 * zoom).unwrap();
+        let (x0, y0, w, h, k) = filter_region(reach, (1600, 1000), 1000.0 * zoom, None, Vec2::ZERO).unwrap();
         assert!(f64::from(w) * f64::from(h) <= PIXEL_BUDGET, "{w} × {h}");
         assert!(k < 1.0 && x0 < 0.0 && y0 < 0.0);
         // It still covers the view and the blur's spread around it, at that scale.
         assert!(f64::from(w) / k >= 1600.0 + 1500.0 * zoom && f64::from(h) / k >= 1000.0 + 1500.0 * zoom);
     }
     // A small blur is filtered at full size, cropped to what can show.
-    assert_eq!(filter_region(Rect::new(10.0, 20.0, 110.0, 70.0), (1600, 1000), 4.0), Some((2.0, 12.0, 116, 66, 1.0)));
-    assert_eq!(filter_region(Rect::new(5000.0, 0.0, 5100.0, 100.0), (1600, 1000), 4.0), None, "off the view");
-    assert_eq!(filter_region(Rect::new(0.0, 0.0, 100.0, 100.0), (1600, 1000), f64::NAN).map(|r| r.4), Some(1.0));
+    let small = |reach, blur| filter_region(reach, (1600, 1000), blur, None, Vec2::ZERO);
+    assert_eq!(small(Rect::new(10.0, 20.0, 110.0, 70.0), 4.0), Some((2.0, 12.0, 116, 66, 1.0)));
+    assert_eq!(small(Rect::new(5000.0, 0.0, 5100.0, 100.0), 4.0), None, "off the view");
+    assert_eq!(small(Rect::new(0.0, 0.0, 100.0, 100.0), f64::NAN).map(|r| r.4), Some(1.0));
+}
+
+/// The tiles of a picture draw an effect at one scale, also those that hold only an edge of it and
+/// so fewer of its pixels, and on one grid: else the art would change sharpness or step where the
+/// tiles meet.
+#[test]
+fn the_tiles_of_a_picture_draw_an_effect_on_one_grid() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{FILTER_PIXEL_BUDGET, RASTERIZE_BUDGET, TILE_GRIDS};
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    use crate::renderer::PixelRect;
+
+    let square = Rect::new(10.0, 10.0, 90.0, 90.0);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    // The budgets hold the pixels around a corner tile at full resolution, not those around an inner one.
+    // The page starts part of a pixel off the document's origin.
+    let grids = |d: &Document, (content, shadow, filter): (f64, f64, f64)| {
+        let kept = (PIXEL_CONTENT_BUDGET.replace(content), SHADOW_PIXEL_BUDGET.replace(shadow), FILTER_PIXEL_BUDGET.replace(filter));
+        TILE_GRIDS.take();
+        let mut r = Renderer::new();
+        let tiles = [(0, 0), (39, 41), (80, 41), (80, 80)].map(|(x, y)| {
+            let tile = PixelRect { x, y, width: 20, height: 20 };
+            r.render_region_part(d, Rect::new(0.25, 0.25, 100.25, 100.25), 1.0, &opts, tile, 20);
+            TILE_GRIDS.take()
+        });
+        PIXEL_CONTENT_BUDGET.set(kept.0);
+        SHADOW_PIXEL_BUDGET.set(kept.1);
+        FILTER_PIXEL_BUDGET.set(kept.2);
+        tiles
+    };
+    let doc = |id: &str, params: serde_json::Value| doc_with(square, Color::BLACK, vec![(id, params)]);
+    let shadow = |blur: f64| doc("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": blur}));
+    // A shadow inside a blurred group: the blur's raster of a tile is wider than the tile.
+    let nested = in_a_group_with(shadow(16.0), "blur.gaussian", json!({"radius": 4}));
+    // An image over Rasterize's limits is drawn at the picture's resolution, as far around a tile
+    // as the shadow after it reaches.
+    let rasterized = doc_with(
+        square,
+        Color::BLACK,
+        vec![("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), ("stylize.dropShadow", json!({"x": 8, "y": 0, "blur": 2}))],
+    );
+    let image_budget = RASTERIZE_BUDGET.replace(1000.0);
+    let split = grids(&rasterized, (2100.0, PIXEL_BUDGET, PIXEL_BUDGET));
+    RASTERIZE_BUDGET.set(image_budget);
+    for (name, tiles) in [
+        ("a shadow of a large Rasterize", split),
+        ("feather", grids(&doc("stylize.feather", json!({"radius": 4})), (1000.0, PIXEL_BUDGET, PIXEL_BUDGET))),
+        ("a shadow's raster", grids(&shadow(16.0), (PIXEL_BUDGET, 4500.0, PIXEL_BUDGET))),
+        ("a shadow's filter", grids(&shadow(3.0), (PIXEL_BUDGET, 100.0, 700.0))),
+        ("a shadow in a blurred group", grids(&nested, (3000.0, 7000.0, PIXEL_BUDGET))),
+    ] {
+        assert!(tiles[0].iter().any(|(k, _)| *k < 1.0), "{name}: {tiles:?}");
+        assert!(tiles[1..].iter().all(|grids| *grids == tiles[0]), "{name}: {tiles:?}");
+    }
+}
+
+/// A Brush Strokes filter looks across some of its raster's pixels whatever their size, and they are
+/// as wide in a small tile at the picture's edge as in a whole one: both draw at the same scale.
+#[test]
+fn a_small_tile_at_the_edge_draws_a_brush_stroke_filter_at_the_scale_of_the_others() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{RASTERIZE_BUDGET, TILE_GRIDS};
+    use crate::renderer::PixelRect;
+
+    let page = Rect::new(0.0, 0.0, 400.0, 400.0);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    let accents = || ("brushStrokes.accentedEdges", json!({"edgeWidth": 1, "smoothness": 1}));
+    let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": 72}));
+    let shadow = ("stylize.dropShadow", json!({"x": 8, "y": 0, "blur": 2}));
+    for (name, effects) in [("alone", vec![accents()]), ("between a large Rasterize and a shadow", vec![image, accents(), shadow])] {
+        let d = doc_with(page, Color::BLACK, effects);
+        let kept = (PIXEL_CONTENT_BUDGET.replace(900.0), RASTERIZE_BUDGET.replace(1000.0));
+        let mut r = Renderer::new();
+        TILE_GRIDS.take();
+        let tiles = [(180, 180, 20, 20), (396, 180, 4, 20), (180, 396, 20, 4)].map(|(x, y, width, height)| {
+            r.render_region_part(&d, page, 1.0, &opts, PixelRect { x, y, width, height }, 20);
+            TILE_GRIDS.take()
+        });
+        PIXEL_CONTENT_BUDGET.set(kept.0);
+        RASTERIZE_BUDGET.set(kept.1);
+        assert!(tiles[0].iter().any(|(k, _)| *k < 1.0), "{name}: {tiles:?}");
+        assert!(tiles[1..].iter().all(|grids| *grids == tiles[0]), "{name}: {tiles:?}");
+    }
+}
+
+/// A renderer that drew a picture in one piece keeps coarser rasters of its effects than the tiles of
+/// a larger picture take: a tile makes its own, as with a new renderer, or it would not match the
+/// tiles beside it.
+#[test]
+fn a_tile_does_not_draw_a_raster_kept_from_a_picture_drawn_whole() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::TILE_GRIDS;
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    use crate::renderer::PixelRect;
+
+    let page = Rect::new(0.0, 0.0, 400.0, 400.0);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    let accents = ("brushStrokes.accentedEdges", json!({"edgeWidth": 1, "smoothness": 1}));
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 100}));
+    for (name, effect) in [("a filter", accents), ("a shadow", shadow)] {
+        let d = doc_with(page, Color::BLACK, vec![effect]);
+        let kept = (PIXEL_CONTENT_BUDGET.replace(900.0), SHADOW_PIXEL_BUDGET.replace(30_000.0));
+        let mut used = Renderer::new();
+        used.render_region_with(&d, page, 1.0, &opts);
+        let grids = [&mut used, &mut Renderer::new()].map(|r| {
+            TILE_GRIDS.take();
+            r.render_region_part(&d, page, 1.0, &opts, PixelRect { x: 180, y: 180, width: 20, height: 20 }, 20);
+            TILE_GRIDS.take()
+        });
+        PIXEL_CONTENT_BUDGET.set(kept.0);
+        SHADOW_PIXEL_BUDGET.set(kept.1);
+        assert!(grids[1].iter().any(|(k, _)| *k < 1.0), "{name}: {grids:?}");
+        assert_eq!(grids[0], grids[1], "{name}: the tile makes its own raster");
+    }
+}
+
+/// `d` with its only object in a group that has the effect `id`.
+fn in_a_group_with(mut d: Document, id: &str, params: serde_json::Value) -> Document {
+    let (layer, child) = (d.layers[0].id, d.layers[0].children().unwrap()[0].id);
+    let child = d.remove(child).unwrap();
+    let mut group = Node::group(d.alloc_id(), vec![child]);
+    group.appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+    d.insert(Some(layer), 0, group).unwrap();
+    d
+}
+
+/// A tile draws the shadow of a path in a group with a shadow once, for the group's shadow and for
+/// the group itself, as a picture drawn in one piece does.
+#[test]
+fn a_tile_draws_a_nested_shadow_once() {
+    use crate::renderer::PixelRect;
+
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    let shadow = json!({"x": 2, "y": 2, "blur": 2});
+    let path = doc_with(Rect::new(50.0, 50.0, 70.0, 70.0), Color::BLACK, vec![("stylize.dropShadow", shadow.clone())]);
+    let d = in_a_group_with(path, "stylize.dropShadow", shadow);
+    let drawn = |draw: &dyn Fn(&mut Renderer)| {
+        let before = super::renderer::silhouettes();
+        draw(&mut Renderer::new());
+        super::renderer::silhouettes() - before
+    };
+    let whole = drawn(&|r| {
+        r.render_region_with(&d, page, 1.0, &opts);
+    });
+    let tile = drawn(&|r| {
+        r.render_region_part(&d, page, 1.0, &opts, PixelRect { x: 32, y: 32, width: 64, height: 64 }, 64);
+    });
+    assert_eq!((whole, tile), (2, 2), "one silhouette for the path and one for the group");
+}
+
+/// A group's shadow drawn on a grid of half the resolution, to stay within its pixel budget, blurs
+/// the group's art as far as one at full resolution does.
+#[test]
+fn a_coarser_shadow_keeps_the_blur_of_the_art_that_casts_it() {
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+
+    let square = Rect::new(30.0, 30.0, 70.0, 70.0);
+    let blurred = doc_with(square, Color::BLACK, vec![("blur.gaussian", json!({"radius": 10}))]);
+    let d = in_a_group_with(blurred, "stylize.dropShadow", json!({"x": 20, "y": 20, "blur": 12}));
+    let full = render(&d);
+    let budget = SHADOW_PIXEL_BUDGET.replace(6000.0);
+    let coarse = render(&d);
+    SHADOW_PIXEL_BUDGET.set(budget);
+    assert_ne!(full.pixels, coarse.pixels, "the shadow is drawn on a coarser grid");
+    let off = full.pixels.iter().zip(&coarse.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(off <= Some(8), "a pixel is {off:?} levels off");
 }
 
 /// The raster a shadow or glow is filtered in is at most `MAX_CONTEXT_SIDE` pixels a side, the
@@ -635,11 +803,11 @@ fn a_drag_lowers_the_scale_of_rasters_over_its_budget() {
     let (x0, y0, w, h, k) = filter_region_within(reach, (1600, 1000), 20.0, DRAG_PIXEL_BUDGET).unwrap();
     assert!(f64::from(w) * f64::from(h) <= DRAG_PIXEL_BUDGET && k < 1.0, "{w} × {h} at {k}");
     // It covers the same pixels as the full-size region, at that scale.
-    let full = filter_region(reach, (1600, 1000), 20.0).unwrap();
+    let full = filter_region(reach, (1600, 1000), 20.0, None, Vec2::ZERO).unwrap();
     assert_eq!((x0, y0, full.4), (full.0, full.1, 1.0));
     assert!((f64::from(w) / k - f64::from(full.2)).abs() <= 1.0 / k && (f64::from(h) / k - f64::from(full.3)).abs() <= 1.0 / k);
     let small = Rect::new(10.0, 20.0, 110.0, 70.0);
-    assert_eq!(filter_region_within(small, (1600, 1000), 4.0, DRAG_PIXEL_BUDGET), filter_region(small, (1600, 1000), 4.0));
+    assert_eq!(filter_region_within(small, (1600, 1000), 4.0, DRAG_PIXEL_BUDGET), filter_region(small, (1600, 1000), 4.0, None, Vec2::ZERO));
 }
 
 #[test]

@@ -62,6 +62,15 @@ pub(crate) fn frame_draws() -> u64 {
     FRAME_DRAWS.get()
 }
 
+/// Pixels of a picture, counted from its top left one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// [`Document::with_open_fills_hidden`], or `None` when that is `doc` itself. On the heap: drawing a
 /// document can read the files placed in it, which are drawn in turn.
 #[inline(never)]
@@ -195,6 +204,7 @@ impl Renderer {
             clip_paths: vec![],
             picture: None,
             image_left_out: None,
+            tile_side: None,
             offscreen_live: 0,
             offscreen_budget: 0,
             symbol_nodes: 0,
@@ -941,11 +951,42 @@ impl Renderer {
     }
 
     fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions, output: FrameOutput<'_>) -> Rendered<P> {
-        let (w, h) = region_pixels(region, scale);
+        let (width, height) = region_pixels(region, scale);
+        self.region_part(doc, region, scale, opts, output, PixelRect { x: 0, y: 0, width, height })
+    }
+
+    /// The pixels `part` of what [`Self::render_region_with`] draws of `region`, for a picture too
+    /// large to draw in one piece. The parts of one picture share its pixel grid, and are at most
+    /// `side` pixels a side.
+    pub(crate) fn render_region_part(
+        &mut self,
+        doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        part: PixelRect,
+        side: u32,
+    ) -> Rendered {
+        self.tile_side = Some(side);
+        let drawn = self.region_part(doc, region, scale, opts, FrameOutput::Display, part);
+        self.tile_side = None;
+        drawn
+    }
+
+    fn region_part<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        output: FrameOutput<'_>,
+        part: PixelRect,
+    ) -> Rendered<P> {
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
+        let view = Affine::translate((-f64::from(part.x), -f64::from(part.y))) * view;
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, w, h, view, opts, output, true, 1, None)
+        self.render_as(doc, part.width, part.height, view, opts, output, true, 1, None)
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):

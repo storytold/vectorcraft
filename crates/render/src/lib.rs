@@ -381,6 +381,9 @@ pub struct Renderer {
     picture: Option<Arc<Pixmap>>,
     /// Whether an image failed to draw while opacity-mask art is being drawn.
     image_left_out: Option<bool>,
+    /// Pixels of a tile's longer side while a picture is drawn in tiles
+    /// ([`Self::render_region_part`]): effects draw at one scale in all of them.
+    tile_side: Option<u32>,
     /// Pixels of the groups being drawn offscreen (contexts and backdrop copies), and the most
     /// they may hold (set from the frame when the first opens, see [`Self::group`]); both reset
     /// at the start of every frame.

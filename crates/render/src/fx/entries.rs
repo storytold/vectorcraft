@@ -42,6 +42,9 @@ pub(crate) struct Kept {
     /// The view, pixel size and [`crate::Frame::coarser`] of the split's frame, when the image is over
     /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.
     pub(super) frame: Option<(Affine, f64, f64)>,
+    /// In a picture drawn in tiles, the pixels of the longer side of a whole tile's window in
+    /// [`Self::frame`]: the image is drawn at one scale in all the tiles.
+    pub(super) tile_side: Option<u32>,
     /// The kept pixels in live draws and in those that plan Rasterize bands for coverage
     /// ([`crate::RenderOptions::plans_coverage`]), respectively.
     images: [std::cell::RefCell<Option<KeptImage>>; 2],
@@ -69,14 +72,15 @@ pub(super) struct KeptBands {
 
 impl Kept {
     /// Keep an image for the passes that draw the effects after a split.
-    pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64, f64)>) -> Self {
-        Self { window, frame, ..Self::empty(false) }
+    pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64, f64)>, tile_side: Option<u32>) -> Self {
+        Self { window, frame, tile_side, ..Self::empty(false) }
     }
 
     fn empty(shared: bool) -> Self {
         Self {
             window: Rect::ZERO,
             frame: None,
+            tile_side: None,
             images: Default::default(),
             works: Default::default(),
             bands: Default::default(),
@@ -167,6 +171,9 @@ pub(crate) struct ShadowEntry {
     /// cropped to the view, or made over such a raster, the view and the rect it was made for: it
     /// draws only there ([`PixelEntry::view`]).
     pub(super) view: Option<ViewCrop>,
+    /// The size of the tiles of the picture it was made for, which the scale of a cropped raster
+    /// follows ([`super::raster::tile_scale`]).
+    pub(super) tile_side: Option<u32>,
     pub(super) made: Made,
     /// What the silhouette read when the raster was made.
     pub(super) inputs: Inputs,

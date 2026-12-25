@@ -10,8 +10,9 @@ use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
-    doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, transparent_bitmap,
+    doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, grid_start, image_size, linear_key, margin_view, note_band_work_fallback,
+    pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, tile_raster_side, tile_scale,
+    transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -153,6 +154,7 @@ impl Renderer {
         let inputs = self.raster_inputs(f, n, reads).with(f.coarser.to_bits());
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content);
+        let tile_side = self.tile_side;
         let exact = |e: &ShadowEntry| {
             e.linear == linear
                 && e.node.is(n)
@@ -161,7 +163,7 @@ impl Renderer {
                 && e.charge.repeats_in(&work)
                 && e.short == short
                 && (interacting || !e.moved)
-                && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
+                && e.view.is_none_or(|v| e.tile_side == tile_side && v.serves(f.view, screen, f.exact_pans))
                 && !e.failed.has_more_room()
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
@@ -195,11 +197,21 @@ impl Renderer {
                 let spread = (blur.max(0.0) * 1.5 + grow) / f.own_px() + 2.0;
                 let reach = reach + Vec2::new(dx, dy);
                 let whole = f.view.transform_rect_bbox(reach).inflate(spread, spread);
-                // The raster's region and scale within `budget` pixels: `None` when over the limits.
-                let region = |r: Rect, coarser: bool, budget: f64| {
-                    let (x0, y0) = (r.x0.floor(), r.y0.floor());
+                // The raster's region and scale within `budget` pixels, coarser than 1 only with `coarser`,
+                // the least it may be: `None` when over the limits. Where that least is more than 1, the
+                // tiles of a picture share a grid, through the whole pixel at the view's origin.
+                let origin = f.view.translation();
+                let region = |r: Rect, coarser: Option<f64>, budget: f64| {
+                    let (x0, y0) = match coarser {
+                        Some(least) if least > 1.0 => {
+                            // Rounding error in the view does not move the grid.
+                            let pixel = |v: f64| ((v * 1_048_576.0).round() / 1_048_576.0).floor();
+                            (grid_start(r.x0, pixel(origin.x), least), grid_start(r.y0, pixel(origin.y), least))
+                        }
+                        _ => (r.x0.floor(), r.y0.floor()),
+                    };
                     let (w, h) = (r.x1.ceil() - x0, r.y1.ceil() - y0);
-                    let scale = if coarser { (w * h / budget).sqrt().ceil().max(1.0) } else { 1.0 };
+                    let scale = coarser.map_or(1.0, |least| (w * h / budget).sqrt().ceil().max(least));
                     if !scale.is_finite() || scale > 1.0 && blur / 2.0 / f.own_px() / scale < 2.0 {
                         return None;
                     }
@@ -212,7 +224,8 @@ impl Renderer {
                 let budget = SHADOW_PIXEL_BUDGET.get();
                 #[cfg(not(test))]
                 let budget = PIXEL_BUDGET;
-                let full = region(whole, matches!(fx, RasterFx::OuterGlow { .. }), 4.0e6_f64.min(budget)).filter(|_| over.is_none());
+                let coarser = matches!(fx, RasterFx::OuterGlow { .. }).then_some(1.0);
+                let full = region(whole, coarser, 4.0e6_f64.min(budget)).filter(|_| over.is_none());
                 // Else it is cropped to what can show in the view, within the budget of the filter
                 // layer it would otherwise be drawn through, and made coarser in the same way. Made
                 // again at this zoom and rotation (after a pan), it covers a margin around the view
@@ -222,14 +235,21 @@ impl Renderer {
                     Some(r) => (r, None),
                     None => {
                         let m = spread + around / f.own_px();
-                        let again = band_request.is_none() && self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
+                        let again = band_request.is_none()
+                            && self.shadows.get(&key).is_some_and(|e| e.linear == linear)
+                            && !f.opts.dragging
+                            && self.tile_side.is_none();
                         let e = if again { pan_margin((screen.width(), screen.height()), m, budget, 8192.0) } else { 0.0 };
                         let room = over.map_or(screen.inflate(e, e), |o| screen.inflate(e, e).intersect(o));
                         let r = whole.intersect(room.inflate(m, m));
                         if r.width() <= 0.0 || r.height() <= 0.0 {
                             return None;
                         }
-                        let (x0, y0, w, h, scale) = region(r, true, budget)?;
+                        // The same grid size in every tile of a picture drawn in tiles.
+                        let least = (1.0 / tile_scale(self.tile_side, m, whole, budget)).ceil();
+                        let (x0, y0, w, h, scale) = region(r, Some(least), budget)?;
+                        #[cfg(test)]
+                        super::raster::note_tile_grid(self.tile_side, 1.0 / scale, (x0, y0), origin);
                         // The padded crop can fit at a different scale in another band.
                         if self.rejects_reduced_band_effect(1.0 / scale) {
                             return None;
@@ -265,7 +285,10 @@ impl Renderer {
                 #[cfg(test)]
                 note_silhouette();
                 let work = self.start_raster_work(content);
+                let side = tile_raster_side(self.tile_side, cropped.map(|_| spread + around / f.own_px()), whole, 1.0 / scale);
+                let tile = std::mem::replace(&mut self.tile_side, side);
                 let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
+                self.tile_side = tile;
                 let charge = self.end_raster_work(content, work);
                 left_out_at = charge.left_out_at();
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
@@ -331,6 +354,7 @@ impl Renderer {
                     image: image.clone(),
                     scale,
                     view,
+                    tile_side: self.tile_side,
                     made,
                     inputs,
                     moved,
@@ -1322,12 +1346,20 @@ impl Renderer {
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
                 let size = (f64::from(ctx.width()), f64::from(ctx.height()));
-                let window = split_window(f.visible, reach, after, line, f.own_px(), size, crop_budget(f.opts.dragging));
+                let (size, budget) = margin_view(self.tile_side, size, crop_budget(f.opts.dragging));
+                let taken_from = |visible: Rect| split_window(visible, reach, after, line, f.own_px(), size, budget);
+                let window = taken_from(f.visible);
                 let frame = last_over.then_some((f.view, f.px, f.coarser));
+                // A tile at the picture's edge can be smaller than the others.
+                let tile_side = self.tile_side.map(|side| {
+                    let side = f64::from(side) * f.own_px();
+                    let window = taken_from(Rect::new(0.0, 0.0, side, side));
+                    (window.width().max(window.height()) / f.own_px()).ceil() as u32
+                });
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
                 let placements = content.kept.filter(|k| k.shared);
-                let kept = (split > at).then(|| Kept::for_split(window, frame));
+                let kept = (split > at).then(|| Kept::for_split(window, frame, tile_side));
                 if let (Some(shared), Some(kept)) = (placements, &kept) {
                     kept.copy_grids_from(shared);
                 }
@@ -1381,7 +1413,7 @@ impl Renderer {
                     let image = match recolored.iter().find(|(k, _)| *k == drawn) {
                         Some((_, image)) => image.clone(),
                         None => {
-                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px, f.coarser))));
+                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px, f.coarser)), tile_side));
                             recolored.push((drawn, image.clone()));
                             image
                         }

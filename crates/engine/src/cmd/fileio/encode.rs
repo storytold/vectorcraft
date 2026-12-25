@@ -1523,11 +1523,14 @@ pub(super) fn options<T: DeserializeOwned + Default>(f: &Format, p: &Value) -> R
     T::deserialize(p).map_err(|e| bad(C, format!("{} options: {e}", f.label)))
 }
 
+/// The option in which an export of many files gives the encoder the bytes of the files it holds.
+pub(super) const HELD_BYTES: &str = "_heldBytes";
+
 /// Most pixels a side of a WebP image can have (its sizes are stored in 14 bits).
 const WEBP_SIDE: f64 = 16383.0;
 
 /// Refuse a raster export its format can't store (instead of writing an empty file). The
-/// renderer's own size limits are [`vectorcraft_render::raster_size`]'s.
+/// renderer's own size limits are [`RasterExportOptions::pixel_size`]'s.
 fn check_format_size(f: &Format, w: f64, h: f64) -> Result<()> {
     let max = match f.id {
         "webp" => WEBP_SIDE,
@@ -1855,9 +1858,11 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 (None, None, Some(scale)) if scale > 64.0 => Some(("scale", scale)),
                 _ => None,
             };
-            for (done, b) in chosen.into_iter().enumerate() {
-                vectorcraft_doc::cancel::check()?;
-                vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
+            // Every size is checked before the first artboard is drawn. The files before an image, and
+            // those the caller holds, take from the memory it may use.
+            let mut images = Vec::with_capacity(chosen.len());
+            let mut held = p.get(HELD_BYTES).and_then(Value::as_u64).unwrap_or(0);
+            for b in chosen {
                 let region = doc.artboards.get(b).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)))?.rect;
                 // `width` or `height`: each file gets the scale that makes its region that size.
                 let requested_scale = size.map(|size| size.scale_for(C, region)).transpose()?;
@@ -1866,7 +1871,16 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 }
                 let scale = settings.scale();
                 check_format_size(f, region.width() * scale, region.height() * scale)?;
-                let (width, height) = vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
+                let (width, height) = settings.pixel_size(region, format, held).map_err(|e| bad(C, e))?;
+                // Only grayscale TIFFs are checked against `held`: a byte a pixel.
+                held = held.saturating_add(u64::from(width) * u64::from(height));
+                images.push((b, region, requested_scale, settings.ppi, (width, height)));
+            }
+            for (done, (b, region, requested_scale, ppi, (width, height))) in images.into_iter().enumerate() {
+                vectorcraft_doc::cancel::check()?;
+                vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
+                settings.ppi = ppi;
+                let scale = settings.scale();
                 if let Some(requested_scale) = requested_scale.filter(|scale| !(0.01..=64.0).contains(scale)) {
                     let dimension = match size {
                         Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
@@ -1890,14 +1904,18 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                     )]);
                 }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
-                let bytes = if format == RasterFormat::Psd {
-                    let (bytes, report) = renderer.export_psd(doc, region, &settings).map_err(EngineError::Other)?;
+                let file = if format == RasterFormat::Psd {
+                    renderer.export_psd(doc, region, &settings).map(|(bytes, report)| (bytes, Some(report)))
+                } else {
+                    renderer.export_region(doc, region, format, &settings).map(|bytes| (bytes, None))
+                };
+                // A canceled export stops part way, or its render leaves art out.
+                vectorcraft_doc::cancel::check()?;
+                let (bytes, report) = file.map_err(EngineError::Other)?;
+                if let Some(report) = report {
                     psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
                     lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
-                    bytes
-                } else {
-                    renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?
-                };
+                }
                 // File Info as PNG text chunks.
                 let bytes = if matches!(format, RasterFormat::Png | RasterFormat::Png8) {
                     vectorcraft_render::encode::png::with_text(bytes, &doc.metadata.png_text(doc.info_title()))
