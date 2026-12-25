@@ -177,10 +177,10 @@ pub(super) fn is_valid(value: &str) -> bool {
     !has_var(value) || value.len() <= MAX_VALUE && tokens(value).iter().all(names_one)
 }
 
-/// Does the `value` of a declaration that is valid ([`is_valid`]) have a `var(`? None longer than
-/// [`MAX_VALUE`] does, and those aren't searched.
-pub(super) fn may_have_var(value: &str) -> bool {
-    value.len() <= MAX_VALUE && has_var(value)
+/// Does the `value` of a declaration that is valid ([`is_valid`]) have a `var()`? One in quotes is
+/// text. None longer than [`MAX_VALUE`] does, and those aren't searched.
+pub(super) fn has_reference(value: &str) -> bool {
+    value.len() <= MAX_VALUE && has_var(value) && tokens(value).iter().any(|t| matches!(t, Token::Var(..)))
 }
 
 /// Does `css` have a `var(`, in any case?
@@ -608,8 +608,12 @@ impl<'a, 'i> Walk<'a, 'i> {
 
     /// `value` of property `name` as it is written on the last element entered. usvg passes over
     /// `color:inherit` where no element above has a `color`: nothing is above the root, and
-    /// [`resolve`] gives the root one for the others.
+    /// [`resolve`] gives the root one for the others. It takes `font-size:inherit` for the length above as
+    /// written, and one in `em` would count twice.
     fn written(&mut self, name: &str, value: String) -> String {
+        if name == "font-size" && value == "inherit" {
+            return css::INHERITED_FONT_SIZE.into();
+        }
         if name != "color" || value != "inherit" {
             return value;
         }

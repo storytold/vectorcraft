@@ -251,7 +251,9 @@ fn family_css(family: &str, generic: bool) -> String {
 /// A reader takes an optical size that isn't set from the font size
 /// (<https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def>), and the layout draws the font at
 /// its default one, which `font-optical-sizing: none` asks for, or at the one of the font's named
-/// instance, written as a setting.
+/// instance, written as a setting beside it. A setting takes precedence
+/// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>), and import takes one without
+/// `font-optical-sizing: none` for the type's own.
 pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
     let generic = vectorcraft_text::is_generic_family(&st.font_family);
@@ -277,10 +279,11 @@ pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> 
     }
     let mut axes: Vec<String> =
         st.font_axes.iter().filter(|(_, v)| v.is_finite()).map(|(tag, v)| format!("{} {}", css_string(tag), fmt_num(*v, 3))).collect();
-    match face.optical_size {
-        Some((size, default)) if size == default => p.push(("font-optical-sizing", "none".into())),
-        Some((size, _)) => axes.push(format!("\"opsz\" {}", fmt_num(f64::from(size), 3))),
-        None => {}
+    if let Some((size, default)) = face.optical_size {
+        p.push(("font-optical-sizing", "none".into()));
+        if size != default {
+            axes.push(format!("\"opsz\" {}", fmt_num(f64::from(size), 3)));
+        }
     }
     if !axes.is_empty() {
         p.push(("font-variation-settings", axes.join(", ")));
@@ -380,12 +383,38 @@ fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static s
     differing.collect()
 }
 
-/// Whether the feature settings written for type in style `st`, whose own font is `own`, are also those
-/// that font `other` needs for the characters it draws of the type: `other` has no feature that needs a
-/// setting and that `own` lacks.
-pub(crate) fn settings_suit(st: &CharStyle, own: Option<&vectorcraft_text::FontFace>, other: &vectorcraft_text::FontFace) -> bool {
+/// Whether the settings written for type in style `st`, whose own font is `own`, are also those that
+/// font `other`, which the file holds whole, needs for the characters it draws of the type: `other` has
+/// no feature that needs a setting and that `own` lacks, and a reader draws it at its default axis values
+/// ([`axes_suit`]).
+pub(crate) fn settings_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>, other: &vectorcraft_text::FontFace) -> bool {
     let needed = differing_features(st, &listed_features(st));
-    needed.into_iter().all(|(tag, _)| own.is_some_and(|own| has_feature(own, tag)) || !has_feature(other, tag))
+    needed.into_iter().all(|(tag, _)| own.is_some_and(|own| has_feature(own, tag)) || !has_feature(other, tag)) && axes_suit(st, own, other)
+}
+
+/// Whether a reader draws font `other` at the default values of its axes, as the layout does, in type in
+/// style `st`, whose own font is `own`. The type's axis settings apply to `other` too. Without one, a
+/// reader takes the weight, width and slant from those of the type and, unless `font-optical-sizing:
+/// none` is written for `own`, the optical size from the font size
+/// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
+fn axes_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>, other: &vectorcraft_text::FontFace) -> bool {
+    let axes = other.axes();
+    if axes.is_empty() {
+        return true;
+    }
+    let names = FaceNames::drawn_in(st, own.cloned());
+    axes.iter().all(|axis| {
+        let default = f64::from(axis.default);
+        let set = std::str::from_utf8(&axis.tag).ok().and_then(|tag| st.font_axes.get(tag)).copied().filter(|v| v.is_finite());
+        let read = set.or_else(|| match &axis.tag {
+            b"wght" => Some(f64::from(names.weight)),
+            b"wdth" => Some(100.0),
+            b"opsz" => names.optical_size.map(|(size, own)| if size == own { default } else { f64::from(size) }),
+            b"ital" | b"slnt" if names.italic => None,
+            _ => Some(default),
+        });
+        read.is_some_and(|v| (v.max(f64::from(axis.min)).min(f64::from(axis.max)) - default).abs() < 1e-3)
+    })
 }
 
 /// The decimals, at least `least` and at most 12, for numbers that place a period of length
@@ -1080,6 +1109,60 @@ mod tests {
         names.go_by("Sample Display 2".into());
         assert_eq!(names.families, ["Sample Display 2", "Sample Display", "Sample-Display", "Sample"]);
         assert!(names.recorded && names.first() == "Sample Display 2");
+    }
+
+    /// A whole variable font that draws some of the characters is drawn at its default axis values, and a
+    /// reader does the same only when the type's weight and settings lead there.
+    #[test]
+    fn axis_settings_suit_another_variable_font_at_its_defaults_alone() {
+        use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+        let db = vectorcraft_text::FontDb::global();
+        db.add_font(optical_size_font().unwrap());
+        let style = |family: &str, style: &str, axes: &[(&str, f64)]| CharStyle {
+            font_family: family.into(),
+            font_style: style.into(),
+            font_axes: axes.iter().map(|(tag, v)| (tag.to_string(), *v)).collect(),
+            ..CharStyle::default()
+        };
+        // Weight 400 to 700, 400 by default, and optical size 6 to 144, 12 by default.
+        let variable = db.style_face(&style(OPTICAL_SIZE_FAMILY, "Regular", &[])).unwrap();
+        let fixed = db.style_face(&style("Source Sans 3", "Regular", &[])).unwrap();
+        assert!(variable.axes().len() == 2 && variable.variations().is_empty() && fixed.axes().is_empty());
+        let cases: [(&str, &str, &[(&str, f64)], bool); 8] = [
+            // `font-optical-sizing: none`.
+            (OPTICAL_SIZE_FAMILY, "Regular", &[], true),
+            // The named instance's size and weight.
+            (OPTICAL_SIZE_FAMILY, "10pt Bold", &[], false),
+            // A reader takes the optical size from the font size.
+            ("Source Sans 3", "Regular", &[], false),
+            ("Source Sans 3", "Regular", &[("opsz", 12.0)], true),
+            ("Source Sans 3", "Regular", &[("opsz", 20.0)], false),
+            ("Source Sans 3", "Bold", &[("opsz", 12.0)], false),
+            ("Source Sans 3", "Bold", &[("opsz", 12.0), ("wght", 400.0)], true),
+            // Below the axis's lowest weight.
+            ("Source Sans 3", "Regular", &[("opsz", 12.0), ("wght", 300.0)], true),
+        ];
+        for (family, name, axes, suits) in cases {
+            let st = style(family, name, axes);
+            let own = db.style_face(&st);
+            assert_eq!(axes_suit(&st, own.as_ref(), &variable), suits, "{family} {name}, {axes:?}");
+            assert!(axes_suit(&st, own.as_ref(), &fixed), "{family} {name}, {axes:?}");
+        }
+        // The same font with a slant axis in place of the optical size, in a family of its own.
+        let mut slanted = optical_size_font().unwrap();
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        for (from, to) in [(b"opsz".to_vec(), b"slnt".to_vec()), (utf16("Opsztest"), utf16("Slnttest"))] {
+            while let Some(at) = slanted.windows(from.len()).position(|w| w == from) {
+                slanted[at..at + to.len()].copy_from_slice(&to);
+            }
+        }
+        db.add_font(slanted);
+        let slanted = db.style_face(&style("Slnttest Sans", "Regular", &[])).unwrap();
+        assert!(slanted.axes().iter().any(|axis| axis.tag == *b"slnt"));
+        for (name, axes, suits) in [("Regular", None, true), ("Italic", None, false), ("Italic", Some(("slnt", 12.0)), true)] {
+            let st = style("Source Sans 3", name, axes.as_slice());
+            assert_eq!(axes_suit(&st, db.style_face(&st).as_ref(), &slanted), suits, "{name}, {axes:?}");
+        }
     }
 
     #[test]

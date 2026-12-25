@@ -1266,7 +1266,9 @@ impl Ctx {
     /// a browser draws them at, where the font has that axis: the one the settings hold, else, unless
     /// `font-optical-sizing` is `none`, the font size within the axis
     /// (<https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def>). The font size is the one in the
-    /// text's user units, whatever its transform. A size the face has by itself is no setting.
+    /// text's user units, whatever its transform. One that is the size the face has by itself is no setting,
+    /// and neither is a setting of that size beside `font-optical-sizing: none`, which export writes for a
+    /// named instance (`10pt Bold`). A size set on the type is written without `none`, and stays a setting.
     fn set_optical_size(&self, n: XNode, st: &mut CharStyle) {
         let known = self.optical_axes.borrow().get(&(st.font_family.clone(), st.font_style.clone())).copied();
         let axis = known.unwrap_or_else(|| {
@@ -1277,16 +1279,20 @@ impl Ctx {
         let Some(axis) = axis else { return };
         // It is no presentation attribute.
         let sizing = |a: XNode| self.css.declared(a).get("font-optical-sizing").and_then(|v| optical_sizing(v));
-        let size = match st.font_axes.get("opsz") {
-            Some(set) => *set,
-            None if self.lineage(n).find_map(sizing).unwrap_or(true) => st.size.clamp(axis.min, axis.max),
-            None => return,
-        };
+        let follows = self.lineage(n).find_map(sizing).unwrap_or(true);
         // Export writes three decimals.
-        if (size - axis.own).abs() < 1e-3 {
-            st.font_axes.remove("opsz");
-        } else {
-            st.font_axes.insert("opsz".into(), size);
+        let is_own = |size: f64| (size - axis.own).abs() < 1e-3;
+        match st.font_axes.get("opsz").copied() {
+            Some(set) if !follows && is_own(set) => {
+                st.font_axes.remove("opsz");
+            }
+            None if follows => {
+                let size = st.size.clamp(axis.min, axis.max);
+                if !is_own(size) {
+                    st.font_axes.insert("opsz".into(), size);
+                }
+            }
+            _ => {}
         }
     }
 

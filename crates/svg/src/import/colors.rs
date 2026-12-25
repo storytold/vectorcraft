@@ -12,7 +12,11 @@
 //! A value with a `var()` stays as it is: whether it can be read depends on the element, and
 //! [`variables`](super::variables) reads the color it gives ([`Given`]). So does an attribute whose
 //! change a style sheet would tell (`[fill="currentcolor"]`).
+//!
+//! usvg passes over a `font` that is a keyword (`font:initial`) too. The font size it gives is written
+//! after it: lengths in `em` depend on it.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -35,13 +39,15 @@ pub(crate) fn is_color(prop: &str) -> bool {
 /// The elements whose `fill` says what an animation leaves behind.
 const ANIMATIONS: [&str; 5] = ["animate", "animateColor", "animateMotion", "animateTransform", "set"];
 
-/// What a color property's value is.
+/// What the value of a [`declaration`] is.
 #[derive(Debug, PartialEq)]
 enum Reading {
     /// Read as it is written.
     Kept,
     /// Read when written this way.
     As(String),
+    /// Read with this declaration after it.
+    With(String),
     /// Not a color import can read.
     Unread,
 }
@@ -70,9 +76,12 @@ fn unset(prop: &str) -> &'static str {
     if is_inherited(prop) { "inherit" } else { initial(prop) }
 }
 
-/// `value` of property `prop` ([`COLORS`]).
+/// `value` of property `prop`, one of [`COLORS`] or the `font` of a [`declaration`].
 fn read(prop: &str, value: &str) -> Reading {
     let v = value.trim();
+    if prop == "font" {
+        return Reading::With(format!("font-size:{}", if v == "inherit" { css::INHERITED_FONT_SIZE } else { v }));
+    }
     let kept = match v {
         "inherit" => true,
         "currentColor" => prop != "color",
@@ -307,11 +316,19 @@ fn segments(css: &str) -> Vec<(Range<usize>, Option<char>)> {
     out
 }
 
-/// The declaration of a color in `text`: its property ([`COLORS`]), value and importance.
+/// The declaration of a color in `text`: its property ([`COLORS`]), value and importance. For a `font`
+/// that is a keyword ([`css::is_font_keyword`]), the value is the font size it gives.
 fn declaration(text: &str) -> Option<(String, String, bool)> {
-    let name = |s: &str| s.split_once(':').is_some_and(|(k, _)| COLORS.iter().any(|c| c.eq_ignore_ascii_case(k.trim())));
-    let is_color = if text.contains("/*") { name(&strip_comments(text)) } else { name(text) };
-    parse_decls(text).into_iter().next().filter(|_| is_color)
+    let css = if text.contains("/*") { Cow::Owned(strip_comments(text)) } else { Cow::Borrowed(text) };
+    let (name, value) = css.split_once(':')?;
+    let name = name.trim();
+    if COLORS.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+        return parse_decls(&css).into_iter().next();
+    }
+    // `!important` may follow the keyword.
+    let is_keyword = name.eq_ignore_ascii_case("font") && css::is_font_keyword(value.split('!').next().unwrap_or_default());
+    let size = parse_decls(if is_keyword { &css } else { "" }).into_iter().find(|(k, ..)| k == "font-size")?;
+    Some(("font".into(), size.1, size.2))
 }
 
 /// `css` past the white space and comments it starts with.
@@ -323,11 +340,11 @@ fn past_comments(css: &str) -> &str {
     rest
 }
 
-/// `css` without the declarations of colors that `reading` (given the property, the value and the
-/// importance) says can't be read, and with the others written as it says. For a style sheet, `blocks`
-/// is how many blocks are open where `css` starts, and becomes how many are where it ends: outside
-/// them are selectors, not declarations. It is `None` for a `style` attribute. `None` when `css` has
-/// nothing to change.
+/// `css` without the declarations that `reading` (given the property, the value and the importance of
+/// each [`declaration`]) says can't be read, and with the others written as it says. For a style sheet,
+/// `blocks` is how many blocks are open where `css` starts, and becomes how many are where it ends:
+/// outside them are selectors, not declarations. It is `None` for a `style` attribute. `None` when `css`
+/// has nothing to change.
 fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str, &str, bool) -> Reading) -> Option<String> {
     // Each segment, and whether it is where declarations are.
     let mut parts = vec![];
@@ -357,6 +374,10 @@ fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str
             // `inherit`, over the later one.
             Reading::As(v) if v == "inherit" && !important && later.contains(&prop) => String::new(),
             Reading::As(v) => format!("{prop}:{v}{}", if important { "!important" } else { "" }),
+            Reading::With(after) => {
+                edits.push((range.end..range.end, format!(";{after}{}", if important { "!important" } else { "" })));
+                continue;
+            }
             Reading::Kept => {
                 later.insert(prop);
                 continue;
@@ -509,14 +530,19 @@ struct Pass<'s> {
     unread: Cell<bool>,
 }
 
-/// The inherited properties ([`COLORS`]) that something in `xml` sets with `!important`. usvg takes
-/// that along with `inherit`, and no later declaration overrides it then.
+/// The inherited properties ([`COLORS`]) that something in `xml` sets with `!important`, and `font-size`
+/// when something but a `font` keyword does. usvg takes that along with `inherit`, and no later
+/// declaration overrides it then.
 fn important(xml: &roxmltree::Document) -> HashSet<String> {
     let in_sheets = sheets(xml).flat_map(|n| n.children()).filter_map(|t| t.text());
     let all = in_sheets.chain(xml.descendants().filter_map(css::style));
-    let declared = |css: &str| segments(css).into_iter().filter_map(|(range, _)| declaration(css.get(range)?)).collect::<Vec<_>>();
+    let sized = |text: &str| parse_decls(text).into_iter().find(|(prop, ..)| prop == "font-size");
+    let declared = |css: &str| {
+        let texts = segments(css).into_iter().filter_map(|(range, _)| css.get(range));
+        texts.filter_map(|text| declaration(text).or_else(|| sized(text))).collect::<Vec<_>>()
+    };
     let found = all.filter(|css| css.to_ascii_lowercase().contains("important")).flat_map(declared);
-    found.filter(|(prop, _, important)| *important && is_inherited(prop)).map(|(prop, ..)| prop).collect()
+    found.filter(|(prop, _, important)| *important && (is_inherited(prop) || prop == "font-size")).map(|(prop, ..)| prop).collect()
 }
 
 impl Pass<'_> {
@@ -527,8 +553,12 @@ impl Pass<'_> {
         self.selectors.as_ref().is_none_or(|all| all.iter().any(tells))
     }
 
-    /// [`read_in`] the document, noting a color that can't be.
-    fn read(&self, prop: &str, value: &str) -> Reading {
+    /// [`read_in`] the document, noting a color that can't be. usvg keeps the first of two important font
+    /// sizes, so that of an important `font` isn't written where the document has another.
+    fn read(&self, prop: &str, value: &str, important: bool) -> Reading {
+        if prop == "font" && important && self.important.contains("font-size") {
+            return Reading::Kept;
+        }
         let reading = read_in(&self.servers, prop, value);
         if reading == Reading::Unread {
             self.unread.set(true);
@@ -561,7 +591,7 @@ impl Pass<'_> {
 
     /// Edit the style sheet `<style>` element `n` holds.
     fn sheet(&mut self, n: XNode) {
-        let reading = |prop: &str, value: &str, _| match self.read(prop, value) {
+        let reading = |prop: &str, value: &str, important: bool| match self.read(prop, value, important) {
             // `inherit` has the importance of the parent's color, not that of its declaration.
             Reading::As(v) if v == "inherit" && self.important.contains(prop) => {
                 self.kept.borrow_mut().insert(prop.to_string());
@@ -646,7 +676,7 @@ impl Pass<'_> {
         // Whether a rule gives each property one, asked once however often the `style` sets it.
         let by_rule = RefCell::new(HashMap::new());
         let in_sheets = |prop: &str| *by_rule.borrow_mut().entry(prop.to_string()).or_insert_with(|| self.in_sheets(n, prop));
-        let reading = |prop: &str, value: &str, important: bool| match self.read(prop, value) {
+        let reading = |prop: &str, value: &str, important: bool| match self.read(prop, value, important) {
             // Read as the initial color, and kept to be edited in an SVG filter's text.
             Reading::Unread if !is_inherited(prop) && !has_other(prop) && !in_sheets(prop) => Reading::Kept,
             Reading::As(v) if is_root && v == "inherit" => Reading::As(initial(prop).into()),
@@ -675,10 +705,10 @@ impl Pass<'_> {
     /// Edit the presentation attribute `a` of element `n`, a color.
     fn attribute(&mut self, n: XNode, a: roxmltree::Attribute, is_root: bool) {
         let name = a.name();
-        let new = match self.read(name, a.value()) {
+        let new = match self.read(name, a.value(), false) {
             Reading::As(v) => v,
             Reading::Unread if is_inherited(name) => "inherit".into(),
-            Reading::Kept | Reading::Unread => return,
+            Reading::Kept | Reading::With(_) | Reading::Unread => return,
         };
         let new = if is_root && new == "inherit" { initial(name).into() } else { new };
         // `inherit` only where the attribute can't go: usvg takes the importance of the parent's
@@ -697,8 +727,9 @@ impl Pass<'_> {
     }
 }
 
-/// `svg`, whose XML is `xml`, with only colors usvg reads (see the module), `None` when it has
-/// nothing to change; and whether it has a color that can't be read ([`Unread::find`]).
+/// `svg`, whose XML is `xml`, with only colors usvg reads and the font sizes of `font` keywords (see the
+/// module), `None` when it has nothing to change; and whether it has a color that can't be read
+/// ([`Unread::find`]).
 pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>, bool) {
     let (text, unread, _) = readable_counting(svg, xml);
     (text, unread)
@@ -777,7 +808,7 @@ impl<'a> Given<'a> {
             return Some(value.to_string());
         }
         match read_in(&self.servers, prop, value) {
-            Reading::Kept => Some(value.to_string()),
+            Reading::Kept | Reading::With(_) => Some(value.to_string()),
             Reading::As(v) => Some(v),
             Reading::Unread => {
                 if counts && (self.current || prop != "color") {
@@ -881,7 +912,7 @@ mod tests {
 
     fn written(prop: &str, value: &str) -> Option<String> {
         match read(prop, value) {
-            Reading::Kept => Some(value.to_string()),
+            Reading::Kept | Reading::With(_) => Some(value.to_string()),
             Reading::As(v) => Some(v),
             Reading::Unread => None,
         }
@@ -978,6 +1009,20 @@ mod tests {
         assert_eq!(css("fill:lab(1 2 3);stroke:red").as_deref(), Some("stroke:red"));
         assert_eq!(sheet("fill:lab(1 2 3);path{stroke:red}"), None);
         assert_eq!(sheet(".a{fill:lab(1 2 3)}}fill:unset;path{stroke:red}").as_deref(), Some(".a{}}fill:unset;path{stroke:red}"));
+    }
+
+    /// The font size a `font` keyword gives goes after it, with its importance.
+    #[test]
+    fn the_size_a_font_keyword_gives_is_written() {
+        let css = |s: &str| readable_css(s, None, |prop, v, _| read(prop, v));
+        let sheet = |s: &str| readable_css(s, Some(&mut 0), |prop, v, _| read(prop, v));
+        assert_eq!(css("font: Initial !important").as_deref(), Some("font: Initial !important;font-size:12px!important"));
+        assert_eq!(css("font-size:3px;font:inherit;fill:unset").as_deref(), Some("font-size:3px;font:inherit;font-size:1em;fill:inherit"));
+        assert_eq!(sheet("a{FONT/**/:unset}b{font:revert;x:y}").as_deref(), Some("a{FONT/**/:unset;font-size:1em}b{font:revert;font-size:1em;x:y}"));
+        for other in ["font:12px Inter;font-size:inherit", "font-family:initial", "/* font:initial */x:y", "font:revert-layer", "x:'font:initial'"] {
+            assert_eq!(css(other), None, "{other}");
+        }
+        assert_eq!(sheet("font:initial{x:y}"), None);
     }
 
     #[test]
