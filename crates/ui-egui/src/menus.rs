@@ -73,6 +73,7 @@ mod slots;
 pub(crate) mod snapping_presets;
 mod state;
 mod submenus;
+pub(crate) mod tool_switches;
 mod tree;
 mod ui_commands;
 

@@ -284,6 +284,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle General › Use Precise Cursors: the drawing tools' pointers become a crosshair → true when on",
     ),
     (
+        "penOptions.rubberBand",
+        "Pen Options: Rubber Band",
+        "",
+        "{} toggle Selection & Anchor Display › Enable Rubber Band for › Pen Tool (penRubberBand): the Pen, Quick Pen and Smart Pen tools preview the next segment to the pointer → true when on",
+    ),
+    (
+        "penOptions.autoAddDelete",
+        "Pen Options: Auto Add/Delete",
+        "",
+        "{} toggle whether a click of the Pen tool on a selected path adds an anchor point to a segment or deletes the one it lands on; General › Disable Auto Add/Delete (disableAutoAddDelete) holds the opposite → true when the Pen adds and deletes",
+    ),
+    (
+        "curvatureOptions.rubberBand",
+        "Curvature Tool: Rubber Band",
+        "",
+        "{} toggle Selection & Anchor Display › Enable Rubber Band for › Curvature Tool (curvatureRubberBand): the Curvature tool previews the curve to the pointer → true when on",
+    ),
+    (
+        "scissorsOptions.nearestCutPoint",
+        "Scissors Tool: Show Nearest Cut Point",
+        "",
+        "{} toggle Selection & Anchor Display › Highlight Nearest Scissors Cut Point (highlightNearestScissorsCut): the Scissors tool marks the nearest point a click could cut, even while the pointer is not on it → true when on",
+    ),
+    (
         "imageTrace.preview",
         "Image Trace Preview",
         "",

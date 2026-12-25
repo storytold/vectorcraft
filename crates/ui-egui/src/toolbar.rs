@@ -14,13 +14,16 @@ use craft::behavior::overlay::Side;
 use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
-use craft::ui::buttons::{Button, ControlPlace, IconButton, RibbonLook, ToggleButton};
+use craft::ui::buttons::{Button, ControlPlace, IconButton, PopupMark, RibbonLook, ToggleButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
+use craft::ui::contract::{
+    Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, PopupKind, Props as _, Show as _, ShowContainer as _, Tracked, Trigger,
+};
 use craft::ui::display::Divider;
 use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
@@ -1075,8 +1078,8 @@ pub fn has_options_dialog(tool: &str) -> bool {
 
 /// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
 /// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join, and
-/// Select by Path's Ignore Fill Areas (set through `tool.setOption`), and the Width tool's Start Arrow, a
-/// preference. The Artboard tool's options
+/// Select by Path's Ignore Fill Areas (set through `tool.setOption`), and the preferences of the Width tool (Start
+/// Arrow), the Pen (the Pen Options menu), the Curvature tool and the Scissors. The Artboard tool's options
 /// are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that
 /// do not fit.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -1114,6 +1117,12 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if app.session.tool_id() == WIDTH {
         return width_options(app, ui);
+    }
+    match app.session.tool_id() {
+        "pen" => return pen_options(app, ui),
+        "curvature" => return tool_switch(app, ui, "curvatureOptions.rubberBand", "dc-rubber-band"),
+        "scissors" => return tool_switch(app, ui, "scissorsOptions.nearestCutPoint", "dc-nearest-cut-point"),
+        _ => {}
     }
     if app.session.tool_id() != "mirrorCut" {
         return;
@@ -1158,6 +1167,43 @@ fn width_options(app: &mut VectorcraftApp, ui: &mut Ui) {
             ));
         crate::chrome::preference_switch(app, ui, "widthToolStartArrow", on, switch);
     });
+}
+
+/// The Pen tool's Control bar: the Pen Options menu, a check row for each of its [`crate::menus::tool_switches`].
+fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let name = tl!("Pen Options");
+    let icon = crate::icons::ToolIcons::of(&app.session.prefs).tool_icon("tool-pen");
+    let mut ran = None;
+    Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
+        Divider::vertical().show(ui);
+        let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
+        Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+            for switch in crate::menus::tool_switches::of_tool("pen") {
+                if MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip)).show(ui).ran {
+                    ran = Some(switch.id);
+                }
+            }
+        });
+    });
+    if let Some(id) = ran {
+        crate::menus::invoke(app, id, json!({}));
+    }
+}
+
+/// The Control bar of a tool with one switch of [`crate::menus::tool_switches`]: the switch that command `id` turns,
+/// with `icon`.
+fn tool_switch(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str, icon: &'static str) {
+    let Some(switch) = crate::menus::tool_switches::switch(id) else { return };
+    let on = switch.is_on(&app.session.prefs);
+    let mut picked = None;
+    Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
+        Divider::vertical().show(ui);
+        let button = ToggleButton::new(tl!(switch.label), Bind::given(on)).icon(IconId::new(icon)).variant(Variant::GHOST).tooltip(tl!(switch.tip));
+        picked = button.show(ui).events.committed().copied();
+    });
+    if picked.is_some_and(|value| value != on) {
+        crate::menus::invoke(app, id, json!({}));
+    }
 }
 
 /// Connector routing and arrowhead options, set through `tool.setOption`.

@@ -2107,6 +2107,77 @@ fn the_width_tools_start_arrow_switch_sets_its_preference() {
     switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
 }
 
+/// The Control bar over a new document with `tool` active, in English.
+fn tool_bar(tool: &str) -> Shown {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(tool);
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 700.0)).settle();
+    bar
+}
+
+/// Each row of the Pen Options menu turns its preference the other way, saves it, and shows it when the menu opens
+/// again. Auto Add/Delete is on while Disable Auto Add/Delete is off.
+#[test]
+fn the_pen_options_menu_sets_the_pens_preferences() {
+    let mut bar = tool_bar("pen");
+    for (label, key, off) in [("Rubber Band", "penRubberBand", json!(false)), ("Auto Add/Delete", "disableAutoAddDelete", json!(true))] {
+        for on in [false, true] {
+            bar.click("Pen Options").settle();
+            let row = bar.named(label);
+            assert_eq!(bar.checked(&row), !on, "{label} before the click");
+            bar.click_on(&row).settle();
+            let value = bar.app().run("prefs.get", json!({ "key": key })).unwrap();
+            assert_eq!(value == off, !on, "{label} sets {key}");
+            assert_eq!(bar.app().ui.engine_prefs[key], value, "{key} is saved");
+            assert!(bar.find(label).is_none(), "{label} closes the menu");
+        }
+    }
+}
+
+/// The Curvature tool's Rubber Band and the Scissors tool's Show Nearest Cut Point are switches in the Control bar: a
+/// click sets the preference, and the switch follows a change made anywhere else.
+#[test]
+fn the_curvature_and_scissors_switches_set_their_preferences() {
+    for (tool, name, key) in
+        [("curvature", "Rubber Band", "curvatureRubberBand"), ("scissors", "Show Nearest Cut Point", "highlightNearestScissorsCut")]
+    {
+        let mut bar = tool_bar(tool);
+        let before = bar.app().run("prefs.get", json!({ "key": key })).unwrap() == json!(true);
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), before, "{name} shows the preference");
+        bar.click(name).settle();
+        assert_eq!(bar.app().run("prefs.get", json!({ "key": key })).unwrap(), json!(!before), "a click on {name} sets {key}");
+        assert_eq!(bar.app().ui.engine_prefs[key], json!(!before), "{key} is saved");
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), !before);
+        bar.app().run("prefs.set", json!({ "key": key, "value": before })).unwrap();
+        bar.settle();
+        let shown = bar.named(name);
+        assert_eq!(bar.checked(&shown), before, "{name} follows the preference");
+    }
+}
+
+/// The options of the Pen, Curvature and Scissors tools show only while their own tool is active, with the bar's Tool
+/// Options on.
+#[test]
+fn the_pen_curvature_and_scissors_options_show_only_with_their_tool() {
+    let mut bar = tool_bar("selection");
+    let names = ["Pen Options", "Rubber Band", "Show Nearest Cut Point"];
+    for (tool, own) in [("selection", None), ("pen", Some(0)), ("curvature", Some(1)), ("scissors", Some(2)), ("smartPen", None)] {
+        bar.app().select_tool(tool);
+        bar.settle();
+        let shown = names.map(|name| bar.find(name).is_some());
+        assert_eq!(shown, std::array::from_fn(|i| Some(i) == own), "{tool}");
+    }
+    bar.app().select_tool("scissors");
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": false})).unwrap();
+    bar.settle();
+    assert!(bar.find("Show Nearest Cut Point").is_none(), "Tool Options is off");
+}
+
 /// While anchor points are selected, the Control bar has the switch of the interpolation preference; it has none for a
 /// path selected as a whole. A narrow bar leaves the switch out before the anchor buttons.
 #[test]
