@@ -19981,7 +19981,7 @@ without its formatting, taking the style at the caret.
 
 ## DXF export
 
-`document.exportDxf` (also `document.export` / `export` with format `dxf`) writes a CAD drawing, ASCII DXF R12 to 2018
+`document.exportDxf` (also `document.export` / `export` with format `dxf`) writes a CAD drawing, ASCII or binary DXF R12 to 2018
 (`version`: `R12`, `R13`, `R14`, `2000`, `2004`, `2007`, `2010`, `2013`, `2018`; default `2018`). Each layer becomes a
 DXF layer (hidden layers switched off, locked ones locked, non-printing ones not plotted; template layers left out),
 straight paths become polylines (an open path of one straight segment becomes a line, except for a stroke weight
@@ -20011,7 +20011,10 @@ it could not fill a trimmed outline, it reports the fallback separately.
 `false`, and `dxfPreset` does not set it) writes each group as a block definition holding its contents, placed by one
 INSERT on its layer at the origin, unscaled; a group inside it becomes a block placed inside that block, and a group
 that writes nothing writes no block. Block names come from the group names (`Group` for an unnamed one), made unique
-with `_2`, `_3`…. `selectedOnly` writes only the
+with `_2`, `_3`…. `binary: true` (Binary DXF; default `false`, and `dxfPreset` does not set it) writes the same drawing
+as a [binary DXF](http://images.autodesk.com/adsk/files/autocad_2012_pdf_dxf-reference_enu.pdf) of the chosen version,
+with the values of the ASCII file. It is refused when a curve written as a spline has more than 10,920 segments, whose
+counts don't fit in the format's 16 bits. A DWG export doesn't use `binary` and notes that in `warnings`. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
 artboard holding the art over it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
