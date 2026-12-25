@@ -292,10 +292,11 @@ fn objects_on_path_groups_without_a_form_are_written_plain_with_a_warning() {
         let mut g = attached(&mut doc, path, members, 0, 0.0);
         change(&mut doc, &mut g);
         let doc = holding(doc, g);
-        assert!(warns(&doc), "{why}");
-        assert!(!program(&doc).contains("(Constraint Data)"), "{why}");
+        let (warned, text, back) = as_tiles(|| (warns(&doc), program(&doc), read_back(&doc)));
+        assert!(warned, "{why}");
+        assert!(!text.contains("(Constraint Data)"), "{why}");
         let mut live = 0;
-        read_back(&doc).walk(|n| live += usize::from(record(n).is_some()));
+        back.walk(|n| live += usize::from(record(n).is_some()));
         assert_eq!(live, 0, "{why}");
     }
 }
