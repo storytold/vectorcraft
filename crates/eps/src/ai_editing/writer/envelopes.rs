@@ -373,6 +373,8 @@ impl Writer<'_> {
             return false;
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
+        // Its check is taken before the definitions its contents need, whose art may take checks too.
+        self.checks_left -= 1;
         // These definitions outlive a failed envelope write. Write them before taking the marks
         // for the envelope's temporary art so each rollback can restore its own text and warnings.
         for child in content {
@@ -436,6 +438,7 @@ impl Writer<'_> {
         if !opened || outlines || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
+            self.checks_left += 1;
             self.bound.truncate(bound);
             self.assets_back(assets);
             // A committed definition may still refer to stories written after the mark.
@@ -450,7 +453,6 @@ impl Writer<'_> {
             return false;
         }
         self.deform = true;
-        self.checks_left -= 1;
         true
     }
 

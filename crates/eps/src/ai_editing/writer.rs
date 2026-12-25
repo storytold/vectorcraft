@@ -181,6 +181,12 @@ struct Charges {
     /// The same for the objects written with a brush on their stroke.
     brushed: usize,
     kept_brushed: usize,
+    /// The reader's checks left ([`Writer::checks_left`]), and those the definitions written took.
+    checks_left: usize,
+    kept_checks: usize,
+    /// The images written without their Warp for lack of a check, and those in the definitions written.
+    drawn_warps: usize,
+    kept_drawn_warps: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -246,7 +252,9 @@ pub(super) struct Writer<'a> {
     undistorted_groups: bool,
     /// How many times art was left out for [`Self::max_objects`].
     left_out: usize,
-    /// How many of those times were in pattern and symbol definitions that aren't written for it.
+    /// How many of those times were in pattern and symbol definitions, or objects with their art
+    /// style ([`styles::Styling::Cut`]), that aren't written for it: what is in them is written
+    /// another way ([`Self::leave_undefined`]).
     undefined: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
@@ -257,6 +265,12 @@ pub(super) struct Writer<'a> {
     definition_links: usize,
     /// The objects in those definitions written with a brush on their stroke.
     definition_brushed: usize,
+    /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
+    definition_checks: usize,
+    /// How many images with a Warp were written as their drawn look with no check left
+    /// ([`Self::check_left`]), and how many of them are in those definitions.
+    drawn_warps: usize,
+    definition_drawn_warps: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
@@ -537,6 +551,9 @@ impl<'a> Writer<'a> {
             definition_objects: 0,
             definition_links: 0,
             definition_brushed: 0,
+            definition_checks: 0,
+            drawn_warps: 0,
+            definition_drawn_warps: 0,
             definition_undistorted: 0,
             definition_symbol_nodes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
@@ -616,6 +633,10 @@ impl<'a> Writer<'a> {
             kept_links: self.definition_links,
             brushed: self.brush_set.live_written,
             kept_brushed: self.definition_brushed,
+            checks_left: self.checks_left,
+            kept_checks: self.definition_checks,
+            drawn_warps: self.drawn_warps,
+            kept_drawn_warps: self.definition_drawn_warps,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -627,13 +648,13 @@ impl<'a> Writer<'a> {
         self.left_out != c.left_out
     }
 
-    /// The same for art other than that of definitions without room ([`Self::undefined`]).
+    /// The same for art that isn't written another way ([`Self::undefined`]).
     fn art_left_out_since(&self, c: Charges) -> bool {
         self.left_out - c.left_out != self.undefined - c.undefined
     }
 
-    /// A definition that started at `c` has no room for all its art and isn't written: what uses it
-    /// is written another way.
+    /// A definition or an object with its art style that started at `c` has no room for all its art
+    /// and isn't written: what uses the definition, or the object, is written another way.
     fn leave_undefined(&mut self, c: Charges) {
         self.undefined = c.undefined + (self.left_out - c.left_out);
     }
@@ -645,21 +666,29 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_brushed = c.kept_brushed + (self.brush_set.live_written - c.brushed);
+        self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
+        self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.painted = c.painted;
     }
 
-    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
-    /// the objects counted as written with their graphic style, are given back, except those of the
+    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
+    /// objects counted as written with their graphic style or a brush, and the reader's checks
+    /// ([`Self::checks_left`]) are given back, except those of the
     /// definitions written since, and the images `lines` marks
     /// are emptied (the others keep their indices). An image whose whole copy is among them is no
-    /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
-    /// when no Repeater it is about is left.
+    /// longer written whole ([`Self::whole_images`]). The warnings of [`Self::note_undistorted`]
+    /// and [`Self::check_left`] go when no Repeater or image they are about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.brush_set.live_written = c.brushed + (self.definition_brushed - c.kept_brushed);
+        self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
+        self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
+        if self.drawn_warps == 0 {
+            self.warnings.retain(|w| w != styles::WARPED_IMAGES);
+        }
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.painted = c.painted;
         if self.undistorted == 0 {
@@ -1339,7 +1368,9 @@ impl<'a> Writer<'a> {
     /// its options as the `/Bool` entries `Clipping`, `Inverted`, `Disabled` and `Linked`, and
     /// `; (AI9_Mask) ,`. The art is in document coordinates, as the object's is. False, writing
     /// nothing, when some of the art is left out for the object limit ([`Self::take_objects`]): a
-    /// mask without all its art would change what it shows.
+    /// mask without all its art would change what it shows. A pattern or symbol without room for its
+    /// definition, or an object cut with its art style ([`styles::Styling::Cut`]), leaves none out by
+    /// itself: it is written another way ([`Self::leave_undefined`]).
     fn mask(&mut self, m: &OpacityMask) -> bool {
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
@@ -1380,7 +1411,7 @@ impl<'a> Writer<'a> {
         self.nest -= 1;
         let lines = std::mem::replace(&mut self.body, outer);
         self.shown = shown_by;
-        if self.left_out_since(charges) {
+        if self.art_left_out_since(charges) {
             // The art isn't written, nor are the variable bindings of its objects.
             self.give_back(charges, &lines);
             self.bound.truncate(bound);

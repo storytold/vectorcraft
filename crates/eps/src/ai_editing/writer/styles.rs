@@ -1062,6 +1062,7 @@ impl Writer<'_> {
         {
             return true;
         }
+        self.drawn_warps += 1;
         self.warn(WARPED_IMAGES);
         false
     }
@@ -1260,6 +1261,8 @@ impl Writer<'_> {
             self.bound.truncate(bindings);
             self.assets_back(assets);
             (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
+            // What has no room when it is written without its style is counted then.
+            self.leave_undefined(charges);
             return Styling::Cut;
         }
         self.checks_left = self.checks_left.saturating_sub(checks);

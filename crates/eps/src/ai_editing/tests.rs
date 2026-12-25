@@ -14004,6 +14004,175 @@ fn mask_art_keeps_its_style_when_the_group_around_it_is_cut() {
     }
 }
 
+/// An opacity mask is written when only the pattern its art paints with has no room for its
+/// definition: that art paints gray, with a warning. Without room for all the art too, the mask is
+/// left out.
+#[test]
+fn a_mask_is_written_without_room_for_its_patterns_definition() {
+    let make = |pattern: bool| {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut dots = vec![];
+        for i in 0..40 {
+            let (x, y) = (10.0 * f64::from(i % 8), 10.0 * f64::from(i / 8));
+            dots.push(Arc::new(square(&mut doc, Rect::new(x + 1.0, y + 1.0, x + 6.0, y + 6.0), SKY)));
+        }
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 80.0, 50.0), ..vectorcraft_doc::PatternDef::new("Dots", dots) });
+        let mut filled = square(&mut doc, Rect::new(10.0, 10.0, 40.0, 50.0), SKY);
+        if pattern {
+            filled.appearance = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+        }
+        let plain = square(&mut doc, Rect::new(45.0, 10.0, 70.0, 50.0), Color::WHITE);
+        let art = group(&mut doc, vec![filled, plain], false);
+        let masked = masked_square(&mut doc, art);
+        put(&mut doc, masked);
+        doc
+    };
+    let doc = make(true);
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!all.warnings.iter().any(|w| w == writer::OBJECT_LIMIT || w == writer::PATTERNS), "{:?}", all.warnings);
+    // The objects without the definition's, which are its box and 40 dots.
+    let bare = crate::import::objects_read(&export_ai_editing(&make(false), &opts()).unwrap().program).unwrap();
+    let has_mask = |max: usize| {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        for w in [writer::OBJECT_LIMIT, writer::PATTERNS] {
+            assert!(out.warnings.iter().any(|x| x == w), "room for {max}, {w}: {:?}", out.warnings);
+        }
+        String::from_utf8_lossy(&out.program).contains("(AI9_Mask)")
+    };
+    for max in bare..=40 {
+        assert!(has_mask(max), "room for {max}, {bare} without the definition");
+    }
+    // Room for the masked square and one of the two in its mask.
+    assert!(!has_mask(2));
+}
+
+/// An opacity mask whose art has room as its drawn look but not with its art style is written with
+/// the drawn look.
+#[test]
+fn a_mask_is_written_without_room_for_its_arts_style() {
+    let make = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut art = square(&mut doc, Rect::new(20.0, 20.0, 40.0, 40.0), Color::WHITE);
+        art.appearance.effects = effects;
+        let masked = masked_square(&mut doc, art);
+        put(&mut doc, masked);
+        doc
+    };
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let doc = make(vec![drop_shadow()]);
+    let (bare, all) = (read(&make(vec![])), read(&doc));
+    assert!(bare + 1 < all, "{bare} {all}");
+    // The styled art's look is a group: without room for it and the object, neither is written.
+    for max in bare + 1..=all {
+        let (text, styled) = with_a_style(&export_within(&doc, &opts(), max).unwrap().program);
+        assert!(text.contains("(AI9_Mask)"), "room for {max} of {all}: {text}");
+        assert!(styled == (max == all), "room for {max} of {all}: {text}");
+    }
+}
+
+/// An image with a Warp.
+fn arched_photo(doc: &mut Document) -> Node {
+    warped_photo(doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))])
+}
+
+/// A 200 × 100 document whose envelopes take all of the reader's checks but `left`.
+fn document_with_checks_left(left: usize) -> Document {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for _ in 0..crate::import::ENVELOPE_CHECKS - left {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        put(&mut doc, envelope);
+    }
+    doc
+}
+
+/// A fill of a pattern added to `doc`, whose tile is a square with an [`arched_photo`] in its
+/// opacity mask.
+fn arched_photo_pattern(doc: &mut Document) -> Paint {
+    let art = arched_photo(doc);
+    let sq = masked_square(doc, art);
+    let tile = Rect::new(0.0, 0.0, 120.0, 100.0);
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Masked", vec![Arc::new(sq)]) });
+    Paint::Pattern { pattern: "Masked".into(), xf: Affine::IDENTITY }
+}
+
+/// An envelope takes its check before a pattern its contents are filled with, whose tile holds a
+/// warped image: with one check left the envelope is written live, and the image as its drawn look.
+#[test]
+fn an_envelope_takes_the_last_check_before_its_contents_do() {
+    let mut doc = document_with_checks_left(1);
+    let fill = arched_photo_pattern(&mut doc);
+    let mut envelope = (**doc.layers[0].children().unwrap().last().unwrap()).clone();
+    envelope.id = doc.alloc_id();
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("{:?}", envelope.kind) };
+    for c in content.iter_mut() {
+        let c = Arc::make_mut(c);
+        c.id = doc.alloc_id();
+        c.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+    }
+    put(&mut doc, envelope);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
+}
+
+/// Art taken out at the object limit gives the reader's checks its warped images took back: the
+/// image in the mask of a cut styled group's member keeps its Warp, and so does an image after a mask
+/// that is left out, without the warning that was about the mask's art. The checks of a pattern
+/// definition, which stays written, aren't given back.
+#[test]
+fn art_the_object_limit_takes_out_gives_its_checks_back() {
+    let row = |doc: &mut Document| -> Vec<Node> {
+        let at = |i: i32| 10.0 * f64::from(i);
+        (0..6).map(|i| square(doc, Rect::new(at(i), 80.0, at(i) + 5.0, 85.0), Color::WHITE)).collect()
+    };
+    // `make`'s object after envelopes that leave one check, without room for its last squares, then
+    // with `after` a warped image: the lines that name an art style, and the warnings.
+    let cut = |make: &dyn Fn(&mut Document) -> Node, after: bool| {
+        let mut doc = document_with_checks_left(1);
+        let n = make(&mut doc);
+        put(&mut doc, n);
+        let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        if after {
+            let n = arched_photo(&mut doc);
+            put(&mut doc, n);
+        }
+        let out = export_within(&doc, &opts(), all - 3).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+        let styles = with_a_style(&out.program).0.lines().filter(|l| l.trim_start_matches("%_").starts_with("1 (") && l.ends_with(") XW")).count();
+        (styles, out.warnings.iter().any(|w| w == writer::WARPED_IMAGES))
+    };
+    let shadowed = |doc: &mut Document, first: Node| {
+        let mut members = vec![first];
+        members.extend(row(doc));
+        let mut g = group(doc, members, false);
+        g.appearance.effects = vec![drop_shadow()];
+        g
+    };
+    let in_group = |doc: &mut Document| {
+        let art = arched_photo(doc);
+        let member = masked_square(doc, art);
+        shadowed(doc, member)
+    };
+    assert_eq!(cut(&in_group, false), (1, false), "the image in the group's mask");
+    let in_mask = |doc: &mut Document| {
+        // The second has no check, and is taken out with the first.
+        let mut art = vec![arched_photo(doc), arched_photo(doc)];
+        art.extend(row(doc));
+        let art = group(doc, art, false);
+        masked_square(doc, art)
+    };
+    assert!(!cut(&in_mask, true).1, "the image after the mask");
+    let in_pattern = |doc: &mut Document| {
+        let fill = arched_photo_pattern(doc);
+        let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 70.0)), Appearance::basic(fill, Paint::None, 0.0));
+        shadowed(doc, filled)
+    };
+    assert!(cut(&in_pattern, true).1, "the image after the pattern's definition");
+}
+
 /// A link to a graphic style with Twist is kept where the reader reads Twist: on a curve, a curved
 /// compound path or a group with nothing stroked up to a quarter turn, and on a path or compound path
 /// with straight segments up to half a turn. A stroked curve, a group with a stroked member or a
