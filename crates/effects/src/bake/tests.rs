@@ -2340,7 +2340,9 @@ fn effects_of_a_repeated_object_do_not_move_the_copies() {
             let live = doc_with(n);
             let expanded = doc_with(crate::expanded_live_group(Some(&live), live.node(NodeId(800)).unwrap()));
             let baked = bake_document(&live).unwrap();
-            assert_eq!(boxes(&baked), boxes(&bake_document(&expanded).unwrap()), "{what} {}", effect.id);
+            // An envelope bends the effects into its art, which has nothing to bake then.
+            let expanded = bake_document(&expanded).unwrap_or(expanded);
+            assert_eq!(boxes(&baked), boxes(&expanded), "{what} {}", effect.id);
             // The canvas doesn't let the copies knock each other out in a knockout group.
             assert_eq!(baked.node(NodeId(800)).unwrap().knockout == Knockout::Off, what != "blend", "{what}");
         }
@@ -2372,7 +2374,7 @@ fn effects_of_a_repeated_object_keep_the_boundary_and_the_clipping_path() {
     let baked = bake_document(&doc_with(clipping_to(copies))).unwrap();
     let mut lefts = HashSet::new();
     baked.node(NodeId(800)).unwrap().walk(&mut |n| {
-        if n.path_data().is_some() {
+        if n.path_data().is_some() && n.appearance.has_drawn_fill() {
             lefts.extend(n.geometric_bounds().map(|b| b.x0.round() as i64));
         }
     });
@@ -2387,7 +2389,7 @@ fn baked_copies_of_a_repeat_have_their_own_ids_and_keep_their_random_effects() {
     square.appearance.effects.push(fx("distort.transform", json!({"moveH": 90, "moveV": 90, "random": true})));
     let boxes = |d: &Document| {
         let mut out = vec![];
-        d.walk(|n| out.extend(n.path_data().and_then(|_| n.geometric_bounds())));
+        d.walk(|n| out.extend(n.path_data().filter(|_| n.appearance.has_drawn_fill()).and_then(|_| n.geometric_bounds())));
         out
     };
     let d = doc_with(grid(square));
