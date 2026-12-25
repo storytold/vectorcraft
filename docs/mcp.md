@@ -13902,7 +13902,8 @@ tool](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/ill
 Angle, Roundness and Size each vary at random or with the pen ([calligraphic brush
 options](https://web.archive.org/web/20241230205225/https://helpx.adobe.com/illustrator/using/brushes.html)). Each mode
 reads the pen as `path.eraseRegion` does, and the tip changes evenly from each point of the stroke to the next, except that
-a value on Bearing or Rotation jumps from one end of its range to the other where the pen passes 180°. The roundness stays within 0 to 100%, and the size is at least 0.1 pt. A point without a wheel counts as 0.5, the value
+a value on Bearing or Rotation jumps from one end of its range to the other where the pen passes 180°. Between two points a bearing or a rotation turns the shorter way round, and
+counter-clockwise when that is exactly half a turn. The roundness stays within 0 to 100%, and the size is at least 0.1 pt. A point without a wheel counts as 0.5, the value
 itself, and a stroke without the reading a mode follows, such as a mouse drag, paints at the value itself. Random draws
 one value for the stroke from its points, so the same points paint the same shape. These are VectorCraft's own rules.
 With a mode that follows the pen, a stroke whose points all lie at one place paints one dab with its first point's

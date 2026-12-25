@@ -45,7 +45,7 @@ use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathSeg, Point
 use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_brush::{BristleShape, BrushKind, Calligraphic, Variation};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{AngleProfile, NodeId, NodeKind};
 
 use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
@@ -839,13 +839,11 @@ fn spans_cover(spans: &[(f64, f64)], from: f64, to: f64) -> bool {
 }
 
 /// A step from a bearing or rotation that reads `a` to one that reads `b` (½ plus the angle over
-/// 360°, [`super::pen_controls`]): the angle it starts at and how far it turns the shorter way round,
-/// in degrees. Exactly half way round counts as 180°, not -180°.
+/// 360°, [`super::pen_controls`]): the angle it starts at and how far it turns, in degrees, as the
+/// release records it ([`AngleProfile::turn`]).
 fn angle_step(a: f64, b: f64) -> (f64, f64) {
     let (from, to) = ((a - 0.5) * 360.0, (b - 0.5) * 360.0);
-    let turn = craft_geom::normalize_deg(to - from);
-    // The readings round an exact half turn to a little less or more.
-    (from, if turn.abs() > 180.0 - 1e-9 { 180.0 } else { turn })
+    (from, AngleProfile::turn(from, to))
 }
 
 /// A Blob Brush tip (angle, roundness, size) that follows the pen, as thick as `path.blob` paints it:
@@ -1331,14 +1329,14 @@ impl GestureTool {
 
     /// Which of the tip's angle, roundness and size vary along a Blob Brush or Eraser stroke: those
     /// on a mode the pen gave a reading for anywhere along it (a pressure less than full, a tilt, a
-    /// bearing or a rotation). Random draws one value from the whole drag at the release, and the
+    /// rotation or a wheel). A tilt gives a bearing as well, as the release reads it: that of a pen
+    /// that never leans is 0°. Random draws one value from the whole drag at the release, and the
     /// outline shows the value itself.
     fn tip_varies(&self) -> [bool; 3] {
         let (pressed, posed) = (self.reads_pressures(), self.reads_poses());
         let reads = |mode: Variation| match mode {
             Variation::Pressure => pressed,
-            Variation::Tilt => posed && self.poses.iter().flatten().any(|q| q.tilt.is_some()),
-            Variation::Bearing => posed && self.bearings.iter().any(Option::is_some),
+            Variation::Tilt | Variation::Bearing => posed && self.poses.iter().flatten().any(|q| q.tilt.is_some()),
             Variation::Rotation => posed && self.poses.iter().flatten().any(|q| q.rotation.is_some()),
             Variation::StylusWheel => posed && self.poses.iter().flatten().any(|q| q.wheel.is_some()),
             Variation::Fixed | Variation::Random => false,
@@ -1350,13 +1348,15 @@ impl GestureTool {
     }
 
     /// Does `path.blob` paint a stroke whose tip varies in `varies` ([`Self::tip_varies`]) as the area
-    /// between neighboring tips along it? It does when the roundness, or the angle of a tip that is
-    /// not round, follows the pen, and when the size follows the tilt, bearing or rotation.
-    fn paints_between_tips(&self, [angle, roundness, size]: [bool; 3]) -> bool {
-        self.id == "blobBrush"
-            && (roundness
-                || (angle && self.roundness < 100.0)
-                || (size && matches!(self.size_mode, Variation::Tilt | Variation::Bearing | Variation::Rotation)))
+    /// between neighboring tips along it ([`super::blob_paints_between_tips`])?
+    fn paints_between_tips(&self, varies: [bool; 3]) -> bool {
+        let mut modes = self.tip_modes();
+        for (mode, varies) in modes.iter_mut().zip(varies) {
+            if !varies {
+                *mode = Variation::Fixed;
+            }
+        }
+        self.id == "blobBrush" && super::blob_paints_between_tips(modes, self.roundness)
     }
 
     /// Does the release read the stroke's pressures ([`Self::stroke_json`]): one for every point,

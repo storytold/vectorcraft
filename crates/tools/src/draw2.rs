@@ -12,6 +12,7 @@ use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, 
 use craft_pathops as po;
 use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
+use vectorcraft_brush::Variation;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::{Action, PenPose, Tool, ToolContext, drawn};
@@ -131,21 +132,43 @@ pub(crate) fn sent_fraction(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-/// A pen's tilt, as a stroke sends it ([`sent_degrees`]), as a lean on the page (each tilt's tangent)
-/// and its angle from upright in degrees, as Pointer Events' tiltX and tiltY convert to an altitude
-/// and an azimuth.
-fn pen_lean(tilt: [f32; 2]) -> ([f64; 2], f64) {
-    let [x, y] = tilt.map(|d| sent_degrees(d).to_radians().tan());
+/// Does `path.blob` paint a stroke as the area between neighboring tips along it, each at least
+/// twice [`MIN_HALF_AXIS`] thick? `modes`: how the tip's angle, roundness and size vary, Fixed for
+/// Random and for what the pen gave no reading of anywhere along the stroke. It does when the
+/// `roundness` (percent), or the angle of a tip that is not round, follows the pen, and when the size
+/// follows the tilt, bearing or rotation. The drag's outlines read the same rule.
+pub fn blob_paints_between_tips([angle, roundness_mode, size]: [Variation; 3], roundness: f64) -> bool {
+    roundness_mode != Variation::Fixed
+        || (angle != Variation::Fixed && roundness < 100.0)
+        || !matches!(size, Variation::Fixed | Variation::Pressure | Variation::StylusWheel)
+}
+
+/// A pen's `tilt` (tiltX and tiltY in degrees) as a lean on the page (each tilt's tangent) and its
+/// angle from upright in degrees, as Pointer Events' tiltX and tiltY convert to an altitude and an
+/// azimuth.
+fn pen_lean(tilt: [f64; 2]) -> ([f64; 2], f64) {
+    let [x, y] = tilt.map(|d| d.to_radians().tan());
     ([x, y], x.hypot(y).atan().to_degrees())
 }
 
-/// Which way pose `q` leans, in degrees counter-clockwise on the page from leaning to the right,
-/// when it leans 1° or more from upright (`path.blob` and `path.eraseRegion` keep the bearing before
-/// a pen nearer upright than that).
-pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
-    let ([x, y], from_upright) = pen_lean(q.tilt?);
+/// How far a pen at `tilt` (tiltX and tiltY in degrees) leans from upright, in degrees.
+pub fn tilt_from_upright(tilt: [f64; 2]) -> f64 {
+    pen_lean(tilt).1
+}
+
+/// Which way a pen at `tilt` (tiltX and tiltY in degrees) leans, in degrees counter-clockwise on the
+/// page from leaning to the right (above −180 up to 180), when it leans 1° or more from upright. A
+/// pen nearer upright leans no way in particular: its bearing is the one before it.
+pub fn tilt_bearing(tilt: [f64; 2]) -> Option<f64> {
+    let ([x, y], from_upright) = pen_lean(tilt);
     // Leaning straight left is 180°, also where `-y` is -0 and `atan2` gives -180°.
     (from_upright >= 1.0).then(|| craft_geom::normalize_deg((-y).atan2(x).to_degrees()))
+}
+
+/// Which way pose `q` leans ([`tilt_bearing`]), with its tilt as a stroke sends it
+/// ([`sent_degrees`]).
+pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
+    tilt_bearing(q.tilt?.map(sent_degrees))
 }
 
 /// The 0..1 that each of the Blob Brush's and the Eraser's variation modes Pressure, Tilt, Bearing,
@@ -157,7 +180,7 @@ pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
 /// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
 /// Every reading is the rounded one a stroke sends ([`sent_fraction`], [`sent_degrees`]).
 pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
-    let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - pen_lean(t).1 / 90.0);
+    let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - tilt_from_upright(t.map(sent_degrees)) / 90.0);
     let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-sent_degrees(r)) / 360.0);
     let bearing = bearing.map_or(0.5, |b| 0.5 + b / 360.0);
     let wheel = pose.and_then(|q| q.wheel).map_or(0.5, |w| sent_fraction(f64::from(w)));

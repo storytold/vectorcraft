@@ -944,7 +944,7 @@ fn blob_region(samples: &[Sample], tip: [f64; 3], mut vary: Variations, fidelity
     if roundness >= 100.0 && vary[1].0 == Variation::Fixed {
         vary[0] = (Variation::Fixed, 0.0);
     }
-    if !matches!(vary, [(Variation::Fixed, _), (Variation::Fixed, _), (Variation::Fixed | Variation::Pressure | Variation::StylusWheel, _)]) {
+    if vectorcraft_tools::draw2::blob_paints_between_tips(vary.map(|(mode, _)| mode), roundness) {
         return pen_blob_region(samples, &pts, PenTip { tip, vary, pen }, fidelity);
     }
     let tip = vectorcraft_tools::draw2::blob_tip(angle, roundness);

@@ -4449,6 +4449,9 @@ fn a_flat_blob_brush_tip_shows_as_thick_as_it_is_painted() {
     for (mode_key, mode, variation_key, thick) in [
         ("roundnessMode", "stylusWheel", "roundnessVariation", 0.01),
         ("angleMode", "rotation", "angleVariation", 0.01),
+        // The pen never leans, and its tilt still gives a bearing.
+        ("angleMode", "bearing", "angleVariation", 0.01),
+        ("sizeMode", "bearing", "sizeVariation", 0.01),
         ("sizeMode", "tilt", "sizeVariation", 0.01),
         // 0.1% of 1 pt.
         ("sizeMode", "pressure", "sizeVariation", 0.001),

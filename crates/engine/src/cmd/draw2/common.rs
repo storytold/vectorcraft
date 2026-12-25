@@ -7,6 +7,7 @@ use crate::cmd::pathops::is_blend_key;
 use vectorcraft_brush::Variation;
 use vectorcraft_doc::StrokeLayer;
 use vectorcraft_tools::addons::box3d::CustomShape;
+use vectorcraft_tools::draw2::{tilt_bearing, tilt_from_upright};
 
 // ---------- helpers ----------
 
@@ -170,32 +171,20 @@ fn stroke_wheel(samples: &[Sample]) -> Option<PressureProfile> {
     PressureProfile::from_samples(along(samples).into_iter().zip(samples).map(|(t, s)| (t, s.wheel.unwrap_or(PressureProfile::MID))))
 }
 
-/// A pen that leans less than this many degrees from upright leans no way in particular: its
-/// bearing is the one before it.
-const UPRIGHT: f64 = 1.0;
-
 /// How far the pen leaned from upright (0 upright to 1 flat), which way (degrees
 /// counter-clockwise on the page from the x axis) and how far its barrel turned (degrees
 /// counter-clockwise) along a freehand stroke, each when any sample has it. A sample without the
 /// tilt or the rotation that others have counts as half way over (45°) or unturned, which draws a
 /// brush's own value. The bearing of a pen within 1° of upright is the bearing before it (the
-/// first one the stroke has, at its start).
+/// first one the stroke has, at its start; 0° when it never leaned).
 fn stroke_pose(samples: &[Sample]) -> (Option<PressureProfile>, Option<AngleProfile>, Option<AngleProfile>) {
     let at = along(samples);
-    // The tilt's lean as a direction on the page, and the angle from upright (as Pointer Events'
-    // tiltX and tiltY convert to an altitude and an azimuth).
-    let lean = |t: [f64; 2]| t.map(|d| d.to_radians().tan());
-    let from_upright = |t: [f64; 2]| {
-        let [x, y] = lean(t);
-        x.hypot(y).atan().to_degrees()
-    };
     let tilt = samples.iter().any(|s| s.tilt.is_some()).then(|| {
-        let tilts = at.iter().zip(samples).map(|(t, s)| (*t, s.tilt.map_or(PressureProfile::MID, |q| from_upright(q) / 90.0)));
+        let tilts = at.iter().zip(samples).map(|(t, s)| (*t, s.tilt.map_or(PressureProfile::MID, |q| tilt_from_upright(q) / 90.0)));
         PressureProfile::from_samples(tilts)
     });
     let bearing = samples.iter().any(|s| s.tilt.is_some()).then(|| {
-        let leans: Vec<Option<f64>> =
-            samples.iter().map(|s| s.tilt.filter(|q| from_upright(*q) >= UPRIGHT).map(lean).map(|[x, y]| (-y).atan2(x).to_degrees())).collect();
+        let leans: Vec<Option<f64>> = samples.iter().map(|s| s.tilt.and_then(tilt_bearing)).collect();
         let mut last = leans.iter().flatten().next().copied().unwrap_or(0.0);
         AngleProfile::from_samples(at.iter().zip(leans).map(|(t, b)| {
             last = b.unwrap_or(last);

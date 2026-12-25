@@ -1499,6 +1499,59 @@ fn the_blob_brush_tip_varies_with_its_modes() {
     assert!(inside(&drawn, 200.0, 408.0) && !inside(&drawn, 303.0, 400.0), "the tool's stroke stands upright");
 }
 
+/// The outline a Blob Brush drag shows reaches as far in each of eight directions as the stroke its
+/// release paints: where the barrel or the bearing turns half way round, or comes to 180°, and where
+/// the pen never leans under a tip on Bearing.
+#[test]
+fn the_blob_brush_drag_shows_the_area_its_release_paints() {
+    let barrel = |degrees: f32| PenPose { rotation: Some(degrees), ..PenPose::default() };
+    let leaning = |x: f32| PenPose { tilt: Some([x, 0.0]), ..PenPose::default() };
+    let v = view();
+    for (what, size, roundness, mode_key, variation_key, mode, [from, to], near) in [
+        ("a barrel turned half way round", 20, 10, "angleMode", "angleVariation", "rotation", [barrel(359.98), barrel(179.98)], 0.2),
+        ("a barrel turned half way round, back", 20, 10, "angleMode", "angleVariation", "rotation", [barrel(179.98), barrel(359.98)], 0.2),
+        ("a barrel turned to 180°", 20, 10, "angleMode", "angleVariation", "rotation", [barrel(90.01), barrel(180.0)], 0.2),
+        ("a pen leaned from right to left", 20, 10, "angleMode", "angleVariation", "bearing", [leaning(30.0), leaning(-30.0)], 0.2),
+        ("a pen held upright, Angle", 1, 0, "angleMode", "angleVariation", "bearing", [leaning(0.0); 2], 0.002),
+        ("a pen held upright, Size", 1, 0, "sizeMode", "sizeVariation", "bearing", [leaning(0.0); 2], 0.002),
+    ] {
+        let mut s = session();
+        s.select_tool("blobBrush", v).unwrap();
+        for (key, value) in [("size", json!(size)), ("roundness", json!(roundness)), (mode_key, json!(mode)), (variation_key, json!(45))] {
+            s.set_tool_option(key, &value);
+        }
+        let event = |kind, x, pen| PointerEvent { pen: Some(pen), ..PointerEvent::new(kind, x, 300.0) };
+        s.pointer(&event(PointerKind::Down, 100.0, from), v).unwrap();
+        s.pointer(&event(PointerKind::Drag, 300.0, to), v).unwrap();
+        let shown: Vec<craft_geom::BezPath> = s
+            .overlays(v)
+            .into_iter()
+            .filter_map(|o| match o {
+                vectorcraft_tools::Overlay::Path { path, .. } => Some(path),
+                vectorcraft_tools::Overlay::SharedPath { path, .. } => Some((*path).clone()),
+                _ => None,
+            })
+            .collect();
+        s.pointer(&event(PointerKind::Up, 300.0, to), v).unwrap();
+        let [(_, painted)] = &paths(&s)[..] else { panic!("{what}: {:?}", paths(&s)) };
+        // How far `paths` reach left, up, right and down, and between those.
+        let reach = |paths: &[craft_geom::BezPath]| -> Vec<f64> {
+            [0.0, 45.0f64]
+                .into_iter()
+                .flat_map(|turned| {
+                    let level = craft_geom::Affine::rotate(-turned.to_radians());
+                    let all = paths.iter().map(|p| craft_geom::Shape::bounding_box(&(level * p.clone())));
+                    let all = all.reduce(|a, b| a.union(b)).unwrap();
+                    [all.x0, all.y0, all.x1, all.y1]
+                })
+                .collect()
+        };
+        let (shown, painted) = (reach(&shown), reach(&[painted.to_bezpath()]));
+        let apart = shown.iter().zip(&painted).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(apart < near, "{what}: the drag shows {shown:?} and the release paints {painted:?}");
+    }
+}
+
 /// Eraser Tool Options' Size set to Pressure (#3961): the tip is Size − Variation across where the
 /// pen pressed lightest and Size + Variation where it pressed hardest; Fixed erases at the Size.
 #[test]
