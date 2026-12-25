@@ -1,8 +1,8 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE,
-    RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE,
+    PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -779,7 +779,7 @@ impl<'p> Builder<'p> {
     /// group takes the blend mode.
     ///
     /// The objects of a group of [`Self::plain_groups`] take its place, so that they replace the art
-    /// below them, and each other too.
+    /// below them, and each other too, which the import says ([`GROUP_TAKEN_APART`]).
     fn knockout_elements(&mut self, children: Vec<Arc<Node>>, depth: usize) -> Vec<Arc<Node>> {
         let mut out = Vec::with_capacity(children.len());
         for mut n in children {
@@ -788,6 +788,7 @@ impl<'p> Builder<'p> {
                 continue;
             }
             if self.plain_groups.remove(&n.id).is_some() {
+                self.warn(GROUP_TAKEN_APART);
                 let art = Arc::make_mut(&mut n).children_mut().map(std::mem::take).unwrap_or_default();
                 out.extend(self.knockout_elements(art, depth));
                 continue;

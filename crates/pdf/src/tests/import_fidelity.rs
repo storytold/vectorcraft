@@ -1079,8 +1079,13 @@ fn elements_beside_a_group_in_the_box_of_a_knockout_group_replace_each_other() {
     }
 }
 
+/// Does the import say that it took a group of a knockout group apart?
+fn notes_group_taken_apart(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("was taken apart"))
+}
+
 /// The objects of a group over other art of its knockout group are elements of that group: none of the
-/// art below shows through them, whether the box of the form cuts the art or not.
+/// art below shows through them, whether the box of the form cuts the art or not. The import says so.
 #[test]
 fn a_see_through_group_over_other_art_of_a_knockout_group_replaces_it() {
     let x = first_extra(1);
@@ -1092,7 +1097,9 @@ fn a_see_through_group_over_other_art_of_a_knockout_group_replaces_it() {
             ),
             "0 0.5 0 rg 0 0 100 100 re f /X1 Do",
         );
-        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, isolated, 0.5)]));
+        let r = open_with(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, isolated, 0.5)]), |_| {});
+        assert!(notes_group_taken_apart(&r), "{width}, {isolated}: {:?}", r.warnings);
+        let d = r.document;
         assert_eq!(knockout_groups(&d), [3], "{width}, {isolated}");
         let drawn = vectorcraft_testkit::raster::render_artboard(&d);
         // Red alone, and blue in place of it, on white with no green.
@@ -1114,7 +1121,9 @@ fn art_beside_a_see_through_group_in_a_knockout_group_leaves_it_whole() {
             ),
             &format!("{beside} /X1 Do"),
         );
-        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, false, 0.5)]));
+        let r = open_with(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, false, 0.5)]), |_| {});
+        assert!(!notes_group_taken_apart(&r), "{beside}: {:?}", r.warnings);
+        let d = r.document;
         assert_eq!(knockout_groups(&d), [elements], "{beside}");
         let drawn = vectorcraft_testkit::raster::render_artboard(&d);
         for (at, want) in [(20, [255, 128, 128]), (40, [128, 64, 191])] {

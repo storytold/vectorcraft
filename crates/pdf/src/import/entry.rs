@@ -55,6 +55,11 @@ pub(super) const CLIPS_LEFT_OUT: &str =
 pub(super) const GLYPHS_PARTED: &str =
     "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
 
+/// Warning: the objects of a see-through group over other art of its knockout group became elements of
+/// that group.
+pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
+     its objects hide each other where they overlap";
+
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
 pub(super) fn max_objects() -> usize {
