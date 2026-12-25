@@ -17159,6 +17159,10 @@ with an `index` it closes the document and all its views. `window.nextDocument` 
 through the views in tab order and add `view` to their reply for a document with more than one view. `ui.inspect`
 reports `windows` (every window as `[document index, view number]`, in tab order), `currentWindow` and each pane's
 `view`. Views are not saved.
+`window.documentBar {}` (desktop app, Window › Document Bar) shows or hides the Document Bar, a bar of artboard and zoom
+controls in larger targets at the bottom of the window, and returns the new setting. Each workspace keeps its own: until
+the command sets it, the bar is on in Touch and in the workspaces saved from it, and off in the others. The bar is
+hidden while the Home screen shows, whatever the setting.
 `window.control.dock {edge}` (desktop app) docks the Control bar to the top of the window, under the menu bar
 (`edge: "top"`, the default), or to its bottom (`"bottom"`), or floats it over the window (`"float"`), and returns
 `{edge}`. A floating bar floats where it last floated; the first time, its top-left corner is at 60, 80 in window

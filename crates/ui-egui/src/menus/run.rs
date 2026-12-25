@@ -637,6 +637,11 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.control" => flag(&mut app.ui.control_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
+        "window.documentBar" => {
+            let on = !crate::workspaces::document_bar_on(&app.ui);
+            app.ui.document_bar = Some(on);
+            Ok(json!(on))
+        }
         // The Control bar's panel menu and gripper: the edge of the window the bar docks to, or
         // floating over the window at the position it last floated at.
         "window.control.dock" => {

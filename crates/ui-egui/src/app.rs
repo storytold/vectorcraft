@@ -23,7 +23,7 @@ use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
-use craft::ui::shell::{AppShell, CanvasPanel, Slot};
+use craft::ui::shell::{AppShell, CanvasPanel, Slot, SlotSize};
 use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
 use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
@@ -1080,6 +1080,13 @@ impl VectorcraftApp {
                 |app| chrome::hint_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::hint_bar(app, ui);
+                },
+            )
+            .bottom(
+                Slot::new(chrome::DOCUMENT_BAR_SLOT).size(SlotSize::Content).visible(chrome::document_bar_visible(self)),
+                |app| chrome::document_bar_version(app, &ctx),
+                |ui, _cx, app: &mut VectorcraftApp| {
+                    chrome::document_bar(app, ui);
                 },
             )
             .window_title(window_title)
