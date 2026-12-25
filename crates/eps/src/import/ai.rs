@@ -27,6 +27,7 @@ mod mesh;
 mod obj;
 mod paint;
 mod palette;
+pub(crate) mod plates;
 mod read;
 mod style;
 

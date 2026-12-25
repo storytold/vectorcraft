@@ -3547,7 +3547,8 @@ whose PDF can't be read, or whose objects take the file past the 4,000,000 that 
 left out with a warning, and a pattern that holds it isn't kept in a file with page art. The patterns it paints
 with come in as patterns named `Placed Pattern`, `Placed Pattern 2` and so on, one for each different tile however many
 placed PDFs have it, and its spot inks stay linked to spot swatches: an ink takes the spot swatch of its name when the
-color is the same, else a new one, numbered when its name is taken. At most 1,024 spot inks of placed PDFs are kept, and
+color is the same, else a new one, numbered when its name is taken, and a separated image names its plate after that
+swatch. At most 1,024 spot inks of placed PDFs are kept, and
 the colors of the others are not linked. At most 4,096 patterns of placed PDFs are kept: what the others paint is not
 drawn, with a warning, and a symbol with one of them isn't kept. A symbol that holds such content also isn't kept when
 the PDF can't be read whole or placed, has more than one page, draws nothing or past its page (its strokes included), holds type, or takes more than the limit for symbols, the tiles of its patterns included. Its instances

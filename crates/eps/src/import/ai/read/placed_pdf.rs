@@ -5,13 +5,15 @@
 //! and the same tile from several PDFs is kept once. A spot ink is linked by a name of its own until
 //! the file's colors are known ([`super::Reader::finish`]), which decide the swatch it gets.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 
 use vectorcraft_color::Color;
 use vectorcraft_color::recolor::ColorKey;
+use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::swatches::{map_node_paints, visit_node_paints, walk_with_masks};
 
+use super::super::plates;
 use super::types::MAX_PATTERNS;
 use super::{Arc, Document, Global, Node, NodeId, NodeKind, Paint, PatternDef, ShownNames, Swatch, obj};
 
@@ -57,8 +59,9 @@ pub(super) struct PlacedParts {
     inks: Vec<PlacedInk>,
     /// The links of `inks`.
     links: HashSet<String>,
-    /// The links of the inks that separated images have plates for, by the images' keys.
-    image_links: HashMap<String, Vec<String>>,
+    /// The inks that separated images have plates for, by the images' keys: a plate's name and the
+    /// link of its ink.
+    image_links: HashMap<String, Vec<(String, String)>>,
 }
 
 /// How one placed PDF's art takes the patterns and inks kept: the names they have here by those in
@@ -141,7 +144,8 @@ impl PlacedParts {
         }
         if !brought.links.is_empty() {
             for (key, image) in &pdf.images {
-                let links: Vec<String> = image.spot_plates().iter().filter_map(|(name, _)| brought.links.get(name).cloned()).collect();
+                let plates = image.spot_plates().into_iter();
+                let links: Vec<_> = plates.filter_map(|(name, _)| brought.links.get(&name).cloned().map(|link| (name, link))).collect();
                 if !links.is_empty() {
                     self.image_links.insert(key.clone(), links);
                 }
@@ -209,8 +213,19 @@ impl PlacedParts {
 
     /// The inks kept that `used` paints with or has separated images of, in the order they were read.
     pub(super) fn inks_in(&self, used: &PaintsUsed) -> Vec<&PlacedInk> {
-        let plates: HashSet<&String> = used.images.iter().filter_map(|key| self.image_links.get(key)).flatten().collect();
+        let plates: HashSet<&String> = used.images.iter().filter_map(|key| self.image_links.get(key)).flatten().map(|(_, link)| link).collect();
         self.inks.iter().filter(|ink| used.links.contains(&ink.link) || plates.contains(&ink.link)).collect()
+    }
+
+    /// Names the plates of the separated images in `images` after the swatches of their inks, which
+    /// `swatches` has by the inks' links. The result is the new keys of the images renamed, by their
+    /// old ones ([`plates::rename`]).
+    pub(super) fn name_plates(&self, swatches: &HashMap<String, String>, images: &mut BTreeMap<String, ImageBlob>) -> HashMap<String, String> {
+        let names = self.image_links.iter().map(|(key, inks)| {
+            let new = inks.iter().filter_map(|(plate, link)| Some((plate.clone(), swatches.get(link).filter(|name| *name != plate)?.clone())));
+            (key.clone(), new.collect())
+        });
+        plates::rename(images, names)
     }
 }
 

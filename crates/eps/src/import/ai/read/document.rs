@@ -1,4 +1,4 @@
-use super::super::brush;
+use super::super::{brush, plates};
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
@@ -964,6 +964,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
             *link = Some(new.clone());
             true
         });
+        plates::show_in(&mut shown, &parts.name_plates(&renamed, &mut r.doc.images));
     }
     let mut images = std::collections::BTreeMap::new();
     shown.visit_images(|_, im| {
@@ -2135,6 +2136,17 @@ impl<'a> Reader<'a> {
             for (_, n) in &mut self.envelopes_drawn {
                 vectorcraft_doc::swatches::map_node_solid_paints(n, &mut follow);
             }
+        }
+        // So do the plates of images with such an ink.
+        let keys = parts.name_plates(&renamed, &mut doc.images);
+        if !keys.is_empty() {
+            plates::show_in(&mut doc, &keys);
+            let brush_art = brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut()));
+            let typed = self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(e.inner.iter_mut()));
+            let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
+            let looks = self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed);
+            let drawn = self.envelopes_drawn.iter_mut().map(|(_, n)| n);
+            brush_art.chain(typed).chain(looks).chain(drawn).for_each(|n| plates::show(n, &keys));
         }
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {

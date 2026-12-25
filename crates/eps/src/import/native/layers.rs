@@ -933,7 +933,7 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, images, patterns, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
+    let Some(ai::Symbols { symbols, mut images, patterns, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
     let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     let k = match page {
         _ if own_size => None,
@@ -943,13 +943,17 @@ fn use_symbols(
     if let Some(k) = k {
         scale_symbol_art(&mut symbols, k);
     }
+    let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks));
+    // The plates of separated images follow their inks as the paints do.
+    let plates: Vec<_> = if renamed.is_empty() { vec![] } else { images.keys().map(|key| (key.clone(), renamed.clone())).collect() };
+    let shown = ai::plates::rename(&mut images, plates);
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
-    let renamed = merge_file_inks(doc, swatches, !own_palette, Some(style_inks));
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
     for (mut symbol, registration) in symbols.into_iter().zip(registrations) {
         let mut art = reid_page_art(doc, &symbol.art);
+        ai::plates::show(&mut art, &shown);
         if !renamed.is_empty() {
             vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
         }
@@ -960,6 +964,7 @@ fn use_symbols(
     for mut pattern in patterns {
         for n in &mut pattern.art {
             let mut art = reid_page_art(doc, n);
+            ai::plates::show(&mut art, &shown);
             if !renamed.is_empty() {
                 vectorcraft_doc::swatches::map_node_solid_paints(&mut art, &mut follow);
             }

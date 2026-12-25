@@ -10769,7 +10769,7 @@ fn a_placed_pdfs_spot_ink_takes_the_swatch_of_its_color() {
 }
 
 /// A PDF whose art is one image in two inks, black and the spot ink Harbor (magenta and yellow).
-fn separated_image_pdf() -> Vec<u8> {
+pub(crate) fn separated_image_pdf() -> Vec<u8> {
     use vectorcraft_testkit::pdf::first_extra;
 
     // The first component is black, and the second the spot ink.
@@ -10788,6 +10788,33 @@ fn a_placed_pdfs_separated_image_brings_the_swatch_of_its_ink() {
     let r = read(stream(&layer(&placed_pdf(&separated_image_pdf(), 0.0, 50.0))).as_bytes()).unwrap();
     assert_eq!(r.doc.images.values().filter(|image| image.is_separated()).count(), 1, "{:?}", r.warnings);
     assert_eq!(spot_names(&r.doc), ["Harbor"]);
+}
+
+/// A separated image in a placed PDF names its plate after the swatch of its ink, which has a number
+/// when another placed PDF's ink of that name has another color: on a layer, and in a symbol read
+/// for a file that opens from its page.
+#[test]
+fn a_placed_pdfs_separated_image_names_its_plate_after_its_swatch() {
+    let square = patterned_pdf(&[], &harbor("0 1 0 0"), "/CS0 cs 1 scn 1 2 4 6 re f");
+    let both = |x: f64, y: f64| placed_pdf(&square, x, y) + &placed_pdf(&separated_image_pdf(), x, y);
+    let plates = |image: &vectorcraft_doc::ImageBlob| image.spot_plates().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+
+    let r = read_ok(&layer(&both(0.0, 50.0)));
+    assert_eq!(spot_names(&r.doc), ["Harbor", "Harbor 2"]);
+    let mut shown = vec![];
+    r.doc.visit_images(|_, image| shown.push(plates(&r.doc.images[&image.key])));
+    assert_eq!(shown, [["Harbor 2"]]);
+
+    let data = stream(&with_placed_symbol(&both(-8104.0, 8257.0), ""));
+    let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default()).expect("the symbol");
+    assert_eq!(read.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Harbor", "Harbor 2"]);
+    let mut shown = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&read.symbols[0].0.art, &mut |n| {
+        if let NodeKind::Image(image) = &n.kind {
+            shown.push(plates(&read.images[&image.key]));
+        }
+    });
+    assert_eq!(shown, [["Harbor 2"]]);
 }
 
 /// The objects in the tiles of a placed PDF's patterns count toward the objects an import reads,
