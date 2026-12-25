@@ -285,7 +285,9 @@ impl Renderer {
         // The bands charged already are free while the image is drawn, and charged again under the same number.
         let freed = charged.and_then(|c| c.band_draw).map(|draw| self.take_shared_draw(draw));
         let record = self.start_band_record();
+        let moved = self.stats.moved;
         let out = draw(self);
+        kept.moved(coverage_opacity).set(self.stats.moved > moved);
         let drawn = self.end_band_record(record);
         let work = self.end_work(start, outer);
         if !kept.shared || kept.image(coverage_opacity).borrow().is_some() {
@@ -313,8 +315,10 @@ impl Renderer {
 
     /// Charge a reuse of the image `kept` holds. Its symbols are charged when the draw that made it
     /// was taken back ([`Self::undo_raster_work`]). Its band pixels are charged once in each pass and
-    /// recorded in every draw that holds the image.
+    /// recorded in every draw that holds the image. A draw of an image made from moved rasters counts
+    /// as moved.
     pub(super) fn charge_kept_image(&mut self, kept: &Kept, coverage_opacity: bool) {
+        self.stats.moved += usize::from(kept.moved(coverage_opacity).get());
         let KeptBands { mut pixels, draw: band_draw } = kept.bands(coverage_opacity).borrow().clone();
         let charge = kept.charge(coverage_opacity);
         if let Some(charged) = charge.get() {

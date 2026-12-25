@@ -756,6 +756,120 @@ fn a_pattern_stroke_is_written_as_its_filled_outline() {
     assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
 }
 
+/// The 9-slice guides of a symbol in a pattern's tile cut its instance at the size it has in the
+/// pattern, whatever the scale the pattern is painted at: the corner scales with the pattern.
+#[test]
+fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
+        let d = doc_with(|d| {
+            let mut square = |side: f64, color: Color| {
+                Arc::new(path(d, shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Paint::solid(color), Paint::None, 0.0))
+            };
+            let squares = vec![square(100.0, blue), square(10.0, red)];
+            let art = Node::group(d.alloc_id(), squares);
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+            d.set_symbol_nine_slice("Panel", Some(Default::default()));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale(in_tile) });
+            let mut def = vectorcraft_doc::PatternDef::new("panels", vec![Arc::new(instance)]);
+            def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
+            d.patterns.push(def);
+            let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
+            // Only the first tile reaches the shape.
+            vec![path(d, shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let read = import_with(&out.bytes, false).unwrap().document;
+        let mut widths = vec![];
+        read.walk(|n| {
+            let painted = n.appearance.fill().is_some_and(|f| f.paint == Paint::solid(red));
+            widths.extend(n.path_data().filter(|_| painted).and_then(|p| p.bounds()).map(|b| b.width()));
+        });
+        assert!(widths.len() == 1 && (widths[0] - corner).abs() < 0.01, "{in_tile} in the tile, painted at {scale}: {widths:?}");
+    }
+}
+
+/// A pattern fill or stroke that needs more tiles than a fill places is written in its art's color,
+/// with a warning, instead of as nothing; one the limit allows keeps its tiles without a warning.
+#[test]
+fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
+    let page = |scale: f64, stroked: bool| {
+        let d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(scale) };
+            let (fill, stroke) = if stroked { (Paint::None, tiled) } else { (tiled, Paint::None) };
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), fill, stroke, 4.0)]
+        });
+        let out = crate::scene::Scene::new(&d, &opts(&d)).run();
+        (out.body, out.warnings)
+    };
+    for stroked in [false, true] {
+        let (body, warnings) = page(1e-3, stroked);
+        assert!(body.contains("0 0 1 rg") && body.contains("rectfill"), "{stroked}: {body}");
+        assert!(warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{stroked}: {warnings:?}");
+        let (body, warnings) = page(1.0, stroked);
+        assert!(body.contains("0 0 1 rg") && !body.contains("rectfill"), "{stroked}: {body}");
+        assert!(!warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{stroked}: {warnings:?}");
+    }
+}
+
+/// Where a pattern that needs too many tiles has no color to stand in for it, the page is filled
+/// gray and a plate, whose gray is ink, is left blank. Overprinting white puts nothing on a plate,
+/// and art that paints nothing leaves both blank.
+#[test]
+fn a_pattern_of_too_many_tiles_inks_a_plate_only_with_its_own_color() {
+    let run = |art: Node, overprint: bool, plate: bool| {
+        let mut d = doc_with(|_| vec![]);
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(art)]) };
+        d.patterns.push(def);
+        let mut n = red_rect(&mut d);
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        fill.overprint = overprint;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let out = crate::scene::Scene::new(&d, &opts(&d)).on_plate(plate).run();
+        (out.body.contains("rectfill"), out.warnings.iter().any(|w| w.contains("more tiles")))
+    };
+    let square = |paint: Paint| {
+        let r = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(vectorcraft_doc::NodeId(900), r, Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let symbol = || Node::new(vectorcraft_doc::NodeId(900), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    assert_eq!(run(symbol(), false, false), (true, true));
+    assert_eq!(run(symbol(), false, true), (false, true));
+    let ink = || square(Paint::solid(Color::gray(0.25)));
+    assert_eq!(run(ink(), true, true), (true, true));
+    let white = || square(Paint::solid(Color::WHITE));
+    assert_eq!(run(white(), true, true), (false, true));
+    assert_eq!(run(white(), false, true), (true, true), "white that knocks out is drawn");
+    for plate in [false, true] {
+        assert_eq!(run(square(Paint::None), false, plate), (false, false));
+    }
+}
+
+/// The color that stands in for a pattern overprints when the art it comes from does, though the
+/// pattern fill itself does not.
+#[test]
+fn the_color_of_a_pattern_of_too_many_tiles_overprints_as_its_art_does() {
+    for overprint in [false, true] {
+        let mut d = doc_with(|_| vec![]);
+        let mut dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        dot.appearance.fill_mut().unwrap().overprint = overprint;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(dot)]));
+        let mut n = red_rect(&mut d);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let body = crate::scene::Scene::new(&d, &opts(&d)).run().body;
+        let (on, filled) = (line_at(&body, |l| l == "true op"), line_at(&body, |l| l.ends_with("rectfill")));
+        assert!(filled.is_some(), "{body}");
+        assert_eq!(on.is_some_and(|on| on < filled.unwrap()), overprint, "{body}");
+    }
+}
+
 #[test]
 fn transparency_is_written_opaque_with_a_warning() {
     let d = doc_with(|d| {
@@ -1802,8 +1916,30 @@ fn image_doc(img: &image::RgbaImage, scale: f64) -> Document {
     d
 }
 
+/// An image tagged with an RGB profile is written in the colors it shows, which carry no profile:
+/// the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is sRGB 128. EPS and older `.ai`
+/// files alike.
+#[test]
+fn tagged_images_are_written_in_srgb() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let img = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![109; 3]).unwrap().with_icc(Some(icc));
+    let encode = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &encode).unwrap();
+    let mut d = image_doc(&image::RgbaImage::new(1, 1), 40.0);
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let eps = ps::inflate(&image_data(&page), 1 << 20).unwrap();
+    let ai = String::from_utf8(export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes).unwrap();
+    let hex = ai.split_once("XI\n%").and_then(|(_, rest)| rest.lines().next()).unwrap();
+    let ai: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    for (what, px) in [("EPS", eps), (".ai", ai)] {
+        assert_eq!(px.len(), 3, "{what}: {px:?}");
+        assert!(px[0].abs_diff(128) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(128) <= 1, "{what}: {px:?}");
+    }
+}
+
 /// The image data after the first image procedure, ASCII85-decoded.
-fn image_data(page: &str) -> Vec<u8> {
+pub(crate) fn image_data(page: &str) -> Vec<u8> {
     let at = page.find("} exec\n").unwrap() + 7;
     let end = page[at..].find("~>").unwrap() + at + 2;
     ps::ascii85_decode(&page[at..end]).unwrap()
@@ -3597,6 +3733,182 @@ fn ruby_is_written_with_its_type() {
     assert_eq!(moves(true), moves(false) + reading, "the reading's contours are written");
 }
 
+/// The middle of each underline and strikethrough bar of `t`, in the document.
+pub(crate) fn bar_middles(t: &vectorcraft_doc::TextObject) -> Vec<Point> {
+    use kurbo::Shape;
+    let db = vectorcraft_text::FontDb::global();
+    vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t).iter().map(|(_, bar)| t.xf * bar.bounding_box().center()).collect()
+}
+
+/// Underline and strikethrough bars are written in the paint the canvas draws them in: the
+/// characters' fill, the characters' stroke, and the type object's own fill and stroke.
+#[test]
+fn underline_and_strikethrough_are_written_with_their_type() {
+    use vectorcraft_doc::{CharStyle, FillLayer, StrokeLayer, TextObject};
+    let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let plain = CharStyle { size: 40.0, fill: Paint::None, ..CharStyle::default() };
+    let cases = [
+        ("characters' fill", CharStyle { fill: red(), ..plain.clone() }, vec![]),
+        ("characters' stroke", CharStyle { stroke: red(), stroke_width: 4.0, ..plain.clone() }, vec![]),
+        ("object's fill", plain.clone(), vec![AppearanceItem::Fill(FillLayer::new(red()))]),
+        ("object's stroke", plain, vec![AppearanceItem::Stroke(StrokeLayer::new(red(), 4.0))]),
+    ];
+    for (case, style, items) in cases {
+        // Wide spaces: the middle of a bar is clear of the letters.
+        let mut t = TextObject::point(Point::new(20.0, 100.0), "I        I", CharStyle { underline: true, strikethrough: true, ..style });
+        t.xf *= Affine::rotate(0.2);
+        let middles = bar_middles(&t);
+        assert_eq!(middles.len(), 2, "an underline and a strikethrough");
+        let red_at = |t: &TextObject, exported: bool| -> Vec<bool> {
+            let mut d = doc_with(|d| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+                n.appearance.items.clone_from(&items);
+                vec![n]
+            });
+            if exported {
+                d = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+            }
+            let img = vectorcraft_testkit::raster::render_region(&d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+            let is_red =
+                |p: &Point| vectorcraft_testkit::raster::channel_diff(img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32), [255, 0, 0, 255]) < 24;
+            middles.iter().map(is_red).collect()
+        };
+        assert_eq!(red_at(&t, false), [true, true], "{case}: the canvas");
+        assert_eq!(red_at(&t, true), [true, true], "{case}: the EPS");
+        t.runs[0].style.underline = false;
+        let canvas = red_at(&t, false);
+        assert_eq!(canvas.iter().filter(|&&on| on).count(), 1, "{case}: the canvas, struck through alone");
+        assert_eq!(red_at(&t, true), canvas, "{case}: the EPS, struck through alone");
+    }
+}
+
+/// Where a strikethrough crosses a letter, a stroke outside the type leaves the fill clear, as on
+/// the canvas: a stroke of the characters and one of the type object itself.
+#[test]
+fn an_outside_stroke_stays_off_where_a_strikethrough_crosses_a_letter() {
+    use vectorcraft_doc::{CharStyle, StrokeAlign, StrokeLayer, TextObject};
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let fill = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), strikethrough: true, ..CharStyle::default() };
+    let characters = CharStyle { stroke: blue.clone(), stroke_width: 6.0, stroke_align: StrokeAlign::Outside, ..fill.clone() };
+    let object = StrokeLayer { align: StrokeAlign::Outside, ..StrokeLayer::new(blue, 6.0) };
+    for (case, style, items) in [("characters", characters, vec![]), ("object", fill, vec![AppearanceItem::Stroke(object)])] {
+        // The middle of the bar is in the stem of the letter.
+        let t = TextObject::point(Point::new(60.0, 150.0), "I", style);
+        let middles = bar_middles(&t);
+        assert_eq!(middles.len(), 1, "a strikethrough");
+        let d = doc_with(|d| {
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            n.appearance.items = items;
+            vec![n]
+        });
+        let back = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+        for (name, d) in [("canvas", &d), ("EPS", &back)] {
+            let img = vectorcraft_testkit::raster::render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+            assert!(img.count(|p| p == [0, 0, 255, 255]) > 1000, "{case}, {name}: the stroke shows");
+            let got = img.pixel((middles[0].x * 4.0) as u32, (middles[0].y * 4.0) as u32);
+            assert!(vectorcraft_testkit::raster::channel_diff(got, [255, 0, 0, 255]) < 24, "{case}, {name}: the crossing is filled: {got:?}");
+        }
+    }
+}
+
+/// An underline reaches under trailing spaces, past the type's bounds: a stroke outside the type
+/// leaves its fill clear there too.
+#[test]
+fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+    let style = CharStyle {
+        size: 60.0,
+        fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+        stroke: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+        stroke_width: 6.0,
+        stroke_align: StrokeAlign::Outside,
+        underline: true,
+        ..CharStyle::default()
+    };
+    let t = TextObject::point(Point::new(20.0, 100.0), "I        ", style);
+    let db = vectorcraft_text::FontDb::global();
+    let lay = vectorcraft_text::layout(db, &t);
+    let bars = vectorcraft_text::decorations(&lay, db, &t);
+    assert_eq!(bars.len(), 1, "an underline");
+    let bar = t.xf.transform_rect_bbox(bars[0].1.bounding_box());
+    assert!(t.xf.transform_rect_bbox(lay.bounds).x1 + 20.0 < bar.x1, "the underline passes the type's bounds: {bar:?}, {:?}", lay.bounds);
+    let d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]);
+    let back = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+    let (inside, below) = (Point::new(bar.x1 - 10.0, bar.center().y), Point::new(bar.x1 - 10.0, bar.y1 + 3.0));
+    for (name, d) in [("canvas", &d), ("EPS", &back)] {
+        let img = vectorcraft_testkit::raster::render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+        for (p, want) in [(inside, [255, 0, 0, 255]), (below, [0, 0, 255, 255])] {
+            let got = img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            assert!(vectorcraft_testkit::raster::channel_diff(got, want) < 24, "{name} at {p:?}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+/// The clip outside a shape leaves out all the shape covers, where its parts cross too, however
+/// small it is: the bars here are thinner than what uniting them at their own size would keep.
+#[test]
+fn the_clip_outside_crossing_bars_leaves_out_the_crossing() {
+    use kurbo::Shape;
+    for size in [0.1, 1.0, 100.0] {
+        let bar = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0 * size, y0 * size, x1 * size, y1 * size);
+        let mut cross = bar(0.0, 0.48, 1.0, 0.52).to_path(0.1);
+        cross.extend(bar(0.48, 0.0, 0.52, 1.0).to_path(0.1));
+        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0));
+        assert!(exact, "size {size}: the bars are united");
+        // By the even-odd rule.
+        let open = |x: f64, y: f64| clip.winding(Point::new(x * size, y * size)) % 2 != 0;
+        assert!(!open(0.5, 0.5), "size {size}: the crossing");
+        assert!(!open(0.2, 0.5) && !open(0.5, 0.2), "size {size}: the bars");
+        assert!(open(0.2, 0.2) && open(-0.5, 0.5), "size {size}: beside them");
+    }
+}
+
+/// The clip outside a shape drawn over itself in one contour leaves out what is covered twice: the
+/// middle of a five-pointed star, and of an outline that goes around twice.
+#[test]
+fn the_clip_outside_a_contour_that_crosses_itself_leaves_out_its_middle() {
+    use crate::scene::{crosses_itself, outside_clip};
+    use kurbo::Shape;
+    let closed = |points: Vec<Point>| craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)).to_bezpath();
+    let around = |radius: f64, turns: f64| Point::new(50.0, 50.0) + radius * kurbo::Vec2::from_angle(turns * std::f64::consts::TAU);
+    let star = closed((0..5).map(|i| around(40.0, f64::from(i) * 0.4)).collect());
+    // The second time around is nearer the middle.
+    let twice = closed((0..12).map(|i| around(if i < 6 { 40.0 } else { 30.0 }, f64::from(i) / 6.0)).collect());
+    for (name, shape) in [("star", &star), ("twice around", &twice)] {
+        let (clip, exact) = outside_clip(shape, craft_geom::FillRule::NonZero, Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert!(exact, "{name}: united");
+        assert_eq!(clip.winding(Point::new(50.0, 50.0)) % 2, 0, "{name}: its middle is covered");
+        assert_ne!(clip.winding(Point::new(5.0, 5.0)) % 2, 0, "{name}: beside it");
+    }
+    // Shapes that don't cross themselves are written as they are.
+    let bent = closed([(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (10.0, 10.0), (10.0, 40.0), (0.0, 40.0)].map(Point::from).to_vec());
+    for shape in [kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), bent] {
+        assert!(!crosses_itself(&shape, usize::MAX));
+    }
+    assert!(crosses_itself(&kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), 0), "more pairs than allowed");
+}
+
+/// Only contours that run in the same direction and cover the same place overlap, and a shape with
+/// more pairs to compare than allowed is taken to overlap.
+#[test]
+fn overlapping_contours_are_found_within_a_number_of_pairs() {
+    use crate::scene::contours_overlap;
+    let of = |rects: &[(Rect, bool)]| {
+        rects.iter().fold(kurbo::BezPath::new(), |mut all, (r, reversed)| {
+            let p = kurbo::Shape::to_path(r, 0.1);
+            all.extend(if *reversed { p.reverse_subpaths() } else { p });
+            all
+        })
+    };
+    let strip = |y: f64| Rect::new(0.0, y, 100.0, y + 5.0);
+    let apart = of(&[(strip(0.0), false), (strip(10.0), false), (strip(20.0), false)]);
+    assert!(!contours_overlap(&apart, 3), "three pairs, none overlapping");
+    assert!(contours_overlap(&apart, 2), "more pairs than allowed");
+    assert!(contours_overlap(&of(&[(strip(0.0), false), (strip(3.0), false)]), 3));
+    assert!(!contours_overlap(&of(&[(strip(0.0), false), (Rect::new(10.0, 1.0, 20.0, 4.0), true)]), 3), "a hole");
+}
+
 /// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and
 /// as outlines in a legacy `.ai` file.
 #[test]
@@ -4034,8 +4346,7 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
 
 /// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
 /// the canvas: its fitted dashes and its pattern stroke are outlined at the size they are shown at.
-/// A pattern whose art has strokes is stretched evenly here: the reader gives a stroke drawn under an
-/// uneven scale one weight.
+/// A pattern's art shows the same with strokes and without.
 #[test]
 fn tiny_stretched_type_keeps_its_outlined_strokes() {
     use vectorcraft_doc::{CharStyle, PatternDef, TextObject};
@@ -4052,16 +4363,17 @@ fn tiny_stretched_type_keeps_its_outlined_strokes() {
             text.xf *= Affine::scale_non_uniform(w / size, h / size);
             vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
         });
-        // A filled square whose stroke is as heavy for its size however large the tiles are.
+        // A filled square of 3, with its stroke when it has one, which is as heavy for its size however
+        // large the tiles are.
         let black = Paint::solid(Color::BLACK);
-        let line = if stroked == Some(true) { black.clone() } else { Paint::None };
-        let dot = path(&mut d, shapes::rectangle(Rect::new(0.5, 0.5, 2.5, 2.5)), black, line, 1.0);
+        let (inset, line) = if stroked == Some(true) { (0.5, black.clone()) } else { (0.0, Paint::None) };
+        let dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0).inset(-inset)), black, line, 1.0);
         let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
         dots.tile = Rect::new(0.0, 0.0, 6.0, 6.0);
         d.patterns.push(dots);
         d
     };
-    for (at, stroked) in [((84.0, 42.0), None), ((84.0, 42.0), Some(false)), ((84.0, 84.0), Some(true))] {
+    for (at, stroked) in [((84.0, 42.0), None), ((84.0, 42.0), Some(false)), ((84.0, 84.0), Some(true)), ((84.0, 42.0), Some(true))] {
         let tiny = shown(0.014, at, stroked);
         let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
         let canvas = vectorcraft_testkit::raster::render_artboard(&shown(14.0, at, stroked));

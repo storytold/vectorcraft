@@ -1,9 +1,11 @@
-//! The Anchor Inspector panel's Corners section: the Corner Tool's radius and kind, how many corners
-//! the selection holds, Apply (`addon.pathtools.cornerSet`) and Set Corners… (its dialog, which
-//! can also take every other anchor, or only the corners in an angle range). Canceling a Radius edit
-//! or Corner choice restores its opening tool value; a retired edit supplies no replacement.
+//! The Anchor Inspector panel's Corners section: the Corner Tool's radius and kind, Use Last Corner
+//! Radius, how many corners the selection holds, Apply (`addon.pathtools.cornerSet`) and Set Corners…
+//! (its dialog, which can also take every other anchor, or only the corners in an angle range).
+//! Canceling a Radius edit or Corner choice restores its opening tool value; a retired edit supplies
+//! no replacement.
 
 use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing, clicked};
 use craft::ui::display::Text;
 use craft::ui::pickers::Select;
@@ -11,7 +13,7 @@ use craft_geom::shapes::CornerKind;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::LiveCorners;
-use vectorcraft_tools::addons::corner_tool::{ID, MAX_RADIUS, RADIUS};
+use vectorcraft_tools::addons::corner_tool::{ID, MAX_RADIUS, RADIUS, USE_LAST_RADIUS};
 
 use super::{row, run, typed};
 use crate::addons::options_focus;
@@ -43,6 +45,7 @@ pub(super) fn section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let options = app.session.tool_options_of(ID);
     let radius = options["radius"].as_f64().unwrap_or(RADIUS);
     let kind = serde_json::from_value::<CornerKind>(options["kind"].clone()).unwrap_or_default();
+    let use_last = options[USE_LAST_RADIUS].as_bool().unwrap_or(false);
     let count = selected_corners(app);
     let lengths = general_lengths(app);
     let entries: Vec<Entry<CornerKind>> = CornerKind::ALL
@@ -71,10 +74,19 @@ pub(super) fn section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(k) = row(ui, "Corner", "corner-tool-kind", kind_field) {
         set = Some(json!({ "kind": k }));
     }
+    let toggled = Checkbox::new(Bind::given(use_last))
+        .label(tl!("Use Last Corner Radius"))
+        .tooltip(tl!("The next click cuts with the corner radius or kind you last set in a panel or bar, or the radius you last dragged"))
+        .show(ui)
+        .value()
+        .copied();
     let apply = clicked(&Button::new(tl!("Apply to Selected Anchors")).sizing(Sizing::FillWidth).enabled(count > 0).show(ui));
     let dialog = clicked(&Button::new(tl!("Set Corners…")).sizing(Sizing::FillWidth).enabled(count > 0).show(ui));
     if let Some(values) = set {
         run(app, "tool.setOption", json!({ "tool": ID, "values": values }));
+    }
+    if let Some(on) = toggled {
+        run(app, "tool.setOption", json!({ "tool": ID, "key": USE_LAST_RADIUS, "value": on }));
     }
     if apply {
         run(app, "addon.pathtools.cornerSet", json!({ "radius": radius, "kind": kind }));
@@ -123,6 +135,26 @@ mod tests {
         assert_eq!(st.doc, doc);
         assert_eq!(st.revision, revision);
         assert_eq!(st.history.undo.len(), undo, "tool settings do not edit the drawing");
+    }
+
+    /// Off to start with, the check box turns the tool's option on and off by pointer and by
+    /// keyboard, and leaves the radius, the kind and the drawing alone.
+    #[test]
+    fn the_last_radius_check_box_sets_only_the_tools_option() {
+        const LABEL: &str = "Use Last Corner Radius";
+        let mut panel = Panel::new(app(), section);
+        let before = panel.app().session.tool_options_of(ID);
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+        assert_eq!(before[USE_LAST_RADIUS], json!(false));
+        panel.click_role(LABEL, Role::CHECK_BOX);
+        let mut on = before.clone();
+        on[USE_LAST_RADIUS] = json!(true);
+        assert_eq!(panel.app().session.tool_options_of(ID), on);
+        assert_eq!(panel.app().session.prefs.tool_settings[ID][USE_LAST_RADIUS], json!(true), "saved with the tool's options");
+        panel.focus(LABEL);
+        panel.key(Key::Space, Modifiers::NONE);
+        assert_eq!(panel.app().session.tool_options_of(ID), before);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
     }
 
     #[test]
