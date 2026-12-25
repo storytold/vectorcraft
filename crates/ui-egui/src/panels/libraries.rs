@@ -1,12 +1,13 @@
 //! Libraries panel (Window › Libraries, #745): the current library's colors, color themes,
-//! gradients, patterns, character and paragraph styles and graphics, from the engine's `library.*`
-//! commands. Art dragged off the canvas and swatches dragged in are added where they are dropped;
-//! Add Content adds the selection's graphic, colors, pattern, gradient or text styles, and the
-//! Swatches panel adds a color group as a color theme. A click on a color, gradient or pattern
-//! paints the selection through the active Fill/Stroke proxy, a style click applies it to the
-//! selected type, a double click on a color theme adds it to the document's swatches, and a graphic
-//! is dragged onto the canvas (or double-clicked) to place a copy. Libraries are kept on this
-//! machine.
+//! gradients, patterns, character and paragraph styles, text and graphics, from the engine's
+//! `library.*` commands. Art dragged off the canvas and swatches dragged in are added where they are
+//! dropped (one type object as text, or with Ctrl or Command held as a graphic); Add Content adds
+//! the selection's graphic, text, colors, pattern, gradient or text styles, and the Swatches panel
+//! adds a color group as a color theme. A click on a color, gradient or pattern paints the selection
+//! through the active Fill/Stroke proxy, a style click applies it to the selected type, a double
+//! click on a color theme adds it to the document's swatches, and a graphic or a text item is dragged
+//! onto the canvas (or double-clicked) to place a copy. A text item's menu also places it without its
+//! styles, or inline in the type being edited. Libraries are kept on this machine.
 //!
 //! The search field filters the items by name; items move into user-named groups, shown as
 //! sections after the ungrouped items that drag to reorder; and the panel menu exports the library
@@ -49,6 +50,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::resample::{Resample, fitted};
 use vectorcraft_doc::swatches::color_channels;
+use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::cmd::library::{ItemKind, LIBRARY_EXT, LIBRARY_EXTS, Libraries, Library, LibraryColor, LibraryGroup};
 
 use crate::VectorcraftApp;
@@ -64,12 +66,21 @@ const IMPORT: &str = "ui.libraries.import";
 const EXPORT: &str = "ui.libraries.export";
 
 /// The kinds of item in the order their collections show, each under its heading.
-const KINDS: [ItemKind; 7] =
-    [ItemKind::Color, ItemKind::ColorTheme, ItemKind::Gradient, ItemKind::Pattern, ItemKind::CharStyle, ItemKind::ParaStyle, ItemKind::Graphic];
+const KINDS: [ItemKind; 8] = [
+    ItemKind::Color,
+    ItemKind::ColorTheme,
+    ItemKind::Gradient,
+    ItemKind::Pattern,
+    ItemKind::CharStyle,
+    ItemKind::ParaStyle,
+    ItemKind::Text,
+    ItemKind::Graphic,
+];
 
 /// What Add Content's menu adds: its rows and their `library.add` kinds.
-const ADDS: [(&str, &str); 9] = [
+const ADDS: [(&str, &str); 10] = [
     ("Graphic", "graphic"),
+    ("Text", "text"),
     ("Fill Color", "fillColor"),
     ("Stroke Color", "strokeColor"),
     ("Fill Pattern", "fillPattern"),
@@ -221,10 +232,10 @@ fn as_pressed<E>(picking: Option<Mods>, held: Mods, events: Vec<CollectionEvent<
     events.into_iter().filter_map(as_pressed).collect()
 }
 
-/// Whether a double click uses an item of `kind`: a graphic is placed and a color theme added to the
-/// swatches by one. Every other item is used by a click.
+/// Whether a double click uses an item of `kind`: a graphic or a text item is placed and a color theme
+/// added to the swatches by one. Every other item is used by a click.
 fn used_by_double_click(kind: ItemKind) -> bool {
-    matches!(kind, ItemKind::Graphic | ItemKind::ColorTheme)
+    matches!(kind, ItemKind::Graphic | ItemKind::Text | ItemKind::ColorTheme)
 }
 
 /// `events` of the rows of `kind` (`keys`, in order) with a click on a row's picture as that click
@@ -338,6 +349,8 @@ struct Membership {
     /// The selected items, in the order the panel shows them.
     selected: Vec<ItemKey>,
     active_document: Option<(u64, u64)>,
+    /// The type object a drag of it alone adds as text.
+    text_object: Option<NodeId>,
     /// The group of each grouped item, by its index in the library's groups.
     index: HashMap<ItemKind, HashMap<String, usize>>,
     /// The groups' names, in the library's order.
@@ -345,13 +358,13 @@ struct Membership {
 }
 
 impl Membership {
-    fn of(library: &str, lib: &Library, active_document: Option<(u64, u64)>) -> Self {
+    fn of(library: &str, lib: &Library, active_document: Option<(u64, u64)>, text_object: Option<NodeId>) -> Self {
         let mut index: HashMap<ItemKind, HashMap<String, usize>> = HashMap::new();
         for ((kind, item), group) in lib.group_index() {
             index.entry(kind).or_default().insert(item.to_owned(), group);
         }
         let names = lib.groups.iter().map(|g| g.name.clone()).collect();
-        Membership { library: library.to_string(), selected: vec![], active_document, index, names }
+        Membership { library: library.to_string(), selected: vec![], active_document, text_object, index, names }
     }
 
     /// The items a drag of `item` moves, as its collection drags them: the selected ones of its kind
@@ -377,8 +390,10 @@ impl Membership {
             PanelDrag::LibraryItem { library: l, kind, item } if l == library => Some(self.dragged(*kind, item)),
             PanelDrag::Art { .. } => {
                 let (uid, reverts) = self.active_document?;
-                let ids: Vec<u64> = drag.artwork_for(uid, reverts)?.iter().map(|id| id.0).collect();
-                Some(Grab::New(ItemKind::Graphic, json!({ "kind": "graphic", "ids": ids })))
+                let art = drag.artwork_for(uid, reverts)?;
+                let kind = if matches!((art, self.text_object), ([id], Some(text)) if *id == text) { ItemKind::Text } else { ItemKind::Graphic };
+                let ids: Vec<u64> = art.iter().map(|id| id.0).collect();
+                Some(Grab::New(kind, json!({ "kind": kind_param(kind), "ids": ids })))
             }
             PanelDrag::Paint { .. } => swatch_add(drag, library).map(|(kind, add)| Grab::New(kind, add)),
             _ => None,
@@ -470,11 +485,24 @@ pub(super) fn own_value(color: &Color) -> String {
     model_value(color).unwrap_or_else(|| color.to_hex())
 }
 
-/// The colors of a theme in words, in order: each by the first 256 characters of its swatch's name, or
-/// its values without one.
+/// The colors of a theme in words, in order: each by its swatch's name ([`shortened`]), or its values
+/// without one.
 fn theme_value(colors: &[LibraryColor]) -> String {
-    let word = |c: &LibraryColor| if c.name.trim().is_empty() { own_value(&c.color.tinted(c.tint)) } else { c.name.chars().take(256).collect() };
+    let word = |c: &LibraryColor| if c.name.trim().is_empty() { own_value(&c.color.tinted(c.tint)) } else { shortened(&c.name) };
     colors.iter().map(word).collect::<Vec<_>>().join(", ")
+}
+
+/// `name`, or its beginning and its end with "…" between them when it has more than 256 characters, so
+/// that long names with different ends differ.
+fn shortened(name: &str) -> String {
+    const START: usize = 128;
+    const END: usize = 127;
+    if name.chars().nth(START + END + 1).is_none() {
+        return name.to_string();
+    }
+    let start = name.chars().take(START);
+    let end = name.char_indices().nth_back(END - 1).map_or("", |(at, _)| &name[at..]);
+    start.chain(['…']).chain(end.chars()).collect()
 }
 
 impl Look<'_> {
@@ -516,26 +544,28 @@ struct View<'a> {
     /// The items show in lists (else colours, gradients, patterns and graphics as icons).
     list: bool,
     fill_active: bool,
-    /// Whether a document is open, and whether type is selected there for a style to apply to.
-    has_doc: bool,
-    can_apply: bool,
+    allows: Allows,
     /// The selected items, all of them showing.
     selection: Selection<ItemKey>,
     /// The other libraries, as (id, name): where items can be copied or moved to.
     others: Vec<(&'a str, &'a str)>,
 }
 
+/// What the document and its selection allow.
+struct Allows {
+    /// The open document: its uid and how often it was reverted.
+    document: Option<(u64, u64)>,
+    /// Whether type is selected for a character style to apply to.
+    apply: bool,
+    /// Whether the Type tool is editing type for text to be placed in.
+    inline: bool,
+    /// The type object a drag of it alone adds as text.
+    text_object: Option<NodeId>,
+}
+
 impl<'a> View<'a> {
-    fn new(
-        library: &'a str,
-        lib: &'a Library,
-        query: &str,
-        list: bool,
-        fill_active: bool,
-        active_document: Option<(u64, u64)>,
-        can_apply: bool,
-    ) -> Self {
-        let membership = Membership::of(library, lib, active_document);
+    fn new(library: &'a str, lib: &'a Library, query: &str, list: bool, fill_active: bool, allows: Allows) -> Self {
+        let membership = Membership::of(library, lib, allows.document, allows.text_object);
         let query = query.trim().to_lowercase();
         let searching = !query.is_empty();
         let mut items: HashMap<(Option<usize>, ItemKind), Vec<Shown<'a>>> = HashMap::new();
@@ -559,8 +589,7 @@ impl<'a> View<'a> {
             empty,
             list,
             fill_active,
-            has_doc: active_document.is_some(),
-            can_apply,
+            allows,
             selection: Selection::default(),
             others: vec![],
         }
@@ -786,7 +815,7 @@ impl<'a> View<'a> {
             out.response
         } else {
             let size = match kind {
-                ItemKind::Graphic => ThumbSize::Large,
+                ItemKind::Graphic | ItemKind::Text => ThumbSize::Large,
                 ItemKind::ColorTheme => ThumbSize::Medium,
                 _ => ThumbSize::Small,
             };
@@ -886,7 +915,8 @@ impl<'a> View<'a> {
     }
 
     /// The `library.use` params of item `key` of `kind`: a paint goes through the active
-    /// Fill/Stroke proxy, a style onto the selected type, a graphic to the view's centre.
+    /// Fill/Stroke proxy, a style onto the selected type, a graphic or a text item to the view's
+    /// center.
     fn use_params(&self, kind: ItemKind, key: &str) -> Value {
         match kind {
             ItemKind::Color | ItemKind::Gradient | ItemKind::Pattern => {
@@ -898,8 +928,8 @@ impl<'a> View<'a> {
     }
 
     /// What a drag of an item of `kind` carries for the targets outside its collection: a colour
-    /// is a paint (the Swatches panel and art take it), a graphic is placed where it is dropped on
-    /// the canvas, and every item moves within the panel.
+    /// is a paint (the Swatches panel and art take it), a graphic or a text item is placed where it
+    /// is dropped on the canvas, and every item moves within the panel.
     fn payload(&self, kind: ItemKind) -> impl Fn(&ListDrag<String>) -> Option<PanelDrag> + Send + Sync + use<> {
         let library = self.library.to_string();
         let colors: HashMap<String, vectorcraft_color::Color> =
@@ -933,6 +963,7 @@ impl<'a> View<'a> {
             ItemKind::Gradient => lib.gradients.iter().find(|g| g.name == key).map(|g| Look::Gradient(&g.gradient)),
             ItemKind::Pattern => lib.patterns.iter().find(|p| p.name == key).map(|p| png("pattern", &p.thumbnail)),
             ItemKind::Graphic => lib.graphics.iter().find(|g| g.id == key).map(|g| png("graphic", &g.thumbnail)),
+            ItemKind::Text => lib.texts.iter().find(|t| t.name == key).map(|t| png("text", &t.thumbnail)),
             ItemKind::CharStyle | ItemKind::ParaStyle | ItemKind::Unknown => None,
         }
     }
@@ -957,7 +988,7 @@ impl<'a> View<'a> {
                 row.tooltip(theme_value(colors)).thumb(ThumbSize::Small, move |cx, rect| Look::Theme(colors).paint(cx, rect))
             }
             (_, Some(look)) => {
-                let size = if kind == ItemKind::Graphic { ThumbSize::Medium } else { ThumbSize::Small };
+                let size = if matches!(kind, ItemKind::Graphic | ItemKind::Text) { ThumbSize::Medium } else { ThumbSize::Small };
                 row.thumb(size, move |cx, rect| look.paint(cx, rect))
             }
             (_, None) => row,
@@ -1032,7 +1063,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The context menu of `item` alone, hanging from its collection: Place for a graphic; Apply
+    /// The context menu of `item` alone, hanging from its collection: Place for a graphic; Place Copy,
+    /// Place Without Styles and Place Inline (while the Type tool edits type) for a text item; Apply
     /// Character Style (with type selected) and Add to Character Styles (the document's, not
     /// applied) for a character style; Add to Swatches for a color theme; Copy To and Move To; Move
     /// to Group (No Group, the library's groups, New Group…); Rename… for every kind but a color;
@@ -1045,17 +1077,30 @@ impl<'a> View<'a> {
             if kind == ItemKind::Graphic && MenuItem::new(tl!("Place")).show(ui).ran {
                 act = Some(Act::Run("library.use", this.clone()));
             }
+            if kind == ItemKind::Text {
+                let has_doc = self.allows.document.is_some();
+                for (label, place, enabled) in [
+                    (tl!("Place Copy"), "copy", has_doc),
+                    (tl!("Place Without Styles"), "withoutStyles", has_doc),
+                    (tl!("Place Inline"), "inline", self.allows.inline),
+                ] {
+                    if MenuItem::new(label).enabled(enabled).show(ui).ran {
+                        act = Some(Act::Run("library.use", json!({ "kind": "text", "item": key, "place": place })));
+                    }
+                }
+                Divider::horizontal().show(ui);
+            }
             if kind == ItemKind::CharStyle {
-                if MenuItem::new(tl!("Apply Character Style")).enabled(self.can_apply).show(ui).ran {
+                if MenuItem::new(tl!("Apply Character Style")).enabled(self.allows.apply).show(ui).ran {
                     act = Some(Act::Run("library.use", this.clone()));
                 }
-                if MenuItem::new(tl!("Add to Character Styles")).enabled(self.has_doc).show(ui).ran {
+                if MenuItem::new(tl!("Add to Character Styles")).enabled(self.allows.document.is_some()).show(ui).ran {
                     act = Some(Act::Run("library.addToCharacterStyles", json!({ "item": key })));
                 }
                 Divider::horizontal().show(ui);
             }
             if kind == ItemKind::ColorTheme {
-                if MenuItem::new(tl!("Add to Swatches")).enabled(self.has_doc).show(ui).ran {
+                if MenuItem::new(tl!("Add to Swatches")).enabled(self.allows.document.is_some()).show(ui).ran {
                     act = Some(Act::Run("library.addToSwatches", json!({ "item": key })));
                 }
                 Divider::horizontal().show(ui);
@@ -1125,6 +1170,7 @@ fn heading(kind: ItemKind) -> &'static str {
         ItemKind::Pattern => tl!("Patterns"),
         ItemKind::CharStyle => tl!("Character Styles"),
         ItemKind::ParaStyle => tl!("Paragraph Styles"),
+        ItemKind::Text => tl!("Text"),
         ItemKind::Graphic => tl!("Graphics"),
         ItemKind::Unknown => "",
     }
@@ -1146,17 +1192,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let acts = RefCell::new(Vec::new());
     let active_document = app.session.active().map(|st| (st.uid, st.reverts));
     let has_doc = active_document.is_some();
+    let inline = super::character::text_editing(app).is_some();
+    // Type dropped with Ctrl (Command on a Mac) held is added as a graphic.
+    let text_object = if craft::ui::runtime::drag::drop_modifiers(ui.ctx()).cmd { None } else { dragged_type(app, ui) };
     {
         // PLAN: assumed `UiState::{libraries_list_view: bool, library_search: String, library_groups_closed: HashSet<(String, String)>}` (ap.AS17, hub-w1).
         let (session, state) = (&app.session, &mut app.ui);
         let Some(lib) = session.libraries.get(&lib_id) else { return };
         PictureRevisions::refresh(ui.ctx(), session.libraries.changes());
         // Whether a character style's Apply Character Style is enabled (looked up only when the library has one).
-        let can_apply =
+        let apply =
             has_doc && !lib.char_styles.is_empty() && vectorcraft_engine::cmd::textstyles::target_style_attrs(session, &json!({}), false).is_some();
+        let allows = Allows { document: active_document, apply, inline, text_object };
         let (picked_in, selection) = std::mem::take(&mut state.library_picks);
         let selection = if picked_in == lib_id { selection } else { Selection::default() };
-        let mut view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, active_document, can_apply)
+        let mut view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, allows)
             .selecting(selection, &state.library_groups_closed);
         view.others = session.libraries.all().iter().filter(|(id, _)| *id != lib_id).map(|(id, l)| (id.as_str(), l.name.as_str())).collect();
         Panel::new(tl!("Libraries")).footer(|ui, _| footer(ui, has_doc, &acts)).show(ui, |ui, _| {
@@ -1168,6 +1218,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     for act in acts.into_inner() {
         apply(app, &lib_id, act);
+    }
+}
+
+/// The object that the running drag carries when it is one type object of the open document.
+fn dragged_type(app: &VectorcraftApp, ui: &Ui) -> Option<NodeId> {
+    let drag = craft::ui::runtime::drag::active::<PanelDrag>(ui.ctx())?;
+    let st = app.session.active()?;
+    match drag.artwork_for(st.uid, st.reverts)? {
+        [id] => st.doc.node(*id).filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id),
+        _ => None,
     }
 }
 
@@ -1215,7 +1275,7 @@ fn header(ui: &mut Ui, libraries: &Libraries, current: &str, list_view: &mut boo
     }
 }
 
-/// The footer: Add Content, whose menu adds the selection's graphic, colours, patterns, gradients
+/// The footer: Add Content, whose menu adds the selection's graphic, text, colors, patterns, gradients
 /// or text styles (with a document open), and New Group.
 fn footer(ui: &mut Ui, has_doc: bool, acts: &RefCell<Vec<Act>>) {
     let out = FooterBar::actions([
@@ -1249,7 +1309,7 @@ fn apply(app: &mut VectorcraftApp, library: &str, act: Act) {
                 p["library"] = json!(library);
             }
             if cmd == "library.use"
-                && p["kind"] == "graphic"
+                && (p["kind"] == "graphic" || p["kind"] == "text" && p["place"] != "inline")
                 && let Some(v) = app.view()
             {
                 // Placed at the centre of the view.
@@ -1286,6 +1346,7 @@ fn transfer(app: &mut VectorcraftApp, cmd: &str, p: Value, done: &str) {
 fn kind_param(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Graphic => "graphic",
+        ItemKind::Text => "text",
         ItemKind::CharStyle => "charStyle",
         ItemKind::ParaStyle => "paraStyle",
         ItemKind::ColorTheme => "colorTheme",
@@ -1313,7 +1374,7 @@ const MAX_THUMB_PX: u32 = 256;
 type GraphicThumb = (String, String, u32);
 
 /// The revision of each thumbnail shown since the libraries last changed, by the library and the
-/// item's kind and key. It covers the whole PNG, so that a pattern that takes the name of another
+/// item's kind and key. It covers the whole PNG, so that an item that takes the name of another
 /// shows its own picture, also when the two PNGs are as long and end alike; a PNG can be some
 /// megabytes, so it is read once and not in every frame.
 #[derive(Clone, Default)]

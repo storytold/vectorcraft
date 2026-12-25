@@ -149,6 +149,24 @@ fn assigned_object_opacity_keys_set_the_selection_and_undo() {
     assert!(node.get("opacityPct").is_none());
 }
 
+/// The digit keys belong to the raw develop dialog's ratings and labels. With the dialog closed they do nothing, while
+/// the key of one of the app's own commands that can't run still says why.
+#[test]
+fn the_raw_develop_rating_keys_do_nothing_while_its_dialog_is_closed() {
+    let mut app = new_app();
+    let ctx = ready(&mut app);
+    let mut status_after = |key, mods| {
+        app.ui.status.clear();
+        key_frame(&mut app, &ctx, tap(key, mods));
+        key_frame(&mut app, &ctx, vec![]);
+        app.ui.status.clone()
+    };
+    for key in [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9] {
+        assert_eq!(status_after(key, Modifiers::NONE), "", "{key:?}");
+    }
+    assert_ne!(status_after(Key::G, cmd()), "", "Group with nothing selected says why it can't run");
+}
+
 fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -1051,9 +1069,11 @@ fn cmd_alt_shift_period_and_comma_step_the_font_size_by_five() {
 
 #[test]
 fn a_shortcut_on_export_selection_opens_export_for_screens() {
-    let mut app = app_with_shortcut("file.exportSelection", "F");
-    frame(&mut app, press_f());
-    assert_eq!(dialog_kind(&app).as_deref(), Some("exportForScreens"), "{}", app.ui.status);
+    for id in ["file.exportSelection", "file.exportSelectionMultiple"] {
+        let mut app = app_with_shortcut(id, "F");
+        frame(&mut app, press_f());
+        assert_eq!(dialog_kind(&app).as_deref(), Some("exportForScreens"), "{id}: {}", app.ui.status);
+    }
 }
 
 #[test]
@@ -1577,6 +1597,68 @@ fn a_type_command_moved_to_another_chord_runs_on_it_while_typing() {
     assert!(!right(&app), "the old chord");
     key_frame(&mut app, &ctx, tap(Key::F13, cmd() | Modifiers::SHIFT));
     assert!(right(&app), "the new chord: {}", app.ui.status);
+}
+
+/// A shortcut given to an item of Type › Change Case changes the characters the Type tool selects, and the item shows
+/// it; the other items have none of it (#14628).
+#[test]
+fn a_change_case_key_changes_the_characters_the_type_tool_selects() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    bind(&mut app, r#"type.changeCase {"case":"upper"}"#, "Cmd+Shift+F13");
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::F13, cmd() | Modifiers::SHIFT));
+    assert_eq!(text_and_layers(&mut app, id).0, "One TWO", "{}", app.ui.status);
+    assert_eq!(item_shortcut(&app, "type.changeCase", json!({"case": "upper"})).as_deref(), Some("Cmd+Shift+F13"));
+    assert_eq!(item_shortcut(&app, "type.changeCase", json!({"case": "lower"})), None);
+
+    // An Alt chord reaches a command only through the Type tool's own: a text field holds the app's back.
+    bind(&mut app, r#"type.changeCase {"case":"lower"}"#, "Alt+K");
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
+    assert_eq!(text_and_layers(&mut app, id).0, "One two", "{}", app.ui.status);
+}
+
+/// A saved set can write the params of a Change Case entry its own way, or name the scope of its shortcut: its Alt chord
+/// still runs while the Type tool types.
+#[test]
+fn a_change_case_key_spelled_another_way_in_the_set_runs_while_typing() {
+    for (key, shortcut) in [(r#"type.changeCase { "case": "upper" }"#, "Alt+K"), (r#"type.changeCase {"case":"upper"}"#, "Application: Alt+K")] {
+        let mut app = new_app();
+        let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+        let mut set = craft::keymap::Overrides::new();
+        assert!(set.insert(key, vec![shortcut.to_string()]));
+        app.shortcut_overrides = std::sync::Arc::new(set);
+        let ctx = ready(&mut app);
+        edit(&mut app, 4, 7);
+        key_frame(&mut app, &ctx, vec![]);
+        key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
+        assert_eq!(text_and_layers(&mut app, id).0, "One TWO", "{key} {shortcut}: {}", app.ui.status);
+    }
+}
+
+/// A letter given to a Change Case item types while the Type tool types, and runs the item on the selected type object
+/// otherwise.
+#[test]
+fn a_change_case_letter_key_types_while_the_type_tool_does() {
+    let upper = r#"type.changeCase {"case":"upper"}"#;
+    let (mut typing, id) = editing_hi();
+    bind(&mut typing, upper, "U");
+    let ctx = typing_ready(&mut typing);
+    key_frame(&mut typing, &ctx, typed(Key::U, Modifiers::NONE, "u"));
+    assert_eq!(text_and_layers(&mut typing, id).0, "Hiu");
+
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    bind(&mut app, upper, "U");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, tap(Key::U, Modifiers::NONE));
+    assert_eq!(text_and_layers(&mut app, id).0, "ONE TWO", "{}", app.ui.status);
 }
 
 // ---- Nudge table (kb.C23) ------------------------------------------------------------------
@@ -2350,6 +2432,39 @@ fn a_hold_shortcut_takes_a_tool_key_from_hold_tool_keys() {
     idle(&mut app, &ctx, HOLD_FRAMES);
     assert_ne!(app.session.tool_id(), "pen", "the hold binding took the key");
     assert!(app.session.active().unwrap().selection.objects.is_empty(), "and ran its command");
+}
+
+/// A Hold assignment to a tool stays chosen after release, even with temporary tool shortcuts on.
+#[test]
+fn a_hold_tool_assignment_takes_priority_over_temporary_tool_shortcuts() {
+    let mut app = app_with_a_selected_rectangle();
+    app.session.prefs.hold_shortcuts = true;
+    app.session.prefs.hold_tool_keys = true;
+    app.select_tool("pen");
+    bind(&mut app, "tool:selection", "L");
+    bind(&mut app, "tool:directSelection", "Hold L");
+    let ctx = ready(&mut app);
+
+    key_frame(&mut app, &ctx, press(Key::L, Modifiers::NONE));
+    idle(&mut app, &ctx, HOLD_FRAMES);
+    assert_eq!(app.session.tool_id(), "directSelection", "the timed Hold assignment wins over L's ordinary tool shortcut");
+    key_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key { key: Key::L, physical_key: Some(Key::L), pressed: false, repeat: false, modifiers: Modifiers::NONE }],
+    );
+    assert_eq!(app.session.tool_id(), "directSelection", "releasing L keeps the tool chosen by its Hold assignment");
+    assert!(app.held_tool.is_empty(), "the Hold assignment did not start a temporary tool return");
+
+    key_frame(&mut app, &ctx, press(Key::P, Modifiers::NONE));
+    idle(&mut app, &ctx, HOLD_FRAMES);
+    assert_eq!(app.session.tool_id(), "pen", "an ordinary tool shortcut is still temporary");
+    key_frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Key { key: Key::P, physical_key: Some(Key::P), pressed: false, repeat: false, modifiers: Modifiers::NONE }],
+    );
+    assert_eq!(app.session.tool_id(), "directSelection", "the ordinary held shortcut returns to the explicit Hold tool");
 }
 
 /// A tool key with no hold binding still starts a held tool.

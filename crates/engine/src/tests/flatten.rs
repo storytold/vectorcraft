@@ -215,6 +215,7 @@ fn two_half_transparent_rects_give_three_regions_with_their_pixels() {
     // Red alone over white is pink; blue over red over white is purple.
     let at = |p: Point| rs.iter().find(|r| outline(r).winding(p) != 0).map(shown).unwrap();
     assert_eq!(at(Point::new(30.0, 30.0)), [255, 128, 128]);
+    // test-lint: allow all-unguarded a sampled color is a `[u8; 3]`, never empty
     assert!(at(Point::new(85.0, 85.0)).iter().zip([128, 64, 191]).all(|(x, y)| x.abs_diff(y) <= 1), "{:?}", at(Point::new(85.0, 85.0)));
     assert_eq!(s.doc().unwrap().selection.objects, vec![NodeId(ids[0])]);
 }
@@ -313,6 +314,28 @@ fn groups_flatten_as_they_composite() {
         assert!(ids.len() == 1 && vector >= 3 && rasterized == 0, "{what}: {ids:?} {vector} {rasterized}");
         assert_regions_match(&s, &before, ids[0], 2, what);
         assert!(changed(&before, &picture(&s)) < 0.02, "{what}: the look changed");
+    }
+}
+
+/// A square under an opaque card leaves no outline in it: the card becomes the regions it becomes
+/// without the square, and the page looks as before. Moved until it sticks out, the square shows.
+#[test]
+fn covered_art_does_not_divide_what_covers_it() {
+    let _settings = settings_lock();
+    for (under, vector) in [(None, 4), (Some(40.0), 4), (Some(10.0), 6)] {
+        let mut s = session();
+        rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#fff5e8");
+        if let Some(x) = under {
+            rect(&mut s, x, 40.0, 20.0, 20.0, "#202020");
+        }
+        rect(&mut s, 20.0, 20.0, 100.0, 100.0, "#0c6b78");
+        let glass = rect(&mut s, 90.0, 90.0, 80.0, 80.0, "#ff8000");
+        run(&mut s, "transparency.set", json!({"ids": [glass], "opacity": 50}));
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let got = flatten(&mut s, json!({}));
+        assert_eq!((got.1, got.2), (vector, 0), "square at {under:?}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "square at {under:?}: the look changed");
     }
 }
 
@@ -983,6 +1006,7 @@ fn flattened_art_keeps_the_random_transforms_the_canvas_drew() {
         flatten(&mut s, json!({"ids": [id.0]}));
         diffs.push((case, changed(&before, &baked), changed(&before, &picture(&s))));
     }
+    assert_eq!(diffs.len(), 5);
     assert!(diffs.iter().all(|&(_, baked, flat)| baked == 0.0 && flat < 0.03), "shares of the pixels that changed: {diffs:?}");
 }
 

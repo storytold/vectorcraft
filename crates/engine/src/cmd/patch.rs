@@ -308,7 +308,9 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
         super::brushsym::set_symbol(doc, name, art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
     }
     doc.remove_many(&ops.remove).map_err(|e| bad(CMD, format!("remove: {e}")))?;
-    // Before the inserts, so a container sent with its children keeps the new ones put in it.
+    // Before the inserts, so a container sent with its children keeps the new ones put in it. An
+    // object sent with another file has a new link.
+    let files = ops.replaces.iter().any(|(node, _)| super::links::holds_link(node)).then(|| super::links::shown_files(doc));
     for (node, keep) in &ops.replaces {
         replace(doc, node.clone(), *keep)?;
     }
@@ -316,6 +318,9 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     // ones, as a file's do. Inserts, symbols and patterns get new ids anyway.
     if ops.replaces.iter().any(|(node, _)| holds_mask_art(node)) {
         doc.fix_next_id();
+    }
+    if let Some(files) = files {
+        super::links::note_given(doc, files, |_, _| false);
     }
     // New objects get new ids and go in at once, an order list then puts them in their place.
     let mut fresh = Vec::with_capacity(ops.inserts.len());
@@ -528,6 +533,8 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         if apply(Arc::make_mut(&mut preview), ops)? != ids {
             return Err(bad(CMD, "the interaction's preview gave the new objects other ids"));
         }
+        // The same links in both documents too, so that a canceled interaction keeps them.
+        super::links::share_new_links(Arc::make_mut(&mut preview), &base, &it.doc);
         let selection = settle(&mut preview, &st.doc, &st.selection)?;
         (preview, selection)
     };
@@ -535,6 +542,8 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // edits along:
     let swatch_edits = crate::swatch_state::changes(&it.doc, &base, None);
     it.doc = base;
+    // What was gathered from the base, such as the snap targets of a drag, is gathered again.
+    it.revision = st.revision + 1;
     st.history.join_swatch_edits(swatch_edits);
     // The same snapshot while it's unchanged: a canceled interaction is known by it.
     if *it.selection != base_selection {

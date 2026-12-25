@@ -1878,6 +1878,111 @@ fn simulated_character_outlines_keep_the_paint_of_warped_clipping_type() {
 }
 
 #[test]
+fn simulated_character_outlines_reshape_warped_clipping_type_with_its_paint() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::effects;
+
+    let paths = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |c| out.extend(c.path_data().cloned()));
+        out
+    };
+    let transform = |params| Effect { id: "distort.transform".into(), params, visible: true };
+    for (painted, distort) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut mask = text(&mut doc, false, &[]);
+        let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+        let mut run = t.runs[0].clone();
+        run.text = "I".into();
+        t.runs.push(run);
+        if !painted {
+            t.runs.iter_mut().for_each(|run| run.style.fill = Paint::None);
+        }
+        mask.appearance.effects.push(transform(json!({"moveH": 30, "moveV": 10})));
+        let frame = Rect::new(0.0, 0.0, 200.0, 80.0);
+        let art = patch(&mut doc, "Clipped art", Color::BLACK, frame);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        group.name = Some("Warped clip".into());
+        group.set_clips(true);
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, frame);
+        let mut envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(group)], 55.0);
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            options.distort_appearance = distort;
+        }
+        let drawn = effects::expand_live_deep(Some(&doc), &envelope);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let clip = named(&doc.layers[0], "Warped clip").unwrap();
+        let members = clip.children().unwrap();
+        assert!(clip.clips() && members.len() == if painted { 3 } else { 2 }, "the letters, their fill and the art: {clip:?}");
+        let region = |clip: &Node| effects::clip_outline(&clip.children().unwrap()[0]).unwrap().0;
+        assert!(region(clip) == region(named(&drawn, "Warped clip").unwrap()), "the print clips to the region the canvas draws");
+        if painted {
+            let (letters, fill) = (&members[0], &members[1]);
+            assert_eq!(paths(fill), paths(letters), "the fill covers what the letters clip to");
+            assert_eq!(fill.appearance.effects, letters.appearance.effects, "the type's effect reshapes both after the bend");
+        }
+    }
+}
+
+/// Clipping type with an Outline Stroke effect without a width, in an envelope, clips to the outline
+/// of its characters' 6 pt strokes in simulated print artwork, as on the canvas, and the fill of the
+/// characters covers that region.
+#[test]
+fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
+    use craft_geom::Shape;
+    use vectorcraft_render::effects;
+
+    fn clip_group(n: &Node) -> Option<&Node> {
+        if n.clips() { Some(n) } else { n.children()?.iter().find_map(|c| clip_group(c)) }
+    }
+    // The bounds of the letters that clip (member 0) or of their fill (member 1).
+    let member = |root: &Node, index: usize| {
+        let clip = clip_group(named(root, "Warped clip").unwrap()).unwrap();
+        assert_eq!(clip.children().unwrap().len(), 3, "the letters, their fill and the art: {clip:?}");
+        effects::clip_outline(&clip.children().unwrap()[index]).unwrap().0.bounding_box()
+    };
+    let region = |root: &Node| member(root, 0);
+    let mut canvas = vec![];
+    for width in [1.0, 6.0] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut mask = text(&mut doc, false, &[]);
+        let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+        (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), width);
+        mask.appearance.effects.push(effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+        let frame = Rect::new(0.0, 0.0, 200.0, 80.0);
+        let art = patch(&mut doc, "Clipped art", Color::BLACK, frame);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        group.name = Some("Warped clip".into());
+        group.set_clips(true);
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, frame);
+        let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(group)], 55.0);
+        let drawn = region(&effects::expand_live_deep(Some(&doc), &envelope));
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let printed = region(&doc.layers[0]);
+        let near = |a: f64, b: f64| (a - b).abs() < 0.05;
+        assert!(near(printed.x0, drawn.x0) && near(printed.x1, drawn.x1), "{width} pt: {printed:?}, want {drawn:?}");
+        assert!(near(printed.y0, drawn.y0) && near(printed.y1, drawn.y1), "{width} pt: {printed:?}, want {drawn:?}");
+        let fill = member(&doc.layers[0], 1);
+        assert!(near(fill.x0, printed.x0) && near(fill.x1, printed.x1), "{width} pt: the fill {fill:?} covers {printed:?}");
+        assert!(near(fill.y0, printed.y0) && near(fill.y1, printed.y1), "{width} pt: the fill {fill:?} covers {printed:?}");
+        canvas.push(drawn);
+    }
+    assert!(canvas[1].width() > canvas[0].width() + 3.0, "the region takes the width of the stroke: {canvas:?}");
+}
+
+#[test]
 fn simulated_character_outlines_budget_unmatched_compound_blend_members() {
     use craft_geom::{FillRule, PathData, SubPath};
     use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId, live};
