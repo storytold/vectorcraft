@@ -1764,13 +1764,14 @@ fn a_style_from_type_finds_the_library_style_its_file_writes_in_whole_numbers() 
     for (kind, name) in [("charStyle", "Head"), ("paraStyle", "Para")] {
         run(&mut s, "library.add", json!({"library": lib, "kind": kind, "name": name}));
     }
-    let r = run(&mut s, "library.get", json!({"library": lib}));
-    let (mut head, mut para) = (r["charStyles"][0].clone(), r["paraStyles"][0].clone());
-    for (n, whole) in [(&mut head["attrs"]["size"], json!(31)), (&mut para["attrs"]["left_indent"], json!(0))] {
-        assert!(n.is_f64() && n.as_f64() == whole.as_f64(), "type gives {n} as a float");
-        *n = whole;
+    let r = run(&mut s, "library.export", json!({"library": lib}));
+    let mut data: Value = serde_json::from_str(r["data"].as_str().unwrap()).unwrap();
+    for (n, whole) in [("/charStyles/0/attrs/size", 31), ("/paraStyles/0/attrs/left_indent", 0), ("/paraStyles/0/char_attrs/size", 31)] {
+        let n = data.pointer_mut(n).unwrap();
+        assert!(n.is_f64() && n.as_f64() == Some(f64::from(whole)), "type gives {n} as a float");
+        *n = json!(whole);
     }
-    let data = json!({"name": "Kept", "charStyles": [head], "paraStyles": [para]});
+    data["name"] = json!("Kept");
     let kept = run(&mut s, "library.import", json!({"data": data.to_string()}))["id"].as_str().unwrap().to_string();
     for (kind, name) in [("charStyle", "Head"), ("paraStyle", "Para")] {
         let r = run(&mut s, "library.add", json!({"library": kept, "kind": kind, "name": "Second"}));
