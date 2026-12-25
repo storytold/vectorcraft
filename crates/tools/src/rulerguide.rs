@@ -143,7 +143,7 @@ impl GuideSnap {
         if cx.snaps_to_pixel(PixelOp::Moving) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
-            Some((ShownTargets::new(targets().styled(cx).with_slices(cx, None)), cx.snapping_tolerance))
+            Some((ShownTargets::new(targets().styled(cx).with_slices(cx, &[])), cx.snapping_tolerance))
         } else if cx.snap_to_point {
             Some((ShownTargets::new(targets().anchors_only()), cx.snap_tolerance))
         } else {
