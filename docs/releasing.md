@@ -96,6 +96,9 @@ The build option is in
   formats and is an alternate for the others. A test keeps the list in step with the engine's
   `OPEN_EXTS`. AppKit hands the files to the app as open-document events, which
   `apps/vectorcraft/src/open_documents.rs` opens like files named on the command line.
+- **AppleScript:** `scripting.sh` puts the dictionary `VectorCraft.sdef` in `Contents/Resources` and
+  checks it with `xmllint` against the system's DTD. `verify.sh` checks the app in the DMG the same
+  way. The Nightly bundle has no dictionary, because the ArtCraft Launcher does not accept the file.
 - **Signing** goes inside-out with the hardened runtime and a secure timestamp: the executable
   first, then the bundle, with no `--deep` on the final signature. The entitlements
   (`entitlements.plist`) are deliberately empty.

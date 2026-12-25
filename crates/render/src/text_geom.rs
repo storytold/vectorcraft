@@ -131,7 +131,7 @@ impl TextGeom {
         let elements = self.all.elements();
         let outlines = self.stroke_outlines();
         if outlines.is_empty() {
-            return run.map_or_else(|| Cow::Borrowed(&self.all), |i| self.run(i));
+            return run.map_or(Cow::Borrowed(&self.all), |i| self.run(i));
         }
         if let Some(i) = run
             && !self.spans.of(i).any(|span| {

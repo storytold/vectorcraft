@@ -3,8 +3,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
+use crate::view_items::ViewItems;
 
-use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
+use super::bounds::{
+    cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, effected_path_carrying, holds_view_items, node_bezpath, rasterize_stage,
+    three_d_art_bounds_without, with_brush_art,
+};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -27,6 +31,14 @@ thread_local! {
 /// The cache slots of placement `k` of a path's Rasterize image ([`Renderer::draw_staged`]) start
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
 const PLACEMENT_SLOT_SHIFT: u32 = 20;
+
+/// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
+/// them, when it can knock them out and that shows. `None` for any other object, and under a
+/// Pathfinder effect, which joins the steps.
+fn knockout_steps(doc: &vectorcraft_doc::Document, a: &Node) -> Option<Node> {
+    let may = matches!(a.kind, NodeKind::Blend { .. }) && a.knockout != vectorcraft_doc::Knockout::Off && !effects::has_pathfinder(a);
+    may.then(|| effects::expanded_live_group_for_drawing(Some(doc), a)).filter(vectorcraft_doc::blend::knockout_shows)
+}
 
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
@@ -815,6 +827,9 @@ impl Renderer {
                 if let Some((_, bounds)) = self.three_d_bounds.remove(&(Arc::as_ptr(&art) as usize)) {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
                 }
+                if let Some(drawn) = self.effects_around(&art).map(<[_]>::to_vec) {
+                    self.drawn_effects.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), drawn));
+                }
                 if cache
                     && let Some((node, _, found, original_warnings)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
@@ -860,7 +875,7 @@ impl Renderer {
         let rfx = if effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
             vec![]
         } else {
-            effects::raster_effects_of(effects::outer_effects(a), a.id.0)
+            effects::raster_effects_of(self.effects_around(art).unwrap_or_else(|| effects::outer_effects(a)), a.id.0)
         };
         match cull_bounds(f.symbols, art) {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
@@ -870,15 +885,34 @@ impl Renderer {
                 });
                 let region = if clipped { self.clip_of(art) } else { None };
                 // A symbol's art can change while the instance doesn't: no cached shadows.
+                let keeps_box = cache;
                 let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(0);
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
-                let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
-                    Some(b) => b,
-                    None => rasterize_bounds(f.symbols, a, &rfx),
+                // The image leaves out the guides and template layers that the frame does.
+                let undrawn = ViewItems::left_out(f.opts);
+                let bounds = if rasterizes && holds_view_items(f.symbols, a, undrawn) {
+                    let Some(b) = self.shown_bounds(f.symbols, a, art, undrawn, keeps_box) else {
+                        // The frame draws none of the art: there is no image to make over it.
+                        self.draw_fx_art(ctx, f, a, art);
+                        self.made_again = outer;
+                        return;
+                    };
+                    Some(b)
+                } else {
+                    match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
+                        Some(b) => b,
+                        // Finding the area that inverted dots fill unites the outlines of the art, so the
+                        // box is kept from frame to frame.
+                        None if rasterizes && holds_view_items(f.symbols, a, ViewItems::EXPORT) => {
+                            self.shown_bounds(f.symbols, a, art, undrawn, keeps_box)
+                        }
+                        None => rasterize_bounds(f.symbols, a, &rfx),
+                    }
                 };
-                let reach = bounds.map_or(reach, |b| reach.union(b));
+                // Rasterize's bounds hold the brush art already.
+                let reach = bounds.map_or_else(|| with_brush_art(f.symbols, art, reach), |b| reach.union(b));
                 let content = Content {
                     node: a,
                     owner: Some(a),
@@ -934,6 +968,7 @@ impl Renderer {
         self.geom.retain(|_, e| !Reads::of(&e.node).three_d);
         self.forget_wide_layers(|n| Reads::of(n).three_d);
         self.fx_arts.retain(|e| !Reads::of(&e.0).three_d);
+        self.shown_bounds.retain(|_, e| e.0.upgrade().is_some_and(|n| !Reads::of(&n).three_d));
         let mut freed = 0;
         self.measured.retain(|_, m| {
             let held = Reads::of(&m.0).three_d;
@@ -1046,6 +1081,14 @@ impl Renderer {
         art
     }
 
+    /// The raster effects drawn around `art`, art [`Self::fx_art`] made with one of its object's
+    /// Transform effects left out ([`Renderer::drawn_effects`]); `None` for any other art, which
+    /// has its object's own ([`effects::outer_effects`]).
+    fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
+        let (held, drawn) = self.drawn_effects.get(&(Arc::as_ptr(art) as usize))?;
+        std::ptr::eq(held.as_ptr(), Arc::as_ptr(art)).then_some(drawn.as_slice())
+    }
+
     /// The bounds of `art`, art [`Self::fx_art`] made for an object, when it is a 3D effect's art
     /// ([`super::three_d_art_bounds`]), measured once while it is kept; `None` for any other art.
     pub(crate) fn three_d_art_bounds(&mut self, symbols: &SymbolBoxes, art: &Arc<Node>) -> Option<Option<Rect>> {
@@ -1061,6 +1104,36 @@ impl Renderer {
         let b = super::three_d_art_bounds(symbols, art);
         self.three_d_bounds.insert(key, (Arc::downgrade(art), Some((at, b))));
         Some(b)
+    }
+
+    /// The bounds of what `a` draws without the view `items` in it, which its frame leaves out
+    /// ([`drawn_bounds_without`]), measured on `art`, the art [`Self::fx_art`] made for it, when that
+    /// is a 3D effect's. With `cache`, measured once while `a` is held and what it reads stays the same.
+    pub(super) fn shown_bounds(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
+        let at = (super::raster::doc_raster_ppi(symbols.document()).to_bits(), self.brushes.library_key(symbols.document(), self.stamp));
+        let key = crate::ShownKey { items, mode: crate::placed_document::LayerMode::now(), at, outside: self.outside_key(symbols, a) };
+        let ptr = Arc::as_ptr(a) as usize;
+        if cache && let Some((_, _, b)) = self.shown_bounds.get(&ptr).filter(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(a)) && e.1 == key) {
+            return *b;
+        }
+        #[cfg(test)]
+        {
+            self.shown_measured += 1;
+        }
+        let three_d = self.three_d_bounds.get(&(Arc::as_ptr(art) as usize)).is_some_and(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(art)));
+        let b = if three_d { three_d_art_bounds_without(symbols, art, items) } else { drawn_bounds_without(symbols, a, items) };
+        if cache {
+            if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {
+                self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
+                self.shown_kept = self.shown_bounds.len();
+                #[cfg(test)]
+                {
+                    self.shown_sweeps += 1;
+                }
+            }
+            self.shown_bounds.insert(ptr, (Arc::downgrade(a), key, b));
+        }
+        b
     }
 
     /// The inputs to effect art, including the brush libraries sampled by Vector Halftone.
@@ -1096,6 +1169,8 @@ impl Renderer {
             _ => None,
         };
         let container = is_container(a);
+        // Whether the art is the steps of a blend object that knocks out.
+        let mut steps = false;
         let art = match effects::crop_marks_art(a)
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
@@ -1113,7 +1188,13 @@ impl Renderer {
             Some(r) => r,
             None if container => effects::evaluate_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
             None if matches!(a.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Path { .. } | NodeKind::Compound { .. }) => (**a).clone(),
-            None => effects::outline_art(Some(doc), a, symbol.as_ref()).unwrap_or_else(|| Node::group(a.id, vec![])),
+            None => match knockout_steps(doc, a) {
+                Some(group) => {
+                    steps = true;
+                    group
+                }
+                None => effects::outline_art(Some(doc), a, symbol.as_ref()).unwrap_or_else(|| Node::group(a.id, vec![])),
+            },
         };
         let has_three_d = effects::has_revolve(a) || effects::has_solid(a);
         let mut art = if has_three_d { effects::evaluate_container(Some(doc), &art).unwrap_or(art) } else { art };
@@ -1128,17 +1209,30 @@ impl Renderer {
         // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
         let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
         let mut art = self.adjusted_art(doc, art, outer.as_ref());
-        // A path's geometry effects still apply when it is drawn.
+        // A path's geometry effects still apply when it is drawn, its Transform effects about the
+        // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if path {
+            effects::pin_transforms(&mut art);
+        }
+        // Its raster effects are drawn around it; kept here when they are not its object's own.
+        let drawn = match effects::drawn_outer_effects(a, &art) {
+            std::borrow::Cow::Owned(drawn) => Some(drawn),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
         art.appearance.effects.retain(|e| path && effects::is_geometry(&e.id));
         let mut art = art.with_mask(None);
         art.opacity = 1.0;
         art.blend = Default::default();
         art.isolate = false;
         // One element: its pieces never knock each other out (a group's members still do as its
-        // knockout setting says).
-        art.knockout = if container { a.knockout } else { vectorcraft_doc::Knockout::Off };
+        // knockout setting says, and so do a blend object's steps).
+        art.knockout = if container || steps { a.knockout } else { vectorcraft_doc::Knockout::Off };
         let art = Arc::new(art);
+        if let Some(drawn) = drawn {
+            self.drawn_effects.retain(|_, e| e.0.strong_count() > 0);
+            self.drawn_effects.insert(Arc::as_ptr(&art) as usize, (Arc::downgrade(&art), drawn));
+        }
         if three_d {
             // A renderer that only measures (an export, Fit to Artwork Bounds) ends no frame: what
             // it no longer holds is let go here too.
