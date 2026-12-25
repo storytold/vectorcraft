@@ -709,15 +709,23 @@ impl Node {
                     }
                 });
                 let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, false));
+                let bounds = match symbols {
+                    Some(symbols) if symbols.measures_drawn_envelopes() => symbols.with_shrunk_grids(symbol, *xf, bounds),
+                    _ => bounds,
+                };
                 self.projected(craft_geom::union_opt(Some(bounds), shown))
             }
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
-            NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
+            NodeKind::Envelope { content, kind, frame, options, .. } => match symbols {
+                Some(symbols) if symbols.measures_drawn_envelopes() => crate::live::envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+                _ => crate::live::envelope_bounds(content, kind, **frame, *options),
+            },
             NodeKind::Mesh(m) => m.bounds(),
             // Measure copies where the repeat draws them. Template also uses these symbol
             // boxes to fit each named source by its own artwork.
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
+                Some(symbols) if symbols.measures_drawn_envelopes() => r.drawn_copies_bounds(symbols),
                 Some(symbols) if symbols.measures_exact_geometry() => r.bounds_in_frame(symbols, Affine::IDENTITY, false),
                 Some(symbols) if r.template_layout() => r.template_bounds(symbols, Affine::IDENTITY, 0.0),
                 Some(symbols) => r.copies_bounds(|| union(r.repeated()), symbols),
@@ -1024,7 +1032,7 @@ impl Node {
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
         }
-        for b in [&mut e.slicing_box, &mut e.layout_box].into_iter().flatten() {
+        for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);
         }
     }
