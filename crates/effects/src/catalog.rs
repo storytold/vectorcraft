@@ -329,7 +329,13 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "{corners: [[x,y]×4] (new positions of the bounding-box corners TL, TR, BR, BL in unit box coordinates; identity [[0,0],[1,0],[1,1],[0,1]]; placed gradients move and scale from the object's bounds to its distorted bounds)}",
             json!({"corners": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]}),
         ),
-        g("distort.puckerBloat", "Pucker & Bloat…", DT, "{amount: % -200..200 (0; -200 puckers, 200 bloats)}", json!({"amount": 0.0})),
+        g(
+            "distort.puckerBloat",
+            "Pucker & Bloat…",
+            DT,
+            "{amount: % -200..200 (0; negative puckers, positive bloats; each anchor moves this share of its way to the center, its handles as far the other way)}",
+            json!({"amount": 0.0}),
+        ),
         g(
             "distort.roughen",
             "Roughen…",

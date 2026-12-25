@@ -250,6 +250,223 @@ fn every_colour_mode_and_depth_reads() {
     assert_eq!(pixels(&psd(1, 1, (1, 1), 8, 8, &[0; 40], &[], &[], &raw(&[&[64]]))), [[64, 64, 64, 255]]);
 }
 
+/// A channel's display information: a color space and its four components, a solidity in percent
+/// and the channel's kind (2: a spot ink, 0 and 1: a saved selection).
+type Display = (u16, [u16; 4], u16, u8);
+
+const FULL: u16 = u16::MAX;
+const CYAN: Display = (0, [0, FULL, FULL, 0], 0, 2);
+const MAGENTA: Display = (0, [FULL, 0, FULL, 0], 0, 2);
+const BLACK: Display = (0, [0; 4], 0, 2);
+const SELECTION: Display = (0, [FULL, 0, 0, 0], 50, 1);
+
+/// Channel display information, each record followed by `pad` zero bytes.
+fn display_records(channels: &[Display], pad: usize) -> Vec<u8> {
+    let mut d = vec![];
+    for &(space, components, solidity, kind) in channels {
+        d.extend(space.to_be_bytes());
+        d.extend(components.iter().flat_map(|c| c.to_be_bytes()));
+        d.extend(solidity.to_be_bytes());
+        d.push(kind);
+        d.resize(d.len() + pad, 0);
+    }
+    d
+}
+
+/// Resource 1077: a version, then a record a channel.
+fn display_info(channels: &[Display]) -> Vec<u8> {
+    resource(1077, b"", &[&1u32.to_be_bytes()[..], &display_records(channels, 0)].concat())
+}
+
+/// A one-row, 8-bit Multichannel document of raw `planes` (0 is solid ink).
+fn multichannel(resources: &[u8], planes: &[&[u8]]) -> Vec<u8> {
+    psd(1, planes.len() as u16, (planes[0].len() as u32, 1), 8, 7, &[], resources, &[], &raw(planes))
+}
+
+const NO_INK: [u8; 4] = [255; 4];
+
+#[test]
+fn multichannel_inks_print_over_white_at_each_depth_and_compression() {
+    // No ink, cyan, both, magenta: transparent inks multiply.
+    let expected = [NO_INK, [0, 255, 255, 255], [0, 0, 255, 255], [255, 0, 255, 255]];
+    let planes: [&[u8]; 2] = [&[255, 0, 0, 255], &[255, 255, 0, 0]];
+    let info = display_info(&[CYAN, MAGENTA]);
+    assert_eq!(pixels(&multichannel(&info, &planes)), expected);
+    // The older resource, and the versioned one with its records padded like it.
+    assert_eq!(pixels(&multichannel(&resource(1007, b"", &display_records(&[CYAN, MAGENTA], 1)), &planes)), expected);
+    let padded = [&1u32.to_be_bytes()[..], &display_records(&[CYAN, MAGENTA], 1)].concat();
+    assert_eq!(pixels(&multichannel(&resource(1077, b"", &padded), &planes)), expected);
+    // 16 bits, PSB, zipped.
+    let wide: Vec<u8> = planes.concat().iter().flat_map(|&b| [b, b]).collect();
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut z, &wide).unwrap();
+    let zip = [vec![0, 2], z.finish().unwrap()].concat();
+    assert_eq!(pixels(&psd(2, 2, (4, 1), 16, 7, &[], &info, &[], &zip)), expected);
+    // PackBits, with a saved selection after the inks.
+    let mut rle = vec![0, 1];
+    for _ in 0..3 {
+        rle.extend(5u16.to_be_bytes());
+    }
+    for p in [planes[0], planes[1], &[0; 4]] {
+        rle.push(3);
+        rle.extend(p);
+    }
+    let info = display_info(&[CYAN, MAGENTA, SELECTION]);
+    assert_eq!(pixels(&psd(1, 3, (4, 1), 8, 7, &[], &info, &[], &rle)), expected);
+}
+
+#[test]
+fn multichannel_ink_solidity_covers_what_prints_below() {
+    let yellow = |solidity| (0, [FULL, FULL, 0, 0], solidity, 2);
+    // Yellow over solid black, then half of it over white.
+    let planes: [&[u8]; 2] = [&[0, 255], &[0, 127]];
+    for (solidity, over_black) in [(0, 0), (50, 128), (100, 255), (u16::MAX, 255)] {
+        let px = pixels(&multichannel(&display_info(&[BLACK, yellow(solidity)]), &planes));
+        assert_eq!(px, [[over_black, over_black, 0, 255], [255, 255, 127, 255]], "solidity {solidity}");
+    }
+    // An ink hides only what prints before it.
+    let px = pixels(&multichannel(&display_info(&[yellow(100), BLACK]), &[&[0], &[0]]));
+    assert_eq!(px, [[0, 0, 0, 255]]);
+}
+
+#[test]
+fn multichannel_saved_selections_stay_out_and_undescribed_channels_are_black_inks() {
+    let planes: [&[u8]; 3] = [&[0], &[255], &[0]];
+    assert_eq!(pixels(&multichannel(&display_info(&[SELECTION, CYAN, CYAN]), &planes)), [[0, 255, 255, 255]]);
+    let gray = |v: u8| [[v, v, v, 255]];
+    // Saved selections only: the first channel, in gray.
+    assert_eq!(pixels(&multichannel(&display_info(&[SELECTION; 2]), &[&[64], &[9]])), gray(64));
+    // Without display information, black inks multiply: 128 / 255 squared.
+    assert_eq!(pixels(&multichannel(&[], &[&[128], &[128]])), gray(64));
+    // Display information that is cut short leaves the channels after it black inks.
+    assert_eq!(pixels(&multichannel(&display_info(&[CYAN]), &[&[255], &[64]])), gray(64));
+    // The same with padded records.
+    let padded = [&1u32.to_be_bytes()[..], &display_records(&[CYAN, MAGENTA], 1)].concat();
+    let info = resource(1077, b"", &padded);
+    assert_eq!(pixels(&multichannel(&info, &[&[255], &[0], &[255]])), [[255, 0, 255, 255]]);
+}
+
+#[test]
+fn multichannel_display_records_read_at_their_own_size() {
+    let inks = [(CYAN, [0, 255, 255, 255]), (MAGENTA, [255, 0, 255, 255]), (BLACK, [0, 0, 0, 255])];
+    // 28 and 182 bytes hold whole 14-byte records; 182 bytes are also 14 records of 13.
+    for (records, pad, tail, channels) in [(2, 0, 2, 3), (2, 1, 0, 3), (14, 0, 0, 14), (14, 0, 0, 13), (13, 1, 0, 14), (13, 1, 0, 13)] {
+        let described: Vec<Display> = inks.iter().cycle().take(records).map(|(d, _)| *d).collect();
+        let body = [display_records(&described, pad), vec![0; tail]].concat();
+        assert!(matches!(body.len(), 28 | 182));
+        let info = resource(1077, b"", &[&1u32.to_be_bytes()[..], &body].concat());
+        // Pixel x is solid ink x alone; the channels after the records are black inks.
+        let planes: Vec<Vec<u8>> = (0..channels).map(|c| (0..channels).map(|x| if x == c { 0 } else { 255 }).collect()).collect();
+        let planes: Vec<&[u8]> = planes.iter().map(Vec::as_slice).collect();
+        let expected: Vec<[u8; 4]> = (0..channels).map(|c| if c < records { inks[c % 3].1 } else { [0, 0, 0, 255] }).collect();
+        assert_eq!(pixels(&multichannel(&info, &planes)), expected, "{records} records padded by {pad}, {channels} channels");
+    }
+    // The padding byte holds any value.
+    let mut padded = [&1u32.to_be_bytes()[..], &display_records(&[CYAN, MAGENTA], 1)].concat();
+    padded[4 + 13] = 0x2a;
+    padded[4 + 27] = 0x2a;
+    let info = resource(1077, b"", &padded);
+    assert_eq!(pixels(&multichannel(&info, &[&[0, 255], &[255, 0]])), [inks[0].1, inks[1].1]);
+}
+
+#[test]
+fn multichannel_ink_colors_read_in_every_documented_space() {
+    let ink = |space, components| pixels(&multichannel(&display_info(&[(space, components, 0, 2)]), &[&[0]]))[0];
+    assert_eq!(ink(1, [0, FULL, FULL, 0]), [255, 0, 0, 255]);
+    // 100 % cyan, stored as 0.
+    assert_eq!(ink(2, [0, FULL, FULL, FULL]), [0, 255, 255, 255]);
+    // A gray level: 0 is black.
+    assert_eq!(ink(8, [10_000, 0, 0, 0]), NO_INK);
+    assert_eq!(ink(8, [0; 4]), [0, 0, 0, 255]);
+    let [r, g, b, a] = ink(7, [5_000, 6_000, 0, 0]);
+    assert!(r > 150 && g < 90 && b > 80 && a == 255, "a Lab color with a positive a is reddish: {:?}", [r, g, b, a]);
+    // A color book's ink takes its alternate color, found by the channel's identifier.
+    let book = (3, [185, 0, 0, 0], 0, 2);
+    let ids = [7u32.to_be_bytes(), 9u32.to_be_bytes()].concat();
+    let with_length = [&8u32.to_be_bytes()[..], &ids].concat();
+    let mut alternates = vec![0, 1, 0, 2];
+    for (id, color) in [(7u32, [FULL, 0, 0, 0]), (9, [0, 0, FULL, 0])] {
+        alternates.extend(id.to_be_bytes());
+        alternates.extend([0, 0]);
+        alternates.extend(color.iter().flat_map(|c| c.to_be_bytes()));
+    }
+    for ids in [ids, with_length] {
+        let resources = [display_info(&[CYAN, book]), resource(1053, b"", &ids), resource(1067, b"", &alternates)].concat();
+        assert_eq!(pixels(&multichannel(&resources, &[&[255], &[0]])), [[0, 0, 255, 255]], "{ids:?}");
+    }
+    assert_eq!(pixels(&multichannel(&display_info(&[CYAN, book]), &[&[255], &[0]])), [[0, 0, 0, 255]]);
+}
+
+#[test]
+fn multichannel_files_open_and_place_as_their_merged_image() {
+    let res = [&144u32.to_be_bytes()[2..], &[0, 0, 0, 1, 0, 1], &144u32.to_be_bytes()[2..], &[0, 0, 0, 1, 0, 1]].concat();
+    let resources = [display_info(&[CYAN, MAGENTA]), resource(1005, b"", &res)].concat();
+    // A negative layer count means transparency in the modes that have it.
+    let f = psd(1, 2, (2, 1), 8, 7, &[], &resources, &layer_count(-1, false), &raw(&[&[0, 255], &[255, 0]]));
+    let params = json!({"name": "inks.psd", "dataBase64": vectorcraft_format::base64_encode(&f)});
+    let check = |doc: &Document, id: NodeId| {
+        let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { panic!("the merged image") };
+        let decoded = craft_image_codecs::decode(&doc.images.get(&im.key).unwrap().bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.as_chunks::<4>().0, [[0, 255, 255, 255], [255, 0, 255, 255]]);
+    };
+    let mut s = Session::new();
+    assert_eq!(s.execute("document.psdInfo", &params).unwrap()["layers"], 0);
+    // Opening and placing say that the plates are gone.
+    let note = json!([super::psdread::MULTICHANNEL_NOTE]);
+    for layers in [false, true] {
+        let r = s.execute("document.open", &merge(params.clone(), json!({"layers": layers}))).unwrap();
+        assert_eq!(r["warnings"], note, "layers {layers}: {r}");
+        let doc = &s.doc().unwrap().doc;
+        check(doc, doc.layers[0].children().unwrap()[0].id);
+    }
+    s.execute("file.new", &json!({"width": 40, "height": 20})).unwrap();
+    for layers in [false, true] {
+        let r = s.execute("file.place", &merge(params.clone(), json!({"layers": layers}))).unwrap();
+        assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(1.0), Some(0.5)), "2 × 1 pixels at 144 ppi: {r}");
+        assert_eq!(r["warnings"], note, "layers {layers}: {r}");
+        check(&s.doc().unwrap().doc, NodeId(r["ids"][0].as_u64().unwrap()));
+    }
+    // Writing over the file it was opened from needs `acknowledgeLoss`.
+    let path = std::env::temp_dir().join(format!("vc-multichannel-{}.psd", std::process::id()));
+    let f = multichannel(&display_info(&[CYAN, MAGENTA]), &[&[0, 255], &[255, 0]]);
+    std::fs::write(&path, &f).unwrap();
+    let over = json!({"path": path.to_string_lossy(), "format": "psd"});
+    s.execute("document.open", &over).unwrap();
+    let e = s.execute("document.export", &over).unwrap_err().to_string();
+    assert!(e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), f);
+    s.execute("document.export", &merge(over, json!({"acknowledgeLoss": true}))).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn damaged_multichannel_files_are_refused_without_a_panic() {
+    let ids = resource(1053, b"", &[0, 0, 0, 7, 0, 0, 0, 9]);
+    let alternates = resource(1067, b"", &[0, 1, 0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let resources = [display_info(&[CYAN, (3, [1; 4], 100, 2)]), ids, alternates].concat();
+    let good = multichannel(&resources, &[&[1, 2], &[3, 4]]);
+    assert!(decode(&good, 1 << 30, naive).is_ok());
+    for n in 0..good.len() {
+        assert!(decode(&good[..n], 1 << 30, naive).is_err(), "cut at {n}");
+    }
+    for i in 0..good.len() {
+        for v in [0, 1, 2, 0x7f, 0x80, 0xff] {
+            let mut f = good.clone();
+            f[i] = v;
+            let _ = decode(&f, 1 << 30, naive);
+        }
+    }
+    // The channels up to the last ink and the RGBA image count against the memory allowed.
+    let f = multichannel(&display_info(&[CYAN, SELECTION]), &[&[0; 8], &[0; 8]]);
+    assert!(decode(&f, 8 + 32, naive).is_ok());
+    assert!(decode(&f, 8 + 31, naive).unwrap_err().contains("too large"));
+    let huge = psd(2, 56, (300_000, 300_000), 16, 7, &[], &[], &[], &[0, 0]);
+    assert!(decode(&huge, 1 << 30, naive).unwrap_err().contains("too large"));
+    for depth in [1, 32] {
+        assert!(decode(&psd(1, 1, (1, 1), depth, 7, &[], &[], &[], &[0; 6]), 1 << 30, naive).unwrap_err().contains("bit"));
+    }
+}
+
 #[test]
 fn cmyk_psd_place_keeps_the_native_ink_samples() {
     let f = psd(1, 4, (2, 1), 8, 4, &[], &[], &[], &raw(&[&[191, 255], &[127, 0], &[63, 127], &[223, 0]]));
@@ -1294,8 +1511,8 @@ fn damaged_and_unsupported_files_are_refused_without_a_panic() {
     // An image too large for the memory allowed is refused before anything is allocated.
     let huge = psd(2, 3, (300_000, 300_000), 16, 3, &[], &[], &[], &[0, 0]);
     assert!(decode(&huge, 1 << 30, naive).unwrap_err().contains("too large"));
-    // Multichannel, and depths a mode doesn't have.
-    assert!(decode(&psd(1, 2, (1, 1), 8, 7, &[], &[], &[], &raw(&[&[0], &[0]])), 1 << 30, naive).unwrap_err().contains("Multichannel"));
+    // A mode there is no such number for, and a depth a mode doesn't have.
+    assert!(decode(&psd(1, 3, (1, 1), 8, 5, &[], &[], &[], &raw(&[&[0], &[0], &[0]])), 1 << 30, naive).unwrap_err().contains("unknown colour mode"));
     assert!(decode(&psd(1, 4, (1, 1), 32, 4, &[], &[], &[], &[0, 0]), 1 << 30, naive).is_err());
     // A placed file with a damaged image reports it.
     let mut s = Session::new();

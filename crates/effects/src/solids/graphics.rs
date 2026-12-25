@@ -331,8 +331,9 @@ impl<'a> SymbolArt<'a> {
 /// The areas the art of `symbol` paints, back to front, at the symbol's natural size: the fills of
 /// its paths, compound paths and type (as outlines), and its strokes' outlines, through the symbol
 /// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden
-/// objects in the art, guides, clipping paths and images are left out, and clipping groups draw
-/// their art unclipped. The root of a symbol's art counts as visible, as an instance draws it.
+/// objects in the art, the original shapes of its Shaper groups, guides, clipping paths and images
+/// are left out, and clipping groups draw their art unclipped. The root of a symbol's art counts as
+/// visible, as an instance draws it.
 ///
 /// The work of `cx` counts the objects visited so far, hidden ones included, the members of each
 /// compound path, and for each symbol instance the objects of the symbol's art, counted before that
@@ -464,7 +465,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 None
             }
             _ => {
-                for c in n.children().into_iter().flatten() {
+                for c in n.editing_children() {
                     walk(doc, c, opacity, xf, (depth, level + 1), out, cx)?;
                 }
                 None
@@ -739,9 +740,14 @@ pub struct MeshGraphics {
 impl MeshGraphics {
     /// The bounds of the art points of the mesh's corners; `None` without corners.
     pub fn art_bounds(&self) -> Option<Rect> {
-        let first = *self.art.first()?;
-        Some(self.art.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
+        points_bounds(&self.art)
     }
+}
+
+/// The bounds of `points`; `None` without any.
+pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
+    let first = *points.first()?;
+    Some(points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
 }
 
 /// The art `graphics` draws on its face, flat in the art's plane, unshaded and unclipped: each

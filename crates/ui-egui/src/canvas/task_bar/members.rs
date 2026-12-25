@@ -11,7 +11,7 @@ use craft::ui::contract::{Bind, Gap, MemoKey, MemoProps, MemoView, Outbox, Popup
 use craft::ui::display::Text;
 use craft::ui::layout_components::Row;
 use craft::ui::popover::Popover;
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{IconSpec, MixedMark};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::UiTokens;
 use egui::Ui;
@@ -276,6 +276,7 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
                 let chip = PaintChip::new(chip.label(offer.shape.is_some()), Bind::given(value), Srgba::BLACK)
                     .popover(false)
                     .ring(stroke)
+                    .mixed_mark(MixedMark::Question)
                     .chip_size(PaintChipSize::Compact)
                     .selected(app.session.fill_active != stroke)
                     .show(ui);

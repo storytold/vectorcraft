@@ -16,7 +16,7 @@ use vectorcraft_effects::{
     try_live_outlines,
 };
 
-use super::{SAMPLED, art, drafted_art};
+use super::{KEPT, SAMPLED, art, drafted_art};
 use crate::{RenderOptions, Renderer};
 
 /// A document with a mid-grey square of side `side` at (`x`, 10) carrying Vector Halftone with
@@ -99,6 +99,31 @@ fn unchanged_art_is_not_sampled_again() {
     let (moved, m) = doc(31.0, 50.0, json!({"frequency": 12}));
     art(&moved, &m).unwrap();
     assert_eq!(sampled(), before + 3);
+}
+
+/// Art made on another thread, as other tests make it, leaves the art kept on this one, while as
+/// much new art on this thread pushes it out.
+#[test]
+fn halftones_of_another_thread_do_not_push_out_the_art_kept_on_this_one() {
+    let fill_cache = || {
+        for k in 0..KEPT {
+            let (other, m) = doc(60.0 + k as f64, 20.0, json!({"frequency": 12}));
+            assert!(art(&other, &m).is_some(), "halftone {k} is made");
+        }
+    };
+    let (d, n) = doc(35.0, 50.0, json!({"frequency": 12}));
+    let first = art(&d, &n);
+    assert!(first.is_some());
+    std::thread::scope(|s| {
+        s.spawn(fill_cache);
+    });
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before, "the art is still kept");
+    fill_cache();
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before + 1, "the art used longest ago is let go");
 }
 
 /// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
