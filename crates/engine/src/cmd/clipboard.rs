@@ -48,7 +48,7 @@ use crate::DocState;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
-        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
+        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty), the size of what they draw (brush art and effects included), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
         cmd!(
             query "clipboard.importSvg",
             "Load SVG into Clipboard",
@@ -697,9 +697,15 @@ impl Clipboard {
         let d = &*d.with_open_fills_hidden();
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
         let flat = super::rasterfx::flatten_pixel_effects(d);
+        let d = flat.as_ref().unwrap_or(d);
         Some(vectorcraft_svg::export(
-            flat.as_ref().unwrap_or(d),
-            &vectorcraft_svg::ExportOptions { artboard: None, object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() },
+            d,
+            &vectorcraft_svg::ExportOptions {
+                artboard: None,
+                art_bounds: super::fileio::svg_art_page_bounds(d, false),
+                object_ids: vectorcraft_svg::ObjectIds::Minimal,
+                ..Default::default()
+            },
         ))
     }
 }

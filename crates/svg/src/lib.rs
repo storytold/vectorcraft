@@ -287,6 +287,12 @@ pub struct ExportOptions {
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
     pub artboard: Option<usize>,
+    /// The bounds of all art for a file without an artboard, as the caller measures what the art
+    /// draws. `None` measures the art by its paths and plain strokes ([`Document::art_bounds`]),
+    /// without brush art or effects written as filters. Callers set it with `artboard`, so it is not
+    /// deserialized either.
+    #[serde(skip)]
+    pub art_bounds: Option<craft_geom::Rect>,
     /// The file is the one artboard `artboard` names, exported on its own (Export As with Use
     /// Artboards, Export for Screens, Asset Export, an `artboard`/`range` param): its `<title>` is
     /// the artboard's name, else (unnamed) the document's title (#3544). Off, the file stands for
@@ -356,6 +362,7 @@ impl Default for ExportOptions {
         Self {
             editor_markers: false,
             artboard: Some(0),
+            art_bounds: None,
             artboard_title: false,
             styling: Styling::PresentationAttributes,
             decimals: 3,

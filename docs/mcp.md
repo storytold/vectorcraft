@@ -3009,8 +3009,13 @@ Omitted options use the dialog defaults. Nonpositive resolutions are rejected wh
 Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true` writes one file per artboard (all,
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
-its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included.
-`artboard.fitToArt` measures the art the same way, except that it measures a brushed stroke by the stroke's width.
+its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included. An SVG
+of a document without artboards and `clipboard.exportSvg` are sized the same way. An SVG sized by its art that
+keeps hidden art (`hiddenLayers: true`) is large enough for that art too, except the hidden members of compound shapes
+and Pathfinder effects, which the file does not hold. One written as SVG Tiny has no room for the shadows, glows, blurs
+and feathers that the file leaves out. An SVG of an artboard keeps the artboard's size.
+`artboard.fitToArt` measures the art on its artboard the same way, except that it measures a brushed stroke by the
+stroke's width. It leaves room for the brush art of the brushed strokes in a blend, envelope or repeat.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
@@ -15899,7 +15904,7 @@ inner lobes, so a crop can have empty space where a lobe was left out. The crop 
 of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
 instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
 their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
-brushed stroke by its width.
+brushed stroke by its width, and leaves room for the brush art of the brushed strokes in a blend, envelope or repeat.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -19178,7 +19183,7 @@ only `category` when given, else every category) and the package report write.
 Object → Slice cuts the art into the pieces web output saves. User slices are rectangles of their own (ids from the
 object id counter); `object.slice.make` turns the selected objects into object slices, whose slice follows the
 object's bounds; auto slices fill what no other slice covers (the artboards with Clip to Artboard on, the default,
-else the art and the slices). `slice.list` returns every slice as laid out,
+else the slices and the art with its brush art and effects). `slice.list` returns every slice as laid out,
 numbered left to right and top to bottom: `{number, id (null for auto slices), source: user|object|auto, name, x, y,
 width, height, options, selected}`, plus `clipToArtboard`, `hidden` and `locked`.
 

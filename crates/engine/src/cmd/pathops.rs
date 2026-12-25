@@ -2023,7 +2023,7 @@ fn makes_art_with_others(d: &Document, n: &Node) -> bool {
 
 /// Does a Pathfinder operation make what group `n` draws from the paths in it, without the looks of
 /// the groups in it: is it a compound shape, or has it a Pathfinder effect other than Trap?
-fn cuts_members(n: &Node) -> bool {
+pub(super) fn cuts_members(n: &Node) -> bool {
     let cuts = |e: &Effect| e.visible && vectorcraft_render::effects::takes_pathfinder_options(&e.id);
     n.is_compound_shape() || (vectorcraft_render::effects::has_pathfinder(n) && n.appearance.effects.iter().any(cuts))
 }

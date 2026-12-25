@@ -29,8 +29,8 @@ const PLACEMENTS: usize = 4096;
 /// for the template layers that the effects of a group or layer read ([`keeps_undrawn`]). A clip
 /// group or clipping layer draws only its clipping path's. Inline graphics are measured by
 /// their placed symbol art. Blends, envelopes and repeats are measured by their evaluated art,
-/// with cull bounds grown by the source members' brush reach as a fallback when
-/// evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
+/// with cull bounds grown by the brush reach of the source members and of a blend's steps as a
+/// fallback when evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let left = Cell::new(PLACEMENTS);
@@ -41,6 +41,8 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
         reach: Cell::new(0.0),
         depth: 0,
         inline_depth: Cell::new(0),
+        in_step: Cell::new(false),
+        nested_blends: Cell::new(PLACEMENTS),
         symbol_brushes: Default::default(),
         file_brushes: &RefCell::new(HashMap::new()),
     }
@@ -74,6 +76,10 @@ struct Measure<'a, 'd> {
     depth: usize,
     /// How many inline graphics enclose the measured art.
     inline_depth: Cell<u32>,
+    /// Whether the measured art is a step of a blend.
+    in_step: Cell<bool>,
+    /// The remaining blends inside steps whose painted keys count.
+    nested_blends: Cell<usize>,
     /// Source brush bounds and reach, one per symbol and set of appearance changes in this document.
     symbol_brushes: RefCell<HashMap<String, Vec<SymbolBrushBounds>>>,
     /// Source brush bounds and reach of placed files, shared across documents at each placed document and inline nesting depth.
@@ -128,17 +134,29 @@ impl Measure<'_, '_> {
             }
             let previous = self.reach.replace(0.0);
             let mut scale = 1.0_f64;
-            // The steps of a blend can draw brush art that its keys do not: a step takes the brush of
-            // the nearer key, and its opacity and stroke weight lie between those of both keys.
+            // The steps of a blend can draw brush art that its keys do not, or draw it wider: a step
+            // takes the brush of the nearer key, and its opacity, stroke weight and shape lie between
+            // those of both keys. A step copies the blends in its keys: painted keys count in the first
+            // `PLACEMENTS` blends met inside steps, as each level of nested blends multiplies the steps.
             if let NodeKind::Blend { children, spec } = &n.kind {
+                let in_step = self.in_step.replace(true);
                 let undrawn = |n: &Node| {
                     let faint =
                         |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (s.opacity <= 0.0 || s.width <= 0.0));
                     !n.visible || n.opacity <= 0.0 || n.appearance.items.iter().any(faint)
                 };
-                vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, |step| {
+                let left = self.nested_blends.get();
+                if in_step {
+                    self.nested_blends.set(left.saturating_sub(1));
+                }
+                let painted = |n: &Node| {
+                    (!in_step || left > 0)
+                        && (vectorcraft_brush::has_brush(n) || effects::has_painted_effects(n) || n.children().is_none() && self.may_draw_brush(n))
+                };
+                vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, painted, |step| {
                     let _ = self.object(&step);
                 });
+                self.in_step.set(in_step);
             }
             for c in n.children().into_iter().flatten() {
                 let _ = self.object(c);
@@ -323,7 +341,10 @@ impl Measure<'_, '_> {
                 show_templates(&mut art);
             }
             let previous = self.reach.replace(0.0);
+            // The entry also counts for instances outside a blend's steps.
+            let in_step = self.in_step.replace(false);
             let b = self.object(&art);
+            self.in_step.set(in_step);
             let reach = self.reach.replace(previous);
             if let Some(entry) = self.symbol_brushes.borrow_mut().get_mut(symbol).and_then(|entries| entries.get_mut(index)) {
                 entry.bounds = b;
@@ -346,6 +367,8 @@ impl Measure<'_, '_> {
             reach: Cell::new(0.0),
             depth: self.depth + 1,
             inline_depth: Cell::new(self.inline_depth.get()),
+            in_step: Cell::new(false),
+            nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
             file_brushes: self.file_brushes,
         };
@@ -542,4 +565,101 @@ fn show_templates(n: &mut Node) {
 fn geometric_scale(xf: Affine) -> f64 {
     let [a, b, c, d, _, _] = xf.as_coeffs();
     (a.abs() + c.abs()).max(b.abs() + d.abs())
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::text::{InlineArt, TextRun};
+    use vectorcraft_doc::{Appearance, CharStyle, LinkInfo, NodeId, PlacedDocument, Symbol, TextObject};
+
+    use super::*;
+
+    /// A document whose symbol Nib is a line drawn with a 100 pt nib, and type that shows the symbol
+    /// inline.
+    fn inline_nib_file() -> (Document, Node) {
+        let mut file = Document::new(200.0, 100.0);
+        let mut lib = vectorcraft_brush::library(&file);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 100.0;
+        vectorcraft_brush::store(&mut file, &lib);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let line = Node::path(NodeId(1), shapes::line(Point::new(50.0, 40.0), Point::new(50.0, 60.0)), look);
+        file.symbols.push(Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(20.0, 50.0), "A", style.clone());
+        t.runs.push(TextRun::inline(InlineArt::new("Nib"), style));
+        (file, Node::new(NodeId(2), NodeKind::Text(Box::new(t))))
+    }
+
+    /// Past the placement budget, a placed file's cached measurement counts for one inline nesting
+    /// depth: at the deepest one its type draws no inline graphics, and outside inline graphics it
+    /// does.
+    #[test]
+    fn the_cached_brush_reach_of_a_placed_file_is_per_inline_depth() {
+        let (file, art) = inline_nib_file();
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/card.vectorcraft"),
+            key: "inline-depth".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 200.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(200.0, 100.0);
+        doc.keep_placed_read(&placed, Arc::new(b"inline nib".to_vec()), (file, art, Rect::new(0.0, 0.0, 200.0, 100.0)));
+        let _reads = doc.use_prepared_placed_reads();
+        let node = Node::new(NodeId(3), NodeKind::PlacedDocument(Box::new(placed)));
+
+        let symbols = doc.symbol_boxes();
+        let measure = Measure {
+            symbols: &symbols,
+            brushes: Default::default(),
+            left: &Cell::new(0),
+            reach: Cell::new(0.0),
+            depth: 0,
+            inline_depth: Cell::new(vectorcraft_doc::MAX_INLINE_DEPTH),
+            in_step: Cell::new(false),
+            nested_blends: Cell::new(PLACEMENTS),
+            symbol_brushes: Default::default(),
+            file_brushes: &RefCell::new(HashMap::new()),
+        };
+        measure.object(&node);
+        assert_eq!(measure.reach.get(), 0.0, "at the deepest inline nesting");
+        measure.inline_depth.set(0);
+        measure.object(&node);
+        assert!(measure.reach.get() > 1.0, "outside inline graphics: {}", measure.reach.get());
+    }
+
+    /// Past the placement budget, the brush art of an inline graphic in type turned by 45° has room for
+    /// the turned corners of its 50 pt reach, also when the symbol's natural size is a tenth of its art.
+    #[test]
+    fn the_estimated_brush_reach_of_an_inline_graphic_allows_for_turned_type() {
+        let (mut doc, mut node) = inline_nib_file();
+        doc.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Nib": [2.0, 2.0] }));
+        let NodeKind::Text(t) = &mut node.kind else { panic!("type") };
+        t.xf = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let symbols = doc.symbol_boxes();
+        let measure = Measure {
+            symbols: &symbols,
+            brushes: Default::default(),
+            left: &Cell::new(0),
+            reach: Cell::new(0.0),
+            depth: 0,
+            inline_depth: Cell::new(0),
+            in_step: Cell::new(false),
+            nested_blends: Cell::new(PLACEMENTS),
+            symbol_brushes: Default::default(),
+            file_brushes: &RefCell::new(HashMap::new()),
+        };
+        measure.object(&node);
+        let reach = measure.reach.get();
+        assert!(reach >= 70.0, "the room for the turned reach: {reach}");
+    }
 }

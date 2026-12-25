@@ -94,6 +94,153 @@ fn the_art_s_bounds_of_an_export_hold_its_brush_art() {
     assert!((w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "{w} × {h}");
 }
 
+/// With the slices not clipped to the artboards, the tiles of Save for Web cover the brush art that
+/// its image holds, and `slice.list` gives the same rectangles.
+#[test]
+fn auto_slices_hold_the_brush_art_of_the_image() {
+    let (mut s, _, at) = nib_session();
+    s.execute("object.slice.create", &json!({"x": at.x + 45.0, "y": at.y + 45.0, "width": 10, "height": 10})).unwrap();
+    s.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
+    let list = s.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+    let side = |v: &Value, key: &str| v[key].as_f64().unwrap();
+    let tiles = list.iter().map(|v| Rect::from_origin_size((side(v, "x"), side(v, "y")), (side(v, "width"), side(v, "height"))));
+    let covered = tiles.reduce(|a, b| a.union(b)).unwrap();
+    assert!(near(covered, NIB + at.to_vec2(), 0.5), "{covered:?}");
+
+    let r = s.execute("document.exportForWeb", &json!({"format": "png24", "slices": "all", "clipToArtboard": false})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), list.len());
+    let pixels: f64 = files.iter().map(|f| png_size(&b64(f))).map(|(w, h)| w * h).sum();
+    assert_eq!(pixels, side(&r, "width") * side(&r, "height"), "every pixel of the image is in one tile");
+}
+
+/// The width and height of the `viewBox` of an SVG file.
+fn view_size(svg: &str) -> (f64, f64) {
+    let view = svg.split_once("viewBox=\"").unwrap().1.split('"').next().unwrap();
+    let v: Vec<f64> = view.split_whitespace().map(|n| n.parse().unwrap()).collect();
+    (v[2], v[3])
+}
+
+/// An SVG of the art's bounds, an SVG of a document without artboards and the SVG of copied objects
+/// are the size of the brush art. A drop shadow's reach counts too, except in SVG Tiny, which leaves
+/// the shadow out.
+#[test]
+fn an_svg_of_the_art_holds_its_brush_art() {
+    let (mut s, id, _) = nib_session();
+    let bounds_only = json!({"format": "svg", "useArtboards": false});
+    let export = |s: &mut Session, params: &Value| view_size(std::str::from_utf8(&b64(&s.execute("document.export", params).unwrap())).unwrap());
+    let is_nib = |(w, h): (f64, f64)| (w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0;
+
+    let size = export(&mut s, &bounds_only);
+    assert!(is_nib(size), "without artboards chosen: {size:?}");
+
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+    let size = view_size(copied["svg"].as_str().unwrap());
+    assert!(is_nib(size), "copied: {size:?}");
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.artboards.clear();
+    let size = export(&mut s, &json!({"format": "svg"}));
+    assert!(is_nib(size), "a document without artboards: {size:?}");
+
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 30, "y": 0, "blur": 0}), visible: true };
+    doc.node_mut(id).unwrap().appearance.effects.push(shadow);
+    let (w, h) = export(&mut s, &bounds_only);
+    assert!(w > 48.0 && h > 39.0, "with a shadow 30 pt to the right: {w} × {h}");
+    let size = export(&mut s, &json!({"format": "svg", "useArtboards": false, "profile": "tiny12"}));
+    assert!(is_nib(size), "SVG Tiny without the shadow: {size:?}");
+}
+
+/// Hidden art counts toward an SVG of the art's bounds when the file keeps it, and not otherwise.
+#[test]
+fn an_svg_of_the_art_holds_the_hidden_art_it_keeps() {
+    let (mut s, _, at) = nib_session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut hidden = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(at.x + 40.0, at.y + 30.0, at.x + 160.0, at.y + 40.0)), look);
+    hidden.visible = false;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, hidden).unwrap();
+    for (keep, width) in [(false, 20.0), (true, 120.0)] {
+        let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": keep})).unwrap();
+        let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
+        assert!((w - width).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "hiddenLayers {keep}: {w} × {h}");
+    }
+}
+
+/// With `hiddenLayers`, the page is the size of the result of a Pathfinder effect, shown or hidden:
+/// the file has nothing of a hidden member. Shown, the one here would cut the result of Intersect to
+/// 10 × 10 pt, and Add would take it in, 50 pt to the right. The group has a fill of its own, so it is
+/// measured by that result and not by its members too.
+#[test]
+fn an_svg_of_the_art_holds_a_pathfinder_result_beside_a_hidden_member() {
+    for (effect, right) in [("pathfinder.intersect", 0.0), ("pathfinder.add", 150.0)] {
+        let mut s = Session::new();
+        let mut doc = Document::new(200.0, 200.0);
+        let at = doc.artboards[0].rect.origin();
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut square = |x: f64, side: f64, visible: bool| {
+            let origin = Point::new(at.x + x, at.y);
+            let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::from_origin_size(origin, (side, side))), look.clone());
+            n.visible = visible;
+            Arc::new(n)
+        };
+        let members = vec![square(0.0, 100.0, true), square(0.0, 100.0, true), square(right, 10.0, false)];
+        let mut group = Node::group(doc.alloc_id(), members);
+        group.appearance = look.into();
+        group.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        let layer = doc.layers[0].id;
+        let group = doc.insert(Some(layer), 0, group).unwrap();
+        s.add_document(doc, None);
+        for (group_shown, keep) in [(true, false), (true, true), (false, true)] {
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(group).unwrap().visible = group_shown;
+            let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": keep})).unwrap();
+            let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
+            let square = (w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0;
+            assert!(square, "{effect}, group shown {group_shown}, hiddenLayers {keep}: {w} × {h}");
+        }
+    }
+}
+
+/// As [`an_svg_of_the_art_holds_a_pathfinder_result_beside_a_hidden_member`], for a clipping layer.
+/// Shown, the hidden member 50 pt to the right would be part of the result of Add, and the hidden
+/// clipping path would cut the result of Intersect to 10 × 10 pt.
+#[test]
+fn an_svg_of_the_art_holds_a_clipping_layer_s_pathfinder_result_beside_a_hidden_member() {
+    // Each member's distance from the left edge, its side and whether it is shown, the clipping path first.
+    let add = [(0.0, 100.0, true), (0.0, 100.0, true), (150.0, 10.0, false)];
+    let intersect = [(0.0, 10.0, false), (0.0, 100.0, true), (0.0, 100.0, true)];
+    for (effect, members) in [("pathfinder.add", add), ("pathfinder.intersect", intersect)] {
+        let mut s = Session::new();
+        let mut doc = Document::new(200.0, 200.0);
+        let at = doc.artboards[0].rect.origin();
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut squares = members.map(|(x, side, visible)| {
+            let origin = Point::new(at.x + x, at.y);
+            let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::from_origin_size(origin, (side, side))), look.clone());
+            n.visible = visible;
+            n
+        });
+        squares[0].set_clipping_path(true);
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let NodeKind::Layer { clip, children, .. } = &mut layer.kind else { panic!("expected a layer") };
+        *clip = true;
+        *children = squares.into_iter().map(Arc::new).collect();
+        layer.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        s.add_document(doc, None);
+        for layer_shown in [true, false] {
+            Arc::make_mut(&mut Arc::make_mut(&mut s.doc_mut().unwrap().doc).layers[0]).visible = layer_shown;
+            let r = s.execute("document.export", &json!({"format": "svg", "useArtboards": false, "hiddenLayers": true})).unwrap();
+            let (w, h) = view_size(std::str::from_utf8(&b64(&r)).unwrap());
+            let square = (w - 100.0).abs() <= 1.0 && (h - 100.0).abs() <= 1.0;
+            assert!(square, "{effect}, layer shown {layer_shown}: {w} × {h}");
+        }
+    }
+}
+
 #[test]
 fn export_for_screens_of_the_full_document_holds_its_brush_art() {
     let (mut s, _, _) = nib_session();

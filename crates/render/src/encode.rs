@@ -20,8 +20,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
+use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+use crate::effects::stroke::without_lobe_fallback;
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
 
 /// A raster file format.
@@ -299,6 +301,22 @@ pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = doc.with_open_fills_hidden();
     let symbols = drawn.symbol_boxes();
     drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+}
+
+/// The slices of `doc` as laid out ([`Document::slice_layout`]), with auto slices that also hold the
+/// brush art and effects an export draws ([`output_bounds`]) when Clip to Artboard is off. The canvas,
+/// `slice.list` and Save for Web share it, so a slice has the same number and rectangle in each.
+pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.slice_layout_with(|| slice_reach(doc))
+}
+
+/// What the auto slices of [`slice_layout`] hold besides the art by its stroke widths. Strokes met
+/// while measuring count for no export warning: what is written may not show them.
+pub fn slice_reach(doc: &Document) -> Option<Rect> {
+    let uncut = uncut_strokes();
+    let bounds = without_lobe_fallback(|| output_bounds(&doc.without_edit_modes()));
+    restore_uncut_strokes(uncut);
+    bounds
 }
 
 /// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its
