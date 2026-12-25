@@ -8,14 +8,14 @@ use super::slots::{
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_text_objects, symbol_type_made, symbols_hold_type,
-    take_symbol_type, without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type, take_symbol_type,
+    without_instance_type,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use vectorcraft_doc::{ImageBlob, PlacedDocument, Symbol};
+use vectorcraft_doc::{Appearance, ImageBlob, PlacedDocument, Symbol};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -56,6 +56,7 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     pattern_frame: None,
     keep_fit_when_flat: false,
     repeater_extent: false,
+    stroke_scale: None,
     keep_box_angle: false,
 };
 
@@ -657,7 +658,7 @@ pub(super) fn build_weighing(
     let mut read = StoryReads::of(texts);
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made } = take_symbol_type(
+    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled } = take_symbol_type(
         &mut doc,
         &mut read,
         (&slot_frames, center),
@@ -853,7 +854,7 @@ pub(super) fn build_weighing(
             notes.push(ai::LINKED_PREVIEWS.to_string());
         }
     }
-    notes.extend(plain_type_note(&doc, &type_left_plain, &filled, &retyped_ids));
+    notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &retyped_ids));
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
@@ -867,8 +868,11 @@ pub(super) fn build_weighing(
         });
         // The symbols' type is made without the art's scale, which the styles are defined at.
         let scale = crate::import::ate::art_scale(to_doc);
-        let in_symbols = symbol_text_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)? / scale, *in_symbols.get(id)?)));
+        let in_symbols = symbol_objects(&doc);
+        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
+            let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
+            Some((read.own_scale(*story, *frame)? / scale, &**t))
+        });
         let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
         doc.char_styles = texts.character_style_defs(scale, &character_scales).into();
@@ -888,20 +892,54 @@ pub(super) fn build_weighing(
 
 /// The note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
 /// art style, with nothing of the type its look showed beside it, whether as type or as the art drawn
-/// for it. `filled` has what each text slot of the layers became, and `retyped` the type a live
-/// envelope holds in place of a text object.
+/// for it. `layers` and `symbols` have what each text slot of the layers and of the symbols' art
+/// became, and `retyped` the type a live envelope holds in place of a text object.
 fn plain_type_note(
     doc: &Document,
     left: &[ai::TypeLeftPlain],
-    filled: &std::collections::HashMap<NodeId, Filled>,
+    [layers, symbols]: [&std::collections::HashMap<NodeId, Filled>; 2],
     retyped: &std::collections::HashMap<NodeId, NodeId>,
 ) -> Option<String> {
-    let is_type = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
-    let came_in = |slot: &NodeId| filled.get(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
+    if left.is_empty() {
+        return None;
+    }
+    let in_symbols = symbol_objects(doc);
+    let filled = |slot: &NodeId| layers.get(slot).or_else(|| symbols.get(slot));
+    let object = |id: &NodeId| in_symbols.get(id).copied().or_else(|| doc.node(*id));
+    let type_of = |id: &NodeId| object(id).filter(|n| matches!(n.kind, NodeKind::Text(_)));
+    let types = |f: &Filled| -> Vec<&Node> { f.text.iter().filter_map(|id| type_of(id).or_else(|| retyped.get(id).and_then(type_of))).collect() };
+    let came_in = |slot: &NodeId| filled(slot).is_some_and(|f| !types(f).is_empty());
     // Anything left of the type beside a copy draws there, as other art in the look does: warped type
     // as its drawn look (under its own id), the page's type as outlines, or its painted frame alone.
-    let drawn = |slot: &NodeId| came_in(slot) || filled.get(slot).is_some_and(|f| f.objects.iter().any(|id| doc.node(*id).is_some()));
+    // The type and its frame, which may be a path beside it, are taken together: they draw there
+    // unless all their paints are hidden or fully transparent.
+    let drawn = |slot: &NodeId| {
+        filled(slot).is_some_and(|f| {
+            let objects = f.objects.iter().filter_map(object);
+            objects.chain(types(f)).map(paint_shows).max().is_some_and(|shows| shows != Some(false))
+        })
+    };
     left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(drawn)).then(|| ai::TYPE_STYLE_UNREAD.to_string())
+}
+
+/// Does a paint of `n` or of an object in it show? `None` when there is no paint at all, and
+/// `Some(false)` when every fill and stroke is hidden or fully transparent, or in an object that is.
+/// The paints of type are its object's, its frame's and its characters'. An object other than type, a
+/// path, a compound path or a group shows. `n`'s own visibility and opacity don't count.
+fn paint_shows(n: &Node) -> Option<bool> {
+    let shows = |a: &Appearance| a.items.iter().filter(|i| !i.paint().is_none()).map(|i| i.visible() && i.opacity() > 0.0).max();
+    let inside = match (&n.kind, n.children()) {
+        (NodeKind::Text(t), _) => {
+            let characters = t.runs.iter().any(|r| !r.text.is_empty() && (!r.style.fill.is_none() || r.style.has_stroke()));
+            characters.then_some(true).max(t.type_path_paint.as_deref().and_then(shows))
+        }
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => None,
+        (NodeKind::Group { .. }, Some(children)) => {
+            children.iter().map(|c| if c.visible && c.opacity > 0.0 { paint_shows(c) } else { Some(false) }).max().flatten()
+        }
+        _ => Some(true),
+    };
+    shows(&n.appearance).max(inside)
 }
 
 /// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its
@@ -2514,6 +2552,7 @@ fn last_boards(boards: &[vectorcraft_doc::Artboard], pages: &[Rect]) -> Option<V
 /// those of the page's size (`fits`) that leave an artboard for each later page ([`last_boards`]),
 /// the one whose art draws most like the page, the first of them on a tie. Else (and for an EPS,
 /// whose page is its art) the first artboard (0).
+#[inline(never)]
 fn shown_artboard(doc: &Document, visible: &Document, page: Page, page_rect: Rect, fits: impl Fn(&Rect) -> bool) -> usize {
     if page.of_art() || visible.artboards.len() >= doc.artboards.len() {
         return 0;
@@ -2571,6 +2610,7 @@ fn pages_touched(bounds: Rect, pages: &[Rect], margin: f64) -> Vec<usize> {
 /// later pages together, each page's candidates in order: a page takes the best of its candidates
 /// that were weighed, or its first candidate when none of them were. `None` when the pages have no
 /// such artboards.
+#[inline(never)]
 fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect]) -> Option<Vec<vectorcraft_doc::Artboard>> {
     let boards = &doc.artboards;
     let same = |j: usize, p: &Rect| boards.get(j).is_some_and(|a| board_fits(a, p));
@@ -2849,13 +2889,13 @@ const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nest
 
 /// Where [`place_frame_paint`] put a frame it made a path of: in a group that takes the slot's place,
 /// or beside what takes it, where the depth limit merges that group away.
-enum PlacedFrame {
+pub(super) enum PlacedFrame {
     Group(NodeId),
     Beside(NodeId),
 }
 
 /// What each slot became (`filled`) holds its frame too.
-fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
+pub(super) fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
     for (slot, placed) in framed {
         let objects = &mut filled.entry(slot).or_default().objects;
         match placed {
@@ -2888,7 +2928,7 @@ fn parts_grouped(slot: &Node, parts: &[Arc<Node>]) -> bool {
 /// masks of their own, the frame is one of them, masked as they are. Where a group round them would take
 /// them past the depth limit, it is one of them with no group, or its paint is left out where they
 /// would be grouped for the slot's sake. The frames, by their slot.
-fn place_frame_paint(
+pub(super) fn place_frame_paint(
     doc: &mut Document,
     infos: &[SlotInfo],
     content: &mut [Content],
@@ -3842,6 +3882,7 @@ mod candidate_tests {
             assert_eq!(resolve_text_wrap(&mut doc).is_ok(), ok, "{texts} text objects");
             // Nor is anything copied on the way, as the placed files' other placement does.
             relayout_wrapped(&mut doc);
+            // test-lint: allow all-unguarded ids holds one id for each of the 150 or 250 text objects
             assert!(ids.iter().all(|id| wrap_shapes(&doc, *id) == usize::from(ok)), "{texts} text objects");
         }
     }
@@ -5006,6 +5047,89 @@ mod candidate_tests {
         });
         assert_eq!(texts.len(), 12, "{:?}", once.1);
         assert!(texts.iter().enumerate().all(|(i, t)| *t == format!("Story {i}")), "{texts:?}");
+    }
+
+    /// An appearance of one black fill.
+    fn one_fill(visible: bool, opacity: f32) -> Appearance {
+        let layer = vectorcraft_doc::FillLayer {
+            visible,
+            opacity,
+            ..vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK))
+        };
+        Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(layer)], ..Default::default() }
+    }
+
+    /// Point type "Side" with the paint `characters`.
+    fn side_type(id: NodeId, characters: vectorcraft_color::Paint) -> Node {
+        let style = vectorcraft_doc::CharStyle { fill: characters, ..Default::default() };
+        Node::new(id, NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Side", style))))
+    }
+
+    #[test]
+    fn type_with_a_paint_that_shows_on_its_object_frame_or_characters_is_seen() {
+        use vectorcraft_color::{Color, Paint};
+        let (clear, hidden, shown) = (|| one_fill(true, 0.0), || one_fill(false, 1.0), || one_fill(true, 0.5));
+        for (what, object, frame, characters, expected) in [
+            ("a transparent fill", clear(), None, Paint::None, Some(false)),
+            ("a hidden fill", hidden(), None, Paint::None, Some(false)),
+            ("a fill that shows", shown(), None, Paint::None, Some(true)),
+            ("a transparent frame", clear(), Some(clear()), Paint::None, Some(false)),
+            ("a frame that shows", clear(), Some(shown()), Paint::None, Some(true)),
+            ("characters that show", clear(), None, Paint::solid(Color::BLACK), Some(true)),
+            ("no paint at all", Appearance::default(), None, Paint::None, None),
+        ] {
+            let mut node = side_type(NodeId(1), characters);
+            if let NodeKind::Text(text) = &mut node.kind {
+                text.type_path_paint = frame.map(Box::new);
+            }
+            node.appearance = object.into();
+            assert_eq!(paint_shows(&node), expected, "{what}");
+        }
+    }
+
+    /// Type beside type that lost its look may have its frame as a path, in a group with it or
+    /// before it ([`frames_join_slots`]): it draws there when a paint of the frame or the type shows.
+    #[test]
+    fn type_whose_frame_is_a_path_beside_it_draws_when_a_paint_of_either_shows() {
+        use vectorcraft_color::{Color, Paint};
+        // GUARDS: the group of a frame and its type counted as art that draws whatever its paints.
+        for (what, frame, characters, noted) in [
+            ("a transparent frame", one_fill(true, 0.0), Paint::None, true),
+            ("a hidden fill on the frame", one_fill(false, 1.0), Paint::None, true),
+            ("a frame that shows", one_fill(true, 0.5), Paint::None, false),
+            ("characters that show", one_fill(true, 0.0), Paint::solid(Color::BLACK), false),
+            ("no paint at all", Appearance::default(), Paint::None, false),
+        ] {
+            for (grouped, in_symbol) in [(true, false), (false, false), (true, true), (false, true)] {
+                let mut doc = Document::new(100.0, 100.0);
+                let [plain, side, path, group] = [(); 4].map(|()| doc.alloc_id());
+                let frame = Node::path(path, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), frame.clone());
+                let framed = vec![Arc::new(frame), Arc::new(side_type(side, characters.clone()))];
+                let layer = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+                layer.push(Arc::new(side_type(plain, Paint::solid(Color::BLACK))));
+                let objects = if grouped {
+                    layer.push(Arc::new(Node::group(group, framed)));
+                    vec![group]
+                } else {
+                    layer.extend(framed);
+                    vec![path, side]
+                };
+                if in_symbol {
+                    let art = Arc::new(Node::group(NodeId(1000), std::mem::take(layer)));
+                    doc.symbols.push(Symbol { name: "Tag".into(), art, dynamic: false });
+                }
+                let (plain_slot, side_slot) = (NodeId(1001), NodeId(1002));
+                let filled = std::collections::HashMap::from([
+                    (plain_slot, Filled { text: vec![plain], objects: vec![plain] }),
+                    (side_slot, Filled { text: vec![side], objects }),
+                ]);
+                let left = [ai::TypeLeftPlain { slot: plain_slot, beside: vec![side_slot] }];
+                let none = std::collections::HashMap::new();
+                let filled = if in_symbol { [&none, &filled] } else { [&filled, &none] };
+                let note = plain_type_note(&doc, &left, filled, &Default::default());
+                assert_eq!(note.is_some(), noted, "{what}, grouped: {grouped}, in a symbol: {in_symbol}");
+            }
+        }
     }
 
     /// The check and the build of layers that open without the page, 2,000 objects of point type in

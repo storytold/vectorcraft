@@ -94,7 +94,7 @@ impl eframe::App for App {
         {
             let bar = vectorcraft_ui_egui::chrome::APP_BAR_HEIGHT;
             let inset = mac_window::center_buttons(frame, ui.ctx().zoom_factor(), bar);
-            self.app.titlebar_inset = inset.unwrap_or(mac_window::DEFAULT_INSET);
+            self.app.titlebar_inset = inset.unwrap_or(0.0);
         }
         // macOS converts the frame from sRGB to the display's profile (#2249).
         #[cfg(all(target_os = "macos", feature = "wgpu"))]

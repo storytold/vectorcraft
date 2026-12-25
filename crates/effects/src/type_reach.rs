@@ -15,18 +15,19 @@ use vectorcraft_text::FontDb;
 pub type ProjectedBounds = fn(&SymbolBoxes, &Node) -> Option<Rect>;
 
 /// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
-/// characters' strokes, miter spikes included, and by `outset`: on a path they stand above it and
-/// run past its ends, in an area they can hang past its frame, where its own box
-/// ([`Node::visual_bounds_with`]) doesn't.
-pub fn glyphs_box(t: &TextObject, outset: f64) -> Option<Rect> {
+/// characters' strokes, miter spikes included, the strokes in its inline graphics
+/// ([`SymbolBoxes::inline_outset`]), and by `outset`: on a path they stand above it and run past its
+/// ends, in an area they can hang past its frame, where its own box ([`Node::visual_bounds_with`])
+/// doesn't.
+pub fn glyphs_box(symbols: &SymbolBoxes, t: &TextObject, outset: f64) -> Option<Rect> {
     let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(FontDb::global(), t).bounds);
-    let o = outset.max(t.char_paint_reach());
+    let o = outset.max(t.char_paint_reach()).max(symbols.inline_outset(t));
     (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
 }
 
 /// How far `outer` reaches past `inner` on its farthest side: 0 when either has no box, and for
 /// differences that only rounding makes.
-fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
+pub fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
     let (Some(o), Some(i)) = (outer, inner) else { return 0.0 };
     let past = [i.x0 - o.x0, i.y0 - o.y0, o.x1 - i.x1, o.y1 - i.y1].into_iter().fold(0.0, f64::max);
     if past > 1e-6 { past } else { 0.0 }
@@ -38,7 +39,7 @@ fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
 /// kind of object.
 pub fn type_reach_past(symbols: &SymbolBoxes, n: &Node, projected: ProjectedBounds) -> f64 {
     let NodeKind::Text(t) = &n.kind else { return 0.0 };
-    let drawn = if n.projection().is_some() { projected(symbols, n) } else { glyphs_box(t, n.appearance.outset()) };
+    let drawn = if n.projection().is_some() { projected(symbols, n) } else { glyphs_box(symbols, t, n.appearance.outset()) };
     past_box(drawn, n.visual_bounds_with(symbols))
 }
 
@@ -147,7 +148,7 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
                 }
                 placed_type_reach_inner(symbols, &characters, counting)
             } else if count_paint {
-                let drawn = if n.projection().is_some() { projected(symbols, n) } else { glyphs_box(t, 0.0) };
+                let drawn = if n.projection().is_some() { projected(symbols, n) } else { glyphs_box(symbols, t, 0.0) };
                 past_box(drawn, n.geometric_bounds_with(symbols))
             } else {
                 0.0

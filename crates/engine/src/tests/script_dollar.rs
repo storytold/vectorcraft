@@ -155,12 +155,14 @@ fn getenv_reads_only_its_names_and_setenv_changes_only_the_run() {
     for name in ["HOME", "PATH", "USERPROFILE", "TEMP", "lang", ""] {
         assert_eq!(value(&mut s, &format!("$.getenv('{name}')")), json!(null), "{name}");
     }
+    // test-lint: allow env-gate-unset the test compares with the process's value, set (as Windows does) or not
     let process = std::env::var("OS").ok();
     let before = value(&mut s, "$.getenv('OS')");
     if let Some(os) = process.as_deref().filter(|v| v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-@".contains(&b))) {
         assert_eq!(before, json!(os));
     }
     assert_eq!(value(&mut s, "($.setenv('OS', 'Test-1'), $.getenv('OS'))"), json!("Test-1"));
+    // test-lint: allow env-gate-unset the test compares with the process's value, set (as Windows does) or not
     assert_eq!(std::env::var("OS").ok(), process, "the process's environment stays as it was");
     assert_eq!(value(&mut s, "$.getenv('OS')"), before, "the next run reads the process's value again");
     assert!(thrown(&mut s, "$.setenv('HOME', 'x')").starts_with("Error"));
