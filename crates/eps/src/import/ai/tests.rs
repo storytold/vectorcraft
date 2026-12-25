@@ -2681,18 +2681,37 @@ fn a_text_s_slot_in_an_opacity_mask_holds_the_paint_of_its_frame() {
 
 /// In an opacity mask the drawn look of a text object is on `%_` lines as the object is, and
 /// `1 (…) XW` after the object says that it has one. Where the look stays, it draws the frame, so the
-/// object's slot doesn't hold the frame's paint as well.
+/// object's slot doesn't hold the frame's paint as well, whether or not the look holds a copy of the
+/// type. A look that draws nothing leaves the frame its paint.
 #[test]
 fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_again() {
-    let look = format!("u\n{RED}{}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let typed = format!("u\n{RED}{square}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n");
+    let paths = format!("u\n{RED}{square}f\nU\n");
+    // An effect that rasterizes leaves the look as one image.
+    let image = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 10 0 0 10 0 10 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let unpainted = format!("u\n{square}n\nU\n");
     let object = framed_text(0, 0.0, RED, "f");
-    for (style, painted) in [("", true), ("6 () XW\n", true), ("1 () XW\n", false), ("1 (Unlisted) XW\n", false)] {
+    let cases = [
+        (&typed, "", true),
+        (&typed, "6 () XW\n", true),
+        (&typed, "1 () XW\n", false),
+        (&typed, "1 (Unlisted) XW\n", false),
+        (&paths, "", true),
+        (&paths, "6 () XW\n", true),
+        (&paths, "1 () XW\n", false),
+        (&paths, "1 (Unlisted) XW\n", false),
+        (&image, "", true),
+        (&image, "1 () XW\n", false),
+        (&unpainted, "1 () XW\n", true),
+    ];
+    for (look, style, painted) in cases {
         let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{look}{object}{style}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
         let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
         let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
-        assert_eq!(in_mask.len(), 2, "{style:?}: {in_mask:#?}");
+        assert_eq!(in_mask.len(), 2, "{look}{style:?}: {in_mask:#?}");
         let frames = frame_paints(&in_mask);
-        assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "{style:?}: {frames:#?}");
+        assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "{look}{style:?}: {frames:#?}");
     }
 }
 

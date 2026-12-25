@@ -859,10 +859,12 @@ impl<'a> Reader<'a> {
             && !super::is_look_slot(object.name.as_deref())
             && self.hidden_ids.contains(&object.id)
             && self.hidden_ids.contains(&look.id) == hidden
-            && matches!(look.kind, NodeKind::Group { clip: false, .. })
+            && matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
         {
             type_copies = strip_look_type(look);
-            drawn_type = (type_copies > 0).then_some(object.id);
+            // `1 () XW` says that the object has a look, which may draw its type as paths or as an image.
+            let has_look = code == 1.0 && !self.text_looks.contains_key(&look.id) && draws(look, &HashSet::new());
+            drawn_type = (type_copies > 0 || has_look).then_some(object.id);
         }
         // That look draws the frame too, where it shows ([`Reader::text_frame`]): the frame is painted
         // only where the style takes the look's place.
