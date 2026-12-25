@@ -397,6 +397,15 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The objects in list `id`. A list that the file does not hold counts as an object left out, as
+    /// [`Step::Missing`] does. Id 0 is an empty list.
+    fn objects(&mut self, id: u32) -> &'a [u32] {
+        if id != 0 && !matches!(self.raw.get(id), Some(Rec::List { .. })) {
+            self.lost += 1;
+        }
+        self.list(id)
+    }
+
     fn pages(&mut self) -> Result<(Vec<Page>, Matrix), Error> {
         let found = self.page_rects()?;
         let rects = if found.is_empty() { self.fallback_page() } else { found };
@@ -471,7 +480,7 @@ impl<'a> Builder<'a> {
     }
 
     fn children(&mut self, list: u32, matrix: Matrix) -> Result<Vec<Item>, Error> {
-        let ids = self.list(list);
+        let ids = self.objects(list);
         // Charge also zero ids and entries the cycle or depth check skips.
         self.spend_work(ids.len())?;
         let mut out = Vec::new();
@@ -514,7 +523,7 @@ impl<'a> Builder<'a> {
             Step::Shape(shape) => Ok(self.shape_item(&shape, matrix)?.into_iter().collect()),
             Step::Symbol { class, matrix: local } => self.symbol(class, local, matrix),
             Step::Blend { lists: [objects, first, last], steps } => {
-                let objects = self.list(objects);
+                let objects = self.objects(objects);
                 self.spend_work(objects.len())?;
                 self.blends = self.blends.saturating_add(1);
                 let (blends, added) = (self.blends, self.added);
@@ -677,7 +686,7 @@ impl<'a> Builder<'a> {
     }
 
     fn clip_source(&mut self, list: u32, matrix: Matrix) -> Result<Vec<Item>, Error> {
-        let ids = self.list(list);
+        let ids = self.objects(list);
         self.spend_work(ids.len())?;
         let Some((&first, rest)) = ids.split_first() else { return Ok(vec![Item::Group(Vec::new())]) };
         let was_mask = self.mask_only;
@@ -710,7 +719,7 @@ impl<'a> Builder<'a> {
     /// Returns the style they are painted with: that of its first path with one, else its own
     /// `style`, else that of the first compound path inside it with one.
     fn compound_paths(&mut self, style: u32, list: u32, out: &mut Vec<u32>) -> Result<u32, Error> {
-        let ids = self.list(list);
+        let ids = self.objects(list);
         self.spend_work(ids.len())?;
         let (mut direct, mut nested) = (0, 0);
         for &id in ids {
@@ -2292,6 +2301,50 @@ mod tests {
         let items = builder.one(16, IDENTITY).expect("envelope");
         assert!(matches!(items.as_slice(), [Item::Group(_), Item::Group(_)]), "{items:?}");
         assert!(builder.notes.contains_key(without), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn an_object_list_that_the_file_does_not_hold_counts_as_lost_art() {
+        let path = |x| {
+            let node = |a| Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x + 5.0, 9.0])] }
+        };
+        let list = |ids: &[u32]| Rec::List { ids: ids.to_vec() };
+        let group = |elements, clip| Rec::Group { style: 0, elements, xform: 0, clip };
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let fitted = "perspective envelopes were fitted without art that was left out or text without a size, so the art can be too large";
+        // List 0 is empty. Record 999 is past the end of the file, and record 1 is a path.
+        for (elements, lost) in [(0, false), (999, true), (1, true)] {
+            for (what, holder, empty) in [
+                ("group", group(elements, false), group(0, false)),
+                ("clip group", group(elements, true), group(0, true)),
+                ("compound path", Rec::Composite { style: 0, elements }, Rec::Composite { style: 0, elements: 0 }),
+            ] {
+                let recs = vec![
+                    path(1.0),
+                    path(2.0),
+                    holder,
+                    empty,
+                    // The two objects of the blend hold a path and an object without parts each.
+                    list(&[1, 3]),
+                    list(&[2, 4]),
+                    group(5, false),
+                    group(6, false),
+                    list(&[7, 8]),
+                    Rec::Blend { lists: [9, 0, 0], steps: Some(3) },
+                    Rec::Perspective(PerspectiveRec { style: 0, art: 7, corners, plain: true }),
+                ];
+                let file = RawFile { version: 10, names: vec![], block_id: 0, props_id: 0, fallback: None, recs };
+                let mut builder = Builder::new(&file, &Limits::default());
+                let items = builder.one(10, IDENTITY).expect("blend");
+                let live = matches!(items.as_slice(), [Item::Blend { steps: 3, .. }]);
+                assert_eq!(live, !lost, "{what} with list {elements}: {items:?}");
+                assert_eq!(builder.notes.contains_key("blends were drawn without their steps"), lost, "{what} with list {elements}");
+                let mut builder = Builder::new(&file, &Limits::default());
+                builder.one(11, IDENTITY).expect("envelope");
+                assert_eq!(builder.notes.contains_key(fitted), lost, "{what} with list {elements} in an envelope: {:?}", builder.notes);
+            }
+        }
     }
 
     #[test]
