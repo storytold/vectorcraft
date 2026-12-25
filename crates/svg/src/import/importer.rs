@@ -799,12 +799,12 @@ impl Importer {
     /// `<mask>` → opacity mask. An alpha mask's art comes in white with its opacity kept, so its
     /// luminance is its alpha (images in it keep their colours, with a warning). A mask our export wrote gets its
     /// options back ([`mask_flags`]) and its art without what stands for them: the inverting
-    /// filter group and the backdrop rectangle.
+    /// filter group, the backdrop rectangle and the isolated group over it.
     fn opacity_mask(&mut self, m: &usvg::Mask, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
         if m.mask().is_some() {
             self.warn(format!("nested mask on {label} ignored"));
         }
-        let (clip, invert) = self.mask_flags.get(m.id()).map_or((true, false), |f| (f.clip, f.invert));
+        let (clip, invert, isolated) = self.mask_flags.get(m.id()).map_or((true, false, false), |f| (f.clip, f.invert, f.isolated));
         let user = ts;
         let (mut nodes, mut ts) = (m.root().children(), ts);
         if invert
@@ -817,6 +817,15 @@ impl Importer {
             && let [usvg::Node::Path(_), rest @ ..] = nodes
         {
             nodes = rest;
+            // A group that another app named or gave a look of its own stays.
+            if isolated
+                && let [usvg::Node::Group(g)] = nodes
+                && g.isolate()
+                && self.is_plain(g)
+                && (g.id().is_empty() || made_up(g.id()))
+            {
+                (nodes, ts) = (g.children(), ts * aff(g.transform()));
+            }
         }
         let outer = std::mem::replace(&mut self.in_mask, true);
         let mut children: Vec<Arc<Node>> = nodes.iter().filter_map(|c| self.node(c, ts)).map(Arc::new).collect();
