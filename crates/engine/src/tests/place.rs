@@ -629,6 +629,40 @@ fn a_file_read_for_a_parent_whose_kept_preview_was_rolled_back_is_not_placed() {
     assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
 }
 
+/// A command that draws and then panics puts the preview that made the group back as it was: a file read
+/// for the group goes into it once the preview is kept, and nowhere when another preview replaced it.
+#[test]
+fn a_file_read_for_a_previewed_parent_goes_into_it_after_a_command_panicked() {
+    for replaced in [false, true] {
+        let mut s = session();
+        s.begin_interaction("Group").unwrap();
+        let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+        let read = read_for(&mut s, &parent);
+        let (rollbacks, shown) = (s.doc().unwrap().rollbacks, s.doc().unwrap().doc.clone());
+        let r = s.run_guarded("test.panic", |s| {
+            s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 10, "height": 10}))?;
+            panic!("boom")
+        });
+        assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+        let st = s.doc().unwrap();
+        assert_eq!(st.rollbacks, rollbacks + 1, "the rectangle was taken back");
+        assert!(Arc::ptr_eq(&st.doc, &shown), "the same preview is on show again");
+        if replaced {
+            assert_eq!(s.preview("object.newGroup", &json!({})).unwrap()["id"], parent, "the next preview's group takes the id");
+        }
+        s.commit_interaction().unwrap();
+        if replaced {
+            let before = snapshot(&s);
+            let err = s.place_read(read).unwrap_err();
+            assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+            assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+        } else {
+            let placed = s.place_read(read).unwrap()["ids"][0].clone();
+            assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+        }
+    }
+}
+
 /// A command from outside a tool's drag that puts the drag's preview back, keeps it and then panics takes
 /// the group the preview made away again: a file read for it goes nowhere, even when a new group has its id.
 #[test]
@@ -704,6 +738,30 @@ fn a_file_read_for_a_parent_goes_into_it_after_a_later_symbol_editing_is_left() 
     s.execute("symbol.edit", &json!({"id": instance})).unwrap();
     s.execute("symbol.exitEditing", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().symbol_entries_taken_back.len(), taken_back + 1, "the second entry is taken back");
+    let placed = s.place_read(read).unwrap()["ids"][0].clone();
+    assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
+}
+
+/// A file can hold a group whose id is past every id that new nodes get. Entering symbol editing and
+/// leaving it with no change frees only the ids that entering took: a file read for that group goes
+/// into it.
+#[test]
+fn a_file_read_for_a_parent_with_an_id_past_the_new_ones_goes_into_it_after_symbol_editing_is_left() {
+    let mut s = session();
+    let st = s.active_mut().unwrap();
+    let layer = st.doc.default_layer();
+    let past = NodeId((1 << 62) + 1);
+    let group = Node::new(past, NodeKind::Group { children: vec![], clip: false });
+    Arc::make_mut(&mut st.doc).insert(layer, usize::MAX, group).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    let parent = json!(past.0);
+    let read = read_for(&mut s, &parent);
+    assert!(s.doc().unwrap().doc.peek_next_id() < past.0, "new nodes get lower ids");
+    let taken_back = s.doc().unwrap().symbol_entries_taken_back.len();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().symbol_entries_taken_back.len(), taken_back + 1, "the entry is taken back");
     let placed = s.place_read(read).unwrap()["ids"][0].clone();
     assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed));
 }

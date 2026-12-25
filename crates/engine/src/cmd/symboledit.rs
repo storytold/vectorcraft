@@ -11,7 +11,7 @@
 //! Symbol editing is not entered while a pattern or an opacity mask is edited, and neither of those
 //! is entered while a symbol is edited.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
@@ -44,10 +44,11 @@ fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
     out
 }
 
-/// The symbol and transform of instance `id`.
+/// The symbol and transform of instance `id`; an instance of a variant counts as one of its base
+/// symbol ([`Document::base_symbol`]).
 fn instance_of(d: &Document, id: NodeId) -> Option<(String, Affine)> {
     match &d.node(id)?.kind {
-        NodeKind::SymbolInstance { symbol, xf } => Some((symbol.clone(), *xf)),
+        NodeKind::SymbolInstance { symbol, xf } => Some((d.base_symbol(symbol).to_string(), *xf)),
         _ => None,
     }
 }
@@ -99,16 +100,9 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {
                     let d = &st.doc;
                     let name = match str_param(p, "name") {
-                        Some(n) if d.symbols.iter().any(|x| x.name == n) => n.to_string(),
+                        Some(n) if d.symbols.iter().any(|x| x.name == n) => d.base_symbol(n).to_string(),
                         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
-                        None => d
-                            .unknown
-                            .get(super::brushsym::CURRENT_SYMBOL)
-                            .and_then(Value::as_str)
-                            .filter(|n| d.symbols.iter().any(|x| x.name == *n))
-                            .or_else(|| d.symbols.first().map(|x| x.name.as_str()))
-                            .map(str::to_string)
-                            .ok_or_else(|| EngineError::Other("the document has no symbols".into()))?,
+                        None => super::brushsym::current_symbol(d).ok_or_else(|| EngineError::Other("the document has no symbols".into()))?,
                     };
                     let artboard = p.get("artboard").and_then(Value::as_u64).map_or(0, super::index);
                     let center = match d.artboards.get(artboard).or(d.artboards.first()) {
@@ -286,7 +280,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         outer = back.outer.map(Arc::unwrap_or_clone).unwrap_or_default();
         st.revision += 1;
         st.rollbacks += 1;
-        st.symbol_entries_taken_back.push(st.doc.peek_next_id());
+        st.symbol_entries_taken_back.push(st.doc.peek_next_id()..now.peek_next_id());
     } else {
         edit_out(s, true, "Exit Symbol Editing Mode", |d, sel| {
             finish(d, sel);
@@ -454,34 +448,6 @@ pub(crate) fn follow_history(st: &mut crate::DocState, was: Option<&SymbolEdit>)
     }
 }
 
-/// Does `n` hold an instance of symbol `name` (opacity masks included), directly or through the art
-/// of the symbols it holds instances of?
-pub(crate) fn holds_symbol(d: &Document, n: &Node, name: &str, seen: &mut HashSet<String>) -> bool {
-    let mut found = false;
-    let mut nested = vec![];
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
-            if symbol == name {
-                found = true;
-            } else if !seen.contains(symbol) {
-                nested.push(symbol.clone());
-            }
-        }
-    });
-    if found {
-        return true;
-    }
-    for symbol in nested {
-        if seen.insert(symbol.clone())
-            && let Some(art) = d.symbols.iter().find(|x| x.name == symbol).map(|x| x.art.clone())
-            && holds_symbol(d, &art, name, seen)
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// The object at `path` (child indices, paint order) among `nodes` and the groups they hold.
 fn at_path<'a>(nodes: &'a [Arc<Node>], path: &[u32]) -> Option<&'a Node> {
     let (first, rest) = path.split_first()?;
@@ -536,30 +502,30 @@ fn follow_paths(overrides: &mut Vec<SymbolOverride>, old: (&[Arc<Node>], bool), 
     });
 }
 
-/// Whether `n` or its subtree (opacity masks included) holds an instance of symbol `name` with
-/// appearance changes.
-fn holds_changed_instance(n: &Node, name: &str) -> bool {
+/// Whether `n` or its subtree (opacity masks included) holds an instance of one of the symbols
+/// `names` with appearance changes.
+fn holds_changed_instance(n: &Node, names: &[String]) -> bool {
     let mut found = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-        found |= matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == name) && !m.extras().symbol_overrides.is_empty();
+        found |= matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol)) && !m.extras().symbol_overrides.is_empty();
     });
     found
 }
 
-/// Apply `f` to the appearance changes of each instance of symbol `name` in `n` and its subtree
-/// (opacity masks included), copying only the shared nodes on the way to one.
-fn each_changed_instance(n: &mut Node, name: &str, f: &mut dyn FnMut(&mut Vec<SymbolOverride>)) {
-    if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == name) && !n.extras().symbol_overrides.is_empty() {
+/// Apply `f` to the appearance changes of each instance of the symbols `names` in `n` and its
+/// subtree (opacity masks included), copying only the shared nodes on the way to one.
+fn each_changed_instance(n: &mut Node, names: &[String], f: &mut dyn FnMut(&mut Vec<SymbolOverride>)) {
+    if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol)) && !n.extras().symbol_overrides.is_empty() {
         f(&mut n.extras_mut().symbol_overrides);
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut())
-        && holds_changed_instance(&mask.art, name)
+        && holds_changed_instance(&mask.art, names)
     {
-        each_changed_instance(Arc::make_mut(&mut mask.art), name, f);
+        each_changed_instance(Arc::make_mut(&mut mask.art), names, f);
     }
     for c in n.children_mut().into_iter().flatten() {
-        if holds_changed_instance(c, name) {
-            each_changed_instance(Arc::make_mut(c), name, f);
+        if holds_changed_instance(c, names) {
+            each_changed_instance(Arc::make_mut(c), names, f);
         }
     }
 }
@@ -582,8 +548,22 @@ pub(crate) fn follow_art_change(d: &mut Document, name: &str, old: &Arc<Node>) {
 /// still draws ([`fit_parts`]). That covers the instances on the layers and in the art of the
 /// document's other symbols, graph designs, pattern tiles (the tiles pattern editing's Cancel puts
 /// back included) and brushes, opacity-mask art included. The editing layer holds no instance of
-/// the symbol, since [`sync`] refuses one.
+/// the symbol, since [`sync`] refuses one. The instances of the symbol's variants and the variants'
+/// replaced nested instances follow the objects too.
 fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool)) {
+    for (variant, mut v) in d.symbol_variants().into_iter().filter(|(_, v)| v.of == name) {
+        let before = v.swaps.clone();
+        v.swaps.retain_mut(|swap| {
+            let mut at = vec![SymbolOverride { path: std::mem::take(&mut swap.path), ..Default::default() }];
+            follow_paths(&mut at, old, new);
+            at.pop().map(|o| swap.path = o.path).is_some()
+        });
+        v.swaps.sort_by(|a, b| a.path.cmp(&b.path));
+        if v.swaps != before {
+            d.set_symbol_variant(&variant, Some(&v));
+        }
+    }
+    let names = d.symbol_family(name);
     let art = d.symbols.iter().find(|s| s.name == name).filter(|s| s.dynamic).map(|s| s.art.clone());
     let mut follow = |o: &mut Vec<SymbolOverride>| {
         follow_paths(o, old, new);
@@ -596,8 +576,8 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     let trees = d.layers.iter_mut().chain(symbols).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
     let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
     for root in trees.chain(patterns.flat_map(|p| &mut p.art)) {
-        if holds_changed_instance(root, name) {
-            each_changed_instance(Arc::make_mut(root), name, &mut follow);
+        if holds_changed_instance(root, &names) {
+            each_changed_instance(Arc::make_mut(root), &names, &mut follow);
         }
     }
     // The default brushes hold no instances, so only a stored library can change. A stored entry
@@ -609,13 +589,13 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
         .into_iter()
         .map(|raw| {
             let Ok(mut b) = vectorcraft_brush::Brush::from_json(raw.clone()) else { return raw };
-            if !b.art().into_iter().any(|n| holds_changed_instance(n, name)) {
+            if !b.art().into_iter().any(|n| holds_changed_instance(n, &names)) {
                 return raw;
             }
             let base = serde_json::to_value(&b).unwrap_or_default();
             for art in b.art_mut() {
-                if holds_changed_instance(art, name) {
-                    each_changed_instance(art, name, &mut follow);
+                if holds_changed_instance(art, &names) {
+                    each_changed_instance(art, &names, &mut follow);
                 }
             }
             changed = true;
@@ -739,6 +719,7 @@ pub(crate) fn sync_text_layout(
     if let Some(edit) = &mut d.symbol_edit {
         edit.changed = true;
     }
+    super::brushsym::derive_variants(d, wrap)?;
     Ok(true)
 }
 
@@ -866,7 +847,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
             old => (old.unwrap_or_default(), b.group),
         },
     };
-    if art.iter().any(|n| holds_symbol(d, n, &se.symbol, &mut HashSet::new())) {
+    if art.iter().any(|n| d.art_holds_symbol(n, &se.symbol)) {
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     let inv = se.xf.inverse();
@@ -924,6 +905,8 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         e.changed = true;
         e.group = group;
     }
+    // Before connectors, wrapped type and dimensions measure the instances of the symbol's variants.
+    super::brushsym::derive_variants(d, wrap)?;
     Ok(snapped)
 }
 

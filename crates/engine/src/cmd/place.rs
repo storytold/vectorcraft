@@ -1728,7 +1728,7 @@ impl ParentState {
                 *n == now
             })
             && self.editing.is_none_or(|(layer, was)| shown == Some(layer) && (entry.is_none() || entry == was))
-            && st.symbol_entries_taken_back.iter().skip(self.entries.1).all(|&next| self.entries.0.0 < next)
+            && st.symbol_entries_taken_back.iter().skip(self.entries.1).all(|freed| !freed.contains(&self.entries.0.0))
     }
 }
 

@@ -1214,7 +1214,7 @@ fn set_lang(items: &mut Vec<Item>, generic: &str, specific: &str, value: String)
 
 /// The packet `o` serializes to in `layout`.
 fn serialized(i: &mut Interp, o: ObjId, layout: &Layout, what: &str) -> JsResult<String> {
-    let work = {
+    let values = {
         let Some(classes) = i.xmp.as_ref() else { return Err(Abrupt::Internal("ExternalObject is not installed".into())) };
         let meta = meta_of(i, o)?;
         let prefixes = meta
@@ -1222,12 +1222,18 @@ fn serialized(i: &mut Interp, o: ObjId, layout: &Layout, what: &str) -> JsResult
             .iter()
             .filter(|property| !matches!(property.value, xmp::Value::Other { .. }))
             .fold(0usize, |bytes, property| bytes.saturating_add(classes.registry.prefix_of(&property.ns).map_or(0, str::len)));
-        let values = meta.heap_bytes().saturating_mul(6).saturating_add(prefixes.saturating_mul(3));
-        values.saturating_add(layout.bytes(meta, &classes.aliases))
+        meta.heap_bytes().saturating_mul(6).saturating_add(prefixes.saturating_mul(3))
     };
-    spend(i, work)?;
+    // Counting the bytes of the layout goes through the kept values, which this pays for.
+    spend(i, values)?;
+    let added = {
+        let Some(classes) = i.xmp.as_ref() else { return Err(Abrupt::Internal("ExternalObject is not installed".into())) };
+        layout.bytes(meta_of(i, o)?, &classes.aliases)
+    };
+    spend(i, added)?;
+    let work = values.saturating_add(added);
     // A packet being added to can have room for twice its bytes.
-    i.reserve_heap(work.min(xmp::MAX_BYTES).saturating_mul(2))?;
+    i.reserve_heap(work.min(xmp::MAX_BYTES).saturating_mul(2).saturating_add(work.min(write::PARENTS_BYTES)))?;
     let r = {
         let Some(c) = i.xmp.as_ref() else { return Err(Abrupt::Internal("ExternalObject is not installed".into())) };
         write::write(meta_of(i, o)?, &c.registry, &c.aliases, layout)
