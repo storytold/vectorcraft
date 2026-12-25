@@ -121,6 +121,7 @@ mod layers;
 mod legacy_ai;
 mod library;
 mod library_roots;
+mod library_text;
 mod link_paths;
 mod linked_stops;
 mod linkfiles;

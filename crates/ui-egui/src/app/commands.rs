@@ -61,7 +61,7 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
                 let source_id = step["command"].as_str().unwrap_or_default();
                 match &mut first {
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
-                    Some((warnings, _)) if matches!(source_id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts") => {
+                    Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
                         for note in reply_warnings(source_id, result).into_iter().flatten() {
                             if !warnings.contains(&note) {
                                 warnings.push(note);
@@ -447,6 +447,7 @@ impl VectorcraftApp {
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
         panels::links::drop_stale_picks(self);
+        panels::color::forget_passed_view(self);
         if saving_draft
             && (id == "document.save" || self.ui.status_sets == status_sets)
             && let Err(e) = &result

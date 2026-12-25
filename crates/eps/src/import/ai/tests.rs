@@ -15411,7 +15411,12 @@ fn a_pattern_brushs_tiles_come_in_turned_over() {
     ];
     for (which, tile) in tiles {
         let mut blocks = vec![];
-        tile.unwrap().walk(&mut |n| blocks.extend(n.path_data().is_some().then(|| n.geometric_bounds()).flatten()));
+        tile.unwrap().walk(&mut |n| {
+            if n.path_data().is_some() {
+                assert!(n.appearance.has_drawn_fill(), "{which}: a block is not filled: {:?}", n.geometric_bounds());
+                blocks.extend(n.geometric_bounds());
+            }
+        });
         blocks.sort_by(|a, b| a.width().total_cmp(&b.width()));
         let [narrow, wide] = blocks.as_slice() else { panic!("{which}: {blocks:?}") };
         assert!(narrow.center().y > wide.center().y, "{which}: the narrow block is below the wide one: {blocks:?}");

@@ -609,8 +609,9 @@ enum Ramp {
 }
 
 /// Separate a gradient's color and coverage so a tessellated surface can apply its opacity
-/// once, instead of building opacity at the overlapping seam strokes of adjacent faces.
-pub(crate) fn opaque_paint(paint: &Paint) -> (Paint, Option<Paint>) {
+/// once, instead of building opacity at the overlapping seam strokes of adjacent faces. `None` for
+/// the coverage of a paint without transparent stops.
+pub fn opaque_paint(paint: &Paint) -> (Paint, Option<Paint>) {
     let mut base = paint.clone();
     let mut mask = paint.clone();
     let mut transparent = false;

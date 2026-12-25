@@ -21954,12 +21954,14 @@ fn same_shapes(got: &[vectorcraft_doc::WrapShape], want: &[vectorcraft_doc::Wrap
 /// instance, a path or compound path without paint in art cut to a clipping object) or is written
 /// as its outlines or cut (type, a path the outer clipping object cuts) keeps its text wrap options on one unpainted object
 /// of its wrap outline (a group of a path for each member when it has several): area type below it
-/// wraps alike after a round trip, and the object stays locked or hidden as it was. A clipping
-/// object without options gets no such object.
+/// wraps alike after a round trip, and the object stays locked or hidden as it was. The outline of a
+/// group that clips to where its members overlap is that overlap. A clipping object without options
+/// gets no such object.
 #[test]
 fn a_clipping_object_not_written_whole_keeps_its_text_wrap() {
     use vectorcraft_doc::{TextKind, TextObject, TextRun};
-    let cases = ["group", "hidden", "locked", "image", "instance", "type", "unpainted path", "unpainted compound", "cut path", "no options"];
+    let cases =
+        ["group", "overlap", "hidden", "locked", "image", "instance", "type", "unpainted path", "unpainted compound", "cut path", "no options"];
     for case in cases {
         let mut doc = Document::new(400.0, 200.0);
         let layer = doc.layers[0].id;
@@ -21982,6 +21984,15 @@ fn a_clipping_object_not_written_whole_keeps_its_text_wrap() {
                     off,
                 ];
                 group(&mut doc, members, false)
+            }
+            "overlap" => {
+                let members = vec![
+                    square(&mut doc, Rect::new(20.0, 20.0, 60.0, 60.0), Color::gray(0.5)),
+                    square(&mut doc, Rect::new(40.0, 30.0, 90.0, 70.0), Color::gray(0.5)),
+                ];
+                let mut g = group(&mut doc, members, false);
+                g.extras_mut().clip_intersect = true;
+                g
             }
             "image" => image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::new([20.0, 0.0, 0.0, 20.0, 30.0, 40.0]), None),
             "instance" => instance(&mut doc, "Leaf", Affine::translate((40.0, 30.0))),
@@ -22030,6 +22041,11 @@ fn a_clipping_object_not_written_whole_keeps_its_text_wrap() {
         assert_eq!(carrier, Some((case == "locked", case != "hidden")), "{case}");
         let want = area_wrap(&doc);
         assert_eq!(want.is_empty(), case == "hidden", "{case}");
+        if case == "overlap" {
+            let b = want[0].path.bounds().unwrap();
+            assert!((b.origin() - craft_geom::Point::new(40.0, 30.0)).hypot() < 1e-3, "{b:?}");
+            assert!((b.width() - 20.0).abs() < 1e-3 && (b.height() - 30.0).abs() < 1e-3, "{b:?}");
+        }
         same_shapes(&area_wrap(&back), &want, case);
     }
 }

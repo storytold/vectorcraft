@@ -231,6 +231,7 @@ fn a_copied_plot_file_pastes_as_its_paths() {
     let mut paths = vec![];
     s.doc().unwrap().doc.walk(|n| {
         if let NodeKind::Path { .. } = n.kind {
+            assert!(n.appearance.has_drawn_stroke(), "the pen draws each path: {:?}", n.geometric_bounds());
             paths.extend(n.geometric_bounds());
         }
     });
