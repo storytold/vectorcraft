@@ -260,6 +260,28 @@ fn a_preset_that_drops_overprints_knocks_out_on_the_plates() {
     assert_eq!((red("medium"), red("Knockout")), (100, 0));
 }
 
+/// Output › Overprint Black applies to the job, also with a preset that drops the art's own
+/// overprints: solid and see-through black leave the ink under them as it is.
+#[test]
+fn overprint_black_applies_with_a_preset_that_drops_overprints() {
+    for opacity in [100, 50] {
+        for overprints in [false, true] {
+            let mut s = session();
+            square(&mut s, 20.0, 100.0, red_ink());
+            square(&mut s, 40.0, 100.0, black());
+            run(&mut s, "object.setOverprint", json!({"fill": overprints}));
+            run(&mut s, "transparency.set", json!({"opacity": opacity}));
+            run(&mut s, "flattener.presets.save", json!({"name": "Knockout", "options": {"preserveOverprints": false}}));
+            for (overprint_black, want) in [(false, 100 - opacity), (true, 100)] {
+                run(&mut s, "print.setup", json!({"settings": {"output": {"overprintBlack": overprint_black}}}));
+                let red = ink_at(&plate(&mut s, "postscript", "Red Ink", "Knockout").0, (80, 80));
+                let case = format!("{opacity}% black, overprinting: {overprints}, Overprint Black: {overprint_black}");
+                assert!((red - want).abs() <= 3, "{case}: {red}% Red Ink, not {want}%");
+            }
+        }
+    }
+}
+
 /// The art of a brush takes each plate's ink where the stroke is see-through.
 #[test]
 fn a_translucent_brushed_stroke_stays_in_the_ink_of_its_brush() {

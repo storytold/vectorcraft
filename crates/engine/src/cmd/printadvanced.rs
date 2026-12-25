@@ -3,7 +3,7 @@
 //! or the document's raster effects resolution), and a flattener preset
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
-//! PostScript separations flatten each plate instead ([`flatten_plates`]).
+//! PostScript separations flatten each plate instead ([`flatten_plate`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -187,10 +187,12 @@ fn images_flattened(doc: &Document, o: &FlattenOptions, notes: &OutputNotes) -> 
 
 /// The document as it prints that separations of `set` start from when they flatten each plate with
 /// `preset`: placed documents are groups of their art, so that their colors take each plate's ink
-/// where they flatten, and nothing overprints when `preset` doesn't preserve overprints
-/// ([`FlattenOptions::preserve_overprints`]). A plate shows no overprint that put none of its ink
-/// down, so they can't be dropped once the plates are made. `None` when that leaves `doc` as it is.
-/// `output.losses` takes what the printed copy lost.
+/// where they flatten, and the art's own overprints are gone when `preset` doesn't preserve
+/// overprints ([`FlattenOptions::preserve_overprints`]). A plate shows no overprint that put none of
+/// its ink down, so they can't be dropped once the plates are made. Overprint Black
+/// ([`vectorcraft_pdf::PrintOutput::overprint_black`]) is a setting of the job and applies when the
+/// plates are made, whatever `preset` says. `None` when that leaves `doc` as it is. `output.losses`
+/// takes what the printed copy lost.
 pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &FlattenOptions, output: &mut PreparedNotes) -> Option<Document> {
     let drops = !preset.preserve_overprints && doc.has_overprint();
     if !drops && !doc.has_placed() {
@@ -208,34 +210,27 @@ pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &Fl
     Some(out)
 }
 
-/// Flatten the transparency of each of `plates`, the grays of one ink each, with `preset` for
-/// PostScript of `level`, one after another in place. Each ink is composited by itself, so art in
-/// a spot ink stays on that ink's plate. `pages` gives the parts of the document that the sheets of
-/// a plate print. What the plates report goes to `output` once.
-pub(crate) fn flatten_plates(
-    plates: &mut [Document],
+/// `plate`, the grays of one ink, with its transparency flattened with `preset` for PostScript of
+/// `level`, or `None` when it has none to flatten. Each ink is composited by itself, so art in a
+/// spot ink stays on that ink's plate. `pages`: the parts of the document that the sheets of the
+/// plate print. `output` takes what the plate reports, once for all the plates of a job.
+pub(crate) fn flatten_plate(
+    plate: &Document,
     preset: &FlattenOptions,
     level: Level,
-    pages: impl Fn(usize) -> Vec<Rect>,
+    pages: &[Rect],
     output: &mut PreparedNotes,
-) -> Result<()> {
-    let mut undecoded = false;
-    for (i, plate) in plates.iter_mut().enumerate() {
-        cancel::check()?;
-        // The overprints left on a plate put its ink down, and the art they show is composited here.
-        let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
-        o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
-        let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(&pages(i)))?;
-        output.images_flattened |= images_flattened(plate, &o, &notes);
-        undecoded |= notes.undecoded;
-        if let Some(flat) = flat {
-            *plate = flat;
-        }
-    }
-    if undecoded {
+) -> Result<Option<Document>> {
+    cancel::check()?;
+    // The overprints left on a plate put its ink down, and the art they show is composited here.
+    let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
+    o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
+    let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages))?;
+    output.images_flattened |= images_flattened(plate, &o, &notes);
+    if notes.undecoded && !output.losses.iter().any(|loss| loss == super::rasterfx::UNDECODED) {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
-    Ok(())
+    Ok(flat)
 }
 
 /// Shared limit on artwork copied or generated while outlining simulated character overprints.

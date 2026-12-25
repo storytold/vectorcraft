@@ -487,7 +487,8 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let live = !postscript && !bitmap && flattener.is_none();
     let on_plates = postscript && laid.output.mode == vectorcraft_pdf::OutputMode::Separations;
     let omits = live || on_plates && flattener.as_ref().is_none_or(|o| o.preserve_overprints);
-    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } = art_warnings(doc, &laid, &areas(&pv), bitmap, omits);
+    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } =
+        art_warnings(doc, &laid, &areas(&pv), bitmap, omits, postscript);
     // Which images a flattener draws is known only once it has run, so with a preset and in
     // PostScript, which is always flattened, all of them count, except those left out of every
     // plate that PostScript separations print.
@@ -686,8 +687,8 @@ fn any_undecodable<'a>(images: impl IntoIterator<Item = &'a PrintedImage>) -> Re
 /// What the art of `doc` over the printed `areas` warns of. `omits`: the output leaves out the
 /// overprinting colorized images that put no ink down, as a PDF whose art is neither flattened nor
 /// printed as a bitmap does, and as PostScript separations do, whose plates are made before they
-/// are flattened. Otherwise a flattener draws a damaged one.
-fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: bool, omits: bool) -> ArtWarnings {
+/// are flattened. Otherwise a flattener draws a damaged one. `postscript`: the output is PostScript.
+fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: bool, omits: bool, postscript: bool) -> ArtWarnings {
     let (doc, incomplete) = inspect_print_placements(doc, bitmap);
     let mut layers = doc.layers.clone();
     vectorcraft_pdf::keep_layers(&mut layers, set.print_layers);
@@ -695,7 +696,7 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
     let (plates, in_rip) = (set.output.mode == vectorcraft_pdf::OutputMode::Separations, set.output.mode == vectorcraft_pdf::OutputMode::InRip);
     let keeps = in_rip || (!plates && set.advanced.overprints == vectorcraft_pdf::PrintOverprints::Preserve);
     let preserves = keeps && !doc.setup.discard_white_overprint;
-    let separation = (omits && plates).then(|| vectorcraft_pdf::InklessImages::new(&doc, set));
+    let separation = (omits && plates).then(|| vectorcraft_pdf::InklessImages::new(&doc, set, postscript));
     let white = (omits && preserves).then(|| vectorcraft_doc::overprint::DiscardWhite::of(&doc));
     let omitted = |n: &Node| {
         separation.as_ref().is_some_and(|s| s.omits(n))
@@ -1126,7 +1127,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         }
         let printed_areas = areas(&laid_out);
         let live = !bitmap && flattener.is_none();
-        let found = art_warnings(warning_art, &set, &printed_areas, bitmap, live);
+        let found = art_warnings(warning_art, &set, &printed_areas, bitmap, live, false);
         note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
         let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
         // The driver's options go to the print queue with the job, not into the PDF.
@@ -1172,29 +1173,11 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         vectorcraft_pdf::FontDownload::Complete => PrintFonts::Complete,
     };
     let options = PrintOptions { settings: set, postscript: true, ..Default::default() };
-    let mut plan = vectorcraft_pdf::plan(prepared.as_ref().unwrap_or(doc), &options).map_err(|e| pdf_error(PRINT, e))?;
+    let plan = vectorcraft_pdf::plan(prepared.as_ref().unwrap_or(doc), &options).map_err(|e| pdf_error(PRINT, e))?;
     if too_many(plan.order.len()) {
         vectorcraft_doc::cancel::check()?;
         return Ok(pages_only(plan.order.len()));
     }
-    if let Some(preset) = plate_flattener {
-        let sheets = &plan.sheets;
-        let on_plate = |plate| sheet_areas(sheets.iter().filter(|sheet| sheet.plate == Some(plate)));
-        super::printadvanced::flatten_plates(&mut plan.plates, preset, level, on_plate, &mut prepared_notes)?;
-    }
-    // What the job loses, then the notes on the options: a reply lists them in that order.
-    let super::printadvanced::PreparedNotes { notes: mut setting_notes, losses: mut prepared_losses, images_flattened } = prepared_notes;
-    let transparency_warning = if !bitmap {
-        let selected = select_print_layers(doc, options.settings.print_layers);
-        let transparent = images_flattened
-            || selected.layers.iter().any(|l| l.shows_transparency())
-            || placed_art_shows_transparency(&selected, &FlattenOptions::default())
-            || symbol_art_shows_transparency(&selected, &FlattenOptions::default())
-            || brush_art_shows_transparency(&selected, &FlattenOptions::default());
-        transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
-    } else {
-        None
-    };
     let pages: Vec<PrintPage> = plan
         .sheets
         .iter()
@@ -1217,14 +1200,42 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let in_rip = !device_inks.is_empty();
     let separate_cmyk_images = !options.settings.color.preserve_numbers;
     let job = PrintJob { level, title: plan.title.clone(), created: plan.created, flatness, fonts, data, device_inks, separate_cmyk_images };
-    let write = || vectorcraft_eps::print(&pages, &plan.order, &job);
+    // Flattened plates hold images of their own, so the writer keeps one at a time.
+    let mut flatten_error = None;
+    let flatten = |sheet: usize| {
+        let (Some(preset), Some(i)) = (plate_flattener, plan.sheets.get(sheet).and_then(|sheet| sheet.plate)) else { return Ok(None) };
+        let Some(plate) = plan.plates.get(i) else { return Ok(None) };
+        let on_plate = sheet_areas(plan.sheets.iter().filter(|sheet| sheet.plate == Some(i)));
+        super::printadvanced::flatten_plate(plate, preset, level, &on_plate, &mut prepared_notes).map_err(|e| {
+            let message = e.to_string();
+            flatten_error = Some(e);
+            message
+        })
+    };
+    let write = || vectorcraft_eps::print_preparing(&pages, &plan.order, &job, flatten);
     // Colors made while the page is written (images, brushes) convert as those of plates do.
     let out = if in_rip { vectorcraft_pdf::in_separation_spaces(&plan.doc, &options.settings, write) } else { write() };
     vectorcraft_doc::cancel::check()?;
+    if let Some(e) = flatten_error {
+        return Err(e);
+    }
     let out = out.map_err(|e| bad(PRINT, e))?;
+    // What the job loses, then the notes on the options: a reply lists them in that order.
+    let super::printadvanced::PreparedNotes { notes: mut setting_notes, losses: mut prepared_losses, images_flattened } = prepared_notes;
+    let transparency_warning = if !bitmap {
+        let selected = select_print_layers(doc, options.settings.print_layers);
+        let transparent = images_flattened
+            || selected.layers.iter().any(|l| l.shows_transparency())
+            || placed_art_shows_transparency(&selected, &FlattenOptions::default())
+            || symbol_art_shows_transparency(&selected, &FlattenOptions::default())
+            || brush_art_shows_transparency(&selected, &FlattenOptions::default());
+        transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
+    } else {
+        None
+    };
     let areas = sheet_areas(plan.sheets.iter());
     let omits = plate_flattener.is_some_and(|o| o.preserve_overprints);
-    let found = art_warnings(warning_art, &options.settings, &areas, bitmap, omits);
+    let found = art_warnings(warning_art, &options.settings, &areas, bitmap, omits, true);
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
     warnings.extend(transparency_warning);

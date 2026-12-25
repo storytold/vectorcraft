@@ -67,7 +67,7 @@ pub use import::{
 };
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
-pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print};
+pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print, print_preparing};
 
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;
