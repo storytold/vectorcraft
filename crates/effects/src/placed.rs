@@ -1013,8 +1013,7 @@ fn members_as_art(
         let art = within(nodes, || {
             let art = crate::reshape::reshape(Some(doc), n, None).unwrap_or_else(|| {
                 let mut expanded = crate::live::expanded_live_group(Some(doc), n);
-                // A distorted Repeater's boundary effects run before its own effects.
-                expanded.appearance.effects.extend(n.effects_as_group());
+                crate::take_live_effects(doc, &mut expanded, n, false);
                 expanded
             });
             let made = art.count_with_masks();
@@ -1237,7 +1236,9 @@ mod mask_tests {
 
             let mut next = instance.clone();
             next.transform(Affine::translate((200.0, 0.0)), false);
-            let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || ([&instance, &next].map(|n| slices.cut(n, Affine::IDENTITY).is_none()), 0));
+            let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+                ([&instance, &next].map(|n| slices.cut(n, Affine::IDENTITY).is_none()), 0)
+            });
 
             assert_eq!((made, left), (Some(([true; 2], 0)), MAX_SYMBOL_NODES as usize), "{name}");
             let measured = slices.0.as_ref().unwrap().refused.borrow().len();
