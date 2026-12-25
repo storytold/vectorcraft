@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use egui::{Key, Modifiers, Pos2, pos2};
 use serde_json::json;
@@ -673,6 +674,60 @@ fn a_character_styles_menu_applies_adds_renames_and_deletes() {
     assert_eq!(panel.app().session.active().unwrap().doc.char_styles.len(), 1, "the document's style stays");
 }
 
+/// A color theme shows under Color Themes in both views. Its menu and a double click add it to the
+/// document's swatches as a color group, a click does not, and without a document the menu's row is
+/// disabled. Rename… and Delete act on the library's theme.
+#[test]
+fn a_color_theme_is_added_to_the_swatches() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("swatch.newGroup", json!({"name": "Duo", "colors": ["#112233", "#445566"]})).unwrap();
+    app.run("library.add", json!({"kind": "colorTheme", "colorGroup": "Duo"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    let added = |panel: &Harness| {
+        let app = panel.app();
+        let groups = &app.session.active().unwrap().doc.swatch_groups;
+        groups.iter().filter(|g| g.name.starts_with("Duo")).map(|g| (g.name.clone(), g.swatches.len())).collect::<Vec<_>>()
+    };
+    // A tile is named with its colors.
+    let tile = "Duo, R=17 G=34 B=51, R=68 G=85 B=102";
+    assert!(panel.shows("Color Themes") && panel.shows(tile));
+    panel.click(tile);
+    assert!(added(&panel).is_empty(), "a click adds nothing");
+    // Away from the click's time, so the next click does not count as its second.
+    panel.advance(2.0);
+    panel.secondary_click(tile);
+    let undo = panel.app().session.active().unwrap().history.undo.len();
+    panel.click("Add to Swatches");
+    assert_eq!(added(&panel), [("Duo".to_string(), 2)]);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+    for list in [false, true] {
+        panel.app().ui.libraries_list_view = list;
+        panel.advance(2.0);
+        panel.frame();
+        let before = added(&panel).len();
+        panel.double_click(if list { "Duo" } else { tile });
+        assert_eq!(added(&panel).len(), before + 1, "a double click adds it, list view {list}");
+    }
+    panel.advance(2.0);
+    panel.secondary_click("Duo");
+    panel.click("Rename…");
+    let (id, name) = last_dialog(&panel.app());
+    assert_eq!(name, json!("Duo"));
+    answer_dialog(&mut panel.app(), id, &[("name", json!("Pair"))], true);
+    for _ in 0..2 {
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+    }
+    assert!(panel.app().session.active().is_none());
+    panel.frame();
+    panel.secondary_click("Pair");
+    assert!(panel.shows("Add to Swatches") && !panel.enabled("Add to Swatches"), "no document to add to");
+    panel.click("Delete");
+    assert!(panel.app().session.libraries.all()[0].1.color_themes.is_empty());
+}
+
 /// Rename… in the menu of a graphic, a gradient, a pattern and a paragraph style opens the name
 /// dialog with the item's name (a graphic's name, not its id), and OK renames that item alone.
 #[test]
@@ -810,6 +865,7 @@ fn a_shrunk_thumbnail_keeps_its_color_beside_clear_pixels() {
     assert_eq!(small.dimensions(), (16, 1));
     let m = |c: u8, a: u8| (u16::from(c) * u16::from(a) / 255) as u8;
     for p in small.pixels() {
+        // test-lint: allow all-unguarded a pixel always has three color channels
         assert!(p[3] > 0 && [200, 30, 30].iter().zip(p.0).all(|(&want, c)| m(c, p[3]).abs_diff(m(want, p[3])) <= 1), "{p:?}");
     }
 }
@@ -924,6 +980,56 @@ fn chip(paint: GradientPaint) -> (Drawn, Vec<egui::epaint::Vertex>) {
     fixture.frame_shapes().iter().for_each(|s| walk(s, &mut drawn, &mut meshes));
     let vertices = meshes.pop().filter(|mesh| !mesh.indices.is_empty()).map(|mesh| mesh.vertices).unwrap_or_default();
     (drawn, vertices)
+}
+
+/// A color theme's thumbnail is its colors side by side in order, filling it, a tint shown as the tint.
+#[test]
+fn a_color_theme_thumbnail_shows_its_colors_in_order() {
+    use craft::ui::display::Picture;
+    use craft::ui::testing::Fixture;
+    fn walk(shape: &Shape, found: &mut Vec<(Color32, Rect)>) {
+        match shape {
+            Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, found)),
+            Shape::Rect(r) => found.push((r.fill, r.rect)),
+            _ => {}
+        }
+    }
+    let ink = Color::rgb(0.8, 0.1, 0.4);
+    let color = |color, spot: Option<&str>, tint| LibraryColor { name: String::new(), color, spot: spot.map(str::to_string), tint };
+    let colors = [color(Color::rgb(0.1, 0.5, 0.2), None, 1.0), color(ink, Some("Ink"), 1.0), color(ink, Some("Ink"), 0.5)];
+    let want = [colors[0].color, ink, ink.tinted(0.5)].map(|c| {
+        let [r, g, b, _] = c.to_rgba8(1.0);
+        Color32::from_rgb(r, g, b)
+    });
+    let thumbnail = Rc::new(Cell::new(Rect::NOTHING));
+    let given = thumbnail.clone();
+    let mut fixture = Fixture::new(move |ui| {
+        let (colors, given) = (colors.clone(), given.clone());
+        let paint = move |cx: &ContentPainterCx, rect: Rect| {
+            given.set(rect);
+            Look::Theme(&colors).paint(cx, rect);
+        };
+        Picture::painter("", ThumbAspect::new(1, 1), paint).show(ui);
+    });
+    fixture.frame(vec![]);
+    let mut found = Vec::new();
+    fixture.frame_shapes().iter().for_each(|s| walk(s, &mut found));
+    found.retain(|(fill, _)| want.contains(fill));
+    assert_eq!(found.iter().map(|(fill, _)| *fill).collect::<Vec<_>>(), want);
+    for (a, b) in found.iter().zip(&found[1..]) {
+        assert!((a.1.right() - b.1.left()).abs() < 0.01 && (a.1.width() - b.1.width()).abs() < 0.01, "{found:?}");
+    }
+    let (filled, thumbnail) = (found[0].1.union(found[1].1).union(found[2].1), thumbnail.get());
+    assert!(thumbnail.is_positive(), "{thumbnail:?}");
+    assert!((filled.min - thumbnail.min).length() < 0.01 && (filled.max - thumbnail.max).length() < 0.01, "{filled:?} in {thumbnail:?}");
+}
+
+/// A theme's tip shows the first 256 characters of a swatch's name, which a library file can hold
+/// longer.
+#[test]
+fn a_color_theme_tip_shortens_long_swatch_names() {
+    let color = |name: String| LibraryColor { name, color: Color::rgb(0.1, 0.5, 0.2), spot: None, tint: 1.0 };
+    assert_eq!(theme_value(&[color("n".repeat(300)), color("Sky".into())]), format!("{}, Sky", "n".repeat(256)));
 }
 
 /// The middle of the box around `vertices`.

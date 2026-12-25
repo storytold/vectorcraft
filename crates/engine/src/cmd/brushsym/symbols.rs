@@ -181,8 +181,11 @@ fn art_symbols(n: &Node, out: &mut Vec<String>) {
             }
             _ => {}
         }
-        // A graphic on a 3D object draws its symbol's art too.
+        // A graphic on a 3D object draws its symbol's art too, and a piece of a Shaper group that is
+        // hidden now takes its look again when it reappears.
         out.extend(vectorcraft_render::effects::graphic_symbols(m));
+        let looks = m.extras().shaper.iter().flat_map(|spec| spec.piece_looks());
+        out.extend(looks.flat_map(vectorcraft_render::effects::appearance_graphic_symbols));
     });
 }
 
@@ -217,7 +220,38 @@ pub(crate) fn unreferenced_symbol_name(d: &Document, base: &str) -> String {
 /// count, and so do the instances in the art of every symbol a counted instance places. A symbol
 /// placed only inside an unused symbol is unused too.
 pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
-    let d = &s.doc()?.doc;
+    Ok(json!({ "names": unused_symbols(&s.doc()?.doc) }))
+}
+
+/// Delete the symbols nothing places ([`symbol_unused`]) → how many went. Only an unused symbol's art
+/// can place another, so nothing left in the document places a deleted one.
+pub(in crate::cmd) fn delete_unused_symbols(d: &mut Document) -> usize {
+    let names: std::collections::HashSet<String> = unused_symbols(d).into_iter().map(str::to_string).collect();
+    let before = d.symbols.len();
+    remove_symbols(d, &names);
+    before - d.symbols.len()
+}
+
+/// Take the symbols `names`, and what `d` stores by their names, out of it.
+fn remove_symbols(d: &mut Document, names: &std::collections::HashSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    d.symbols.retain(|x| !names.contains(&x.name));
+    for name in names {
+        set_natural_size(d, name, None);
+        d.set_symbol_registration(name, SymbolRegistration::CENTER);
+        d.clear_symbol_export_type(name);
+        d.set_symbol_nine_slice(name, None);
+        d.set_symbol_pixel_aligned(name, false);
+    }
+    if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str).is_some_and(|current| names.contains(current)) {
+        d.unknown.remove(CURRENT_SYMBOL);
+    }
+}
+
+/// The symbols of `d` that nothing places, in panel order ([`symbol_unused`]).
+fn unused_symbols(d: &Document) -> Vec<&str> {
     let mut todo = placed_symbols(d);
     let mut used = std::collections::BTreeSet::new();
     while let Some(name) = todo.pop() {
@@ -226,8 +260,7 @@ pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
             used.insert(name);
         }
     }
-    let names: Vec<&str> = d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !used.contains(*n)).collect();
-    Ok(json!({ "names": names }))
+    d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !used.contains(*n)).collect()
 }
 
 /// `symbol.sortByName`: the symbols in name order, ignoring case; a stable sort, so names that
@@ -614,11 +647,7 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
     let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
-    let mut art = d.place_symbol_art(symbol, &art, *xf)?;
-    let turn = vectorcraft_doc::orient::placed_turn(inst.bbox_angle, *xf);
-    if turn != 0.0 {
-        art.turn_boxes(turn);
-    }
+    let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
     let mut art = d.reid_with_connectors(&art);
     let mask = &inst.extras().mask;
     if inst.isolate
@@ -731,17 +760,51 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId]) -> Resu
     }
     let mut any = false;
     for id in ids {
-        let Some(inst) = d.node(id).cloned() else { continue };
-        let Some(mut art) = expanded_instance(d, &inst) else { continue };
-        let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
-        art.id = id;
-        art.visible &= inst.visible;
-        art.locked |= inst.locked;
-        d.remove(id)?;
-        d.insert(par, idx, art)?;
-        any = true;
+        any |= expand_in_place(d, id)?;
     }
     Ok(any)
+}
+
+/// Symbol instance `id` of `d` replaced by its art ([`expanded_instance`]), which keeps the
+/// instance's id and place and stays hidden or locked as it was. → whether it was replaced.
+fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
+    let Some(inst) = d.node(id).cloned() else { return Ok(false) };
+    let Some(mut art) = expanded_instance(d, &inst) else { return Ok(false) };
+    let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+    art.id = id;
+    art.visible &= inst.visible;
+    art.locked |= inst.locked;
+    d.remove(id)?;
+    d.insert(par, idx, art)?;
+    Ok(true)
+}
+
+/// Whether symbol instance `inst` is on a perspective plane or has effects on its fills and
+/// strokes, so that [`expand_drawn_instance`] gives the art drawn for it.
+pub(crate) fn expands_as_drawn(inst: &Node) -> bool {
+    inst.projection().is_some() || inst.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible))
+}
+
+/// Symbol instance `id` of `d` replaced by the art it draws, which keeps the instance's id, place,
+/// visibility and lock: editable art ([`expanded_instance`]), or, for an instance on a perspective
+/// plane or with effects on its fills and strokes, the art drawn for it
+/// ([`crate::cmd::flatten::instance_group_as_drawn`]). The estimate of what it makes
+/// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
+/// a Repeat and the outlines of type. → whether it was replaced; `None` when it does not fit.
+pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
+    let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
+    let bound = expanded_bound(d, &inst);
+    let Some(rest) = left.checked_sub(bound) else { return Ok(None) };
+    *left = rest;
+    if !expands_as_drawn(&inst) {
+        return expand_in_place(d, id).map(Some);
+    }
+    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst) else { return Ok(Some(false)) };
+    let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
+    *left = rest;
+    let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
+    Ok(Some(true))
 }
 
 /// The symbol instances under `roots` of `d` that Object › Expand turns into their art: those
@@ -963,17 +1026,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         if !of_names(d).is_empty() {
             return Err(EngineError::Other("the symbols are nested too deeply to expand their instances".into()));
         }
-        for name in &names {
-            d.symbols.retain(|x| &x.name != name);
-            set_natural_size(d, name, None);
-            d.set_symbol_registration(name, SymbolRegistration::CENTER);
-            d.clear_symbol_export_type(name);
-            d.set_symbol_nine_slice(name, None);
-            d.set_symbol_pixel_aligned(name, false);
-            if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str) == Some(name.as_str()) {
-                d.unknown.remove(CURRENT_SYMBOL);
-            }
-        }
+        remove_symbols(d, &names.iter().cloned().collect());
         Ok(())
     })?;
     if let Some(se) = &session {

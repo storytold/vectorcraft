@@ -8,7 +8,7 @@ use super::*;
 use crate::{RasterFx, raster_effects};
 
 /// A `w` × `h` raster whose pixels are document points (origin top-left), of an object that fills it.
-fn space(w: usize, h: usize) -> PixelSpace {
+pub(super) fn space(w: usize, h: usize) -> PixelSpace {
     let (w, h) = (w as f64, h as f64);
     PixelSpace {
         to_doc: Affine::IDENTITY,
@@ -21,11 +21,11 @@ fn space(w: usize, h: usize) -> PixelSpace {
     }
 }
 
-fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
+pub(super) fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
     (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| f(x, y)).collect()
 }
 
-fn fx(id: &str, p: serde_json::Value) -> PixelFx {
+pub(super) fn fx(id: &str, p: serde_json::Value) -> PixelFx {
     let e = Effect { id: id.into(), params: p, visible: true };
     match raster_effects(&[e]).first() {
         Some(RasterFx::Pixel(p)) => p.clone(),
@@ -33,14 +33,19 @@ fn fx(id: &str, p: serde_json::Value) -> PixelFx {
     }
 }
 
-fn run(id: &str, p: serde_json::Value, src: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub(super) fn run(id: &str, p: serde_json::Value, src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut out = src.to_vec();
     fx(id, p).apply(&mut out, w, h, &space(w, h));
     out
 }
 
-fn grey(v: u8) -> [u8; 4] {
+pub(super) fn grey(v: u8) -> [u8; 4] {
     [v, v, v, 255]
+}
+
+/// Channel 0 of column `x` in the middle row.
+pub(super) fn tone(d: &[u8], w: usize, x: usize) -> u8 {
+    d[(d.len() / 4 / w / 2 * w + x) * 4]
 }
 
 /// The mean of channel 0 over the columns `x0..x1`.
@@ -66,7 +71,7 @@ fn spread(d: &[u8]) -> f64 {
 }
 
 /// No panic and the coverage kept on tiny, huge and non-finite spaces and parameters.
-fn survives(id: &str, params: &[serde_json::Value]) {
+pub(super) fn survives(id: &str, params: &[serde_json::Value]) {
     let (w, h) = (9, 7);
     let src = image(w, h, |x, y| [(x * 25) as u8, (y * 30) as u8, 90, if x == 0 { 0 } else { 255 }]);
     let tiny = PixelSpace { px: 1e-9, ..space(w, h) };
@@ -108,6 +113,7 @@ fn smudge_stick_smudges_the_dark_and_lightens_the_light() {
     });
     let out = run("artistic.smudgeStick", json!({}), &src, w, h);
     assert_eq!(out, run("artistic.smudgeStick", json!({}), &src, w, h), "draws the same twice");
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]), "coverage kept");
     // The dark detail is smudged away, the light areas brighter.
     assert!(roughness(&out, w, 4, 28) < 0.5 * roughness(&src, w, 4, 28));
@@ -132,6 +138,7 @@ fn sponge_dabs_contrasting_blobs_and_keeps_the_hue() {
     let flat = image(w, h, |_, y| if y < 50 { [200, 90, 60, 255] } else { [100, 45, 30, 128] });
     let out = run("artistic.sponge", json!({"definition": 25}), &flat, w, h);
     assert_eq!(out, run("artistic.sponge", json!({"definition": 25}), &flat, w, h), "draws the same twice");
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(flat.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]), "coverage kept");
     // A flat colour breaks up into lighter and darker blobs of the same hue.
     let top = &out[..w * 50 * 4];
@@ -146,7 +153,7 @@ fn sponge_dabs_contrasting_blobs_and_keeps_the_hue() {
 }
 
 #[test]
-fn watercolor_simplifies_detail_and_saturates_edges() {
+fn watercolor_simplifies_detail_and_deepens_colour() {
     assert_eq!(fx("artistic.watercolor", json!({})), PixelFx::Watercolor { detail: 9.0, shadow: 1.0, texture: 1 });
     assert_eq!(
         fx("artistic.watercolor", json!({"brushDetail": 99, "shadowIntensity": -1, "texture": 2.6})),
@@ -167,22 +174,26 @@ fn watercolor_simplifies_detail_and_saturates_edges() {
         }
     });
     let few = run("artistic.watercolor", json!({"brushDetail": 1}), &src, w, h);
-    let many = run("artistic.watercolor", json!({"brushDetail": 14}), &src, w, h);
     assert_eq!(few, run("artistic.watercolor", json!({"brushDetail": 1}), &src, w, h), "draws the same twice");
     assert!(few.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]), "coverage kept, nothing painted outside");
     assert!(roughness(&few, w, 4, 28) < 0.5 * roughness(&src, w, 4, 28), "less detail, simpler");
-    assert!(roughness(&few, w, 4, 28) < roughness(&many, w, 4, 28));
-    // Colour is saturated where the tones change, and shadows deepen with Shadow Intensity.
+    // Finer washes keep some of a fine checkerboard that wide ones flatten.
+    let checks = image(w, h, |x, y| grey(if (x / 2 + y / 2) % 2 == 1 { 180 } else { 110 }));
+    let kept = [1, 14].map(|detail| roughness(&run("artistic.watercolor", json!({ "brushDetail": detail }), &checks, w, h), w, 4, 28));
+    assert!(kept[0] < 0.1 * kept[1], "{kept:?}");
+    // The tones spread, which deepens the colours, and shadows deepen with Shadow Intensity.
     let chroma = |d: &[u8], x: usize, y: usize| {
         let i = (y * w + x) * 4;
         f64::from(d[i].max(d[i + 1]).max(d[i + 2])) - f64::from(d[i].min(d[i + 1]).min(d[i + 2]))
     };
     assert!(chroma(&few, 47, 20) > chroma(&src, 47, 20) || chroma(&few, 48, 20) > chroma(&src, 48, 20));
     assert!(mean(&run("artistic.watercolor", json!({"shadowIntensity": 10}), &src, w, h), w, 4, 28) < mean(&few, w, 4, 28));
-    // Texture adds paper grain to a flat colour.
-    let flat = image(w, h, |_, _| grey(128));
-    let (t1, t3) = (run("artistic.watercolor", json!({"texture": 1}), &flat, w, h), run("artistic.watercolor", json!({"texture": 3}), &flat, w, h));
-    assert!(spread(&t3) > spread(&t1) && spread(&t1) > 0.2);
+    // Texture draws a dark tide line in the light paint beside an edge, not in the dark paint.
+    let edge = image(w, h, |x, _| grey(if x < 32 { 180 } else { 110 }));
+    let [plain, lined] = [1, 3].map(|texture| run("artistic.watercolor", json!({ "texture": texture }), &edge, w, h));
+    assert!((20..32).all(|x| tone(&plain, w, x) > 200), "the light side is plain");
+    assert!((24..32).any(|x| tone(&lined, w, x) < 50), "a tide line crosses it");
+    assert!((32..w).all(|x| tone(&lined, w, x) <= tone(&plain, w, x)), "the dark side stays dark");
     survives(
         "artistic.watercolor",
         &[json!({}), json!({"brushDetail": -1e308, "shadowIntensity": 1e308, "texture": 1e308}), json!({"brushDetail": "NaN"})],

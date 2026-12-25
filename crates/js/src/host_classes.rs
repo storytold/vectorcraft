@@ -19,13 +19,14 @@
 //! array index `i` with it, called with `this` and the index as a number. Other names are looked up
 //! as usual, and a name that the object and its prototypes lack goes to the indexer as a string (as
 //! a number when it is the text of one, such as `-1`), so the indexer may throw for a name nothing
-//! has. Names the engine looks up itself, such as `toJSON` in `JSON.stringify`, do not go to the
-//! indexer. Assigning to such a name reads it with the indexer first, so the assignment throws what
-//! the read throws; otherwise the value is not kept. `k in object` calls the indexer with `true` as
-//! a third argument, and is true when it gives a value other than `undefined`. The `Array.prototype`
-//! methods that skip missing elements, such as `forEach` and `map`, read each index of such an
-//! object with that one call and take its answer as the element, so an indexer called with `true`
-//! gives the element itself, or `undefined` when there is none.
+//! has. Names the engine looks up itself, `toJSON` in `JSON.stringify` and `then` in resolving a
+//! promise, do not go to the indexer. Assigning to such a name reads it with the indexer first, so
+//! the assignment throws what the read throws; otherwise the value is not kept. `k in object` calls
+//! the indexer with `true` as a third argument, and is true when it gives a value other than
+//! `undefined`. The `Array.prototype` methods that skip missing elements, such as `forEach` and
+//! `map`, read each index of such an object with that one call and take its answer as the element,
+//! so an indexer called with `true` for an array index gives the element itself, or `undefined` when
+//! there is none.
 //!
 //! `hasOwnProperty` and `propertyIsEnumerable` are true on an object of a host class for each
 //! member of its class and of the classes it descends from, apart from the members that are not

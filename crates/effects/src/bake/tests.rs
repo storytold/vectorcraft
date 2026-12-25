@@ -31,8 +31,10 @@ fn assert_geom_near(got: vectorcraft_color::GradientGeom, want: vectorcraft_colo
     );
 }
 
+/// A document with `n` in its layer. A bake gives out ids above the ones the tests write.
 fn doc_with(n: Node) -> Document {
     let mut d = Document::new(400.0, 400.0);
+    d.raise_next_id(10_000);
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     d
@@ -692,6 +694,7 @@ fn a_baked_transform_copy_keeps_its_scaled_stroke() {
     let w = widths(&m);
     assert_eq!(w.len(), 2, "{w:?}");
     assert!((w[1] - 102.0).abs() < 0.5 && (w[0] - 204.0).abs() < 0.5, "the original on top: {w:?}");
+    assert_eq!(baked_paths(&m).len(), 2);
     assert!(baked_paths(&m).iter().all(|p| p.appearance.stroke().is_none()), "the strokes are outlined");
 }
 
@@ -1259,6 +1262,38 @@ fn exporting_a_path_with_a_transform_gives_each_copy_its_own_gradient() {
     let d = bake_document(&doc_with(gradient_copies(50))).unwrap();
     // Three squares of their own, not one path spanning all three.
     assert_eq!(gradient_pieces(d.node(NodeId(50)).unwrap()), vec![10.0; 3]);
+}
+
+/// Each copy of a compound clipping path fits its gradient by itself, and the export holds the
+/// path's name, SVG id and text wrap options once.
+#[test]
+fn exporting_a_compound_clipping_path_gives_each_copy_its_own_gradient_and_keeps_one_identity() {
+    let copies = gradient_copies(50);
+    let square = Node::path(NodeId(51), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut clip = Node::new(NodeId(50), NodeKind::Compound { children: vec![Arc::new(square)], rule: FillRule::NonZero });
+    clip.appearance = copies.appearance.clone();
+    *clip.appearance.stroke_mut().unwrap() = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    clip.name = Some("Frame".into());
+    clip.edit_attrs(|a| a.svg_id = Some("frame".into()));
+    clip.extras_mut().wrap = Some(Default::default());
+    let art = Node::path(NodeId(52), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 10.0)), Appearance::default());
+    let d = doc_with(Node::new(NodeId(60), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
+
+    let baked = bake_document(&d).unwrap();
+    let outer = baked.node(NodeId(60)).unwrap();
+    let [inner, stroke] = outer.children().unwrap().as_slice() else { panic!("a clip group under the strokes: {outer:?}") };
+    let [region, fill, _] = inner.children().unwrap().as_slice() else { panic!("the region, the fills and the art: {inner:?}") };
+    assert_eq!(gradient_pieces(fill), vec![10.0; 3]);
+    let across = |n: &Node| n.geometric_bounds().map(|b| (b.x0, b.x1));
+    assert_eq!(across(stroke), Some((0.0, 70.0)), "the strokes paint every copy");
+    assert_eq!(across(region), Some((0.0, 70.0)), "the region holds every copy");
+    let (mut names, mut ids, mut wraps) = (vec![], vec![], 0);
+    outer.walk(&mut |n| {
+        names.extend(n.name.clone());
+        ids.extend(n.extras().attrs.as_ref().and_then(|a| a.svg_id.clone()));
+        wraps += usize::from(n.extras().wrap.is_some());
+    });
+    assert_eq!((names, ids, wraps), (vec!["Frame".to_string()], vec!["frame".to_string()], 1));
 }
 
 /// A 10 × 10 square at (10, 40), with id `id`, that a Transform effect moves 100 pt right.

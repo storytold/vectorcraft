@@ -178,6 +178,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Blend Front to Back", "edit.colors.blendFrontToBack"),
                         c("Blend Horizontally", "edit.colors.blendHorizontally"),
                         c("Blend Vertically", "edit.colors.blendVertically"),
+                        c("Convert to CMY", "edit.colors.toCMY"),
                         c("Convert to CMYK", "edit.colors.toCMYK"),
                         c("Convert to Grayscale", "edit.colors.toGrayscale"),
                         c("Convert to Indexed Color…", "ui.indexedColorDialog"),
@@ -872,6 +873,9 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 }),
                 panel("Variables", crate::panels::variables::ID),
             ];
+            // The web build has no font store to install into.
+            #[cfg(not(target_arch = "wasm32"))]
+            panels.push(panel("Fonts", crate::panels::FONTS_ID));
             sort_by_localized_label(&mut panels, lang);
             window_items.extend(panels);
             window_items.push(Sep);

@@ -43,9 +43,41 @@ pub(crate) fn clip_op(rule: FillRule) -> &'static str {
     }
 }
 
+/// Append path `bp` without painting it, as an open path that Document Setup › Don't Fill Open Paths
+/// left with nothing to paint: PostScript only holds a path that something uses, so it is a clip
+/// repeated, with nothing drawn in it. The importer reads that back as the path.
+pub(crate) fn push_unpainted(s: &mut String, bp: &BezPath, rule: FillRule) {
+    s.push_str("q\n");
+    for _ in 0..2 {
+        push_path(s, bp);
+        s.push_str(clip_op(rule));
+    }
+    s.push_str("Q\n");
+}
+
 /// `bytes` in ASCII85 with its `~>` end, in lines of about [`LINE`] characters, none starting
 /// with `%` (DSC readers would take it for a comment).
 pub(crate) use craft_eps::ascii85::encode as ascii85;
+
+/// Characters of ASCII85 after which [`push_ascii85_comments`] starts a new line.
+const COMMENT_LINE: usize = 100;
+
+/// Append `bytes` in ASCII85 with its `~>` end on comment lines, each starting with `%`. No line
+/// breaks before a `_` (a `%_` line is content), and the end marker stays on one line (earlier
+/// versions of the reader look for it before they join the lines).
+pub(crate) fn push_ascii85_comments(s: &mut String, bytes: &[u8]) {
+    let mut col = 0;
+    s.push('%');
+    for ch in ascii85(bytes).chars().filter(|c| !c.is_whitespace()) {
+        if col >= COMMENT_LINE && ch != '_' && !(ch == '>' && s.ends_with('~')) {
+            s.push_str("\n%");
+            col = 0;
+        }
+        s.push(ch);
+        col += 1;
+    }
+    s.push('\n');
+}
 
 /// Most bytes [`ascii85_decode`] makes: what one filter or data section may hold.
 pub(crate) const MAX_ASCII85: usize = 1 << 28;
@@ -115,11 +147,30 @@ mod tests {
         assert_eq!(ascii85_decode(&s).as_deref(), Some(&data[..]));
     }
 
+    /// Where a line is full, a `_` and the `>` of the end marker stay on it.
+    #[test]
+    fn ascii85_comment_lines_do_not_start_with_an_underscore_or_split_the_end() {
+        // Five characters for each four bytes: the 21st group starts a line, with `_`.
+        let mut underscore = [1, 2, 3, 4].repeat(20);
+        underscore.extend([0xC2, 0, 0, 0]);
+        // 99 characters, so that the `~` is a line's last.
+        let end = [1, 2, 3, 4].repeat(20)[..79].to_vec();
+        for (data, kept) in [(underscore, '_'), (end, '>')] {
+            let mut s = String::new();
+            super::push_ascii85_comments(&mut s, &data);
+            assert_eq!(s.lines().next().and_then(|l| l.chars().last()), Some(kept), "{s}");
+            assert!(s.ends_with("~>\n") && s.lines().all(|l| l.starts_with('%') && !l.starts_with("%_")), "{s}");
+            let joined: String = s.lines().map(|l| &l[1..]).collect();
+            assert_eq!(ascii85_decode(&joined).as_deref(), Some(&data[..]));
+        }
+    }
+
     #[test]
     fn huge_finite_numbers_are_valid_postscript() {
         for v in [1.5e305, -1.5e305, f64::MAX, f64::MIN] {
             let s = num(v);
-            assert!(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.'), "{v}: got {s:?}");
+            assert!(!s.is_empty(), "{v}");
+            assert!(s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.'), "{v}: got {s:?}");
         }
     }
 

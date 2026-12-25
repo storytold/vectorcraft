@@ -86,6 +86,37 @@ fn a_cmyk_jpeg_is_not_labelled_jfif() {
     }
 }
 
+/// An XMP packet goes in an APP1 segment right after the JFIF segment, or the EXIF one of a CMYK
+/// file, and leaves the rest of the file as it was.
+#[test]
+fn an_xmp_packet_follows_the_jfif_or_exif_segment() {
+    let packet = "<x>Zo\u{eb}</x>";
+    for (model, first) in [(ColorModel::Rgb, 0xE0), (ColorModel::Cmyk, 0xE1)] {
+        let o = JpegOptions { color_model: model, ..Default::default() };
+        let plain = jpeg::encode(&noise(16, 8, model.channels()), 16, 8, 90, Some(300.0), &o).unwrap();
+        let file = jpeg::with_xmp(plain.clone(), packet).unwrap();
+        let (with, mut without) = (segments(&file), segments(&plain));
+        assert_eq!((with[0].0, with[1].0), (first, 0xE1), "{model:?}");
+        assert!(with[1].1.ends_with(packet.as_bytes()), "{model:?}");
+        without.insert(1, with[1]);
+        assert_eq!(with, without, "{model:?}: the other segments are as they were");
+        let image = craft_image_codecs::decode(&file).unwrap();
+        assert_eq!((image.dimensions(), image.meta.xmp.as_deref()), ((16, 8), Some(packet)), "{model:?}");
+    }
+}
+
+/// A packet that fills its segment is written; one a byte longer, or a file that is not a JPEG, is
+/// refused.
+#[test]
+fn an_xmp_packet_too_long_for_its_segment_is_refused() {
+    let plain = jpeg::encode(&noise(8, 8, 3), 8, 8, 90, Some(72.0), &JpegOptions::default()).unwrap();
+    let longest = "x".repeat(jpeg::MAX_XMP);
+    let file = jpeg::with_xmp(plain.clone(), &longest).unwrap();
+    assert_eq!(craft_image_codecs::decode(&file).unwrap().meta.xmp.as_deref(), Some(longest.as_str()));
+    assert!(jpeg::with_xmp(plain, &format!("{longest}x")).is_err());
+    assert!(jpeg::with_xmp(b"GIF89a".to_vec(), "<x/>").is_err());
+}
+
 #[test]
 fn size_falls_with_quality() {
     let px = noise(64, 48, 3);
@@ -221,6 +252,7 @@ fn cmyk_exports_keep_the_inks_of_cmyk_colours() {
         })
         .unwrap()
         .to_rgb8();
+    // test-lint: allow all-unguarded a pixel is always three channels
     assert!(back.get_pixel(3, 5).0.iter().all(|v| *v < 60), "black reads back dark: {:?}", back.get_pixel(3, 5));
     let r = back.get_pixel(15, 5).0;
     assert!(r[0] > 180 && r[1] < 90, "red reads back red: {r:?}");

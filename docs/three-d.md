@@ -220,7 +220,10 @@ normals and triangles, a mesh carries:
 
 The exported files write the normals and the texture coordinates of every corner: OBJ's `vt` (up from the bottom),
 glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with mapped graphics writes the coordinates
-of its texture instead, laid out as the graphics are ([Graphics](#graphics)). The files do not write the parts. A
+of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
+a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
+point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). On the canvas, a gradient that was not placed
+by hand is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
 
@@ -669,7 +672,10 @@ These rules are VectorCraft's own:
   face's brightness changes by at most 0.0226 and the screened highlight is at most 0.0119; at Metallic 0.01 they are
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
-  `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
+  `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). When the object uses a library
+  material that is lit, USD has `inputs:metallic` at 0 too, and the MTL file of an OBJ has the factors as `Pr` and `Pm`
+  ([Material library](#material-library)). An unlit library material has neither factor there: USD has `inputs:metallic`
+  at 1 and no `inputs:roughness`, and the MTL file leaves out `Pr` and `Pm`.
 - Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
   drawn edges, and Export 3D Object still writes its factors.
 
@@ -697,9 +703,41 @@ MaterialX document combines any base-color image transparency with the opacity m
 maps in the package. The standalone glTF material contains the common metallic-roughness texture channels, with height converted to a normal
 map where necessary. Import and export report unsupported source constructs and representation changes.
 The renderer's existing rendered-mode restrictions on mapped graphics, masks and non-solid painted surfaces
-also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. The embedded
-textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset.
-Choose glTF when exporting these objects; OBJ and USD export of library surfaces is currently unavailable.
+also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
+the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:
+glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ write them beside the file as
+`<name>-texture-1.png`, `-texture-2.png` and so on.
+
+- USDA and USDZ write each material as a `UsdPreviewSurface` with a `UsdUVTexture` for each picture
+  (<https://openusd.org/release/spec_usdpreviewsurface.html>). The normal map's strength is drawn into its picture, and
+  an unlit material becomes emitted light, which the export result reports. A see-through material has
+  `opacityMode` `presence`, so its opacity fades its highlights and emitted light too, as glTF's alpha does.
+- The base color picture, the roughness and metallic picture and a normal map made of a height map are at most 4096
+  pixels along a side; larger maps are scaled down with a warning, which is VectorCraft's own rule.
+- An unlit material keeps its roughness and metallic factors in glTF only. USD writes `inputs:metallic` as 1 and no
+  roughness, so that the surface reflects no light, and the MTL file writes `illum 0` without `Pr` and `Pm`.
+- OBJ, USDA and USDZ leave out maps that have no effect on the surface, without a warning: every map of an unlit
+  material except base color and opacity, the emissive map of a material whose emissive color is black, and in OBJ an
+  ambient occlusion map with a strength of 0.
+- OBJ writes `Kd`, `d` and `illum` with `map_Kd` and `map_d` (<http://paulbourke.net/dataformats/mtl/>), and `Pr`, `Pm`
+  and `Ke` with `map_Pr`, `map_Pm`, `map_Ke` and `norm` from the format's PBR extension
+  (<https://ben3d.ca/blog/extended-wavefront-obj-mtl-for-pbr>). `Kd` and `Ke` are in sRGB like the pictures, and the
+  sRGB curve continues past 1 for a brighter light. An unlit material has `illum 0` and only `Kd`, `d`, `map_Kd` and
+  `map_d`. Factors, the alpha cutoff and the normal map's
+  strength are drawn into the pictures. A mirrored texture is drawn with its mirror image beside it, at most 4096 pixels
+  along a side; a larger one is scaled down with a warning. An opacity map is a picture with a number of its own. The
+  ambient occlusion map, and the edge pixels a clamped texture extends past its picture, are left out with a warning.
+  These are VectorCraft's own rules.
+- glTF export is refused when a material whose alpha mode is Mask lies on art that is not opaque. OBJ, USDA and USDZ
+  export it.
+- The pictures of one asset take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64.
+  In OBJ, USDA and USDZ, materials with equal maps share their pictures, and a shared picture counts once. There the
+  PNG maps prepared for the pictures also take at most 128 MiB, and the pictures hold at most 536,870,912 pixels; an OBJ
+  has a base color picture for each color of the art. Drawing the pictures takes at most 2,147,483,648 pixels, which
+  count a picture again when another color or factor gives an equal one. When an asset passes these limits, which are
+  VectorCraft's own, an export that drew gradients or patterns without graphics is made again with them in one color and
+  a warning. It is refused when it still passes a limit, and so is any other export past these limits.
+
 Wireframe retains the editable effect and shows its edges.
 
 ## AmbientCG material source
