@@ -12,13 +12,14 @@ use std::num::NonZeroU32;
 
 use craft_geom::{Affine, Point, Rect};
 use craft_objects::model::{self as co, Fallback, Feature, Group, NodeKind as CoKind, SubPath};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use vectorcraft_color::Paint;
-use vectorcraft_doc::text::{AreaOptions, CharPosition, FirstBaseline, GlyphForm, Justify, ParaDirection, ScriptMetrics, TabAlign, VerticalAlign};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::text::{
+    AreaOptions, CharPosition, FirstBaseline, GlyphForm, Justify, ParaDirection, ScriptMetrics, TabAlign, TypeStyles, VerticalAlign,
+};
 use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, TextKind, TextObject, TextRun, TextStyleDef};
 use vectorcraft_text::{FontDb, FontMatch};
 
+use super::super::Clipboard;
 use super::read::Reader;
 use super::write::{Mode, Writer, invertible, needs, on_plane};
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, char_attrs as char_style_attrs, para_attrs as para_style_attrs, with_attrs};
@@ -46,7 +47,7 @@ pub(super) fn to_objects(w: &mut Writer<'_>, n: &Node, t: &TextObject, mode: Mod
 /// it when its effects, opacity mask or inline graphics need more than the outlines show.
 pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], unit: f64) -> Option<Fallback> {
     let outlines_do = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK, needs::INLINE_ART, needs::PERSPECTIVE].contains(f));
-    if outlines_do && let Some(outlines) = crate::cmd::flatten::outlined_text(local) {
+    if outlines_do && let Some(outlines) = crate::cmd::flatten::outlined_text(&w.doc, local, w.clipping) {
         let mut lost = Vec::new();
         let nodes = outlines.children().into_iter().flatten().filter_map(|c| w.node(c, false, Mode::Core, &mut lost)).collect();
         if lost.is_empty() {
@@ -66,7 +67,9 @@ fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str
         own.push(needs::PERSPECTIVE);
     }
     // Inline graphics are no part of a region to clip by.
-    let flat = || if w.clipping { crate::cmd::flatten::outlined_text(n) } else { crate::cmd::flatten::outlined_text_with_graphics(&w.doc, n) };
+    let flat = || {
+        if w.clipping { crate::cmd::flatten::outlined_text(&w.doc, n, true) } else { crate::cmd::flatten::outlined_text_with_graphics(&w.doc, n) }
+    };
     let Some(outlines) = drawn.or_else(flat) else {
         own.push(needs::TEXT);
         return CoKind::Group(Group::default());
@@ -380,11 +383,13 @@ fn font(family: &str, style: &str) -> co::Font {
     f
 }
 
-/// `def`, a style of `defs`, with every attribute resolved: its attributes over the Normal style
-/// `normal` of `defs`, over the defaults.
-fn resolved<T: Serialize + DeserializeOwned + Default>(defs: &[TextStyleDef], normal: &str, def: &TextStyleDef) -> Option<T> {
-    let base = defs.iter().find(|d| d.name == normal).and_then(|n| with_attrs(&T::default(), &n.attrs, "clipboard").ok()).unwrap_or_default();
-    with_attrs(&base, &def.attrs, "clipboard").ok()
+/// The text styles of `clip` over the Normal ones and the default fill of the document it was
+/// copied in.
+pub(super) fn type_styles(clip: &Clipboard) -> TypeStyles {
+    let over = |normal: &Option<TextStyleDef>, defs: &[TextStyleDef]| normal.iter().chain(defs).cloned().collect::<Vec<_>>();
+    let normal = &clip.normal_type;
+    let default = CharStyle { fill: Paint::solid(normal.color.unwrap_or(Color::BLACK)), ..CharStyle::default() };
+    TypeStyles::new(&over(&normal.char_style, &clip.char_styles), &over(&normal.para_style, &clip.para_styles), default)
 }
 
 /// The character style table's entry for the clipboard's style `name`, added on first use; `None`
@@ -398,7 +403,9 @@ fn char_style_id(w: &mut Writer<'_>, name: &str) -> Option<co::CharStyleId> {
     }
     let clip = w.clip;
     let def = clip.char_styles.iter().find(|d| d.name == name)?;
-    let style: CharStyle = resolved(&clip.char_styles, NORMAL_CHAR, def)?;
+    // A style whose attributes do not read is left out.
+    with_attrs(&CharStyle::default(), &def.attrs, "clipboard").ok()?;
+    let style = w.styles.layered(None, Some(name));
     // A style has no place on the page; what its paint can't carry its text's fallbacks show.
     let attrs = char_attrs(w, &style, None, false, &mut Vec::new());
     w.payload.char_styles.push(co::CharStyle::new(name, attrs));
@@ -415,8 +422,14 @@ fn para_style_id(w: &mut Writer<'_>, name: &str) -> Option<co::ParaStyleId> {
     }
     let clip = w.clip;
     let def = clip.para_styles.iter().find(|d| d.name == name)?;
-    let style: ParaStyle = resolved(&clip.para_styles, NORMAL_PARA, def)?;
-    w.payload.para_styles.push(co::ParaStyle::new(name, para_attrs(&style, "")));
+    let normal = clip.normal_type.para_style.iter().chain(&clip.para_styles).find(|d| d.name == NORMAL_PARA);
+    let base = normal.and_then(|n| with_attrs(&ParaStyle::default(), &n.attrs, "clipboard").ok()).unwrap_or_default();
+    let style: ParaStyle = with_attrs(&base, &def.attrs, "clipboard").ok()?;
+    // The payload gives a style every character attribute or none, so one that sets some, itself or
+    // through the Normal paragraph style, carries the others as its paragraphs have them.
+    let given = (!w.styles.para_attrs(Some(name)).is_empty()).then(|| w.styles.base(Some(name)));
+    let char = given.map(|st| char_attrs(w, &st, None, false, &mut Vec::new()));
+    w.payload.para_styles.push(co::ParaStyle { char, ..co::ParaStyle::new(name, para_attrs(&style, "")) });
     Some(co::ParaStyleId(table_id(w.payload.para_styles.len() - 1)))
 }
 
@@ -611,14 +624,15 @@ fn collect<'a>(nodes: &'a [co::Node], out: &mut HashMap<co::NodeId, &'a co::Text
 /// The payload's character and paragraph styles as the document's.
 fn styles(r: &mut Reader) {
     let chars = r.payload.char_styles.clone();
-    let chars: Vec<TextStyleDef> =
-        chars.iter().map(|s| TextStyleDef { name: s.name.clone(), attrs: char_style_attrs(&char_style(r, &s.attrs)) }).collect();
-    let paras: Vec<TextStyleDef> =
-        r.payload.para_styles.iter().map(|s| TextStyleDef { name: s.name.clone(), attrs: para_style_attrs(&para_style(&s.attrs, "")) }).collect();
-    // VectorCraft paragraph styles hold paragraph attributes only; runs keep the look.
-    if r.payload.para_styles.iter().any(|s| s.char.is_some()) {
-        r.report.drop_feature(Feature::ParaStyle);
-    }
+    let chars: Vec<TextStyleDef> = chars.iter().map(|s| TextStyleDef::new(s.name.clone(), char_style_attrs(&char_style(r, &s.attrs)))).collect();
+    let paras = r.payload.para_styles.clone();
+    let paras: Vec<TextStyleDef> = paras
+        .iter()
+        .map(|s| TextStyleDef {
+            char_attrs: s.char.as_ref().map(|c| char_style_attrs(&char_style(r, c))).unwrap_or_default(),
+            ..TextStyleDef::new(s.name.clone(), para_style_attrs(&para_style(&s.attrs, "")))
+        })
+        .collect();
     r.doc.char_styles = chars.into();
     r.doc.para_styles = paras.into();
 }
@@ -775,6 +789,7 @@ fn char_style(r: &mut Reader, a: &co::CharAttrs) -> CharStyle {
         r.report.drop_feature(Feature::Opacity);
     }
     s.stroke_width = a.stroke_width;
+    s.keep_stroke_in_range();
     s.underline = a.underline;
     s.strikethrough = a.strikethrough;
     match a.caps {

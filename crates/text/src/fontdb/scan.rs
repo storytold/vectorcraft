@@ -1,3 +1,4 @@
+use craft::font_catalog::LocalizedName;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::font_catalog::{Catalog, FaceInfo, FontFileError};
 
@@ -11,7 +12,7 @@ use super::names::{all_names, name, norm};
 #[cfg(not(target_arch = "wasm32"))]
 use super::traits::may_set_thai;
 use super::traits::{FaceKeys, FaceStyle, FontTraits, face_styles};
-use super::{FileRef, MetadataProvider, Path, StringId, Tag};
+use super::{Arc, FileRef, MetadataProvider, Path, StringId, Tag};
 
 /// The named instances of a variable font face (its `fvar` table) as styles of the face's family,
 /// named by their subfamily names, without the default instance (the face itself) and without
@@ -23,7 +24,7 @@ pub(super) fn named_instances(
     family: &str,
     style: &str,
     keys: &mut FaceKeys,
-    native_family: Option<String>,
+    family_names: &Arc<[LocalizedName]>,
 ) -> (Vec<FaceStyle>, Option<String>) {
     let axes = f.axes();
     if axes.is_empty() || axes.len() > MAX_AXES {
@@ -94,7 +95,7 @@ pub(super) fn named_instances(
         let variations = tags.iter().zip(&coords).map(|(t, v)| (t.to_be_bytes(), *v)).collect();
         out.push(FaceStyle {
             family: family.to_string(),
-            native_family: native_family.clone(),
+            family_names: family_names.clone(),
             style,
             keys,
             variations,

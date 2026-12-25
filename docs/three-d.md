@@ -4,7 +4,7 @@ The other three 3D types of **Effect › 3D and Materials** next to [Revolve](re
 live effect: the source path stays editable, the effect draws shaded vector faces, and SVG/PDF export, native
 saves and **Object › Expand Appearance** use the same evaluator.
 
-Select a path, compound path, type, clipping group, blend, symbol instance, or a group or layer of them, then choose
+Select a path, compound path, type, clipping group, blend, envelope, repeat, gradient mesh, Intertwine, symbol instance, or a group or layer of them, then choose
 **Effect › 3D and Materials › Extrude & Bevel…**, **Inflate…** or
 **Rotate…**. The options dialog opens beside the artboard with tabs:
 
@@ -78,8 +78,8 @@ pages describe it.
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution. While a
   3D and Materials panel control is dragged and its preview differs from the document the drag began from, the canvas
-  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern nested too deeply to draw again during the
-  drag, with no Low-quality tile kept, shows its tile kept at the effect's own quality when one is kept. A placed
+  draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern
+  nested more than four deep shows one color instead of its tiles, so no 3D effect in it is drawn. A placed
   file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
   which keeps the 3D at the quality it was saved with. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
@@ -139,7 +139,7 @@ pages describe it.
   is saved with the effect. The status bar and the command result's `warning` field report when the shaded faces
   are drawn instead. The lighting follows the same lights as the shaded faces but in linear light, so lit
   areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
-  at 100% with no directional light, the image keeps the paint's colors.
+  at 100% with no directional light, the image in the Studio [environment](#environment) keeps the paint's colors.
 - Below them are the Object, Rotation and Lighting tabs of the effect's options dialog, with the same controls
   and ranges, showing the 3D effect of the first selected object (its own effects first, then those of its fills
   and strokes). A changed setting goes to the 3D effect of each selected object whose effect takes that setting;
@@ -222,8 +222,10 @@ The exported files write the normals and the texture coordinates of every corner
 glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with mapped graphics writes the coordinates
 of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
-point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). On the canvas, a gradient that was not placed
-by hand is fitted to each face instead. The files do not write the parts. A
+point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
+that shows graphics has one color under them instead of the gradient or pattern. Some paints are exported in one color
+wherever they lie, such as a contour gradient or a gradient along or across a stroke; mcp.md lists them all. On the canvas, a gradient that was not placed
+by hand, nor turned, mirrored or unevenly scaled by a Transform effect before the 3D effect, is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
 
@@ -414,13 +416,15 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   when a solid is transparent.
 - When every solid is opaque, all members' faces are drawn in one back-to-front order; otherwise each solid is drawn
   on its own, the backmost member's first.
-- Hidden members and guides are left out. A group holding a live object other than a blend (an envelope, a mesh, a
-  repeat) is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
+- Hidden members and guides are left out. A group holding a placed document is refused with a message saying to
+  release or expand it. A group with more than 4,096 shapes, counting the pieces of its gradient meshes, is refused too.
 
-## Clipping groups, blends and symbol instances
+<a id="clipping-groups-blends-and-symbol-instances"></a>
+
+## Clipping groups, live objects and symbol instances
 
 Every 3D effect (Extrude & Bevel, Extrude & Bevel (Classic), Inflate, Rotate, Rotate (Classic), Revolve and Revolve (Classic)) also applies to a clipping
-group, a blend or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
+group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
 objects, groups or layers ([Apply and modify effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)),
 that a clipping mask hides everything outside its shape ([Clipping masks](https://helpx.adobe.com/illustrator/using/clipping-masks.html)),
 and that a blend is treated as one object ([Blending objects](https://helpx.adobe.com/illustrator/using/blending-objects.html)).
@@ -432,14 +436,27 @@ solids are ([Groups](#groups)), turned about one shared axis.
   draws no solid. A clipping group inside another keeps what both clips show. A clip that shows none of the art
   leaves nothing to build, and the effect is refused.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
+- An Intertwine builds from its members and from the parts of members raised over others, each cut to its raised area.
+  Expanding it leaves the effect on a group of that art, which draws the same solids.
+- A gradient mesh builds one solid from each flat-colored piece that expanding it makes: each patch is cut into 8 by 8
+  quads, joined where the color hardly changes. Expanding a mesh that has a 3D effect, or is in a group with one, makes
+  pieces that meet without overlapping, so the group draws the same solids. A mesh of more than 4,096 pieces
+  is refused, and so is the group it expands into. When the effect does not take the mesh or the group it is in, such as
+  a group that passes that limit with its other objects or holds a shape with too many points for a solid, the drawing
+  stays flat, and the expanded pieces reach under their neighbors, as those of a mesh without a 3D effect do. These are
+  VectorCraft's own rules.
+- An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
+  boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
+  clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
-- Inside a 3D group, the geometry effects of a clipping group, a blend or a symbol instance reshape the art it shows,
+- Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
-- Art whose symbol instances, blends and clipping groups take more than 262,144 objects to go through (counting
+- Art whose symbol instances, live objects and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused.
-- The objects stay live: editing the clipping path, the blend's keys or the symbol reshapes the solid.
+- The objects stay live: editing the clipping path, the blend's keys, the mesh's points or the symbol reshapes the solid.
+- A placed document is refused, alone or in a group: expand it first with Object › Expand.
 - An image is refused, alone or in a group: trace it first with Object › Image Trace › Make. The help page routes
   images to 3D through Image Trace ([Create 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-vector-artwork.html)).
   A hidden image in a group is left out like any hidden member. An image in a clipping group is left out when its
@@ -539,7 +556,7 @@ Existing documents keep their appearance unless a preset is chosen.
 
 ### Lighting widget
 
-On the 3D and Materials panel's Lighting tab, above the list of lights, a sphere shows every light of the
+On the 3D and Materials panel's Lighting tab, below the list of lights, a sphere shows every light of the
 effect where it shines from, as the public
 [3D and Materials panel options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/3d-materials-panel-options.html)
 page describes for dragging light sources around the object. The sphere is seen from the front: a light's
@@ -552,7 +569,8 @@ is drawn larger, above the others.
   down and is one undo step when it is released.
 - **Move Light to Back** moves the selected light behind the object, and **Move Light to Front** moves it back
   in front, as the page's "Move selected light to the back/front of object" does. It sets the same
-  `lightBehind` (or a list light's `behind`) as the **Light behind the object** checkbox.
+  `lightBehind` (or a list light's `behind`) as the **Light behind the object** checkbox. In the panel the button
+  is on the line of **Add Light** (plus icon) and **Delete Light** (trash icon), above the sphere.
 - Each light takes the keyboard focus. Left and Right turn the focused light around the object by 1°
   (counterclockwise and clockwise), Up and Down raise and lower it by 1°, and Shift makes each step 15°. Each
   press changes only the setting it moves and is one undo step. A
@@ -578,7 +596,7 @@ One to ten directional lights. **Lights** selects the light whose settings and a
 
 | Option | |
 |---|---|
-| Color | Opaque RGB light color, white by default. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
+| Color | Opaque RGB light color, white by default. The panel shows the swatch beside the list of lights. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
 | Intensity | 0–100 %, default 80 %: the light's brightness. |
 | Rotation | −180° to 180°: round the object on the page. Our reading: 0° is on the object's right, counterclockwise, as Illustrator's other angles. |
 | Height | 0° to 90°: from beside the object (0°) to straight in front of it (90°). |
@@ -594,6 +612,33 @@ The documentation gives no numeric defaults; ours keep the earlier light: Rotati
 the default light had (45° left of the eye and 45° up). Effects saved before (and scripts) give the light by
 `lightAzimuth` and `lightElevation`; those are read as the Rotation, Height and side of the same direction, so the
 shading is exactly as before.
+
+### Environment
+
+Below Ambient Light, the Lighting tab of Revolve, Extrude & Bevel, Inflate and Rotate sets the surroundings the
+surface reflects. The environments, their names, the ranges and the defaults are VectorCraft's own. Every environment
+is computed; none is an image file. In the 3D and Materials panel the three settings stand in a frame of their own.
+
+| Option | |
+|---|---|
+| Environment | **Studio** (the default, a dim gray studio), **Studio Soft**, **Studio Contrast**, **Overcast**, **Sunset**, **Warehouse** or **Night**. |
+| Environment Rotation | −180° to 180°, default 0°: turns the environment about the page's vertical axis, counterclockwise seen from above, so what is on the right goes to the back. |
+| Environment Intensity | 0–200 %, default 100 %: the brightness of the reflections. |
+
+- The reflections scale with Ambient Light, so at 0 % Ambient Light the surface reflects no environment. The ambient
+  light on the paint itself stays even and neutral in every environment. While Ambient Light or Environment Intensity
+  is 0 %, the default material's shaded faces are drawn as in the default environment.
+- A low Roughness or a high Metallic ([Material properties](#material-properties)) shows the most of the environment. At
+  Roughness 1 and Metallic 0 the reflections are faint.
+- With the three default settings, only a material other than the default reflects the studio in the shaded faces. Any
+  other setting is reflected by every material while Ambient Light and Environment Intensity are both above 0 %.
+- Render Settings › Rendered draws Studio as even ambient light without reflections, at any rotation and intensity. It
+  reflects the other environments, and a metal then takes its ambient light from the reflections alone. When a material
+  with a Metallic above 0 has a metallic map, the image's ambient light on the paint is slightly dimmer,
+  most where the surface is seen at a grazing angle.
+- With Shading off the three settings are unavailable and draw nothing. Wireframe draws the same edges in every
+  environment. A lighting preset leaves the environment unchanged, and Reset all puts it back to the default.
+  Export 3D Object does not write it. The 3D (Classic) effects have none.
 
 ## Shadows
 
@@ -649,13 +694,14 @@ The 3D (Classic) effects have no material.
 
 These rules are VectorCraft's own:
 
-- The defaults are Roughness 1 and Metallic 0. With them the surface is drawn exactly as before Roughness and
-  Metallic existed.
+- The defaults are Roughness 1 and Metallic 0. With them and the default environment the surface is drawn exactly as
+  before Roughness and Metallic existed.
 - Any other material is shaded with the metallic-roughness BRDF of
   [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) (Appendix B) for each
-  light, and with the split-sum approximation of the same BRDF for a gray studio environment, scaled by Ambient
-  Light. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with
-  the paint and takes away the diffuse light, so a metal of Metallic 1 shows only reflected light.
+  light, and with the split-sum approximation of the same BRDF for the effect's [environment](#environment), scaled by
+  Ambient Light. An environment other than the default shades the default material this way too while Ambient Light and
+  Environment Intensity are both above 0 %. A lower Roughness makes a smaller, brighter highlight. A higher Metallic tints the reflected light with the paint and takes
+  away the diffuse light, so a metal of Metallic 1 shows only reflected light.
 - The light the surface reflects is screened over each face as a vector gradient ramp (one gray ramp, or one ramp
   per color channel under colored lights). The paint itself is shaded in RGB, as under colored lights. On a
   bevel whose bands turn by less than 60 degrees, the highlight takes the normals the bands share at their edges,
@@ -706,7 +752,8 @@ The renderer's existing rendered-mode restrictions on mapped graphics, masks and
 also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
 the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:
 glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ write them beside the file as
-`<name>-texture-1.png`, `-texture-2.png` and so on.
+`<name>-texture-1.png`, `-texture-2.png` and so on. Graphics mapped onto such an object are left out of the file, with a
+warning: its surfaces show the material's own maps.
 
 - USDA and USDZ write each material as a `UsdPreviewSurface` with a `UsdUVTexture` for each picture
   (<https://openusd.org/release/spec_usdpreviewsurface.html>). The normal map's strength is drawn into its picture, and
@@ -768,6 +815,13 @@ front and back.
   added the same way. The thumbnails and Add as Single Graphic show without a selected 3D object too.
 - Clicking a thumbnail maps that graphic onto the front of the 3D effect of each selected object
   (`threeD.mapGraphic`), in one undo step. A graphic larger than the object starts scaled down to fit inside it.
+- **Delete Graphic**, below the thumbnails and in a thumbnail's context menu, deletes the graphic's symbol from the
+  document (`symbol.delete`) after a question, in one undo step. The public page lists one control that adds and
+  deletes graphics. A click selects the graphic the button deletes, and maps it when a 3D object is selected; a right
+  click or an arrow key selects it without mapping it. The Delete key in the thumbnails does the same as the button.
+  When the symbol has instances on the artboard, the question offers to expand or delete them. An object the graphic
+  is mapped onto keeps its entry in the list below, no longer drawn, until **Remove Graphic** takes it off, and Undo
+  brings the graphic back.
 - Below the thumbnails the tab lists the graphics mapped onto the first selected object. The selected one shows
   its Face (Front, Back or Side, on Inflate Front or Back for its puffed front or back; Plane and Revolve show no
   Face, as a plane has only a front and Revolve's graphics go on its side), X and Y (the offset of its center from
@@ -831,13 +885,14 @@ These rules are VectorCraft's own:
   reads the right way round from outside. Y runs from the front cap's edge toward the back cap's, measured from the
   middle: across each bevel step along its slant, and across the walls along the depth. Both are lengths before
   the twist and the taper, which carry the graphic with the side. The side is cut at the anchor of the outline
-  nearest half way around from X = 0. On a compound shape the graphics go on its longest contour, and on an object
+  nearest half way around from X = 0. On a compound shape the graphics go on its longest contour that is not a hole, and on an object
   with several solids (a fill and its stroke's outline, or the members of a group or layer) they go once, on the
   side of the solid with the longest outline. Each piece of the side that shows its outside to the viewer draws the
   part of the graphic that falls on it, shaded as the piece is, with the same cutting and seams as on Revolve; a
   piece of a stroke's face cut where it passes through a wall draws the part within its own outline. A graphic larger than the
   part of the side unrolled about X = 0 that does not reach its cut starts scaled to fit it. The blue handle sits on the graphic's center while that point is on a
-  piece the viewer sees, and dragging it moves the graphic over the visible part of the side.
+  piece the viewer sees, and dragging it moves the graphic over the visible part of the side. Export 3D Object writes
+  the side as a texture laid out the same way ([3D assets in mcp.md](mcp.md#3d-assets)).
 - The symbol's fills and strokes are drawn as filled areas, a stroke as its outline, and their gradients and
   patterns are placed with the graphic. Images, hidden objects,
   guides and clipping paths in the symbol are left out, and clipping groups draw their art unclipped. Instances
@@ -862,7 +917,9 @@ These rules are VectorCraft's own:
   and Inflate drop the graphics on Extrude & Bevel's side; on Revolve the front's graphics go on its side, and on
   Inflate the front's and back's go on the puffed faces.
 - `effect.apply` and `effect.setParams` refuse a graphic that names a symbol the document does not have, unless
-  the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn. Renaming a symbol renames it in the graphics that use it, a type path's included,
+  the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn, and
+  `threeD.addGraphic` without a name does not give new art the deleted name while something in the document still
+  names it. Renaming a symbol renames it in the graphics that use it, a type path's included,
   in the layers, in the art of symbols, patterns, graph designs, brushes and opacity masks, and in graphic
   styles, and Select All Unused in the Symbols panel counts a symbol a graphic uses as used, a graphic in a graphic style included.
 
@@ -903,14 +960,22 @@ is VectorCraft's own.
   center when the surface changes size. A map past the object's surface count draws nothing and stays in the effect.
 - Mapped art is drawn on the parts of its surface that face the viewer, clipped to the surface, and over a wall, a
   bevel or Revolve's side it bends with the facets. The Wireframe surface draws no mapped art.
-- The canvas, exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
+- Export 3D Object writes each mapped surface as a mesh (in glTF, a primitive of the object's one mesh) with a texture of
+  the surface laid out flat, without lighting, so Shade Artwork does not change the file.
+  With Invisible Geometry it writes the mapped surfaces alone, clear around the
+  art ([3D assets in mcp.md](mcp.md#3d-assets)). The file holds every surface, so the art on surfaces that the view hides
+  counts toward the export's limits below too. The file can then leave out art that the canvas draws, with a warning. With Invisible
+  Geometry it does not write the faces in place of that art, and an object with nothing left to write is refused.
+- The canvas, picture and page exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
   renames it in the maps, copying the object to another document brings the symbols its maps use, and Select All
   Unused counts a symbol a map uses as used.
 - A map's art follows the rules and limits of a graphic's art ([Graphics](#graphics)). An object takes up to 64 maps,
   and its maps share the 400,000 path elements of one 3D effect's graphics; past that limit the object draws without
   its mapped art. The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
-  into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. The limits and the shading of the mapped art are
-  VectorCraft's own.
+  into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. Export 3D Object
+  counts them apart: 400,000 path elements for the maps on the caps together, 400,000 points for the maps on walls,
+  bevels and Revolve's side together, and 400,000 path elements for each map there. The limits and the shading of the
+  mapped art are VectorCraft's own.
 
 ## Parameters (`effect.apply`, `effect.setParams`)
 
@@ -934,6 +999,10 @@ default), `wireframe` or `rendered`, with `quality` (`low`, `medium` or `high`, 
 (`null`, the default, or 1..2400 ppi) and `background` (`transparent`, the default, or `white`). A `render` that is
 not an object, another key, another value, and `render` on the 3D (Classic) effects are rejected before editing; a
 file whose `render` breaks these rules draws the shaded faces.
+All four take `environment` (`studio`, the default, `studioSoft`, `studioContrast`, `overcast`, `sunset`, `warehouse`
+or `night`), `environmentRotation` (-180..180 degrees, 0) and `environmentIntensity` (0..200%, 100)
+([Environment](#environment)). Another name, a value out of range or of another type, and any of them on the 3D
+(Classic) effects are rejected before editing; a loaded file's value that breaks these rules is read as its default.
 All four take `material` ([Material properties](#material-properties)): an object with `roughness` (0..1, default
 1) and `metallic` (0..1, default 0); a key left out takes its default. A `material` that is not an object, another
 key, a value that is not a number from 0 to 1, and `material` on the 3D (Classic) effects are rejected before
@@ -962,9 +1031,10 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.
 - Extrude & Bevel and Rotate retain planar shading. Colored Inflate uses smooth vector lighting; white-light Inflate keeps its original polygon shading; bounded cell triangulation leaves a cell flat when it contains a complete hole or an unusually complex/degenerate contour. Its geometric silhouette is still a polygon approximation.
-- Paths, compound paths, type, clipping groups, blends, symbol instances and groups or layers of them (see
-  [Groups](#groups) and [Clipping groups, blends and symbol instances](#clipping-groups-blends-and-symbol-instances));
-  images have to be traced first, and other live objects expanded. Revolve on a group sweeps its members about one
+- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, gradient meshes, Intertwine groups, symbol
+  instances and groups or layers of them (see
+  [Groups](#groups) and [Clipping groups, live objects and symbol instances](#clipping-groups-blends-and-symbol-instances));
+  images have to be traced first, and placed documents expanded. Revolve on a group sweeps its members about one
   axis ([revolve.md](revolve.md)). One 3D effect per object.
 - Curves are followed within 1/2000 of the shape's size (at least 0.05 pt), so a small curve takes a few points
   and a large one up to 32. Extrude & Bevel and Inflate take up to 65,536 outline points and 163,840 faces for each

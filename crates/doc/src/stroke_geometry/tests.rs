@@ -19,6 +19,87 @@ fn scoped_trimming_overrides_the_process_setting() {
     assert_eq!(trims_inner_lobes(), process);
 }
 
+/// Turns, mirrors and even scales keep a pen round; a stretch or a slant doesn't.
+#[test]
+fn a_placement_scales_a_stroke_evenly_or_not_at_all() {
+    use kurbo::Affine;
+    let turned = Affine::translate((7.0, -2.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(-3.0, 3.0);
+    assert!(placed_width_scale(turned).is_some_and(|k| (k - 3.0).abs() < 1e-9));
+    for uneven in [Affine::scale_non_uniform(4.0, 1.0), Affine::skew(0.5, 0.0), Affine::scale(0.0), Affine::scale(f64::NAN)] {
+        assert_eq!(placed_width_scale(uneven), None, "{uneven:?}");
+    }
+}
+
+/// The inner lobe of a tight turn counts where it shows on the page, however small it is in the art
+/// that a placement enlarges.
+#[test]
+fn a_lobe_is_looked_for_at_the_size_a_placement_draws() {
+    let path = kurbo::Affine::scale(1e-4) * tight_hit_arc();
+    let st = stroke(150.0 * 1e-4, |_| {});
+    with_trim_inner_lobes(true, || {
+        assert!(!is_plain_along_placed(&path, &st, kurbo::Affine::scale(1e4)));
+        assert!(is_plain_along_placed(&line(0.0, 60.0), &st, kurbo::Affine::scale(1e4)));
+    });
+}
+
+/// A stroke so small that its outlines at the usual tolerance are only roughly round is round on
+/// the page that a placement draws it on 500 times as large.
+#[test]
+fn the_outline_of_an_enlarged_stroke_is_as_close_as_any_on_the_page() {
+    let placed = kurbo::Affine::scale(500.0);
+    let circle = kurbo::Circle::new((0.0, 0.0), 0.02).to_path(1e-6);
+    let st = stroke(0.01, |st| st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] }));
+    let region = outline_region_placed(&craft_geom::PathData::from_bezpath(&circle), FillRule::NonZero, &st, placed).to_bezpath();
+    let WrittenShape::Fill(written) = for_writer_placed(&circle, FillRule::NonZero, &st, placed).shape else { panic!("an outline") };
+    let contour = contour_region_placed(&craft_geom::PathData::from_bezpath(&circle), FillRule::NonZero, &st, placed).unwrap().to_bezpath();
+    for (name, outline) in [("region", &region), ("writer", &written[0]), ("contour", &contour)] {
+        let (mut inner, mut outer) = (0, 0);
+        for seg in outline.segments() {
+            for i in 0..8 {
+                let r = (placed * seg.eval(f64::from(i) / 8.0)).to_vec2().hypot();
+                let (edge, count) = if r < 10.0 { (7.5, &mut inner) } else { (12.5, &mut outer) };
+                assert!((r - edge).abs() < 0.1, "{name}: {r} pt from the middle");
+                *count += 1;
+            }
+        }
+        assert!(inner > 0 && outer > 0, "{name}: {inner} and {outer} points");
+    }
+}
+
+/// Dashes too short to draw leave a line solid, also where a placement enlarges them to 1 pt.
+#[test]
+fn dashes_too_short_to_draw_stay_solid_when_enlarged() {
+    let outlined = |entry: Option<f64>| {
+        let st = stroke(1e-5, |st| {
+            st.dash = entry.map(|v| Dash { pattern: vec![v, v], offset: 0.0, align_corners: false });
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        });
+        let WrittenShape::Fill(fills) = for_writer_placed(&line(0.0, 9.5e-5), FillRule::NonZero, &st, kurbo::Affine::scale(1e6)).shape else {
+            panic!("an outline")
+        };
+        fills
+    };
+    let solid = outlined(None);
+    assert_eq!(outlined(Some(1e-6)), solid);
+    assert_ne!(outlined(Some(1e-5)), solid);
+}
+
+/// An arrowhead on a hairline has the least weight a head is drawn at, which a placement enlarges
+/// with the rest of the stroke.
+#[test]
+fn an_arrowhead_at_the_least_weight_is_enlarged_with_its_stroke() {
+    let st =
+        stroke(0.05, |st| (st.start_arrow, st.end_arrow, st.arrow_scale) = (Some(Arrowhead::Triangle), Some(Arrowhead::Triangle), (100.0, 1000.0)));
+    let bounds = |shape: WrittenShape| {
+        let WrittenShape::Fill(fills) = shape else { panic!("an outline") };
+        fills.iter().map(Shape::bounding_box).reduce(|a, b| a.union(b)).unwrap()
+    };
+    let plain = bounds(for_writer(&line(0.0, 60.0), FillRule::NonZero, &st).shape);
+    let placed = bounds(for_writer_placed(&line(0.0, 60.0), FillRule::NonZero, &st, kurbo::Affine::scale(100.0)).shape);
+    let off = [plain.x0 - placed.x0, plain.y0 - placed.y0, plain.x1 - placed.x1, plain.y1 - placed.y1];
+    assert!(plain.height() > 0.5 && off.iter().all(|d| d.abs() < 0.01), "{plain:?}, {placed:?}");
+}
+
 /// Nested scopes start with a clean report and pass their fallbacks to their parent.
 #[test]
 fn scoped_lobe_fallback_passes_on_nested_reports() {
@@ -391,6 +472,55 @@ fn dashes_follow_arc_length_and_join_across_the_start_of_closed_paths() {
     assert!(is_closed(&whole.path));
     // A pattern far too fine for the path is drawn solid rather than as millions of dashes.
     assert!(dash(&line(0.0, 1e6), &dashed(&[0.001, 0.001], 0.0)).is_none());
+}
+
+/// kurbo's search for the end of the dash never ends on a curve this long.
+#[test]
+fn a_far_curve_is_dashed_by_its_length() {
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((4e13, 0.0), (8e13, 0.0), (4e14, 0.0));
+    let d = dash(&curve, &dashed(&[2e14, 3e14], 0.0)).unwrap();
+    assert_eq!(moves(&d.path), 1);
+    let end = d.path.segments().last().unwrap().end();
+    assert!(near(end.x / 2e14, 1.0, 1e-9), "{end:?}");
+    // A coordinate that is not finite leaves the whole line solid.
+    curve.curve_to((f64::NAN, 0.0), (5e14, 0.0), (6e14, 0.0));
+    assert!(dash(&curve, &dashed(&[2e14, 3e14], 0.0)).is_none());
+    // With coordinates whose squares overflow, a pattern in points is far too fine to draw.
+    let huge = kurbo::Affine::scale(1e200) * kurbo::Circle::new(Point::ZERO, 1.0).to_path(0.1);
+    assert!(dash(&huge, &dashed(&[12.0], 0.0)).is_none());
+}
+
+/// kurbo's points on this curve are not numbers: their sums pass the largest one.
+#[test]
+fn a_curve_near_the_largest_number_is_dashed_at_real_points() {
+    let mut curve = BezPath::new();
+    curve.move_to((-8e307, 0.0));
+    curve.curve_to((-7e307, 0.0), (7e307, 0.0), (8e307, 0.0));
+    let d = dash(&curve, &dashed(&[5e307, 5e307], 0.0)).unwrap();
+    let ends: Vec<f64> = d.path.segments().flat_map(|s| [s.start().x / 1e307, s.end().x / 1e307]).collect();
+    assert_eq!(ends.len(), 4, "{ends:?}");
+    for (end, want) in ends.iter().zip([-8.0, -3.0, 2.0, 7.0]) {
+        assert!(near(*end, want, 1e-9), "{ends:?}");
+    }
+    let dots = dash(&curve, &dashed(&[0.0, 1e308], -8e307)).unwrap().dots;
+    assert!(matches!(dots[..], [dot] if near(dot.at.x / 1e307, 0.0, 1e-9) && near(dot.dir.x, 1.0, 1e-9)), "{dots:?}");
+}
+
+/// The dots on short lines far out point along them, down the first and back up the second.
+#[test]
+fn dots_on_short_lines_far_out_follow_them() {
+    let mut path = BezPath::new();
+    path.move_to((1e200, 0.0));
+    path.line_to((1e200, 10.0));
+    path.line_to((1e200, -5.0));
+    let dots = dash(&path, &dashed(&[0.0, 3.0], 0.0)).unwrap().dots;
+    let want = [(0.0, 1.0), (3.0, 1.0), (6.0, 1.0), (9.0, 1.0), (8.0, -1.0), (5.0, -1.0), (2.0, -1.0), (-1.0, -1.0), (-4.0, -1.0)];
+    assert_eq!(dots.len(), want.len(), "{dots:?}");
+    for (dot, (y, dir)) in dots.iter().zip(want) {
+        assert!(near(dot.at.y, y, 1e-9) && near(dot.dir.x, 0.0, 1e-9) && near(dot.dir.y, dir, 1e-9), "{dot:?}, not at {y}");
+    }
 }
 
 /// The dashes of `d` as (start x, end x), for dashes along the x axis.

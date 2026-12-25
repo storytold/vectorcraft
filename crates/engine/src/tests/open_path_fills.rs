@@ -359,7 +359,8 @@ fn vector_files_fill_only_the_closed_subpath_of_a_path() {
 /// object of the document, so a file has only the line.
 #[test]
 fn a_brushs_unpainted_open_paths_are_not_written_along_the_stroke() {
-    for p in [json!({"format": "dxf"}), json!({"format": "eps"}), json!({"format": "pdf", "preserveEditing": false})] {
+    let svg = json!({"format": "svg", "preserveEditing": false});
+    for p in [json!({"format": "dxf"}), json!({"format": "eps"}), json!({"format": "pdf", "preserveEditing": false}), svg] {
         let mut s = session();
         let art = filled(&mut s, "M10 10 L18 10 L18 18");
         run(&mut s, "brush.new", json!({"type": "scatter", "name": "Corners", "ids": [art.0]}));
@@ -456,6 +457,35 @@ fn a_picture_file_shows_no_fill_and_keeps_its_size() {
     run(&mut s, "edit.undo", json!({}));
     set(&mut s, false);
     assert!(png(&mut s).1 != plain.1, "the fill shows with the setting off");
+}
+
+/// Object › Rasterize makes its image over what is drawn: a shadow 60 pt below the fill of an open path
+/// makes it taller only while the fill is drawn. The image has the same room on every side, as far as
+/// the shadow reaches below: 60 pt above and below the 50 pt tall path.
+#[test]
+fn a_rasterized_open_path_has_no_room_for_the_shadow_of_its_undrawn_fill() {
+    let height = |on: bool| {
+        let mut s = session();
+        let id = filled(&mut s, BENT);
+        s.edit("Fixture", |d, _| {
+            let shadow = json!({"x": 0, "y": 60, "blur": 0});
+            let fill = d.node_mut(id).unwrap().appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
+            Ok(())
+        })
+        .unwrap();
+        set(&mut s, on);
+        run(&mut s, "object.rasterize", json!({"ids": [id.0], "ppi": 72}));
+        let mut found = vec![];
+        doc(&s).walk(|n| {
+            if let NodeKind::Image(image) = &n.kind {
+                found.push(image.height);
+            }
+        });
+        let [height] = found[..] else { panic!("{} images", found.len()) };
+        height
+    };
+    assert_eq!((height(true), height(false)), (50, 60 + 50 + 60));
 }
 
 /// A path in a transparent group stays in a PDF version that flattens transparency.

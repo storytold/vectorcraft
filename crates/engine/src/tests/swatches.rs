@@ -1076,6 +1076,90 @@ fn editing_a_global_swatch_recolours_linked_art_in_one_step() {
 }
 
 #[test]
+fn any_kind_puts_another_kind_of_paint_in_a_swatch() {
+    let mut s = session();
+    let ramp = json!({"gradient": {"kind": "radial", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}});
+    run(&mut s, "swatch.new", json!({"name": "Brand", "color": "#2a6fb0", "global": true}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#204080", "spot": true}));
+    let a = rect(&mut s);
+    run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": "Brand"}));
+    // Without `anyKind` the paint must be of the swatch's own kind.
+    assert!(s.execute("swatch.edit", &json!({"name": "Brand", "paint": ramp})).is_err());
+    let undo_depth = s.doc().unwrap().history.undo.len();
+    run(&mut s, "swatch.edit", json!({"name": "Brand", "paint": ramp, "anyKind": true}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_depth + 1, "one undo step");
+    let brand = doc(&s).swatch("Brand").unwrap();
+    assert!(matches!(&brand.paint, Paint::Gradient(g) if g.gradient.stops.len() == 2 && g.swatch.is_none()), "{brand:?}");
+    assert!(!brand.global && !brand.spot);
+    assert_eq!(fill_of(&s, a), Paint::solid(Color::from_hex("#2a6fb0").unwrap()), "linked art keeps its color, unlinked");
+    // A gradient swatch becomes a tint of a spot, and that a process color.
+    run(&mut s, "swatch.edit", json!({"name": "Brand", "paint": {"swatch": "Ink", "tint": 40}, "anyKind": true}));
+    assert_eq!(doc(&s).swatch("Brand").unwrap().tint_of(), Some(("Ink", 0.4)));
+    run(&mut s, "swatch.edit", json!({"name": "Brand", "paint": {"color": "#00ff00"}, "anyKind": true}));
+    assert_eq!(doc(&s).swatch("Brand").unwrap().paint, Paint::solid(Color::from_hex("#00ff00").unwrap()));
+    // A color for a color swatch is an edit of the swatch as without `anyKind`: a spot stays one.
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "paint": {"color": "#00ff00"}, "anyKind": true}));
+    assert!(doc(&s).swatch("Ink").is_some_and(|w| w.spot && w.paint == Paint::solid(Color::from_hex("#00ff00").unwrap())));
+}
+
+#[test]
+fn any_kind_refuses_paints_a_swatch_cannot_hold() {
+    let mut s = session();
+    let ramp = json!({"gradient": {"kind": "linear"}});
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#204080", "spot": true}));
+    run(&mut s, "swatch.new", json!({"name": "Plain", "color": "#336699"}));
+    run(&mut s, "swatch.newGroup", json!({"name": "Set", "swatches": ["Plain"]}));
+    let (before, depth) = (format!("{:?}{:?}", doc(&s).swatches, doc(&s).swatch_groups), s.doc().unwrap().history.undo.len());
+    for (params, part) in [
+        (json!({"name": "Ink", "anyKind": true}), "`anyKind` goes with `paint`"),
+        (json!({"name": "Ink", "anyKind": true, "color": "#000000"}), "`anyKind` goes with `paint`"),
+        (json!({"name": "Ink", "anyKind": true, "paint": ramp, "spot": true}), "`anyKind` goes with `paint`"),
+        (json!({"name": "Ink", "anyKind": "yes", "paint": ramp}), "anyKind"),
+        (json!({"name": "Ink", "anyKind": true, "paint": {"none": true}}), "must give a color"),
+        (json!({"name": "Ink", "anyKind": true, "paint": {"swatch": "Ink", "tint": 40}}), "can't be a tint of itself"),
+        (json!({"name": "Plain", "anyKind": true, "paint": ramp}), "is in a color group"),
+    ] {
+        let e = s.execute("swatch.edit", &params).map(|r| panic!("{params} ran: {r}")).unwrap_err().to_string();
+        assert!(e.contains(part), "{params}: {e}");
+    }
+    assert_eq!(format!("{:?}{:?}", doc(&s).swatches, doc(&s).swatch_groups), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth);
+}
+
+#[test]
+fn renaming_a_gradient_swatch_relinks_the_paints_that_name_it() {
+    let mut s = session();
+    let ramp = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    run(&mut s, "swatch.new", json!({"name": "Dawn", "gradient": ramp}));
+    let a = rect(&mut s);
+    run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": "Dawn"}));
+    let r = run(&mut s, "swatch.edit", json!({"name": "Dawn", "newName": "Dusk"}));
+    assert_eq!(r, json!({"name": "Dusk", "relinked": 1}));
+    let named = |p: &Paint| match p {
+        Paint::Gradient(g) => g.swatch.clone(),
+        _ => panic!("a gradient: {p:?}"),
+    };
+    assert_eq!(named(&fill_of(&s, a)).as_deref(), Some("Dusk"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(named(&fill_of(&s, a)).as_deref(), Some("Dawn"));
+    // A swatch that takes another kind of paint, or goes, leaves the art its gradient, unlinked.
+    let shown = |s: &Session| match fill_of(s, a) {
+        Paint::Gradient(g) => g.gradient.stops,
+        p => panic!("a gradient: {p:?}"),
+    };
+    let stops = shown(&s);
+    for (id, params) in
+        [("swatch.edit", json!({"name": "Dawn", "paint": {"color": "#00ff00"}, "anyKind": true})), ("swatch.delete", json!({"name": "Dawn"}))]
+    {
+        run(&mut s, id, params);
+        assert_eq!(named(&fill_of(&s, a)), None, "{id}");
+        assert_eq!(shown(&s), stops, "{id}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(named(&fill_of(&s, a)).as_deref(), Some("Dawn"), "{id}");
+    }
+}
+
+#[test]
 fn renaming_relinks_and_spot_forces_global() {
     let mut s = session();
     run(&mut s, "swatch.new", json!({"name": "Brand", "color": "#2a6fb0", "global": true}));
@@ -1459,6 +1543,47 @@ fn canceling_a_swatch_options_preview_keeps_the_new_art_paints() {
     s.commit_interaction().unwrap();
     assert_eq!(s.paint.fill, linked("#00ff00", "Signal"));
     assert_eq!(s.paint.stroke, linked("#00ff00", "Signal"));
+}
+
+/// Several swatches can have one name in an opened file, and a link finds the first: art stays linked to it when a color
+/// group with a later one is deleted or edited, and is unlinked when the first goes away.
+#[test]
+fn art_stays_linked_to_the_first_swatch_of_a_name() {
+    use vectorcraft_color::{Swatch, SwatchGroup};
+    let ink = |hex: &str| Swatch { name: "Ink".into(), paint: Paint::solid(Color::from_hex(hex).unwrap()), global: true, spot: false };
+    for (command, params, stays) in [
+        // Two color groups of one name, of which the second holds a later Ink.
+        ("swatch.delete", json!({"name": "G"}), true),
+        ("swatch.editGroup", json!({"group": "Late", "colors": [null]}), true),
+        ("swatch.editGroup", json!({"group": "Late", "colors": ["#00ff00"]}), true),
+        // A row that keeps the art's color, while the later Ink gets another.
+        ("recolor.apply", json!({"map": {"#2a6fb0": "#2a6fb0"}, "group": "Late", "groupColors": ["#00ff00"]}), true),
+        ("swatch.delete", json!({"names": ["G", "Ink"]}), false),
+        ("swatch.delete", json!({"name": "Ink"}), false),
+    ] {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#2a6fb0", "global": true}));
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for (group, swatches) in [("G", vec![]), ("G", vec![ink("#884400")]), ("Late", vec![ink("#448800")])] {
+            d.swatch_groups.push(SwatchGroup { name: group.into(), swatches });
+        }
+        let a = rect(&mut s);
+        run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": "Ink"}));
+        run(&mut s, "select.set", json!({"ids": []}));
+        run(&mut s, "paint.setFill", json!({"swatch": "Ink"}));
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        s.active_mut().unwrap().selected_swatches = ["Ink".to_string()].into();
+        run(&mut s, command, params.clone());
+        assert!(doc(&s).swatch("Ink").is_some(), "{command} {params} leaves a swatch named Ink");
+        let expected = if stays { linked("#2a6fb0", "Ink") } else { Paint::solid(Color::from_hex("#2a6fb0").unwrap()) };
+        assert_eq!(fill_of(&s, a), expected, "the art after {command} {params}");
+        assert_eq!(s.paint.fill, expected, "the default fill after {command} {params}");
+        assert_eq!(s.active().unwrap().selected_swatches.contains("Ink"), stays, "the selection after {command} {params}");
+        if stays {
+            run(&mut s, "swatch.edit", json!({"name": "Ink", "color": "#ff0000"}));
+            assert_eq!(fill_of(&s, a), linked("#ff0000", "Ink"), "the art follows the first swatch after {command} {params}");
+        }
+    }
 }
 
 #[test]

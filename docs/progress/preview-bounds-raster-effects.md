@@ -14,9 +14,23 @@ Transform copy is measured with the effects it carries. A clipping group or laye
 fills and strokes, and objects at 0% opacity retain their editing bounds. A fill or stroke at 0% opacity adds no reach
 unless it has an SVG filter or a Rasterize with a white background. Inner Glow, Feather and shadows and
 glows at 0% opacity add no reach. A symbol instance is measured with the raster effects in its symbol's art, also
-when a group, a clipping group, another symbol or an effect of the instance holds or reshapes it. Raster effects in
-the source art of a repeat, blend or envelope, and on the fills and strokes of an area type's frame, are not measured,
-also in a symbol's art.
+when a group, a clipping group, another symbol or an effect of the instance holds or reshapes it. A blend,
+envelope or repeat is measured with the raster effects on the steps, bent art and copies it draws, and area type and
+type on a path with those on the type's frame or path, also when the type clips a group and in a symbol's art.
+A raster effect on a fill or stroke of type in a blend, a repeat or a symbol's art adds reach where the type is drawn as
+outlines: on type with a geometry effect, a 3D effect other than Revolve or a perspective, in a group with a geometry
+effect, a 3D effect or a Pathfinder effect that cuts its members, in a Repeater with a distorted boundary, and when the blend or repeat, or an
+Intertwine group or symbol instance that holds the type, has a perspective or an effect of its own other than Crop Marks and Vector Halftone.
+A geometry or raster effect on the symbol instance's fill or stroke also outlines the type. An envelope always
+draws its type as outlines. An Intertwine group is measured with its raster effects. The copies of a Repeater that clips them add no reach past its boundary, or past the shape a distorted boundary
+takes, and the Repeater's own effects still do. One object is measured in several passes when it holds Rasterize images on
+white, SVG filters or Radial Blurs. In one pass, evaluating the blends, envelopes and repeats makes at most 131,072
+objects, not counting those with a geometry or 3D effect or a perspective of their own, and the art of at most 4,096
+symbol instances is measured. Instances that place the same art at the same scale, angle and shear can count as one. All
+the passes together take at most 2,097,152 units of work: 1 for each pass, for each blend, envelope or repeat evaluated
+and for each object that one makes, and 32 for each symbol instance whose art is measured. Past any of these limits the
+others are measured without the raster effects in them, and `object.setBounds` with a width or height returns an error.
+With only `x` or `y` it moves the object by the box measured without those effects.
 Type measured by its glyphs with Measure Type by Glyph Bounds or Align to Glyph Bounds keeps the ink of its glyphs
 without the reach of its raster effects. Shadows and glows are cast by the art and the ones before them. Blurs and filters
 change the art separately. A 100 pt square with a Drop Shadow at X and Y

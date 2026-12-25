@@ -1,7 +1,7 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
 use super::work::RasterCharge;
 use super::{
-    Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
+    Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Node, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
     peniko,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +42,16 @@ pub(super) fn effect_paint(f: &Frame, color: vectorcraft_doc::color::Color) -> p
 /// Most pixels the raster of [`Renderer::pixel_content`] holds (a 4K screen's): larger content is
 /// cropped to the view when its effects only look nearby, else rendered at a lower resolution.
 pub(crate) const PIXEL_BUDGET: f64 = 8.4e6;
+
+/// The largest pixels (document units) that effects on art over `rect` run on when it is drawn in
+/// pixels `px` across: larger ones where theirs would be too many ([`PIXEL_BUDGET`],
+/// [`crate::MAX_RASTER_SIDE`]).
+pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
+    // The raster ([`Renderer::pixel_content`]) goes two pixels past the art on each side, and its
+    // origin lies on a whole pixel, up to one farther.
+    let (w, h) = (rect.width() + 5.0 * px, rect.height() + 5.0 * px);
+    px.max((w * h / super::pixels::pixel_content_budget()).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
+}
 
 /// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each
 /// draws the content again inside the one after it.
@@ -265,6 +275,21 @@ pub(super) enum BitmapPasses {
     Coverage = 2,
 }
 
+/// The id that tells the Rasterize image of `n` apart from those of other objects ([`TileId::image`]).
+/// An [`effects::placed_image_group`] has the id of the path in it, whose own image its image holds.
+/// Each such group is told apart by the number of effects on that path, which falls from each group
+/// to the one nested in it.
+pub(super) fn image_owner(n: &Node) -> u64 {
+    match n.children().and_then(|c| c.first()).filter(|c| c.id == n.id) {
+        Some(inside) => {
+            let mut h = DefaultHasher::new();
+            (n.id.0, inside.appearance.effects.len()).hash(&mut h);
+            h.finish()
+        }
+        None => n.id.0,
+    }
+}
+
 /// What a pattern tile or a Rasterize image shows, and whether its bands are planned as for a coverage
 /// draw ([`crate::RenderOptions::plans_coverage`]). The live and coverage tiles of one pattern have
 /// the same `art`, as do the live and coverage images of one object in the same colors.
@@ -275,8 +300,8 @@ pub(crate) struct TileId {
 }
 
 impl TileId {
-    /// The Rasterize image of the object with id `node`, drawn in `colors`: the frame's ink, whether
-    /// it shows the visible plates, and whether an effect that reads whole colors paints its ink
+    /// The Rasterize image of the object with [`image_owner`] `node`, drawn in `colors`: the frame's
+    /// ink, whether it shows the visible plates, and whether an effect that reads whole colors paints its ink
     /// passes. An object under a shadow with Darkness, or drawn in both ink planes, has an image in
     /// each of its colors.
     pub(super) fn image(node: u64, colors: (super::Ink, bool, bool), coverage: bool) -> Self {
@@ -417,6 +442,11 @@ impl BandPixels {
             new.fold(charge.own.saturating_add(charge.repeated), |sum, (_, draw)| sum.saturating_add(self.cost(draw)))
         };
         pixels == 0 || pixels <= self.left()
+    }
+
+    /// Whether these are no charges.
+    pub(super) fn is_empty(&self) -> bool {
+        self.own == 0 && self.repeated == 0 && self.shared.is_empty()
     }
 
     /// Whether this pass can reuse every shared draw in `charge` free.
@@ -964,10 +994,10 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 }
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
-/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, and Glowing
-/// Edges and Smart Blur's Edge Only mode, which draw bright lines on black. On each ink plane
-/// alone they would take the ink the plane lacks for white and paint the finished picture once
-/// per plane.
+/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
+/// which draws on gray paper, and Glowing Edges and Smart Blur's Edge Only mode, which draw bright
+/// lines on black. On each ink plane alone they would take the ink the plane lacks for white and
+/// paint the finished picture once per plane.
 pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
     matches!(
         fx,
@@ -975,6 +1005,7 @@ pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
             | PixelFx::ChalkCharcoal { .. }
             | PixelFx::Charcoal { .. }
             | PixelFx::Chrome { .. }
+            | PixelFx::ColoredPencil { .. }
             | PixelFx::ConteCrayon { .. }
             | PixelFx::GraphicPen { .. }
             | PixelFx::HalftonePattern { .. }
@@ -1061,6 +1092,18 @@ pub(super) fn view_margin<'a>(
     }
     let widest = widest_pixel((size.0 + 2.0 * margin, size.1 + 2.0 * margin), pixels, budget)?;
     Some((margin + pixels * widest, widest))
+}
+
+/// The view size and the pixels that [`view_margin`] and [`split_window`] take for a raster cropped
+/// to a view of `size` device pixels, within `budget` pixels. In a picture drawn in tiles of `tile`
+/// pixels a side they are those of a whole tile on the grid of [`tile_scale`], so that a smaller tile
+/// at the picture's edge looks as far around as the others.
+pub(super) fn margin_view(tile: Option<u32>, size: (f64, f64), budget: f64) -> ((f64, f64), f64) {
+    let Some(tile) = tile else { return (size, budget) };
+    let side = f64::from(tile) + 2.0;
+    // The coarser grid takes a pixel at each end.
+    let free = (budget.sqrt() - 2.0).max(0.0);
+    ((side, side), free * free)
 }
 
 /// How many device pixels wide the pixels of a raster get that covers `w` × `h` device pixels and
@@ -1162,6 +1205,8 @@ pub(crate) struct PixelEntry {
     pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
     pub(super) lobe_fallback: bool,
+    /// The pattern tiles in the raster.
+    pub(super) nesting: crate::pattern::Nesting,
     /// How many Rasterize band fallbacks each draw of this raster reports.
     pub(super) rasterize_band_fallbacks: u64,
     /// The banded request the raster was made for: a hit needs the same one.
@@ -1352,29 +1397,104 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// included, at `scale` raster pixels a device pixel: 1, or less to stay within
 /// [`PIXEL_BUDGET`] and [`crate::options::MAX_CONTEXT_SIDE`] pixels a side. At a high zoom the
 /// spread of a wide blur is tens of thousands of pixels a side, whatever the size of the view
-/// (#1706). `None`: nothing to draw.
-pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
+/// (#1706). In a picture drawn in tiles of `tile` pixels a side, the scale is that of all its tiles
+/// ([`tile_scale`]), and the pixels lie on one grid through `origin`, the view's translation
+/// ([`grid_start`]). `None`: nothing to draw.
+pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64, tile: Option<u32>, origin: Vec2) -> Option<(f64, f64, u16, u16, f64)> {
     #[cfg(test)]
     let budget = FILTER_PIXEL_BUDGET.get();
     #[cfg(not(test))]
     let budget = PIXEL_BUDGET;
-    filter_region_within(reach, screen, blur, budget)
+    let spread = filter_spread(blur);
+    filter_region_up_to(reach, screen, blur, budget, tile_scale(tile, spread, reach.inflate(spread, spread), budget), origin)
 }
 
 /// The region [`filter_region`] returns, within `budget` pixels instead of [`PIXEL_BUDGET`].
 pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, budget: f64) -> Option<(f64, f64, u16, u16, f64)> {
-    // 3σ of the Gaussian (σ = blur / 2) in pixels, plus a pixel of antialiasing.
-    let spread = blur.max(0.0) * 1.5 + 2.0;
+    filter_region_up_to(reach, screen, blur, budget, 1.0, Vec2::ZERO)
+}
+
+/// The scale all the tiles of a picture draw an effect at, for one that looks `margin` pixels
+/// around, reaches `whole` and is drawn within `budget` pixels: what the largest tile and its
+/// margins fit at, or all of `whole` when that is more. A tile at the edge of the effect fits at
+/// more, and would be sharper than the ones beside it. 1 when the picture isn't drawn in tiles
+/// (`side`: the pixels of a tile's longer side).
+pub(super) fn tile_scale(side: Option<u32>, margin: f64, whole: Rect, budget: f64) -> f64 {
+    let Some(side) = side else { return 1.0 };
+    let most = f64::from(crate::MAX_RASTER_SIDE);
+    let fit = |w: f64, h: f64| {
+        if w * h <= budget && w <= most && h <= most {
+            return 1.0;
+        }
+        // On a coarser grid a region starts on the pixel before it ([`grid_start`]) and ends on the
+        // one after it: `k` solves (w × k + 2) × (h × k + 2) = `budget`.
+        let (sum, area) = (w + h, w * h);
+        let k = ((sum * sum + area * (budget - 4.0)).sqrt() - sum) / area;
+        k.min((most - 2.0) / w).min((most - 2.0) / h)
+    };
+    // The regions start and end on whole pixels.
+    let tile = f64::from(side) + 2.0 * margin + 4.0;
+    fit(tile, tile).max(fit(whole.width() + 2.0, whole.height() + 2.0))
+}
+
+/// Where a raster whose pixels are `step` device pixels wide starts to hold `v`: on a grid through
+/// `origin`, a point fixed in the picture. The tiles of a picture draw an effect on one grid this
+/// way, so that the pixels two tiles draw of it are the same ones.
+pub(super) fn grid_start(v: f64, origin: f64, step: f64) -> f64 {
+    origin + ((v - origin) / step).floor() * step
+}
+
+/// The longer side, at most, of the rasters that all the tiles of a picture draw an effect in at
+/// scale `k` ([`tile_scale`]): of a tile with `margin` pixels around it, or of all of `whole` when
+/// that is less or `margin` is `None`. What the raster's own art draws effects in is sized by it.
+/// `None` when the picture isn't drawn in tiles.
+pub(super) fn tile_raster_side(side: Option<u32>, margin: Option<f64>, whole: Rect, k: f64) -> Option<u32> {
+    let side = f64::from(side?);
+    let all = whole.width().max(whole.height()) + 2.0;
+    let longest = margin.map_or(all, |m| all.min(side + 2.0 * m + 4.0));
+    // A coarser grid adds a pixel at each end ([`tile_scale`]).
+    let ends = if k < 1.0 { 2.0 } else { 0.0 };
+    Some((longest * k + ends).ceil().max(1.0) as u32)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The grids the effects of the tiles of a picture were drawn on: the scale, and how far into a
+    /// grid pixel the view's origin lies, in millionths across and down.
+    pub(super) static TILE_GRIDS: std::cell::RefCell<Vec<(f64, [i64; 2])>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Adds the grid of a raster at `scale` that starts at `start` to [`TILE_GRIDS`] when the picture is
+/// drawn in tiles. `origin` is the view's translation.
+#[cfg(test)]
+pub(super) fn note_tile_grid(tile: Option<u32>, scale: f64, start: (f64, f64), origin: Vec2) {
+    if tile.is_some() {
+        let into = |start: f64, origin: f64| (((origin - start) * scale).rem_euclid(1.0) * 1e6).round() as i64 % 1_000_000;
+        TILE_GRIDS.with_borrow_mut(|grids| grids.push((scale, [into(start.0, origin.x), into(start.1, origin.y)])));
+    }
+}
+
+/// How far a blur of `blur` pixels spreads: 3σ of the Gaussian (σ = blur / 2), plus a pixel of
+/// antialiasing.
+pub(super) fn filter_spread(blur: f64) -> f64 {
+    blur.max(0.0) * 1.5 + 2.0
+}
+
+/// [`filter_region_within`] at a scale of at most `most`: when that is below 1, on a grid through
+/// `origin` ([`grid_start`]).
+fn filter_region_up_to(reach: Rect, screen: (u16, u16), blur: f64, budget: f64, most: f64, origin: Vec2) -> Option<(f64, f64, u16, u16, f64)> {
+    let spread = filter_spread(blur);
     let screen = Rect::new(0.0, 0.0, f64::from(screen.0), f64::from(screen.1)).inflate(spread, spread);
     let r = reach.inflate(spread, spread).intersect(screen);
-    let (x0, y0) = (r.x0.floor(), r.y0.floor());
+    let (x0, y0) =
+        if most < 1.0 { (grid_start(r.x0, origin.x, 1.0 / most), grid_start(r.y0, origin.y, 1.0 / most)) } else { (r.x0.floor(), r.y0.floor()) };
     let (rw, rh) = (r.x1.ceil() - x0, r.y1.ceil() - y0);
     // (Also false for a reach or a blur that isn't a number.)
     if !(rw >= 1.0 && rh >= 1.0 && rw.is_finite() && rh.is_finite()) {
         return None;
     }
     let side = f64::from(crate::options::MAX_CONTEXT_SIDE);
-    let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
+    let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(most);
     let (w, h) = ((rw * k).floor().clamp(1.0, side), (rh * k).floor().clamp(1.0, side));
     Some((x0, y0, w as u16, h as u16, k))
 }

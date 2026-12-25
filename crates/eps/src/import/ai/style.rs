@@ -196,7 +196,10 @@ pub(super) struct ArtStyle {
     /// It is one fill and one stroke at most, none of them [`Self::uneven`], in solid colours or the object's own gradient, with
     /// no transparency or effects of their own, and only Drop Shadow, Inner Glow, Outer Glow,
     /// Feather, Round Corners, Scribble, Convert to Shape, the Path effects (Offset Path, Outline Object, Outline Stroke),
-    /// Bas Relief read from its settings block and some Distort & Transform effects ([`any_object_takes`]) on the object
+    /// Bas Relief read from its settings block, Gaussian Blur (but an object other than type whose
+    /// style paints a gradient that isn't its own keeps its drawn look: `read::ops`' `styled`; and only
+    /// where the blur draws in the file's order: [`style`]) and
+    /// some Distort & Transform effects ([`any_object_takes`]) on the object
     /// (and Pathfinder effects when it has no fills or strokes): what any object is read with. Type takes the other plain styles too (its drawn look
     /// can't be retyped), paths and compound paths [`Self::stacked`] ones; other objects keep their drawn look, which is the app's own rendering.
     pub simple: bool,
@@ -250,6 +253,11 @@ pub(super) struct ArtStyle {
     /// instance, a pattern that names none, a color that isn't read) or has
     /// no `Xd`. `None` for a style with filters, whose paint is [`Self::items`].
     pub one_paint: Option<Result<Vec<StyleItem>, ()>>,
+    /// One of its fills or strokes overprints (`1 O`, `1 R`), which its items don't say.
+    pub overprint: bool,
+    /// Its opacity and mask, or those of one of its items, define the knockout shape, which
+    /// [`Self::transparency`] and [`Self::looks`] don't say.
+    pub knockout_shape: bool,
 }
 
 impl ArtStyle {
@@ -377,6 +385,10 @@ struct Filter {
     dash: Option<Dash>,
     /// `stroke fill Xd`.
     paints: (bool, bool),
+    /// The stroke's `R` and the fill's `O`.
+    overprint: (bool, bool),
+    /// The fifth number of its `Xy`: its opacity and mask define the knockout shape.
+    knockout_shape: bool,
     gradient: bool,
     /// The gradient's swatch and angle (`Bg`).
     gradient_of: Option<(Option<String>, f64)>,
@@ -424,6 +436,8 @@ impl Default for Filter {
             miter: 10.0,
             dash: None,
             paints: (false, false),
+            overprint: (false, false),
+            knockout_shape: false,
             gradient: false,
             gradient_of: None,
             pattern: None,
@@ -437,6 +451,13 @@ impl Default for Filter {
             xy_group: None,
             data: None,
         }
+    }
+}
+
+impl Filter {
+    /// Does a fill or stroke it turns on overprint?
+    fn overprints(&self) -> bool {
+        (self.paints.0 && self.overprint.0) || (self.paints.1 && self.overprint.1)
     }
 }
 
@@ -507,16 +528,28 @@ thread_local! {
     pub(crate) static ART_STYLE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// [`art_styles_in`], names read in the default encoding.
+/// The raster effects resolution of a file that doesn't say, in pixels per inch: the one
+/// `Document::new` starts with.
+pub(super) const DEFAULT_PPI: f64 = 72.0;
+
+/// The Gaussian Blur radius, in points, for each unit of a saved `blur` in a file whose raster
+/// effects resolution is `ppi`: the file has the blur's standard deviation in pixels at that
+/// resolution, and the effect's radius is two standard deviations.
+fn blur_radius_per_unit(ppi: f64) -> f64 {
+    2.0 * 72.0 / ppi
+}
+
+/// [`art_styles_in`], names read in the default encoding and [`DEFAULT_PPI`] the resolution.
 pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
     #[cfg(test)]
     ART_STYLE_PARSES.set(ART_STYLE_PARSES.get() + 1);
-    art_styles_in(data, &mut Names::default())
+    art_styles_in(data, &mut Names::default(), DEFAULT_PPI)
 }
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of
-/// the colours, gradients and patterns they paint with read by `names`.
-pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, ArtStyle> {
+/// the colours, gradients and patterns they paint with read by `names`, and the blurs' radii at the
+/// raster effects resolution `ppi` (NaN when the file's isn't read: its blurs aren't either).
+pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap<String, ArtStyle> {
     let mut styles = HashMap::new();
     let mut name: Option<String> = None;
     let mut filters: Vec<Filter> = vec![];
@@ -532,6 +565,13 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
     let mut one_paint: Option<OnePaint> = None;
     let mut finish = |name: Option<String>, filters: &mut Vec<Filter>, simple: SimplePaint, one_paint: Option<OnePaint>| {
         if let Some(name) = name {
+            for f in filters.iter_mut().filter(|f| f.name == GAUSSIAN) {
+                // A blur that is off draws nothing, so it doesn't need the file's resolution to be read.
+                let ppi = if ppi.is_nan() && !f.visible { DEFAULT_PPI } else { ppi };
+                if let Some(blur) = f.params.get_mut("blur") {
+                    *blur *= blur_radius_per_unit(ppi);
+                }
+            }
             // Only a style that is one paint holds a pattern or a swatch colour for type: one with
             // filters as well paints with more than that.
             let SimplePaint { pattern, color, stroke_painted } = if filters.is_empty() { simple } else { SimplePaint::default() };
@@ -548,6 +588,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                 st.named.extend(one.paint.named.iter().cloned());
                 st.simple_pattern_fill = one.fill_pattern.is_some() && (!one.xd || one.paint.paints.1);
                 st.pattern_stroke = one.stroke_unread && one.paint.stroke_pattern.is_some() && (!one.xd || one.paint.paints.0);
+                (st.overprint, st.knockout_shape) = (one.paint.overprints(), one.paint.knockout_shape);
                 st.one_paint = Some(one.items());
             }
             styles.insert(name, st);
@@ -577,7 +618,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
         match t.tok {
             Tok::Num(v) => operands.push(V::Num(v)),
             Tok::Str(s) | Tok::Hex(s) => {
-                if let Some(key @ None) = other_entry.as_mut() {
+                // The last value before the `,` is the key.
+                if let Some(key) = other_entry.as_mut() {
                     *key = Some(String::from_utf8_lossy(&s).into_owned());
                 }
                 operands.push(V::Str(s));
@@ -586,6 +628,17 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
             Tok::Name(b"ASCII85Decode") if after_binary && in_basic => {
                 keep_block(&mut lex, data.len(), filters.last_mut());
                 operands.clear();
+            }
+            // The key of an entry of another type, whatever the name means elsewhere (`(text) /String
+            // /Visible ,`), or of a paint style, right after its `/Def ;`. A `/Part ,` there ends the
+            // filter, as when the paint style has no key.
+            Tok::Name(n)
+                if in_basic
+                    && dict_array.is_none()
+                    && (other_entry.is_some() || (style_entry.is_some() && operands.is_empty() && n != b"Part"))
+                    && ends_entry(&mut lex) =>
+            {
+                other_entry = Some(Some(obj::text(n)));
             }
             Tok::Name(n) => match n {
                 b"KnownStyle" => {
@@ -652,16 +705,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                         _ => Kind::Bool,
                     };
                     // The key follows: `value /Real (key) ,`.
-                    if let Some(Tok::Str(key)) = lex.next_token().map(|t| t.tok)
-                        && let Some(f) = filters.last_mut()
-                    {
-                        let key = String::from_utf8_lossy(&key).into_owned();
-                        match value {
-                            Some(value) => f.params.insert(key.clone(), value),
-                            None => f.params.remove(&key),
-                        };
-                        f.repeated |= f.kinds.insert(key, kind).is_some();
-                    }
+                    keep_number(&mut lex, value, kind, filters.last_mut());
                     continue;
                 }
                 // Perhaps an entry of another type (`(text) /String (key) ,`): its key, if any, is
@@ -684,8 +728,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                 if op == ";"
                     && let Some(values) = dict_array.take()
                 {
-                    if let (Some(Tok::Str(key)), Some(f)) = (lex.next_token().map(|t| t.tok), filters.last_mut()) {
-                        f.arrays.insert(String::from_utf8_lossy(&key).into_owned(), values);
+                    if let (Some(key), Some(f)) = (entry_key(&mut lex), filters.last_mut()) {
+                        f.arrays.insert(key, values);
                     }
                     operands.clear();
                     continue;
@@ -695,7 +739,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                 }
                 if op == "," {
                     let key = match style_entry.take() {
-                        Some(kind) => operands.iter().rev().find_map(V::text).map(|k| (k, kind)),
+                        Some(kind) => entry.or_else(|| operands.iter().rev().find_map(V::text)).map(|k| (k, kind)),
                         None => entry.map(|k| (k, Kind::Other)),
                     };
                     if let (Some((key, kind)), Some(f)) = (key, filters.last_mut()) {
@@ -736,11 +780,50 @@ fn keep_side(operands: &[V], filter: Option<&mut Filter>) {
     }
 }
 
-/// Keeps the plug-in object `operands` name (its name, then its plug-in's) as `filter`'s.
+/// Keeps the plug-in object `filter`'s dictionary refers to, `(name) (plug-in) /PluginObject`, from
+/// the values `operands` before its type.
 fn keep_plugin_object(operands: &[V], names: &mut Names, filter: Option<&mut Filter>) {
     let mut texts = operands.iter().rev().filter_map(|v| names.text(v));
     if let (Some(plugin), Some(name), Some(f)) = (texts.next(), texts.next(), filter) {
         f.plugin_object = Some((name, plugin));
+    }
+}
+
+/// Does a `,` follow what `lex` has just read, comment lines aside? `lex` is left where it is.
+fn ends_entry(lex: &mut Lexer) -> bool {
+    let at = lex.offset();
+    let next = loop {
+        match lex.next_token().map(|t| t.tok) {
+            Some(Tok::Comment(_)) => {}
+            tok => break tok,
+        }
+    };
+    let ends = next == Some(Tok::Word(b","));
+    lex.seek(at);
+    ends
+}
+
+/// The key of a dictionary entry whose value `lex` has just read: a string, in hex or not, or a
+/// name. `None` when another token follows, which is passed.
+fn entry_key(lex: &mut Lexer) -> Option<String> {
+    match lex.next_token()?.tok {
+        Tok::Str(key) | Tok::Hex(key) => Some(String::from_utf8_lossy(&key).into_owned()),
+        Tok::Name(key) => Some(obj::text(key)),
+        _ => None,
+    }
+}
+
+/// Keeps the number `value` of type `kind` under the key `lex` is at in `filter`'s dictionary; an
+/// entry without a number takes away the one the key had.
+fn keep_number(lex: &mut Lexer, value: Option<f64>, kind: Kind, filter: Option<&mut Filter>) {
+    if let Some(key) = entry_key(lex)
+        && let Some(f) = filter
+    {
+        match value {
+            Some(value) => f.params.insert(key.clone(), value),
+            None => f.params.remove(&key),
+        };
+        f.repeated |= f.kinds.insert(key, kind).is_some();
     }
 }
 
@@ -827,6 +910,8 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
                 (f.stroke, f.stroke_pattern) = (Some(p), None);
             }
         }
+        "O" => f.overprint.1 = last == Some(1.0),
+        "R" => f.overprint.0 = last == Some(1.0),
         "w" => f.width = last.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(f.width),
         "J" => {
             f.cap = match last.map(|v| v as i64) {
@@ -875,13 +960,14 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
                     _ => Knockout::Off,
                 };
                 f.xy_group = Some((rest.first().is_some_and(|v| *v != 0.0), knockout));
+                f.knockout_shape = rest.get(2).is_some_and(|v| *v != 0.0);
             }
         }
         // `flag (name) x y angle length a b c d tx ty Bg`.
         "Bg" => {
             (f.gradient, f.fill_last) = (true, LastPaint::Gradient);
             let at = vals.iter().rposition(|v| matches!(v, V::Str(_)));
-            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.text(v));
+            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.paint(v));
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
             f.gradient_of = Some((name, angle));
@@ -901,7 +987,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
 /// The operands of `(name) … [matrix] p`: the pattern's name read by `names`, its matrix (six
 /// finite numbers) and the numbers between the name and the matrix. `None` without a name.
 fn pattern_operands(vals: &[V], names: &mut Names) -> Option<StylePattern> {
-    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))?;
+    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
     let matrix = vals.iter().rev().find_map(|v| match v {
         V::Arr(a) => {
             let n: Vec<f64> = a.iter().filter_map(V::num).collect();
@@ -1526,7 +1612,6 @@ fn effect(f: &Filter, under: Under) -> Option<Effect> {
         let (id, params) = stylized?;
         return Some(Effect { id: id.into(), params, visible: f.visible });
     }
-    let param = |k: &str| f.params.get(k).copied().filter(|v| v.is_finite());
     let (id, params) = match f.name.as_str() {
         // Effect › Warp: `DeformStyle` numbers the styles from 1 as the dialog lists them, `Rotate`
         // is Vertical, and the bend and distortions are fractions.
@@ -1558,7 +1643,19 @@ fn effect(f: &Filter, under: Under) -> Option<Effect> {
         // A positive angle turns clockwise in both.
         TWIST => ("distort.twist", json!({"angle": real(f, "angle", 0.0, -3600.0..=3600.0)?})),
         ZIG_ZAG => ("distort.zigZag", zig_zag(f)?),
-        GAUSSIAN => ("blur.gaussian", json!({"radius": param("blur").unwrap_or(5.0).clamp(0.0, 1000.0)})),
+        // `blur` is in points here (`blur_radius_per_unit`). `PrevDres` repeats the document's
+        // resolution, and `style` checks the document scale, `PrevDocScale`. Another setting, one
+        // that isn't a number, or a radius that is missing, out of range or of another kind, keeps
+        // the drawn look.
+        GAUSSIAN => {
+            let number = |k: &str, kind: Kind| matches!(kind, Kind::Int | Kind::Real) && f.params.get(k).is_some_and(|v| v.is_finite());
+            let known = f.arrays.is_empty()
+                && f.data.is_none()
+                && f.plugin_object.is_none()
+                && f.kinds.iter().all(|(k, kind)| matches!(k.as_str(), "blur" | "PrevDocScale" | "PrevDres") && number(k, *kind));
+            known.then_some(())?;
+            ("blur.gaussian", json!({"radius": Settings(f).real("blur", 0.0..=1000.0)?}))
+        }
         BAS_RELIEF => (
             "sketch.basRelief",
             match &f.data {
@@ -1730,11 +1827,15 @@ fn symbol_entry(lex: &mut Lexer, operands: &mut Vec<V>, other_entry: &mut Option
     };
     let (close, key) = (next(), next());
     // Anything else is read as it comes (a `/KnownStyle` starting the next style, say).
-    let (Some(Tok::Word(b";")), Some(Tok::Str(key))) = (close, key) else {
-        lex.seek(at);
-        return;
+    let key = match (close, key) {
+        (Some(Tok::Word(b";")), Some(Tok::Str(key) | Tok::Hex(key))) => String::from_utf8_lossy(&key).into_owned(),
+        // A name is the key only right before the entry's `,`.
+        (Some(Tok::Word(b";")), Some(Tok::Name(key))) if next() == Some(Tok::Word(b",")) => obj::text(key),
+        _ => {
+            lex.seek(at);
+            return;
+        }
     };
-    let key = String::from_utf8_lossy(&key).into_owned();
     f.repeated |= f.kinds.insert(key.clone(), Kind::Other).is_some();
     if let Some(symbol) = symbol {
         f.symbols.insert(key, symbol);
@@ -1999,11 +2100,13 @@ impl Builder<'_> {
 }
 
 /// Is `e`, on the whole object, an effect any object is read with? Of the Distort & Transform
-/// effects: Transform without copies (Random is never read), Twist, a Tweak that moves nothing, Free
+/// effects: Transform (Random is never read; with copies, on objects other than type only where it
+/// draws as the drawn look: `read::ops`' `style_marker`), Twist, a Tweak that moves nothing, Free
 /// Distort when its corners make a parallelogram (an affine map), and Pucker & Bloat and Zig Zag (on
 /// objects other than type only where they draw their drawn look's outlines, Pucker & Bloat at 0
-/// aside: `read::ops`' `styled`). Which objects Transform, Twist and Free Distort are read on is
-/// `read::ops`' `moves_with`.
+/// aside: `read::ops`' `styled`). Gaussian Blur blurs what the object paints, a group's members
+/// together (`styled` keeps the drawn look of an object whose style gradient it can't place). Which
+/// objects Transform, Twist and Free Distort are read on is `read::ops`' `moves_with`.
 fn any_object_takes(e: &Effect) -> bool {
     match e.id.as_str() {
         "stylize.dropShadow"
@@ -2019,12 +2122,11 @@ fn any_object_takes(e: &Effect) -> bool {
         | "path.outlineObject"
         | "path.outlineStroke"
         | "distort.puckerBloat"
+        | "distort.transform"
         | "distort.twist"
         | "distort.tweak"
-        | "distort.zigZag" => true,
-        // Copies are drawn as one path, its fills under all its strokes, where the file paints each
-        // copy's fill and stroke in turn.
-        "distort.transform" => e.params["copies"].as_i64() == Some(0),
+        | "distort.zigZag"
+        | "blur.gaussian" => true,
         "distort.freeDistort" => affine(&e.params),
         id => is_pathfinder(id),
     }
@@ -2062,7 +2164,13 @@ fn affine(p: &serde_json::Value) -> bool {
 }
 
 fn style(filters: &[Filter]) -> ArtStyle {
-    let mut st = ArtStyle { named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(), plain: true, ..ArtStyle::default() };
+    let mut st = ArtStyle {
+        named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(),
+        plain: true,
+        overprint: filters.iter().any(Filter::overprints),
+        knockout_shape: filters.iter().any(|f| f.knockout_shape),
+        ..ArtStyle::default()
+    };
     let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return st };
     let mut b = Builder { filters, plain: true };
     let chained = filters[root].compound && filters[root].name == CHAIN;
@@ -2102,7 +2210,20 @@ fn style(filters: &[Filter]) -> ArtStyle {
     st.plain = b.plain;
     let bas_relief = bas_relief_read(filters);
     let count = |stroke: bool| st.items.iter().filter(|i| matches!(i, StyleItem::Stroke { .. }) == stroke).count();
+    // VectorCraft reshapes an object before it blurs it, casts its shadows and glows from the
+    // unblurred object and feathers to its unblurred outline. A blur listed before an effect that
+    // reshapes or a Feather, or with a shadow or glow, would draw otherwise than the file has it.
+    let shown = || st.effects.iter().filter(|e| e.visible);
+    let blur_in_order = shown().skip_while(|e| e.id != "blur.gaussian").enumerate().all(|(n, e)| {
+        let casts = |e: &Effect| matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow");
+        (n > 0 || !shown().any(casts)) && !vectorcraft_effects::is_geometry(&e.id) && e.id != "stylize.feather"
+    });
+    // What a blur's pixels measure in a document at another scale than 1 isn't known. A blur that is
+    // off draws nothing.
+    let blur_unscaled = filters.iter().filter(|f| f.name == GAUSSIAN && f.visible).all(|f| f.params.get("PrevDocScale").is_none_or(|v| *v == 1.0));
+    let blur_as_drawn = blur_in_order && blur_unscaled;
     let simple = st.plain
+        && blur_as_drawn
         && count(true) <= 1
         && count(false) <= 1
         && st.items.iter().all(|i| matches!(i, StyleItem::Fill(_) | StyleItem::Freeform(_) | StyleItem::Stroke { pattern: None, .. } | StyleItem::Gradient { .. }))
@@ -2118,6 +2239,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
     (st.simple, st.uneven) = (simple && !st.centered, simple && st.centered);
     st.stacked = !st.uneven
         && st.plain
+        && blur_as_drawn
         && !st.pathfinder
         && !st.moves_outline()
         && st.items.iter().all(|i| {

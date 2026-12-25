@@ -115,6 +115,31 @@ fn pencil_ends_still_snap_to_pixels_and_alt_lines_to_the_grid_too() {
     }
 }
 
+/// The Pencil shows no Smart Guides where Snap to Pixel puts the ends of its stroke or of its Alt
+/// line on another object's corners.
+#[test]
+fn pencil_ends_on_whole_pixels_show_no_smart_guides() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for alt in [false, true] {
+        let mods = Mods { alt, ..Mods::default() };
+        let mut t = GestureTool::new("pencil");
+        for (kind, x, y) in
+            [(PointerKind::Move, 100.2, 99.8), (PointerKind::Down, 100.2, 99.8), (PointerKind::Drag, 151.4, 300.0), (PointerKind::Drag, 200.3, 199.9)]
+        {
+            t.pointer(&c, &PointerEvent::new(kind, x, y).with_mods(mods));
+            assert!(t.snap.guides().is_empty(), "alt={alt} {kind:?}: {:?}", t.snap.guides());
+        }
+        let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.3, 199.9).with_mods(mods));
+        let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
+        let points = v["points"].as_array().unwrap();
+        assert_eq!(points.last(), Some(&json!([200.0, 200.0])), "alt={alt}: {v}");
+        assert!(t.snap.guides().is_empty(), "alt={alt}: {:?}", t.snap.guides());
+    }
+}
+
 /// #852: the Paintbrush sends each point's pen pressure; a mouse (always fully pressed) and
 /// the Pencil send plain points.
 #[test]
@@ -3579,10 +3604,6 @@ fn the_eraser_tip_follows_its_variation_modes() {
     assert_eq!(t.check_option("angleMode", &json!("wheel")), Err(format!("`angleMode` {modes}")));
     assert_eq!(t.check_option("angleVariation", &json!(181)), Err("`angleVariation` must be a number from 0 to 180".into()));
     assert_eq!(t.check_option("roundnessVariation", &json!(500)), Err("`roundnessVariation` must be a number from 0 to 100".into()));
-    assert_eq!(
-        GestureTool::new("blobBrush").check_option("sizeMode", &json!("tilt")),
-        Err("`sizeMode` must be one of `fixed`, `pressure`, `stylusWheel`".into())
-    );
     // A mode it does not have leaves the mode as it was; a Variation is kept within its range.
     t.set_option("angleMode", &json!("wheel"));
     t.set_option("roundnessVariation", &json!(500));
@@ -3620,14 +3641,107 @@ fn the_eraser_tip_follows_its_variation_modes() {
     t.pointer(&cx, &PointerEvent { pressure: 0.5, ..PointerEvent::new(PointerKind::Drag, 200.0, 50.0) });
     near(tip(&t), (190.0, 47.5, 210.0, 52.5));
     t.pointer(&cx, &PointerEvent { pressure: 0.5, ..PointerEvent::new(PointerKind::Up, 200.0, 50.0) });
-    // The Blob Brush's Size is Fixed, Pressure or Stylus Wheel, and its Angle and Roundness have no menus.
-    let mut b = GestureTool::new("blobBrush");
-    b.set_option("sizeMode", &json!("tilt"));
-    b.set_option("angleMode", &json!("rotation"));
-    assert_eq!(b.options()["sizeMode"], json!("fixed"));
-    assert!(b.options().get("angleMode").is_none() && b.options().get("roundnessVariation").is_none());
-    b.set_option("sizeMode", &json!("pressure"));
-    assert_eq!(b.options()["sizeMode"], json!("pressure"));
+}
+
+/// The Blob Brush's Angle, Roundness and Size each take every variation mode, Fixed by default. Its
+/// stroke sends the modes, the Variations and what the pen read. The tip outline and the outline of
+/// the area it covers follow the pen, down to a roundness of 0%; a mouse keeps the set tip.
+#[test]
+fn the_blob_brush_tip_follows_its_modes() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    // Precise cursors: no tip outline, only the outline of the area.
+    let precise = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
+    let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
+        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => craft_geom::Shape::bounding_box(path),
+        o => panic!("{o:?}"),
+    };
+    let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
+        assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
+    };
+    let mut t = GestureTool::new("blobBrush");
+    for (mode_key, variation_key, most) in
+        [("angleMode", "angleVariation", 180.0), ("roundnessMode", "roundnessVariation", 100.0), ("sizeMode", "sizeVariation", 1000.0)]
+    {
+        assert_eq!((&t.options()[mode_key], &t.options()[variation_key]), (&json!("fixed"), &json!(0.0)), "Fixed by default");
+        for mode in Variation::ALL {
+            assert_eq!(t.check_option(mode_key, &json!(mode.id())), Ok(()), "{mode_key} {mode:?}");
+            t.set_option(mode_key, &json!(mode.id()));
+            assert_eq!(t.options()[mode_key], json!(mode.id()));
+        }
+        assert!(t.check_option(mode_key, &json!("wheel")).is_err());
+        assert_eq!(t.check_option(variation_key, &json!(most)), Ok(()));
+        assert!(t.check_option(variation_key, &json!(most + 1.0)).is_err());
+        t.set_option(mode_key, &json!("wheel"));
+        assert_eq!(t.options()[mode_key], json!(Variation::ALL[Variation::ALL.len() - 1].id()), "an unknown mode leaves the mode as it was");
+    }
+    for (k, v) in [
+        ("size", json!(20)),
+        ("roundness", json!(25)),
+        ("angleMode", json!("rotation")),
+        ("angleVariation", json!(90)),
+        ("roundnessMode", json!("random")),
+        ("roundnessVariation", json!(10)),
+        ("sizeMode", json!("tilt")),
+        ("sizeVariation", json!(8)),
+    ] {
+        t.set_option(k, &v);
+    }
+    // Before a press the outline is the set tip: 20 by 5 pt, lying level.
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 100.0, 50.0));
+    near(tip(&t), (90.0, 47.5, 110.0, 52.5));
+    // Painting with the barrel turned half way round and the pen upright, the tip stands upright and
+    // is 28 by 7 pt; Random leaves the roundness as set.
+    let pen = Some(PenPose { tilt: Some([0.0, 0.0]), rotation: Some(180.0), wheel: None });
+    t.pointer(&cx, &PointerEvent { pen, pressure: 0.5, ..PointerEvent::new(PointerKind::Down, 100.0, 50.0) });
+    t.pointer(&cx, &PointerEvent { pen, pressure: 0.5, ..PointerEvent::new(PointerKind::Drag, 200.0, 50.0) });
+    near(tip(&t), (196.5, 36.0, 203.5, 64.0));
+    let acts = t.pointer(&cx, &PointerEvent { pen, pressure: 0.5, ..PointerEvent::new(PointerKind::Up, 200.0, 50.0) });
+    let Some(Action::Exec(c, v)) = acts.first() else { panic!("{acts:?}") };
+    assert_eq!(c, "path.blob");
+    assert_eq!(
+        [&v["angleMode"], &v["angleVariation"], &v["roundnessMode"], &v["roundnessVariation"], &v["sizeMode"], &v["sizeVariation"]],
+        [&json!("rotation"), &json!(90.0), &json!("random"), &json!(10.0), &json!("tilt"), &json!(8.0)]
+    );
+    assert_eq!(v["points"], json!([[100.0, 50.0, 0.5, 0.0, 0.0, 180.0], [200.0, 50.0, 0.5, 0.0, 0.0, 180.0]]));
+    // A mouse drag, which reads no tilt or rotation, keeps the set tip.
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 50.0));
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 200.0, 50.0));
+    near(tip(&t), (190.0, 47.5, 210.0, 52.5));
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 200.0, 50.0));
+    // The area: with the barrel turned half way round the 20 by 5 pt tip stands upright all along
+    // the drag.
+    t.set_option("sizeMode", &json!("fixed"));
+    let area = |t: &GestureTool| {
+        drain_area(t, &precise);
+        let o = t.overlays(&precise);
+        o.iter()
+            .filter_map(|o| match o {
+                Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
+                Overlay::SharedPath { path, .. } => Some(craft_geom::Shape::bounding_box(&**path)),
+                _ => None,
+            })
+            .reduce(|a, b| a.union(b))
+            .unwrap_or_else(|| panic!("{o:?}"))
+    };
+    let at = |kind, x, pen| PointerEvent { pen, ..PointerEvent::new(kind, x, 150.0) };
+    let turned = Some(PenPose { tilt: None, rotation: Some(180.0), wheel: None });
+    t.pointer(&precise, &at(PointerKind::Down, 50.0, turned));
+    t.pointer(&precise, &at(PointerKind::Drag, 150.0, turned));
+    near(area(&t), (47.5, 140.0, 152.5, 160.0));
+    t.pointer(&precise, &at(PointerKind::Up, 150.0, turned));
+    // Roundness 25% less 40 with the wheel at 0 is 0%: a level tip under a tenth of a point tall, where
+    // the Eraser's stays 1% round, 0.2 pt tall.
+    for (k, v) in [("angleMode", json!("fixed")), ("roundnessMode", json!("stylusWheel")), ("roundnessVariation", json!(40))] {
+        t.set_option(k, &v);
+    }
+    let low = Some(PenPose { tilt: None, rotation: None, wheel: Some(0.0) });
+    t.pointer(&precise, &at(PointerKind::Down, 50.0, low));
+    t.pointer(&precise, &at(PointerKind::Drag, 150.0, low));
+    let flat = area(&t);
+    assert!((flat.width() - 120.0).abs() < 0.01 && flat.height() < 0.1, "{flat:?}");
 }
 
 /// The Blob Brush's Size on Stylus Wheel follows the wheel the pen recorded, in the tip outline
@@ -4169,6 +4283,307 @@ fn the_eraser_drag_area_takes_the_new_tip_halfway_along_a_step_whose_end_tip_sta
     press(&mut t, 85.0, PointerKind::Up, 150.0);
 }
 
+/// Within one step of a Blob Brush drag the outline goes from the tip at the step's start to the tip
+/// at its end, as `path.blob` paints it, with no line inside the area. A barrel that passes 180°
+/// turns the tip from one end of its range to the other there.
+#[test]
+fn the_blob_brush_drag_area_follows_the_tip_along_a_step() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let step = |t: &mut GestureTool, from: PenPose, to: PenPose| {
+        t.pointer(&cx, &PointerEvent { pen: Some(from), ..PointerEvent::new(PointerKind::Down, 100.0, 150.0) });
+        t.pointer(&cx, &PointerEvent { pen: Some(to), ..PointerEvent::new(PointerKind::Drag, 200.0, 150.0) });
+    };
+    let shown = |t: &GestureTool| {
+        drain_area(t, &cx);
+        shown_points(&t.overlays(&cx))
+    };
+    let options = |t: &mut GestureTool, values: &[(&str, Value)]| {
+        for (k, v) in values {
+            t.set_option(k, v);
+        }
+    };
+    // 20 pt long, and flat with the wheel at 0 to round with it at 1.
+    let mut t = GestureTool::new("blobBrush");
+    options(&mut t, &[("size", json!(20)), ("roundness", json!(50)), ("roundnessMode", json!("stylusWheel")), ("roundnessVariation", json!(50))]);
+    let wheel = |w: f32| PenPose { tilt: None, rotation: None, wheel: Some(w) };
+    step(&mut t, wheel(0.0), wheel(1.0));
+    let gap = |lines: &[(Point, Point)], x: f64, y: f64| lines.iter().map(|l| distance_to_line(Point::new(x, y), *l)).fold(f64::INFINITY, f64::min);
+    let lines = shown(&t);
+    // The tip is x / 10 pt high `x` pt along, and the hull of the tips at the two ends, whose edge
+    // goes straight from the flat tip's left end to the round tip, is (x + 10) / 11 pt there. The
+    // nearest line to the drag is between the two all along, so nothing shows inside.
+    assert!(gap(&lines, 90.0, 150.0) < 0.05 && gap(&lines, 210.0, 150.0) < 0.05, "the ends of the area");
+    for x in [10.0, 25.0, 50.0, 75.0, 95.0] {
+        let away = gap(&lines, 100.0 + x, 150.0);
+        assert!((x / 10.0 - 0.05..(x + 10.0) / 11.0 + 0.05).contains(&away), "{x} pt along, the nearest line is {away} from the drag");
+    }
+    // The wheel turned back with the pen held in place at the end: the step is flat all along.
+    t.pointer(&cx, &PointerEvent { pen: Some(wheel(0.0)), ..PointerEvent::new(PointerKind::Drag, 200.0, 150.0) });
+    let flat = shown(&t);
+    assert!(!flat.is_empty() && flat.iter().all(|(a, _)| (a.y - 150.0).abs() < 0.05), "{flat:?}");
+    t.pointer(&cx, &PointerEvent { pen: Some(wheel(0.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    // The barrel passing 180° turns a tip 20 by 2 pt from 42.5° through 45° to −45° and −42.5°.
+    options(&mut t, &[("roundness", json!(10)), ("roundnessMode", json!("fixed")), ("angleMode", json!("rotation")), ("angleVariation", json!(45))]);
+    let barrel = |degrees: f32| PenPose { tilt: None, rotation: Some(degrees), wheel: None };
+    step(&mut t, barrel(-170.0), barrel(170.0));
+    let lines = shown(&t);
+    let (across, up) = (10.0 * 42.5f64.to_radians().cos(), 10.0 * 42.5f64.to_radians().sin());
+    assert!(gap(&lines, 100.0 - across, 150.0 + up) < 0.1 && gap(&lines, 100.0 - across, 150.0 - up) > 3.0, "the tip at the start");
+    assert!(gap(&lines, 200.0 + across, 150.0 + up) < 0.1 && gap(&lines, 200.0 + across, 150.0 - up) > 3.0, "the tip at the end");
+    t.pointer(&cx, &PointerEvent { pen: Some(barrel(170.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    // At 180° the tip is turned 45°. A barrel that passes 180° there, at the start or the end of the
+    // step, shows that tip and the one turned -45° crossed, with nothing between their arms.
+    let arm = 10.0 * 45f64.to_radians().cos();
+    // The release sends 180.001° as 180°.
+    for (from, to, x) in [(180.0, 170.0, 100.0 - arm), (170.0, 180.0, 200.0 + arm), (179.98, 180.001, 200.0 + arm)] {
+        step(&mut t, barrel(from), barrel(to));
+        let lines = shown(&t);
+        for y in [150.0 - arm, 150.0 + arm] {
+            assert!(gap(&lines, x, y) < 0.15, "{from}° to {to}°: an arm ends at {x}, {y}");
+        }
+        assert!(gap(&lines, x, 150.0) > 3.0, "{from}° to {to}°: nothing joins the two arms at {x}");
+        t.pointer(&cx, &PointerEvent { pen: Some(barrel(to)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    }
+    // A pen that leans straight left all along has a bearing of 180°: the tip stays turned 45°.
+    options(&mut t, &[("angleMode", json!("bearing"))]);
+    let left = PenPose { tilt: Some([-30.0, 0.0]), rotation: None, wheel: None };
+    step(&mut t, left, left);
+    let lines = shown(&t);
+    assert!(gap(&lines, 200.0 + arm, 150.0 - arm) < 0.15 && gap(&lines, 200.0 + arm, 150.0 + arm) > 3.0, "one steady tip");
+    t.pointer(&cx, &PointerEvent { pen: Some(left), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    options(&mut t, &[("angleMode", json!("rotation"))]);
+    // A flat tip turned from 60° through upright to 120° covers all the area between its ends, more
+    // than 8 pt to either side, and no line shows inside.
+    options(&mut t, &[("angle", json!(90)), ("roundness", json!(0)), ("angleVariation", json!(90))]);
+    step(&mut t, barrel(60.0), barrel(-60.0));
+    let lines = shown(&t);
+    for x in [115.0, 130.0, 137.5, 150.0, 162.5, 170.0, 185.0] {
+        for y in [143.0, 146.0, 150.0, 154.0, 157.0] {
+            assert!(gap(&lines, x, y) > 1.0, "a line inside the area at {x}, {y}");
+        }
+        assert!(gap(&lines, x, 140.6) < 1.0 && gap(&lines, x, 159.4) < 1.0, "the edge at {x}");
+    }
+    t.pointer(&cx, &PointerEvent { pen: Some(barrel(-60.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    // Roundness and Size both from 0 to 100 with the wheel: the tip's height goes up slowly at first,
+    // and halfway along the outline stays well inside the hull of the tips at the ends of the step,
+    // whose edge is 25 pt from the drag there.
+    options(
+        &mut t,
+        &[
+            ("angle", json!(0)),
+            ("angleMode", json!("fixed")),
+            ("roundness", json!(50)),
+            ("roundnessMode", json!("stylusWheel")),
+            ("roundnessVariation", json!(50)),
+            ("size", json!(50)),
+            ("sizeMode", json!("stylusWheel")),
+            ("sizeVariation", json!(50)),
+        ],
+    );
+    step(&mut t, wheel(0.0), wheel(1.0));
+    let away = gap(&shown(&t), 150.0, 150.0);
+    assert!((15.0..20.0).contains(&away), "halfway along, the nearest line is {away} from the drag");
+    t.pointer(&cx, &PointerEvent { pen: Some(wheel(1.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+}
+
+/// A thin stretch of a Blob Brush drag that another stretch crosses loses only what lies inside the
+/// other one, also where the pen could give a much wider tip.
+#[test]
+fn the_blob_brush_drag_area_keeps_the_edges_of_a_thin_crossed_step() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let mut t = GestureTool::new("blobBrush");
+    for (k, v) in [("size", json!(100)), ("sizeMode", json!("pressure")), ("sizeVariation", json!(100))] {
+        t.set_option(k, &v);
+    }
+    // 2 pt wide at the first point and 0.2 pt wider at each next one: across by 11 pt steps, then
+    // back and down through the middle of the third step.
+    let path = [(100.0, 150.0), (111.0, 150.0), (122.0, 150.0), (133.0, 150.0), (144.0, 150.0), (144.0, 130.0), (127.5, 130.0), (127.5, 170.0)];
+    for (i, (x, y)) in path.into_iter().enumerate() {
+        let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
+        t.pointer(&cx, &PointerEvent { pressure: 0.01 + 0.001 * i as f32, ..PointerEvent::new(kind, x, y) });
+    }
+    drain_area(&t, &cx);
+    let lines = shown_points(&t.overlays(&cx));
+    let gap = |x: f64, y: f64| lines.iter().map(|l| distance_to_line(Point::new(x, y), *l)).fold(f64::INFINITY, f64::min);
+    for x in [123.0, 125.0, 130.0, 132.0] {
+        let half = 1.0 + 0.1 * (x - 100.0) / 11.0;
+        assert!(gap(x, 150.0 - half) < 0.1 && gap(x, 150.0 + half) < 0.1, "both edges of the crossed step at {x}");
+    }
+    assert!(gap(127.5, 150.0) > 0.9, "nothing inside where they cross");
+}
+
+/// A short straight edge between two wide, flat Blob Brush tips loses only the stretch that lies
+/// inside a thin step that crosses its middle.
+#[test]
+fn the_blob_brush_drag_area_keeps_a_short_straight_edge_a_thin_step_crosses() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let mut t = GestureTool::new("blobBrush");
+    for (k, v) in [
+        ("size", json!(500)),
+        ("sizeMode", json!("pressure")),
+        ("sizeVariation", json!(500)),
+        ("angle", json!(90)),
+        ("angleMode", json!("pressure")),
+        ("angleVariation", json!(1)),
+        ("roundness", json!(1)),
+    ] {
+        t.set_option(k, &v);
+    }
+    // An upright tip 500 pt tall and 5 pt wide goes 20 pt to the right. The pen then goes round
+    // barely pressed, and down across the middle of the first step's upper edge, 1 pt wide at most.
+    let path = [
+        (1000.0, 1500.0, 0.5),
+        (1020.0, 1500.0, 0.501),
+        (3000.0, 3500.0, 0.001),
+        (3000.0, 1000.0, 0.001),
+        (1010.0, 1000.0, 0.001),
+        (1010.0, 1400.0, 0.001),
+    ];
+    for (i, (x, y, pressure)) in path.into_iter().enumerate() {
+        let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
+        t.pointer(&cx, &PointerEvent { pressure, ..PointerEvent::new(kind, x, y) });
+    }
+    drain_area(&t, &cx);
+    let lines = shown_points(&t.overlays(&cx));
+    for x in [1004.0, 1007.0, 1013.0, 1016.0] {
+        let gap = lines.iter().map(|l| distance_to_line(Point::new(x, 1250.0), *l)).fold(f64::INFINITY, f64::min);
+        assert!(gap < 0.5, "the upper edge at {x} is {gap} from the outline shown");
+    }
+}
+
+/// A flat Blob Brush tip whose angle, roundness or size follows the pen shows 0.01 pt thick or more, as
+/// `path.blob` paints it, at the pointer and along the drag. One with only its size on Pressure is
+/// painted thinner, and shows so.
+#[test]
+fn a_flat_blob_brush_tip_shows_as_thick_as_it_is_painted() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let precise = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
+    let pen = Some(PenPose { tilt: Some([0.0, 0.0]), rotation: Some(0.0), wheel: Some(0.0) });
+    for (mode_key, mode, variation_key, thick) in [
+        ("roundnessMode", "stylusWheel", "roundnessVariation", 0.01),
+        ("angleMode", "rotation", "angleVariation", 0.01),
+        // The pen never leans, and its tilt still gives a bearing.
+        ("angleMode", "bearing", "angleVariation", 0.01),
+        ("sizeMode", "bearing", "sizeVariation", 0.01),
+        ("sizeMode", "tilt", "sizeVariation", 0.01),
+        // 0.1% of 1 pt.
+        ("sizeMode", "pressure", "sizeVariation", 0.001),
+    ] {
+        let mut t = GestureTool::new("blobBrush");
+        for (k, v) in [("size", json!(1)), ("roundness", json!(0)), (mode_key, json!(mode)), (variation_key, json!(0.5))] {
+            t.set_option(k, &v);
+        }
+        for (kind, x) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 150.0)] {
+            t.pointer(&cx, &PointerEvent { pen, pressure: 0.5, ..PointerEvent::new(kind, x, 150.0) });
+        }
+        let o = t.overlays(&cx);
+        let [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] = &o[..] else { panic!("{o:?}") };
+        let tip = craft_geom::Shape::bounding_box(path).height();
+        assert!((tip - thick).abs() < 0.1 * thick, "{mode_key} {mode}: the tip is {tip} thick");
+        drain_area(&t, &precise);
+        let points = shown_points(&t.overlays(&precise)).into_iter().map(|(a, _)| a.y);
+        let (low, high) = points.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), y| (low.min(y), high.max(y)));
+        assert!((high - low - thick).abs() < 0.1 * thick, "{mode_key} {mode}: the area is {} thick", high - low);
+    }
+}
+
+/// The Blob Brush and the Eraser show the tip that the readings their release sends give, also where
+/// the pen reads finer than those: a barrel at 179.999° is sent as 180°, where the tip has jumped
+/// from -45° to 45°, and one at 179.99° is sent as it is, before the jump.
+#[test]
+fn the_shown_tip_reads_the_pen_as_the_release_sends_it() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let none = PenPose::default();
+    let barrel = |r: f32| PenPose { rotation: Some(r), ..none };
+    let leaning = |x: f32, y: f32| PenPose { tilt: Some([x, y]), ..none };
+    // A Variation of 45° moves the angle by a quarter of the bearing or the rotation.
+    let cases: [(&str, f32, PenPose, f64); 9] = [
+        ("rotation", 1.0, barrel(179.999), 45.0),
+        ("rotation", 1.0, barrel(180.001), 45.0),
+        ("rotation", 1.0, barrel(179.99), -44.9975),
+        ("rotation", 1.0, barrel(180.01), 44.9975),
+        // Leaning left, and down the page by less than the release sends.
+        ("bearing", 1.0, leaning(-30.0, 0.004), 45.0),
+        // Nearer upright than 1°, and at 1.002° as sent.
+        ("bearing", 1.0, leaning(0.9, 0.4352), -6.513),
+        ("tilt", 1.0, leaning(0.0, 30.004), 15.0),
+        ("pressure", 0.2504, none, -22.5),
+        ("stylusWheel", 1.0, PenPose { wheel: Some(0.7496), ..none }, 22.5),
+    ];
+    for id in ["blobBrush", "eraser"] {
+        for (mode, pressure, pose, want) in cases {
+            // The tip at the pointer, along the drag and as drawn, and the last point sent.
+            let stroke = |pressure: f32, pose: PenPose| {
+                let mut t = GestureTool::new(id);
+                for (k, v) in [("size", json!(20)), ("roundness", json!(10)), ("angleMode", json!(mode)), ("angleVariation", json!(45))] {
+                    t.set_option(k, &v);
+                }
+                let at = |kind, x| PointerEvent { pen: Some(pose), pressure, ..PointerEvent::new(kind, x, 50.0) };
+                t.pointer(&cx, &at(PointerKind::Down, 100.0));
+                t.pointer(&cx, &at(PointerKind::Drag, 200.0));
+                drain_area(&t, &cx);
+                let tips = [t.tip_now(), t.tip_along(0, 0.0), t.tip_between(0), t.tip_along(0, 1.0)];
+                let shown = shown_points(&t.overlays(&cx));
+                let acts = t.pointer(&cx, &at(PointerKind::Up, 200.0));
+                let Some(Action::Exec(_, v)) = acts.first() else { panic!("{acts:?}") };
+                (tips, shown, v["points"][1].clone())
+            };
+            let (tips, shown, sent) = stroke(pressure, pose);
+            for [angle, ..] in tips {
+                assert!((angle - want).abs() < 0.01, "{id} {mode} {pose:?}: the tip is turned {angle}°, not {want}°");
+            }
+            // A pen that gives exactly what the release sent shows the same.
+            let read = |i: usize| sent.get(i).and_then(Value::as_f64).map(|v| v as f32);
+            let resent = PenPose { tilt: read(3).zip(read(4)).map(|(x, y)| [x, y]), rotation: read(5), wheel: read(6) };
+            assert_eq!(stroke(read(2).unwrap_or(1.0), resent), (tips, shown, sent.clone()), "{id} {mode} {pose:?}");
+        }
+    }
+}
+
+/// The outline of a Blob Brush drag whose angle follows the pen keeps up with the pen: a call for
+/// each step of a wide, flat tip that turns 25° a step leaves nothing for later calls.
+#[test]
+fn the_blob_brush_drag_area_keeps_up_with_a_turning_tip() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let mut t = GestureTool::new("blobBrush");
+    for (k, v) in [("size", json!(50)), ("roundness", json!(25)), ("angleMode", json!("pressure")), ("angleVariation", json!(180))] {
+        t.set_option(k, &v);
+    }
+    for i in 0..=200u16 {
+        let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
+        // The pressure goes up and down between 0 and 0.98 by 0.07 a step.
+        let up = i % 28;
+        let pressure = 0.07 * f32::from(up.min(28 - up));
+        t.pointer(&cx, &PointerEvent { pressure, ..PointerEvent::new(kind, 100.0 + 3.0 * f64::from(i), 150.0) });
+        t.overlays(&cx);
+        assert!(!t.overlays_pending(), "step {i}: {:?}", area_work(&t));
+    }
+    // Nothing shows inside: every line is at least as far from the drag as half the tip's short axis.
+    let inside = shown_points(&t.overlays(&cx))
+        .into_iter()
+        .flat_map(|(a, b)| [a, a.midpoint(b), b])
+        .find(|q| (100.0..=700.0).contains(&q.x) && (q.y - 150.0).abs() < 6.0);
+    assert_eq!(inside, None);
+}
+
 /// The outline of a long Eraser drag whose tip turns and changes shape with the pen is built a
 /// bounded amount per frame, and once finished it shows nothing inside the area: no point of it
 /// lies well inside the area of any step, each step with the tip halfway along it.
@@ -4404,6 +4819,25 @@ fn a_tip_reads_the_wheel_only_with_a_value_on_stylus_wheel() {
     t.set_option("sizeMode", &json!("stylusWheel"));
     t.set_option("sizeVariation", &json!(4));
     assert!(t.reads_wheel(&cx), "the Blob Brush's size on Stylus Wheel");
+}
+
+#[test]
+fn a_tip_reads_the_pen_only_with_a_value_that_varies_with_it() {
+    assert!(GestureTool::new("paintbrush").reads_pen(), "its strokes record the pen");
+    for id in ["pencil", "blobBrush", "eraser"] {
+        assert!(!GestureTool::new(id).reads_pen(), "{id} at its defaults");
+    }
+    let mut t = GestureTool::new("eraser");
+    t.set_option("angleMode", &json!("tilt"));
+    assert!(!t.reads_pen(), "Tilt with no Variation");
+    t.set_option("angleVariation", &json!(20));
+    assert!(t.reads_pen(), "the Eraser's angle on Tilt");
+    t.set_option("angleMode", &json!("random"));
+    assert!(!t.reads_pen(), "Random takes nothing from the pen");
+    let mut t = GestureTool::new("blobBrush");
+    t.set_option("sizeMode", &json!("pressure"));
+    t.set_option("sizeVariation", &json!(4));
+    assert!(t.reads_pen(), "the Blob Brush's size on Pressure");
 }
 
 /// The pressure message a release gives, if any.

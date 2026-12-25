@@ -1274,14 +1274,14 @@ fn each_run_hyphenates_in_its_own_language() {
     let saved_without_one = hyphens(None);
     assert!(saved_without_one > 0, "some words hyphenated");
     assert_eq!(hyphens(Some("en-GB")), saved_without_one);
-    assert_eq!(hyphens(Some("fr")), 0, "French has no break points yet");
+    assert_eq!(hyphens(Some("sv")), 0, "Swedish has no break points");
     assert_eq!(hyphens(Some("ru")), 0, "English words in a Russian run are not hyphenated as English");
     assert_eq!(hyphens(Some("x-from-a-file")), 0, "a tag that isn't known has no hyphenation");
 
-    // both in one paragraph: the English run breaks and the French one doesn't
+    // both in one paragraph: the English run breaks and the Swedish one doesn't
     let mut t = area(&format!("{text} {text}"), style(14.0), frame, Justify::Left);
     t.para.hyphenate = true;
-    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("fr".into()));
+    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("sv".into()));
     let l = layout(db(), &t);
     let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
     assert!(!at.is_empty() && at.iter().all(|b| *b < text.len()), "hyphens only in the English run: {at:?}");
@@ -1291,16 +1291,34 @@ fn each_run_hyphenates_in_its_own_language() {
 /// points with either composer, and not at all with Hyphenate off.
 #[test]
 fn a_russian_run_hyphenates_at_russian_break_points() {
-    let text = "Государственное законодательство регулирует достопримечательности.";
+    breaks_at_the_languages_points("ru-RU", "Государственное законодательство регулирует достопримечательности.");
+}
+
+/// So does a paragraph in each language with bundled patterns, whose long word is wider than the
+/// frame.
+#[test]
+fn bundled_language_runs_hyphenate_with_both_composers() {
+    for (language, text) in [
+        ("fr", "Les mots anticonstitutionnellement longs."),
+        ("es", "Una electroencefalografista internacional."),
+        ("nl", "De arbeidsongeschiktheidsverzekering betaalt."),
+        ("da", "En speciallægepraksisplanlægning begynder."),
+        ("fi", "Se kansainvälistymissuunnitelma alkaa."),
+    ] {
+        breaks_at_the_languages_points(language, text);
+    }
+}
+
+fn breaks_at_the_languages_points(language: &str, text: &str) {
     let frame = Rect::new(0.0, 0.0, 120.0, 600.0);
-    let st = CharStyle { language: Some("ru-RU".into()), ..style(14.0) };
+    let st = CharStyle { language: Some(language.into()), ..style(14.0) };
     for composer in [Composer::EveryLine, Composer::SingleLine] {
         let mut t = area(text, st.clone(), frame, Justify::JustifyLeft);
         t.para.composer = composer;
         t.para.hyphenate = true;
         let l = layout(db(), &t);
         let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
-        assert!(!at.is_empty(), "{composer:?}: some words hyphenated");
+        assert!(!at.is_empty(), "{language} {composer:?}: some words hyphenated");
         for b in at {
             // The word the hyphen splits, and where in it the line ends.
             let start = text[..b].rfind(' ').map_or(0, |i| i + 1);
@@ -1308,12 +1326,12 @@ fn a_russian_run_hyphenates_at_russian_break_points() {
             let word = &text[start..end];
             let point = text[start..b].chars().count();
             assert!(
-                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some("ru")).contains(&point),
-                "{composer:?}: {word} broken after {point} letters"
+                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some(language)).contains(&point),
+                "{language} {composer:?}: {word} broken after {point} letters"
             );
         }
         t.para.hyphenate = false;
-        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{composer:?}: Hyphenate off");
+        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{language} {composer:?}: Hyphenate off");
     }
 }
 
@@ -2261,6 +2279,7 @@ fn caret_moves_over_whole_clusters() {
     let s = "กน\u{0E49}\u{0E33}e\u{0301}x";
     let stops: Vec<usize> = std::iter::successors(Some(0), |&i| (i < s.len()).then(|| edit::next_cluster(s, i))).collect();
     assert_eq!(stops, [0, 3, 12, 15, 16]);
+    assert_eq!(edit::cluster_starts(s).collect::<Vec<_>>(), [0, 3, 12, 15]);
     let back: Vec<usize> = std::iter::successors(Some(s.len()), |&i| (i > 0).then(|| edit::prev_cluster(s, i))).collect();
     assert_eq!(back, [16, 15, 12, 3, 0]);
     // Inside a cluster (a caret left there by a click), the arrows go to its edges.

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,8 +8,10 @@ use vectorcraft_color::cms::{IccProfile, ProfileKind};
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
+use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::effectcmd::draws_solids;
 use super::super::oncanvas::{holding, stored_offset};
 use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
@@ -1628,6 +1630,28 @@ impl MeshBudget {
     }
 }
 
+/// What one command keeps from one gradient mesh it expands to the next.
+#[derive(Default)]
+pub(crate) struct MeshExpansion {
+    left: Cell<MeshBudget>,
+    /// Whether each object found with a 3D effect draws solids ([`Self::draws_solids`]), as it was when
+    /// the first mesh under it was expanded: the solids of a group of many meshes are built once.
+    solids: RefCell<BTreeMap<NodeId, bool>>,
+}
+
+impl MeshExpansion {
+    fn new(left: MeshBudget) -> Self {
+        Self { left: Cell::new(left), ..Self::default() }
+    }
+
+    /// Does `n` of `d` draw solids built from its art? The solids are built to find out, since art that
+    /// the effect takes ([`takes_three_d_art`]) still draws flat when a solid of it is past the limits.
+    fn draws_solids(&self, d: &Document, n: &Node) -> bool {
+        let draws = || takes_three_d_art(Some(d), n) && draws_solids(d, n);
+        exports_three_d(n) && *self.solids.borrow_mut().entry(n.id).or_insert_with(draws)
+    }
+}
+
 /// Counts the saved art and path anchors that mesh expansion can grow.
 fn saved_size(d: &Document) -> (usize, usize) {
     fn anchors(path: &craft_geom::PathData) -> usize {
@@ -1724,26 +1748,39 @@ fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Res
 /// are free in `d`. The pieces are cut and colored as in SVG export, and those of an opaque mesh
 /// reach under the pieces painted after them ([`GradientMesh::overlapping_pieces`]). Text wraps
 /// around the outlines of a wrap object's members together by the even-odd rule, so in a mesh that
-/// wraps text, or is in a group that does, the pieces meet without overlapping. The mesh's effects
-/// and other object attributes, including its perspective plane and text wrap, stay on the group,
-/// which is one element of a knockout group around it, as the mesh was. The pieces are taken from
-/// `left` before any path is made.
-fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node> {
+/// wraps text, or is in a group that does, the pieces meet without overlapping. So do those of a
+/// mesh with a 3D effect, or in a group with one, which builds a solid of each piece: the live mesh
+/// builds its solids from meeting pieces ([`GradientMesh::pieces_within`]). Where the effect draws
+/// no solids ([`MeshExpansion::draws_solids`]), such as with too many pieces or beside a shape too
+/// complex for one, the mesh draws flat and keeps the overlap. The mesh's effects and other object attributes,
+/// including its perspective plane and text wrap, stay on the group, which is one element of a knockout group around it, as the mesh was. The pieces are taken from
+/// the budget of `expansion` before any path is made.
+fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<Node> {
     let NodeKind::Mesh(m) = &n.kind else {
         return Err(EngineError::NoNode(n.id));
     };
     if !m.is_valid() {
         return Err(EngineError::Other("Expand Gradient Mesh: the gradient mesh is damaged; nothing was expanded".into()));
     }
-    let (mut wraps, mut knocked_out) = (false, d.page_knockout);
+    let (mut wraps, mut solid, mut knocked_out) = (false, false, d.page_knockout);
     for p in d.ancestry(n.id).unwrap_or_default().iter().filter_map(|i| d.node(*i)) {
         wraps |= p.extras().wrap.is_some();
+        solid = solid || expansion.draws_solids(d, p);
         if p.id != n.id {
             knocked_out = p.knocks_out(knocked_out);
         }
     }
-    let pieces = if wraps { m.pieces(8) } else { m.overlapping_pieces(8) };
+    let meeting = if wraps {
+        Some(m.pieces(8))
+    } else if solid {
+        m.pieces_within(8, MAX_THREE_D_MEMBERS)
+    } else {
+        None
+    };
+    let pieces = meeting.unwrap_or_else(|| m.overlapping_pieces(8));
+    let mut left = expansion.left.get();
     left.take(&pieces)?;
+    expansion.left.set(left);
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
     // A mesh is one element. An explicit knockout setting on the leaf cannot become active
     // between its pieces when it becomes a group.
@@ -1759,11 +1796,12 @@ fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node>
 /// in its place in the stacking order and with its id. All the meshes together stay within `left`;
 /// past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. Returns how many meshes
 /// were expanded.
-pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], mut left: MeshBudget) -> Result<usize> {
+pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], left: MeshBudget) -> Result<usize> {
+    let expansion = MeshExpansion::new(left);
     let mut groups = vec![];
     for id in meshes {
         let Some(n) = d.node(*id).filter(|n| is_mesh(n)).cloned() else { continue };
-        groups.push((*id, mesh_group(d, &n, &mut left)?));
+        groups.push((*id, mesh_group(d, &n, &expansion)?));
     }
     let count = groups.len();
     for (id, g) in groups {
@@ -1775,13 +1813,13 @@ pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], mut left: MeshB
 pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let meshes = selected_of(s, is_mesh);
     let session_id = s.doc()?.global_edit.as_ref().map(|ge| ge.id);
-    let budget = Cell::default();
-    let ids = s.edit_with_mesh_effect("Expand Gradient Mesh", super::super::globaledit::MeshEffect::Expand(&budget), |d, sel| {
+    let expansion = MeshExpansion::default();
+    let ids = s.edit_with_mesh_effect("Expand Gradient Mesh", super::super::globaledit::MeshEffect::Expand(&expansion), |d, sel| {
         let mut out = vec![];
-        budget.set(mesh_budget(d));
+        expansion.left.set(mesh_budget(d));
         for m in &meshes {
             let Some(n) = d.node(*m).cloned() else { continue };
-            let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)), &budget)?;
+            let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)), &expansion)?;
             out.extend(replace_with(d, *m, vec![expanded])?);
         }
         check_mesh_document_budget(d)?;
@@ -1791,15 +1829,13 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-pub(crate) fn expand_mesh(d: &mut Document, n: &Node, expansion: Option<(u64, NodeId)>, budget: &Cell<MeshBudget>) -> Result<Node> {
-    let mut left = budget.get();
-    let mut expanded = mesh_group(d, n, &mut left)?;
-    budget.set(left);
+pub(crate) fn expand_mesh(d: &mut Document, n: &Node, session: Option<(u64, NodeId)>, expansion: &MeshExpansion) -> Result<Node> {
+    let mut expanded = mesh_group(d, n, expansion)?;
     // The group's baked pieces no longer have a live grid or the source mesh's styled appearance.
     {
         let mut e = expanded.extras_mut();
         e.mesh_grid = None;
-        e.expanded_mesh_session = expansion.map(|(session, model)| (session, model, n.id));
+        e.expanded_mesh_session = session.map(|(session, model)| (session, model, n.id));
         e.graphic_style = None;
     }
     Ok(expanded)
@@ -2271,6 +2307,154 @@ mod tests {
         let outline = vectorcraft_doc::text::wrap_outline(d.node(group).unwrap_or_else(|| panic!("the group")));
         let anchors = |pieces: Vec<live::MeshPiece>| pieces.iter().map(|p| p.pts.len()).sum::<usize>();
         assert_eq!(outline.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>(), anchors(m.pieces(8)));
+    }
+
+    /// A mesh with a 3D effect, or in a group with one, expands into pieces that meet, as the live mesh
+    /// builds its solids from; one with another effect keeps the overlap.
+    #[test]
+    fn a_mesh_with_a_3d_effect_expands_without_overlap() {
+        for (effect, on_group, meets) in
+            [("threeD.extrude", false, true), ("threeD.revolve", false, true), ("threeD.rotate", true, true), ("stylize.feather", false, false)]
+        {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let a = mesh(&mut s, 10.0);
+            if on_group {
+                run(&mut s, "object.group", json!({}));
+            }
+            run(&mut s, "effect.apply", json!({"effect": effect, "item": null}));
+            run(&mut s, "select.set", json!({"ids": [a.0]}));
+            let NodeKind::Mesh(m) = s.doc().unwrap().doc.node(a).unwrap().kind.clone() else { panic!("a mesh") };
+            let (meeting, overlapping) = (m.pieces(8), m.overlapping_pieces(8));
+            assert_ne!(meeting, overlapping);
+            run(&mut s, "object.mesh.expand", json!({}));
+            let group = s.doc().unwrap().doc.node(a).unwrap().clone();
+            let made: Vec<PathData> = group.children().unwrap().iter().filter_map(|c| c.path_data().cloned()).collect();
+            let pieces = if meets { meeting } else { overlapping };
+            let expected: Vec<PathData> = live::mesh_piece_nodes(&m, pieces).iter().filter_map(|c| c.path_data().cloned()).collect();
+            assert!(!expected.is_empty(), "{effect}");
+            assert_eq!(made, expected, "{effect}, on the group: {on_group}");
+        }
+    }
+
+    /// A mesh of more pieces than a 3D effect takes draws flat with one, so it expands with the overlap.
+    #[test]
+    fn a_mesh_too_large_for_its_3d_effect_expands_with_the_overlap() {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+        let m = GradientMesh::for_path_with(&square, 9, 9, &|p| (Color::rgb((p.x / 90.0) as f32, 0.5, 0.5), 1.0)).unwrap();
+        assert!(m.pieces(8).len() > MAX_THREE_D_MEMBERS);
+        let effect = vectorcraft_render::effects::new_effect("threeD.extrude", &json!({})).unwrap();
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let n = d.node_mut(a).unwrap();
+        n.kind = NodeKind::Mesh(m.clone());
+        n.appearance.effects.push(effect);
+        let budget = mesh_budget(&d);
+        assert_eq!(expand_meshes(&mut d, &[a], budget).unwrap(), 1);
+        let outlines = |pieces: Vec<&Node>| pieces.iter().filter_map(|c| c.path_data().cloned()).collect::<Vec<PathData>>();
+        let made = outlines(d.node(a).unwrap().children().unwrap().iter().map(|c| &**c).collect());
+        let nodes = live::mesh_piece_nodes(&m, m.overlapping_pieces(8));
+        assert!(!made.is_empty());
+        assert!(made == outlines(nodes.iter().collect()), "the overlapping pieces");
+    }
+
+    /// The other members of a group with a 3D effect count too: a mesh that the effect would take alone
+    /// expands with the overlap when the group has one object too many for its solids.
+    #[test]
+    fn a_mesh_in_a_group_too_large_for_its_3d_effect_expands_with_the_overlap() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "item": null}));
+        let base = (*s.doc().unwrap().doc).clone();
+        let NodeKind::Mesh(m) = base.node(a).unwrap().kind.clone() else { panic!("a mesh") };
+        let (meeting, overlapping) = (m.pieces(8), m.overlapping_pieces(8));
+        assert_ne!(meeting, overlapping);
+        let room = MAX_THREE_D_MEMBERS - meeting.len();
+        for (others, pieces) in [(room, meeting), (room + 1, overlapping)] {
+            let mut d = base.clone();
+            for _ in 0..others {
+                let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+                let filled = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let other = Node::path(d.alloc_id(), path, filled);
+                d.node_mut(group).unwrap().children_mut().unwrap().push(std::sync::Arc::new(other));
+            }
+            let budget = mesh_budget(&d);
+            assert_eq!(expand_meshes(&mut d, &[a], budget).unwrap(), 1);
+            let made: Vec<PathData> = d.node(a).unwrap().children().unwrap().iter().filter_map(|c| c.path_data().cloned()).collect();
+            let expected: Vec<PathData> = live::mesh_piece_nodes(&m, pieces).iter().filter_map(|c| c.path_data().cloned()).collect();
+            assert!(!expected.is_empty());
+            assert!(made == expected, "beside {others} other objects");
+        }
+    }
+
+    /// A shape with too many points for a solid leaves its group flat, though the effect takes every
+    /// object in it: a mesh beside one expands with the overlap, and beside a smaller one without.
+    #[test]
+    fn a_mesh_beside_a_shape_past_the_limits_of_a_solid_expands_with_the_overlap() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        let base = (*s.doc().unwrap().doc).clone();
+        let NodeKind::Mesh(m) = base.node(a).unwrap().kind.clone() else { panic!("a mesh") };
+        let outlines = |pieces: Vec<live::MeshPiece>| -> Vec<PathData> {
+            live::mesh_piece_nodes(&m, pieces).iter().filter_map(|c| c.path_data().cloned()).collect()
+        };
+        let (meeting, overlapping) = (outlines(m.pieces(8)), outlines(m.overlapping_pieces(8)));
+        assert!(!meeting.is_empty() && meeting != overlapping);
+        for (effect, corners, meets) in [
+            ("threeD.extrude", 64, true),
+            ("threeD.extrude", 70_000, false),
+            ("threeD.inflate", 70_000, false),
+            ("threeD.rotate", 70_000, false),
+            ("threeD.revolve", 70_000, false),
+        ] {
+            let mut d = base.clone();
+            let corner = |k: usize| {
+                let (s, c) = (k as f64 * std::f64::consts::TAU / corners as f64).sin_cos();
+                Point::new(20_000.0 + 10_000.0 * c, 20_000.0 + 10_000.0 * s)
+            };
+            let polygon = PathData::single(craft_geom::SubPath::polyline(&(0..corners).map(corner).collect::<Vec<_>>(), true));
+            let filled = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let other = Node::path(d.alloc_id(), polygon, filled);
+            let g = d.node_mut(group).unwrap();
+            g.children_mut().unwrap().push(std::sync::Arc::new(other));
+            g.appearance.effects.push(vectorcraft_render::effects::new_effect(effect, &json!({})).unwrap());
+            assert!(takes_three_d_art(Some(&d), d.node(group).unwrap()), "{effect}, {corners} corners");
+            assert_eq!(draws_solids(&d, d.node(group).unwrap()), meets, "{effect}, {corners} corners");
+            let budget = mesh_budget(&d);
+            assert_eq!(expand_meshes(&mut d, &[a], budget).unwrap(), 1);
+            let made: Vec<PathData> = d.node(a).unwrap().children().unwrap().iter().filter_map(|c| c.path_data().cloned()).collect();
+            assert!(made == if meets { meeting.clone() } else { overlapping.clone() }, "{effect}, {corners} corners");
+        }
+    }
+
+    /// Revolve sweeps every edge of the pieces into many faces, so a mesh with few enough pieces for
+    /// the effect can still have too many edges for its surface: it draws flat and expands with the overlap.
+    #[test]
+    fn a_mesh_with_too_many_edges_for_its_revolve_expands_with_the_overlap() {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+        let m = GradientMesh::for_path_with(&square, 5, 5, &|p| (Color::rgb((p.x / 90.0) as f32, 0.5, 0.5), 1.0)).unwrap();
+        assert!(m.pieces_within(8, MAX_THREE_D_MEMBERS).is_some());
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let n = d.node_mut(a).unwrap();
+        n.kind = NodeKind::Mesh(m.clone());
+        n.appearance.effects.push(vectorcraft_render::effects::new_effect("threeD.revolve", &json!({})).unwrap());
+        assert!(takes_three_d_art(Some(&d), d.node(a).unwrap()));
+        let budget = mesh_budget(&d);
+        assert_eq!(expand_meshes(&mut d, &[a], budget).unwrap(), 1);
+        let made: Vec<PathData> = d.node(a).unwrap().children().unwrap().iter().filter_map(|c| c.path_data().cloned()).collect();
+        let nodes = live::mesh_piece_nodes(&m, m.overlapping_pieces(8));
+        let expected: Vec<PathData> = nodes.iter().filter_map(|c| c.path_data().cloned()).collect();
+        assert!(!expected.is_empty());
+        assert!(made == expected, "the overlapping pieces");
     }
 
     #[test]
