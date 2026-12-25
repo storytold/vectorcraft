@@ -1995,24 +1995,35 @@ impl TextDoc {
     /// Whether there is room for a story of type `t` named by one text object ([`Self::room`]), without
     /// taking it.
     pub(in crate::ai_editing) fn has_room(&self, t: &TextObject) -> bool {
-        self.bytes_with(t, 1).is_some()
+        self.bytes_with(t, &[t]).is_some()
     }
 
-    /// Room for a story of type `t` named by `frames` text objects ([`Self::bytes_with`]): taken when
-    /// there is.
-    fn room(&mut self, t: &TextObject, frames: usize) -> bool {
+    /// Room for a story of type `t` named by the text objects `frames` ([`Self::bytes_with`]): taken
+    /// when there is.
+    fn room(&mut self, t: &TextObject, frames: &[&TextObject]) -> bool {
         let total = self.bytes_with(t, frames);
         self.text_bytes = total.unwrap_or(self.text_bytes);
         total.is_some()
     }
 
-    /// The bytes of the text objects' stories with one more of type `t` named by `frames` of them, when
-    /// the reader reads that much of a story and of all of them together.
-    fn bytes_with(&self, t: &TextObject, frames: usize) -> Option<usize> {
+    /// The bytes of the text objects' stories with one more of type `t` named by the text objects
+    /// `frames`, when the reader reads that much of a story and of all of them together. The reader
+    /// counts the path segments of all the story's frames with its text, once for each text object, and
+    /// in opacity masks and symbols the elements of the text object's path, which are counted
+    /// wherever it is.
+    fn bytes_with(&self, t: &TextObject, frames: &[&TextObject]) -> Option<usize> {
         // The story as written: `\x03` (one byte) for a forced line break, and its last `\r`.
         let len: usize = t.runs.iter().flat_map(|r| r.text.chars()).map(|c| if c == '\u{2028}' { 1 } else { c.len_utf8() }).sum::<usize>() + 1;
-        let total = self.text_bytes.saturating_add(len.saturating_mul(frames));
-        let fits = len <= crate::import::MAX_STORY && frames <= crate::import::MAX_FRAMES && total <= crate::import::MAX_TEXT;
+        let (mut path_segments, mut elements) = (0usize, 0usize);
+        for path in frames.iter().filter_map(|t| shape(t)) {
+            path_segments = path_segments.saturating_add(segments(&path).map_or(0, |s| s.len()));
+            // Each subpath starts with a move and may end with a close.
+            let of_path = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).map(|sp| sp.segment_count() + 2);
+            elements = of_path.fold(elements, usize::saturating_add);
+        }
+        let stories = len.saturating_add(path_segments).saturating_mul(frames.len());
+        let total = self.text_bytes.saturating_add(stories).saturating_add(elements);
+        let fits = len <= crate::import::MAX_STORY && frames.len() <= crate::import::MAX_FRAMES && total <= crate::import::MAX_TEXT;
         fits.then_some(total)
     }
 
@@ -2027,6 +2038,23 @@ impl TextDoc {
             whole.to_mut().runs = t.runs.iter().map(|r| placed_run(r.clone(), t.xf)).collect();
         }
         self.place(&whole, &[t], canvas, story_scale(t))
+    }
+
+    /// [`Self::add`] for the type of an opacity mask, where a lost attribute would change what the mask
+    /// shows: with every attribute of `t`, which it keeps when the other stories lose theirs
+    /// ([`Self::keep_options`]). `None`, with nothing added, when the text document can't hold them all.
+    pub(in crate::ai_editing) fn add_whole(&mut self, t: &TextObject, canvas: Affine) -> Option<usize> {
+        if self.loses(t) {
+            return None;
+        }
+        let before = self.written();
+        let story = self.add(t, canvas)?;
+        if self.take_lost() {
+            self.take_back(before);
+            return None;
+        }
+        self.keep_options(story, before);
+        Some(story)
     }
 
     /// The story of `whole`, whose lengths are at `scale`, with the frames of `texts` it flows
@@ -2055,7 +2083,7 @@ impl TextDoc {
     /// the other stories lose attributes for it ([`Self::fits`])?
     fn place_as(&mut self, whole: &TextObject, texts: &[&TextObject], canvas: Affine, scale: f64, drop: bool) -> Option<usize> {
         let mark = self.mark();
-        if !self.room(whole, texts.len()) {
+        if !self.room(whole, texts) {
             return None;
         }
         let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
@@ -2432,6 +2460,25 @@ mod tests {
         assert!(doc.patterns_held(&[&t]));
     }
 
+    /// The path segments of area type's frame count towards the text limit with its text, and so do the
+    /// elements of its text object's path; point type counts its text alone.
+    #[test]
+    fn the_frame_of_area_type_counts_towards_the_text_limit() {
+        let point = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+        let mut area = point.clone();
+        let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+        (area.kind, area.xf) = (TextKind::Area { frame }, Affine::IDENTITY);
+        // "Hi" and its last `\r`; the frame's four segments, and its text object's path: a move, four
+        // segments and a close.
+        for (what, t, size) in [("point type", &point, 3), ("area type", &area, 3 + 4 + 6)] {
+            for (left, held) in [(size - 1, false), (size, true)] {
+                let mut doc = TextDoc { text_bytes: crate::import::MAX_TEXT - left, ..TextDoc::default() };
+                assert_eq!(doc.add(t, Affine::IDENTITY).is_some(), held, "{what}, room for {left}");
+                assert_eq!(doc.stories.len(), usize::from(held), "{what}, room for {left}");
+            }
+        }
+    }
+
     /// A style's font resolved through [`ResolvedFonts`], the first time and again, is the font
     /// record and the check [`font_name`] and [`font_kept`] give for it: static and variable fonts,
     /// a version of their own, Variable Font settings within and outside the axis's range, not a
@@ -2789,6 +2836,17 @@ mod tests {
         assert_eq!((w.add(&first, Affine::IDENTITY), w.add(&plain, Affine::IDENTITY)), (Some(0), Some(1)));
         assert_eq!((w.options_dropped(), w.tab_stops), (true, 0));
         assert!(!story_text(&w, 0).contains(" /30 "), "{}", story_text(&w, 0));
+
+        // The type of an opacity mask is added with its options, which it keeps, or not at all.
+        let mut w = write(least, 0, &[]).0;
+        assert_eq!((w.add_whole(&first, Affine::IDENTITY), w.add(&first, Affine::IDENTITY)), (Some(0), Some(1)));
+        assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(2), true, 1));
+        assert_eq!(story_text(&w, 0), whole);
+        let mut w = write(values(&[&first]) - 1, 0, &[]).0;
+        let empty = (w.doc_bytes, w.doc_values, w.tab_stops);
+        assert_eq!((w.add_whole(&first, Affine::IDENTITY), w.take_lost(), w.stories.len()), (None, false, 0));
+        assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), empty);
+        assert_eq!((w.add(&first, Affine::IDENTITY), w.take_lost()), (Some(0), true), "it fits without them");
     }
 
     /// Type is taken back past a thread that can't be written as a story, so the story before it has

@@ -488,13 +488,7 @@ impl PatternDef {
 
     /// The instances covering `region`, once `reserve` takes the number of their objects. `None` when
     /// it refuses, and when the region takes too many tiles.
-    fn place_tiles(
-        &self,
-        paint_xf: Affine,
-        region: Rect,
-        scaling: Scaling,
-        reserve: impl FnOnce(&dyn Fn() -> usize) -> bool,
-    ) -> Option<Vec<Node>> {
+    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, reserve: impl FnOnce(&dyn Fn() -> usize) -> bool) -> Option<Vec<Node>> {
         let region = paint_xf.inverse().transform_rect_bbox(region);
         self.covering_ranges(region)?;
         let offsets = self.offsets_covering(region);
