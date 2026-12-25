@@ -1889,12 +1889,12 @@ fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
 #[test]
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
-    for source in ["app.activeDocument.pageItems[0].polarity;", "app.activeDocument.pageItems[0].polarity = PolarityValues.POSITIVE;"] {
-        assert!(failure(&mut s, source).contains("PathItem.polarity is not available yet"), "{source}");
+    for source in ["app.activeDocument.pageItems[0].resolution;", "app.activeDocument.pageItems[0].resolution = 72;"] {
+        assert!(failure(&mut s, source).contains("PathItem.resolution is not available yet"), "{source}");
     }
     assert!(failure(&mut s, "app.activeDocument.patterns = 1;").contains("Document.patterns is not available yet"));
     // A deleted item or an earlier run's document is stale first.
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.polarity;");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.resolution;");
     assert!(e.contains("Stale page item"), "{e}");
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.sliced;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -5876,7 +5876,7 @@ fn every_page_item_has_its_layer_and_members_check_this() {
 /// `later`, which a path, a group and type do not have available yet, are read only when
 /// `hasOwnProperty` reports them, so they are never read.
 const NAME_PICKED: &str = "\
-    var picked = app.selection, k = picked.length, named = 0, later = ['polarity', 'symbolItems', 'textPath'];\
+    var picked = app.selection, k = picked.length, named = 0, later = ['resolution','symbolItems', 'textPath'];\
     if (!k) alert('Select something first.');\
     while (k--) {\
         var obj = picked[k];\
@@ -5961,9 +5961,9 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('polarity'), p.propertyIsEnumerable('polarity'), d.hasOwnProperty('patterns'),\
+         vc.log([p.hasOwnProperty('resolution'), p.propertyIsEnumerable('resolution'), d.hasOwnProperty('patterns'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
-         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('polarity')]);",
+         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('resolution')]);",
     );
     assert_eq!(out[0], json!([true, true, true, true, true, true, true]));
     // Members that are not available yet, unknown names and inherited ones are not the object's own.
