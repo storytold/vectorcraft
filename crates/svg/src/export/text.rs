@@ -231,7 +231,7 @@ impl Writer<'_> {
         let to_user = self.xf * t.xf;
         let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
             if self.opts.embed_fonts {
-                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay)
+                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay) && own_paint::settings_suit_other_fonts(t, &lay)
             } else {
                 own_paint::named_fonts_draw(t, &lay)
             }
@@ -905,10 +905,9 @@ impl Writer<'_> {
                 }
             };
             let (family, weight, italic, stretch) = names.description();
-            let at = self
-                .fonts
-                .iter()
-                .position(|u| u.face.id() == f.id() && (u.weight, u.italic, u.stretch) == (weight, italic, stretch) && u.family == family);
+            let at = self.fonts.iter().position(|u| {
+                u.face.id() == f.id() && (u.weight, u.italic, u.stretch) == (weight, italic, stretch) && css::same_family(&u.family, family)
+            });
             let at = at.unwrap_or_else(|| {
                 self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: f.clone(), chars: BTreeSet::new() });
                 self.fonts.len() - 1
@@ -940,8 +939,8 @@ impl Writer<'_> {
     pub(super) fn font_faces(&mut self) -> Vec<String> {
         let uses = std::mem::take(&mut self.fonts);
         let mut rules = Vec::new();
-        fn described(u: &FontUse) -> (&str, u16, bool, Option<u64>) {
-            (&u.family, u.weight, u.italic, u.stretch)
+        fn described_alike(a: &FontUse, b: &FontUse) -> bool {
+            (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && css::same_family(&a.family, &b.family)
         }
         let mut clashing: Vec<&String> = vec![];
         for (i, u) in uses.iter().enumerate() {
@@ -949,8 +948,8 @@ impl Writer<'_> {
                 .get(..i)
                 .unwrap_or_default()
                 .iter()
-                .any(|o| described(o) == described(u) && o.face.id() != u.face.id() && !o.chars.is_disjoint(&u.chars));
-            if clash && !clashing.contains(&&u.family) {
+                .any(|o| described_alike(o, u) && o.face.id() != u.face.id() && !o.chars.is_disjoint(&u.chars));
+            if clash && !clashing.iter().any(|f| css::same_family(f, &u.family)) {
                 clashing.push(&u.family);
             }
         }
@@ -975,7 +974,7 @@ impl Writer<'_> {
                 }
                 self.note_setting(&format!("the font {name} is embedded whole: its licence doesn't allow subsetting"));
             }
-            let shared = uses.iter().filter(|o| described(o) == described(u)).count() > 1;
+            let shared = uses.iter().filter(|o| described_alike(o, u)).count() > 1;
             let range = if shared { format!(";unicode-range:{}", unicode_range(&u.chars)) } else { String::new() };
             let stretch = u.stretch.map(|w| format!(";font-stretch:{}%", fmt_num(f64::from_bits(w), 3))).unwrap_or_default();
             let (mime, format) = if font.cff { ("font/otf", "opentype") } else { ("font/ttf", "truetype") };

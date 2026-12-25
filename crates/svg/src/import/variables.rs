@@ -28,7 +28,7 @@ use craft_svg::tree::usvg::roxmltree;
 use super::colors::{Given, Unread};
 use super::css::{self, Styles, XNode, parse_decls, split_decls, strip_comments};
 use super::prepass::without_sheets;
-use super::{Edits, SVG_NS, budget};
+use super::{Edits, SVG_NS, budget, text};
 
 /// The most bytes a value may have once its `var()`s are replaced: properties that each hold the
 /// one before twice double in size. Past it a value can't be used, as in browsers, which have
@@ -174,6 +174,12 @@ fn tokens(value: &str) -> Vec<Token<'_>> {
 pub(super) fn is_valid(value: &str) -> bool {
     let names_one = |t: &Token| !matches!(t, Token::Var(name, _) if !name.starts_with("--") || name.contains(char::is_whitespace));
     !has_var(value) || value.len() <= MAX_VALUE && tokens(value).iter().all(names_one)
+}
+
+/// Does the `value` of a declaration that is valid ([`is_valid`]) have a `var(`? None longer than
+/// [`MAX_VALUE`] does, and those aren't searched.
+pub(super) fn may_have_var(value: &str) -> bool {
+    value.len() <= MAX_VALUE && has_var(value)
 }
 
 /// Does `css` have a `var(`, in any case?
@@ -585,6 +591,8 @@ impl<'a, 'i> Walk<'a, 'i> {
                 _ if font.is_some() => {
                     css::font_longhands(v.trim()).into_iter().find(|(k, _)| *k == name).map_or_else(|| unset.to_string(), |(_, v)| v)
                 }
+                // It counts as not set, and nothing it overrode is used instead.
+                _ if !text::is_value(name, v.trim()) => unset.to_string(),
                 _ => self.colors.read(name, v.trim(), counts).unwrap_or_else(|| unset.to_string()),
             },
             Err(name) => {

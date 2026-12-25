@@ -34,6 +34,9 @@ fn font_feature_settings_are_read_as_css_reads_them() {
         ("'case'", Some("case=1")),
         ("'case' ON, 'ss01' off", Some("case=1 ss01=0")),
         ("'liga' 1, 'liga' 0", Some("liga=0")),
+        // A comma in a tag, and an escaped letter: `\69` is `i`.
+        ("'a,bc' 1, 'liga' 0", Some("a,bc=1 liga=0")),
+        (r"'l\69ga' 0, 'sa\lt' 2", Some("liga=0 salt=2")),
         ("", None),
         ("'liga' 0,", None),
         ("liga 0", None),
@@ -48,8 +51,21 @@ fn font_feature_settings_are_read_as_css_reads_them() {
         assert_eq!(read(value).as_deref(), settings, "{value}");
     }
     let long = |spaces: usize| format!("'case'{}", " ".repeat(spaces));
-    assert_eq!(read(&long(MAX_FEATURE_SETTINGS_LEN - 6)).as_deref(), Some("case=1"));
-    assert_eq!(read(&long(MAX_FEATURE_SETTINGS_LEN - 5)), None);
+    assert_eq!(read(&long(MAX_SETTINGS_LEN - 6)).as_deref(), Some("case=1"));
+    assert_eq!(read(&long(MAX_SETTINGS_LEN - 5)), None);
+}
+
+/// `font-variation-settings` values are read by the same rules, each with a number after its tag.
+#[test]
+fn font_variation_settings_are_read_as_css_reads_them() {
+    let read = |v: &str| variation_settings(v).map(|s| s.into_iter().collect::<Vec<_>>());
+    let set = |axes: &[(&str, f64)]| Some(axes.iter().map(|(tag, value)| (tag.to_string(), *value)).collect::<Vec<_>>());
+    assert_eq!(read("normal"), set(&[]));
+    assert_eq!(read(r"'A,B ' 1, 'w\67ht' 650.5"), set(&[("A,B ", 1.0), ("wght", 650.5)]));
+    for value in ["'wght'", "'wght' heavy", "'wght' inf", "'wght' 1,", "'weight' 1"] {
+        assert_eq!(read(value), None, "{value}");
+    }
+    assert_eq!(read(&format!("'wght' 1{}", " ".repeat(MAX_SETTINGS_LEN))), None);
 }
 
 /// The face a font name gives is looked up once for each weight, however many elements ask for it,

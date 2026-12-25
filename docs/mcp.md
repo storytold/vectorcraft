@@ -2754,16 +2754,18 @@ warning. Import reads these names back to the face's family and style. When the 
 are the ones written and the family is still one of the list's first four names, unless the first name is another
 installed family's. Export writes the attribute next to the family alone too, when the face has no name to list and
 import would read another installed style of the family from the weight and slant.
-With `embedFonts: true`, two fonts whose family name, weight, slant and width are the same each get a rule: the
+With `embedFonts: true`, two fonts whose family name (in any case), weight, slant and width are the same each get a rule: the
 second one's goes by a family name made of its family and style (and a number when that name is taken), which its
 type lists before the other names.
 Live type says what a viewer would otherwise draw differently from the canvas, when it differs: `font-feature-settings`
 has the capital forms of All Caps (`"case" 1`), and the font's standard ligatures and contextual alternates
 (`liga`, `clig`, `calt`), on or off, where letter spacing would change them; `font-optical-sizing: none` or an `opsz`
 setting in `font-variation-settings` keeps the optical size that the canvas draws; `text-decoration-skip-ink: none`
-keeps underlines unbroken; and `dy` moves characters that Character Alignment takes off the baseline. Import reads
+keeps underlines unbroken; and `dy` moves characters that Character Alignment takes off the baseline. SVG Tiny 1.2 has no
+attributes for the first three, so `profile: "tiny12"` leaves them out, with a warning. Import reads
 `font-feature-settings` back as OpenType features, Proportional Metrics and East Asian glyph forms, and as All Caps for
-characters that are all capitals.
+characters that are all capitals. It ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
+valid CSS or is longer than 4,096 bytes, and an earlier valid one applies.
 `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge

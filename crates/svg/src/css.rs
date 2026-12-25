@@ -114,14 +114,29 @@ pub(crate) struct FaceNames {
     /// The font that draws the type, by its id; `None` without one.
     face: Option<u32>,
     /// Which of [`OWN_FEATURES`] that font has.
-    features: Vec<[u8; 4]>,
+    features: Vec<&'static str>,
     /// The optical size that font draws at and the one it draws at by default, when it has an
     /// optical size axis that the type doesn't set.
     optical_size: Option<(f32, f32)>,
 }
 
 /// The features that a reader turns on or off by its own rules, or the layout by the type's settings.
-const OWN_FEATURES: [[u8; 4]; 4] = [*b"liga", *b"clig", *b"calt", *b"case"];
+const OWN_FEATURES: [&str; 4] = ["liga", "clig", "calt", "case"];
+
+/// Whether font `face` has feature `tag`, as substitutions or as positions.
+fn has_feature(face: &vectorcraft_text::FontFace, tag: &str) -> bool {
+    <[u8; 4]>::try_from(tag.as_bytes()).is_ok_and(|tag| face.has_substitution_feature(tag) || face.has_positioning_feature(tag))
+}
+
+/// Whether a reader takes `a` and `b` for one font family: their case doesn't tell them apart
+/// (<https://www.w3.org/TR/css-fonts-4/#font-family-casing>).
+pub(crate) fn same_family(a: &str, b: &str) -> bool {
+    // Letters with several lowercase forms (`σ`, `ς`) and those written as two (`ß`) have one each this way.
+    fn folded(name: &str) -> impl Iterator<Item = char> {
+        name.chars().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase)
+    }
+    folded(a).eq(folded(b))
+}
 
 impl FaceNames {
     /// The names of the face style `st` asks for.
@@ -155,9 +170,7 @@ impl FaceNames {
             }
         });
         let recorded = families.len() > 1 || face.style_unsaid;
-        let features = drawn.as_ref().map_or_else(Vec::new, |f| {
-            OWN_FEATURES.into_iter().filter(|tag| f.has_substitution_feature(*tag) || f.has_positioning_feature(*tag)).collect()
-        });
+        let features = drawn.as_ref().map_or_else(Vec::new, |f| OWN_FEATURES.into_iter().filter(|tag| has_feature(f, tag)).collect());
         let unset = !st.font_axes.get("opsz").is_some_and(|v| v.is_finite());
         let optical_size = drawn.as_ref().filter(|_| unset).and_then(|f| {
             let default = f.axes().into_iter().find(|axis| axis.tag == *b"opsz")?.default;
@@ -179,7 +192,9 @@ impl FaceNames {
 
     /// Whether `other` would name another font by the same description if its first family were `first`.
     pub(crate) fn clashes(&self, other: &Self, first: &str) -> bool {
-        self.face != other.face && self.description() == (first, other.weight, other.italic, other.stretch)
+        self.face != other.face
+            && (self.weight, self.italic, self.stretch) == (other.weight, other.italic, other.stretch)
+            && same_family(self.first(), first)
     }
 
     /// List `own`, a name for an embedded copy of the face alone, before the others.
@@ -289,6 +304,30 @@ pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> 
         // Manual kerning replaces the font's pair kerning, and a monospaced width form turns it off.
         p.push(("font-kerning", "none".into()));
     }
+    let mut listed = listed_features(st);
+    let differing = differing_features(st, &listed);
+    listed.extend(differing.into_iter().filter(|(tag, _)| face.features.contains(tag)));
+    if !listed.is_empty() {
+        let settings: Vec<String> = listed.iter().map(|(tag, value)| format!("\"{tag}\" {value}")).collect();
+        p.push(("font-feature-settings", settings.join(", ")));
+    }
+    match (st.underline, st.strikethrough) {
+        (true, true) => p.push(("text-decoration", "underline line-through".into())),
+        (true, false) => p.push(("text-decoration", "underline".into())),
+        (false, true) => p.push(("text-decoration", "line-through".into())),
+        _ => {}
+    }
+    if st.underline {
+        // The canvas draws the underline through the letters that cross it, where a reader breaks it
+        // (https://www.w3.org/TR/css-text-decor-4/#text-decoration-skip-ink-property).
+        p.push(("text-decoration-skip-ink", "none".into()));
+    }
+    p
+}
+
+/// The feature settings that character style `st` has by its OpenType features, Proportional Metrics
+/// and East Asian glyph form, the last one of a tag deciding.
+fn listed_features(st: &CharStyle) -> Vec<(&str, u32)> {
     let mut listed: Vec<(&str, u32)> = st
         .features
         .iter()
@@ -315,45 +354,38 @@ pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> 
     if let Some(tag) = st.glyph_form.feature().and_then(|t| std::str::from_utf8(t).ok()) {
         listed.push((tag, 1));
     }
-    settle_features(st, face, spacing != 0.0, &mut listed);
-    if !listed.is_empty() {
-        let settings: Vec<String> = listed.iter().map(|(tag, value)| format!("\"{tag}\" {value}")).collect();
-        p.push(("font-feature-settings", settings.join(", ")));
-    }
-    match (st.underline, st.strikethrough) {
-        (true, true) => p.push(("text-decoration", "underline line-through".into())),
-        (true, false) => p.push(("text-decoration", "underline".into())),
-        (false, true) => p.push(("text-decoration", "line-through".into())),
-        _ => {}
-    }
-    if st.underline {
-        // The canvas draws the underline through the letters that cross it, where a reader breaks it
-        // (https://www.w3.org/TR/css-text-decor-4/#text-decoration-skip-ink-property).
-        p.push(("text-decoration-skip-ink", "none".into()));
-    }
-    p
+    listed
 }
 
-/// Add to `listed`, the feature settings of type in style `st` whose face `face` names, those of the
-/// font's [`OWN_FEATURES`] that a reader would otherwise turn on or off differently from the layout.
-/// `spaced`: the type has a letter spacing.
+/// The settings of [`OWN_FEATURES`] that type in style `st` needs beside its own (`listed`), in a font
+/// that has them: those of the features a reader would otherwise turn on or off differently from the
+/// layout.
 ///
 /// The layout turns on the capital forms of All Caps (`case`), which a reader only does when asked.
 /// Standard ligatures and contextual alternates are on by default. A reader turns them off in
 /// letter-spaced type, and the layout only turns off the ligatures, past a tracking of its own
 /// ([`vectorcraft_text::ligatures_suppressed_by`]). A setting takes precedence over the reader's rule
 /// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
-fn settle_features(st: &CharStyle, face: &FaceNames, spaced: bool, listed: &mut Vec<(&str, u32)>) {
+fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static str, u32)> {
+    let spaced = st.tracking + st.kerning.unwrap_or(0.0) != 0.0;
     let (own, explicit) = vectorcraft_text::OtFeatures::for_style(st, false);
     let ligatures = own.ligatures && (explicit || !vectorcraft_text::ligatures_suppressed_by(st.tracking));
-    for (tag, drawn, default) in
-        [("liga", ligatures, !spaced), ("clig", ligatures, !spaced), ("calt", own.contextual, !spaced), ("case", st.all_caps, false)]
-    {
+    let drawn = [ligatures, ligatures, own.contextual, st.all_caps];
+    let default = [!spaced, !spaced, !spaced, false];
+    let features = OWN_FEATURES.into_iter().zip(drawn).zip(default);
+    let differing = features.filter_map(|((tag, drawn), default)| {
         let read = listed.iter().rev().find(|(t, _)| *t == tag).map_or(default, |(_, value)| *value != 0);
-        if read != drawn && face.features.iter().any(|t| t.as_slice() == tag.as_bytes()) {
-            listed.push((tag, u32::from(drawn)));
-        }
-    }
+        (read != drawn).then_some((tag, u32::from(drawn)))
+    });
+    differing.collect()
+}
+
+/// Whether the feature settings written for type in style `st`, whose own font is `own`, are also those
+/// that font `other` needs for the characters it draws of the type: `other` has no feature that needs a
+/// setting and that `own` lacks.
+pub(crate) fn settings_suit(st: &CharStyle, own: Option<&vectorcraft_text::FontFace>, other: &vectorcraft_text::FontFace) -> bool {
+    let needed = differing_features(st, &listed_features(st));
+    needed.into_iter().all(|(tag, _)| own.is_some_and(|own| has_feature(own, tag)) || !has_feature(other, tag))
 }
 
 /// The decimals, at least `least` and at most 12, for numbers that place a period of length
@@ -1014,6 +1046,15 @@ mod tests {
         let st = CharStyle { font_family: name.into(), ..CharStyle::default() };
         let p = font_props(&st, &FaceNames::of(&st), &|v| format!("{v}px"));
         p.into_iter().find(|(k, _)| *k == "font-family").unwrap().1
+    }
+
+    /// Case alone doesn't tell family names apart, in letters with more than one lowercase form too.
+    #[test]
+    fn family_names_match_in_any_case() {
+        for (a, b) in [("Uppertest Sans", "UPPERTEST sans"), ("ΟΔΟΣ", "οδος"), ("Straße", "STRASSE"), ("STRAẞE", "straße")] {
+            assert!(same_family(a, b), "{a}, {b}");
+        }
+        assert!(!same_family("Uppertest Sans", "Uppertest Sans 2") && !same_family("Cafe", "Café"));
     }
 
     /// An embedded copy's own name goes before the names an installed copy of the face is found by.

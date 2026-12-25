@@ -1524,6 +1524,32 @@ fn font_feature_settings_become_opentype_settings() {
     assert_eq!(settings('F'), ("-calt -liga".to_string(), false, GlyphForm::FullWidth, true));
 }
 
+/// A declaration of font settings that CSS ignores leaves the ones it follows, on the element, in a rule
+/// or in an attribute. One that a variable makes invalid counts as not set: the inherited settings
+/// apply, and not those it follows.
+#[test]
+fn ignored_font_settings_leave_the_ones_they_follow() {
+    // Longer than the values that are read.
+    let long = format!("{}1", " ".repeat(5000));
+    let d = open(&format!(
+        r#"<style>.r {{ font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300 }} .s {{ font-feature-settings: 'dlig' maybe; font-variation-settings: 'wght' }}</style>
+        <text y="20" style="--bad: nope; font-feature-settings: 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'liga' nope; font-variation-settings: 'wght' 300; font-variation-settings: 'wght' heavy">b</tspan><tspan class="r s">c</tspan><tspan class="r" style="font-feature-settings: {long}; font-variation-settings: 'wdth' 80{long}">d</tspan><tspan class="r" style="font-feature-settings: var(--bad); font-variation-settings: var(--bad)">e</tspan><tspan class="r" style="font-feature-settings: unset; font-variation-settings: inherit">f</tspan><tspan font-feature-settings="{long}" font-variation-settings="{long}">g</tspan></text>"#
+    ));
+    let t = only_text(&d);
+    for (c, features, weight) in [
+        ('a', "-liga", 650.0),
+        ('b', "dlig", 300.0),
+        ('c', "dlig", 300.0),
+        ('d', "dlig", 300.0),
+        ('e', "-liga", 650.0),
+        ('f', "-liga", 650.0),
+        ('g', "-liga", 650.0),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_axes.get("wght")), (features, Some(&weight)), "{c}");
+    }
+}
+
 /// The `font` shorthand sets the font features and variation settings back to none, with a variable
 /// in it too, and settings after it are kept.
 #[test]

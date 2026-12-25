@@ -413,6 +413,37 @@ fn an_own_fill_stays_on_outlines_without_its_font() {
     }
 }
 
+/// The own fill of unpainted All Caps type stays on the glyph outlines when another font, embedded
+/// whole, draws a character of it with capital forms that the run's own font lacks: the file asks for
+/// the own font's features only.
+#[test]
+fn an_own_fill_stays_on_outlines_with_another_fonts_capital_forms() {
+    use vectorcraft_text::test_fonts::{PRIVATE_USE_CHAR, limited_font, private_use_font};
+    let db = vectorcraft_text::FontDb::global();
+    let mut whole = private_use_font().unwrap();
+    let f = skrifa::FontRef::new(&whole).unwrap();
+    let os2 = f.table_directory.table_records().iter().find(|r| r.tag().to_be_bytes() == *b"OS/2").unwrap().offset() as usize;
+    // It may be embedded, and not as a subset.
+    whole[os2 + 8..os2 + 10].copy_from_slice(&0x0100_u16.to_be_bytes());
+    db.add_font(whole);
+    db.add_font(limited_font("Casehaving Sans", "CasehavingSans-Regular", "H").unwrap());
+    let mut without = limited_font("Caselacking Sans", "CaselackingSans-Regular", "H").unwrap();
+    while let Some(at) = without.windows(4).position(|w| w == b"case") {
+        without[at..at + 4].copy_from_slice(b"zzzz");
+    }
+    db.add_font(without);
+    for (family, all_caps, live) in [("Caselacking Sans", true, false), ("Caselacking Sans", false, true), ("Casehaving Sans", true, true)] {
+        let st = CharStyle { fill: Paint::None, all_caps, ..style(family, "Regular") };
+        let mut n = text(Point::new(20.0, 60.0), &[(&format!("H{PRIVATE_USE_CHAR}"), st)]);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, n);
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{family}, {all_caps}: {}", o.svg);
+        assert_eq!(o.svg.contains("<path"), !live, "{family}, {all_caps}: {:?}", o.warnings);
+    }
+}
+
 /// The family of the fonts only a document carries: no machine has it.
 const CARRIED: &str = "Zyxwvu Carried Blocks";
 

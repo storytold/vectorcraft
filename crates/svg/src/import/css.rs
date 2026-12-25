@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::variables;
+use super::{text, variables};
 
 pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
 
@@ -552,7 +552,8 @@ impl Styles {
         !self.rules.is_empty()
     }
 
-    /// Properties set on `n` by rules and its `style` attribute, after the cascade.
+    /// Properties set on `n` by rules and its `style` attribute, after the cascade. A value that CSS
+    /// ignores ([`text::is_value`]) overrides none.
     pub(super) fn declared(&self, n: XNode) -> Rc<HashMap<String, String>> {
         if let Some(m) = self.cache.borrow().get(&n.id()) {
             return m.clone();
@@ -562,6 +563,10 @@ impl Styles {
         let mut best: HashMap<String, (Key, String)> = HashMap::new();
         let mut put = |name: &str, value: &str, key: Key| {
             if !self.unsplit_fonts && value.starts_with(UNSPLIT_FONT) {
+                return;
+            }
+            // Whether one with a `var()` is a value is known once the variable is.
+            if !text::is_value(name, value) && !variables::may_have_var(value) {
                 return;
             }
             if best.get(name).is_none_or(|(k, _)| key >= *k) {
@@ -641,6 +646,15 @@ impl Styles {
     /// A property specified on this element (rules and `style` beat the presentation attribute).
     pub(super) fn own(&self, n: XNode, name: &str) -> Option<String> {
         self.declared(n).get(name).cloned().or_else(|| n.attribute(name).map(|v| v.trim().to_string()))
+    }
+
+    /// What `read` makes of a property specified on this element ([`Self::own`]). The value is not
+    /// copied, as a long one that `read` turns down would be for each element that inherits it.
+    pub(super) fn own_as<T>(&self, n: XNode, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+        match self.declared(n).get(name) {
+            Some(v) => read(v),
+            None => read(n.attribute(name)?),
+        }
     }
 
     /// An inherited property: the nearest specified value other than `inherit`.

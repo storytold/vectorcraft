@@ -505,6 +505,24 @@ fn an_embedded_font_is_not_named_as_an_installed_family() {
     assert_eq!(read_back(&svg), [("Fourtest".to_string(), "Cut".to_string())]);
 }
 
+/// Embedded fonts whose family is written in another case are told apart too: a reader takes both
+/// spellings for one family. One font in both spellings has one rule.
+#[test]
+fn embedded_fonts_named_alike_but_for_case_are_told_apart() {
+    const FAMILY: &str = "Uppertest Sans";
+    for style in ["Inline", "Block"] {
+        FontDb::global().add_font(named_copy(false, (FAMILY, style, "Version 1.000", "UppertestSans")).unwrap());
+    }
+    let cases: [(&str, &[&str]); 2] = [("Block", &["\"Uppertest Sans\"", "\"uppertest sans Block\""]), ("Inline", &["\"Uppertest Sans\""])];
+    for (second, families) in cases {
+        let (mut d, ids) = doc(FAMILY, &["Inline", second]);
+        let NodeKind::Text(t) = &mut d.node_mut(ids[1]).unwrap().kind else { panic!("type") };
+        t.runs[0].style.font_family = FAMILY.to_lowercase();
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert_eq!(embedded_families(&o.svg), families, "{second}: {}", o.svg);
+    }
+}
+
 /// A name of the face that another family has is left out: it would lead to that family. Its
 /// PostScript name, which reads the same without the spaces and hyphens, leads back to the face.
 #[test]

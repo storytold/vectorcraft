@@ -3,10 +3,11 @@
 //! stroke of the object's own.
 
 use super::{Affine, AppearanceItem, BlendMode, CharStyle, FontDb, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale};
-use crate::css::FaceNames;
+use crate::css::{FaceNames, settings_suit};
 use crate::export::nodes::is_similarity;
 use vectorcraft_doc::{ParaStyle, StrokeLayer, TextRun};
 use vectorcraft_effects::{glyphs_overlap, stroke};
+use vectorcraft_text::embed::Embedding;
 use vectorcraft_text::{FontMatch, TextLayout};
 
 /// Type painted by its object's own fill and stroke, ready to be written as text.
@@ -174,6 +175,31 @@ pub(super) fn named_fonts_draw(t: &TextObject, lay: &TextLayout) -> bool {
         .collect();
     let mut drawn = lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty() || (g.gid != 0 && g.advance.abs() > PLACE_TOLERANCE));
     drawn.all(|g| faces.get(g.run).copied().flatten() == Some(g.font_id))
+}
+
+/// Whether the feature settings written for `t`, which are those of each run's own font, are also the
+/// ones that every other font drawing characters of the run in `lay` needs, where the file holds that
+/// font whole. A subset has no features.
+pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> bool {
+    let db = FontDb::global();
+    let carried = super::carried_faces(db, t);
+    // The run and font of the glyph before.
+    let mut last = None;
+    lay.glyphs.iter().all(|g| {
+        let at = Some((g.run, g.font_id));
+        if std::mem::replace(&mut last, at) == at {
+            return true;
+        }
+        let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { return true };
+        let kept = carried.iter().find(|(family, style, _)| *family == st.font_family && *style == st.font_style).map(|(.., face)| face.clone());
+        let own = kept.or_else(|| db.style_face(st));
+        if own.as_ref().is_some_and(|face| face.id() == g.font_id) {
+            return true;
+        }
+        let Some(drawn) = db.face_by_id(g.font_id) else { return true };
+        let whole = drawn.embedding() == Embedding::Whole && drawn.variations().is_empty();
+        !whole || settings_suit(st, own.as_deref(), &drawn)
+    })
 }
 
 /// Whether `item` paints something: it is visible and has a paint, and a stroke has a weight.

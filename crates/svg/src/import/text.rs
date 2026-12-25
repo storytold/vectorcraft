@@ -65,7 +65,8 @@ fn list(v: &str) -> impl Iterator<Item = &str> {
     v.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty())
 }
 
-/// A quoted family name and the rest of the list, with CSS string escapes decoded.
+/// The CSS string (a family name, a font feature's tag) that `v` starts with, its escapes decoded, and
+/// what follows it.
 fn quoted_family(v: &str) -> Option<(String, &str)> {
     let mut chars = v.char_indices().peekable();
     let (_, quote) = chars.next().filter(|(_, c)| matches!(c, '\'' | '"'))?;
@@ -241,25 +242,56 @@ fn baseline_height(keyword: &str) -> Option<[f64; 3]> {
     })
 }
 
-/// The axis settings of a `font-variation-settings` value (`"wght" 650, "wdth" 87.5`), by tag:
-/// none for `normal` and `initial`. `None` when an item isn't a quoted tag of four printable ASCII
-/// characters and a finite number, as CSS then ignores the declaration.
-fn variation_settings(v: &str) -> Option<std::collections::BTreeMap<String, f64>> {
+/// Longest `font-feature-settings` or `font-variation-settings` value read, in bytes: every element
+/// that inherits it reads it again.
+const MAX_SETTINGS_LEN: usize = 4096;
+
+/// The settings of a `font-feature-settings` or `font-variation-settings` value, by tag, each value
+/// read by `read`: none for `normal` and `initial`, and the last one of a tag given twice. `None` for
+/// one longer than [`MAX_SETTINGS_LEN`] and when an item isn't a CSS string of four printable ASCII
+/// characters with a value that `read` takes after it, as CSS then ignores the declaration.
+fn settings<T>(v: &str, read: impl Fn(&str) -> Option<T>) -> Option<std::collections::BTreeMap<String, T>> {
     let mut out = std::collections::BTreeMap::new();
+    if v.len() > MAX_SETTINGS_LEN {
+        return None;
+    }
     if ["normal", "initial"].iter().any(|k| v.trim().eq_ignore_ascii_case(k)) {
         return Some(out);
     }
-    for item in v.split(',') {
-        let item = item.trim();
-        let quote = item.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-        let (tag, value) = item.get(1..)?.split_once(quote)?;
-        let value = value.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let mut rest = Some(v);
+    while let Some(item) = rest {
+        let (tag, after) = quoted_family(item.trim_start())?;
+        let (value, next) = after.split_once(',').map_or((after, None), |(value, next)| (value, Some(next)));
+        let value = read(value.trim())?;
         if tag.len() != 4 || !tag.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
             return None;
         }
-        out.insert(tag.to_string(), value);
+        out.insert(tag, value);
+        rest = next;
     }
     Some(out)
+}
+
+/// The axis settings of a `font-variation-settings` value (`"wght" 650, "wdth" 87.5`), by tag, each a
+/// finite number ([`settings`]).
+fn variation_settings(v: &str) -> Option<std::collections::BTreeMap<String, f64>> {
+    settings(v, |value| value.parse::<f64>().ok().filter(|v| v.is_finite()))
+}
+
+/// Whether `v` is a keyword that leaves an inherited property the value it inherits.
+fn inherits(v: &str) -> bool {
+    ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
+}
+
+/// Whether CSS reads `v` as a value of `property`. Only `font-feature-settings` and
+/// `font-variation-settings` are checked: any value of another property is taken to be one.
+pub(super) fn is_value(property: &str, v: &str) -> bool {
+    let is_settings = match property {
+        "font-feature-settings" => feature_settings(v).is_some(),
+        "font-variation-settings" => variation_settings(v).is_some(),
+        _ => return true,
+    };
+    is_settings || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
 }
 
 /// Leave out the optical size setting of `st` that its face, an installed one, has without it: export
@@ -273,38 +305,16 @@ fn drop_own_optical_size(st: &mut CharStyle) {
     }
 }
 
-/// Longest `font-feature-settings` value read, in bytes: every element that inherits it reads it again.
-const MAX_FEATURE_SETTINGS_LEN: usize = 4096;
-
 /// The features of a `font-feature-settings` value (`"liga" 0, "salt" 2`), by tag, 0 for one that is
-/// off: none for `normal` and `initial`, and the last setting of a tag given twice. `None` for one
-/// longer than [`MAX_FEATURE_SETTINGS_LEN`] and when an item isn't a quoted tag of four printable
-/// ASCII characters with nothing, `on`, `off` or a whole number from 0 after it, as CSS then ignores
-/// the declaration (<https://www.w3.org/TR/css-fonts-4/#font-feature-settings-prop>).
+/// off: each has nothing, `on`, `off` or a whole number from 0 after its tag ([`settings`],
+/// <https://www.w3.org/TR/css-fonts-4/#font-feature-settings-prop>).
 fn feature_settings(v: &str) -> Option<std::collections::BTreeMap<String, u32>> {
-    let mut out = std::collections::BTreeMap::new();
-    if v.len() > MAX_FEATURE_SETTINGS_LEN {
-        return None;
-    }
-    if ["normal", "initial"].iter().any(|k| v.trim().eq_ignore_ascii_case(k)) {
-        return Some(out);
-    }
-    for item in v.split(',') {
-        let item = item.trim();
-        let quote = item.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-        let (tag, value) = item.get(1..)?.split_once(quote)?;
-        let value = match value.trim() {
-            "" => 1,
-            on if on.eq_ignore_ascii_case("on") => 1,
-            off if off.eq_ignore_ascii_case("off") => 0,
-            n => n.parse::<u32>().ok()?,
-        };
-        if tag.len() != 4 || !tag.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-            return None;
-        }
-        out.insert(tag.to_string(), value);
-    }
-    Some(out)
+    settings(v, |value| match value {
+        "" => Some(1),
+        on if on.eq_ignore_ascii_case("on") => Some(1),
+        off if off.eq_ignore_ascii_case("off") => Some(0),
+        n => n.parse::<u32>().ok(),
+    })
 }
 
 /// Whether element `n` has characters of its own, spaces aside, and All Caps would show all of them
@@ -1357,8 +1367,7 @@ impl Ctx {
         let style_known = listed_style.is_some();
         st.font_style = listed_style.unwrap_or_else(|| css_style_name(weight, italic));
         // Inherited: `inherit`, `unset`, `revert` and a value CSS ignores leave the one inherited.
-        let inherits = |v: &String| ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k));
-        let own = |a: XNode| css.own(a, "font-variation-settings").filter(|v| !inherits(v)).and_then(|v| variation_settings(&v));
+        let own = |a: XNode| css.own_as(a, "font-variation-settings", variation_settings);
         st.font_axes = self.lineage(n).find_map(own).unwrap_or_default();
         // A name of one face (its PostScript name or legacy family name), as export writes for a
         // style the weight and slant don't lead to: that face's own family and style.
@@ -1399,7 +1408,7 @@ impl Ctx {
         {
             st.kerning = Some(v / size * 1000.0);
         }
-        let own = |a: XNode| css.own(a, "font-feature-settings").filter(|v| !inherits(v)).and_then(|v| feature_settings(&v));
+        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
         if let Some(settings) = self.lineage(n).find_map(own) {
             set_features(&mut st, &settings, || all_capitals(n));
         }
