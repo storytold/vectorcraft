@@ -109,17 +109,26 @@ struct Replace {
 
 impl Replace {
     /// `n`, part of a mask's art or not (`in_mask`), with the looks in their places; `None` when it has
-    /// none of them.
+    /// none of them. A look takes no object's place inside itself, where its parts can have the id of
+    /// the object it is the look of.
     fn node(&mut self, n: &Node, in_mask: bool) -> Option<Node> {
-        let look = if in_mask { self.looks.get(&n.id).cloned() } else { None };
-        let from = look.as_ref().unwrap_or(n);
+        let look = if in_mask { self.looks.remove(&n.id) } else { None };
+        let changed = self.parts(look.as_ref().unwrap_or(n), in_mask);
+        let Some(look) = look else { return changed };
+        let placed = changed.unwrap_or_else(|| look.clone());
+        self.looks.insert(n.id, look);
+        Some(placed)
+    }
+
+    /// `from` with the looks in the places of objects in it and in its mask; `None` when it has none.
+    fn parts(&mut self, from: &Node, in_mask: bool) -> Option<Node> {
         let mask = from.extras().mask.as_deref().and_then(|m| self.art(&m.art));
         let mut changed = vec![];
         for (i, c) in from.children().into_iter().flatten().enumerate() {
             changed.extend(self.node(c, in_mask).map(|c| (i, Arc::new(c))));
         }
         if mask.is_none() && changed.is_empty() {
-            return look;
+            return None;
         }
         Some(with_parts(from, mask, changed))
     }
