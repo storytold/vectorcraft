@@ -57,7 +57,7 @@ pub(super) const MAX_SIDE: f64 = 1e6;
 pub(crate) const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
 
 /// Most patterns read (others can't fill art).
-pub(super) const MAX_PATTERNS: usize = 4096;
+pub(crate) const MAX_PATTERNS: usize = 4096;
 
 /// Most symbol definitions read (instances of others come in as the page draws them).
 pub(crate) const MAX_SYMBOLS: usize = 4096;

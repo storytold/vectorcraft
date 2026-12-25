@@ -3,6 +3,8 @@ use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
 
+mod members_3d;
+
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
     let skip = vectorcraft_text::CRAFT_FONTS.is_empty();
@@ -2028,8 +2030,8 @@ fn a_clipping_path_takes_its_own_effects_before_a_groups_effects() {
     assert!(matches!(ch[1].kind, NodeKind::Group { .. }) && crate::reshape::geometry_effects(&ch[1]).is_empty(), "the member is drawn as its art");
 }
 
-/// A member with a 3D effect keeps its own effects on it: its later geometry effects apply to its
-/// 3D art.
+/// Without a document, a member with a 3D effect keeps its own effects on it: its later geometry
+/// effects apply to its 3D art.
 #[test]
 fn members_with_3d_effects_keep_their_own_effects() {
     let mut solid = with_effect(square_at_100(), effect(crate::solids::EXTRUDE, serde_json::json!({})));
@@ -4442,8 +4444,8 @@ fn a_masked_members_own_effects_run_first_in_export_and_shape_art() {
     assert!((w - 60.0).abs() < 1e-6, "export: {w}");
 }
 
-/// A nested group with a 3D effect stays as it is, with its members: the Transform listed after
-/// its Extrude still applies to its 3D art.
+/// Without a document, a nested group with a 3D effect stays as it is, with its members: the
+/// Transform listed after its Extrude still applies to its 3D art.
 #[test]
 fn a_nested_group_with_a_3d_effect_keeps_its_own_effects() {
     let inner = with_effect(square_at_100(), offset_10());
@@ -6458,6 +6460,25 @@ fn a_compound_shapes_transform_turns_its_fills_shadow() {
     }
 }
 
+/// A caller's room for symbol art covers all the instances in a compound shape. An instance past it
+/// refuses the whole area, instead of being left out of it, and the art made is counted.
+#[test]
+fn a_compound_shapes_symbol_art_is_held_to_the_callers_room() {
+    let squares = (0..8).map(|i| sq(0, f64::from(i) * 20.0, Color::BLACK)).collect();
+    let doc = doc_with_symbols(vec![("Squares", Node::group(NodeId(0), squares))]);
+    let instance = |y: f64| {
+        let xf = craft_geom::Affine::translate((0.0, y));
+        Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Squares".into(), xf }))
+    };
+    let mut shape = Node::group(NodeId(0), vec![instance(0.0), instance(50.0)]);
+    shape.extras_mut().compound_shape = true;
+    let (area, made) = compound_shape_area_within(Some(&doc), &shape, 1000).unwrap();
+    assert!((po::area(&area, FillRule::NonZero).abs() - 1600.0).abs() < 0.01);
+    assert!(made >= 16, "the squares of both instances count: {made}");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 13).is_none(), "the second instance has no room");
+    assert!(compound_shape_area_within(Some(&doc), &shape, 0).is_none(), "neither has room");
+}
+
 /// A compound shape draws the area its members' modes make, one unpainted path that its own
 /// appearance paints; evaluated, it is plain art painted with that appearance.
 #[test]
@@ -7147,6 +7168,47 @@ fn a_shape_past_the_limits_is_gathered_again_when_its_members_are_drawn_in_anoth
     });
     assert!(made.is_none());
     assert!(!refused(&worked), "without the limit on the work");
+}
+
+/// The 3D art of members can have more shapes than the members have, so an answer found while members
+/// take part with it does not stand where they keep their 3D effects, nor the other way round. One found
+/// with less room for that art, or with images built in place of its faces, does not stand either.
+#[test]
+fn a_shape_past_the_limits_is_gathered_again_when_its_members_have_other_3d_art() {
+    let nodes = SymbolNodes::default();
+    let _scope = RefusedScope::enter(None);
+    let note = |n: &Node| note_refused(n, PastBudget::Area, true, &nodes, CountedArt::now(&nodes));
+    let refused = |n: &Node| refused_before(n, None, true, &nodes);
+
+    let drawn = compound_of(10, vec![sq(1, 0.0, Color::BLACK)]);
+    note(&drawn);
+    assert!(refused(&drawn));
+    assert!(!keeping_three_d_members(|| refused(&drawn)), "where members keep their 3D effects");
+    assert!(!three_d::with_three_d_room(0, || refused(&drawn)), "without room for the art");
+    assert!(!drawing_three_d_members(false, || refused(&drawn)), "with images");
+    assert!(!measuring_beside_members(|| refused(&drawn)), "with the members beside the art");
+    assert!(!limiting_dropped_work(|| three_d::with_dropped_room(0, || refused(&drawn))), "after too many dropped tries");
+    assert!(refused(&drawn));
+
+    let kept = compound_of(11, vec![sq(2, 0.0, Color::BLACK)]);
+    keeping_three_d_members(|| note(&kept));
+    assert!(!refused(&kept), "where the 3D art takes part");
+    assert!(keeping_three_d_members(|| refused(&kept)));
+    assert!(keeping_three_d_members(|| three_d::with_three_d_room(0, || refused(&kept))), "the room does not matter there");
+}
+
+/// A compound shape whose symbol art passes a caller's room is combined where another caller has more
+/// room, also in the evaluation that found it past the smaller one.
+#[test]
+fn a_compound_shape_past_one_callers_room_is_combined_within_a_larger_one() {
+    let squares = (0..8).map(|i| sq(0, f64::from(i) * 20.0, Color::BLACK)).collect();
+    let doc = doc_with_symbols(vec![("Squares", Node::group(NodeId(0), squares))]);
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Squares".into(), xf: craft_geom::Affine::IDENTITY });
+    let shape = compound_of(10, vec![Arc::new(instance)]);
+    let _scope = RefusedScope::enter(Some(&doc));
+    assert!(compound_shape_area_within(Some(&doc), &shape, 3).is_none(), "no room for the instance");
+    let (area, _) = compound_shape_area_within(Some(&doc), &shape, 1000).unwrap();
+    assert!((po::area(&area, FillRule::NonZero).abs() - 800.0).abs() < 0.01);
 }
 
 /// The members of nested compound shapes past the limits are visited a few times for each level, so a

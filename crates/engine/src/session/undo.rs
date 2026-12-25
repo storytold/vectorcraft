@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::history::RepeatBaseline;
-use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState, NewTypeStart};
+use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints};
 use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Selection, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
@@ -607,7 +607,64 @@ impl Session {
             group_transform_again,
             moved_states,
             step_selections,
+            remembered_paints: self.remembered_paints(),
         })
+    }
+
+    fn remembered_paints(&self) -> RememberedPaints {
+        RememberedPaints {
+            fill_active: self.fill_active,
+            last_solid: self.last_solid,
+            last_gradient: self.last_gradient.clone(),
+            recent_colors: self.recent_colors.clone(),
+            pending_paint: self.pending_paint.clone(),
+            gradient_marks: self.gradient_marks(),
+        }
+    }
+
+    /// [`Session::end_undo_scope`] without `cancel`, except that a scope whose edits ended where they began leaves no
+    /// undo step: it is taken back, with its journal entries, and the redo steps and the selection from before it come
+    /// back. That needs the scope to have opened its own undo group, no interaction in progress, and the document, the
+    /// paint state, the active Appearance row and the character settings for new type to equal those the scope began
+    /// with; otherwise the scope keeps its edits. The document's content stays the same, so
+    /// [`crate::DocState::history_restores`] does too. Other session state is not compared, so a scope that ran a
+    /// journaled command that changes any, such as Copy, ends with [`Session::end_undo_scope`]. Returns whether the step
+    /// was dropped.
+    pub fn end_undo_scope_dropping_unchanged(&mut self, scope: UndoScope) -> bool {
+        if !self.undo_scope_is_unchanged(&scope) {
+            self.end_undo_scope(scope, false);
+            return false;
+        }
+        let (uid, paint, item, marks) = (scope.uid, scope.paint.clone(), scope.appearance_item.clone(), self.gradient_marks());
+        let restores = self.document_mut(uid).map(|st| st.history_restores);
+        self.end_undo_scope(scope, true);
+        if let (Some(st), Some(restores)) = (self.document_mut(uid), restores) {
+            st.history_restores = restores;
+        }
+        self.paint = paint;
+        self.active_appearance_item = item;
+        self.put_gradient_marks(marks);
+        true
+    }
+
+    /// Whether the undo group `scope` opened has a step to drop and nothing it could change differs from its start.
+    fn undo_scope_is_unchanged(&self, scope: &UndoScope) -> bool {
+        let Some(st) = self.docs.iter().find(|st| st.uid == scope.uid) else { return false };
+        let (Some(group), Some(step)) = (&st.undo_group, st.history.undo.last()) else { return false };
+        scope.joined.is_none()
+            && Arc::ptr_eq(&group.id, &scope.id)
+            && group.has_undo_step(&st.history)
+            && group.history_moves.is_empty()
+            && group.joined_scopes.is_empty()
+            && st.interaction.is_none()
+            && self.held_interaction.as_ref().is_none_or(|held| held.uid != scope.uid)
+            && step.color_mode_paints.is_none()
+            && step.swatch_edits.is_empty()
+            && self.paint == scope.paint
+            && self.remembered_paints() == scope.remembered_paints
+            && self.active_appearance_item == scope.appearance_item
+            && st.new_type_attrs == scope.new_type.chosen
+            && (Arc::ptr_eq(&step.doc, &st.doc) || *step.doc == *st.doc)
     }
 
     /// Cancel a scope and replay paint/stroke commands as separate steps. `accept` must confirm

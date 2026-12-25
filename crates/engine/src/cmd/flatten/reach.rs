@@ -727,6 +727,7 @@ impl Areas {
                     let then = beyond(next);
                     while then != now {
                         let (mut lo, mut hi, mut past) = (at, next, then);
+                        #[allow(clippy::while_float, reason = "each pass halves the stretch, until no number is left inside it")]
                         while point(lo).distance(point(hi)) > FINE {
                             let middle = f64::midpoint(lo, hi);
                             if middle <= lo || middle >= hi {
@@ -782,6 +783,7 @@ impl Areas {
         if !open(lo) || open(hi) {
             return 0.0;
         }
+        #[allow(clippy::while_float, reason = "`lo` and `hi` start 0.015 pt apart, and each pass halves that")]
         while hi - lo > 1e-3 {
             let middle = f64::midpoint(lo, hi);
             if open(middle) { lo = middle } else { hi = middle }
