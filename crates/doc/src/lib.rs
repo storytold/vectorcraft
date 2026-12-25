@@ -74,7 +74,7 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, NotCmyk, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
@@ -122,7 +122,8 @@ pub(crate) mod skip;
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
     AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, normalize_profile_start,
+    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
+    normalize_profile_start, stroke_width_in_range,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -176,7 +177,7 @@ pub use text::{
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
 };
-pub use trace::{TraceMade, TraceView};
+pub use trace::{TRACE_NAME, TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 
@@ -570,6 +571,12 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// The links given to objects while the document is open: one linked by a command, a copy of a
+    /// linked object ([`Document::set_fresh_id`]), or one whose file was read again since the document
+    /// was read. Any other object has the link it holds. Undo brings back the links of the document it
+    /// brings back. Never saved.
+    #[serde(skip)]
+    pub link_given: links::LinksGiven,
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,

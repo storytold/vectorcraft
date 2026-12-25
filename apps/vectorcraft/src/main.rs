@@ -838,6 +838,11 @@ fn main() -> std::process::ExitCode {
     vectorcraft_engine::packs::run_in_background(true);
     // Missing Fonts offers downloads into the font store the Craft apps share.
     vectorcraft_ui_egui::font_downloads::use_font_store();
+    // The font menu lists the collections, tags and favorites of the user's font library. A run without preferences
+    // reads none, so it shows the same menu on every computer.
+    if prefs_enabled() {
+        vectorcraft_ui_egui::font_library::use_font_library();
+    }
     // The log file lives in the settings directory, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they
@@ -1141,6 +1146,8 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_new_doc_profiles(&mut session);
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
+                // Create Font installs fonts into the font store the Craft apps share.
+                prefs_dir::attach_own_fonts(&mut session);
                 let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
                 app.titlebar_from_env = titlebar_from_env;

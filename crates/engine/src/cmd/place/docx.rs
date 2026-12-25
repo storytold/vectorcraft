@@ -70,7 +70,7 @@ use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
-use vectorcraft_doc::{CharPosition, CharStyle, InlineArt, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
@@ -80,7 +80,7 @@ mod background;
 mod headers;
 mod lists;
 mod notes;
-mod pictures;
+pub(super) mod pictures;
 mod shape_text;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
@@ -1455,11 +1455,7 @@ impl<'a> Reader<'a> {
             }
             let style = self.style(chars);
             if let Some(picture) = chars.picture {
-                // Its size and symbol are known when it is placed.
-                let art = InlineArt { baseline_shift: style.baseline_shift, ..InlineArt::new("") };
-                let plain = CharPosition::Normal;
-                let style = CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style };
-                runs.push(TextRun::inline(art, style));
+                runs.push(super::pictures::run(style));
                 if chars.marker {
                     pictures.markers.insert(pictures.shown.len());
                 }

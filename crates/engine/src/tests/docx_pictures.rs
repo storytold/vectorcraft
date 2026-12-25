@@ -174,7 +174,7 @@ pub(super) fn images(node: &Node) -> Vec<ImageObject> {
 }
 
 /// The symbols whose names start with "Picture".
-fn picture_symbols(s: &Session) -> usize {
+pub(super) fn picture_symbols(s: &Session) -> usize {
     s.doc().unwrap().doc.symbols.iter().filter(|s| s.name.starts_with("Picture")).count()
 }
 

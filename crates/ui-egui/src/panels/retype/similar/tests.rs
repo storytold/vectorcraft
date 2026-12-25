@@ -90,6 +90,11 @@ fn a_search_looks_for_fonts_to_download_when_no_font_matches_every_shape() {
     assert_eq!(r["similar"]["searching"], true, "{r}");
     step(&mut app);
     assert_eq!(similar(&mut app)["searching"], false);
+    // Similar fonts are found by the shapes of Latin letters: none are looked for in Japanese.
+    app.run("retype.setScript", json!({"script": "japanese"})).unwrap();
+    let r = app.run("retype.find", json!({"installed": false})).unwrap();
+    assert_ne!(r["fonts"][0]["matched"], r["shapes"], "{r}");
+    assert_eq!((&r["searched"], &r["similar"]["searching"]), (&json!(true), &json!(false)), "{r}");
     assert_eq!((store.access(), installed(&store)), (Access::NotChosen, vec![]));
 }
 
