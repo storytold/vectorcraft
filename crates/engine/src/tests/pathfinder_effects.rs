@@ -200,6 +200,24 @@ fn an_object_its_effect_leaves_nothing_of_is_an_operand_without_area() {
     assert_area(area_of(&mut s, "unite"), 10_000.0);
 }
 
+/// Make Compound Shape takes its paint from the member behind a compound shape with Crop, which adds no
+/// area, also when that has an Offset Path effect too.
+#[test]
+fn a_compound_shape_its_effect_leaves_nothing_of_gives_no_paint() {
+    for offset in [false, true] {
+        let mut s = session();
+        let back = bar(&mut s, 0.0, 100.0, yellow());
+        let (a, b) = (bar(&mut s, 50.0, 150.0, red()), bar(&mut s, 100.0, 200.0, red()));
+        let gone = compound(&mut s, &[a, b], "add", red(), "pathfinder.crop");
+        if offset {
+            add_effect(&mut s, gone, "path.offsetPath", true);
+        }
+        select(&mut s, &[back, gone]);
+        let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+        assert_eq!(node(&s, NodeId(made["id"].as_u64().unwrap())).appearance.fill_paint(), yellow(), "offset: {offset}");
+    }
+}
+
 /// A group with a Pathfinder effect around a Shaper group that has one too and shows no face draws
 /// nothing: Intersect leaves it out, original shapes included.
 #[test]
