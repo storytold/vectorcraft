@@ -594,6 +594,13 @@ impl ImageBlob {
         self.decoded(false).is_some_and(|img| img.pixels().any(|p| p.0[3] < 255))
     }
 
+    /// Whether any pixel of the image is partly transparent, neither fully opaque nor fully clear.
+    /// `false` when the image can't be decoded. The last image decoded is kept, as for
+    /// [`Self::sample`].
+    pub fn has_partial_transparency(&self) -> bool {
+        self.decoded(false).is_some_and(|img| img.pixels().any(|p| !matches!(p.0[3], 0 | u8::MAX)))
+    }
+
     /// Whether every pixel of the image is fully opaque at the depth its file holds, where
     /// [`Self::has_transparency`] rounds alpha to 8 bits. `false` when the image can't be decoded.
     pub fn is_opaque(&self) -> bool {
@@ -827,6 +834,16 @@ mod tests {
 
     fn pixels(b: &ImageBlob) -> Vec<[u8; 4]> {
         image::load_from_memory(&b.bytes).unwrap().to_rgba8().pixels().map(|p| p.0).collect()
+    }
+
+    /// Pixels that are opaque or clear are not partly transparent.
+    #[test]
+    fn partial_transparency_leaves_out_clear_and_opaque_pixels() {
+        let on_off = blob(&[[1, 2, 3, 255], [1, 2, 3, 0]], 2, 1);
+        assert!(on_off.has_transparency() && !on_off.has_partial_transparency());
+        for alpha in [1, 254] {
+            assert!(blob(&[[1, 2, 3, 0], [1, 2, 3, alpha]], 2, 1).has_partial_transparency(), "alpha {alpha}");
+        }
     }
 
     /// A 16-bit alpha just below the largest rounds to 255, and is still not opaque.

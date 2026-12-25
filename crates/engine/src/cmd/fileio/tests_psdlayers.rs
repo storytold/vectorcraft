@@ -2207,9 +2207,51 @@ fn cmyk_layers_and_fills_keep_their_inks() {
     assert!(cmyk_blob(d, &kids[0]).is_cmyk() && !cmyk_blob(d, &kids[3]).is_cmyk());
 }
 
+/// Placed with its layers, a file's opaque CMYK layers follow Color Settings' CMYK policy as an embedded
+/// image does: Preserve Numbers takes the file's profile off, and Convert to Working Space also
+/// gives the inks that print the same colors.
+#[test]
+fn placed_cmyk_layers_follow_the_cmyk_policy() {
+    use vectorcraft_color::{Color, cms};
+    let (profile, resources) = profile_resource(cms::FOGRA52_CMYK);
+    let ink = |name, x| L { inks: Some([191, 127, 63, 223]), ..layer(name, [0, x, 2, x + 2], [0, 0, 0, 255]) };
+    let f = cmyk_file(4, 4, &[ink("Left", 0), ink("Right", 2)], 8, &resources);
+    let stored = [64u8, 128, 192, 32];
+    let own = std::sync::Arc::new(cms::IccProfile::from_bytes(None, &profile).unwrap());
+    let Some(Color::Cmyk { c, m, y, k }) = cms::for_document(None, None).tagged_cmyk(&own, stored.map(|v| f32::from(v) / 255.0)) else {
+        panic!("the profile converts")
+    };
+    let converted = [c, m, y, k].map(|v| (v * 255.0).round() as u8);
+    assert_ne!(converted, stored, "the profiles differ");
+    for (policy, inks) in [(cms::Policy::PreserveNumbers, stored), (cms::Policy::Convert, converted)] {
+        let settings = cms::ColorSettings { cmyk_policy: policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let (s, r) = cms::with_active(active, || place(&f, json!({"layers": true})));
+        let r = r.unwrap();
+        assert_eq!(r["warnings"], json!([]), "{policy:?}");
+        let d = &s.doc().unwrap().doc;
+        let g = placed(&s, &r);
+        let layers = g.children().unwrap();
+        assert_eq!(layers.len(), 2);
+        for l in layers {
+            let blob = cmyk_blob(d, l);
+            assert!(blob.cmyk_icc_profile().is_none(), "{policy:?}: in the document's profile");
+            let got = blob.cmyk().unwrap().data;
+            assert_eq!(got.len(), 16);
+            assert!(got.iter().zip(inks.iter().cycle()).all(|(a, b)| a.abs_diff(*b) <= 1), "{policy:?}: {got:?}, not {inks:?}");
+        }
+        assert_eq!(d.images.len(), 1, "{policy:?}: the file's own pixels are left out");
+    }
+}
+
 /// The generic CMYK profile, and the image resources that embed it in a file (resource 1039).
 fn cmyk_profile_resource() -> (std::sync::Arc<[u8]>, Vec<u8>) {
-    let profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GENERIC_CMYK).unwrap();
+    profile_resource(vectorcraft_color::cms::GENERIC_CMYK)
+}
+
+/// The built-in CMYK profile `name`, and the image resources that embed it in a file.
+fn profile_resource(name: &str) -> (std::sync::Arc<[u8]>, Vec<u8>) {
+    let profile = vectorcraft_color::cms::icc_bytes(name).unwrap();
     let mut resources = b"8BIM".to_vec();
     resources.extend(1039u16.to_be_bytes());
     resources.extend([0, 0]);
