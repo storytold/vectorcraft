@@ -162,6 +162,10 @@ impl Renderer {
             fx_geom: PtrMap::default(),
             fx_stages: PtrMap::default(),
             fx_placement: None,
+            fx_placed: None,
+            fx_places: None,
+            fx_reach: PtrMap::default(),
+            fx_place: 0,
             stamp: 0,
             alpha: 1.0,
             band: None,
@@ -658,6 +662,7 @@ impl Renderer {
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
+        (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.symbol_nodes = 0;
         self.work_asked = Default::default();
         self.rasterize_band = None;
@@ -760,6 +765,9 @@ impl Renderer {
         }
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| recent(e.3));
+        }
+        if self.fx_reach.len() > 256 {
+            self.fx_reach.retain(|_, e| g - e.stamp <= 3);
         }
         if self.bilevel.len() > 1024 {
             self.bilevel.retain(|_, e| recent(e.1));

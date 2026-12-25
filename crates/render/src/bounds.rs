@@ -354,7 +354,8 @@ pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom
 }
 
 /// The outline, with `n`'s geometry effects applied, that the canvas clips `n`'s Rasterize with
-/// Create Clipping Mask to. Object › Rasterize's clipping mask follows it.
+/// Create Clipping Mask to: after a Rasterize effect on white, the box of its image in each place it
+/// is drawn. Object › Rasterize's clipping mask follows it.
 pub fn drawn_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
     as_drawn(doc, n, fx::drawn_outline)
 }

@@ -1,7 +1,7 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
 use super::work::RasterCharge;
 use super::{
-    Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
+    Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Node, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
     peniko,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -275,6 +275,21 @@ pub(super) enum BitmapPasses {
     Coverage = 2,
 }
 
+/// The id that tells the Rasterize image of `n` apart from those of other objects ([`TileId::image`]).
+/// An [`effects::placed_image_group`] has the id of the path in it, whose own image its image holds.
+/// Each such group is told apart by the number of effects on that path, which falls from each group
+/// to the one nested in it.
+pub(super) fn image_owner(n: &Node) -> u64 {
+    match n.children().and_then(|c| c.first()).filter(|c| c.id == n.id) {
+        Some(inside) => {
+            let mut h = DefaultHasher::new();
+            (n.id.0, inside.appearance.effects.len()).hash(&mut h);
+            h.finish()
+        }
+        None => n.id.0,
+    }
+}
+
 /// What a pattern tile or a Rasterize image shows, and whether its bands are planned as for a coverage
 /// draw ([`crate::RenderOptions::plans_coverage`]). The live and coverage tiles of one pattern have
 /// the same `art`, as do the live and coverage images of one object in the same colors.
@@ -285,8 +300,8 @@ pub(crate) struct TileId {
 }
 
 impl TileId {
-    /// The Rasterize image of the object with id `node`, drawn in `colors`: the frame's ink, whether
-    /// it shows the visible plates, and whether an effect that reads whole colors paints its ink
+    /// The Rasterize image of the object with [`image_owner`] `node`, drawn in `colors`: the frame's
+    /// ink, whether it shows the visible plates, and whether an effect that reads whole colors paints its ink
     /// passes. An object under a shadow with Darkness, or drawn in both ink planes, has an image in
     /// each of its colors.
     pub(super) fn image(node: u64, colors: (super::Ink, bool, bool), coverage: bool) -> Self {
@@ -427,6 +442,11 @@ impl BandPixels {
             new.fold(charge.own.saturating_add(charge.repeated), |sum, (_, draw)| sum.saturating_add(self.cost(draw)))
         };
         pixels == 0 || pixels <= self.left()
+    }
+
+    /// Whether these are no charges.
+    pub(super) fn is_empty(&self) -> bool {
+        self.own == 0 && self.repeated == 0 && self.shared.is_empty()
     }
 
     /// Whether this pass can reuse every shared draw in `charge` free.

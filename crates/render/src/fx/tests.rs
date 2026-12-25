@@ -3132,6 +3132,266 @@ fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
     }
 }
 
+/// The outline of the images on white that Transform effects place holds each place inside every
+/// place of the image around it. Past the limit on those places the image around them is made of the
+/// copied art, and only its own places count.
+#[test]
+fn the_outline_of_nested_placed_images_stays_within_the_limit() {
+    let subpaths = |n: u32| {
+        let mut d = Document::new(200.0, 200.0);
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), ap);
+        path.appearance.effects = [
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"})),
+            ("distort.transform", json!({"moveH": 1, "copies": n})),
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent"})),
+            ("distort.transform", json!({"moveV": 1, "copies": n})),
+        ]
+        .into_iter()
+        .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+        .collect();
+        d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+        let (outline, _) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
+        outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count()
+    };
+    assert_eq!(subpaths(10), 11 * 11);
+    // 61 places of an image that holds 61 are 3721, drawn twice: 61 places of an image of 61 copies.
+    assert_eq!(subpaths(60), 61);
+}
+
+/// The outline of placed images on a transparent background winds around a point once for each place
+/// whose art fills it, so that no two places that overlap cancel out: for even-odd art, for nonzero
+/// art with contours that run opposite ways, and in reflected places.
+#[test]
+fn the_outline_of_overlapping_placed_images_covers_every_place() {
+    use craft_geom::{FillRule, PathData, Shape, SubPath};
+    use vectorcraft_doc::NodeKind;
+    let polygon = |points: &[(f64, f64)]| SubPath::polyline(&points.iter().copied().map(Point::from).collect::<Vec<_>>(), true);
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| polygon(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+    let back = |x0: f64, y0: f64, x1: f64, y1: f64| polygon(&[(x0, y0), (x0, y1), (x1, y1), (x1, y0)]);
+    let bow_tie = || polygon(&[(10.0, 10.0), (30.0, 30.0), (30.0, 10.0), (10.0, 30.0)]);
+    let ring = || vec![square(10.0, 10.0, 30.0, 30.0), square(15.0, 15.0, 25.0, 25.0)];
+    let arts = [
+        (FillRule::EvenOdd, vec![square(10.0, 10.0, 30.0, 30.0)]),
+        (FillRule::EvenOdd, ring()),
+        (FillRule::NonZero, ring()),
+        (FillRule::NonZero, vec![square(10.0, 10.0, 20.0, 30.0), back(20.0, 10.0, 30.0, 30.0)]),
+        (FillRule::NonZero, vec![bow_tie()]),
+    ];
+    for (at, (rule, subpaths)) in arts.into_iter().enumerate() {
+        for reflect in [false, true] {
+            let art = PathData::new(subpaths.clone());
+            let outline = art.to_bezpath();
+            let mut d = Document::new(200.0, 200.0);
+            let mut path = Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let NodeKind::Path { rule: own, .. } = &mut path.kind else { panic!("not a path") };
+            *own = rule;
+            path.appearance.effects = [
+                ("rasterize", json!({"background": "transparent"})),
+                ("distort.transform", json!({"moveH": if reflect { 5 } else { 1 }, "reflectX": reflect, "copies": 9})),
+            ]
+            .into_iter()
+            .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+            .collect();
+            d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+            let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
+            assert_eq!(maps.len(), 10);
+            let (placed, placed_rule) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
+            assert_eq!(placed_rule, FillRule::NonZero, "art {at}, reflected {reflect}");
+            let filled = |p: Point| match (rule, outline.winding(p)) {
+                (FillRule::NonZero, w) => w != 0,
+                (FillRule::EvenOdd, w) => w % 2 != 0,
+            };
+            let mut most = 0;
+            // The edges are at whole points and on diagonals through them.
+            for (i, j) in (0..45).flat_map(|i| (8..32).map(move |j| (i, j))) {
+                let p = Point::new(f64::from(i) + 0.5, f64::from(j) + 0.25);
+                let places = maps.iter().filter(|m| filled(m.inverse() * p)).count();
+                assert_eq!(placed.winding(p).unsigned_abs() as usize, places, "art {at}, reflected {reflect}, at {p:?}");
+                most = most.max(places);
+            }
+            assert!(most > 1, "art {at}, reflected {reflect}: places overlap");
+        }
+    }
+}
+
+/// The outline of images placed inside a placed image winds around a point once for each place of
+/// the inner images in each place of the outer one, for a Feather and for the clipping mask of
+/// Object > Rasterize. The outline that a drag draws keeps the contours of the art in each place.
+#[test]
+fn the_outline_of_nested_placed_images_covers_every_place() {
+    use craft_geom::{FillRule, PathData, Shape};
+    use vectorcraft_doc::NodeKind;
+    let mut art = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    art.subpaths.extend(shapes::rectangle(Rect::new(15.0, 15.0, 25.0, 25.0)).subpaths);
+    let outline = art.to_bezpath();
+    let mut d = Document::new(200.0, 200.0);
+    let mut path = Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let NodeKind::Path { rule, .. } = &mut path.kind else { panic!("not a path") };
+    *rule = FillRule::EvenOdd;
+    let raster = || ("rasterize", json!({"background": "transparent"}));
+    path.appearance.effects =
+        [raster(), ("distort.transform", json!({"moveH": 1, "copies": 9})), raster(), ("distort.transform", json!({"moveV": 1, "copies": 1}))]
+            .into_iter()
+            .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+            .collect();
+    d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+    let symbols = d.symbol_boxes();
+    let feathered = super::bounds::image_outline(&symbols, &path).unwrap();
+    let mask = super::bounds::drawn_outline(&symbols, &path).unwrap();
+    for (name, (placed, rule)) in [("feather", feathered), ("mask", mask)] {
+        assert_eq!(rule, FillRule::NonZero, "{name}");
+        for (i, j) in (8..42).flat_map(|i| (8..34).map(move |j| (i, j))) {
+            let p = Point::new(f64::from(i) + 0.5, f64::from(j) + 0.5);
+            let places = (0..10).flat_map(|k| [(k, 0), (k, 1)]);
+            let filled = places.filter(|&(k, l)| outline.winding(p - Vec2::new(f64::from(k), f64::from(l))) % 2 != 0).count();
+            assert_eq!(placed.winding(p).unsigned_abs() as usize, filled, "{name} at {p:?}");
+        }
+    }
+    let mut drawn = vec![];
+    super::bounds::drawn_outlines(&d, &symbols, &path, &mut 1000, &mut drawn).unwrap();
+    assert_eq!(drawn.len(), 1);
+    assert_eq!(PathData::from_bezpath(&drawn[0]).subpaths.len(), 2 * 20);
+}
+
+/// The outline of placed images on a transparent background is the outline of the art in the places
+/// of the images. With many anchors in the art, it holds the top places that make 2,000,000 anchors,
+/// each where its image is.
+#[test]
+fn the_outline_of_placed_images_is_where_the_images_are() {
+    use craft_geom::{FillRule, PathData, SubPath};
+    use vectorcraft_doc::NodeKind;
+    let placed = |points: Vec<Point>, copies: u32| {
+        let mut d = Document::new(200.0, 200.0);
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut path = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&points, true)), ap);
+        let NodeKind::Path { rule, .. } = &mut path.kind else { panic!("not a path") };
+        *rule = FillRule::EvenOdd;
+        path.appearance.effects = [
+            ("rasterize", json!({"background": "transparent"})),
+            ("distort.transform", json!({"moveH": 1, "copies": copies})),
+            ("distort.transform", json!({"scaleH": 200, "scaleV": 200})),
+        ]
+        .into_iter()
+        .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+        .collect();
+        d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+        let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
+        let (outline, rule) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
+        assert_eq!(rule, FillRule::NonZero);
+        let subpaths = outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
+        // The box of the art, 10..30 pt, in the lowest and the top place that the outline holds.
+        let art = Rect::new(10.0, 10.0, 30.0, 30.0);
+        let held = &maps[maps.len() - subpaths..];
+        let want = held[0].transform_rect_bbox(art).union(held[subpaths - 1].transform_rect_bbox(art));
+        let b = craft_geom::Shape::bounding_box(&outline);
+        assert!((b.x0 - want.x0).abs() < 1e-4 && (b.x1 - want.x1).abs() < 1e-4, "{b:?} {want:?}");
+        // Two points inside the art, clear of its edges in every place.
+        for p in [Point::new(20.75, 20.25), Point::new(29.75, 12.0)] {
+            for m in [held[0], held[subpaths / 2], held[subpaths - 1]] {
+                let p = m * p;
+                let places = held.iter().filter(|m| art.contains(m.inverse() * p)).count();
+                assert_eq!(craft_geom::Shape::winding(&outline, p).unsigned_abs() as usize, places, "{p:?}");
+            }
+        }
+        // Object > Rasterize clips to the same outline, also with a shadow around the images.
+        for shadow in [false, true] {
+            if shadow {
+                path.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+            }
+            let (outline, rule) = super::bounds::drawn_outline(&d.symbol_boxes(), &path).unwrap();
+            let drawn = craft_geom::Shape::bounding_box(&outline);
+            assert_eq!(rule, FillRule::NonZero);
+            assert!((drawn.x0 - b.x0).abs() < 1e-6 && (drawn.x1 - b.x1).abs() < 1e-6, "{shadow}: {drawn:?} {b:?}");
+        }
+        (subpaths, b.x0)
+    };
+    let corners = [Point::new(30.0, 30.0), Point::new(30.0, 10.0)];
+    // Places over 10..40 pt, scaled about 25 pt: the original's left edge goes to -5 pt.
+    let (subpaths, left) = placed([Point::new(10.0, 10.0), Point::new(10.0, 30.0)].into_iter().chain(corners).collect(), 10);
+    assert_eq!(subpaths, 11);
+    assert!((left + 5.0).abs() < 1e-4, "{left}");
+    // Places over 10..1030 pt, scaled about 520 pt. Every anchor on the jagged side is a corner.
+    let side = (0..3000).map(|i| Point::new(if i % 2 == 0 { 10.0 } else { 10.5 }, 10.0 + 20.0 * f64::from(i) / 2999.0));
+    let (subpaths, left) = placed(side.chain(corners).collect(), 1000);
+    assert!((600..=667).contains(&subpaths), "{subpaths}");
+    assert!((left + 500.0).abs() < 1e-4, "{left}");
+}
+
+/// After a Rasterize effect on white, the clipping mask of Object > Rasterize is the box of the
+/// image, as a Feather clips to on the canvas: also in each place of the image, and around copies
+/// that each carry a shadow. An image that is clipped to the art keeps the outline of the art, and so
+/// do the outlines that a drag draws.
+#[test]
+fn the_clipping_mask_after_a_rasterize_on_white_is_the_box_of_the_image() {
+    use craft_geom::{PathData, Shape, SubPath};
+    let raster = |clip: bool| ("rasterize", json!({"background": "white", "clippingMask": clip, "useDocumentResolution": false, "resolution": 72}));
+    let copies = || ("distort.transform", json!({"moveH": 40, "copies": 1}));
+    let feather = || ("stylize.feather", json!({"radius": 2}));
+    let shadow = || ("stylize.dropShadow", json!({"x": 1, "y": 1, "blur": 0}));
+    for (name, effects, corner, copied) in [
+        ("an image", vec![raster(false), feather()], true, false),
+        ("placed images", vec![raster(false), copies(), feather()], true, true),
+        ("an image of copies", vec![shadow(), copies(), raster(false), feather()], true, true),
+        ("clipped images", vec![raster(true), copies(), feather()], false, true),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let corners = [Point::new(10.0, 10.0), Point::new(30.0, 10.0), Point::new(10.0, 30.0)];
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut path = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&corners, true)), ap);
+        path.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+        let symbols = d.symbol_boxes();
+        let (mask, _) = super::bounds::drawn_outline(&symbols, &path).unwrap();
+        let mut drawn = vec![];
+        super::bounds::drawn_outlines(&d, &symbols, &path, &mut 1000, &mut drawn).unwrap();
+        // The triangle, and the corner of its box that it leaves out.
+        let places: &[f64] = if copied { &[0.0, 40.0] } else { &[0.0] };
+        for x in places {
+            let (inside, outside) = (Point::new(14.0 + x, 14.0), Point::new(27.0 + x, 27.0));
+            assert_ne!(mask.winding(inside), 0, "{name}, {x}");
+            assert_eq!(mask.winding(outside) != 0, corner, "{name}, {x}");
+            assert!(drawn.iter().any(|o| o.winding(inside) != 0), "{name}, {x}");
+            assert!(drawn.iter().all(|o| o.winding(outside) == 0), "{name}, {x}");
+        }
+    }
+}
+
+/// A shadow in the image of a Rasterize effect on white does not follow a Transform effect that the
+/// geometry pass left out, so the box of the image that later effects clip to has room for the shadow
+/// where it is drawn.
+#[test]
+fn the_box_of_an_image_on_white_leaves_out_a_skipped_transform() {
+    use craft_geom::{Anchor, PathData, Shape, SubPath};
+    let anchors = (0..=30_000).map(|i| {
+        let x = 2.0 * f64::from(i);
+        Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+    });
+    let art = PathData::single(SubPath::new(anchors.collect(), true));
+    let b = art.bounds().unwrap();
+    let mut d = Document::new(200.0, 200.0);
+    let mut path = Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    path.appearance.effects = [
+        ("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})),
+        ("distort.transform", json!({"scaleH": 100000, "scaleV": 100000})),
+        ("rasterize", json!({"background": "white", "useDocumentResolution": false, "resolution": 72})),
+        ("distort.transform", json!({"moveH": 5})),
+        ("stylize.feather", json!({"radius": 2})),
+    ]
+    .into_iter()
+    .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+    .collect();
+    d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+    let symbols = d.symbol_boxes();
+    let (feathered, _) = super::bounds::image_outline(&symbols, &path).unwrap();
+    let (mask, _) = super::bounds::drawn_outline(&symbols, &path).unwrap();
+    for (name, outline) in [("feather", feathered), ("mask", mask)] {
+        // The art, 5 pt to the right, and its shadow 10 pt past it, in whole pixels.
+        let right = outline.bounding_box().x1 - b.x1;
+        assert!((14.0..=20.0).contains(&right), "{name}: {right}");
+    }
+}
+
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the
 /// raster kept from that draw counts the images the bands could not decode: later frames drawn
 /// from it count them too.
@@ -3527,6 +3787,50 @@ fn a_nested_rasterize_grid_uses_a_separate_raster_cache_key() {
 
         assert_ne!(fixed_grid.key, band_grid.key);
     });
+}
+
+/// The places of a placed image share the art of its group, and each place records the warnings of
+/// making it.
+#[test]
+fn shared_group_art_repeats_its_warnings_in_each_place() {
+    use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
+    use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
+
+    let mut d = Document::new(100.0, 100.0);
+    let group = Arc::new(Node::group(d.alloc_id(), vec![]));
+    let places = super::StagePlaces::of(group.clone(), false);
+    let mut made = 0;
+    for place in 0..3 {
+        let before = uncut_strokes();
+        let (art, lobe_fallback) = with_lobe_fallback(|| {
+            places.shared_art(|| {
+                made += 1;
+                note_lobe_fallback();
+                add_uncut_strokes(2);
+                group.clone()
+            })
+        });
+        assert!(Arc::ptr_eq(&art, &group), "place {place}");
+        assert!(lobe_fallback, "place {place}");
+        assert_eq!(uncut_strokes() - before, 2, "place {place}");
+    }
+    assert_eq!(made, 1);
+}
+
+/// A frame shares nothing with the places of an image that an earlier frame stopped drawing part way.
+#[test]
+fn a_new_frame_lets_go_of_the_places_of_a_stopped_one() {
+    let d = Document::new(100.0, 100.0);
+    let mut r = Renderer::new();
+    r.fx_places = Some(std::rc::Rc::new(super::StagePlaces::of(d.layers[0].clone(), true)));
+    r.fx_placement = Some(std::rc::Rc::new(super::Kept::for_placements()));
+    r.fx_placed = Some(super::PlacedImages::default());
+    r.fx_place = 3;
+    r.begin_frame();
+    assert!(r.fx_places.is_none());
+    assert!(r.fx_placement.is_none());
+    assert!(r.fx_placed.is_none());
+    assert_eq!(r.fx_place, 0);
 }
 
 /// A stroke outline fallback in a Rasterize band reaches the draw only when the bands are kept,
@@ -4381,6 +4685,94 @@ fn a_nested_bitmap_reuses_the_images_of_one_object_in_two_colors_free() {
 
     assert_eq!(live_left, 60, "the live pass charges the image in each color");
     assert_eq!(lefts, [60, 60], "the coverage pass charges both images once, before and after the nested Bitmap");
+}
+
+/// The Rasterize images placed inside one another on one path are different images, the same ones each
+/// time the path is evaluated. A nested transparent Bitmap that reuses them in the coverage pass
+/// charges none of them again.
+#[test]
+fn a_nested_bitmap_reuses_the_images_placed_in_a_placed_image_free() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId, image_owner};
+
+    let mut d = Document::new(200.0, 200.0);
+    let mut path = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    path.appearance.effects = [("rasterize", json!({"background": "transparent"})), ("distort.transform", json!({"moveH": 5, "copies": 1}))]
+        .into_iter()
+        .cycle()
+        .take(6)
+        .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+        .collect();
+    // The path's last image, the one placed in it and the one placed in that.
+    let owners = || {
+        let (mut owners, mut n) = (vec![], path.clone());
+        while let Some((stage, _)) = super::bounds::rasterize_stage(&d, &n) {
+            let Some(group) = crate::effects::placed_image_group(&stage) else {
+                owners.push(image_owner(&stage));
+                break;
+            };
+            assert_eq!(group.id, path.id);
+            owners.push(image_owner(&group));
+            n = (*group.children().unwrap()[0]).clone();
+        }
+        owners
+    };
+    let images = owners();
+    assert_eq!(images.len(), 3);
+    assert_eq!(images, owners());
+    let distinct: std::collections::BTreeSet<_> = images.iter().collect();
+    assert_eq!(distinct.len(), 3, "{images:?}");
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let colors = (crate::ink::Ink::Display, false, false);
+    let [live, coverage] = [false, true].map(|coverage| {
+        let charge = |owner: &u64| Renderer::new().share_recorded_draw(pixels.clone(), TileId::image(*owner, colors, coverage), None).0;
+        images.iter().map(charge).collect::<Vec<_>>()
+    });
+    let draw = |r: &mut Renderer, images: &[BandPixels]| {
+        images.iter().for_each(|image| r.replay_band_pixels(image));
+        r.band_pixels.left()
+    };
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let (live_left, charged) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, &live));
+    let (lefts, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.band_pixels.set_live_draws(&charged);
+        let before = draw(r, &coverage);
+        let start = r.band_pixels.clone();
+        let (_, first) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, &live));
+        let (_, second) = r.bitmap_coverage_pass(&start, |r| draw(r, &coverage));
+        r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [first, second]);
+        [before, r.band_pixels.left()]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(live_left, 40, "the live pass charges each image");
+    assert_eq!(lefts, [40, 40], "the coverage pass charges each image once, before and after the nested Bitmap");
+}
+
+/// An image that holds pixels that only repeat others in a coverage pass is charged: the places
+/// around it do not share it.
+#[test]
+fn repeated_band_pixels_are_a_charge() {
+    use super::raster::{BandPixels, BitmapPasses};
+
+    assert!(BandPixels::default().is_empty());
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let (repeated, _) = r.bitmap_coverage_pass(&start, |r| {
+        let start = r.band_pixels.clone();
+        r.record_band_pixels(|r| r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [pixels.clone(), BandPixels::default()])).1
+    });
+    assert!(!repeated.is_empty(), "the live pass of a Bitmap inside a coverage pass charges repeated pixels");
 }
 
 /// A kept coverage tile counts in a coverage pass for each draw of the live pass that it stands for.

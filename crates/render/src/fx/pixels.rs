@@ -3,7 +3,7 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_size, linear_key, margin_view,
+    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_owner, image_size, linear_key, margin_view,
     note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks,
     restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale, transparent_bitmap, view_margin,
 };
@@ -547,8 +547,8 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
-        // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id.
-        let image = TileId::image(content.node.id.0, colors, f.opts.plans_coverage());
+        // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
+        let image = TileId::image(image_owner(content.node), colors, f.opts.plans_coverage());
         let side = tile_raster_side(tile_side, crop_margin, full, k);
         let tile = std::mem::replace(&mut self.tile_side, side);
         let ((mut pm, grid), lobe_fallback) =

@@ -18360,7 +18360,8 @@ pixels drawn on white become black or white. On a transparent background, dark p
 become opaque black and the rest become transparent. The description of Effect › Rasterize below explains when
 its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
 whose params override them. That command makes process-color images, and its `clippingMask` puts the image in a
-clip group with the art's outline. With no params, `document.rasterEffectsSettings` reports the settings. Changes
+clip group with the art's outline, or with the edges of the image that a Rasterize effect on white makes of the art
+when that effect does not clip to the art. With no params, `document.rasterEffectsSettings` reports the settings. Changes
 take one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
@@ -18468,6 +18469,27 @@ size limits above. The group leaves out a copy that a Transform flattens to a li
 is left. An image that keeps spot inks is a group of images in each place, as described above; with
 `clippingMask`, each image in that group has its own clip group. A path whose Transform effects can't make all
 the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
+When only raster effects follow those Transform effects, such as a Drop Shadow, a blur or another Rasterize, they
+paint around the placed images, each on its own pixel grid. Such a list can draw the image up to 4,004 times: once
+in each place, and again in each place for every raster effect after the Transform effects. Past that, Rasterize
+makes one image of all the copies. When Transform effects follow a later Rasterize too, they place its image with
+the earlier ones inside it. The 1,001 places are then counted from that Rasterize, and the 4,004 draws through every
+image an earlier one is inside, with each Rasterize after a Transform effect counted as a raster effect. At most
+eight placed images are nested in the last one. When the images would pass 4,004 draws or that depth, the first
+Transform effects copy the art instead of an image, and the Rasterize after them makes its image of the copied art.
+As many of the later images as the limits allow stay nested. When the copied art can't be painted as one path, as
+with both a fill and a stroke, Rasterize makes one image of all the copies. An image is placed as often as the
+Transform effects ask, however many anchors its art has, but the copies stop before one reaches more than
+1,000,000,000 pt from the origin. Copies of the art stop at 2,000,000 anchors in all, and the rest are left out. After a Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the
+outline of the art in the places of the images. That outline stops at 2,000,000 anchors or about 8,000,000 drawn
+lines, the original's place first, and the images past it are clipped away. Places that overlap are followed as one
+area. When the art of such places is too complex to resolve, or winds more than eight times around a point, each of
+its subpaths is followed on its own with its holes filled in, or as its box, and Expand Appearance leaves the object
+as it is. Where the places of an image would need more than 2,000,000 anchors, a later Transform effect takes its
+reference point from the boxes of the places. PDF and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
+when any other raster effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a
+geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art. With
+a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels
