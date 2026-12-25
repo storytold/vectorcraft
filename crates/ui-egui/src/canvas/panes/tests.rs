@@ -1262,7 +1262,7 @@ fn a_zoom_asked_for_before_a_panes_fit_is_centered_on_the_artboard() {
     assert!(v.fit_zoom.is_none(), "Actual Size ran, not a fit");
     let win = (1, 1);
     let ppp = ctx.pixels_per_point();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), app.canvas_of(Some(win)));
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), app.canvas_of(Some(win)), false);
     let percent = |view: &CanvasView| scheme.percent(craft::behavior::canvas::zoom::device(view, ppp));
     let (shown, fitted) = (percent(&pane_view(&app, win)), percent(&pane_view(&app, (0, 1))));
     assert!((shown - 100.0).abs() < 1e-9, "Actual Size shows 100%: {shown}");
