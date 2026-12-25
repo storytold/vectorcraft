@@ -57,6 +57,30 @@ fn all_finite(p: &PathData) -> bool {
     p.subpaths.iter().flat_map(|s| &s.anchors).all(|a| a.p.x.is_finite() && a.p.y.is_finite() && a.h_in.x.is_finite() && a.h_out.y.is_finite())
 }
 
+/// Plug-in, 3D, Pathfinder and Vector Halftone effects can draw another shape for another paint;
+/// raster effects, color adjustments, Crop Marks and the built-in geometry effects do not.
+#[test]
+fn effects_shaped_by_the_paint_they_are_given() {
+    let with = |on_fill: bool, e: Effect| {
+        let mut n = Node::path(vectorcraft_doc::NodeId(1), square(), vectorcraft_doc::Appearance::default_art());
+        if on_fill {
+            n.appearance.items[0].effects_mut().push(e);
+        } else {
+            n.appearance.effects.push(e);
+        }
+        n
+    };
+    for on_fill in [false, true] {
+        for id in ["plugin.test.not-installed", EXTRUDE, REVOLVE, ROTATE, "pathfinder.add", addons::halftone::HALFTONE] {
+            assert!(has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, Effect { visible: false, ..fx(id, json!({})) })), "hidden {id}");
+        }
+        for id in ["stylize.dropShadow", "blur.gaussian", RASTERIZE, "stylize.roundCorners", "distort.transform", CROP_MARKS] {
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+        }
+    }
+}
+
 /// Every geometry effect with non-trivial parameters.
 fn geometry_cases() -> Vec<(&'static str, Value)> {
     let mut v = vec![
@@ -394,6 +418,20 @@ fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
     std::sync::Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(im))))
 }
 
+/// [`warp_test_image`] with its top right corner moved out.
+fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
+    let mut image = (*warp_test_image(id)).clone();
+    let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
+    image.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
+    std::sync::Arc::new(image)
+}
+
+/// A square path under the image of [`warp_test_image`].
+fn warp_test_square(id: u64) -> std::sync::Arc<Node> {
+    let path = shapes::rectangle(Rect::new(0.0, 60.0, 40.0, 100.0));
+    std::sync::Arc::new(Node::path(vectorcraft_doc::NodeId(id), path, vectorcraft_doc::Appearance::default()))
+}
+
 /// How many images `art` holds, and the keys they have.
 fn warp_test_images(art: &Node) -> (usize, std::collections::BTreeSet<String>) {
     let (mut n, mut keys) = (0, std::collections::BTreeSet::new());
@@ -436,6 +474,48 @@ fn warped_images_stay_within_the_object_budget() {
     let max = art.count() + 2 * cost;
     assert!(crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (400, k()));
+    // A limit on the work takes the pieces of both before they are made, or refuses them.
+    for (room, images) in [(2 * cost - 1, 2), (2 * cost, 400)] {
+        let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
+        let warped = warp(&mut art, 1);
+        let mut left = room;
+        let cut = || (crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX), 0);
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, cut);
+        assert_eq!(made, (images == 400).then_some((true, 0)), "room for {room} objects");
+        assert_eq!(warp_test_images(&art), (images, k()), "room for {room} objects");
+        assert!(images == 2 || left == 0, "{left} of {room} objects left");
+    }
+    // An image squashed to no height is not cut, so it takes no room from the image beside it:
+    // undistorted and squashed between two warps, or distorted and squashed after one.
+    for (distorted, after) in [(false, true), (true, false)] {
+        let squashed = if distorted { distorted_warp_test_image(2) } else { warp_test_image(2) };
+        let mut art = Node::group(NodeId(1), vec![squashed, warp_test_image(3)]);
+        let mut warped = warp(&mut art, 1);
+        if let Some(NodeKind::Image(im)) = art.children_mut().map(|c| &mut Arc::make_mut(&mut c[0]).kind) {
+            im.xf = Affine::scale_non_uniform(1.0, 0.0) * im.xf;
+        }
+        if after {
+            crate::reshape::mark_warped_images(&mut art, &lift, &none, false, &mut 0, &mut warped);
+        }
+        let mut left = cost;
+        let max = art.count() + cost;
+        let cut = || (crate::reshape::cut_warped_images_within(&mut art, &warped, max), 0);
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, cut);
+        assert_eq!((made, left), (Some((true, 0)), 0), "distorted: {distorted}");
+        assert_eq!(warp_test_images(&art), (201, k()), "distorted: {distorted}");
+    }
+    // A distorted image that a Warp bends and a Transform then flattens is not cut. A limit without
+    // room to measure it bent still refuses the art, as the Transform is placed by those bounds.
+    let (arc, flat) = (fx("warp.arc", json!({"bend": 50})), fx("distort.transform", json!({"scaleV": 0})));
+    let run = || {
+        let mut art = Node::group(NodeId(1), vec![distorted_warp_test_image(2), warp_test_square(3)]);
+        crate::reshape::reshape_leaves_within(&mut art, &[&arc, &flat], Budget::EFFECTS, None);
+        (art.children().and_then(|c| c[1].geometric_bounds()), 0)
+    };
+    let placed = run();
+    for (mut left, room) in [(cost - 1, false), (2 * cost, true)] {
+        assert_eq!(vectorcraft_doc::live::with_inner_placement_work(&mut left, run), room.then_some(placed), "room to measure: {room}");
+    }
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
     // second of them kept, with an image after them, and its image sits in a group of its own:
@@ -1626,14 +1706,32 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 
 #[test]
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
-    let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
-    let a = bloat.subpaths[0].anchors[0].p;
-    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
-    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
-    let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
-    let a = pucker.subpaths[0].anchors[0].p;
-    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
+    // The corner (0, 0) of the square around (50, 50), whose handles lie on it.
+    let corner = |amount: f64| {
+        let out = run("distort.puckerBloat", json!({"amount": amount}), &square());
+        assert_eq!(out.subpaths[0].anchors.len(), 4, "{amount}: no anchors are added");
+        out.subpaths[0].anchors[0]
+    };
+    let near = |p: Point, x: f64, y: f64| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+    // Where the anchor goes, on both axes; its handles go as far the other way.
+    for (amount, anchor) in [(50.0, 25.0), (-50.0, -25.0), (100.0, 50.0), (200.0, 100.0), (-200.0, -100.0)] {
+        let (a, handle) = (corner(amount), -anchor);
+        assert!(near(a.p, anchor, anchor), "{amount}: the anchor {a:?}");
+        assert!(near(a.h_in, handle, handle) && near(a.h_out, handle, handle), "{amount}: the handles {a:?}");
+    }
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
+}
+
+#[test]
+fn pucker_bloat_moves_a_curves_own_handles() {
+    use craft_geom::Anchor;
+    let (p, q) = (Point::new(0.0, 0.0), Point::new(100.0, 100.0));
+    let anchors = vec![Anchor::with_handles(p, p, Point::new(40.0, 0.0)), Anchor::with_handles(q, Point::new(100.0, 60.0), q)];
+    let path = PathData::single(SubPath::new(anchors, false));
+    let out = crate::distort::pucker_bloat(&path, Rect::new(0.0, 0.0, 100.0, 100.0), -50.0);
+    let [a, z] = [out.subpaths[0].anchors[0], out.subpaths[0].anchors[1]];
+    assert_eq!((a.p, a.h_out), (Point::new(-25.0, -25.0), Point::new(45.0, 25.0)));
+    assert_eq!((z.p, z.h_in), (Point::new(125.0, 125.0), Point::new(75.0, 55.0)));
 }
 
 #[test]

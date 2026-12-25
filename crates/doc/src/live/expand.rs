@@ -93,6 +93,11 @@ pub struct Hooks<'a> {
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
+    /// For [`expand_deep_hooks`] and [`expand_deep_mounted_hooks`]: whether the members of the group
+    /// around the object knock each other out. Each live object then becomes one element of the group
+    /// around it, as the canvas draws it: a blend object's group knocks out where its steps do, and
+    /// the group of any other live object does not. `None` keeps the objects' knockout settings.
+    pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
@@ -561,7 +566,9 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
 /// meet there, and the triangle that clips it reaches past them again. With more than 150 cells along
 /// each side, a few pieces scaled since they were cut can take the corners of a cell of nearly the
 /// same size, because the piece does not tell which it is ([`overlap_misfit`]). A piece whose triangle
-/// does not match one of a cell takes `f` at the triangle's own corners. Other objects, a piece without an area and one that `f` takes out of the finite plane stay as they are.
+/// does not match one of a cell, or that overlaps its neighbors in another way
+/// ([`crate::image_quad::distorted_art`]), takes `f` at the triangle's own corners. Other objects, a
+/// piece without an area and one that `f` takes out of the finite plane stay as they are.
 pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point) {
     let Some(clipped) = warp_piece_corners(n) else { return };
     let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
@@ -592,24 +599,23 @@ pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point) {
 /// map, so the three lines meet at the center of the piece in the pixels. The size of the piece gives
 /// the number of cells to within the overlap, and the center must be that of a cell. With about
 /// 50 cells or more along each side, cells of two counts can share a center: 85 and 82 both have one at a
-/// third of the width. The overlap then tells them apart ([`overlap_misfit`]).
+/// third of the width. The overlap then tells them apart ([`overlap_misfit`]). A piece whose overlap
+/// cannot be that function's, such as one of a distorted image's mesh ([`grown_triangle`]), has none.
 fn piece_pixels(im: &ImageObject, clipped: [Point; 3]) -> Option<[Point; 3]> {
-    /// How far, in cells, a corner can be off its line.
-    const OFF: f64 = 0.01;
+    /// How far, in cells, a corner can be off its line by rounding alone. Cells of two counts whose
+    /// centers differ are at least twice this apart, up to the most cells that [`MAX_GENERATED`] allows.
+    const OFF: f64 = 1e-4;
     /// How far the corner that moved least can have moved, as a part of its distance from the center.
     /// The overlap is at most 2% of a side, and one corner is at least half the longest side from the
     /// center.
     const GROWN: f64 = 0.04;
-    /// How far apart two distances off the lines can be by rounding alone. Cells of two counts whose
-    /// centers differ are at least twice this apart, up to the most cells that [`MAX_GENERATED`] allows.
-    const SAME: f64 = 1e-4;
     let (width, height) = (f64::from(im.width), f64::from(im.height));
     let inverse = im.xf.inverse();
     let at = clipped.map(|p| {
         let p = inverse * p;
         Point::new(p.x / width, p.y / height)
     });
-    let mut best: Option<(f64, f64, [Point; 3])> = None;
+    let mut best: Option<(f64, [Point; 3])> = None;
     for corners in [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]] {
         let corners = corners.map(Point::from);
         let center = Point::new((corners[0].x + corners[1].x + corners[2].x) / 3.0, (corners[0].y + corners[1].y + corners[2].y) / 3.0);
@@ -640,12 +646,12 @@ fn piece_pixels(im: &ImageObject, clipped: [Point; 3]) -> Option<[Point; 3]> {
             }
             let pixels = corners.map(|p| Point::new((p.x + cell.x) / k * width, (p.y + cell.y) / k * height));
             let misfit = overlap_misfit(pixels.map(|p| im.xf * p), moved);
-            if best.is_none_or(|(other, least, _)| if (off - other).abs() <= SAME { misfit < least } else { off < other }) {
-                best = Some((off, misfit, pixels));
+            if misfit < best.map_or(f64::INFINITY, |(least, _)| least) {
+                best = Some((misfit, pixels));
             }
         }
     }
-    best.map(|(_, _, pixels)| pixels)
+    best.map(|(_, pixels)| pixels)
 }
 
 /// How badly the overlap of a piece fits [`overlapped_triangle`]: less than `FITS` when it fits.
@@ -1261,14 +1267,19 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
-        let g = expanded_group_hooks(n, hooks);
+        let mut g = expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks });
         if !Generating::charge(g.count()) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
+        }
+        if let Some(enclosing) = hooks.in_knockout {
+            let steps = matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(enclosing) && crate::blend::knockout_shows(&g);
+            g.knockout = if steps { crate::Knockout::On } else { crate::Knockout::Off };
         }
         g
     } else {
         n.clone()
     };
+    let hooks = Hooks { in_knockout: hooks.in_knockout.map(|enclosing| out.knocks_out(enclosing)), ..hooks };
     let geometry_children = geometry_children(&out);
     let clips = out.clips();
     if let Some(ch) = out.children_mut() {
@@ -1453,6 +1464,12 @@ pub fn counts_work() -> bool {
 /// placement limit running here limits the work ([`counts_work`]).
 pub fn reserve_copy_work(subpaths: usize) -> bool {
     !counts_work() || PlacementBudget::reserve(subpaths)
+}
+
+/// Does the placement limit running here have room for `count` more objects, when it limits the work
+/// ([`counts_work`])? Takes nothing from it, and does not make it refuse art.
+pub fn has_work_room(count: usize) -> bool {
+    !counts_work() || PlacementBudget::left() >= count && !PlacementBudget::refused()
 }
 
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
@@ -1724,6 +1741,15 @@ mod placement_tests {
         assert_eq!(left, 10, "a limit on the objects of the result");
         assert!(with_inner_placement_work(&mut left, || (reserve_copy_work(4), 0)).is_some());
         assert_eq!(left, 6, "a limit on the work");
+    }
+
+    #[test]
+    fn asking_for_work_room_takes_nothing_and_refuses_nothing() {
+        let mut left = 10;
+        assert!(with_placement_work(&mut left, || (assert!(has_work_room(11)), 0)).is_some(), "a limit on the objects of the result");
+        assert!(with_inner_placement_work(&mut left, || (assert!(!has_work_room(11) && has_work_room(10)), 0)).is_some());
+        assert_eq!(left, 10, "nothing is taken");
+        assert!(with_inner_placement_work(&mut left, || (assert!(!reserve_copy_work(11) && !has_work_room(1)), 0)).is_none());
     }
 
     #[test]
