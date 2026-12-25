@@ -1844,6 +1844,155 @@ fn baked(n: Option<&Node>) -> bool {
     n.is_some_and(|n| !matches!(n.kind, NodeKind::SymbolInstance { .. }))
 }
 
+/// An instance inside the art of another that is drawn before the effects around it reshape its art
+/// counts toward the nested symbol art of the export, for an instance on its own and for one in a group
+/// with an effect. Past that limit it stays an instance, also when the art around it bakes.
+#[test]
+fn instances_drawn_inside_the_art_of_others_count_toward_the_exports_limit() {
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square)]));
+    add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(offset_instance(802, "Inner"))]));
+    let alone = offset_instance(900, "Outer");
+    let mut group = Node::group(NodeId(950), vec![Arc::new(alone.clone())]);
+    group.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+    for (what, n) in [("alone", alone), ("in a group", group)] {
+        let mut counted = |spent: u64| {
+            NESTED_NODES.set(spent);
+            NESTED_DROPPED.set(0);
+            let counting = COUNTING.replace(true);
+            let out = bake_node(&mut d, &n).unwrap_or_else(|| panic!("{what} is baked"));
+            COUNTING.set(counting);
+            assert!(baked(find(&out, 900)), "{what}: {out:?}");
+            let inner = find(&out, 802);
+            assert!(inner.is_some(), "{what}: the inner instance is gone: {out:?}");
+            (baked(inner), NESTED_NODES.replace(0))
+        };
+        let (drawn, spent) = counted(0);
+        assert!(drawn && spent >= 3, "{what}: {spent} objects of the inner art count");
+        let max = crate::SYMBOL_ART_MAX_NODES;
+        assert_eq!(counted(max - spent), (true, max), "{what}: room for all of it");
+        assert_eq!(counted(max), (false, max), "{what}: no room");
+    }
+}
+
+/// An instance inside the art of another whose art either limit refuses before it is made takes nothing
+/// from the other limit: one the group's total has no room for leaves the export's count as it was, and
+/// one the export has no room for leaves the group's total to the next instance. One whose mask is not
+/// drawn, with no more members to visit, leaves both as they were.
+#[test]
+fn an_instance_that_one_limit_refuses_takes_nothing_from_the_other() {
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square)]));
+    let inner = offset_instance(802, "Inner");
+    let nodes = crate::reshape::instance_art_nodes(&d, &inner).unwrap();
+    let made = crate::reshape::own_effects_art(Some(&d), &inner).unwrap().count_with_masks() as u64;
+    let room = made.max(nodes);
+    assert!(2 * nodes > room, "{nodes} and {made} objects: not enough room for two");
+    // Is `n` drawn as a member, inside the art of another symbol, with `spent` nested objects counted?
+    let drawn_member = |n: &Node, spent: u64| {
+        NESTED_NODES.set(spent);
+        NESTED_DROPPED.set(0);
+        let counting = COUNTING.replace(true);
+        let mut group = Node::group(NodeId(950), vec![Arc::new(n.clone())]);
+        crate::group::in_symbols(&["Outer".to_string()], || crate::group::members_as_drawn(Some(&d), &mut group));
+        COUNTING.set(counting);
+        let member = find(&group, 802);
+        assert!(member.is_some(), "the instance is gone: {group:?}");
+        (baked(member), NESTED_NODES.replace(0))
+    };
+    let drawn = |spent: u64| drawn_member(&inner, spent);
+    assert_eq!(crate::group::with_placed_room(nodes - 1, || drawn(5)), (false, 5), "no room in the group");
+    let max = crate::SYMBOL_ART_MAX_NODES;
+    let (refused, next) = crate::group::with_placed_room(room, || (drawn(max), drawn(0)));
+    assert_eq!(refused, (false, max), "no room in the export");
+    assert!(next.0 && next.1 >= nodes, "the next instance has its room: {next:?}");
+    let mut shade = Node::path(NodeId(805), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    shade.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+    let mut masked = inner.clone();
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { linked: true, ..vectorcraft_doc::OpacityMask::new(shade, true) }));
+    let (refused, next) = crate::group::with_placed_room(room, || {
+        // The one visit left is for the instance itself.
+        (crate::group::with_members_left(1, || drawn_member(&masked, 5)), drawn(0))
+    });
+    assert_eq!(refused, (false, 5), "the mask has no visits left");
+    assert!(next.0 && next.1 >= nodes, "the next instance has its room after it: {next:?}");
+}
+
+/// The instances in the repeats with effects of a group that keeps its type share one total: with room
+/// for the art of one of them, the other stays an instance, and the type stays type either way.
+#[test]
+fn the_instances_in_the_live_members_of_a_group_that_keeps_its_type_share_one_total() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square)]));
+    let inner = offset_instance(802, "Inner");
+    let nodes = crate::reshape::instance_art_nodes(&d, &inner).unwrap();
+    let made = crate::reshape::own_effects_art(Some(&d), &inner).unwrap().count_with_masks() as u64;
+    assert!(nodes > 0);
+    let repeat = |id: u64| {
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(inner.clone())], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let mut n = Node::new(NodeId(id), NodeKind::Repeat(grid));
+        n.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+        Arc::new(n)
+    };
+    let mut group = Node::group(NodeId(950), vec![Arc::new(type_node(60)), repeat(951), repeat(952)]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+    // How many type objects and how many instances are left in the group.
+    let left = |room: u64| {
+        let art = crate::group::starting_with_placed_room(room, || container_keeping_type(&d, &group)).expect("the group keeps its type");
+        let (mut text, mut instances) = (0, 0);
+        art.walk(&mut |c| {
+            text += usize::from(matches!(c.kind, NodeKind::Text(_)));
+            instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. }));
+        });
+        (text, instances)
+    };
+    assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (1, 0), "room for both");
+    assert_eq!(left(made.max(nodes) + nodes - 1), (1, 1), "room for one");
+}
+
+/// The art of an instance in the Repeat of a group whose type is outlined counts once toward an
+/// export's limit on nested symbol art, as it does in the group without the type: the group is
+/// evaluated a second time after no type in it could stay type.
+#[test]
+fn nested_symbol_art_beside_type_that_is_outlined_counts_once() {
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square.clone())]));
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(offset_instance(802, "Inner"))], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let mut repeat = Node::new(NodeId(951), NodeKind::Repeat(grid));
+    repeat.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+    let mut counted = |beside: Node| {
+        // A group with an effect of its own outlines the type in it.
+        let mut inner = Node::group(NodeId(952), vec![Arc::new(beside)]);
+        inner.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        let mut group = Node::group(NodeId(950), vec![Arc::new(inner), Arc::new(repeat.clone())]);
+        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+        let (out, counted) = counting_nested(|| {
+            INSTANCE_DEPTH.set(1);
+            let out = bake_node(&mut d, &group);
+            INSTANCE_DEPTH.set(0);
+            out
+        });
+        assert!(out.is_some(), "the group is baked");
+        counted
+    };
+    let once = counted(square);
+    assert!(once.0 > 0 && once.1 == 0, "{once:?}");
+    assert_eq!(counted(type_node(60)), once);
+}
+
 /// Clip group 704 whose clipping path is `region`, clipping instance 705 of the symbol "Drawn".
 fn clipping_to(region: Node) -> Node {
     let clipped = instance(705, "Drawn", craft_geom::Affine::IDENTITY);
@@ -2144,6 +2293,31 @@ fn an_envelope_in_a_clipping_path_bends_the_instances_in_a_linked_mask() {
     assert_eq!(instances, 0, "the mask holds the instance's art");
 }
 
+/// The instance with an effect of its own in an envelope that has an effect too stays as it is in a
+/// clipping path.
+#[test]
+fn an_envelope_with_an_effect_in_a_clipping_path_keeps_an_instance_with_its_own() {
+    let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let mut envelope = Node::new(
+        NodeId(703),
+        NodeKind::Envelope {
+            content: vec![Arc::new(square), Arc::new(offset_instance(701, "Plain"))],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    envelope.appearance.effects.push(fx("distort.transform", json!({"moveH": 100.0})));
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Plain", Node::path(NodeId(801), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), Appearance::default_art()));
+    let art = with_clipping_path(true, || crate::reshape::reshape(Some(&d), &envelope, None)).expect("the envelope's art");
+    let mut instances = 0;
+    art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(instances, 1, "the clipping path keeps the instance");
+}
+
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
 /// symbol's effects make included: art that fits exactly takes the last of the budget, and art
 /// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.
@@ -2243,6 +2417,59 @@ fn distorted_repeater(id: u64) -> Node {
     let effects = vec![fx("distort.transform", json!({"moveH": 20}))];
     grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
     Node::new(NodeId(id), NodeKind::Repeat(spec))
+}
+
+/// On export, the group that a distorted Repeater becomes holds its live objects as they are, and the
+/// images in them share one total when the boundary's effects are applied: with room for the art of one
+/// image, the others keep their own effect.
+#[test]
+fn the_images_in_the_live_members_of_an_exported_distorted_repeater_share_one_total() {
+    let d = Document::new(400.0, 400.0);
+    let image = |id: u64| {
+        let pixels = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(pixels)));
+        n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        n
+    };
+    let repeat = |id: u64| {
+        let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(image(id + 1))], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let mut n = Node::new(NodeId(id), NodeKind::Repeat(spec));
+        n.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+        Arc::new(n)
+    };
+    let mut repeater = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut repeater.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(Node::group(NodeId(901), vec![repeat(910), repeat(920)]));
+    let group = crate::expanded_live_group(Some(&d), &repeater);
+    let mut live = 0;
+    group.walk(&mut |c| live += usize::from(matches!(c.kind, NodeKind::Repeat(_))));
+    assert!(live >= 2, "{live} live objects in the copies");
+    // How many images are drawn, and how many geometry effects are left on objects.
+    let left = |room: u64| {
+        let art = crate::group::starting_with_placed_room(room, || evaluate_container(Some(&d), &group)).expect("the boundary's effects");
+        let (mut images, mut effects) = (0, 0);
+        art.walk(&mut |c| {
+            images += usize::from(matches!(c.kind, NodeKind::Image(_)));
+            effects += crate::reshape::geometry_effects(c).len();
+        });
+        (images, effects)
+    };
+    let nodes = crate::reshape::image_art_nodes(&image(1));
+    let made = crate::reshape::own_effects_art(Some(&d), &image(1)).unwrap().count_with_masks() as u64;
+    assert!(nodes > 0);
+    assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (live, 0), "room for all");
+    assert_eq!(left(made.max(nodes) + nodes - 1), (live, live - 1), "room for one");
 }
 
 /// The distorted Repeaters of one bake share the objects they may generate, whichever effects of
@@ -2829,6 +3056,38 @@ fn copies_of_the_frame_of_type_stay_within_the_anchor_limit() {
         assert_eq!(baked(copies.anchors), copies, "on its stroke {on_stroke}");
         assert_eq!(baked(copies.anchors - 1), BakedCopies { anchors: 0, left_out: true }, "on its stroke {on_stroke}");
     }
+}
+
+/// Each new ID that the pieces of drawn objects in mask art get is reported: those of a path's art, of a
+/// symbol instance's art, and of a path's art in the mask of an object in either.
+#[test]
+fn fresh_ids_report_the_new_ids_of_drawn_pieces_in_masks() {
+    let mut d = Document::new(100.0, 100.0);
+    d.raise_next_id(10_000);
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let drawn = |id, pieces: Vec<Node>, instance| {
+        let mut art = Node::group(NodeId(id), pieces.into_iter().map(Arc::new).collect());
+        (art.extras_mut().drawn_object, art.extras_mut().drawn_instance) = (true, instance);
+        art
+    };
+    // The piece of a path's art has the ID of its object.
+    let path = |id| drawn(id, vec![square(id)], false);
+    let of_instance = drawn(9040, vec![square(9041), masked_square(9042, path(9043), false)], true);
+    let mask = Node::group(NodeId(9020), vec![Arc::new(path(9030)), Arc::new(masked_square(9035, path(9036), false)), Arc::new(of_instance)]);
+    let mut n = masked_square(9010, mask, false);
+    let ids = |n: &Node| {
+        let mut ids = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| ids.push(c.id));
+        ids
+    };
+    let before = ids(&n);
+    let mut renamed = vec![];
+    fresh_ids_with(&mut d, &mut n, &mut HashSet::new(), None, &mut |old, new| renamed.push((old, new)));
+    let mut changed: Vec<_> = before.into_iter().zip(ids(&n)).filter(|(old, new)| old != new).collect();
+    changed.sort();
+    renamed.sort();
+    assert_eq!(changed.iter().map(|(old, _)| old.0).collect::<Vec<_>>(), [9030, 9036, 9041, 9042, 9043]);
+    assert_eq!(renamed, changed, "each new ID is reported once");
 }
 
 /// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.

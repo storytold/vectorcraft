@@ -70,9 +70,9 @@ pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
     expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
     expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
-    expanded_repeat_group_drawing, generation_refusals, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
-    reserve_copy_work, reserve_placement_work, subtree_has_live, with_generation_budget, with_inner_placement_work, with_placement_work,
-    without_second_charge,
+    expanded_repeat_group_drawing, generation_refusals, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
+    mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, warp_piece_corners, with_generation_budget,
+    with_inner_placement_work, with_placement_work, without_second_charge,
 };
 pub(crate) use expand::{
     expanded_clip_group, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces,
@@ -1641,6 +1641,86 @@ mod tests {
         let piece = Arc::make_mut(&mut children[0]);
         piece.extras_mut().warp_piece = false;
         assert!(piece.knockout_outline().is_none());
+    }
+
+    /// A bending map moves the pieces of a mesh-warped image with the pixels at their corners, so that
+    /// the pieces still meet. The overlap of a thin, sheared piece reaches across several cells.
+    #[test]
+    fn moved_warp_pieces_keep_their_corners_where_the_map_takes_them() {
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        // A Warp effect cuts 10 cells along each side, and an envelope 4 to 16. With 40, the overlap
+        // makes a piece about as large as one of 39 cells. With 100, some pieces also have the center
+        // of a cell of 97 or 103 cells, and with 128 that of a cell of 131.
+        let counts = [4_usize, 10, 11, 16, 40, 100];
+        // On the page the image is as large as its pixels, thin and sheared, and so large that the
+        // overlap of a piece is half a point. The last two are cut into equilateral pieces, not bent.
+        for (xf, bent, counts) in [
+            (Affine::IDENTITY, 400.0, &counts[..]),
+            (Affine::new([1.0, 0.0, -0.5, 0.001, 0.0, 0.0]), 400.0, &counts[..]),
+            (Affine::scale(20.0), 400.0, &counts[..]),
+            (Affine::new([20.0, 0.0, -10.0, 10.0 * 3.0_f64.sqrt(), 0.0, 0.0]), f64::INFINITY, &[128][..]),
+            (Affine::new([60.0, 0.0, -30.0, 30.0 * 3.0_f64.sqrt(), 0.0, 0.0]), f64::INFINITY, &[100][..]),
+        ] {
+            let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / bent);
+            let im = crate::ImageObject { key: "pic".into(), width: 400, height: 400, xf, link: None, placement: Default::default(), pixels: None };
+            let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+            // The pieces as they were cut, and scaled out of proportion and in proportion since.
+            for since in [Affine::IDENTITY, Affine::scale_non_uniform(3.0, 0.5), Affine::scale(0.1)] {
+                for &cells in counts {
+                    let mut g = mesh_warp_image(&n, &im, &bend, cells, false, false);
+                    g.transform(since, true);
+                    let pieces = g.children().unwrap();
+                    assert_eq!(pieces.len(), 2 * cells * cells);
+                    for (at, piece) in pieces.iter().enumerate() {
+                        let mut piece = (**piece).clone();
+                        move_warp_piece(&mut piece, &next);
+                        let NodeKind::Image(moved) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                        // Two pieces a cell, by rows.
+                        let side = 400.0 / cells as f64;
+                        let (x, y) = (side * (at / 2 % cells) as f64, side * (at / (2 * cells)) as f64);
+                        let corner = if at % 2 == 0 { (side, 0.0) } else { (0.0, side) };
+                        for (dx, dy) in [(0.0, 0.0), (side, side), corner] {
+                            let p = Point::new(x + dx, y + dy);
+                            let want = next(since * bend(xf * p));
+                            let got = moved.xf * p;
+                            assert!(got.distance(want) < 1e-6, "{cells} cells, {xf:?} {since:?} piece {at}: {got:?} {want:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pieces of a distorted image reach past their triangles by a distance of their own. A bending
+    /// map takes the corners they are clipped by, so that they keep it.
+    #[test]
+    fn moved_pieces_of_a_distorted_image_keep_their_overlap() {
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.set_image_corners([(0.0, 0.0), (400.0, 30.0), (380.0, 300.0), (20.0, 200.0)].map(Point::from)).unwrap();
+        // With 4 cells the overlap is less than 2% of a side.
+        for cells in [4_usize, 8, 32] {
+            let g = warp_image_pieces(&n, &im, &|p| p, cells, (false, false), Some(0.5), None);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 2 * cells * cells);
+            for (at, piece) in pieces.iter().enumerate() {
+                let want = warp_piece_corners(piece).unwrap().map(next);
+                let mut piece = (**piece).clone();
+                move_warp_piece(&mut piece, &next);
+                let got = warp_piece_corners(&piece).unwrap();
+                let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
+                assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
+            }
+        }
     }
 
     /// Each piece of a mesh-warped colorized image keeps its color and whether it overprints.

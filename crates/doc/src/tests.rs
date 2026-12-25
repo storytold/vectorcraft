@@ -239,6 +239,12 @@ fn strip_ruler_guides_leaves_a_layers_art() {
     let mut left = vec![];
     n.walk(&mut |c| left.push(c.id));
     assert_eq!(left, [layer, a, b, sub]);
+    // The art on the layer, as an editing mode stores it, is the same without the layer.
+    let art = d.edit_layer_art(layer).unwrap();
+    assert_eq!(art.iter().map(|n| n.id).collect::<Vec<_>>(), [a, b, sub]);
+    assert!(art[2].children().is_some_and(Vec::is_empty), "the sublayer comes without its guide");
+    assert!(std::sync::Arc::ptr_eq(&art[0], &d.layers[0].children().unwrap()[0]), "an object is not copied");
+    assert!(d.edit_layer_art(a).is_none(), "an object that is not a layer has none");
     // Other nodes hold none and are left as they are.
     let mut p = d.node(a).unwrap().clone();
     p.strip_ruler_guides();
