@@ -2874,8 +2874,14 @@ mod tests {
         text.appearance.effects.push(Effect { id: "distort.transform".into(), params: copies, visible: true });
         // It has no strokes to map from, so what its type paints is its second way.
         assert_eq!(stroked_margin(vec![Arc::new(text.clone())]), None);
-        let once = EffectWork::new(1_000_000, 1_000_000).work_out(&text).unwrap().anchors();
-        assert!(once > 0, "{once}");
+        let entries = [("AIDeformStyle", 1.0), ("AIDeformOptionsKey", 1.0), ("DeformStyle", 1.0), ("DeformValue", 0.3)];
+        let entries = entries.map(|(key, value)| (Some(key.to_string()), vec![super::super::obj::V::Num(value)])).to_vec();
+        let obj = Obj { entries, ..Default::default() };
+        let cost = |n: &Node| EffectWork::new(1_000_000, 1_000_000).work_out(n).unwrap().anchors();
+        // What one drawing of the envelope takes, and measuring its type.
+        let kind = live(&obj, Some(Node::group(NodeId(901), vec![])), vec![text.clone()], 1.0).unwrap();
+        let (drawing, measuring) = (cost(&Node::new(NodeId(902), kind)), cost(&text));
+        assert!(measuring > 0 && drawing > measuring, "{drawing} {measuring}");
         let settled = |anchors: usize| {
             let mut doc = Document::new(100.0, 100.0);
             let (layer, drawn, slot_id) = (doc.layers[0].id, doc.alloc_id(), doc.alloc_id());
@@ -2884,10 +2890,8 @@ mod tests {
             doc.insert(Some(layer), 0, art).unwrap();
             let mut slot = Node::group(slot_id, vec![]);
             slot.name = Some("\u{0}text0:0".into());
-            let entries = [("AIDeformStyle", 1.0), ("AIDeformOptionsKey", 1.0), ("DeformStyle", 1.0), ("DeformValue", 0.3)];
-            let entries = entries.map(|(key, value)| (Some(key.to_string()), vec![super::super::obj::V::Num(value)])).to_vec();
             let envelope = TypedEnvelope {
-                obj: Obj { entries, ..Default::default() },
+                obj: obj.clone(),
                 before: Some(Node::group(doc.alloc_id(), vec![])),
                 inner: vec![slot],
                 drawn,
@@ -2897,11 +2901,13 @@ mod tests {
             let mut warped = WarpedType { envelopes: vec![envelope], checks: 8, spent, ..Default::default() };
             let settled = warped.settle_envelopes(&mut doc, |_, _| Some((NodeId(900), text.clone())));
             assert!(doc.node(drawn).is_some(), "{anchors}: the drawn art stays");
-            (settled.live, settled.kept, warped.checks)
+            (settled.live, settled.kept, warped.checks, warped.spent.work.anchors())
         };
         // One drawing, then an anchor less than measuring takes: the second way isn't checked.
-        assert_eq!(settled(2 * once - 1), (0, vec![TypeKept::Budget], 7));
-        let (live, kept, _) = settled(4 * once);
+        let (live, kept, checks, left) = settled(drawing + measuring - 1);
+        assert_eq!((live, kept, checks), (0, vec![TypeKept::Budget], 7));
+        assert!(left < measuring, "{left}: the drawing is spent, and what measuring took before it stopped");
+        let (live, kept, ..) = settled(1_000_000);
         assert_eq!((live, kept), (0, vec![TypeKept::Differs]));
     }
 
