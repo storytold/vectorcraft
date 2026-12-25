@@ -139,9 +139,9 @@ pub struct DxfImportDialog {
     version: String,
     choices: DxfChoices,
     opening: DxfChoices,
-    /// The picture of the layout the pump rendered last, with the layout's revision.
+    /// The picture the pump rendered last, with the revision of the choices it shows ([`Self::revision`]).
     preview: Option<(Revision, Arc<ColorImage>)>,
-    /// The layout and reference graph being imported off the UI thread.
+    /// The preview being imported off the UI thread, with the revision of its choices.
     pending_preview: Option<(Revision, std::sync::mpsc::Receiver<PreviewImport>)>,
     /// The import of a preview whose choices changed while it ran, left to end ([`pump`]).
     stale_preview: Option<std::sync::mpsc::Receiver<PreviewImport>>,
@@ -158,8 +158,8 @@ pub struct DxfImportDialog {
     can_pick: bool,
     /// The file access scope the dialog was opened in: its previews read references in it.
     scope: vectorcraft_engine::file_access::ScopeHandle,
-    /// The references whose drawings the shown preview read, each with the file read, and that
-    /// preview's revision.
+    /// The references whose drawings the shown preview read, each with the file read, and the
+    /// revision of the layout and located files it read them for ([`Self::reads_revision`]).
     read: Option<(Revision, Vec<(String, String)>)>,
     /// The choices of the OK that waits: they stay as filed until the app answers it, so the import
     /// uses the choices the dialog shows and the preview it keeps conversions from is theirs.
@@ -211,7 +211,7 @@ impl DxfImportDialog {
         }
     }
 
-    /// The revision of the shown layout while its picture has not been handed over ([`set_preview`](Self::set_preview)).
+    /// The revision of the current choices while their picture has not been handed over ([`set_preview`](Self::set_preview)).
     pub fn wanted_preview(&self) -> Option<Revision> {
         let wanted = self.revision();
         self.preview.as_ref().is_none_or(|(shown, _)| *shown != wanted).then_some(wanted)
@@ -219,15 +219,19 @@ impl DxfImportDialog {
 
     /// The revision of the preview of the current choices.
     fn revision(&self) -> Revision {
-        // A located external reference changes the picture too.
-        let c = &self.choices;
-        if c.xref_paths.is_empty() { Revision::of(&c.layout) } else { Revision::of(&(&c.layout, &c.xref_paths)) }
+        // Merging layers changes how the art stacks.
+        Revision::of(&(self.reads_revision(), self.choices.merge_layers))
     }
 
-    /// The references whose drawings the preview of the current choices read; `None` while that
-    /// preview is not done.
+    /// The revision of the layout and located files that a preview's `read` references are kept for.
+    fn reads_revision(&self) -> Revision {
+        Revision::of(&(&self.choices.layout, &self.choices.xref_paths))
+    }
+
+    /// Returns the references read by the last preview of the current layout and located files.
+    /// It returns `None` if no such preview has run or if the last one failed.
     fn read_now(&self) -> Option<&[(String, String)]> {
-        self.read.as_ref().filter(|(key, _)| *key == self.revision()).map(|(_, names)| names.as_slice())
+        self.read.as_ref().filter(|(key, _)| *key == self.reads_revision()).map(|(_, names)| names.as_slice())
     }
 
     /// File the choices for the app to judge, keeping the layout and located references they
@@ -255,15 +259,17 @@ impl DxfImportDialog {
         }
     }
 
-    /// Hands over the picture of the layout whose revision is `key`.
+    /// Hands over the picture of the choices whose revision is `key`.
     pub fn set_preview(&mut self, key: Revision, image: Arc<ColorImage>) {
         self.preview = Some((key, image));
     }
 
     /// Keep missing nested references available to Locate, and note which references the preview
-    /// whose revision is `key` read, with the files it read.
-    fn add_missing_xrefs(&mut self, key: Revision, imported: &vectorcraft_cad::Imported) {
-        self.read = Some((key, imported.read_xrefs.clone()));
+    /// of the current choices read, with the files it read. A preview that failed (`None`)
+    /// drops what an earlier one read, so [`shown_file`] goes by the files looked for at the start.
+    fn add_missing_xrefs(&mut self, imported: Option<&vectorcraft_cad::Imported>) {
+        self.read = imported.map(|imported| (self.reads_revision(), imported.read_xrefs.clone()));
+        let Some(imported) = imported else { return };
         let mut rows: std::collections::HashSet<String> = self.xrefs.iter().map(|row| row.name.clone()).collect();
         for x in &imported.missing_xrefs {
             if rows.insert(x.name.clone()) {
@@ -601,10 +607,10 @@ impl HoldsOk for DxfImportDialog {
 }
 
 /// The file the dialog shows as found for reference `x`, located at `located` if a file was
-/// located for it, when the preview of the current choices read the drawings of the references
-/// `read` (`None` while that preview is not done). A reference shows as found once that preview has
-/// read its drawing, as the file it read; a file that is missing, isn't a drawing or is too large
-/// shows as not found. Until the preview is done, a located file shows as not found.
+/// located for it: the one the preview read, from the references it `read`. A file that is missing,
+/// isn't a drawing or is too large shows as not found. While the preview has yet to run, or when it
+/// failed, `read` is `None`: a located reference shows as not found, and any other shows `x.found`,
+/// which the dialog looked for when it opened without reading it.
 fn shown_file<'a>(x: &'a XrefRow, located: Option<&'a str>, read: Option<&'a [(String, String)]>) -> Option<&'a str> {
     // Names match in any case, as the import matches them.
     let upper = x.name.to_uppercase();
@@ -894,9 +900,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let image = imported.as_ref().and_then(|r| render_preview(app, ctx, &r.document)).unwrap_or_else(empty_preview);
         windows.with(|h| {
             if let Some(dialog) = h.get_mut::<DxfImportDialog>() {
-                if let Some(imported) = &imported {
-                    dialog.add_missing_xrefs(key, imported);
-                }
+                dialog.add_missing_xrefs(imported.as_ref());
                 dialog.xref_held = held;
                 dialog.set_preview(key, image);
             }
@@ -918,7 +922,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     // References are read in the file access scope the dialog was opened in.
     let Some((key, file, choices, path, scope)) = wanted else { return };
-    let o = vectorcraft_cad::ImportOptions { layout: Some(choices.layout), fit: true, xref_paths: choices.xref_paths, ..Default::default() };
+    let o = vectorcraft_cad::ImportOptions {
+        layout: Some(choices.layout),
+        fit: true,
+        merge_layers: choices.merge_layers,
+        xref_paths: choices.xref_paths,
+        ..Default::default()
+    };
     if crate::opening::available() {
         let (sender, pending) = std::sync::mpsc::channel();
         windows.with(|h| {
@@ -948,9 +958,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let image = imported.as_ref().and_then(|r| render_preview(app, ctx, &r.document)).unwrap_or_else(empty_preview);
     windows.with(|h| {
         if let Some(dialog) = h.get_mut::<DxfImportDialog>() {
-            if let Some(imported) = &imported {
-                dialog.add_missing_xrefs(key, imported);
-            }
+            dialog.add_missing_xrefs(imported.as_ref());
             dialog.xref_held = held;
             dialog.set_preview(key, image);
         }
@@ -1028,21 +1036,22 @@ pub(super) mod tests {
     fn canceled_choice_keeps_the_original_import(field: &str) {
         let mut panel = actual_dialog();
         let original = host::fields(&panel.app(), KIND);
-        assert_eq!(preview_key(&panel), Some(Revision::of(&"Model".to_owned())));
+        let model = preview_key(&panel);
+        assert!(model.is_some(), "the model space is previewed");
         panel.click_role(field, Role::COMBO_BOX);
         panel.key(Key::ArrowDown, Modifiers::NONE);
         panel.frame();
         let changed = host::fields(&panel.app(), KIND);
         if field == "Layout" {
             assert_eq!(changed["layout"], "Layout1");
-            assert_eq!(preview_key(&panel), Some(Revision::of(&"Layout1".to_owned())), "the proposed layout is previewed");
+            assert!(preview_key(&panel).is_some_and(|key| Some(key) != model), "the proposed layout is previewed");
         } else {
             assert_eq!(changed["unit"], "Centimeters");
         }
         panel.key(Key::Escape, Modifiers::NONE);
         panel.frame();
         assert_eq!(host::fields(&panel.app(), KIND), original, "Escape restores the choices normal OK will import");
-        assert_eq!(preview_key(&panel), Some(Revision::of(&"Model".to_owned())));
+        assert_eq!(preview_key(&panel), model);
         accept_and_check_width(&mut panel, Unit::Millimeters, 100.0 * Unit::Millimeters.points());
     }
 
@@ -1054,6 +1063,114 @@ pub(super) mod tests {
     #[test]
     fn actual_unit_popup_escape_restores_the_import_unit() {
         canceled_choice_keeps_the_original_import("Unit");
+    }
+
+    /// Three filled squares over each other: red on layer A, green on B, then blue on A.
+    fn interleaved_layers() -> Vec<u8> {
+        let mut pairs = vec![(0, "SECTION"), (2, "ENTITIES")];
+        for (layer, color) in [("A", "1"), ("B", "3"), ("A", "5")] {
+            pairs.extend([(0, "SOLID"), (8, layer), (62, color)]);
+            pairs.extend([(10, "0"), (20, "0"), (11, "10"), (21, "0"), (12, "0"), (22, "10"), (13, "10"), (23, "10")]);
+        }
+        pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+        pairs.iter().map(|(c, v)| format!("{c:>3}\n{v}\n")).collect::<String>().into_bytes()
+    }
+
+    /// The primary color stronger than the others in the middle of `image`; `none` for white, gray or nothing drawn.
+    fn middle(image: &ColorImage) -> &'static str {
+        let [w, h] = image.size;
+        let c = image.pixels[h / 2 * w + w / 2];
+        let (r, g, b) = (c.r(), c.g(), c.b());
+        if r > g.max(b) {
+            "red"
+        } else if g > r.max(b) {
+            "green"
+        } else if b > r.max(g) {
+            "blue"
+        } else {
+            "none"
+        }
+    }
+
+    #[test]
+    fn the_preview_stacks_merged_layers_as_ok_imports_them() {
+        let mut panel = Panel::new(host::app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 800.0));
+        let previewed = |panel: &Panel| {
+            let image = panel.app().dialogs().unwrap().with(|h| h.get::<DxfImportDialog>().unwrap().preview.as_ref().map(|(_, i)| i.clone()));
+            middle(&image.expect("the drawing is previewed"))
+        };
+        // Separate layers stack in the order their art first comes in; merged art stacks in the order it comes in.
+        for (merge, top) in [(false, "green"), (true, "blue")] {
+            io::open_bytes(&mut panel.app(), "stack.dxf", &interleaved_layers(), None).unwrap();
+            panel.frame();
+            assert_eq!(previewed(&panel), "green");
+            // On, off and on again: each click redraws the preview.
+            let clicks: &[&str] = if merge { &["blue", "green", "blue"] } else { &[] };
+            for clicked in clicks {
+                panel.click("Merge Layers");
+                panel.frame();
+                assert_eq!(previewed(&panel), *clicked);
+            }
+            assert_eq!(host::fields(&panel.app(), KIND)["mergeLayers"], merge);
+            assert_eq!(previewed(&panel), top, "merge: {merge}");
+            panel.click("OK");
+            panel.frame();
+            assert!(!host::is_open(&panel.app(), KIND));
+            let mut app = panel.app();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let doc = app.session.active().unwrap().doc.clone();
+            assert_eq!(middle(&render_preview(&mut app, &ctx, &doc).unwrap()), top, "OK imports what was previewed, merge: {merge}");
+        }
+    }
+
+    #[test]
+    fn a_located_file_stays_shown_while_the_merged_preview_runs() {
+        let (host_path, moved, _gone) = missing_reference("merge-shown");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            let jobs = preview_jobs(&mut app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            let bytes = std::fs::read(&host_path).unwrap();
+            io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+            set(&app, "xrefPaths", json!({"Plan": moved}));
+            pump(&mut app, &ctx);
+            assert_eq!(jobs.run_all(), 1);
+            pump(&mut app, &ctx);
+            let found = [("Plan".to_string(), Some(moved.clone()))];
+            assert_eq!(shown(&app), found);
+            set(&app, "mergeLayers", json!(true));
+            pump(&mut app, &ctx);
+            assert_eq!(jobs.waiting(), 1, "the merged drawing gets a preview of its own");
+            assert_eq!(shown(&app), found, "merging layers reads the same files");
+            assert_eq!(jobs.run_all(), 1);
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), found);
+            // A file gone before the preview reads it shows as not found once that preview is done.
+            let moved = std::path::PathBuf::from(&moved);
+            let away = moved.with_extension("away");
+            std::fs::rename(&moved, &away).unwrap();
+            set(&app, "mergeLayers", json!(false));
+            pump(&mut app, &ctx);
+            assert_eq!(jobs.run_all(), 1);
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), [("Plan".to_string(), None)]);
+            std::fs::rename(&away, &moved).unwrap();
+            set(&app, "mergeLayers", json!(true));
+            pump(&mut app, &ctx);
+            assert_eq!(jobs.run_all(), 1);
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), found);
+            // A preview that fails drops what the one before it read.
+            set(&app, "mergeLayers", json!(false));
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), found);
+            let (failed, result) = std::sync::mpsc::channel();
+            failed.send(None).unwrap();
+            app.dialogs().unwrap().with(|h| h.get_mut::<DxfImportDialog>().unwrap().pending_preview.as_mut().unwrap().1 = result);
+            pump(&mut app, &ctx);
+            assert_eq!(shown(&app), [("Plan".to_string(), None)]);
+        });
     }
 
     /// In a translated interface the Unit menu and the drawing's declared unit under the preview show the unit in that
@@ -2301,7 +2418,7 @@ pub(super) mod tests {
 
     #[test]
     fn changed_choices_discard_a_pending_preview() {
-        for (field, value) in [("layout", json!("Missing")), ("xrefPaths", json!({}))] {
+        for (field, value) in [("layout", json!("Missing")), ("xrefPaths", json!({})), ("mergeLayers", json!(true))] {
             let (host_path, moved, _gone) = missing_reference(field);
             crate::opening::tests::with_threads(|| {
                 let mut app = host::app();
