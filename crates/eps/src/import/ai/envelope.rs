@@ -37,8 +37,8 @@ use vectorcraft_doc::live::{
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeAlign,
-    StrokeLayer,
+    Appearance, AppearanceItem, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind, OpacityMask, PatternDef,
+    StrokeAlign, StrokeLayer,
 };
 
 use super::masked_type::{InMask, fits, objects_in_masks, replace_in_masks};
@@ -60,6 +60,11 @@ pub(crate) const WARPED_TYPE_DRAWN: &str = "warped text objects that came in as 
 /// letters or holds more than painted paths.
 pub(crate) const WARPED_TYPE_KEPT: &str = "warped text objects that stay type because the art saved with them can't take their place";
 
+/// The note, before how many, for objects in opacity masks that come in as their drawn looks because
+/// they differ from those by more than a page has left to allow ([`WarpedType::settle_masked`]).
+pub(crate) const MASKED_LOOKS_DRAWN: &str =
+    "objects in opacity masks that came in as their drawn look because their differences from it add up to too much of the page";
+
 /// The note for an envelope that keeps its drawn art: [`TYPE_DRAWN`] for an envelope of type
 /// (`typed`), else [`DRAWN`].
 pub(crate) fn drawn_note(typed: bool) -> &'static str {
@@ -70,8 +75,9 @@ pub(super) const MAX_PENDING: usize = 64;
 /// The most envelopes and warped text objects one import draws to check; more keep their drawn art.
 pub(crate) const MAX_CHECKED: usize = 256;
 /// The most comparisons with pages those checks, and those of [`MAX_DASH_CHECKS`] on type in opacity
-/// masks, make in one import, one for each page an object is on ([`drawn_alike`]); an object that
-/// needs more keeps its drawn art.
+/// masks, make in one import, one for each page an object is on ([`drawn_alike`]), the comparisons of
+/// the other objects in opacity masks ([`WarpedType::settle_masked`]) among them; an object that needs
+/// more keeps its drawn art.
 pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECKS);
 /// The most objects whose strokes have dashes aligned to corners or one centered width array that
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
@@ -811,8 +817,9 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Opt
     Some((any, solid, inked))
 }
 
-/// The differences from their drawn art that the live envelopes, the warped type and the type with
-/// dashes aligned to corners in opacity masks of one import may add up to on each page the art may be
+/// The differences from their drawn art that the live envelopes, the warped type and, in opacity masks,
+/// the type with dashes aligned to corners and the objects checked against their drawn looks
+/// ([`WarpedType::masked`]) of one import may add up to on each page the art may be
 /// compared with, as shares of that page drawn as the page check draws it: half of what that check
 /// allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]), so they never make the file open from its PDF
 /// part instead. Each page has its own share.
@@ -928,16 +935,23 @@ pub(crate) struct TypedSettled {
 /// Hidden text objects, each with the id of the type a live envelope holds in its place.
 type Retyped = Vec<(NodeId, NodeId)>;
 
-/// The text objects read with a Warp or with dashes aligned to corners and the envelopes of type,
-/// and what the import has left of the budgets for checks ([`drawn_alike`]). Type is laid out after
-/// the layers are read, so these wait for that ([`Self::settle_with`], [`Self::settle_dashed`],
-/// [`Self::settle_envelopes`]).
+/// The text objects read with a Warp or with dashes aligned to corners, the envelopes of type and the
+/// objects in opacity masks checked against their drawn looks, and what the import has left of the
+/// budgets for checks ([`drawn_alike`]). Type is laid out, and what shows is known, after the layers
+/// are read, so these wait for that ([`Self::settle_with`], [`Self::settle_dashed`],
+/// [`Self::settle_envelopes`], [`Self::settle_masked`]).
 #[derive(Debug, Default)]
 pub struct WarpedType {
     pub(super) looks: Vec<WarpedLook>,
     pub(super) dashed: Vec<DashedLook>,
     /// How many of [`MAX_DASH_CHECKS`] the layers left for [`Self::dashed`].
     pub(super) dash_checks: usize,
+    /// The objects other than type in the art of opacity masks that VectorCraft may draw a little apart
+    /// from their drawn looks, by id, each with that look: those with dashes aligned to corners or a
+    /// centered width array, images with a Warp and groups with drawn looks put back in them. Whether a
+    /// mask shows, and so whether the page shows the difference, is known once the layers are read
+    /// ([`Self::settle_masked`]).
+    pub(super) masked: BTreeMap<NodeId, Node>,
     pub(super) envelopes: Vec<TypedEnvelope>,
     pub(super) checks: usize,
     pub(super) spent: Spent,
@@ -1378,6 +1392,96 @@ impl WarpedType {
         replace_in_masks(&mut doc.layers, aside, looks_in_masks, HashSet::new());
         (replaced, kept)
     }
+
+    /// Replace each object of [`Self::masked`] whose differences from its drawn look are more than what
+    /// is left of the share of a page it is on, or of the comparisons with pages ([`Spent`],
+    /// [`MAX_PAGE_COMPARISONS`]), with that look, in the order they were read. They are in the opacity
+    /// masks of `doc`'s layers and of the art kept `aside` (each with how deep it would be), whose shown
+    /// art the comparisons with the page see. An object in a mask that doesn't show takes no share, and
+    /// one that another of them holds is compared as part of that one ([`held_by_others`]). One whose
+    /// place takes no other object ([`can_go`]), as where it clips the group around it, stays with
+    /// what it holds, and so does one whose look would nest past the depth limit; what they differ by
+    /// counts all the same. Returns how many were replaced.
+    pub(crate) fn settle_masked(&mut self, doc: &mut Document, aside: &mut [(usize, &mut Node)]) -> usize {
+        let masked = std::mem::take(&mut self.masked);
+        if masked.is_empty() || self.pages.is_empty() {
+            return 0;
+        }
+        let mut found = objects_in_masks(&doc.layers, aside, &masked.keys().copied().collect());
+        let held = held_by_others(&found, &masked);
+        let layer = doc.alloc_id();
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+        let mut looks = HashMap::new();
+        // No more objects are drawn than there can be comparisons, those on no page among them.
+        let mut checks = MAX_PAGE_COMPARISONS;
+        for (id, mut look) in masked {
+            let own = found.remove(&id).filter(|f| f.shown && !held.contains(&id));
+            let Some(InMask { node: whole, depth, can_go, .. }) = own else { continue };
+            let (mut live, mut drawn) = (whole.clone(), look.clone());
+            // The mask would be on either, so what it covers is compared too.
+            if mask_for(&whole, &look).is_some() {
+                live.extras_mut().mask = None;
+            }
+            for n in [&mut live, &mut drawn] {
+                (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+            }
+            take_place(&mut look, &whole);
+            let stays = !can_go || !fits(&look, depth);
+            let alike = checks > 0 && alike_on_pages(&live, &drawn, layer, &shared, &self.pages, &mut self.spent, stays);
+            checks = checks.saturating_sub(1);
+            if !alike && !stays {
+                look.id = id;
+                looks.insert(id, look);
+            }
+        }
+        let replaced = looks.len();
+        replace_in_masks(&mut doc.layers, aside, looks, HashSet::new());
+        replaced
+    }
+}
+
+/// The objects of `found` that another of them that shows holds where that one is compared with its look
+/// in `masked`: in it or in its opacity mask, but not in a mask that the look takes too ([`mask_for`]).
+fn held_by_others(found: &HashMap<NodeId, InMask>, masked: &BTreeMap<NodeId, Node>) -> HashSet<NodeId> {
+    // What an object holds is deeper than it is.
+    let mut outer: Vec<(usize, NodeId)> = found.iter().filter(|(_, f)| f.shown).map(|(id, f)| (f.depth, *id)).collect();
+    outer.sort_unstable();
+    let mut held = HashSet::new();
+    for (_, id) in outer {
+        let (false, Some(object), Some(look)) = (held.contains(&id), found.get(&id), masked.get(&id)) else { continue };
+        let mask = object.node.extras().mask.as_deref().filter(|_| mask_for(&object.node, look).is_none()).map(|m| &m.art);
+        for part in object.node.children().into_iter().flatten().chain(mask) {
+            vectorcraft_doc::swatches::walk_with_masks(part, &mut |n| {
+                if found.contains_key(&n.id) {
+                    held.insert(n.id);
+                }
+            });
+        }
+    }
+    held
+}
+
+/// The opacity mask of `whole`, which `look`, its drawn look, takes with its place unless it has masks.
+fn mask_for(whole: &Node, look: &Node) -> Option<Box<OpacityMask>> {
+    let mut masked = false;
+    look.walk(&mut |n| masked |= n.extras().mask.is_some());
+    whole.extras().mask.clone().filter(|_| !masked)
+}
+
+/// `look`, the drawn look of `whole`, takes its place: its name, visibility, lock, transparency, text
+/// wrap, attributes, perspective plane and opacity mask ([`mask_for`]). The look keeps its own id.
+pub(super) fn take_place(look: &mut Node, whole: &Node) {
+    if let Some(mask) = mask_for(whole, look) {
+        look.extras_mut().mask = Some(mask);
+    }
+    look.name = whole.name.clone().or(look.name.take());
+    (look.visible, look.locked, look.opacity, look.blend) = (whole.visible, whole.locked, whole.opacity, whole.blend);
+    (look.isolate, look.knockout, look.knockout_shape) = (whole.isolate, whole.knockout, whole.knockout_shape);
+    if let Some(wrap) = whole.extras().wrap {
+        look.extras_mut().wrap = Some(wrap);
+    }
+    super::read::take_attributes(look, whole);
+    super::take_plane(look, whole);
 }
 
 #[cfg(test)]
@@ -1640,11 +1744,7 @@ fn alike_within(
     if !paints(live, 0) && !paints(drawn, 0) {
         return true;
     }
-    let (Some(a), Some(b)) = (reach, drawn.visual_bounds()) else { return false };
-    let region = a.union(b).inflate(2.0, 2.0);
-    if !(region.is_finite() && region.width() > 0.0 && region.height() > 0.0) || region.width().max(region.height()) > 1e6 {
-        return false;
-    }
+    let Some(region) = compared_region(reach, drawn) else { return false };
     let scale = compare_scale(region);
     if weighed.is_some_and(|w| !w.shows_at(scale)) {
         return false;
@@ -1659,6 +1759,34 @@ fn alike_within(
     if share(solid) > MAX_SOLID || share(any) > MAX_ANY {
         return false;
     }
+    within_share(&x, &y, region, pages, spent, false)
+}
+
+/// Where an object that draws in `reach` and `drawn`, its drawn art, are compared: `None` when either
+/// draws nowhere or they are too large to compare.
+fn compared_region(reach: Option<Rect>, drawn: &Node) -> Option<Rect> {
+    let region = reach?.union(drawn.visual_bounds()?).inflate(2.0, 2.0);
+    let fits = region.is_finite() && region.width() > 0.0 && region.height() > 0.0 && region.width().max(region.height()) <= 1e6;
+    fits.then_some(region)
+}
+
+/// Do `live`, an object of a mask that shows, and `drawn`, its drawn look, differ within what `spent`
+/// leaves of each of `pages` they are on ([`within_share`])? They were compared more closely when they
+/// were read. Both are drawn on `layer`, as [`drawn_alike`] draws them. What an object that `stays`
+/// differs by is spent whatever is left.
+fn alike_on_pages(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent, stays: bool) -> bool {
+    if !paints(live, 0) && !paints(drawn, 0) {
+        return true;
+    }
+    let x = alone(live, layer, shared);
+    let reach = craft_geom::union_opt(live.visual_bounds(), vectorcraft_render::effect_bounds(&x.symbol_boxes(), live));
+    compared_region(reach, drawn).is_some_and(|region| within_share(&x, &alone(drawn, layer, shared), region, pages, spent, stays))
+}
+
+/// Do `x` and `y`, which draw in `region`, differ on each of `pages` they are on within what `spent`
+/// leaves of its share? What they differ by is added to `spent` when they do on every one. An object that
+/// `stays` counts as within the share.
+fn within_share(x: &Document, y: &Document, region: Rect, pages: &[Rect], spent: &mut Spent, stays: bool) -> bool {
     let mut added = vec![];
     for &page in pages.iter().filter(|p| p.is_finite() && p.width() > 0.0 && p.height() > 0.0) {
         // Only what is on the page counts, drawn as the page check draws it (about 400 pixels along
@@ -1672,11 +1800,11 @@ fn alike_within(
             return false;
         }
         spent.compared += 1;
-        let Some((any, solid, _)) = differing(&x, &y, on_page, scale) else { return false };
+        let Some((any, solid, _)) = differing(x, y, on_page, scale) else { return false };
         let pixels = (page.width() * scale * page.height() * scale).max(1.0);
         let (was_any, was_solid) = spent.on(page);
         let (any, solid) = (was_any + any as f64 / pixels, was_solid + solid as f64 / pixels);
-        if any > MAX_DIFFERENCE / 2.0 || solid > MAX_SOLID_DIFFERENCE / 2.0 {
+        if !stays && (any > MAX_DIFFERENCE / 2.0 || solid > MAX_SOLID_DIFFERENCE / 2.0) {
             return false;
         }
         added.push((page, any, solid));
@@ -2050,6 +2178,137 @@ mod tests {
             want.truncate(checks);
             assert_eq!((live, warped.dash_checks), (want, 0), "{mask_first} {checks}");
         }
+    }
+
+    /// A black square ([`square_node`]) and its drawn look, a group of such a square and another of
+    /// `extra` points beside it, for an object in a mask.
+    fn square_and_look(doc: &mut Document, extra: f64) -> (Node, Node) {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let beside = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 60.0, 60.0 + extra, 60.0 + extra)), black);
+        let drawn = [square_node(doc.alloc_id().0, Some(1.0)), beside].map(Arc::new).to_vec();
+        let look = Node::group(doc.alloc_id(), drawn);
+        (square_node(doc.alloc_id().0, Some(1.0)), look)
+    }
+
+    /// Objects in masks that show take of the page's share one after the other: each of these differs by
+    /// 36 pixels whose neighbors differ too, where the page allows 80, so the third takes its look. A
+    /// hidden object's mask, a disabled mask and art kept aside take no comparison, and the objects in
+    /// them stay. With no comparison left, an object that draws as its look takes the look too.
+    #[test]
+    fn objects_in_masks_that_show_share_the_page() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut doc = Document::new(100.0, 100.0);
+        let mut warped = WarpedType { pages: vec![page], ..Default::default() };
+        let layer = doc.layers[0].id;
+        for case in ["hidden", "disabled", "shown", "shown", "shown"] {
+            let (live, look) = square_and_look(&mut doc, 2.0);
+            warped.masked.insert(live.id, look);
+            let mut object = masked_square(&mut doc, &Arc::new(live));
+            object.visible = case != "hidden";
+            object.extras_mut().mask.as_mut().unwrap().disabled = case == "disabled";
+            let at = doc.layers[0].children().unwrap().len();
+            doc.insert(Some(layer), at, object).unwrap();
+        }
+        let (live, look) = square_and_look(&mut doc, 2.0);
+        warped.masked.insert(live.id, look);
+        let mut aside = masked_square(&mut doc, &Arc::new(live));
+        assert_eq!(warped.settle_masked(&mut doc, &mut [(2, &mut aside)]), 1);
+        let live = |n: &Node| matches!(mask_of(n).kind, NodeKind::Path { .. });
+        let objects: Vec<bool> = doc.layers[0].children().unwrap().iter().map(|n| live(n)).collect();
+        assert_eq!((objects, live(&aside)), (vec![true, true, true, true, false], true));
+        assert_eq!(warped.spent.compared, 3);
+
+        let mut doc = Document::new(100.0, 100.0);
+        let spent = Spent { compared: MAX_PAGE_COMPARISONS - 1, ..Default::default() };
+        let mut warped = WarpedType { pages: vec![page], spent, ..Default::default() };
+        for at in 0..2 {
+            let live = square_node(doc.alloc_id().0, Some(1.0));
+            let drawn = square_node(doc.alloc_id().0, Some(1.0));
+            warped.masked.insert(live.id, Node::group(doc.alloc_id(), vec![Arc::new(drawn)]));
+            let object = masked_square(&mut doc, &Arc::new(live));
+            doc.insert(Some(doc.layers[0].id), at, object).unwrap();
+        }
+        assert_eq!(warped.settle_masked(&mut doc, &mut []), 1);
+        assert_eq!(doc.layers[0].children().unwrap().iter().map(|n| live(n)).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(warped.spent.compared, MAX_PAGE_COMPARISONS);
+    }
+
+    /// The look that takes an object's place in mask art that several objects share has the object's id,
+    /// name, lock and transparency, and the art stays shared after one comparison. What clips the art or is
+    /// a part of a compound path stays, as its look would clip or be painted otherwise.
+    #[test]
+    fn a_look_takes_the_place_of_an_object_in_a_shared_mask() {
+        for holder in ["group", "clipping group", "compound path"] {
+            let stays = holder != "group";
+            let mut doc = Document::new(100.0, 100.0);
+            // 100 pixels more whose neighbors differ too.
+            let (mut live, look) = square_and_look(&mut doc, 3.0);
+            (live.name, live.locked, live.opacity, live.blend) = (Some("Leaf".into()), true, 0.5, BlendMode::Multiply);
+            let (id, page) = (live.id, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut warped = WarpedType { pages: vec![page], masked: BTreeMap::from([(id, look)]), ..Default::default() };
+            let other = square_node(doc.alloc_id().0, Some(1.0));
+            let children = vec![Arc::new(live), Arc::new(other)];
+            let kind = match holder {
+                "compound path" => NodeKind::Compound { children, rule: Default::default() },
+                _ => NodeKind::Group { children, clip: stays },
+            };
+            let art = Arc::new(Node::new(doc.alloc_id(), kind));
+            for at in 0..2 {
+                let object = masked_square(&mut doc, &art);
+                doc.insert(Some(doc.layers[0].id), at, object).unwrap();
+            }
+            assert_eq!(warped.settle_masked(&mut doc, &mut []), usize::from(!stays), "{holder}");
+            assert_eq!(warped.spent.compared, 1, "{holder}");
+            // What an object that stays differs by is spent, past what the page allows too.
+            assert_eq!(warped.spent.on(page).1, if stays { 100.0 / 160_000.0 } else { 0.0 }, "{holder}");
+            let objects = doc.layers[0].children().unwrap();
+            let changed = mask_of(&objects[0]);
+            assert!(Arc::ptr_eq(changed, mask_of(&objects[1])), "{holder}");
+            let taken = &changed.children().unwrap()[0];
+            assert_eq!(taken.children().map(Vec::len), (!stays).then_some(2), "{holder}: {taken:#?}");
+            assert_eq!((taken.id, taken.name.as_deref(), taken.locked), (id, Some("Leaf"), true), "{holder}");
+            assert_eq!((taken.opacity, taken.blend), (0.5, BlendMode::Multiply), "{holder}");
+        }
+    }
+
+    /// An object that another object in a mask holds is compared as part of that one, whichever was read
+    /// first: each group here and its member differ from their looks by the same 36 pixels whose neighbors
+    /// differ too, which the page counts once, so two of the three groups stay and one look is counted. An
+    /// object in the group's own mask, which its look takes too, is compared on its own.
+    #[test]
+    fn an_object_in_another_of_a_mask_is_compared_with_it() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut warped = WarpedType { pages: vec![Rect::new(0.0, 0.0, 100.0, 100.0)], ..Default::default() };
+        let layer = doc.layers[0].id;
+        for member_first in [true, false, true] {
+            let early = doc.alloc_id();
+            let (mut member, look) = square_and_look(&mut doc, 2.0);
+            let late = doc.alloc_id();
+            let (member_id, group_id) = if member_first { (early, late) } else { (late, early) };
+            member.id = member_id;
+            let group = Node::group(group_id, vec![Arc::new(member)]);
+            warped.masked.extend([(member_id, look.clone()), (group_id, look)]);
+            let object = masked_square(&mut doc, &Arc::new(group));
+            let at = doc.layers[0].children().unwrap().len();
+            doc.insert(Some(layer), at, object).unwrap();
+        }
+        assert_eq!(warped.settle_masked(&mut doc, &mut []), 1);
+        assert_eq!(warped.spent.compared, 3);
+        let sizes: Vec<_> = doc.layers[0].children().unwrap().iter().map(|n| mask_of(n).children().unwrap().len()).collect();
+        assert_eq!(sizes, [1, 1, 2]);
+
+        let mut doc = Document::new(100.0, 100.0);
+        let (inner, inner_look) = square_and_look(&mut doc, 0.0);
+        let art = Arc::new(inner);
+        let outer = masked_square(&mut doc, &art);
+        let outer_look = Node::group(doc.alloc_id(), vec![Arc::new(square_node(doc.alloc_id().0, None))]);
+        warped.masked.extend([(art.id, inner_look), (outer.id, outer_look)]);
+        let (inner_id, outer_id) = (art.id, outer.id);
+        let object = masked_square(&mut doc, &Arc::new(outer));
+        let wanted = HashSet::from([inner_id, outer_id]);
+        let found = objects_in_masks(&[Arc::new(object)], &[], &wanted);
+        assert_eq!(found.len(), 2);
+        assert_eq!(held_by_others(&found, &warped.masked), HashSet::new());
     }
 
     /// The caps of a dashed stroke lengthen its dashes and shorten its gaps, a closed gap or an empty

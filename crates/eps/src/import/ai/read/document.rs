@@ -2010,6 +2010,14 @@ impl<'a> Reader<'a> {
                 for pattern in &mut doc.patterns {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
+                for look in self.masked_looks.values_mut() {
+                    if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
+                        link_styles(std::slice::from_mut(&mut mask.art), &links, &styles, 0);
+                    }
+                    if let Some(members) = look.children_mut() {
+                        link_styles(members, &links, &styles, 0);
+                    }
+                }
             }
             self.dashed_type.iter_mut().for_each(|d| {
                 let links = ids.get(&d.style).map(|id| (d.slot, *id)).into_iter().collect();
@@ -2031,7 +2039,7 @@ impl<'a> Reader<'a> {
                 vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
             }
             let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
-            for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed) {
+            for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed).chain(self.masked_looks.values_mut()) {
                 vectorcraft_doc::swatches::map_node_solid_paints(look, &mut follow);
             }
             for e in &mut self.typed_envelopes {
@@ -2119,6 +2127,7 @@ impl<'a> Reader<'a> {
                 looks: self.warped_type,
                 dashed: self.dashed_type,
                 dash_checks: self.dash_checks,
+                masked: self.masked_looks,
                 envelopes: self.typed_envelopes,
                 checks: self.envelope_checks,
                 spent: self.envelope_spent,

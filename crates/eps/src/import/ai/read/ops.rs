@@ -932,6 +932,7 @@ impl<'a> Reader<'a> {
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
+        let in_mask = self.in_mask();
         // An open object around this one that comes in as the page's art, for something in it that
         // isn't read: the drawn look can hold that ([`Reader::mark_unread`]).
         let unread_around = self.top_object().and_then(|i| self.frames.get(i)).is_some_and(|f| !f.unread.is_empty());
@@ -1031,18 +1032,22 @@ impl<'a> Reader<'a> {
         // while the import has a check left for it; otherwise its drawn look stays. So is a stroke
         // with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, within
         // checks of its own ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page:
-        // the envelopes' checks and share of the page check stay theirs alone. Type with such
-        // dashes waits over its drawn look until it is laid out
+        // outside opacity masks, the envelopes' checks and share of the page check stay theirs alone.
+        // Type with such dashes waits over its drawn look until it is laid out
         // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
         // width array, whose widths between its points are VectorCraft's own, takes one of the same
         // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]).
+        // In the art of an opacity mask, which the comparisons with the page show, all of these and the
+        // groups checked above wait until the layers are read: only then is it known whether the mask
+        // shows, and one that does takes of the page's share
+        // ([`crate::import::ai::envelope::WarpedType::settle_masked`]).
         let mut dashed = None;
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => {
                 dashed = Some(ap);
                 None
             }
-            Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
+            Some(ap) if is_warped_image(object, &ap) => {
                 let alike = self.envelope_checks > 0 && {
                     self.envelope_checks -= 1;
                     let layer = self.doc.alloc_id();
@@ -1068,6 +1073,13 @@ impl<'a> Reader<'a> {
             }
             other => other,
         };
+        let waits =
+            in_mask && appearance.as_ref().is_some_and(|ap| put_back.is_some() || centered || aligns_dashes(ap) || is_warped_image(object, ap));
+        // A look with type of its own can't be kept aside, as its type is filled in where the look is: it
+        // stays in the object's place, and the note counts it.
+        let typed_look = waits && (holds_type(look) || masks_with_text_slot(look, 0));
+        self.drawn_looks += usize::from(typed_look && hidden);
+        let appearance = appearance.filter(|_| !typed_look);
         if let Some(appearance) = appearance {
             paints.take_art(read);
             self.painted_frames.extend(drawn_frame);
@@ -1089,7 +1101,7 @@ impl<'a> Reader<'a> {
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own, in its opacity masks too.
             if slot_of(object.name.as_deref()).is_some() && crate::import::ai::envelope::warps(&appearance) && self.warped_type.len() < MAX_NODES {
-                let mut saved = look.clone();
+                let mut saved = with_looks_back(look.clone(), &self.masked_looks);
                 // When the object itself is on `%_` lines, every child of its look is too, so the
                 // look's own copies can't be told apart from the rest.
                 if !hidden {
@@ -1106,6 +1118,10 @@ impl<'a> Reader<'a> {
             // The object's transparency is written on its look, after the look's group ends.
             (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                 (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+            if waits {
+                let look = waiting_look(&look, &self.own_states, &self.joined_hidden, &self.masked_looks);
+                self.masked_looks.insert(object.id, look);
+            }
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
             // what it holds.
             self.hidden_ids.remove(&object.id);
@@ -1271,7 +1287,7 @@ pub(super) fn stand_for(look: &mut Node, object: &Node) {
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
 /// for it, in place of the look's own where the object has them.
-pub(super) fn take_attributes(look: &mut Node, object: &Node) {
+pub(crate) fn take_attributes(look: &mut Node, object: &Node) {
     if let Some(a) = object.extras().attrs.as_deref().cloned() {
         look.edit_attrs(|l| {
             if a.show_center.is_some() {
@@ -1756,6 +1772,61 @@ fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
 /// live where that draws as its drawn look ([`look_alike`]).
 fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     matches!(object.kind, NodeKind::Image(_)) && object.extras().mask.is_none() && st.image_warp
+}
+
+/// Is `object` an image that `appearance` warps?
+fn is_warped_image(object: &Node, appearance: &Appearance) -> bool {
+    matches!(object.kind, NodeKind::Image(_)) && appearance.effects.iter().any(|e| e.id.starts_with("warp."))
+}
+
+/// `look`, the drawn look of an object that came in with its appearance in a mask, as it can take the
+/// object's place ([`Reader::masked_looks`]): shown as `own` and `joined` say ([`show_look_members`]),
+/// with the drawn looks in `waiting` of the objects in it back in their places.
+fn waiting_look(look: &Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>, waiting: &std::collections::BTreeMap<NodeId, Node>) -> Node {
+    let mut look = look.clone();
+    show_look_members(&mut look, own, joined);
+    with_looks_back(look, waiting)
+}
+
+/// `look`, the drawn look of an object, with the drawn looks in `waiting` of the objects in it back in
+/// their places ([`Reader::masked_looks`]).
+fn with_looks_back(mut look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>) -> Node {
+    if holds_waiting(&look, waiting, 0) {
+        put_looks_back(&mut look, waiting, 0);
+    }
+    look
+}
+
+/// Is any object that `n` or an opacity mask in it holds in `waiting`?
+fn holds_waiting(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, depth: usize) -> bool {
+    let mask = n.extras().mask.as_ref().map(|m| &m.art);
+    depth <= MAX_DEPTH && n.children().into_iter().flatten().chain(mask).any(|c| waiting.contains_key(&c.id) || holds_waiting(c, waiting, depth + 1))
+}
+
+/// Put the look that `waiting` has for each object that `n` or an opacity mask in it holds in that
+/// object's place, those in the object's own mask included. A mask's art keeps its mark for a compact
+/// unlinked mask.
+fn put_looks_back(n: &mut Node, waiting: &std::collections::BTreeMap<NodeId, Node>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let put = |c: &mut Arc<Node>| match waiting.get(&c.id) {
+        Some(look) => {
+            let mut look = look.clone();
+            crate::import::ai::envelope::take_place(&mut look, c);
+            put_looks_back(&mut look, waiting, depth + 1);
+            *c = Arc::new(look);
+        }
+        None => put_looks_back(Arc::make_mut(c), waiting, depth + 1),
+    };
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let compact = mask.art.extras().compact_unlinked_mask;
+        put(&mut mask.art);
+        if compact {
+            Arc::make_mut(&mut mask.art).extras_mut().compact_unlinked_mask = true;
+        }
+    }
+    n.children_mut().into_iter().flatten().for_each(put);
 }
 
 /// Does `object` with `appearance` (an image's Warp, a stroke with dashes aligned to corners or
@@ -2822,6 +2893,36 @@ mod tests {
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    }
+
+    /// A look kept for an object in a mask holds none of the other objects with a look kept: each has its
+    /// own look in its place, in a mask of the look or of such an object too, with the state the object has
+    /// there and the mark of the art of a compact unlinked mask.
+    #[test]
+    fn a_kept_look_holds_the_looks_of_the_objects_in_it() {
+        let red = || Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let drawn = |id: u64| Node::group(NodeId(id), vec![square(id + 1, red())]);
+        let waiting = std::collections::BTreeMap::from([1, 2, 6].map(|id| (NodeId(id), drawn(10 * id))));
+        let masked_by = |id: u64, art: u64| {
+            let mut art = Node::clone(&square(art, red()));
+            art.extras_mut().compact_unlinked_mask = true;
+            let mut n = Node::clone(&square(id, red()));
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            n
+        };
+        let mut faded = masked_by(1, 6);
+        faded.opacity = 0.5;
+        let look = Node::group(NodeId(4), vec![Arc::new(faded), Arc::new(masked_by(3, 2))]);
+        let kept = waiting_look(&look, &HashMap::new(), &HashSet::new(), &waiting);
+        assert_eq!(kept.id, NodeId(4));
+        assert!(!holds_waiting(&kept, &waiting, 0));
+        let [first, second] = kept.children().unwrap().as_slice() else { panic!("{kept:#?}") };
+        let art = |n: &Node| {
+            let art = &n.extras().mask.as_ref().unwrap().art;
+            (art.id, art.extras().compact_unlinked_mask)
+        };
+        assert_eq!((first.id, first.opacity, art(first)), (NodeId(10), 0.5, (NodeId(60), true)));
+        assert_eq!((second.id, art(second)), (NodeId(3), (NodeId(20), true)));
     }
 
     /// A character's pattern that the type's space can't place with finite numbers stays as it was

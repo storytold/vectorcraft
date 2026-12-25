@@ -958,21 +958,25 @@ impl<'a> Reader<'a> {
         copy_weight(n, areas, &|id| self.slot_weight(id))
     }
 
-    /// What [`Self::copy_slots`] copies for object `id` when it is a text slot: the points of its frame, as it is and
-    /// painted, its name and the look of its warped type.
+    /// What [`Self::copy_slots`] copies for object `id` when it is a text slot (the points of its frame, as it is and
+    /// painted, its name and the look of its warped type) or an object of an opacity mask with a drawn look kept
+    /// ([`Reader::masked_looks`]).
     fn slot_weight(&self, id: NodeId) -> usize {
         let frame = self.slot_frames.get(&id).and_then(Option::as_ref).map_or(0, |f| f.elements().len());
         let painted = self.painted_frames.get(&id).and_then(|(f, _)| f.path_data()).map_or(0, PathData::anchor_count);
         let name = self.slot_names.get(&id).map_or(0, String::len);
-        // A look holds no text slot, so this goes no deeper.
-        let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map_or(0, |w| self.copy_weight(&w.look, 1));
+        // A look holds no text slot and no object with a look kept, so this goes no deeper.
+        let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map(|w| &w.look).or_else(|| self.masked_looks.get(&id));
+        let look = look.map_or(0, |look| self.copy_weight(look, 1));
         [painted, name, look].into_iter().fold(frame, usize::saturating_add)
     }
 
     /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint,
     /// clipped groups, groups with a look, unread styles, styles with dashes aligned to corners and looks
-    /// of warped type that those of `read` have. A look's copy has ids of its own too.
+    /// of warped type that those of `read` have, and the objects of opacity masks in `copy` the looks kept for
+    /// those of `read` ([`Reader::masked_looks`]). A look's copy has ids of its own too.
     pub(super) fn copy_slots(&mut self, read: &Node, copy: &Node) {
+        self.copy_masked_looks(read, copy);
         if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
             return;
         }
@@ -1031,6 +1035,24 @@ impl<'a> Reader<'a> {
             .take(room)
             .collect();
         self.dashed_type.extend(dashed);
+    }
+
+    /// Keeps a copy of the look of each object in `read` that has one kept ([`Reader::masked_looks`]) for the object in
+    /// its place in `copy`.
+    fn copy_masked_looks(&mut self, read: &Node, copy: &Node) {
+        if self.masked_looks.is_empty() {
+            return;
+        }
+        let mut ids = HashMap::new();
+        pair_ids(read, copy, &mut ids, 0);
+        // In the order they were read, which the copies' own order follows.
+        let mut kept: Vec<(NodeId, NodeId)> = ids.into_iter().filter(|(from, _)| self.masked_looks.contains_key(from)).collect();
+        kept.sort_unstable();
+        for (from, to) in kept {
+            let Some(mut look) = self.masked_looks.get(&from).map(|look| self.doc.reid(look)) else { continue };
+            self.reid_masks(&mut look, 0);
+            self.masked_looks.insert(to, look);
+        }
     }
 
     /// An `Xy` right after the layer's last mesh (or the group of its patches), blend or plug-in group,

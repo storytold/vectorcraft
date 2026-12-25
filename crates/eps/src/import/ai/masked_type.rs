@@ -1,7 +1,7 @@
 //! Objects in the art of opacity masks, which [`vectorcraft_doc::Document::node`] doesn't find: where
 //! they are, putting other art in their place, and taking them out. [`super::WarpedType`] settles warped
-//! type in masks, and type with dashes aligned to corners there, with these. Mask art that several
-//! objects share stays shared.
+//! type in masks, type with dashes aligned to corners there, and the other objects there that are checked
+//! against their drawn looks, with these. Mask art that several objects share stays shared.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

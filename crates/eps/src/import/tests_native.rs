@@ -12732,6 +12732,85 @@ fn a_group_that_only_moves_keeps_its_members_stroke_live() {
     assert_eq!(d.layers[0].children().unwrap()[0].appearance.effects.len(), 1, "{notes:?}");
 }
 
+/// `object` with a black box of `width` × `height` points in the corner of the page added to its drawn
+/// look, which the object's appearance doesn't draw.
+fn with_corner_box(object: &str, width: f64, height: f64) -> String {
+    let (right, top) = (2.0 + width, 2.0 + height);
+    object.replacen("u\n", &format!("u\n0 0 0 1 0 0 0 Xa\n2 2 m\n{right} 2 L\n{right} {top} L\n2 {top} L\nf\n"), 1)
+}
+
+/// The art of each opacity mask in the document of a file with the styles `styles` and a layer of `art`,
+/// and the note on the objects in masks that came in as their drawn looks.
+fn object_masks(styles: &str, art: &str) -> (Vec<Arc<Node>>, Vec<String>) {
+    let (d, mut notes) = crate::ai_alone(&private(&native(&(styles.to_string() + &layer("Art", true, art))))).unwrap();
+    let mut masks = vec![];
+    for l in &d.layers {
+        vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| m.art.clone())));
+    }
+    notes.retain(|n| n.starts_with(crate::import::ai::MASKED_LOOKS_DRAWN));
+    (masks, notes)
+}
+
+/// Is mask art `art` an object with its appearance (a path with its stroke, or a group with its effect)?
+/// A drawn look is a plain group.
+fn has_appearance(art: &Node) -> bool {
+    matches!(art.kind, NodeKind::Path { .. }) || !art.appearance.effects.is_empty()
+}
+
+/// The note that `n` objects in masks came in as their drawn looks.
+fn masked_looks_noted(n: usize) -> Vec<String> {
+    if n == 0 { vec![] } else { vec![format!("{}: {n}", crate::import::ai::MASKED_LOOKS_DRAWN)] }
+}
+
+/// Objects in masks that show share what they may differ from their drawn looks by on the page: each look
+/// here has a box of 4 × 18 pixels more, 32 to 34 of which have neighbors that differ too, where the page
+/// allows 80, so the third object comes in as its look, with the note. On a hidden object or in a disabled
+/// mask the page doesn't show the difference, and all of them keep their appearance.
+#[test]
+fn objects_in_opacity_masks_share_what_the_page_allows() {
+    let dashed = format!("u\n{}\nU\n9 () XW\n0 0 0 1 0 0 0 XA\n2 w\n20 80 m\n80 80 L\n80 30 L\nS\n1 (Dashed) XW\n", aligned_dash_look(true));
+    let keys = "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let outline = tapered_outline();
+    for (what, styles, object) in [
+        ("aligned dashes", aligned_dash_style(), dashed),
+        ("widths", tapered_style(8.0, &TAPER, None), tapered_object(&tapered_look(8.0, &TAPER))),
+        ("a group's effect", tapered_and_bent_styles("Adobe Transform", keys), bent_group(&about_center(&outline, &outline, 0.5, 0.0))),
+    ] {
+        let masked = masked_by(&with_corner_box(&object.replace("%_", ""), 1.0, 4.5));
+        let hidden = format!("1 Xw\n{masked}0 Xw\n");
+        let disabled = masked.replace("(Clipping) ,\n", "(Clipping) ,\n%_1 /Bool (Disabled) ,\n");
+        assert_ne!(disabled, masked);
+        for (mask, one, live) in [("shown", &masked, [true, true, false]), ("hidden", &hidden, [true; 3]), ("disabled", &disabled, [true; 3])] {
+            let (masks, notes) = object_masks(&styles, &one.repeat(3));
+            assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), live, "{what} {mask}: {masks:#?}");
+            assert_eq!(notes, masked_looks_noted(live.iter().filter(|l| !**l).count()), "{what} {mask}");
+        }
+    }
+}
+
+/// The copy of a clipping path's mask, on the path that keeps its fill, has the look of its object too:
+/// past what the page allows, both masks have the look, each with ids of its own.
+#[test]
+fn an_object_in_a_copied_opacity_mask_can_come_in_as_its_look() {
+    let object = tapered_object(&tapered_look(8.0, &TAPER)).replace("%_", "");
+    let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
+    let red = "0 1 1 0 1 0 0 Xa\n";
+    for (object, live) in [(object.clone(), true), (with_corner_box(&object, 3.0, 3.0), false)] {
+        let masked = masked_by(&object);
+        let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
+        let art = format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n");
+        let (masks, notes) = object_masks(&tapered_style(8.0, &TAPER, None), &art);
+        assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), [live; 2], "{masks:#?}");
+        assert_eq!(notes, masked_looks_noted(if live { 0 } else { 2 }));
+        let mut ids = vec![];
+        masks.iter().for_each(|m| vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| ids.push(n.id)));
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "{masks:#?}");
+    }
+}
+
 /// What a black stroke `width` units wide with dashes `dash` draws round the characters of the type
 /// `TILT` that [`dashed_type_file`] places, as look operators, with the characters as type before it.
 fn dashed_type_look(width: f64, dash: Option<vectorcraft_doc::Dash>) -> String {
