@@ -1,4 +1,4 @@
-use super::containers::close;
+use super::containers::{close, drop_waiting_blends_in_last};
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::types::{
@@ -522,15 +522,7 @@ impl<'a> Reader<'a> {
                 if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
                     self.blend_record = Some((len as usize, vec![]));
                 } else {
-                    // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
-                    let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
-                    let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
-                    if name == crate::import::ai::envelope::PLUGIN {
-                        self.end_envelope();
-                    }
-                    if ended {
-                        self.plugin_group_ended();
-                    }
+                    self.end_plugin_group(&name, look_ended);
                 }
             }
             "XD" => self.pen_samples_op(),
@@ -540,6 +532,23 @@ impl<'a> Reader<'a> {
             _ => self.note_unknown(w, hidden),
         }
         Ok(())
+    }
+
+    /// The `XP` of a group of the plug-in `name`, after the end of the look `look_ended`.
+    fn end_plugin_group(&mut self, name: &str, look_ended: Option<NodeId>) {
+        // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
+        let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
+        let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
+        if name == crate::import::ai::envelope::PLUGIN {
+            self.end_envelope();
+        } else if name == super::trace::PLUGIN {
+            self.end_trace();
+        } else if name == super::perspective::PLUGIN {
+            self.end_perspective_group();
+        }
+        if ended {
+            self.plugin_group_ended();
+        }
     }
 
     /// `… Lb`: a layer's options, `visible preview unlocked printing dimmed`, then the colour index
@@ -770,9 +779,12 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
         let (plugin_group, clip) = (self.plugin_group, self.legacy_clip);
+        // The drawn steps of a blend that waits for its type take the blend's state.
+        let waits = self.last_object().map(|n| n.id).is_some_and(|id| self.waits_as_blend(id));
         // A mesh whose patches don't make one grid is a group of them.
         let mesh = |n: &Node| mesh_ended && matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Group { .. });
-        if let Some(n) = self.last_object().filter(|n| mesh(n) || matches!(n.kind, NodeKind::Blend { .. }) || plugin_group == Some(n.id)) {
+        let own = |n: &Node| mesh(n) || matches!(n.kind, NodeKind::Blend { .. }) || waits || plugin_group == Some(n.id);
+        if let Some(n) = self.last_object().filter(|n| own(n)) {
             // The mesh's, blend's or plug-in group's, or the layer's when it is the layer's last object:
             // kept for either.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
@@ -901,6 +913,9 @@ impl<'a> Reader<'a> {
         if code != 1.0 || style.is_empty() || !after {
             return;
         }
+        // A styled blend of type doesn't wait for it: its own art would lie between its look and
+        // its steps.
+        self.drop_styled_waiting_blend();
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
@@ -981,6 +996,7 @@ impl<'a> Reader<'a> {
                     appearance.scale_strokes(k);
                     appearance.scale_effects(k, vectorcraft_effects::scale_effect);
                 }
+                appearance.keep_strokes_in_range();
                 appearance
             })
         });
@@ -1035,6 +1051,8 @@ impl<'a> Reader<'a> {
         };
         if let Some(appearance) = appearance {
             let Some(mut object) = f.children.pop() else { return };
+            // The look goes, and the blends in it that wait for their type with it.
+            drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
             let Some(look) = f.children.pop() else { return };
             let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
             if let Some(b) = left_out {
@@ -1074,10 +1092,14 @@ impl<'a> Reader<'a> {
         }
         let is_text = slot_of(object.name.as_deref()).is_some();
         let Some(mut object) = f.children.pop() else { return };
+        self.drop_styled_blends((!is_text).then_some(&mut object), hidden);
+        let Some(f) = self.frames.last_mut() else { return };
         let Some(look) = f.children.last_mut() else { return };
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
         if !hidden {
             strip(look, &self.hidden_ids, &self.kept_type);
+            self.blend_art.forget(look);
+            self.unread.forget(look);
             // The type stays too when the look of an object around it is stripped.
             if is_text {
                 self.kept_type.insert(object.id);
@@ -1145,10 +1167,11 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        look.name = object.name.clone().or(look.name.take());
+        look.name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
         look.visible = object.visible;
         look.locked = object.locked;
         take_attributes(look, &object);
+        super::perspective::take_plane(look, &object);
         if !hidden {
             self.drawn_looks += 1;
         }
@@ -1718,9 +1741,19 @@ fn placed_apart(st: &crate::import::ai::style::ArtStyle, placed: &HashMap<String
     })
 }
 
+/// Is drawn look `look` an image, or a group (at depth `depth`) of nothing but images?
+fn only_images(look: &Node, depth: usize) -> bool {
+    match &look.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::Group { children, .. } if depth < MAX_DEPTH => !children.is_empty() && children.iter().all(|c| only_images(c, depth + 1)),
+        _ => false,
+    }
+}
+
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
-/// with no fills or strokes, or moves the outline of an object it isn't read on ([`moves_with`]).
+/// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`]), or
+/// paints an object other than type with a gradient of its own that an image look can't place.
 fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
@@ -1747,6 +1780,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // gradient on a stroke is read on type alone, placed by the drawn look below.)
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
+    let rasterized = st.effects.iter().any(|e| e.visible && e.id == "blur.gaussian") || only_images(look, 0);
     // A style's gradients are written in a space of the object's bounds that isn't documented; its
     // drawn look has each where the app placed it.
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
@@ -1778,12 +1812,26 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
             StyleItem::Freeform(fill) => AppearanceItem::Fill(FillLayer::new(placed_freeform(object, fill, &st.effects, paints)?)),
             StyleItem::Gradient { name, angle } => {
                 // The drawn look's gradients are keyed by the names they got in the document.
-                let paint = match (name.as_ref().and_then(|n| placed.get(paints.names.get(Global::Gradient, n))), gradients, own_gradient) {
+                let shown = name.as_ref().map(|n| paints.names.get(Global::Gradient, n));
+                let by_look = shown.and_then(|n| placed.get(n));
+                // The object's own gradient places the style's when both are of one swatch. One of
+                // another swatch is used only where the drawn look is no image and doesn't place the
+                // style's.
+                let own_gradient = own_gradient.filter(|own| {
+                    let same = matches!(&own.paint, Paint::Gradient(g) if g.swatch.is_some() && g.swatch.as_deref() == shown);
+                    same || (!rasterized && by_look.is_none())
+                });
+                let paint = match (by_look, gradients, own_gradient) {
                     // Other objects than type: the object's own, as they always were (a stack's
                     // where its drawn look places it).
                     (_, 1, Some(own)) if !slot && !stacked => own.paint.clone(),
                     (Some(p), ..) => p.clone(),
                     (None, 1, Some(own)) => own.paint.clone(),
+                    // The drawn look of an object a blur (or another effect, such as Feather) turned
+                    // into an image places no gradient: fitted to the object instead, the style's
+                    // gradient would paint elsewhere than the file has it (its own placement isn't
+                    // documented), so other objects than type keep that look.
+                    _ if !slot && rasterized => return None,
                     _ => fitted(name.as_ref()?, *angle)?,
                 };
                 AppearanceItem::Fill(FillLayer::new(paint))

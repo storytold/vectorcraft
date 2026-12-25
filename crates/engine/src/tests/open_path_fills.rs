@@ -359,7 +359,8 @@ fn vector_files_fill_only_the_closed_subpath_of_a_path() {
 /// object of the document, so a file has only the line.
 #[test]
 fn a_brushs_unpainted_open_paths_are_not_written_along_the_stroke() {
-    for p in [json!({"format": "dxf"}), json!({"format": "eps"}), json!({"format": "pdf", "preserveEditing": false})] {
+    let svg = json!({"format": "svg", "preserveEditing": false});
+    for p in [json!({"format": "dxf"}), json!({"format": "eps"}), json!({"format": "pdf", "preserveEditing": false}), svg] {
         let mut s = session();
         let art = filled(&mut s, "M10 10 L18 10 L18 18");
         run(&mut s, "brush.new", json!({"type": "scatter", "name": "Corners", "ids": [art.0]}));

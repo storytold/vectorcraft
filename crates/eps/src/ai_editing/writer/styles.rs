@@ -53,14 +53,14 @@ type PlacedEnvelopes = HashMap<(String, Place), usize>;
 
 /// `f` with the envelopes in `n` that may be written live, and with the symbol instances and the type
 /// in it, which may show more.
-fn envelopes(n: &Node, doc: &Document, f: &mut dyn FnMut(&Node)) {
+fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
     match &n.kind {
-        NodeKind::Envelope { .. } if super::envelopes::recorded(n, doc) => f(n),
+        NodeKind::Envelope { .. } if super::envelopes::recorded(n) => f(n),
         NodeKind::SymbolInstance { .. } | NodeKind::Text(_) => f(n),
         NodeKind::Envelope { .. } => {}
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
             if children.first().is_none_or(|c| super::clip_path(c).is_none()) => {}
-        _ => n.children().into_iter().flatten().for_each(|c| envelopes(c, doc, f)),
+        _ => n.children().into_iter().flatten().for_each(|c| envelopes(c, f)),
     }
 }
 
@@ -833,7 +833,7 @@ impl Writer<'_> {
     /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
     /// with its swatch at its tint or its pattern as placed in the document, which key 5 of a run's
     /// paint names ([`Self::type_paint_style`]), or by none.
-    pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    pub(in crate::ai_editing) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
         for p in self.texts.unlooked_links(texts) {
             let style = self.type_paint_style(&p);
             self.texts.set_link(&p, style);
@@ -1272,7 +1272,9 @@ impl Writer<'_> {
                 "Adobe Zigzag" // brand-ok: the filter's name in the files
             }
             "blur.gaussian" => {
-                d.real("blur", num(p, "radius")?);
+                // The blur's standard deviation (half the radius) in pixels at the raster effects
+                // resolution, 72 to the inch in a file that doesn't give one, as this one doesn't.
+                d.real("blur", num(p, "radius")? / 2.0);
                 "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
             }
             _ => return None,
@@ -1606,7 +1608,7 @@ impl Writer<'_> {
             others.extend(std::iter::repeat_n(None, defined.min(limit.saturating_sub(others.len()))));
         }
         for l in &doc.layers {
-            envelopes(l, doc, &mut |n| {
+            envelopes(l, &mut |n| {
                 let count = self.live_envelopes(n, Place { moved: true, in_symbol: false, nest: 0 }, &mut held);
                 let room = limit.saturating_sub(others.len());
                 if count > 0 && room > 0 {
@@ -1659,7 +1661,7 @@ impl Writer<'_> {
         let doc = self.doc;
         let mut count = 0;
         if let Some(sym) = doc.symbols.iter().find(|s| s.name == name) {
-            envelopes(&sym.art, doc, &mut |n| {
+            envelopes(&sym.art, &mut |n| {
                 if count < crate::import::ENVELOPE_CHECKS {
                     count += self.live_envelopes(n, place, held);
                 }
@@ -1671,11 +1673,14 @@ impl Writer<'_> {
     }
 
     /// The envelopes that `n`, one of [`envelopes`], may be written with live at `place`: itself, but
-    /// for one of type in a symbol's definition, or those of the art of the symbols that an instance
-    /// written as its art ([`Self::keeps_definition`]) and type's inline graphics show.
+    /// for one of type in a symbol's definition or of type the reader doesn't make its contents of
+    /// ([`Self::contents_read_back`]), or those of the art of the symbols that an instance written as
+    /// its art ([`Self::keeps_definition`]) and type's inline graphics show.
     fn live_envelopes(&mut self, n: &Node, place: Place, held: &mut PlacedEnvelopes) -> usize {
         match &n.kind {
-            NodeKind::Envelope { .. } => usize::from(!(place.in_symbol && super::envelopes::of_type(n))),
+            NodeKind::Envelope { content, .. } => {
+                usize::from(!(place.in_symbol && super::envelopes::of_type(n)) && self.contents_read_back(content))
+            }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let moved = place.moved && super::symbols::only_moves(*xf);
                 let count = self.symbol_envelopes(symbol, Place { moved, nest: place.nest + 1, ..place }, held);

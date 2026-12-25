@@ -6692,6 +6692,63 @@ fn frame_object(story: u32, frame: u32) -> String {
     format!("/AI11Text :\n0 /FreeUndo ,\n{frame} /FrameIndex ,\n{story} /StoryIndex ,\n;\n")
 }
 
+/// A blend whose two key objects are the text objects `keys`, drawn as the objects `steps`.
+pub(super) fn type_blend(keys: [String; 2], steps: [String; 2]) -> String {
+    let key = |slot: &str, id: char| {
+        let slot: String = slot.lines().map(|l| format!("%_{l}\n")).collect();
+        format!("{slot}%_/ArtDictionary :\n%_({id}) /String (ShapeBlendPathID) ,\n%_(K) /String (ShapeBlendPathType) ,\n%_;\n")
+    };
+    let ids = ['A', 'B'].map(|id| [u32::from(id), 0, 0, 0, 0, 0]).concat();
+    let words = [vec![u32::from_le_bytes(*b"DCBA"), 1, 0, 0, 0, 0, 0, 0, 0, 0, 2], ids].concat();
+    let hex: String = words.iter().flat_map(|w| w.to_le_bytes()).map(|b| format!("{b:02X}")).collect();
+    format!(
+        "%_0 Ae\n%_u\n{}{}%_U\n%_9 () XW\nu\n{}\n{}\nU\n9 () XW\n0 Ae\n(Adobe Path Blends) 1 0 {} XP\n%{hex}\n",
+        key(&keys[0], 'A'),
+        key(&keys[1], 'B'),
+        steps[0],
+        steps[1],
+        hex.len() / 2
+    )
+}
+
+/// The editing copy of a 100 × 100 file whose one layer holds area type, the second frame of the
+/// story "ONE", "TWO", and a blend ([`type_blend`]) with the story's first frame and "KEY" as its key
+/// objects, drawn as squares at 20 20 and 40 20, or with `typed` as area type like the key objects.
+pub(super) fn story_from_a_blends_key(typed: bool) -> String {
+    let (first, second, key) = (area_frame(10.0, 60.0, 45.0, 80.0), area_frame(55.0, 60.0, 90.0, 80.0), area_frame(10.0, 30.0, 45.0, 50.0));
+    let frames = [first.clone(), second, key.clone(), first, key];
+    let of = |text: &str, frames: &[usize]| story(text, frames, "/0 0", "/0 0 /1 14.0");
+    let stories = [of("ONE\\rTWO\\r", &[0, 1]), of("KEY\\r", &[2]), of("ONE\\r", &[3]), of("KEY\\r", &[4])];
+    let steps = if typed { [frame_object(2, 0), frame_object(3, 0)] } else { [square(20, 20), square(40, 20)] };
+    let mut doc = document_of(&frames, &stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    native_with_text(&layer("Art", true, &(frame_object(0, 1) + &type_blend([frame_object(0, 0), frame_object(1, 0)], steps))), &doc)
+}
+
+/// Area type whose story starts in a key object of a blend, which goes when the blend keeps its drawn
+/// steps, takes the page's type: the story can't flow into it from a frame that isn't there. The type
+/// that the steps draw where the key was stays the steps'.
+#[test]
+fn a_story_that_flows_out_of_a_blends_key_keeps_the_pages_type() {
+    let words = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 55 66 moveto (TWO) show";
+    let squares = format!("{} {} {words}", page_square(20, 20), page_square(40, 20));
+    let typed = format!("{words} 10 66 moveto (ONE) show 10 36 moveto (KEY) show");
+    for (typed, page, expected) in [(false, squares, vec!["TWO"]), (true, typed, vec!["TWO", "ONE", "KEY"])] {
+        let r = import(&eps(&page, &story_from_a_blends_key(typed))).unwrap();
+        assert_eq!(names(&r.document), ["Art"], "typed steps {typed}: {:?}", r.warnings);
+        let mut texts = vec![];
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                texts.push(t.plain_text().trim().to_string());
+            }
+        });
+        assert_eq!(texts, expected, "typed steps {typed}: {:?}", r.warnings);
+        assert!(r.document.text_threads.is_empty(), "typed steps {typed}: {:?}", r.document.text_threads);
+    }
+}
+
 #[test]
 fn area_type_and_type_on_a_path_come_from_the_text_document() {
     let area = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 /7 18 /8 18 >> >> >>", canvas_rect(10.0, 20.0, 60.0, 40.0));
@@ -12804,6 +12861,134 @@ fn a_placed_pdf_page_in_an_opacity_mask_is_a_placed_document() {
     let art = if let NodeKind::Group { children, .. } = &mask.art.kind { children[0].clone() } else { mask.art.clone() };
     let (p, _) = placed_document(&art);
     assert_eq!((p.link.page, p.page_box), (Some(2), vectorcraft_doc::PageBox::Media));
+}
+
+/// A placed file in an opacity mask is put where the page draws it, at its first point or at its box's
+/// corner, as one on the layers is: in an object's mask, and in the mask of an object in mask art.
+#[test]
+fn a_placed_file_in_an_opacity_mask_at_its_boxs_corner_matches_the_page() {
+    let masked_by =
+        |art: &str| format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_ (Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n%_\n");
+    // The whole page, in black for the object and in white for mask art.
+    let whole = |gray: &str, hide: &str| [gray, "0 0 m", "100 0 L", "100 100 L", "0 100 L", "f"].map(|op| format!("{hide}{op}\n")).concat();
+    // The file's preview in half-transparent white, which shows the object it masks at half strength.
+    let place = placed_page_two(true).replace("\x7f\0\0\0", "\x7f\x7f\x7f\x7f");
+    let once = whole("0 g", "") + &masked_by(&place);
+    let nested = whole("0 g", "") + &masked_by(&(whole("1 g", "%_") + &masked_by(&place)));
+    for (what, art) in [("an object's mask", once), ("a mask in a mask", nested)] {
+        // The box's corner is at (30, 30) on the page, and with this template box the canvas point of art
+        // space's origin, the first one, is 20 to the right of it.
+        let data = native(&layer("Masked", true, &art)).replace("%AI5_NumLayers", "%AI3_TemplateBox: 171.5 -191.5 171.5 -191.5\n%AI5_NumLayers");
+        for x in [30.0, 50.0] {
+            let mut page = Document::new(100.0, 100.0);
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 30.0, x + 40.0, 70.0));
+            let grey = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
+            let look = vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() };
+            let square = Node::path(page.alloc_id(), square, look);
+            page.insert(Some(page.layers[0].id), 0, square).unwrap();
+            let (d, notes, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+            assert!(read, "{what} at {x}: {notes:?}");
+            let mut files = vec![];
+            for l in &d.layers {
+                vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+                    if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                        files.push(placed_document(n).1);
+                    }
+                });
+            }
+            let [b] = files[..] else { panic!("{what} at {x}: the masked file: {files:?} {notes:?}") };
+            assert!([b.x0 - x, b.y0 - 30.0, b.x1 - x - 40.0, b.y1 - 70.0].iter().all(|v| v.abs() < 0.01), "{what} at {x}: {b:?}");
+        }
+    }
+}
+
+/// The boxes of the placed documents of `d`, those in opacity masks included.
+fn placed_document_boxes(d: &Document) -> Vec<craft_geom::Rect> {
+    let mut boxes = vec![];
+    for l in &d.layers {
+        vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                boxes.push(placed_document(n).1);
+            }
+        });
+    }
+    boxes
+}
+
+/// The dictionary of an object whose opacity mask, which clips, is a placed PDF page previewed in
+/// half-transparent white. With the template box centered at (50, 50), its box's corner is at (30, 30) on
+/// the page and its first point 20 to the right of it.
+fn masked_by_a_placed_page() -> String {
+    let place = placed_page_two(true)
+        .replace("[1 0 0 -1 -7970 8070] 8000 8000 8040 8040", "[1 0 0 -1 -8091.5 8311.5] 8121.5 8241.5 8161.5 8281.5")
+        .replace("\x7f\0\0\0", "\x7f\x7f\x7f\x7f");
+    format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{place}%_X+\n%_ (Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n%_\n")
+}
+
+/// The opacity mask of a multi-layer mask's path goes to copies of the path: the one that clips the objects
+/// of a layer, which paints its stroke, and the one that paints its fill. A placed file in it is a placed
+/// document in each copy, put where the page draws it.
+#[test]
+fn a_placed_file_in_the_mask_of_a_multi_layer_mask_s_path_matches_the_page() {
+    // A path filled over the page, and one with a stroke across the middle of the page.
+    let filled = "0 g\n0 0 m\n100 0 L\n100 100 L\n0 100 L\n0 0 L\nh\nW\nf\n";
+    let stroked = "0 G\n60 w\n-20 50 m\n120 50 L\n120 200 L\n-20 200 L\n-20 50 L\nh\nW\ns\n";
+    for (what, path, copies) in [("the fill", filled, 2), ("the stroke", stroked, 1)] {
+        // What it masks is white, where the page has nothing.
+        let art = format!("Mb\n{path}{}Md\n1 g\n5 5 m\n15 5 L\n15 15 L\n5 15 L\n5 5 L\nf\nMB\n", masked_by_a_placed_page());
+        let data = native(&layer("Masked", true, &art)).replace("%AI5_NumLayers", "%AI3_TemplateBox: 50 50 50 50\n%AI5_NumLayers");
+        for x in [30.0, 50.0] {
+            let mut page = Document::new(100.0, 100.0);
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 30.0, x + 40.0, 70.0));
+            let grey = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
+            let look = vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() };
+            let square = Node::path(page.alloc_id(), square, look);
+            page.insert(Some(page.layers[0].id), 0, square).unwrap();
+            let (d, notes, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+            assert!(read, "{what} at {x}: {notes:?}");
+            let boxes = placed_document_boxes(&d);
+            assert_eq!(boxes.len(), copies, "{what} at {x}: {notes:?}");
+            for b in boxes {
+                assert!([b.x0 - x, b.y0 - 30.0, b.x1 - x - 40.0, b.y1 - 70.0].iter().all(|v| v.abs() < 0.01), "{what} at {x}: {b:?}");
+            }
+        }
+    }
+}
+
+/// The parts of a text object that take its opacity mask each get a copy of it. A placed file in it is a
+/// placed document in each copy, put where the page draws the parts through it.
+#[test]
+fn a_placed_file_in_a_text_object_s_mask_matches_the_page_for_each_part() {
+    let grey = |v: f32| vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(v, v, v));
+    for x in [30.0, 50.0] {
+        // The type starts 2 points into the file's box where the page draws it, and reaches past the end of
+        // the box at the other place or starts before it.
+        let doc = last_frame_unread(&text_document(&[("Hi\rthere\rnow\r", 0, (8143.5 + x, 8180.0), (0.0, 0.0), 0.0)]));
+        let art = native_with_text(&layer("Art", true, &format!("{}{}", text_object(0), masked_by_a_placed_page())), &doc);
+        // The page draws the story's three lines as three parts, the first with a mask of its own.
+        let mut page = Document::new(100.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { size: 14.0, fill: grey(0.7), ..Default::default() };
+        let first = page.layers[0].id;
+        for (i, (s, y)) in [("Hi", 38.5), ("there", 53.0), ("now", 67.5)].into_iter().enumerate() {
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x + 2.0, y), s, style.clone());
+            let mut n = Node::new(page.alloc_id(), NodeKind::Text(Box::new(t)));
+            if i == 0 {
+                let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(grey(0.5)));
+                let whole = craft_geom::shapes::rectangle(craft_geom::Rect::new(-10.0, -10.0, 110.0, 110.0));
+                let mask = Node::path(page.alloc_id(), whole, vectorcraft_doc::Appearance { items: vec![fill], ..Default::default() });
+                n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            }
+            page.insert(Some(first), i, n).unwrap();
+        }
+        let (d, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "at {x}: {notes:?}");
+        assert_eq!(all_texts(&d), ["Hi", "there", "now"], "at {x}: {notes:?}");
+        let boxes = placed_document_boxes(&d);
+        assert_eq!(boxes.len(), 2, "at {x}, one for each part without a mask of its own: {notes:?}");
+        for b in boxes {
+            assert!([b.x0 - x, b.y0 - 30.0, b.x1 - x - 40.0, b.y1 - 70.0].iter().all(|v| v.abs() < 0.01), "at {x}: {b:?}");
+        }
+    }
 }
 
 /// A placed PDF page whose box is too small for a finite placement stays a linked image.

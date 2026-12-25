@@ -249,6 +249,39 @@ fn direct_selection_marquee_selects_frame_anchors() {
     assert!(!s.tool_claims_key(ToolKey::Left, v));
 }
 
+/// A frame corner Shift-clicked beside a selected ruler guide moves with the guide, in one step, by
+/// the arrow keys and by a drag, as a path's anchors do; without `guides` the guide stays.
+#[test]
+fn a_frame_corner_picked_beside_a_guide_moves_with_the_guide() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 120.0, 40.0, STORY);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 500})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let guide = |s: &Session| s.doc().unwrap().doc.ruler_guides()[0].pos;
+    let v = ViewInfo::default();
+    s.select_tool("directSelection", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 160.0, 80.0).with_mods(Mods { shift: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!((s.doc().unwrap().selection.objects.as_slice(), super::selected_guides(&s)), ([id].as_slice(), vec![0]));
+    let n = undo_len(&s);
+    s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+    assert_eq!((undo_len(&s), last_step(&s).as_str()), (n + 1, "Reshape Type Area"));
+    let moved = |x: f64, y: f64| vec![Point::ZERO, Point::new(120.0, 0.0), Point::new(x, y), Point::new(0.0, 40.0)];
+    assert_eq!((corners(&s, id), guide(&s)), (moved(121.0, 40.0), 501.0));
+    drag(&mut s, "directSelection", Point::new(161.0, 80.0), Point::new(181.0, 100.0));
+    assert_eq!(undo_len(&s), n + 2, "one step");
+    assert_eq!((corners(&s, id), guide(&s)), (moved(141.0, 60.0), 521.0));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 4, "dy": 0})).unwrap();
+    assert_eq!((corners(&s, id), guide(&s)), (moved(145.0, 60.0), 521.0));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 4, "dy": 0, "guides": "yes"})).unwrap_err();
+    assert_eq!((corners(&s, id), guide(&s)), (moved(145.0, 60.0), 521.0));
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!((corners(&s, id), guide(&s)), (moved(120.0, 40.0), 500.0));
+}
+
 /// `text.reshapeArea` with `items` moves several frames' anchors in one step, and fails whole.
 #[test]
 fn reshape_area_moves_the_anchors_of_several_frames() {
@@ -737,6 +770,8 @@ fn letters_on_an_arch_are_picked_along_it() {
 #[test]
 fn letters_outside_the_frame_are_picked_where_they_paint_in_symbol_art() {
     use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
     let mut s = session();
     let at = json!({"x": 0, "y": 0, "size": 200, "area": {"width": 900, "height": 200}, "text": "HHHH"});
     let id = id_of(&s.execute("text.create", &at).unwrap());
@@ -756,9 +791,23 @@ fn letters_outside_the_frame_are_picked_where_they_paint_in_symbol_art() {
     assert!(!raised.bounds().unwrap().contains(raised.xf * stem), "setup: above the frame");
     assert!(turned.bounds().unwrap().contains(turned.xf * stem), "setup: in the upright box of the turned frame");
 
-    for (t, what) in [(raised, "above the frame"), (turned, "past the lines")] {
+    // An inline graphic that is filled only, after the letters and as high as they are.
+    let square = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let mut graphic = raised.clone();
+    let inline = vectorcraft_doc::InlineArt { bounds: Some(square), ..vectorcraft_doc::InlineArt::new("Square") };
+    let style = graphic.runs[0].style.clone();
+    graphic.runs.push(vectorcraft_doc::TextRun::inline(inline, style));
+    crate::cmd::typecmd::refresh_bounds_for_first_frame(&mut graphic);
+    let room = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &graphic).inlines[0].bounds;
+    assert!(!graphic.bounds().unwrap().contains(graphic.xf * room.center()), "setup: the graphic is above the frame");
+
+    let cases = [(raised, stem, "above the frame"), (turned, stem, "past the lines"), (graphic, room.center(), "in the filled graphic")];
+    for (t, stem, what) in cases {
         let (stem, gap) = (t.xf * stem, t.xf * gap);
         let mut d = Document::new(1200.0, 1200.0);
+        let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(square), fill);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
         let mask_path = craft_geom::shapes::rectangle(Rect::new(0.0, 1100.0, 10.0, 1110.0));
         let mut mask = Node::path(d.alloc_id(), mask_path, Default::default());
         let params = json!({"offset": 3000});
@@ -773,7 +822,7 @@ fn letters_outside_the_frame_are_picked_where_they_paint_in_symbol_art() {
         assert!(!instance_box.contains(stem), "setup: outside the instance's box");
 
         assert_eq!(picked(&d, stem), Some(instance), "{what}: in a stem");
-        if what == "above the frame" {
+        if what != "past the lines" {
             assert_eq!(picked(&d, gap), None, "{what}: between the stems");
         }
     }

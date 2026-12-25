@@ -14,7 +14,7 @@
 
 use std::f64::consts::PI;
 
-use super::OUTLINE_TOL;
+use super::{LOBE_CUTOFF, OUTLINE_TOL};
 
 use kurbo::common::solve_cubic;
 use kurbo::offset::offset_cubic;
@@ -51,10 +51,14 @@ pub(super) fn expand_lobes(path: &BezPath, style: &Stroke, tol: f64, trim: bool)
         half: style.width / 2.0,
         tol,
         trim,
+        keep: if trim { LOBE_CUTOFF.get() } else { 0.0 },
         lobes: false,
+        // An enlarged stroke has a cutoff that is as much larger, trimmed or not.
+        enlarged: LOBE_CUTOFF.get() / OUTLINE_TOL,
         smooth: 2.0 * tol / style.width,
         sides: [BezPath::new(), BezPath::new()],
         far: BezPath::new(),
+        kept: BezPath::new(),
         out: BezPath::new(),
         scratch: BezPath::new(),
         start: (Point::ZERO, Vec2::ZERO),
@@ -89,8 +93,15 @@ struct Expander<'a> {
     tol: f64,
     /// Leave out the parts beyond the centers of tight turns ([`Expander::far`]).
     trim: bool,
-    /// Whether a subpath had a part beyond the centers of a tight turn.
+    /// The parts whose inner side runs backward by no more than this stay when trimming
+    /// ([`Expander::kept`]).
+    keep: f64,
+    /// Whether a subpath had a part beyond the centers of a tight turn, other than those that stay
+    /// when trimming.
     lobes: bool,
+    /// How many times larger than its own size the stroke is. A handle or a chord of a path segment
+    /// that has no direction at the stroke's own size ([`SHORT2`]) has none here either.
+    enlarged: f64,
     /// Two segments that turn by no more than this (its sine) meet without a join.
     smooth: f64,
     /// The subpath's two sides, both in the direction of travel: at minus and plus half the width
@@ -98,6 +109,8 @@ struct Expander<'a> {
     sides: [BezPath; 2],
     /// The parts of the subpath beyond the centers of its tight turns ([`Tight`]).
     far: BezPath,
+    /// Those of the parts beyond the centers that stay when trimming.
+    kept: BezPath,
     out: BezPath,
     scratch: BezPath,
     /// The subpath's first point and the direction it leaves in.
@@ -116,9 +129,10 @@ fn normal(d: Vec2) -> Vec2 {
 /// [`offset_cubic`].
 const SHORT2: f64 = 1e-12;
 
-/// The directions curve `c` leaves its start and reaches its end in, as [`offset_cubic`] takes them.
-fn ends(c: &CubicBez) -> (Vec2, Vec2) {
-    let first = |vs: [Vec2; 3]| vs.into_iter().find(|v| v.hypot2() > SHORT2).unwrap_or(vs[2]);
+/// The directions curve `c` leaves its start and reaches its end in, as [`offset_cubic`] takes them
+/// when `short2` is [`SHORT2`]: a handle no longer than its square root gives none.
+fn ends(c: &CubicBez, short2: f64) -> (Vec2, Vec2) {
+    let first = |vs: [Vec2; 3]| vs.into_iter().find(|v| v.hypot2() > short2).unwrap_or(vs[2]);
     (first([c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0]), first([c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0]))
 }
 
@@ -186,9 +200,10 @@ fn sharp_start(c: &CubicBez) -> Option<(f64, Vec<Vec2>)> {
     Some((end, directions))
 }
 
-/// `c` with each handle that is too short to have a direction ([`ends`]) on its end point.
-fn without_tiny_handles(mut c: CubicBez) -> CubicBez {
-    let tiny = |a: Point, b: Point| (a - b).hypot2() <= SHORT2;
+/// `c` with each handle no longer than the square root of `short2`, which gives it no direction
+/// ([`ends`]), on its end point.
+fn without_tiny_handles(mut c: CubicBez, short2: f64) -> CubicBez {
+    let tiny = |a: Point, b: Point| (a - b).hypot2() <= short2;
     if tiny(c.p1, c.p0) {
         c.p1 = c.p0;
     }
@@ -213,7 +228,7 @@ fn parallel_curve(c: &CubicBez, d: f64, tol: f64, out: &mut BezPath) {
     if out.is_finite() {
         return;
     }
-    let (first, last) = ends(c);
+    let (first, last) = ends(c, SHORT2);
     let speed = c.deriv();
     let mut direction = first.normalize();
     out.truncate(0);
@@ -313,23 +328,25 @@ impl Expander<'_> {
             return;
         }
         let cutoff = if self.trim { OUTLINE_TOL } else { self.tol };
+        let short2 = SHORT2 * self.enlarged.powi(2);
         // A curve too small to have directions goes straight between its turns, if any.
-        if [c.p0, c.p1, c.p2].iter().all(|p| (c.p3 - *p).hypot2() <= SHORT2) {
+        if [c.p0, c.p1, c.p2].iter().all(|p| (c.p3 - *p).hypot2() <= short2) {
             let mut join = self.style.join;
-            for p in folds(&c, self.tol.min(cutoff)).unwrap_or_else(|| vec![c.p3]) {
+            for p in folds(&c, self.tol.min(cutoff) * self.enlarged).unwrap_or_else(|| vec![c.p3]) {
                 self.line_joined(join, p);
                 join = Join::Round;
             }
             return;
         }
-        let (t0, t1) = ends(&c);
+        let (t0, t1) = ends(&c, short2);
         self.join(self.style.join, t0, (c.p3 - c.p0).hypot());
         self.dir = t0.normalize();
         // What is left out of the curve at an end that turns too sharply is a turn on the spot.
-        let whole = without_tiny_handles(c);
+        let whole = without_tiny_handles(c, short2);
         let (start, end) = (sharp_start(&whole), sharp_start(&reversed(&whole)));
         let c = match (&start, &end) {
-            (None, None) => c,
+            // Without a handle too short to count, a curve can be straight.
+            (None, None) => whole,
             _ => whole.subsegment(start.as_ref().map_or(0.0, |s| s.0)..end.as_ref().map_or(1.0, |e| 1.0 - e.0)),
         };
         if let Some((_, directions)) = &start {
@@ -345,13 +362,13 @@ impl Expander<'_> {
             for p in turns {
                 self.line_joined(Join::Round, p);
             }
-            self.join(Join::Round, ends(&c).1, 0.0);
+            self.join(Join::Round, ends(&c, short2).1, 0.0);
         } else {
             self.curve_parts(&c, &parts);
         }
         self.at = whole.p3;
         if let Some((_, directions)) = &end {
-            self.dir = ends(&c).1.normalize();
+            self.dir = ends(&c, short2).1.normalize();
             self.turn_through(directions.iter().rev().map(|v| -*v).chain([t1]), cutoff);
             // A slight turn adds nothing. The sides still end where the curve does.
             let n = normal(t1.normalize()) * self.half;
@@ -389,15 +406,17 @@ impl Expander<'_> {
         self.join(Join::Round, to, f64::INFINITY);
         self.dir = to;
         let angle = before.cross(to).atan2(before.dot(to));
-        if self.half * angle.abs() <= cutoff {
+        let back = self.half * angle.abs();
+        if back <= cutoff {
             return;
         }
         // Wound as the sides are.
         let from = if angle > 0.0 { normal(before) } else { -normal(to) } * self.half;
-        self.far.move_to(p + from);
-        arc(&mut self.far, p, from, angle.abs());
-        self.far.line_to(p);
-        self.far.close_path();
+        let far = if back > self.keep { &mut self.far } else { &mut self.kept };
+        far.move_to(p + from);
+        arc(far, p, from, angle.abs());
+        far.line_to(p);
+        far.close_path();
     }
 
     /// Draw the curve's tight parts and the ordinary offsets between them.
@@ -424,7 +443,7 @@ impl Expander<'_> {
     /// The next part `c` of a curve, `tight` when it turns tighter than half the width. A cusp
     /// between two parts is round.
     fn part(&mut self, c: &CubicBez, tight: Option<&Tight>) {
-        let (t0, t1) = ends(c);
+        let (t0, t1) = ends(c, SHORT2);
         // A part that rounding leaves as one point has no direction and nothing to draw: the join
         // after it makes its turn.
         if t0 == Vec2::ZERO || t1 == Vec2::ZERO {
@@ -462,16 +481,17 @@ impl Expander<'_> {
         }
         self.sides[inner].line_to(last);
         // Wound as the sides are: the inner curve runs backward here.
+        let far = if tight.back > self.keep { &mut self.far } else { &mut self.kept };
         if tight.side > 0.0 {
-            self.far.move_to(first);
-            self.far.extend(self.scratch.iter().skip(1));
-            tight.centers.iter().rev().for_each(|(x, inset)| self.far.line_to(*x + *inset));
+            far.move_to(first);
+            far.extend(self.scratch.iter().skip(1));
+            tight.centers.iter().rev().for_each(|(x, inset)| far.line_to(*x + *inset));
         } else {
-            self.far.move_to(last);
-            extend_reversed(&mut self.far, &self.scratch);
-            tight.centers.iter().for_each(|(x, inset)| self.far.line_to(*x + *inset));
+            far.move_to(last);
+            extend_reversed(far, &self.scratch);
+            tight.centers.iter().for_each(|(x, inset)| far.line_to(*x + *inset));
         }
-        self.far.close_path();
+        far.close_path();
     }
 
     /// Ends an open subpath with its caps.
@@ -524,7 +544,9 @@ impl Expander<'_> {
         if !self.trim {
             self.out.extend(self.far.iter());
         }
+        self.out.extend(self.kept.iter());
         self.far.truncate(0);
+        self.kept.truncate(0);
         self.sides.iter_mut().for_each(|s| s.truncate(0));
     }
 }
@@ -575,6 +597,8 @@ struct Tight {
     t1: f64,
     /// The side it turns toward: 1 along [`normal`], −1 against it.
     side: f64,
+    /// How far its inner side runs backward.
+    back: f64,
     /// Where each two neighboring normals cross on that side (no farther out than half the
     /// width), in the direction of travel, without the points a line through the others passes.
     /// Each center carries the far contour's offset toward the curve along its normal, at most
@@ -642,7 +666,7 @@ fn tight_parts(c: &CubicBez, half: f64, cutoff: f64, tol: f64) -> Vec<Tight> {
     let mut close = |open: &mut Option<(f64, f64)>, t1: f64| {
         if let Some((t0, side)) = open.take() {
             let (t0, t1) = (if t0 <= EDGE { 0.0 } else { t0 }, if t1 >= 1.0 - EDGE { 1.0 } else { t1 });
-            out.extend(centers(c, [t0, t1], side, half, cutoff, tol).map(|centers| Tight { t0, t1, side, centers }));
+            out.extend(centers(c, [t0, t1], side, half, cutoff, tol).map(|(back, centers)| Tight { t0, t1, side, back, centers }));
         }
     };
     for w in at.windows(2) {
@@ -715,7 +739,7 @@ fn edge(tight: &impl Fn(f64) -> bool, mut on: f64, mut off: f64) -> f64 {
 /// Sample a tight part in steps that turn by at most `turn`.
 fn turn_steps(c: &CubicBez, [t0, t1]: [f64; 2], side: f64, turn: f64) -> Option<Vec<(Point, Vec2)>> {
     let d1 = c.deriv();
-    let (first, last) = ends(&c.subsegment(t0..t1));
+    let (first, last) = ends(&c.subsegment(t0..t1), SHORT2);
     let dir = |t: f64| {
         let v = d1.eval(t).to_vec2();
         // Right at a cusp the curve has no direction: take the one just after it.
@@ -755,10 +779,11 @@ fn turn_steps(c: &CubicBez, [t0, t1]: [f64; 2], side: f64, turn: f64) -> Option<
     Some(steps)
 }
 
-/// The centers ([`Tight::centers`]) curve `c` turns around, each with an offset of up to `tol`
-/// toward the curve for the far contour. The lobe qualifies at `cutoff` before the centers are
+/// How far the inner side of a tight part of curve `c` runs backward, and the centers
+/// ([`Tight::centers`]) it turns around, each with an offset of up to `tol` toward the curve for the
+/// far contour. The lobe qualifies at `cutoff` before the centers are
 /// fitted at the requested tolerance.
-fn centers(c: &CubicBez, range: [f64; 2], side: f64, half: f64, cutoff: f64, tol: f64) -> Option<Vec<(Point, Vec2)>> {
+fn centers(c: &CubicBez, range: [f64; 2], side: f64, half: f64, cutoff: f64, tol: f64) -> Option<(f64, Vec<(Point, Vec2)>)> {
     let turn_at = |distance: f64| (2.0 * (1.0 - (distance / half).min(1.0)).acos()).max(MIN_TURN);
     let detect_turn = turn_at(cutoff);
     let mut steps = turn_steps(c, range, side, detect_turn)?;
@@ -782,7 +807,7 @@ fn centers(c: &CubicBez, range: [f64; 2], side: f64, half: f64, cutoff: f64, tol
     let centers: Vec<(Point, Vec2)> = steps.windows(2).map(cross).collect();
     let line: Vec<Point> = centers.iter().map(|(x, _)| *x).collect();
     let keep = corners_of(&line, tol / 2.0);
-    Some(centers.into_iter().zip(keep).filter_map(|(x, keep)| keep.then_some(x)).collect())
+    Some((back, centers.into_iter().zip(keep).filter_map(|(x, keep)| keep.then_some(x)).collect()))
 }
 
 /// Which of `pts` a line through them needs to stay within `tol` of them all: its ends, and the
@@ -832,7 +857,7 @@ mod tests {
             parallel_curve(&c, d, 5e-5, &mut out);
             assert!(out.is_finite(), "{}", out.to_svg());
             let (start, end) = (out.elements()[0].end_point().unwrap(), last_point(&out).unwrap());
-            let (first, last) = ends(&c);
+            let (first, last) = ends(&c, SHORT2);
             assert!(start.distance(c.p0 + normal(first.normalize()) * d) < 1e-9 && end.distance(c.p3 + normal(last.normalize()) * d) < 1e-9);
             // No point is farther from the curve than the offset.
             for p in out.elements().iter().filter_map(PathEl::end_point) {
