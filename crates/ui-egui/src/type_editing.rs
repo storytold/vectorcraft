@@ -5,12 +5,14 @@
 //! arrival order, and reports whether the tool still shows marked text so the engine interrupts a composition the tool
 //! ended. The caret itself is still drawn by the tool's overlay.
 
+use std::collections::HashSet;
+
 // PLAN: assumed `craft = { workspace = true }` in this crate's Cargo.toml (owner: hub-w1); `craft_ui` does not re-export
 // the editor input types, so they come through the `craft::behavior` facade.
 use craft::behavior::{
     EditCommand, EditorInput, Granularity, Metrics, MoveMods, NavMove, PartKey, PressPhase, Sense, SurroundingUnit as ImeUnit, TextPos,
 };
-use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides};
+use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides, Trigger};
 use craft::ui::contract::{
     CommandSet, Commands as _, Common, Component, Cx, EditorStep, Focus as _, MeasureCx, NoValue, Outcome, PaintUi, PartsCx, Props as _,
     Remember as _, Role, Show as _,
@@ -131,6 +133,96 @@ pub(crate) enum TypeEditorCommand {
     ResetHorizontalScale,
     #[command(label = "Create Outlines")]
     CreateOutlines,
+    #[command(label = "UPPERCASE")]
+    UpperCase,
+    #[command(label = "lowercase")]
+    LowerCase,
+    #[command(label = "Title Case")]
+    TitleCase,
+    #[command(label = "Sentence case")]
+    SentenceCase,
+    #[command(label = "6 pt")]
+    Size6,
+    #[command(label = "8 pt")]
+    Size8,
+    #[command(label = "9 pt")]
+    Size9,
+    #[command(label = "10 pt")]
+    Size10,
+    #[command(label = "11 pt")]
+    Size11,
+    #[command(label = "12 pt")]
+    Size12,
+    #[command(label = "14 pt")]
+    Size14,
+    #[command(label = "18 pt")]
+    Size18,
+    #[command(label = "24 pt")]
+    Size24,
+    #[command(label = "30 pt")]
+    Size30,
+    #[command(label = "36 pt")]
+    Size36,
+    #[command(label = "48 pt")]
+    Size48,
+    #[command(label = "60 pt")]
+    Size60,
+    #[command(label = "72 pt")]
+    Size72,
+    #[command(label = "Bullet")]
+    InsertBullet,
+    #[command(label = "Copyright Symbol")]
+    InsertCopyright,
+    #[command(label = "Ellipsis")]
+    InsertEllipsis,
+    #[command(label = "Paragraph Symbol")]
+    InsertParagraph,
+    #[command(label = "Registered Trademark Symbol")]
+    InsertRegistered,
+    #[command(label = "Section Symbol")]
+    InsertSection,
+    #[command(label = "Trademark Symbol")]
+    InsertTrademark,
+    #[command(label = "Em Dash")]
+    InsertEmDash,
+    #[command(label = "En Dash")]
+    InsertEnDash,
+    #[command(label = "Discretionary Hyphen")]
+    InsertDiscretionaryHyphen,
+    #[command(label = "Nonbreaking Hyphen")]
+    InsertNonBreakingHyphen,
+    #[command(label = "Double Left Quotation Marks")]
+    InsertDoubleLeftQuote,
+    #[command(label = "Double Right Quotation Marks")]
+    InsertDoubleRightQuote,
+    #[command(label = "Single Left Quotation Mark")]
+    InsertSingleLeftQuote,
+    #[command(label = "Single Right Quotation Mark")]
+    InsertSingleRightQuote,
+    #[command(label = "Em Space")]
+    InsertEmSpace,
+    #[command(label = "En Space")]
+    InsertEnSpace,
+    #[command(label = "Hair Space")]
+    InsertHairSpace,
+    #[command(label = "Sixth Space")]
+    InsertSixthSpace,
+    #[command(label = "Thin Space")]
+    InsertThinSpace,
+    #[command(label = "Nonbreaking Space")]
+    InsertNonBreakingSpace,
+    #[command(label = "Figure Space")]
+    InsertFigureSpace,
+    #[command(label = "Punctuation Space")]
+    InsertPunctuationSpace,
+    #[command(label = "Third Space")]
+    InsertThirdSpace,
+    #[command(label = "Quarter Space")]
+    InsertQuarterSpace,
+    #[command(label = "Forced Line Break")]
+    InsertForcedLineBreak,
+    #[command(label = "Tab")]
+    InsertTab,
     /// Step the type with the Left arrow: the editor's key table reads Option+Left and Option+Right as word moves on
     /// macOS and gives Alt+Up and Alt+Down no move, so the Alt+arrow chords are commands and reach the tool with Alt.
     #[command(
@@ -161,11 +253,13 @@ pub(crate) enum TypeEditorCommand {
     StepDown,
 }
 
-/// The app command each of the Type tool's commands in [`TypeEditorCommand`] runs: production ran their chords while
-/// the tool typed, where a text field runs no shortcut (`TypingRule::AllWait`).
-// shortcut: only the Type tool's commands with a default chord are here; a chord the user gives another type command
+/// The entry key (`crate::keymap::command_of`) of the app command each of the Type tool's commands in
+/// [`TypeEditorCommand`] runs: production ran their chords while the tool typed, where a text field runs no shortcut
+/// (`TypingRule::AllWait`).
+// shortcut: only the Type tool's commands with a default chord and the items of Type › Change Case, Size and the Insert
+// submenus, which act on the selected characters or at the caret, are here; a chord the user gives another type command
 // runs only outside typing, add it here if that is asked for.
-const APP_COMMANDS: [(TypeEditorCommand, &str); 20] = [
+const APP_COMMANDS: [(TypeEditorCommand, &str); 65] = [
     (TypeEditorCommand::HiddenCharacters, "type.hiddenCharacters"),
     (TypeEditorCommand::AlignLeft, "type.alignLeft"),
     (TypeEditorCommand::AlignCenter, "type.alignCenter"),
@@ -186,21 +280,120 @@ const APP_COMMANDS: [(TypeEditorCommand, &str); 20] = [
     (TypeEditorCommand::ResetTracking, "type.resetTracking"),
     (TypeEditorCommand::ResetHorizontalScale, "type.resetHorizontalScale"),
     (TypeEditorCommand::CreateOutlines, "type.createOutlines"),
+    (TypeEditorCommand::UpperCase, r#"type.changeCase {"case":"upper"}"#),
+    (TypeEditorCommand::LowerCase, r#"type.changeCase {"case":"lower"}"#),
+    (TypeEditorCommand::TitleCase, r#"type.changeCase {"case":"title"}"#),
+    (TypeEditorCommand::SentenceCase, r#"type.changeCase {"case":"sentence"}"#),
+    (TypeEditorCommand::Size6, r#"text.setStyle {"size":6}"#),
+    (TypeEditorCommand::Size8, r#"text.setStyle {"size":8}"#),
+    (TypeEditorCommand::Size9, r#"text.setStyle {"size":9}"#),
+    (TypeEditorCommand::Size10, r#"text.setStyle {"size":10}"#),
+    (TypeEditorCommand::Size11, r#"text.setStyle {"size":11}"#),
+    (TypeEditorCommand::Size12, r#"text.setStyle {"size":12}"#),
+    (TypeEditorCommand::Size14, r#"text.setStyle {"size":14}"#),
+    (TypeEditorCommand::Size18, r#"text.setStyle {"size":18}"#),
+    (TypeEditorCommand::Size24, r#"text.setStyle {"size":24}"#),
+    (TypeEditorCommand::Size30, r#"text.setStyle {"size":30}"#),
+    (TypeEditorCommand::Size36, r#"text.setStyle {"size":36}"#),
+    (TypeEditorCommand::Size48, r#"text.setStyle {"size":48}"#),
+    (TypeEditorCommand::Size60, r#"text.setStyle {"size":60}"#),
+    (TypeEditorCommand::Size72, r#"text.setStyle {"size":72}"#),
+    (TypeEditorCommand::InsertBullet, r#"type.insert {"char":"bullet"}"#),
+    (TypeEditorCommand::InsertCopyright, r#"type.insert {"char":"copyright"}"#),
+    (TypeEditorCommand::InsertEllipsis, r#"type.insert {"char":"ellipsis"}"#),
+    (TypeEditorCommand::InsertParagraph, r#"type.insert {"char":"paragraph"}"#),
+    (TypeEditorCommand::InsertRegistered, r#"type.insert {"char":"registered"}"#),
+    (TypeEditorCommand::InsertSection, r#"type.insert {"char":"section"}"#),
+    (TypeEditorCommand::InsertTrademark, r#"type.insert {"char":"trademark"}"#),
+    (TypeEditorCommand::InsertEmDash, r#"type.insert {"char":"emDash"}"#),
+    (TypeEditorCommand::InsertEnDash, r#"type.insert {"char":"enDash"}"#),
+    (TypeEditorCommand::InsertDiscretionaryHyphen, r#"type.insert {"char":"discretionaryHyphen"}"#),
+    (TypeEditorCommand::InsertNonBreakingHyphen, r#"type.insert {"char":"nonBreakingHyphen"}"#),
+    (TypeEditorCommand::InsertDoubleLeftQuote, r#"type.insert {"char":"doubleLeftQuote"}"#),
+    (TypeEditorCommand::InsertDoubleRightQuote, r#"type.insert {"char":"doubleRightQuote"}"#),
+    (TypeEditorCommand::InsertSingleLeftQuote, r#"type.insert {"char":"singleLeftQuote"}"#),
+    (TypeEditorCommand::InsertSingleRightQuote, r#"type.insert {"char":"singleRightQuote"}"#),
+    (TypeEditorCommand::InsertEmSpace, r#"type.insert {"char":"emSpace"}"#),
+    (TypeEditorCommand::InsertEnSpace, r#"type.insert {"char":"enSpace"}"#),
+    (TypeEditorCommand::InsertHairSpace, r#"type.insert {"char":"hairSpace"}"#),
+    (TypeEditorCommand::InsertSixthSpace, r#"type.insert {"char":"sixthSpace"}"#),
+    (TypeEditorCommand::InsertThinSpace, r#"type.insert {"char":"thinSpace"}"#),
+    (TypeEditorCommand::InsertNonBreakingSpace, r#"type.insert {"char":"nonBreakingSpace"}"#),
+    (TypeEditorCommand::InsertFigureSpace, r#"type.insert {"char":"figureSpace"}"#),
+    (TypeEditorCommand::InsertPunctuationSpace, r#"type.insert {"char":"punctuationSpace"}"#),
+    (TypeEditorCommand::InsertThirdSpace, r#"type.insert {"char":"thirdSpace"}"#),
+    (TypeEditorCommand::InsertQuarterSpace, r#"type.insert {"char":"quarterSpace"}"#),
+    (TypeEditorCommand::InsertForcedLineBreak, r#"type.insert {"char":"forcedLineBreak"}"#),
+    (TypeEditorCommand::InsertTab, r#"type.insert {"char":"tab"}"#),
 ];
 
 /// Each of the Type tool's commands with the chords of its app command among `defs`, the user's own (`overrides`)
-/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it.
+/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it. A chord the user gives
+/// to one of the editor's own commands is that command's while the tool types ([`own_keys`]).
 pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'static str, Vec<Binding>)> {
+    // A set can spell a key with params its own way (`type.changeCase {"case": "upper"}`), which the keymap reads too.
+    let respelled = |id: &str| {
+        let same = |key: &str| key.contains(' ') && CommandRef::parse_key(key).is_some_and(|command| command.key_text() == id);
+        overrides.iter().find(|(key, _)| same(key)).map(|(_, texts)| texts)
+    };
+    // A set can name the app command's own scope (`Application: Alt+K`); the Type tool's command has another.
+    let without_app = |binding: Binding| match &binding.scope {
+        Some(scope) if scope.is_app() => Binding::new(binding.trigger),
+        _ => binding,
+    };
+    let platform = crate::keymap::platform();
+    let own = own_keys(overrides);
+    // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
+    let given = |texts: &[String]| -> Vec<Binding> { crate::keymap::usable_bindings(texts, platform).map(without_app).collect() };
+    let defaults = |id: &str| defs.iter().find(|def| def.command.key_text() == id).map(|def| def.defaults.clone()).unwrap_or_default();
     APP_COMMANDS
         .iter()
         .map(|(command, id)| {
-            let keys = match overrides.get(id) {
-                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).collect(),
-                None => defs.iter().find(|def| def.command.id == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
+            // The keymap keeps a command's defaults when it can use none of its entry's texts, and an empty entry clears them.
+            let mut keys = match overrides.get(id).or_else(|| respelled(id)) {
+                Some(texts) => Some(given(texts)).filter(|keys| !keys.is_empty() || texts.is_empty()).unwrap_or_else(|| defaults(id)),
+                None => defaults(id),
             };
+            keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
             (command.id(), keys)
         })
         .collect()
+}
+
+/// The shortcuts, as [`Trigger::effective`] gives them on this platform, that `overrides` give to the editor's own
+/// commands (Step, Commit) while the tool types, without the ones the keymap drops.
+pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
+    let platform = crate::keymap::platform();
+    // A chord a set gives such a command in another scope is free while the tool types.
+    let while_typing = |binding: &Binding| binding.scope.as_ref().is_none_or(|scope| scope.as_str() == TYPE_EDITOR_SCOPE.name());
+    let (defs, no_default) = (TypeEditorCommand::defs().unwrap_or_default(), TypeEditorCommand::no_default_on());
+    let mut own = HashSet::new();
+    let is_own = |command: &CommandRef| command.id.starts_with(TYPE_EDITOR_SCOPE.name()) && copied_command(command).is_none();
+    for (command, texts) in crate::keymap::read_entries(overrides).filter(|(command, _)| is_own(command)) {
+        let Some(def) = defs.iter().find(|def| def.command.key() == command.key()) else { continue };
+        let has_defaults = !no_default.contains(&(def.command.id.as_str(), platform));
+        let is_default = |trigger: &Trigger| has_defaults && def.defaults.iter().any(|default| default.trigger.effective(platform) == *trigger);
+        let bindings = crate::keymap::usable_bindings(texts, platform).filter(|binding| !binding.trigger.is_hold());
+        let given: HashSet<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
+        // An entry of several shortcuts lists the defaults the command kept too, which the user did not choose over an app
+        // command. The only shortcut of an entry, also when the entry lists it twice, is the user's choice.
+        let only = given.len() == 1;
+        own.extend(given.into_iter().filter(|trigger| only || !is_default(trigger)));
+    }
+    own
+}
+
+/// Whether the Type tool types, with no text field focused, in a set that has a shortcut of its own for one of the tool's
+/// commands: the native menu bar then leaves [`own_keys`] to the tool.
+pub(crate) fn keeps_own_keys(app: &VectorcraftApp) -> bool {
+    let field = || app.ui_ctx.as_ref().is_some_and(|ctx| WindowHost::of(ctx).typing());
+    app.session.tool_wants_text() && app.shortcut_overrides.iter().any(|(key, _)| key.starts_with(TYPE_EDITOR_SCOPE.name())) && !field()
+}
+
+/// The entry key of the app command that `command` is the Type tool's copy of ([`APP_COMMANDS`]), `None` for any other
+/// command. A copy has its app command's shortcut and none of its own, so Keyboard Shortcuts lists the app command alone.
+pub(crate) fn copied_command(command: &CommandRef) -> Option<&'static str> {
+    TypeEditorCommand::from_ref(command)?.app_command()
 }
 
 // PLAN: `#[command(scope = ..)]` takes a string literal, so the scope is named here once and the set's own constant is
@@ -295,9 +488,9 @@ pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &
 /// The framework interrupts and discards the OS composition once the part reports `composing = false`.
 pub(crate) fn keep_marked_text(app: &mut VectorcraftApp) {
     let Some(m) = app.ime_marked.take() else { return };
-    if app.session.tool_composing() {
-        // Errors are already reported by the engine's interaction.
-        let _ = app.session.tool_typed_text(&m, app.view_info());
+    if app.session.tool_composing() && app.session.tool_typed_text(&m, app.view_info()).is_err() {
+        // The marked text is already in the document, so clearing the mark keeps it.
+        app.session.set_tool_option("unmark", &json!(true));
     }
 }
 
@@ -371,7 +564,7 @@ impl<'a> TypeEditor<'a> {
                 }
                 EditorStep::Command(command, mut fired) => match command.app_command() {
                     Some(id) => {
-                        fired.command = CommandRef::new(id);
+                        fired.command = crate::keymap::command_of(id);
                         crate::shortcuts::run_fired(self.app, &self.ctx, &fired);
                     }
                     None => match command.step_key() {
@@ -414,6 +607,8 @@ impl<'a> TypeEditor<'a> {
                 return drop_commit_text;
             }
             EditorInput::ImeCommit => app.ime_marked = None,
+            // The window lost the focus, and no commit follows.
+            EditorInput::EndComposition => keep_marked_text(app),
             EditorInput::DeleteSurrounding { before, after, unit, .. } => {
                 let unit = match unit {
                     ImeUnit::Bytes => SurroundingUnit::Bytes,
@@ -690,6 +885,24 @@ mod tests {
     #[test]
     fn refused_ime_preedit_clears_the_mark() {
         assert_ime_refused(5..6, EditorInput::preedit("b", None), false);
+    }
+
+    /// The window losing the focus ends the composition even where the tool refuses to type the marked text again.
+    #[test]
+    fn refused_end_of_an_ime_composition_clears_the_mark() {
+        let (mut app, _) = ime_dialog_preview();
+        let view = app.view_info();
+        app.session.set_tool_option("select", &json!({"start": 3, "end": 4}));
+        let mut editor = TypeEditor::new(&mut app, Rect::NOTHING, egui::Context::default());
+        editor.apply(EditorInput::preedit("a", None), view, None, || panic!("an accepted preedit interrupts nothing"));
+        // Place the mark over text that flows into the next frame without the preview.
+        editor.app.session.set_tool_option("markedRange", &json!({"start": 5, "end": 6}));
+        assert!(editor.app.session.tool_composing());
+        let shown = editor.app.session.doc().unwrap().doc.clone();
+        editor.apply(EditorInput::EndComposition, view, None, || {});
+        assert!(!editor.app.session.tool_composing());
+        assert!(editor.app.ime_marked.is_none());
+        assert_eq!(editor.app.session.doc().unwrap().doc, shown, "the marked text stays as typed");
     }
 
     #[test]

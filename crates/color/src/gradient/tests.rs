@@ -144,6 +144,23 @@ fn a_span_in_inks_keeps_the_inks_at_its_ends() {
     assert_eq!(g.span_in_inks(0.25, 0.75), g.span(0.25, 0.75), "a Perceptual gradient mixes in display colors");
 }
 
+/// An off-center midpoint keeps the amounts of ink too, whether the piece starts there, ends there
+/// or runs past it.
+#[test]
+fn a_span_in_inks_keeps_the_inks_at_a_midpoint() {
+    let cmyk = |m, k| Color::cmyk(0.0, m, 0.0, k);
+    for [a, half, b] in [[cmyk(1.0, 0.0), cmyk(0.5, 0.5), cmyk(0.0, 1.0)], [0.0, 0.5, 1.0].map(Color::gray)] {
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+        g.stops[0].midpoint = 0.25;
+        let colors = |s: Gradient| s.stops.iter().map(|s| s.color).collect::<Vec<_>>();
+        assert_eq!(colors(g.span_in_inks(0.25, 1.0)), [half, b], "from the midpoint");
+        assert_eq!(colors(g.span_in_inks(1.0, 0.25)), [b, half], "back to the midpoint");
+        assert_eq!(colors(g.span_in_inks(0.0, 0.25)), [a, half], "up to the midpoint");
+        assert_eq!(colors(g.span_in_inks(0.0, 1.0)), [a, half, b], "past the midpoint");
+        assert_eq!(colors(g.span(0.25, 1.0))[0], Color::lerp(&a, &b, 0.5), "a piece in display colors mixes in them");
+    }
+}
+
 /// `SpotMix::Inks` separates the stops of a document drawn in CMYK, whatever model they are in.
 #[test]
 fn two_spot_inks_overlap_in_the_given_inks() {
@@ -1595,6 +1612,7 @@ fn hue_segments_expand_into_stops_on_the_curve() {
             g.stops[1].opacity = 0.5;
             let ex: Vec<_> = g.expanded().collect();
             assert!((3..=600).contains(&ex.len()), "{method:?} {a:?} → {b:?}: {} stops", ex.len());
+            // test-lint: allow all-unguarded the line above asserts at least 3 stops
             assert!(ex.windows(2).all(|w| w[0].0 < w[1].0), "in order");
             assert!(ex.iter().any(|s| s.3 == Some(0.3) && (s.0 - 0.3).abs() < 1e-6), "a stop stands for the midpoint");
             let ramp = Ramp::new(&g, &Color::to_rgb);
@@ -2055,6 +2073,7 @@ fn a_conic_with_no_extent_or_bad_numbers_still_sweeps() {
         conic_at(c, f64::INFINITY, 1.0),
         GradientGeom { end: Point::new(f64::NAN, 3.0), ..conic_at(c, 30.0, 1.0) },
     ] {
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(g.conic_frame().as_coeffs().iter().all(|v| v.is_finite()), "{g:?}");
         let t = |x: f64, y: f64| g.param_at(GradientKind::Conic, Point::new(x, y));
         assert!(t(90.0, 50.0).abs() < 1e-12, "{g:?}");

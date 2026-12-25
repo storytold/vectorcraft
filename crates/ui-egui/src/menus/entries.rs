@@ -1,7 +1,7 @@
 use craft::keymap::{Chord, CommandRef};
 
 use super::context::context_items;
-use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
+use super::labels::{display_label, dynamic_label, effect_item_label, listed_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
 use super::slots::{recent_readable, recent_slot};
 use super::state::{command_shortcuts, shown_state};
 use super::tree::{Listed, menu_tree_named};
@@ -136,7 +136,7 @@ pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
         && !NOT_INSERTED_MENUS.contains(&title)
         && !matches!(id, "edit.undo" | "edit.redo" | "command.batch")
         && !MENU_ONLY_COMMANDS.contains(&id)
-        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
+        && !super::snapping_presets::is_status(id, p)
         && !id.starts_with("edit.paste")
         && !id.starts_with("prefs.")
         && !id.starts_with("action.")
@@ -222,10 +222,7 @@ pub(super) fn flatten(
                     command: Some(id.to_string()),
                     params: p.clone(),
                     enabled,
-                    shortcut: item_shortcut_in(chord, id, p)
-                        .or_else(|| chord(&crate::keymap::command_of(id)))
-                        .map(|c| c.to_string())
-                        .unwrap_or_default(),
+                    shortcut: listed_shortcut_in(chord, id, p).map(|c| c.to_string()).unwrap_or_default(),
                     shown_path: shown.clone(),
                 })
             }

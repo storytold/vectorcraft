@@ -7,6 +7,7 @@ use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 mod actionset;
 pub(super) mod adjust;
 mod ai_open_path;
+mod ai_perspective;
 mod anchor_edit_work;
 mod appearance;
 mod areafit;
@@ -20,6 +21,7 @@ pub(crate) mod blendfidelity;
 mod blendopts;
 mod blendpaint;
 mod blendspine;
+mod bristle_strokes;
 mod brushlib;
 mod brushsym;
 mod build;
@@ -42,6 +44,7 @@ pub(super) mod colormgmt;
 mod colorthemes;
 mod colourfonts;
 mod compare;
+mod compound_path_holes;
 mod compound_shape;
 mod compoundpaint;
 mod constrain_new;
@@ -86,6 +89,7 @@ mod fill_area;
 mod flatpresets;
 mod flatpreview;
 mod flatten;
+mod flatten_placed_type;
 mod focal;
 mod fontfiles;
 mod fontlist;
@@ -121,6 +125,7 @@ mod layers;
 mod legacy_ai;
 mod library;
 mod library_roots;
+mod library_text;
 mod link_paths;
 mod linked_stops;
 mod linkfiles;
@@ -131,6 +136,8 @@ mod liquify;
 mod live;
 mod live_ellipse_anchors;
 mod livecorners;
+#[cfg(not(target_arch = "wasm32"))]
+mod lossy_exports;
 mod maskview;
 pub(super) mod menucmds;
 mod mesh_picks;
@@ -139,9 +146,12 @@ mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
+mod newtype;
 mod objects_on_path;
 mod objexpand;
+mod offset_groups;
 mod opacitymask;
+mod open_path_fills;
 mod outlineobject;
 pub(super) mod outlinestroke;
 mod outside_align;
@@ -179,6 +189,7 @@ mod placed_document;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_archives;
 mod plugin_events;
+mod plugin_files;
 mod plugin_tools;
 mod plugins;
 mod prefs;
@@ -237,8 +248,10 @@ mod script_scriptui;
 mod script_styles;
 mod script_tags;
 mod script_text;
+mod script_text_lists;
 mod script_threads;
 mod script_variables;
+mod script_workspaces;
 mod script_xmp;
 mod scripts;
 mod segment_nudge;
@@ -287,6 +300,7 @@ mod transform_again_history;
 mod transformfx;
 mod transparencygrid;
 mod trap;
+mod trap_groups;
 mod turn_direction;
 mod turnedkeys;
 mod typearea;
@@ -298,6 +312,7 @@ mod typeundo;
 mod undo_during_drag;
 mod ungroup_keeps_clips;
 mod units;
+mod unused_items;
 mod variables;
 mod warp_images;
 mod webexport;
@@ -1480,6 +1495,9 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");
+        }
+        if id == "object.shear" {
+            recorded["keepBoxAngle"] = json!(true);
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
@@ -2824,18 +2842,21 @@ fn joined_compound_paths_keep_their_holes() {
         s.execute("select.set", &json!({"ids": [outer.0, inner.0]})).unwrap();
         rings.push(made(&mut s, "object.compoundPath.make"));
     }
+    let turns = |s: &Session, id: u64| -> Vec<f64> {
+        let d = &s.doc().unwrap().doc;
+        d.node(NodeId(id)).unwrap().children().unwrap().iter().map(|p| p.path_data().unwrap().subpaths[0].signed_area().signum()).collect()
+    };
+    let drawn: Vec<f64> = rings.iter().flat_map(|&r| turns(&s, r)).collect();
     s.execute("select.set", &json!({"ids": rings})).unwrap();
     made(&mut s, "object.group");
     let c = made(&mut s, "object.compoundPath.make");
-    let d = &s.doc().unwrap().doc;
-    let turns: Vec<f64> =
-        d.node(NodeId(c)).unwrap().children().unwrap().iter().map(|p| p.path_data().unwrap().subpaths[0].signed_area().signum()).collect();
+    let turns = turns(&s, c);
     assert_eq!(turns.len(), 6);
     for ring in turns.chunks(2) {
         assert_eq!(ring[0], -ring[1], "a hole runs against its outline: {turns:?}");
     }
-    // The rings in front run against the backmost one (#1197).
-    assert_eq!((turns[2], turns[4]), (-turns[0], -turns[0]), "{turns:?}");
+    // The rings are apart, so each runs the way it did.
+    assert_eq!(turns, drawn, "each contour keeps its direction");
 }
 /// `document.node {summary: true}` answers the `document.inspect` shape for one node:
 /// the same fields the full-tree summary carries, without serializing the whole tree.
@@ -3516,6 +3537,7 @@ fn command_lookup_timing() {
     println!("select.none: {runs:.0?} ns a command, median {:.0}", median(runs.clone()));
 }
 
+// test-lint: allow no-assertion a robustness test: a command may refuse `{}`, but must not panic
 #[test]
 fn every_command_survives_empty_params() {
     // Robustness: no command may panic on {} (with and without a selection).
