@@ -2458,6 +2458,11 @@ impl RepeatSpec {
         }
     }
 
+    /// Whether this is a Repeater that clips its copies to its boundary.
+    pub(crate) fn clips_copies(&self) -> bool {
+        matches!(&self.kind, RepeatKind::Repeater(grid) if grid.clipped)
+    }
+
     /// The art the instances can draw: [`Self::repeated`], without a Template's sources that share
     /// no name with an area. Of several sources with one name a Template draws the first that
     /// measures an area, which only a measurement tells, so all of them count. `doc` names the
@@ -3371,8 +3376,10 @@ impl RepeatSpec {
         symbols: &SymbolBoxes<'_>,
         mut reach: impl FnMut(&[Arc<Node>], Affine) -> Option<Rect>,
     ) -> Option<Rect> {
-        let layout = symbols.document().symbol_boxes();
-        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout));
+        // The kept boxes measure as those [`Self::expand`] uses, and share the symbol art measured
+        // for layout with the Repeats in the art of nested symbols.
+        let layout = symbols.document().kept_symbol_boxes();
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&*layout));
         let mut measured = HashMap::new();
         let mut bounds = None;
         let mut placed_any = false;
@@ -3389,7 +3396,7 @@ impl RepeatSpec {
             let (source, interrupted) = self.budget_source_bounds(count.geometry());
             let kept = self.kept(&count, count.nodes(self.repeated()));
             let placements = self.placed_in(source, interrupted, count.geometry(), kept)?;
-            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(&layout));
+            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(&*layout));
             for instance in &placements.kept {
                 let (m, source) = choices.as_ref().map_or((instance.transform, instance.source), |choices| choices.place(instance));
                 add(m, source);

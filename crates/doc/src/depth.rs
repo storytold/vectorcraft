@@ -218,18 +218,16 @@ fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
     if c.knockout_shape || (c.blend != BlendMode::Normal && (n.blend != BlendMode::Normal || n.isolate)) {
         return;
     }
-    // Only a container isolates its art wherever it is drawn (a PDF isolates no single path), so
-    // an object whose fills or strokes blend stays as it is.
+    // Isolation has nothing to do for an object that is not a container and whose fills and strokes
+    // do not blend. What a container holds can be of any depth, so it isn't looked into.
     let container = c.children().is_some() && !matches!(c.kind, NodeKind::Compound { .. });
-    if n.isolate && !container && c.blends_through() {
-        return;
-    }
+    let isolates = n.isolate && (container || c.blends_through());
     let c = Arc::make_mut(c);
     c.opacity *= n.opacity;
     if n.blend != BlendMode::Normal {
         c.blend = n.blend;
     }
-    c.isolate |= n.isolate && container;
+    c.isolate |= isolates;
 }
 
 /// Bring `nodes` within the cap. An object that only its opacity mask takes past it stays without
@@ -1036,6 +1034,20 @@ mod tests {
         (isolated.opacity, isolated.isolate) = (0.5, true);
         let d = in_group_at_cap(isolated);
         assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.isolate)), Some((0.5, false)));
+
+        // A path whose own fill blends isolates it as the group around it did, through an inner group.
+        let mut fill = bar(701, 0.0, 10.0);
+        fill.appearance = painted(1, "none").appearance.clone();
+        if let Some(crate::AppearanceItem::Fill(f)) = fill.appearance.items.first_mut() {
+            f.blend = BlendMode::Multiply;
+        }
+        assert!(fill.blends_through());
+        let mut inner = Node::group(NodeId(703), vec![Arc::new(fill)]);
+        inner.opacity = 0.5;
+        let mut fills = Node::group(NodeId(704), vec![Arc::new(inner)]);
+        fills.isolate = true;
+        let d = in_group_at_cap(fills);
+        assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.blend, n.isolate)), Some((0.5, BlendMode::Normal, true)));
     }
 
     /// Objects keep their own look when a group at the cap holds several, or paints, blends or
@@ -1060,19 +1072,8 @@ mod tests {
         let (mut blends, mut isolates) = (group(vec![blended()]), group(vec![blended()]));
         blends.blend = BlendMode::Multiply;
         isolates.isolate = true;
-        // Isolation carries through the inner group to a path whose own fill blends.
-        let mut fill = one();
-        fill.appearance = painted(1, "none").appearance.clone();
-        if let Some(crate::AppearanceItem::Fill(f)) = fill.appearance.items.first_mut() {
-            f.blend = BlendMode::Multiply;
-        }
-        assert!(fill.blends_through());
-        let mut fills = Node::group(NodeId(704), vec![Arc::new(group(vec![fill]))]);
-        fills.isolate = true;
         let two = group(vec![one(), bar(702, 5.0, 15.0)]);
-        for (case, g) in
-            [("two", two), ("paints", paints), ("warps", warps), ("knocks", knocks), ("blends", blends), ("isolates", isolates), ("fills", fills)]
-        {
+        for (case, g) in [("two", two), ("paints", paints), ("warps", warps), ("knocks", knocks), ("blends", blends), ("isolates", isolates)] {
             assert_eq!(in_group_at_cap(g).node(NodeId(701)).map(|n| n.opacity), Some(1.0), "{case}");
         }
         // The object's own blend mode shows through a group that has only an opacity.
