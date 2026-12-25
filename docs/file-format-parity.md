@@ -591,7 +591,8 @@ private editing data. VectorCraft:
   is drawn with copies of a design keeps the graph plain, even when its paint is solid. A paint style or a character
   style given to the value labels, the category labels or the legend, or to one of them, leaves the graph the character
   style its labels of that kind are drawn in, which new data is then drawn with. By VectorCraft's own rule such labels
-  must be upright point type in one style with solid paint, told apart by their text and place, and all other type in the graph must
+  must be upright point type in one style with solid paint, told apart by their text and place, the lines of one with several
+  aligned as the graph aligns them, and all other type in the graph must
   be one of its labels; otherwise the graph stays plain. Where the type is in the separate text document, which is
   read after the art, the design copies of a graph that its labels make plain still count towards the file's
   1,000,000 objects. A graph may set 4,096

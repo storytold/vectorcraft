@@ -9,7 +9,9 @@ use std::fmt::Write;
 
 use craft_geom::Rect;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{CharStyle, GraphKind, GraphSpec, JustificationOptions, LabelStyles, Node, NodeKind, TextKind, TextObject, ValueAxisSide};
+use vectorcraft_doc::{
+    CharStyle, GraphKind, GraphSpec, JustificationOptions, Justify, LabelStyles, Node, NodeKind, TextKind, TextObject, ValueAxisSide,
+};
 
 use super::{EDGE, END_CUSTOM, Records, as_drawn, columns_per_series, default_labels, real};
 
@@ -129,7 +131,7 @@ pub(crate) fn drawn_styles(art: &Node, g: &GraphSpec, styled: PerKind<bool>, ser
         {
             let kinds = texts.kinds(t)?;
             if kinds.iter().zip(styled).any(|(may, styled)| *may && styled) {
-                let label = (kinds, label_style(n, t).filter(|_| shown)?);
+                let label = (kinds, label_style(n, t).filter(|_| shown && texts.aligned(kinds, t))?);
                 if !found.contains(&label) {
                     (found.len() < MAX_STYLES).then_some(())?;
                     found.push(label);
@@ -163,6 +165,8 @@ struct Texts<'a> {
     plot: Rect,
     /// The value axis is on the right too, or there alone.
     right: bool,
+    /// The legend is in the wedges of a pie graph.
+    in_wedges: bool,
     /// What goes before and after the numbers of the left axis and of the right one.
     around: [(&'a str, &'a str); 2],
     categories: HashSet<String>,
@@ -177,6 +181,7 @@ impl<'a> Texts<'a> {
             kind: g.kind,
             plot: g.rect.inflate(EDGE, EDGE),
             right: g.value_axis != ValueAxisSide::Left,
+            in_wedges: g.kind == GraphKind::Pie && g.pie_legend_in_wedges,
             around: [(&g.prefix, &g.suffix), (&g.right_prefix, &g.right_suffix)],
             categories: if g.kind == GraphKind::Scatter { HashSet::new() } else { g.categories.iter().map(lines).collect() },
             series: g.series.iter().step_by(columns_per_series(g.kind)).map(lines).collect(),
@@ -184,8 +189,9 @@ impl<'a> Texts<'a> {
     }
 
     /// The kinds of label text `t` may be, by its words, and where these are of two kinds by its place:
-    /// category names are below the plot, value labels beside it (in a scatter graph below it too), and
-    /// legends right of it or above it. `None` when it is none of them.
+    /// category names are below the plot, and legends right of it or above it. A number is a value label
+    /// only beside the plot, no more than its size above or below it, or in a scatter graph below the plot.
+    /// `None` when it is none of them.
     fn kinds(&self, t: &TextObject) -> Option<PerKind<bool>> {
         let words = t.plain_text();
         let words = words.strip_suffix('\n').unwrap_or(&words);
@@ -194,7 +200,9 @@ impl<'a> Texts<'a> {
         let below = across && at.y > r.y1;
         // The numbers below a scatter graph have no text around them.
         let bare = self.kind == GraphKind::Scatter && below && number(words, "", "");
-        let mut value = bare || self.kind != GraphKind::Pie && self.around.iter().any(|(before, after)| number(words, before, after));
+        let size = t.runs.iter().map(|r| r.style.size).fold(0.0, f64::max);
+        let level = !across && (r.y0 - size..=r.y1 + size).contains(&at.y);
+        let mut value = bare || self.kind != GraphKind::Pie && level && self.around.iter().any(|(before, after)| number(words, before, after));
         let mut category = self.categories.contains(words);
         let mut legend = self.series.contains(words);
         if value && category {
@@ -210,6 +218,19 @@ impl<'a> Texts<'a> {
         }
         (value || category || legend).then_some([value, category, legend])
     }
+
+    /// Whether the lines of label `t`, which may be of `kinds`, are aligned as a graph aligns those of one of
+    /// them: category names and a legend in wedges on their middle, and another legend on the left. A graph
+    /// draws its values in one line, and a label of one line has none to align.
+    fn aligned(&self, [_, category, legend]: PerKind<bool>, t: &TextObject) -> bool {
+        let all = |justify| t.paragraph_styles().iter().all(|p| p.justify == justify);
+        one_line(t) || category && all(Justify::Center) || legend && all(if self.in_wedges { Justify::Center } else { Justify::Left })
+    }
+}
+
+/// Whether label `t` has one line, a line break at its end aside.
+fn one_line(t: &TextObject) -> bool {
+    !t.plain_text().trim_end_matches('\n').contains('\n')
 }
 
 /// Whether `words` is a number, with separators or without, between `before` and `after`.
@@ -242,7 +263,7 @@ fn label_style(n: &Node, t: &TextObject) -> Option<CharStyle> {
 /// automatic leading, with its default share of the size.
 fn lines_as_drawn(t: &TextObject, st: &CharStyle) -> bool {
     let default = JustificationOptions::default().auto_leading;
-    let one_line = !t.plain_text().trim_end_matches('\n').contains('\n');
+    let one_line = one_line(t);
     t.paragraph_styles().iter().all(|p| {
         let spaced = p.space_before != 0.0 || p.space_after != 0.0 || (st.leading.is_none() && p.justification.auto_leading != default);
         [p.left_indent, p.right_indent, p.first_line_indent] == [0.0; 3] && p.list.is_none() && (one_line || !spaced)
@@ -551,7 +572,8 @@ mod tests {
     }
 
     /// The space around the paragraph of a label of one line moves nothing, and between the lines of a label it
-    /// does, so a graph drawn again would look different, as it would with an indent.
+    /// does, so a graph drawn again would look different, as it would with an indent. So does an alignment of
+    /// the lines other than the one a graph gives a category's.
     #[test]
     fn labels_spaced_or_indented_by_their_paragraph_give_no_style() {
         let mut g = graphs::spec(GraphKind::Column);
@@ -559,6 +581,7 @@ mod tests {
         let styles = |text: &str, f: &dyn Fn(&mut ParaStyle)| {
             let mut doc = Document::new(400.0, 300.0);
             let mut t = TextObject::point(kurbo::Point::new(120.0, 264.0), text, CharStyle::default());
+            t.para.justify = Justify::Center;
             f(&mut t.para);
             let label = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
             let art = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(label)]);
@@ -567,6 +590,7 @@ mod tests {
         let kept = Some([None, Some(CharStyle::default()), None]);
         for (text, spaced) in [("Q1", kept.clone()), ("North\nEast", None)] {
             assert_eq!(styles(text, &|_| {}), kept, "{text}");
+            assert_eq!(styles(text, &|p| p.justify = Justify::Left), spaced, "{text}: alignment");
             assert_eq!(styles(text, &|p| p.space_before = 6.0), spaced, "{text}: space");
             assert_eq!(styles(text, &|p| p.justification.auto_leading = 150.0), spaced, "{text}: leading");
             assert_eq!(styles(text, &|p| p.left_indent = 6.0), None, "{text}: indent");

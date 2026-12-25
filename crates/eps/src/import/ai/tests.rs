@@ -20042,6 +20042,7 @@ fn customized_labels_the_model_cant_keep_stay_plain_art() {
         ("a turned label", with(values, &turned)),
         ("a size no graph draws", with(values, "").replace("/_Helvetica 7 Tf", "/_Helvetica 1297 Tf")),
         ("a title", with(values, &label7((150.0, 210.0), "Sales", 14.0, "0 0 0 1"))),
+        ("a title like a value label", with(values, &label7((150.0, 210.0), "$5 units", 7.0, "0 1 0 0"))),
         ("labels that aren't drawn", labeled_columns(values, "")),
         ("the labels of the top axis", with(&values.replace("%_2 Gi", "%_8 Gi"), "")),
         ("the labels of no axis", with(&values.replace("%_2 Gi\n", ""), "")),
