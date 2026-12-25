@@ -17649,7 +17649,8 @@ in a locked layer or group or on a locked artboard, and an object that is hidden
 refused, and nothing changes. The nearest clip group or clipped layer around each object must be the same one, or
 none for all of them; objects clipped differently are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
 keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused, also when it
-holds a guide or a template layer and the objects have other art.
+holds a guide or a template layer and the objects have other art. The gap between the members of a group or layer that
+does not clip and has no effects, fills or strokes of its own holds no art; any other object counts as its whole box.
 Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
 round up. The result's
 `imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group.

@@ -329,6 +329,12 @@ pub fn rasterize_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, |symbols, n| fx::painted_reach_without(symbols, n, crate::view_items::ViewItems::EXPORT))
 }
 
+/// Does art that [`rasterize_bounds`] of `n` measures lie in `area`? The gap between the members of a
+/// plain group or layer holds none; any other object fills its box.
+pub fn rasterizes_in(doc: &Document, n: &Node, area: Rect) -> bool {
+    as_drawn(doc, n, |symbols, n| fx::paints_in_without(symbols, n, crate::view_items::ViewItems::EXPORT, area))
+}
+
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
 /// [`Document::symbol_boxes`]).
 pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {

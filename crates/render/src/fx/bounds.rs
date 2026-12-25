@@ -441,13 +441,58 @@ pub(crate) fn painted_reach_without(symbols: &SymbolBoxes, n: &Node, items: View
     measured_without(symbols, n, items, painted_reach)
 }
 
+/// [`paints_in`] of `n` without the view `items` in it.
+pub(crate) fn paints_in_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems, area: Rect) -> bool {
+    measured_without(symbols, n, items, |symbols, n| paints_in(symbols, n, area))
+}
+
+/// Does the box of `n`, or of an object in it, meet `area`? A group or layer that neither clips nor has
+/// an appearance or a Pathfinder effect of its own counts by its visible members, so the gaps between
+/// them do not count, nor does the source art of a Shaper group. Any other object counts by its box
+/// ([`painted_reach`]), and by the one that holds the letters of its type and the art past its measure
+/// ([`unspiked_bounds`]).
+fn paints_in(symbols: &SymbolBoxes, n: &Node, area: Rect) -> bool {
+    let meets = |b: Rect| {
+        let on = b.intersect(area);
+        on.width() > 0.0 && on.height() > 0.0
+    };
+    if ViewItems::leave_out(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !clips_art(n) && !has_object_fx(n) && !effects::has_pathfinder(n) => {
+            let source = usize::from(n.extras().shaper.is_some());
+            children.iter().skip(source).any(|c| c.visible && paints_in(symbols, c, area))
+        }
+        _ => painted_reach(symbols, n).is_some_and(meets) || unspiked_bounds(symbols, &without_undrawn(n)).is_some_and(meets),
+    }
+}
+
+/// `n` without what a group or layer in it does not draw: its hidden members, other than a clipping
+/// path, and the source art of a Shaper group.
+fn without_undrawn(n: &Node) -> std::borrow::Cow<'_, Node> {
+    if !is_container(n) {
+        return std::borrow::Cow::Borrowed(n);
+    }
+    let mut drawn = n.clone();
+    let (clips, source) = (n.clips(), usize::from(n.extras().shaper.is_some()));
+    if source > 0 {
+        drawn.extras_mut().shaper = None;
+    }
+    if let Some(children) = drawn.children_mut() {
+        let members = std::mem::take(children).into_iter().skip(source).enumerate();
+        *children = members.filter(|(i, c)| c.visible || clips && *i == 0).map(|(_, c)| Arc::new(without_undrawn(&c).into_owned())).collect();
+    }
+    std::borrow::Cow::Owned(drawn)
+}
+
 /// [`three_d_art_bounds`] of `art` without the view `items` in it.
 pub(crate) fn three_d_art_bounds_without(symbols: &SymbolBoxes, art: &Node, items: ViewItems) -> Option<Rect> {
     measured_without(symbols, art, items, three_d_art_bounds)
 }
 
 /// `n` measured with `measure`, without the view `items` that it holds.
-fn measured_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems, measure: fn(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+fn measured_without<R>(symbols: &SymbolBoxes, n: &Node, items: ViewItems, measure: impl FnOnce(&SymbolBoxes, &Node) -> R) -> R {
     if !holds_view_items(symbols, n, items) {
         return measure(symbols, n);
     }

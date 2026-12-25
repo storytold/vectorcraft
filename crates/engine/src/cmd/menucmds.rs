@@ -945,11 +945,12 @@ impl Rasterized {
 }
 
 /// The bounds of what each of `nodes` draws in the image Object › Rasterize makes of them, which
-/// leaves out guides and template layers ([`vectorcraft_render::rasterize_bounds`]). When the nodes
-/// hold nothing else, the guides and template layers are measured, and the image is blank.
-fn rasterize_bounds(doc: &vectorcraft_doc::Document, nodes: &[Node]) -> Vec<Rect> {
+/// leaves out guides and template layers ([`vectorcraft_render::rasterize_bounds`]), and whether they
+/// draw anything. When the nodes hold nothing else, the guides and template layers are measured, and
+/// the image is blank.
+fn rasterize_bounds(doc: &vectorcraft_doc::Document, nodes: &[Node]) -> (Vec<Rect>, bool) {
     let drawn: Vec<Rect> = nodes.iter().filter_map(|n| vectorcraft_render::rasterize_bounds(doc, n)).collect();
-    if drawn.is_empty() { nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect() } else { drawn }
+    if drawn.is_empty() { (nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect(), false) } else { (drawn, true) }
 }
 
 /// Object › Rasterize's image of `nodes` (drawn also where hidden) with the params `p` of command
@@ -1006,7 +1007,7 @@ pub(crate) fn rasterize_art(
         })
         .collect();
     // What the art draws, its geometry effects applied.
-    let each = vectorcraft_render::effects::stroke::without_lobe_fallback(|| rasterize_bounds(doc, &nodes));
+    let (each, draws) = vectorcraft_render::effects::stroke::without_lobe_fallback(|| rasterize_bounds(doc, &nodes));
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
@@ -1018,12 +1019,15 @@ pub(crate) fn rasterize_art(
         }
         let clip_rect = Rect::new(x0, y0, x1, y1);
         // The rectangle must reach the art itself, not only the padding around it or the gap
-        // between two of the selected objects.
+        // between two of the selected objects or between the members of a group.
         let reaches = |r: &Rect| {
             let on = r.intersect(clip_rect);
             on.width() > 0.0 && on.height() > 0.0
         };
-        if !each.iter().any(reaches) {
+        let art_in = || {
+            vectorcraft_render::effects::stroke::without_lobe_fallback(|| nodes.iter().any(|n| vectorcraft_render::rasterizes_in(doc, n, clip_rect)))
+        };
+        if !each.iter().any(reaches) || draws && !art_in() {
             return Err(bad(cmd, "clipBounds does not overlap the art"));
         }
         clip_bounds = Some(clip_rect);
