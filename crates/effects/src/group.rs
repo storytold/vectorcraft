@@ -2134,7 +2134,7 @@ pub fn finish_solids(doc: Option<&Document>, solids: Node) -> (Node, Option<Vec<
 pub fn solids_may_carry_raster(n: &Node) -> bool {
     let effects = &n.appearance.effects;
     // Checked first: this runs for every object measured or drawn.
-    if !effects.iter().any(|e| e.visible && crate::raster::follows(&e.id)) {
+    if !effects.iter().any(|e| e.visible && crate::raster::carried(&e.id)) {
         return false;
     }
     let at = |found: fn(&str) -> bool| effects.iter().position(|e| e.visible && found(&e.id));
