@@ -7,7 +7,7 @@ use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PATTERNS, MAX_PIXELS,
     MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage,
-    PlacedTail,
+    PlacedTail, UNSET_BLACK,
 };
 use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
@@ -112,6 +112,11 @@ std::thread_local! {
     static READING_EPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Checks completed during this thread's outer check, including files that do not read.
     static EPS_CHECKS: std::cell::RefCell<EpsChecks> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many included EPS files are being read inside one another on this thread.
+pub(super) fn included_depth() -> usize {
+    READING_EPS.with(std::cell::Cell::get)
 }
 
 /// An included EPS file being read by [`readable_eps`] ([`READING_EPS`]): the count goes down when
@@ -1030,19 +1035,19 @@ impl<'a> Reader<'a> {
         self.add_raster(ImageBlob::new("image/png", png), alpha, m, (w, h), Some(paint))
     }
 
-    /// The color that colorizes an image mask: the fill color, or black when the fill isn't a
-    /// solid color.
+    /// The color that colorizes an image mask: the fill color, or the document's black
+    /// ([`UNSET_BLACK`]) when the fill isn't a solid color.
     fn mask_paint(&mut self) -> Paint {
         self.gs.used_by_art();
         match &self.gs.fill {
             p @ Paint::Solid { .. } => p.clone(),
-            _ => Paint::solid(vectorcraft_color::Color::BLACK),
+            _ => Paint::solid(UNSET_BLACK),
         }
     }
 
     /// `N` after an image mask's `%AI5_EndRaster`: Illustrator didn't colorize it (it writes `F`
     /// when it does), and the page paints it black, whatever fill an earlier object left in
-    /// effect. It stays an image mask, colorized black.
+    /// effect. It stays an image mask, colorized in the document's black ([`UNSET_BLACK`]).
     pub(super) fn uncolorized_mask(&mut self) {
         self.mask_tail = false;
         if !self.image_tail {
@@ -1052,7 +1057,7 @@ impl<'a> Reader<'a> {
             && matches!(n.kind, NodeKind::Image(_))
             && n.extras().colorize.is_some()
         {
-            n.extras_mut().colorize = Some(Box::new(Paint::solid(vectorcraft_color::Color::BLACK)));
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(UNSET_BLACK)));
             n.extras_mut().colorize_overprint = false;
         }
     }

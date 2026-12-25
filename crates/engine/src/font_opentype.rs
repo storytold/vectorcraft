@@ -1426,12 +1426,17 @@ impl Features {
             .map(|(_, rgb)| *rgb)
             .chain(plan.gradient_layers.values().flat_map(crate::font_gradients::colors))
             .collect();
+        // The colors of a gradient that a preview fills in are not known yet.
+        let any_color = if build {
+            crate::font_gradients::sources(&self.layers)?.into_iter().any(|source| letters.stands_in(source))
+        } else {
+            self.layers.contains("@gradient")
+        };
         for palette in &self.palettes {
             let mut replacements = BTreeMap::new();
             for (key, &rgb) in palette {
-                let source = parse_color(key)
-                    .filter(|c| colors.contains(c) || (!build && self.layers.contains("@gradient")))
-                    .ok_or("Use a color from the glyph layers in the palette.")?;
+                let source =
+                    parse_color(key).filter(|c| any_color || colors.contains(c)).ok_or("Use a color from the glyph layers in the palette.")?;
                 if replacements.insert(source, rgb).is_some() {
                     return Err("Enter each source color once per palette.".into());
                 }
@@ -1467,6 +1472,16 @@ impl Features {
         plan.italic_angle = self.italic_angle;
         plan.weight_instances.clone_from(&self.weight_instances);
         plan.intermediate_masters = self.intermediate_master_rules(&plan.masters, &glyph, None)?;
+        // A stand-in matches the contours and anchors of no other glyph, so a preview leaves out the weights of its family.
+        let incomplete = |plan: &Plan, ch: char| std::iter::once(ch).chain(plan.weight_sources(ch)).any(|ch| letters.stands_in(ch));
+        for ch in plan.masters.keys().copied().collect::<Vec<_>>() {
+            if incomplete(&plan, ch) {
+                plan.drop_weight_sources(ch, |_| false);
+            }
+        }
+        if plan.masters.is_empty() {
+            plan.weight_instances.clear();
+        }
         plan.width_axis = self.width_axis;
         plan.slant_axis = self.slant_axis;
         let mut add_replacements = |tag, text: &str| -> Result<(), String> {
@@ -1597,11 +1612,17 @@ impl Features {
                 return Err(format!("Enter one caret list per ligature glyph.\n{output}"));
             }
         }
+        // A stand-in can be narrower than the ligature the carets are for.
+        plan.ligature_carets.retain(|&ch, _| !letters.stands_in(ch));
         self.validate_metrics(letters)?;
         self.check_composed_metrics(None)?;
         for (&ch, metric) in &self.glyph_metrics {
             // Saving settings checks the artboard mapping before any outlines are collected.
             if letters[&ch].0.is_empty() {
+                continue;
+            }
+            // A stand-in can be wider than the drawing the bearing is for. One that does not fit there keeps its place.
+            if letters.stands_in(ch) && self.check_bearing(letters, ch).is_err() {
                 continue;
             }
             let placement = self.bearing_placement(letters, ch, metric, plan.weight_sources(ch))?;
