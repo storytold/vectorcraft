@@ -4516,31 +4516,37 @@ fn a_gradient_placed_on_a_series_mark_takes_the_same_place_on_every_mark() {
     series_0_gradients_at(&s, id, false, &place);
 }
 
-/// A gradient placed on a mark of a rotated graph's series is drawn again where it was placed: the graph keeps it as it
-/// stands on the mark along the graph's own axes.
+/// A gradient placed on a mark of a rotated graph's series, sheared or not, is drawn again where it was placed: the graph
+/// keeps it as it stands on the mark along the graph's own axes.
 #[test]
 fn a_gradient_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
     let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
-    let (mut s, id, _, _) = column_marks();
-    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
-    let first = |s: &Session| {
-        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
-        series(&n, 0).children().unwrap()[0].clone()
-    };
-    let mark = first(&s).id;
-    s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": {"kind": "linear"}})).unwrap();
-    s.execute("paint.setGradientGeom", &json!({"ids": [mark.0], "start": [150, 120], "end": [180, 200]})).unwrap();
-    let ends = |p: &Paint| {
-        let Paint::Gradient(g) = p else { panic!("not a gradient: {p:?}") };
-        let geom = g.geom.as_ref().unwrap();
-        [geom.start, geom.end]
-    };
-    let placed = ends(&first(&s).appearance.fill_paint());
-    s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
-    let drawn = ends(&first(&s).appearance.fill_paint());
-    for (a, b) in placed.iter().zip(&drawn) {
-        assert!(a.distance(*b) < 1e-6, "the gradient placed at {placed:?} is drawn at {drawn:?}");
+    for sheared in [false, true] {
+        let (mut s, id, _, _) = column_marks();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        if sheared {
+            // Along the graph's own x axis, so the redraw leaves the marks where they are.
+            s.execute("object.shear", &json!({"angle": 25, "axis": 30})).unwrap();
+        }
+        let first = |s: &Session| {
+            let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+            series(&n, 0).children().unwrap()[0].clone()
+        };
+        let mark = first(&s).id;
+        s.execute("paint.setFill", &json!({"ids": [mark.0], "gradient": {"kind": "linear"}})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"ids": [mark.0], "start": [150, 120], "end": [180, 200]})).unwrap();
+        let ends = |p: &Paint| {
+            let Paint::Gradient(g) = p else { panic!("not a gradient: {p:?}") };
+            let geom = g.geom.as_ref().unwrap();
+            [geom.start, geom.end]
+        };
+        let placed = ends(&first(&s).appearance.fill_paint());
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        let drawn = ends(&first(&s).appearance.fill_paint());
+        for (a, b) in placed.iter().zip(&drawn) {
+            assert!(a.distance(*b) < 1e-6, "sheared {sheared}: the gradient placed at {placed:?} is drawn at {drawn:?}");
+        }
     }
 }
 
@@ -8847,38 +8853,155 @@ fn restyling_a_graphs_labels_leaves_the_plot_in_place() {
     assert!((scaled.x0 - moved.x0).abs() < 1e-6 && (scaled.y0 - moved.y0).abs() < 1e-6, "{scaled:?}");
 }
 
+/// The anchors of each shape of both series of graph `g` (its columns among them), and its box angle, in paint order.
+fn series_shapes(g: &vectorcraft_doc::Node) -> Vec<(Vec<craft_geom::Point>, f64)> {
+    let mut out = vec![];
+    for index in 0..2 {
+        series(g, index).walk(&mut |n| {
+            if n.children().is_none() {
+                let corners = n.path_data().map(|p| p.anchors().map(|(_, _, an)| an.p).collect()).unwrap_or_default();
+                out.push((corners, n.bbox_angle));
+            }
+        });
+    }
+    out
+}
+
+/// The shapes `now` ([`series_shapes`]) have the places and the box angles of `was`. There is at least one.
+fn assert_same_shapes(was: &[(Vec<craft_geom::Point>, f64)], now: &[(Vec<craft_geom::Point>, f64)], what: &str) {
+    assert_eq!(was.len(), now.len(), "{what}");
+    assert!(!was.is_empty(), "{what}");
+    for ((wp, wa), (np, na)) in was.iter().zip(now) {
+        assert!((wa - na).abs() < 1e-6, "{what}: a column at {wa}° is now at {na}°");
+        assert_eq!(wp.len(), np.len(), "{what}");
+        for (a, b) in wp.iter().zip(np) {
+            assert!(a.distance(*b) < 1e-6, "{what}: a column corner at {a:?} is now at {b:?}");
+        }
+    }
+}
+
+/// A sheared graph stays sheared when it is drawn again, square to the page before the shear or rotated: its series'
+/// shapes keep their places, in the layers, in art outside them, and after the file is saved and opened.
+#[test]
+fn a_sheared_graph_keeps_its_shear_when_drawn_again() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    for turn in [0, 30] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let shapes = |s: &Session| series_shapes(s.doc().unwrap().doc.node(id).unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if turn != 0 {
+            s.execute("object.rotate", &json!({"angle": turn})).unwrap();
+        }
+        // Along the graph's own x axis, a shear changes neither its width nor its height along its axes.
+        s.execute("object.shear", &json!({"angle": 20, "axis": turn})).unwrap();
+        let sheared = shapes(&s);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let mut detached = d.node(id).unwrap().clone();
+        super::edit::regenerate_detached(&mut d, &mut detached);
+        assert_same_shapes(&sheared, &series_shapes(&detached), &format!("at {turn}°, outside the layers"));
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        assert_same_shapes(&sheared, &shapes(&s), &format!("at {turn}°, after Graph Data"));
+        let dir = vectorcraft_testkit::TempDir::new("graph-shear");
+        let path = dir.join("sheared.vectorcraft");
+        s.execute("document.save", &json!({"path": path})).unwrap();
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        assert_same_shapes(&sheared, &shapes(&s), &format!("at {turn}°, opened from a file"));
+    }
+    assert!(serde_json::to_value(GraphSpec::default()).unwrap().get("shear").is_none(), "nothing is written for a graph with no slant");
+}
+
+/// A rotated graph scaled unevenly along the page, sheared down the page or given any other transform keeps the plot the
+/// transform made of its own when it is drawn again, and its columns keep the directions of their sides. The labels keep
+/// their size, so the columns may take another share of the plot; a second redraw changes nothing.
+#[test]
+fn a_rotated_graph_scaled_along_the_page_keeps_its_slant_when_drawn_again() {
+    use craft_geom::{Affine, Point};
+
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
+    let slant = 20_f64.to_radians().tan();
+    for (command, params, moved) in [
+        ("object.scale", json!({"sx": 150, "sy": 100, "basis": "page", "origin": [0, 0]}), Affine::scale_non_uniform(1.5, 1.0)),
+        ("object.shear", json!({"angle": 20, "axis": "vertical", "origin": [0, 0]}), Affine::new([1.0, slant, 0.0, 1.0, 0.0, 0.0])),
+        ("object.transform", json!({"matrix": [1, 0.2, 0.3, 1.1, 5, 7]}), Affine::new([1.0, 0.2, 0.3, 1.1, 5.0, 7.0])),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let shapes = |s: &Session| series_shapes(s.doc().unwrap().doc.node(id).unwrap());
+        let plot = |s: &Session| {
+            let g = spec(s, id);
+            let r = g.rect;
+            [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)].map(|p| g.axes() * p)
+        };
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        let expected = plot(&s).map(|p| moved * p);
+        s.execute(command, &params).unwrap();
+        let transformed = shapes(&s);
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        let drawn_plot = plot(&s);
+        for (a, b) in expected.iter().zip(&drawn_plot) {
+            assert!(a.distance(*b) < 1e-6, "{command}: the plot {expected:?} became {drawn_plot:?}");
+        }
+        let drawn = shapes(&s);
+        assert_eq!(transformed.len(), drawn.len(), "{command}");
+        assert!(!drawn.is_empty(), "{command}");
+        for ((was, was_angle), (now, angle)) in transformed.iter().zip(&drawn) {
+            assert!((was_angle - angle).abs() < 1e-6, "{command}: a column's box at {was_angle}° is now at {angle}°");
+            assert!(was.len() == 4 && now.len() == 4, "{command}: a column has four corners");
+            for (w, n) in was.windows(2).zip(now.windows(2)) {
+                let (w, n) = (w[1] - w[0], n[1] - n[0]);
+                assert!(w.hypot() > 1e-3 && n.hypot() > 1e-3, "{command}: the side has a length");
+                assert!((w.cross(n) / (w.hypot() * n.hypot())).abs() < 1e-6, "{command}: a side along {w:?} is now along {n:?}");
+            }
+        }
+        s.execute("graph.setData", &json!({"id": id.0, "csv": csv})).unwrap();
+        assert_same_shapes(&drawn, &shapes(&s), &format!("{command}, drawn a second time"));
+    }
+}
+
+/// A rotated graph sheared with the Free Transform tool, which slides the top of its turned box along itself, stays
+/// sheared when it is drawn again.
+#[test]
+fn a_graph_sheared_with_free_transform_keeps_its_shear_when_drawn_again() {
+    use vectorcraft_tools::bbox::Handle;
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let shapes = |s: &Session| series_shapes(s.doc().unwrap().doc.node(id).unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let rotated = shapes(&s);
+    let b = s.transform_box(&[id]).unwrap();
+    let top = b.to_doc() * Handle::Top.pos(b.rect);
+    let along = b.to_doc() * (Handle::Top.pos(b.rect) + craft_geom::Vec2::new(60.0, 0.0));
+    let v = crate::ViewInfo::default();
+    s.select_tool("freeTransform", v).unwrap();
+    let cmd = Mods { cmd: true, ..Default::default() };
+    for (kind, p, m) in [(PointerKind::Down, top, Mods::default()), (PointerKind::Drag, along, cmd), (PointerKind::Up, along, cmd)] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y).with_mods(m), v).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Shear"));
+    let sheared = shapes(&s);
+    assert_ne!(sheared, rotated);
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    assert_same_shapes(&sheared, &shapes(&s), "after Graph Data");
+}
+
 /// A rotated graph stays rotated when Graph Data or Graph Type draws it again: its series' shapes keep their places and
 /// their angle, also after a move, a scale along the graph's own axes and a size change to its labels, and a turn or
 /// reset of its bounding box alone does not change how it is drawn.
 #[test]
 fn a_rotated_graph_keeps_its_rotation_when_drawn_again() {
     let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6";
-    // The anchors of each shape of both series (its columns among them), and its box angle, in paint order.
-    let columns = |s: &Session, id: NodeId| {
-        let doc = &s.doc().unwrap().doc;
-        let g = doc.node(id).unwrap();
-        let mut out = vec![];
-        for index in 0..2 {
-            series(g, index).walk(&mut |n| {
-                if n.children().is_none() {
-                    let corners: Vec<craft_geom::Point> = n.path_data().map(|p| p.anchors().map(|(_, _, an)| an.p).collect()).unwrap_or_default();
-                    out.push((corners, n.bbox_angle));
-                }
-            });
-        }
-        out
-    };
-    let same = |was: &[(Vec<craft_geom::Point>, f64)], now: &[(Vec<craft_geom::Point>, f64)], what: &str| {
-        assert_eq!(was.len(), now.len(), "{what}");
-        assert!(!was.is_empty(), "{what}");
-        for ((wp, wa), (np, na)) in was.iter().zip(now) {
-            assert!((wa - na).abs() < 1e-6, "{what}: a column at {wa}° is now at {na}°");
-            assert_eq!(wp.len(), np.len(), "{what}");
-            for (a, b) in wp.iter().zip(np) {
-                assert!(a.distance(*b) < 1e-6, "{what}: a column corner at {a:?} is now at {b:?}");
-            }
-        }
-    };
+    let columns = |s: &Session, id: NodeId| series_shapes(s.doc().unwrap().doc.node(id).unwrap());
+    let same = assert_same_shapes;
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     let id = graph(&mut s, "column");

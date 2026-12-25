@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use vectorcraft_doc::OrientedBox;
 use vectorcraft_doc::graph::graph_art_without_type as art_bounds;
 use vectorcraft_doc::pattern::MaskScope;
 
@@ -25,12 +24,11 @@ fn bound_param(p: &Value, key: &str, cmd: &str) -> Result<Option<Option<f64>>> {
     }
 }
 
-/// The transform from the page to the frame of graph `n`'s own axes ([`GraphSpec::angle`]), which turns with the graph:
-/// the plot rect and the bounds the graph keeps are in this frame, and its art is drawn square to it. The identity for
-/// a graph square to the page.
+/// The transform from the page to the frame of graph `n`'s own axes ([`GraphSpec::axes`]), which turns and slants with
+/// the graph: the plot rect and the bounds the graph keeps are in this frame, and its art is drawn square to it. The
+/// identity for a graph square to the page.
 pub(super) fn own_frame(n: &Node) -> Affine {
-    let angle = n.extras().graph.as_deref().map_or(0.0, |g| g.angle);
-    OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse()
+    n.extras().graph.as_deref().map_or(Affine::IDENTITY, |g| g.axes().inverse())
 }
 
 /// `children` placed by `a`, borrowed as they are when `a` is the identity.
@@ -143,17 +141,18 @@ pub(crate) fn edit_graph_art(n: &mut Node, edit: impl FnOnce(&mut Node)) {
 }
 
 /// Where a redraw of graph `n` draws its art: the transform from the page to the frame of its own axes
-/// ([`own_frame`]), their angle, and the turn of its bounding box from them, which the new art's boxes take.
+/// ([`own_frame`]), their angle and slant, and the turn of its bounding box from them, which the new art's boxes take.
 struct Frame {
     to_frame: Affine,
     angle: f64,
+    shear: f64,
     box_turn: f64,
 }
 
 impl Frame {
     fn of(n: &Node) -> Self {
-        let angle = n.extras().graph.as_deref().map_or(0.0, |g| g.angle);
-        Self { to_frame: own_frame(n), angle, box_turn: craft_geom::normalize_deg(n.bbox_angle - angle) }
+        let (angle, shear) = n.extras().graph.as_deref().map_or((0.0, 0.0), |g| (g.angle, g.shear));
+        Self { to_frame: own_frame(n), angle, shear, box_turn: craft_geom::normalize_deg(n.bbox_angle - angle) }
     }
 }
 
@@ -179,11 +178,12 @@ fn place_design_patterns(n: &mut Node, a: Affine, in_design: bool) {
 }
 
 /// The art of a graph drawn again from `spec` (whose plot rect has taken any move or scale since the last generation,
-/// [`carry_moves`]) in the frame of the graph's own axes, and turned with the graph onto the page, so a rotated graph
-/// stays rotated; the boxes of the new art stand at the graph's own box angle. `spec` takes the frame's angle, and its
-/// kept bounds become those of the new art in that frame. The default colors it keeps become those of `d`'s color mode.
+/// [`carry_moves`]) in the frame of the graph's own axes, and turned and slanted with the graph onto the page, so a
+/// rotated graph stays rotated and a sheared one sheared; the boxes of the new art stand at the graph's own box angle.
+/// `spec` takes the frame's angle and slant, and its kept bounds become those of the new art in that frame. The default
+/// colors it keeps become those of `d`'s color mode.
 fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Node>> {
-    spec.angle = frame.angle;
+    (spec.angle, spec.shear) = (frame.angle, frame.shear);
     defaults_in_mode(spec, d.color_mode);
     let mut children = generate(d, spec);
     spec.placed = children_bounds(&children);

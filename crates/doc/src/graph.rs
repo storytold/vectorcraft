@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer};
@@ -678,16 +678,20 @@ pub struct GraphSpec {
     /// group are measured on these when present; graphs saved without them are measured on [`Self::placed`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placed_art: Option<Rect>,
-    /// The angle (counter-clockwise degrees) of the axes the graph's art is drawn square to: 0 for a graph square to
+    /// The angle (counter-clockwise degrees) of the axes the graph's art is drawn along: 0 for a graph square to
     /// the page, and turned with the art when the graph is rotated ([`Node::transform`](crate::Node::transform)), but not
     /// by a change to its bounding box alone. [`Self::rect`], [`Self::placed`] and [`Self::placed_art`] are measured
-    /// along these axes.
-    #[serde(skip_serializing_if = "no_angle")]
+    /// along these axes ([`Self::axes`]).
+    #[serde(skip_serializing_if = "is_unset")]
     pub angle: f64,
+    /// How far the graph's y axis slants along its x axis, per point down: 0 while the axes are perpendicular. A shear
+    /// of the graph sets it, and so does an uneven scale along other axes than its own.
+    #[serde(skip_serializing_if = "is_unset")]
+    pub shear: f64,
 }
 
-fn no_angle(a: &f64) -> bool {
-    *a == 0.0
+fn is_unset(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn at_most_one(n: &usize) -> bool {
@@ -707,7 +711,37 @@ pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
 /// The weight of the black outline Draw Filled Lines draws around each band, in points.
 pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
 
+/// A [`GraphSpec::shear`] no greater than this is what rounding leaves of perpendicular axes, the rounding of
+/// [`transformed_angle`](crate::orient::transformed_angle) included.
+const EPS_SHEAR: f64 = 2e-8;
+
 impl GraphSpec {
+    /// The frame of the graph's own axes → the page: the slant of its y axis ([`Self::shear`]), then the turn of both
+    /// axes about the page origin ([`Self::angle`]). The identity for a graph square to the page.
+    pub fn axes(&self) -> Affine {
+        let turn = if self.angle == 0.0 { Affine::IDENTITY } else { Affine::rotate(-self.angle.to_radians()) };
+        if self.shear == 0.0 { turn } else { turn * Affine::new([1.0, 0.0, self.shear, 1.0, 0.0, 0.0]) }
+    }
+
+    /// Takes the graph's axes ([`Self::axes`]) to where `a`, a transform of its art, moves them. What is left of `a` in
+    /// the new frame is a move and a scale along each axis. A transform that flattens the graph to a line leaves the
+    /// slant as it is.
+    pub fn transform_axes(&mut self, a: Affine) {
+        let [xx, xy, yx, yy, _, _] = a.as_coeffs();
+        if (xx, xy, yx, yy) == (1.0, 0.0, 0.0, 1.0) {
+            return;
+        }
+        let [_, _, x, y, _, _] = self.axes().as_coeffs();
+        let down = Vec2::new(xx * x + yx * y, xy * x + yy * y);
+        self.angle = crate::orient::transformed_angle(self.angle, a);
+        let (sin, cos) = (-self.angle.to_radians()).sin_cos();
+        let (slide, drop) = (down.x * cos + down.y * sin, down.y * cos - down.x * sin);
+        if drop.abs() > 1e-9 * down.hypot() {
+            let shear = slide / drop;
+            self.shear = if shear.abs() <= EPS_SHEAR { 0.0 } else { shear };
+        }
+    }
+
     /// The number of series drawn from the rows, bounded by the supported graph size.
     pub fn series_count(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, MAX_GRAPH_SERIES)
@@ -1004,6 +1038,57 @@ impl Default for GraphSpec {
             placed: None,
             placed_art: None,
             angle: 0.0,
+            shear: 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linear(a: Affine) -> [f64; 4] {
+        let [xx, xy, yx, yy, _, _] = a.as_coeffs();
+        [xx, xy, yx, yy]
+    }
+
+    /// After a transform of a graph, all that is left of it in the frame of the graph's new axes is a scale along each
+    /// of them, whatever turn and slant the graph had before.
+    #[test]
+    fn a_graphs_axes_take_the_turn_and_slant_of_a_transform() {
+        let uneven = Affine::scale_non_uniform(1.5, 1.0);
+        let down = Affine::new([1.0, 0.4, 0.0, 1.0, 0.0, 0.0]);
+        let mirror = Affine::scale_non_uniform(-1.0, 1.0);
+        let mut g = GraphSpec::default();
+        for (step, a) in
+            [("a turn", Affine::rotate(-0.5)), ("an uneven scale", uneven), ("a shear", down), ("a mirror", mirror), ("a turn", Affine::rotate(2.0))]
+        {
+            let before = g.axes();
+            g.transform_axes(a);
+            let [_, across, along, _] = linear(g.axes().inverse() * a * before);
+            assert!(across.abs() < 1e-7 && along.abs() < 1e-7, "{step} leaves {across} and {along} off the axes {g:?}");
+        }
+        assert!(g.shear.abs() > 0.1, "{g:?}");
+    }
+
+    /// Turns, moves and scales along the graph's own axes leave them perpendicular with no rounding kept, a shear and
+    /// its inverse leave no slant, and a transform that flattens the graph keeps the slant it has.
+    #[test]
+    fn a_graphs_axes_slant_only_under_a_shear() {
+        let turn = Affine::rotate(-0.3);
+        let slant = Affine::new([1.0, 0.0, -0.7, 1.0, 5.0, 5.0]);
+        let mut g = GraphSpec::default();
+        for a in [turn, Affine::translate((40.0, 7.0)), Affine::scale(3.0), turn * Affine::scale_non_uniform(2.0, 0.3) * turn.inverse()] {
+            g.transform_axes(a);
+            assert_eq!(g.shear, 0.0, "{a:?}");
+        }
+        g.transform_axes(slant);
+        let slanted = g.shear;
+        assert!(slanted.abs() > 0.1, "{g:?}");
+        g.transform_axes(Affine::scale(0.0));
+        assert_eq!(g.shear, slanted, "flattened to a point");
+        g.transform_axes(slant.inverse());
+        assert_eq!(g.shear, 0.0);
+        assert!((g.angle - 0.3_f64.to_degrees()).abs() < 1e-6, "{g:?}");
     }
 }
