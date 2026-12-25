@@ -1,0 +1,265 @@
+//! Type hyphenates at the break points of the installed Language packs (#4936). craft-proof's packs
+//! folder is the whole process's, so these tests have a process of their own and take turns. Each
+//! writes small packs with patterns made up for it: an odd digit between two letters is a break, and
+//! a pack knows the letters its patterns name.
+// Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use vectorcraft_doc::HyphenationOptions;
+use vectorcraft_text::hyphen::{change_language_packs, hyphen_points_for_language};
+use vectorcraft_text::set_hyphenation_exceptions;
+
+/// These tests take turns.
+fn serial() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A packs folder that craft-proof reads until it is dropped, which also clears the hyphenation
+/// exceptions and deletes the folder.
+struct Packs(PathBuf);
+
+impl Packs {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("vc-pack-hyphenation-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        change_language_packs(|| craft_proof::packs::set_packs_dir(Some(dir.clone())));
+        Self(dir)
+    }
+
+    /// Installs a pack for `locale`, with `patterns` when there are any.
+    fn install(&self, locale: &str, patterns: Option<&str>) {
+        let pack = self.0.join(locale);
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("pack.toml"), format!("locale = \"{locale}\"\nlicence = \"MIT\"\n")).unwrap();
+        if let Some(patterns) = patterns {
+            std::fs::write(pack.join("hyphenation.pat"), patterns).unwrap();
+        }
+        change_language_packs(craft_proof::packs::reload);
+        assert!(craft_proof::packs::installed().iter().any(|p| p.locale == locale), "{locale} is installed");
+    }
+
+    fn remove(&self, locale: &str) {
+        std::fs::remove_dir_all(self.0.join(locale)).unwrap();
+        change_language_packs(craft_proof::packs::reload);
+    }
+}
+
+impl Drop for Packs {
+    fn drop(&mut self) {
+        set_hyphenation_exceptions("");
+        change_language_packs(|| craft_proof::packs::set_packs_dir(None));
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The break points of `word` with one letter allowed on each side.
+fn points(word: &str, language: &str) -> Vec<usize> {
+    let open = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    hyphen_points_for_language(word, &open, Some(language))
+}
+
+/// Turkish, Bulgarian and Russian break at their pack's points. Their own rules break a word that
+/// has letters the pack doesn't know, and every word when the pack has no patterns or is removed.
+#[test]
+fn a_rule_language_breaks_at_its_packs_points_and_else_by_its_rules() {
+    let _turn = serial();
+    let packs = Packs::new("rules");
+    for (language, word, by_rules, patterns, by_pack, other) in [
+        ("tr", "öğrenci", vec![2, 5], "öğr1enci", vec![3], "kardeş"),
+        ("bg", "планина", vec![3, 5], "план1ина", vec![4], "чайник"),
+        ("ru", "родина", vec![2, 4], "род1ина", vec![3], "сестра"),
+    ] {
+        let others = points(other, language);
+        assert!(!others.is_empty(), "{language}: {other} breaks by the rules");
+        assert_eq!(points(word, language), by_rules, "{language}: no pack");
+        packs.install(language, None);
+        assert_eq!(points(word, language), by_rules, "{language}: a pack without patterns");
+        packs.install(language, Some(patterns));
+        assert_eq!(points(word, language), by_pack, "{language}: the pack's patterns");
+        assert_eq!(points(other, language), others, "{language}: {other} has letters the pack doesn't know");
+        packs.remove(language);
+        assert_eq!(points(word, language), by_rules, "{language}: the pack removed");
+    }
+    // Another script stays whole, also where the pack has its letters.
+    packs.install("ru", Some("typo1graphy"));
+    assert!(points("typography", "ru").is_empty());
+}
+
+/// A language with no rules of its own breaks only while its pack is installed, and each change of
+/// the packs changes the layout inputs that kept layouts are checked against.
+#[test]
+fn a_language_that_only_a_pack_hyphenates_breaks_while_it_is_installed() {
+    let _turn = serial();
+    let packs = Packs::new("only");
+    let mut inputs = vec![vectorcraft_text::layout_inputs()];
+    assert!(points("huizenblok", "sv").is_empty(), "no pack");
+    packs.install("sv", None);
+    inputs.push(vectorcraft_text::layout_inputs());
+    assert!(points("huizenblok", "sv").is_empty(), "a pack without patterns");
+    packs.install("sv", Some("hui1zen1blok"));
+    inputs.push(vectorcraft_text::layout_inputs());
+    for language in ["sv", "sv-FI", "sv_SE"] {
+        assert_eq!(points("huizenblok", language), [3, 6], "{language}");
+        assert_eq!(points("Huizenblok", language), [3, 6], "{language}: capitalized");
+    }
+    assert!(points("huizenvrouw", "sv").is_empty(), "letters the pack doesn't know, and no English points");
+    packs.remove("sv");
+    inputs.push(vectorcraft_text::layout_inputs());
+    assert!(points("huizenblok", "sv").is_empty(), "the pack removed");
+    let before = inputs.len();
+    inputs.dedup();
+    assert_eq!(inputs.len(), before, "each change is seen");
+}
+
+/// The pack of another region of a language serves it, that of another script does not.
+#[test]
+fn a_tag_with_a_region_or_a_script_finds_its_pack() {
+    let _turn = serial();
+    let packs = Packs::new("tags");
+    packs.install("de", Some("silb1en"));
+    packs.install("pt-br", Some("comp1utador"));
+    packs.install("sr", Some("be1o1grad"));
+    assert_eq!(points("Silben", "de-CH"), [4]);
+    for language in ["pt", "pt_BR", "pt-PT"] {
+        assert_eq!(points("computador", language), [4], "{language}");
+    }
+    assert!(points("beograd", "sr-Latn").is_empty(), "the pack for sr is for Cyrillic");
+    packs.install("sr-latn", Some("be1o1grad"));
+    assert_eq!(points("beograd", "sr-Latn-RS"), [2, 3]);
+    // craft-proof breaks Kashmiri and Sanskrit between aksharas in Devanagari only. In Arabic
+    // letters, which `ks` stands for, and in Latin ones they break at a pack's points.
+    let kashmiri = "\u{0628}\u{0627}\u{0632}\u{0627}\u{0631}";
+    for (language, word, patterns) in [("ks", kashmiri, "\u{0628}\u{0627}1\u{0632}\u{0627}\u{0631}"), ("sa-Latn", "dharma", "dh1arma")] {
+        assert!(points(word, language).is_empty(), "{language}: no pack");
+        packs.install(&language.to_ascii_lowercase(), Some(patterns));
+        assert_eq!(points(word, language), [2], "{language}: with a pack");
+    }
+}
+
+/// With a pack for the region and one for the language installed, type in the region breaks at its own
+/// pack's points, and type without a region or in another one at the language's.
+#[test]
+fn a_regions_own_pack_comes_before_the_languages() {
+    let _turn = serial();
+    let packs = Packs::new("regions");
+    for language in ["tr-CY", "tr_TR"] {
+        assert_eq!(points("öğrenci", language), [2, 5], "{language}: the rules, with no pack");
+    }
+    for (language, region, elsewhere, word, patterns, by_language, regional, by_region) in [
+        ("tr", "tr-CY", "tr-TR", "kardeş", "ka1rdeş", [2], "kard1eş", [4]),
+        ("de", "de-AT", "de-DE", "silben", "si1lben", [2], "silb1en", [4]),
+        ("pt", "pt_BR", "pt-PT", "computador", "co1mputador", [2], "comp1utador", [4]),
+        ("hr", "hr-BA", "hr-HR", "planina", "pl1anina", [2], "plan1ina", [4]),
+    ] {
+        packs.install(language, Some(patterns));
+        packs.install(&region.to_ascii_lowercase().replace('_', "-"), Some(regional));
+        assert_eq!(points(word, region), by_region, "{region}: its own pack");
+        for tag in [language, elsewhere] {
+            assert_eq!(points(word, tag), by_language, "{tag}: the language's pack");
+        }
+    }
+    // Letters the region's pack doesn't know.
+    assert_eq!(points("öğrenci", "tr-CY"), [2, 5], "no pack knows them: the rules");
+    packs.install("tr", Some("öğr1enci"));
+    assert_eq!(points("öğrenci", "tr-CY"), [3], "the pack for tr knows them");
+    packs.install("sv", Some("hui1zen1blok"));
+    packs.install("sv-fi", Some("fi1ets"));
+    assert_eq!(points("fiets", "sv-FI"), [2], "sv-FI: its own pack");
+    for tag in ["sv-FI", "sv-FI-fonipa"] {
+        assert_eq!(points("huizenblok", tag), [3, 6], "{tag}: the pack for sv knows its letters");
+    }
+}
+
+/// Languages with break points bundled in VectorCraft keep them with a pack installed, and a pack's
+/// patterns add none in a language that craft-proof breaks between aksharas.
+#[test]
+fn bundled_and_akshara_languages_do_not_read_a_packs_patterns() {
+    let _turn = serial();
+    let packs = Packs::new("bundled");
+    let (aksharas, one_break) = ("किकिकिकि", "कि1किकिकि");
+    for (language, word, own, patterns) in [
+        ("hi", aksharas, vec![2, 4, 6], one_break),
+        ("kok", aksharas, vec![], one_break),
+        ("sa", aksharas, vec![], one_break),
+        ("ks-deva", aksharas, vec![], one_break),
+        ("nl", "boekhandel", vec![4, 7], "boekha1ndel"),
+        ("fr", "typographie", vec![2, 4, 7], "typogr1aphie"),
+    ] {
+        assert_eq!(points(word, language), own, "{language}: no pack");
+        packs.install(language, Some(patterns));
+        assert_eq!(points(word, language), own, "{language}: with a pack");
+    }
+}
+
+/// The paragraph's limits, the exceptions and the rule for capitals apply to a pack's points, and
+/// the letters on each side of an apostrophe break by themselves.
+#[test]
+fn limits_exceptions_and_apostrophes_apply_to_a_packs_points() {
+    let _turn = serial();
+    let packs = Packs::new("limits");
+    packs.install("sv", Some("h1ui1zenblo1k"));
+    packs.install("ca", Some("é1co1le"));
+    let limited = |options: &HyphenationOptions| hyphen_points_for_language("huizenblok", options, Some("sv"));
+    let default = HyphenationOptions::default();
+    assert_eq!(points("huizenblok", "sv"), [1, 3, 9]);
+    assert_eq!(limited(&default), [3], "three letters on each side");
+    assert!(limited(&HyphenationOptions { words_longer_than: 10, ..default.clone() }).is_empty());
+    assert!(points("HUIZENBLOK", "sv").is_empty(), "all capitals");
+    for word in ["l'école", "l’école"] {
+        assert_eq!(points(word, "ca"), [3, 5], "{word}");
+    }
+    packs.install("it", Some("uni1ver1sità"));
+    packs.install("ru", Some("арт1аньян"));
+    for word in ["dell'università", "dell’università"] {
+        assert_eq!(points(word, "it"), [8, 11], "{word}");
+    }
+    assert_eq!(points("д’артаньян", "ru"), [5]);
+    for word in ["L’ÉCOLE", "l’ÉCOLE"] {
+        assert!(points(word, "ca").is_empty(), "{word}: all capitals");
+    }
+    assert_eq!(points("l’École", "ca"), [3, 5]);
+    let lowercase = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, capitalized: false, ..Default::default() };
+    assert!(hyphen_points_for_language("l’École", &lowercase, Some("ca")).is_empty(), "a capitalized word");
+    assert_eq!(hyphen_points_for_language("l’école", &lowercase, Some("ca")), [3, 5]);
+    set_hyphenation_exceptions("huizen-blok, école");
+    assert_eq!(limited(&default), [6], "the exception's own break");
+    for word in ["école", "l’école"] {
+        assert!(points(word, "ca").is_empty(), "{word}: an exception that never breaks");
+    }
+}
+
+/// Area type breaks a line at a pack's point.
+#[cfg(feature = "bundled-fonts")]
+#[test]
+fn a_line_breaks_at_a_packs_point() {
+    use craft_geom::PathData;
+    use kurbo::{Affine, Point, Rect, Shape};
+    use vectorcraft_doc::{CharStyle, Composer, Justify, TextKind};
+    use vectorcraft_text::{FontDb, TextObject, layout};
+
+    let _turn = serial();
+    let packs = Packs::new("lines");
+    let db = FontDb::with_font_dirs(vec![]);
+    let type_of = |text: &str| TextObject::point(Point::ZERO, text, CharStyle { size: 12.0, language: Some("sv".into()), ..CharStyle::default() });
+    let width = |text: &str| layout(&db, &type_of(text)).glyphs.iter().map(|g| g.advance).sum::<f64>();
+    let text = "Het huizenblok";
+    let frame = width("Het huizen-").max(width("huizenblok")) + 1.0;
+    assert!(frame < width(text), "the text needs two lines");
+    let mut t = type_of(text);
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, frame, 400.0).to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    t.para.justify = Justify::Left;
+    t.para.hyphenate = true;
+    t.para.composer = Composer::SingleLine;
+    let lines = || layout(&db, &t).lines.iter().map(|l| text[l.start..l.end].trim_end().to_string()).collect::<Vec<_>>();
+    assert_eq!(lines(), ["Het", "huizenblok"], "no pack");
+    packs.install("sv", Some("hui1zen1blok"));
+    assert_eq!(lines(), ["Het huizen", "blok"]);
+    packs.remove("sv");
+    assert_eq!(lines(), ["Het", "huizenblok"], "the pack removed");
+}
