@@ -289,9 +289,9 @@ impl<'a> Reader<'a> {
                 .filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. }))
                 .filter_map(|k| self.fill_apart(k).transpose())
                 .collect::<Result<Vec<Node>, String>>()?;
-            painted = self.compound(fills, gs);
+            painted = self.compound(fills, gs, hidden);
         }
-        let Some(mut n) = self.compound(kids, gs) else {
+        let Some(mut n) = self.compound(kids, gs, hidden) else {
             // With no path to keep the slots with, they are in the compound path's place.
             for slot in slots {
                 self.add(Arc::unwrap_or_clone(slot), hidden)?;
@@ -498,11 +498,16 @@ impl<'a> Reader<'a> {
         slots
     }
 
-    /// The compound path of `kids`, painted and made transparent as its subpaths say.
-    fn compound(&mut self, mut kids: Vec<Node>, gs: &GState) -> Option<Node> {
+    /// The compound path of `kids`, painted and made transparent as its subpaths say. `hidden`: it
+    /// is itself on `%_` lines.
+    fn compound(&mut self, mut kids: Vec<Node>, gs: &GState, hidden: bool) -> Option<Node> {
         // The compound path's paint is its last path's (a gradient's instance wraps only
-        // that one); the last painted one, should the last have none.
-        let shown = kids.iter().rev().find(|k| !k.appearance.items.is_empty()).or(kids.last())?;
+        // that one); the last painted one, should the last have none. A copy on `%_` lines isn't
+        // drawn, so in a compound path that isn't on such lines itself its paint counts only when
+        // no other path has one.
+        let painted = |k: &&Node| !k.appearance.items.is_empty();
+        let drawn = kids.iter().rev().filter(|k| hidden || !self.hidden_ids.contains(&k.id)).find(painted);
+        let shown = drawn.or_else(|| kids.iter().rev().find(painted)).or(kids.last())?;
         let (appearance, opacity, blend, shape, rule) =
             (shown.appearance.clone(), shown.opacity, shown.blend, shown.knockout_shape, path_rule(shown));
         for k in &mut kids {
@@ -2768,6 +2773,29 @@ mod tests {
             kids[1] = styled;
             let error = reader.clip_first(kids, &clips, false, 2).unwrap_err();
             assert_eq!(error, "its clipping masks are nested too deeply");
+        }
+    }
+
+    /// A compound path takes the paint of its last painted path that isn't a copy on `%_` lines. One
+    /// on such lines itself takes its last painted path's, and so does one with copies only.
+    #[test]
+    fn a_compound_path_takes_no_paint_from_a_copy_on_comment_lines() {
+        let mut reader = Reader::new(&[]);
+        let path = |id: u64, color: vectorcraft_color::Color| {
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0)), Default::default());
+            n.appearance.set_fill(Paint::solid(color));
+            n
+        };
+        let (first, last) = (path(901, vectorcraft_color::Color::WHITE), path(902, vectorcraft_color::Color::BLACK));
+        for (what, copies, hidden, from) in [
+            ("no copy", vec![], false, &last),
+            ("the last path a copy", vec![902], false, &first),
+            ("copies only", vec![901, 902], false, &last),
+            ("on such lines itself, its first path read with its style", vec![902], true, &last),
+        ] {
+            reader.hidden_ids = copies.into_iter().map(NodeId).collect();
+            let n = reader.compound(vec![first.clone(), last.clone()], &GState::default(), hidden).expect("a compound path");
+            assert_eq!(n.appearance.items, from.appearance.items, "{what}");
         }
     }
 

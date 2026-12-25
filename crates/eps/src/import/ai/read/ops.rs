@@ -997,15 +997,15 @@ impl<'a> Reader<'a> {
             sections: &self.brush_art,
             art: &self.brushes_kept.art,
             arrowheads: &self.arrowheads,
+            // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
+            copies: (!hidden).then_some(&self.hidden_ids),
             space,
             turn,
         };
         let read = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st)));
         let appearance = read.and_then(|st| {
-            // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
-            let copies = (!hidden).then_some(&self.hidden_ids);
             let appearance =
-                styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, copies, &mut self.look_comparisons));
+                styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, paints.copies, &mut self.look_comparisons));
             appearance.map(|mut appearance| {
                 // Strokes and effects at the document's scale, as the art (a Large Canvas copy's is scaled up).
                 let k = space.determinant().abs().sqrt();
@@ -1425,6 +1425,9 @@ struct StylePaints<'a> {
     art: &'a HashMap<String, super::super::brush::BrushArt>,
     /// The heads of the arrowhead symbols strokes name ([`Reader::arrowheads`]).
     arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
+    /// The objects read from `%_` lines, which a drawn look doesn't draw; none for a look that is on
+    /// such lines itself.
+    copies: Option<&'a HashSet<NodeId>>,
     space: Affine,
     /// How far the object is turned ([`Reader::turned`]), which places a freeform gradient.
     turn: f64,
@@ -1571,10 +1574,19 @@ fn tick(vals: &[V]) -> Option<(Affine, Rect, String)> {
 /// The gradients and patterns `look` paints with, placed as it draws them, by their swatch's name
 /// (the first of each; a pattern's name after `PATTERN_KEY`). With `fill_patterns`, a pattern only
 /// where the look fills with it: a style's pattern is a fill, so a path's stack takes it from the
-/// look's fills alone (type keeps taking it from either). `moved` gets each pattern that the look
-/// also places elsewhere than its first placement.
-fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut HashSet<String>, fill_patterns: bool, depth: usize) {
-    if depth > MAX_DEPTH {
+/// look's fills alone (type keeps taking it from either). `moved` gets the key of each gradient and
+/// pattern that the look also places elsewhere than its first placement. A compound path draws with
+/// its own paint, so the paints its members were read with are left out, as are the objects
+/// that aren't `drawn`.
+fn placed_paints(
+    look: &Node,
+    out: &mut HashMap<String, Paint>,
+    moved: &mut HashSet<String>,
+    fill_patterns: bool,
+    drawn: &dyn Fn(&Node) -> bool,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH || !drawn(look) {
         return;
     }
     for item in &look.appearance.items {
@@ -1586,7 +1598,7 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
         if let Some(key) = key {
             match out.get(&key) {
                 Some(first) => {
-                    if matches!(first, Paint::Pattern { .. }) && first != item.paint() {
+                    if first != item.paint() {
                         moved.insert(key);
                     }
                 }
@@ -1596,8 +1608,11 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
             }
         }
     }
+    if matches!(look.kind, NodeKind::Compound { .. }) {
+        return;
+    }
     for c in look.children().into_iter().flatten() {
-        placed_paints(c, out, moved, fill_patterns, depth + 1);
+        placed_paints(c, out, moved, fill_patterns, drawn, depth + 1);
     }
 }
 
@@ -2016,24 +2031,75 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     {
         return None;
     }
+    // Zig Zag on an object other than type. The live effect leaves a gradient where it is placed, so
+    // the drawn look says where that is, unless it draws nothing: the object then keeps its own.
+    let zig_zag = !slot && st.effects.iter().any(|e| e.id == "distort.zigZag");
+    let none = HashSet::new();
+    let copies = paints.copies.unwrap_or(&none);
+    let as_look = zig_zag && draws_as_shown(look, copies);
+    // A copy on `%_` lines, or a compound path of such copies only.
+    let copied = |n: &Node| {
+        copies.contains(&n.id) || matches!(&n.kind, NodeKind::Compound { children, .. } if children.iter().all(|c| copies.contains(&c.id)))
+    };
+    // The objects the look draws (as `draws_as_shown` has them, a hidden look with every object in
+    // it shown).
+    let drawn = |n: &Node| !copied(n) && (n.visible || !look.visible);
     // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
     let rasterized = st.effects.iter().any(|e| e.visible && e.id == "blur.gaussian") || only_images(look, 0);
+    // What the drawn look calls that gradient when the style doesn't name it.
+    let own_name = match own_gradient.map(|f| &f.paint) {
+        Some(Paint::Gradient(g)) if as_look && gradients == 1 => g.swatch.as_deref(),
+        _ => None,
+    };
     // A style's gradients are written in a space of the object's bounds that isn't documented; its
     // drawn look has each where the app placed it.
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
-    placed_paints(look, &mut placed, &mut moved, stacked, 0);
+    placed_paints(look, &mut placed, &mut moved, stacked, &drawn, 0);
+    // What the look only has on copies and hidden objects is placed as they have it, except under
+    // Zig Zag and for a stack when the look draws something: only a fill the style turns off, which
+    // a look doesn't draw, is then placed so.
+    let only_off = as_look || (stacked && draws_as_shown(look, copies));
+    let turned_off: HashSet<String> = st
+        .items
+        .iter()
+        .zip(&st.looks)
+        .filter(|(_, l)| only_off && !l.visible)
+        .filter_map(|(i, _)| match i {
+            StyleItem::Gradient { name: Some(n), .. } => Some(paints.names.get(Global::Gradient, n).to_string()),
+            StyleItem::Pattern { name, .. } => Some(format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name))),
+            _ => None,
+        })
+        .collect();
+    if !only_off || !turned_off.is_empty() {
+        let (mut every, mut every_moved) = (HashMap::new(), HashSet::new());
+        placed_paints(look, &mut every, &mut every_moved, stacked, &|_| true, 0);
+        for (key, paint) in every {
+            if only_off && !turned_off.contains(&key) {
+                continue;
+            }
+            if every_moved.contains(&key) {
+                moved.insert(key.clone());
+            }
+            placed.entry(key).or_insert(paint);
+        }
+    }
     // A stack's gradients are each its own swatch, placed where the drawn look has it: one fitted
     // to the object's bounds instead could lie elsewhere, so such a stack keeps its drawn look. So
     // are its patterns, each once, and each placed one way in the look: `placed_paints` keeps the
     // first placement of each name, and which of several is the style's isn't known. The same
-    // placement again (a compound path's look fills each subpath) is still one.
-    if stacked {
+    // placement again (a look with a path per fill of it) is still one. A gradient under Zig Zag is
+    // taken from the look the same way, and only where the look places it one way: the object's own
+    // can lie elsewhere than the drawn outline has it.
+    if stacked || as_look {
         let (mut seen, mut seen_patterns) = (HashSet::new(), HashSet::new());
         let placed_apart = st.items.iter().all(|i| match i {
-            StyleItem::Gradient { name: Some(n), .. } => seen.insert(n) && placed.contains_key(paints.names.get(Global::Gradient, n)),
-            StyleItem::Gradient { name: None, .. } => false,
+            StyleItem::Gradient { name, .. } => name
+                .as_ref()
+                .map(|n| paints.names.get(Global::Gradient, n))
+                .or(own_name)
+                .is_some_and(|key| seen.insert(key) && placed.contains_key(key) && !(as_look && moved.contains(key))),
             StyleItem::Pattern { name, .. } => {
                 let key = format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name));
                 seen_patterns.insert(key.clone()) && placed.contains_key(&key) && !moved.contains(&key)
@@ -2068,7 +2134,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
             }
             StyleItem::Gradient { name, angle } => {
                 // The drawn look's gradients are keyed by the names they got in the document.
-                let shown = name.as_ref().map(|n| paints.names.get(Global::Gradient, n));
+                let shown = name.as_ref().map(|n| paints.names.get(Global::Gradient, n)).or(own_name);
                 let by_look = shown.and_then(|n| placed.get(n));
                 // The object's own gradient places the style's when both are of one swatch. One of
                 // another swatch is used only where the drawn look is no image and doesn't place the
@@ -2078,9 +2144,9 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                     same || (!rasterized && by_look.is_none())
                 });
                 let paint = match (by_look, gradients, own_gradient) {
-                    // Other objects than type: the object's own, as they always were (a stack's
+                    // Other objects than type: the object's own (a stack's, and one under Zig Zag,
                     // where its drawn look places it).
-                    (_, 1, Some(own)) if !slot && !stacked => own.paint.clone(),
+                    (_, 1, Some(own)) if !slot && !stacked && !as_look => own.paint.clone(),
                     (Some(p), ..) => p.clone(),
                     (None, 1, Some(own)) => own.paint.clone(),
                     // The drawn look of an object a blur (or another effect, such as Feather) turned
@@ -2138,12 +2204,13 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let appearance = Appearance { items, effects: st.effects.clone(), contents_index };
     // On objects other than type, Zig Zag, whose ridges are placed by VectorCraft's own rule, and
     // Pucker & Bloat are kept only where they draw the outlines the drawn look has. Zig Zag on a
-    // group keeps the drawn look.
-    let has = |id: &str| st.effects.iter().any(|e| e.id == id);
+    // group keeps the drawn look. With Zig Zag alone, what the look doesn't draw isn't compared, and
+    // a look that draws nothing is compared by its hidden objects only: it needn't show the object.
     let puckers = st.effects.iter().any(|e| e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
-    if !slot && (puckers || has("distort.zigZag")) {
+    if zig_zag || (!slot && puckers) {
         let read = if puckers { puckers_whole(object, &appearance) } else { !matches!(object.kind, NodeKind::Group { .. }) };
-        if !read || !draws_look_outline(object, &appearance, look) {
+        let compared = |n: &Node| puckers || (!copied(n) && (!as_look || drawn(n)));
+        if !read || !draws_look_outline(object, &appearance, look, &compared, puckers || as_look) {
             return None;
         }
     }
@@ -2260,12 +2327,14 @@ const MAX_OUTLINE_PAIRS: usize = 4_000_000;
 /// group's members' included) and all its look's.
 const MAX_OUTLINE_LINES: usize = 100_000;
 
-/// The outline of path or compound path `n`; `None` for any other object.
-fn leaf_outline(n: &Node) -> Option<PathData> {
+/// The outline of path `n`, or of compound path `n` from its members that are `compared`; `None` for
+/// any other object.
+fn leaf_outline(n: &Node, compared: &dyn Fn(&Node) -> bool) -> Option<PathData> {
     match &n.kind {
         NodeKind::Path { path, .. } => Some(path.clone()),
         NodeKind::Compound { children, .. } => {
-            Some(PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()))
+            let members = children.iter().filter(|c| compared(c)).filter_map(|c| c.path_data());
+            Some(PathData::new(members.flat_map(|p| p.subpaths.iter().cloned()).collect()))
         }
         _ => None,
     }
@@ -2284,7 +2353,7 @@ fn live_outlines(object: &Node, appearance: &Appearance) -> Option<Vec<(PathData
         if !n.visible || n.is_guide() {
             return true;
         }
-        if let Some(path) = leaf_outline(n) {
+        if let Some(path) = leaf_outline(n, &|_| true) {
             out.push((path, paints(&n.appearance)));
             return true;
         }
@@ -2292,7 +2361,8 @@ fn live_outlines(object: &Node, appearance: &Appearance) -> Option<Vec<(PathData
             && depth < MAX_DEPTH
             && n.children().into_iter().flatten().all(|c| members(c, out, depth + 1))
     }
-    if let Some(path) = leaf_outline(object) {
+    // The object is itself on `%_` lines, as copies in its look are: all of it is compared.
+    if let Some(path) = leaf_outline(object, &|_| true) {
         // Its effects work from its own bounds.
         let bounds = path.bounds().unwrap_or_default();
         return Some(vec![(vectorcraft_effects::apply_geometry(&appearance.effects, &path, bounds), paints(appearance))]);
@@ -2307,9 +2377,11 @@ fn live_outlines(object: &Node, appearance: &Appearance) -> Option<Vec<(PathData
 /// Does path, compound path or group `object` with `appearance`'s effects draw every outline of its
 /// drawn look `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other), and
 /// does `look` show and paint every outline that `object` paints, and no others (a hidden `object`'s
-/// look is hidden with it, and need only paint them)? `false` for anything else: a look holding other
-/// than paths, outlines too detailed to compare.
-fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bool {
+/// look is hidden with it, and need only paint them)? The objects of the look that aren't `compared`
+/// are left out, with all they hold, and the look needn't show what `object` paints unless it
+/// `shows`. `false` for anything else: a look holding other than paths, outlines too detailed to
+/// compare.
+fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, compared: &dyn Fn(&Node) -> bool, shows: bool) -> bool {
     /// An outline of the object, flattened.
     struct Live {
         lines: Vec<kurbo::Line>,
@@ -2318,17 +2390,20 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
         needed: bool,
         shown: bool,
     }
-    /// The outlines of look `n`, each with whether it draws: whether it paints and, with `visible`,
-    /// neither it nor a group around it is hidden.
-    fn leaves(n: &Node, visible: bool, shown: bool, out: &mut Vec<(PathData, bool)>, depth: usize) -> bool {
+    /// The outlines of look `n` that are `compared`, each with whether it draws: whether it paints
+    /// and, with `visible`, neither it nor a group around it is hidden.
+    fn leaves(n: &Node, compared: &dyn Fn(&Node) -> bool, visible: bool, shown: bool, out: &mut Vec<(PathData, bool)>, depth: usize) -> bool {
+        if !compared(n) {
+            return true;
+        }
         let shown = shown && (n.visible || !visible);
-        if let Some(path) = leaf_outline(n) {
+        if let Some(path) = leaf_outline(n, compared) {
             out.push((path, shown && paints(&n.appearance)));
             return true;
         }
         matches!(n.kind, NodeKind::Group { clip: false, .. })
             && depth < MAX_DEPTH
-            && n.children().into_iter().flatten().all(|c| leaves(c, visible, shown, out, depth + 1))
+            && n.children().into_iter().flatten().all(|c| leaves(c, compared, visible, shown, out, depth + 1))
     }
     /// The segments of `path` flattened, taken from the `left` that the object's outlines and its
     /// look's share: `None` without any, or with more than are left or than
@@ -2417,7 +2492,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
         return false;
     }
     let mut theirs = vec![];
-    if !leaves(look, object.visible, true, &mut theirs, 0) {
+    if !leaves(look, compared, object.visible, true, &mut theirs, 0) {
         return false;
     }
     let Some(ours) = live_outlines(object, appearance) else { return false };
@@ -2454,7 +2529,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
             return false;
         }
     }
-    live.iter().all(|o| o.shown || !o.needed)
+    !shows || live.iter().all(|o| o.shown || !o.needed)
 }
 
 /// A graphic style's appearance from art style `st`, on no object: `None` when the style isn't one
@@ -2935,7 +3010,7 @@ mod tests {
         // Whether the object draws `look`, and how many distances the check worked out.
         let check = |look: &Node| {
             let before = OUTLINE_PAIRS.get();
-            let drawn = draws_look_outline(&object, &appearance, look);
+            let drawn = draws_look_outline(&object, &appearance, look, &|_| true, true);
             (drawn, OUTLINE_PAIRS.get() - before)
         };
         let (drawn, two) = check(&look(2));
@@ -2958,7 +3033,7 @@ mod tests {
             let kind = NodeKind::Compound { children: vec![Arc::new(path.clone())], rule: FillRule::NonZero };
             let compound = Node::new(NodeId(2), kind);
             for object in [path, compound] {
-                assert_eq!(draws_look_outline(&object, &appearance, &empty), stands);
+                assert_eq!(draws_look_outline(&object, &appearance, &empty, &|_| true, true), stands);
             }
         }
     }
@@ -2982,7 +3057,7 @@ mod tests {
             let drawn = vectorcraft_effects::apply_geometry(&appearance.effects, &circle, bounds);
             let look = Node::group(NodeId(2), vec![Arc::new(Node::path(NodeId(3), drawn, black()))]);
             let before = OUTLINE_LINES.get();
-            let drawn = draws_look_outline(&object, &appearance, &look);
+            let drawn = draws_look_outline(&object, &appearance, &look, &|_| true, true);
             (drawn, OUTLINE_LINES.get() - before)
         };
         let (drawn, two) = check(2, 1000.0);
@@ -3015,8 +3090,8 @@ mod tests {
             let drawn = PathData::single(SubPath::polyline(&[from, to], false));
             Node::group(NodeId(2), vec![Arc::new(Node::path(NodeId(3), drawn, Appearance::default()))])
         };
-        assert!(draws_look_outline(&object, &appearance, &look(Point::new(-50.0, -25.0), Point::new(-30.0, -25.0))));
-        assert!(!draws_look_outline(&object, &appearance, &look(Point::new(-5.0, 0.0), Point::new(15.0, 0.0))));
+        assert!(draws_look_outline(&object, &appearance, &look(Point::new(-50.0, -25.0), Point::new(-30.0, -25.0)), &|_| true, true));
+        assert!(!draws_look_outline(&object, &appearance, &look(Point::new(-5.0, 0.0), Point::new(15.0, 0.0)), &|_| true, true));
     }
 
     /// The outline check holds for every point of the outlines, not only the points it checks: a
@@ -3035,8 +3110,8 @@ mod tests {
             Node::group(NodeId(2), vec![Arc::new(Node::path(NodeId(3), drawn, Appearance::default()))])
         };
         let ends = [[Point::new(0.0, 0.24), Point::new(0.01, 0.24)], [Point::new(0.24, 0.24), Point::new(0.25, 0.24)]];
-        assert!(!draws_look_outline(&object, &appearance, &look(&ends)));
-        assert!(draws_look_outline(&object, &appearance, &look(&[[Point::new(0.0, 0.1), Point::new(0.25, 0.1)]])));
+        assert!(!draws_look_outline(&object, &appearance, &look(&ends), &|_| true, true));
+        assert!(draws_look_outline(&object, &appearance, &look(&[[Point::new(0.0, 0.1), Point::new(0.25, 0.1)]]), &|_| true, true));
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.
@@ -3068,6 +3143,7 @@ mod tests {
             sections: &HashMap::new(),
             art: &HashMap::new(),
             arrowheads: &HashMap::new(),
+            copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
         };
@@ -3116,6 +3192,7 @@ mod tests {
             sections: &HashMap::new(),
             art: &HashMap::new(),
             arrowheads: &HashMap::new(),
+            copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
         };

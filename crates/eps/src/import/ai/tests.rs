@@ -2228,6 +2228,17 @@ fn a_look_placing_a_stacks_pattern_twice_keeps_the_drawn_look() {
     let r = read(ops);
     let a = art(&r.doc);
     assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::Path { .. })), "the path: {a:#?} {:?}", r.warnings);
+    // Another placement on a copy on `%_` lines or on a hidden path isn't one the look draws.
+    let want = pattern_xf(&a[0]);
+    let elsewhere = format!("(Dots) {other} p\n{rect}f\n");
+    let copy: String = elsewhere.lines().map(|l| format!("%_{l}\n")).collect();
+    for (what, undrawn) in [("a copy", copy), ("a hidden path", format!("1 Xw\n{elsewhere}0 Xw\n"))] {
+        let look = format!("{undrawn}(Dots) {ops} p\n{rect}f\n");
+        let r = read_ok(&format!("{}{DOTS}{}", stacked_style(std::slice::from_ref(&pattern)), stacked_object(&look, &format!("{rect}n"))));
+        let a = art(&r.doc);
+        assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::Path { .. })), "{what}: {a:#?} {:?}", r.warnings);
+        assert!(pattern_xf(&a[0]).iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{what}: {:?} {want:?}", pattern_xf(&a[0]));
+    }
 }
 
 /// A style's pattern fill under an effect on the object keeps the drawn look, a conservative rule
@@ -2263,13 +2274,25 @@ fn a_path_with_a_style_pattern_fill_under_an_effect_keeps_its_drawn_look() {
 fn type_with_a_style_pattern_fill_takes_a_stroke_only_looks_placement() {
     let rect = rect_path(10.0, 20.0, 70.0, 80.0);
     let (style_ops, look_ops) = ("0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]", "25 30 1.5 .75 30 1 45 10 0 [.8 .1 -.2 1.1 4 -6]");
-    let look = format!("0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n(Dots) {look_ops} P\n{rect}S\nU\n");
     let own = "%_/AI11Text :\n%_0 /FreeUndo ,\n%_0 /FrameIndex ,\n%_0 /StoryIndex ,\n%_;\n";
-    let styled = read_ok(&format!("{}{DOTS}{}", tiled_style("Dots", style_ops), layer(&format!("{look}{own}1 (Tiled) XW\n"))));
-    let stroked = read_ok(&format!("{DOTS}{}", layer(&format!("(Dots) {look_ops} P\n{rect}S\n"))));
-    let Paint::Pattern { xf: got, .. } = fill(&art(&styled.doc)[0]) else { panic!("{:?} {:?}", art(&styled.doc), styled.warnings) };
+    let shown = format!("(Dots) {look_ops} P\n{rect}S\n");
+    let stroked = read_ok(&format!("{DOTS}{}", layer(&shown)));
     let want = pattern_xf(&art(&stroked.doc)[0]);
-    assert!(got.as_coeffs().iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{got:?} {want:?}");
+    // Another placement on a copy on `%_` lines or on a hidden path isn't one the look draws. A look
+    // with the pattern on a hidden path only still places it.
+    let elsewhere = format!("(Dots) {style_ops} P\n{rect}S\n");
+    let copy: String = elsewhere.lines().map(|l| format!("%_{l}\n")).collect();
+    for (what, strokes) in [
+        ("the stroke alone", shown.clone()),
+        ("a copy first", format!("{copy}{shown}")),
+        ("a hidden path first", format!("1 Xw\n{elsewhere}0 Xw\n{shown}")),
+        ("a hidden path only", format!("1 Xw\n{shown}0 Xw\n")),
+    ] {
+        let look = format!("0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{strokes}U\n");
+        let styled = read_ok(&format!("{}{DOTS}{}", tiled_style("Dots", style_ops), layer(&format!("{look}{own}1 (Tiled) XW\n"))));
+        let Paint::Pattern { xf: got, .. } = fill(&art(&styled.doc)[0]) else { panic!("{what}: {:?} {:?}", art(&styled.doc), styled.warnings) };
+        assert!(got.as_coeffs().iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{what}: {got:?} {want:?}");
+    }
 }
 
 /// An art style's pattern fill paints with the pattern under the name it is shown with.
@@ -12028,6 +12051,56 @@ fn a_path_with_several_gradient_fills_comes_in_as_itself_where_its_look_places_t
     let flat = format!("0 Ae\nu\n{RED}{rect}f\nU\n%_{hidden_rect}f\n1 (Glow) XW\n");
     let flat = read_ok(&format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n{defs}{}", two_gradient_style("A", "B"), layer(&flat)));
     assert!(flat.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", flat.warnings);
+    // GUARDS: a copy on `%_` lines or a hidden path in the look placed the gradient when it came
+    // before the path that is drawn.
+    let copy = |art_: &str| art_.lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    let unseen = |art_: &str| format!("1 Xw\n{art_}0 Xw\n");
+    let (under, over, elsewhere) = (look("A", 0.0), look("B", 50.0), look("B", 20.0));
+    let plain = two_gradient_style("A", "B");
+    let read = |style: &str, drawn: &str| {
+        let art_ = format!("0 Ae\nu\n{drawn}U\n%_{hidden_rect}f\n1 (Glow) XW\n");
+        read_ok(&format!("%AI9_BeginArtStyles\n{style}%AI9_EndArtStyles\n{defs}{}", layer(&art_)))
+    };
+    // The same fills under Zig Zag.
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    let ridges = "/BasicFilter :\n(Adobe Zigzag) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n3 /Real (amount) ,\n\
+                  1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n; /Dict ;\n /Part ,\n"; // brand-ok: the filter's name in the files
+    let zig_zag = plain.replacen(chain, &format!("{chain}{ridges}"), 1);
+    // A look that draws nothing: its copies are all there is to place the gradients.
+    let copies = format!("{}{}", copy(&under), copy(&over));
+    // The upper fill turned off in the style, which the look then has only on a path it doesn't draw.
+    let off = plain.replacen("(Fill Style Filter) 0 0 /Filter ,\n1 /Visible", "(Fill Style Filter) 0 0 /Filter ,\n0 /Visible", 1);
+    for (what, style, drawn, effects) in [
+        ("a turned-off fill on a hidden path", &off, format!("{under}{}", unseen(&over)), 0),
+        ("a turned-off fill on a copy", &off, format!("{under}{}", copy(&over)), 0),
+        ("a copy first", &plain, format!("{}{under}{over}", copy(&elsewhere)), 0),
+        ("a hidden path first", &plain, format!("{}{under}{over}", unseen(&elsewhere)), 0),
+        ("copies only", &plain, copies.clone(), 0),
+        ("copies only under Zig Zag", &zig_zag, copies, 1),
+    ] {
+        let r = read(style, &drawn);
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert_eq!(a[0].appearance.effects.len(), effects, "{what}");
+        let starts: Vec<_> = a[0]
+            .appearance
+            .items
+            .iter()
+            .map(|i| match i.paint() {
+                Paint::Gradient(g) => (g.swatch.clone(), g.geom.map(|g| g.start.x)),
+                p => panic!("{what}: {p:?}"),
+            })
+            .collect();
+        assert_eq!(starts, [(Some("A".into()), Some(0.0)), (Some("B".into()), Some(50.0))], "{what}");
+    }
+    // A gradient only on a copy or a hidden path of a look that draws something: the drawn look stays.
+    for (what, drawn) in
+        [("on a copy only", format!("{}{under}", copy(&elsewhere))), ("on a hidden path only", format!("{}{under}", unseen(&elsewhere)))]
+    {
+        let r = read(&plain, &drawn);
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+    }
 }
 
 /// A stack of solid colours comes in live too: a path whose style is a solid fill under a stroke
@@ -13601,6 +13674,83 @@ fn an_object_whose_outline_moves_away_from_its_gradient_keeps_its_drawn_look() {
     let a = art(&r.doc);
     assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{a:#?}");
     assert!(matches!(fill(&a[0]), Paint::Gradient(_)), "{:?}", fill(&a[0]));
+}
+
+#[test]
+fn a_gradient_under_zig_zag_lies_where_the_drawn_look_places_it() {
+    // GUARDS: a path or compound path that opened with Zig Zag live kept its own gradient, wherever
+    // the drawn look placed the gradient.
+    let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
+    let one = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+    let styles = distort_styles("Adobe Zigzag", one, gradient);
+    // `path` filled with `G` from (`x`, 20), `length` pt to the right.
+    let shaded = |x: f64, length: f64, path: &str| format!("Bb\n1 (G) {x} 20 0 {length} 1 0 0 1 0 0 Bg\n{path}F\n0 BB\n");
+    // An object `own` with its drawn look `look`.
+    let hidden = |art_: &str| format!("%_{}\n", art_.trim_end().replace('\n', "\n%_"));
+    let object = |look: &str, own: &str| format!("0 Ae\nu\n{look}U\n{}1 (Bent) XW\n", hidden(own));
+    let read = |art_: &str| read_ok(&format!("{GRADIENT_G}{styles}{}", layer(art_)));
+    // A line and its outline under Zig Zag of 3 pt with one ridge per segment, worked out by hand.
+    let (line, ridged) = ("20 20 m\n60 20 L\n", "20 23 m\n40 17 L\n60 23 L\n");
+    // The same with a second line 20 pt up the page, as compound paths: each paints as its last path.
+    let own_pair = format!("*u\n{line}N\n{}*U\n", shaded(20.0, 40.0, "20 40 m\n60 40 L\n"));
+    let ridged_pair = format!("*u\n{}{}*U\n", shaded(20.0, 40.0, ridged), shaded(17.0, 46.0, "20 43 m\n40 37 L\n60 43 L\n"));
+    let own = shaded(20.0, 40.0, line);
+    // What the look draws, and the object's own path hidden.
+    let shown = shaded(17.0, 46.0, ridged);
+    let unseen_source = format!("1 Xw\n{own}0 Xw\n");
+    let copied_member = format!("*u\n{}*U\n", hidden(&own));
+    for (what, art_, x, length) in [
+        ("placed as the object's own", object(&shaded(20.0, 40.0, ridged), &own), 20.0, 40.0),
+        ("placed elsewhere", object(&shaded(17.0, 46.0, ridged), &own), 17.0, 46.0),
+        ("placed elsewhere on a compound path", object(&ridged_pair, &own_pair), 17.0, 46.0),
+        // A copy on `%_` lines in the look isn't drawn. A look that draws nothing leaves the object
+        // its own gradient.
+        ("a look with a copy", object(&format!("{}{}", hidden(&shaded(25.0, 30.0, ridged)), shaded(17.0, 46.0, ridged)), &own), 17.0, 46.0),
+        ("a look of a copy only", object(&hidden(&shaded(17.0, 46.0, ridged)), &own), 20.0, 40.0),
+        ("an empty look", object("", &own), 20.0, 40.0),
+        // Nor is the outline of such a copy, or of a hidden path, compared with the live one: here
+        // each has the object's own.
+        ("a look with a copy of the source", object(&format!("{}{shown}", hidden(&own)), &own), 17.0, 46.0),
+        ("a look of a copy of the source only", object(&hidden(&own), &own), 20.0, 40.0),
+        ("a look with a hidden path of the source", object(&format!("{unseen_source}{shown}"), &own), 17.0, 46.0),
+        ("a compound look with a copied member", object(&format!("*u\n{}{shown}*U\n", hidden(&format!("{line}N\n"))), &own), 17.0, 46.0),
+        // The paint of a compound path is that of its last path that is drawn, not a copy's.
+        ("a compound look with a painted copy last", object(&format!("*u\n{shown}{}*U\n", hidden(&own)), &own), 17.0, 46.0),
+        ("a compound look of a copy only", object(&copied_member, &own), 20.0, 40.0),
+        ("a compound path of a copy beside the look's path", object(&format!("{copied_member}{shown}"), &own), 17.0, 46.0),
+    ] {
+        let r = read(&art_);
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
+        assert_eq!(e.id, "distort.zigZag", "{what}");
+        let Paint::Gradient(g) = fill(&a[0]) else { panic!("{what}: {:?}", a[0].appearance) };
+        let geom = g.geom.expect("the gradient is placed");
+        // The object's first point is (20, 20) in the file.
+        let first = a[0].children().map_or(&a[0], |c| &c[0]).path_data().expect("a path").subpaths[0].anchors[0].p;
+        let (from, to) = (geom.start - first, geom.end - first);
+        assert!((from.x - (x - 20.0)).abs() < 1e-6 && from.y.abs() < 1e-6, "{what}: starts at {from:?}");
+        assert!((to.x - (x + length - 20.0)).abs() < 1e-6 && to.y.abs() < 1e-6, "{what}: ends at {to:?}");
+    }
+    // A look without the gradient, or with it in two places, says nothing about where it lies.
+    let two = format!("{}{}", shaded(17.0, 46.0, ridged), shaded(20.0, 40.0, ridged));
+    let solid = format!("{RED}{ridged}F\n");
+    let unseen = format!("1 Xw\n{}0 Xw\n{solid}", shaded(17.0, 46.0, ridged));
+    // A look of hidden paths only draws nothing, and their outline isn't the live one.
+    for (what, look) in [
+        ("a look in a solid color", solid),
+        ("a look with the gradient on a hidden path", unseen),
+        ("a look with two placements", two),
+        ("a look of a hidden path only", unseen_source),
+    ] {
+        let r = read(&object(&look, &own));
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: {a:#?}");
+        assert!(a[0].appearance.effects.is_empty(), "{what}: {a:#?}");
+    }
 }
 
 /// A group with style `Bent`, its drawn look one path, holding a red and a blue square.
