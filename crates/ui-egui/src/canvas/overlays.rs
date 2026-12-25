@@ -367,7 +367,7 @@ fn paint<'a>(
                 }
             }
             Overlay::Line { a, b, color, dashed: false } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
+                thin_line(draw, view, *a, *b, data(*color));
             }
             Overlay::TextCaret { a, b, dashed, .. } => {
                 if *dashed {
@@ -385,7 +385,7 @@ fn paint<'a>(
                 }
             }
             Overlay::GridLine { a, b, color } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
+                thin_line(draw, view, *a, *b, data_rgba(*color));
             }
             Overlay::GridSnapGuide { a, b, color } => {
                 // One-pixel line dashes can disappear when a view puts them between physical pixels.
@@ -661,6 +661,18 @@ fn stroke_run(
         draw.dashed(&points, draw.dashes(), width, color);
     } else {
         draw.stroke(&PaintShape::Path(points), width, color);
+    }
+}
+
+/// Strokes the solid thin line from document point `a` to `b`. A line that leaves the canvas is clipped to it
+/// ([`visible_run`]): an end far off it, as the center of curvature of a nearly straight curve is, has no exact `f32`
+/// position.
+fn thin_line(draw: &Draw<'_>, view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, color: DataColor) {
+    let clip = view.rect.expand(draw.width(StrokeWidth::Thin));
+    let ends = [view.to_screen(a), view.to_screen(b)];
+    let run = if ends.iter().all(|end| clip.contains(*end)) { Some(ends) } else { visible_run(view, a, b, clip).map(|(run, _)| run) };
+    if let Some(run) = run {
+        stroke_run(draw, run.to_vec(), false, false, StrokeWidth::Thin, color);
     }
 }
 

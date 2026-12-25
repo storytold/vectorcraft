@@ -508,6 +508,7 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
             }
         }
         let on: Vec<bool> = shown.iter().map(Option::is_some).collect();
+        assert_eq!(on.len(), 3);
         assert!(width < 1600.0 || on.iter().all(|o| *o), "a wide bar shows every control: {on:?}");
         assert!(on.windows(2).all(|w| !w[0] || w[1]), "{width}: a control outlasted one the bar gives up after it: {on:?}");
         if let Some(before) = &before {
@@ -707,6 +708,27 @@ fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
             assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
             assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
         }
+    }
+}
+
+/// macOS: the app bar's first control starts right after the room the host gives for the window buttons it centered on
+/// the bar. They stand farther in the taller the bar is on the screen, so at UI scale 2 they reach past the room the
+/// title bar keeps by itself.
+#[test]
+fn the_app_bar_clears_the_window_buttons_centered_on_it() {
+    use craft::host::target::WindowChrome;
+    let mut bar = app_bar_in(WindowChrome::Inset);
+    // The room in screen points for three buttons of 14 points, 23 apart, in the middle of the 32 point bar.
+    for (scale, room) in [(1.0_f32, 78.0_f32), (2.0, 110.0)] {
+        bar.app().session.prefs.ui_scaling = f64::from(scale);
+        bar.app().titlebar_inset = room / scale;
+        bar.fixture.ctx().set_zoom_factor(scale);
+        bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+        bar.settle();
+        let first = bar.app_bar_control("VectorCraft").unwrap_or_else(|| panic!("the app icon shows in {:?}", bar.names())).rect;
+        let start = first.left() * scale;
+        assert!(start >= room - 0.5, "scale {scale}: the app icon starts at {start}, over the buttons' room of {room}");
+        assert!(start <= room + 16.0 * scale, "scale {scale}: the app icon starts at {start}, away from the buttons' room of {room}");
     }
 }
 
@@ -1832,6 +1854,7 @@ fn the_artboard_navigator_lists_the_artboards_by_number_and_name() {
     assert!(bar.find("1  Front").is_none(), "the list is closed: {:?}", bar.names());
     bar.click("Artboard");
     let rows: Vec<Target> = entries.iter().map(|e| bar.find(e).unwrap_or_else(|| panic!("the list shows {e:?}: {:?}", bar.names()))).collect();
+    assert_eq!(rows.len(), 3);
     assert!(rows.windows(2).all(|w| w[0].rect.bottom() <= w[1].rect.top()), "the rows in the artboards' order: {rows:?}");
     bar.click_on(&rows[0]);
     bar.canvas_pass();
@@ -4600,6 +4623,7 @@ fn the_control_bar_shows_the_distribute_buttons_for_two_or_more_objects() {
         DISTRIBUTE.map(|name| bar.find(name))
     };
     bar.app().run("select.set", json!({"ids": [a]})).unwrap();
+    // test-lint: allow all-unguarded the closure looks up the six names of DISTRIBUTE
     assert!(buttons(&mut bar).iter().all(Option::is_none), "one object: no distribute buttons");
     bar.app().run("select.set", json!({"ids": [a, b, c]})).unwrap();
     let shown = buttons(&mut bar);

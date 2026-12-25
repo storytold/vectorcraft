@@ -19,6 +19,7 @@ use super::text;
 use super::write::ARROWHEAD_WIDTHS;
 
 pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
+    let fonts = crate::cmd::fonts::generation();
     let Decoded { mut payload, mut report } = decoded;
     let lifted = payload.lift_inline_tables(&mut report);
     let mut r = Reader {
@@ -58,8 +59,11 @@ pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     if let Some(children) = layer.children_mut() {
         *children = nodes;
     }
+    // The strokes have the scale of every transform they paste through.
+    layer.keep_strokes_in_range();
     r.doc.layers = vec![Arc::new(layer)];
     r.doc.fix_next_id();
+    Clipboard::measure_read(&mut r.doc, fonts);
     let mut clip = Clipboard::from_document(&r.doc);
     clip.source_artboard = r.payload.page.map(|size| Rect::from_origin_size(Point::ZERO, size));
     clip.source_profiles = Some([destination.settings().rgb.clone(), destination.settings().cmyk.clone()]);
