@@ -164,13 +164,21 @@ impl Lists {
     /// Puts `level` in place of the level with its index in the definition of list instance `num`.
     /// `restart`: the level's next paragraph starts it again.
     pub(in crate::cmd::place) fn set_level(&mut self, num: usize, level: Level, restart: bool) {
-        let Some(definition) = self.nums.get(num).and_then(|n| self.definitions.get_mut(n.definition)) else { return };
-        if restart && let Some(count) = definition.counts.get_mut(level.index) {
-            *count = None;
+        if restart {
+            self.restart(num, level.index);
         }
+        let Some(definition) = self.nums.get(num).and_then(|n| self.definitions.get_mut(n.definition)) else { return };
         match definition.levels.iter_mut().find(|l| l.index == level.index) {
             Some(l) => *l = level,
             None => definition.levels.push(level),
+        }
+    }
+
+    /// Makes the next paragraph at level `index` of list instance `num` start the level again.
+    pub(in crate::cmd::place) fn restart(&mut self, num: usize, index: usize) {
+        let definition = self.nums.get(num).and_then(|n| self.definitions.get_mut(n.definition));
+        if let Some(count) = definition.and_then(|d| d.counts.get_mut(index)) {
+            *count = None;
         }
     }
 
@@ -201,6 +209,11 @@ impl Lists {
     /// The paragraph properties of level `index` of list instance `num`.
     pub(in crate::cmd::place) fn para(&self, num: usize, index: usize) -> Option<&ParaProps> {
         self.level(num, index).map(|l| &l.para)
+    }
+
+    /// The bytes of the text of level `index` of list instance `num`.
+    pub(in crate::cmd::place) fn text_len(&self, num: usize, index: usize) -> usize {
+        self.level(num, index).map_or(0, |l| l.text.len())
     }
 
     /// The number a paragraph at level `index` of list instance `num` starts the level at.

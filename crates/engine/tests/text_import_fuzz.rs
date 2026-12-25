@@ -828,7 +828,7 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
 const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li fi sb sa rtlpar cell row tab fonttbl colortbl red blue \
                          pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud zzunknown \
                          v line sect intbl ls ilvl listtext pntext pn pnlvl pnlvlblt pnlvlcont pnseclvl pndec pnprev \
-                         pnstart pnhang pnindent pnf pntxta pntxtb listtable list listlevel listid listoverridetable \
+                         pnrestart pnstart pnhang pnindent pnf pntxta pntxtb listtable list listlevel listid listoverridetable \
                          listoverride lfolevel levelstartat levelnfcn leveltext";
 
 /// A pair of list tables, whose levels have number formats, starts, indents and texts in or out of

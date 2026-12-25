@@ -22,6 +22,7 @@
 //! ([`Lists`](docx::Lists)), and the same limits hold.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use craft_rtf::TextDecoder;
 use vectorcraft_doc::text::{LIST_LEVELS, NumberStyle};
@@ -35,7 +36,7 @@ const MAX_LEVEL_TEXT: usize = 1024;
 
 /// A part of a marker's text as the file writes it, before the marker's font is known: a byte and
 /// its code page, or a character.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 enum Unit {
     Byte(u8, u16),
     Char(char),
@@ -177,10 +178,18 @@ struct Pn {
     skipped: bool,
     format: Option<Format>,
     start: Option<i32>,
-    before: Vec<Unit>,
-    after: Vec<Unit>,
+    /// The texts before and after the number, or a bullet's text in the first; those that a
+    /// paragraph takes from its section are shared, and [`FileLists::pns`] keeps none.
+    before: Rc<Vec<Unit>>,
+    after: Rc<Vec<Unit>>,
+    /// The text of its level without the number of the level before, written once when its group
+    /// ends ([`Reader::pn_text`]).
+    text: Rc<str>,
     /// The number of the level before comes first (`\pnprev`).
     previous: bool,
+    /// The numbers of a level of the multilevel numbering start again in each section
+    /// (`\pnrestart`); None: when the section's defaults of the level say so.
+    restarts: Option<bool>,
     right: bool,
     hangs: bool,
     indent: Option<i32>,
@@ -190,9 +199,16 @@ struct Pn {
 impl Pn {
     /// Are the numbers of `other` this list's?
     fn goes_on(&self, other: &Pn) -> bool {
-        (self.format, self.start, self.previous) == (other.format, other.start, other.previous)
-            && self.before == other.before
-            && self.after == other.after
+        (self.format, self.start, self.previous) == (other.format, other.start, other.previous) && self.text == other.text
+    }
+
+    /// The text of the list level this numbering is, as [`Level::text`] has it; `before` is the
+    /// number of the level before, which comes first.
+    fn level_text(&self, before: &str) -> String {
+        text_built();
+        // A bullet has no number before it.
+        let before = if self.format == Some(Format::Bullet) { "" } else { before };
+        format!("{before}{}", self.text)
     }
 
     /// The list level this numbering is, with text `text`.
@@ -227,6 +243,10 @@ struct PnLevel {
     pn: Option<Pn>,
     /// The text of its number, which levels with `\pnprev` start with.
     number: String,
+    /// The number of the level before has changed since this level was set.
+    stale: bool,
+    /// The section of the last paragraph at this level or after it ([`FileLists::section`]).
+    section: usize,
     /// The defaults (`\pnseclvl`) of the last section with a paragraph at this level or after it.
     defaults: Option<Pn>,
 }
@@ -246,6 +266,8 @@ pub(super) struct FileLists {
     pn: Pn,
     /// The defaults of each level of `\pn` in the section.
     sections: [Option<Pn>; LIST_LEVELS],
+    /// The number of section breaks (`\sect`) before the text being read.
+    section: usize,
     /// The `\pn` of paragraphs, which [`Para::pn`] numbers.
     pns: Vec<Pn>,
     /// The simple numberings, at most [`LIST_LEVELS`]. The first [`Self::simple_used`] have had
@@ -254,7 +276,8 @@ pub(super) struct FileLists {
     simple_used: usize,
     /// The list instance that counts the paragraphs with multilevel numbering, and its levels.
     level_list: Option<usize>,
-    /// The number of the `\pn` that set those levels last; None: the section's have changed since.
+    /// The number of the `\pn` that set those levels last; None: the section, or its levels, have
+    /// changed since.
     level_id: Option<usize>,
     pn_levels: [PnLevel; LIST_LEVELS],
     /// The font table's number and the name of each font of a marker or paragraph mark, and the
@@ -266,8 +289,9 @@ pub(super) struct FileLists {
     colors: HashMap<[u8; 3], i32>,
     /// The text of `\listtext` or `\pntext` of the paragraph being read.
     drawn: Vec<(String, Chars)>,
-    /// The bytes of the markers placed as text.
-    placed: usize,
+    /// The bytes of the markers read so far, blank and hidden ones and those that a list draws
+    /// included: of each one's level text, or of its own text where that is longer.
+    marker_bytes: usize,
     /// They are more than [`text::MAX_TEXT`].
     pub(super) too_long: bool,
     /// A picture bullet was placed as its character.
@@ -286,12 +310,18 @@ impl FileLists {
         warnings
     }
 
+    /// A section break follows the paragraphs read so far.
+    pub(super) fn end_section(&mut self) {
+        self.section += 1;
+        self.level_id = None;
+    }
+
     /// Adds `unit` to the text that part `part` holds.
     fn unit(&mut self, part: Part, unit: Unit) {
         let (text, most) = match part {
             Part::Text => (&mut self.level.text, MAX_LEVEL_TEXT),
-            Part::Before => (&mut self.pn.before, MAX_MARKER),
-            Part::After => (&mut self.pn.after, MAX_MARKER),
+            Part::Before => (Rc::make_mut(&mut self.pn.before), MAX_MARKER),
+            Part::After => (Rc::make_mut(&mut self.pn.after), MAX_MARKER),
             Part::Table | Part::List | Part::Level | Part::Override | Part::Change | Part::Drawn | Part::Pn => return,
         };
         if text.len() < most {
@@ -392,11 +422,11 @@ impl Reader {
                 Part::Change
             }
             (Some(Part::Pn), "pntxtb") => {
-                self.lists.pn.before.clear();
+                self.lists.pn.before = Rc::default();
                 Part::Before
             }
             (Some(Part::Pn), "pntxta") => {
-                self.lists.pn.after.clear();
+                self.lists.pn.after = Rc::default();
                 Part::After
             }
             (Some(Part::List), "listid") => {
@@ -474,7 +504,7 @@ impl Reader {
             "pnlvl" if pn.section.is_none() => {
                 let index = usize::try_from(v).unwrap_or(0).clamp(1, LIST_LEVELS) - 1;
                 let defaults = lists.sections.get(index).cloned().flatten().unwrap_or_default();
-                *pn = Pn { index, section: None, ..defaults };
+                *pn = Pn { index, section: None, restarts: None, ..defaults };
             }
             "pnlvlblt" => pn.format = Some(Format::Bullet),
             "pnlvlcont" => pn.skipped = true,
@@ -490,6 +520,7 @@ impl Reader {
             "pnindent" => pn.indent = Some(v),
             "pnhang" => pn.hangs = on,
             "pnprev" => pn.previous = on,
+            "pnrestart" => pn.restarts = Some(on),
             "pnqr" => pn.right = true,
             "pnql" | "pnqc" => pn.right = false,
             _ => {
@@ -643,18 +674,21 @@ impl Reader {
             }
             Part::Pn => {
                 let mut pn = std::mem::take(&mut self.lists.pn);
-                // The texts of numbers are compared, so they are characters, whatever font the
-                // paragraph is in. The codes of a bullet are read with its font.
-                if pn.format != Some(Format::Bullet) {
-                    let read = |units: &[Unit]| self.in_font(units, pn.run.font).chars().map(Unit::Char).collect::<Vec<_>>();
-                    (pn.before, pn.after) = (read(&pn.before), read(&pn.after));
-                }
-                if let Some(section) = pn.section {
+                if let Some(section) = pn.section.take() {
+                    // The font of a number's texts is this group's, whatever font the paragraphs
+                    // that take them have. The codes of a bullet are read with its font.
+                    if pn.format != Some(Format::Bullet) {
+                        let read = |units: &[Unit]| Rc::new(self.in_font(units, pn.run.font).chars().map(Unit::Char).collect::<Vec<_>>());
+                        (pn.before, pn.after) = (read(&pn.before), read(&pn.after));
+                    }
+                    pn.text = self.pn_text(&pn);
                     if let Some(defaults) = self.lists.sections.get_mut(section) {
-                        *defaults = Some(Pn { section: None, ..pn });
+                        *defaults = Some(pn);
                         self.lists.level_id = None;
                     }
-                } else if self.lists.lists.keep(size_of::<Pn>() + size_of_val(&*pn.before) + size_of_val(&*pn.after)) {
+                } else if self.lists.lists.keep(size_of::<Pn>() + size_of_val(&**pn.before) + size_of_val(&**pn.after)) {
+                    pn.text = self.pn_text(&pn);
+                    (pn.before, pn.after) = Default::default();
                     self.group.para.pn = Some(self.lists.pns.len());
                     self.last.pn = self.group.para.pn;
                     self.lists.pns.push(pn);
@@ -779,16 +813,17 @@ impl Reader {
     /// The list instance that counts the paragraphs with simple numbering `pn`, number `id`.
     fn simple_list(&mut self, id: usize, pn: Pn) -> Option<usize> {
         let used = self.lists.simple_used;
+        if let Some(s) = self.lists.simple.iter().take(used).find(|s| s.id == id) {
+            return Some(s.num);
+        }
         let same = self.lists.simple.iter().take(used).position(|s| s.pn.goes_on(&pn));
         // Past the most, the last one gives its place up.
         let at = same.unwrap_or(used.min(LIST_LEVELS - 1));
         let num = match self.lists.simple.get(at) {
-            Some(s) if same.is_some() && s.id == id => return Some(s.num),
             Some(s) => s.num,
             None => self.new_list()?,
         };
-        let text = self.pn_text(&pn, "");
-        self.lists.lists.set_level(num, pn.level(text), same.is_none());
+        self.lists.lists.set_level(num, pn.level(pn.level_text("")), same.is_none());
         let simple = Simple { pn, id, num };
         match self.lists.simple.get_mut(at) {
             Some(s) => *s = simple,
@@ -809,17 +844,34 @@ impl Reader {
         };
         (self.lists.level_list, self.lists.level_id) = (Some(num), Some(id));
         let index = pn.index;
-        for (i, defaults) in self.lists.sections.clone().into_iter().enumerate().take(index + 1) {
+        for i in 0..=index {
+            let defaults = self.lists.sections.get(i).cloned().flatten();
             let (Some(defaults), Some(level)) = (defaults, self.lists.pn_levels.get_mut(i)) else { continue };
             let known = level.defaults.as_ref().is_some_and(|d| d.goes_on(&defaults));
             level.defaults = Some(defaults.clone());
             // A level before this one is the section's when no paragraph has set it, or when the
             // sections before had another one.
             if i < index && (level.pn.is_none() || !known) {
-                self.set_pn_level(num, defaults);
+                self.set_pn_level(num, Pn { restarts: None, ..defaults });
             }
         }
-        self.set_pn_level(num, pn);
+        for i in 0..=index {
+            let own = if i == index { Some(pn.clone()) } else { self.lists.pn_levels.get(i).filter(|l| l.stale).and_then(|l| l.pn.clone()) };
+            if let Some(own) = own {
+                self.set_pn_level(num, own);
+            }
+            let section = self.lists.section;
+            let restarts = self.lists.sections.get(i).and_then(|defaults| defaults.as_ref()?.restarts);
+            if let Some(level) = self.lists.pn_levels.get_mut(i)
+                && std::mem::replace(&mut level.section, section) != section
+                && level.pn.as_ref().and_then(|pn| pn.restarts).or(restarts) == Some(true)
+            {
+                // The levels after it start again too, as they do after a paragraph at it.
+                for restarted in i..LIST_LEVELS {
+                    self.lists.lists.restart(num, restarted);
+                }
+            }
+        }
         Some(num)
     }
 
@@ -846,28 +898,45 @@ impl Reader {
 
     /// Makes `pn` its level of list instance `num`, which starts again when the level was another.
     fn set_pn_level(&mut self, num: usize, pn: Pn) {
-        let before = pn.index.checked_sub(1).filter(|_| pn.previous).and_then(|i| self.lists.pn_levels.get(i));
-        let text = self.pn_text(&pn, before.map_or("", |l| &l.number));
-        let Some(set) = self.lists.pn_levels.get_mut(pn.index) else { return };
-        let restart = set.pn.as_ref().is_some_and(|old| !old.goes_on(&pn));
+        let index = pn.index;
+        let is_set = |l: &PnLevel| !l.stale && l.pn.as_ref().is_some_and(|set| Rc::ptr_eq(&set.text, &pn.text));
+        if self.lists.pn_levels.get(index).is_none_or(is_set) {
+            return;
+        }
+        let before = index.checked_sub(1).filter(|_| pn.previous).and_then(|i| self.lists.pn_levels.get(i));
+        let text = pn.level_text(before.map_or("", |l| &l.number));
         // A level of bullets has no number for the levels after it.
         let number = if pn.format == Some(Format::Bullet) || text.len() > MAX_MARKER { String::new() } else { text.clone() };
         let level = pn.level(text);
-        (set.pn, set.number) = (Some(pn), number);
+        let Some(set) = self.lists.pn_levels.get_mut(index) else { return };
+        let restart = set.pn.as_ref().is_some_and(|old| !old.goes_on(&pn));
+        (set.pn, set.number, set.stale) = (Some(pn), number, false);
+        if let Some(next) = self.lists.pn_levels.get_mut(index + 1) {
+            next.stale = true;
+        }
         self.lists.lists.set_level(num, level, restart);
     }
 
-    /// The text of the level `pn` gives, as [`Level::text`] has it. `before`: that of the number of
-    /// the level before, which comes first.
-    fn pn_text(&self, pn: &Pn, before: &str) -> String {
+    /// The text of the level `pn` gives, as [`Pn::text`] has it.
+    fn pn_text(&self, pn: &Pn) -> Rc<str> {
+        text_built();
         if pn.format == Some(Format::Bullet) {
             let mut text = self.bullet(&pn.before, pn.run.font);
             text.retain(|c| !c.is_control());
             text.truncate(text.floor_char_boundary(MAX_MARKER));
-            return text;
+            return text.into();
         }
         let pieces = |units: &[Unit]| self.in_font(units, pn.run.font).chars().map(number_piece).collect::<String>();
-        format!("{before}{}%{}{}", pieces(&pn.before), pn.index + 1, pieces(&pn.after))
+        format!("{}%{}{}", pieces(&pn.before), pn.index + 1, pieces(&pn.after)).into()
+    }
+
+    /// Counts `bytes` of a marker; false when the markers are more than [`text::MAX_TEXT`].
+    fn count_marker(&mut self, bytes: usize) -> bool {
+        self.lists.marker_bytes = self.lists.marker_bytes.saturating_add(bytes);
+        if self.lists.marker_bytes > text::MAX_TEXT {
+            (self.lists.too_long, self.full) = (true, true);
+        }
+        !self.lists.too_long
     }
 
     /// Remembers where the line's text starts, before a character of it is read.
@@ -981,6 +1050,11 @@ impl Reader {
             return (para, true);
         }
         let list = self.list_of(&para, table);
+        // A marker takes time in the length of its level's text, also when it is blank or hidden.
+        let level_bytes = list.map_or(0, |l| self.lists.lists.text_len(l.num, l.level));
+        if !self.count_marker(level_bytes) {
+            return (para, true);
+        }
         // A table row has one paragraph for all its cells, which no cell's list indents.
         if !table && let Some(level) = list.and_then(|l| self.lists.lists.para(l.num, l.level)) {
             let (start, first) = (level.start.map(|v| v as i32), level.first.map(|v| v as i32));
@@ -1071,9 +1145,7 @@ impl Reader {
             s => s,
         };
         let text = m.text + suffix;
-        self.lists.placed = self.lists.placed.saturating_add(text.len());
-        if self.lists.placed > text::MAX_TEXT {
-            (self.lists.too_long, self.full) = (true, true);
+        if !self.count_marker(text.len().saturating_sub(level_bytes)) {
             return (para, true);
         }
         self.insert(vec![(text, chars)]);
@@ -1153,13 +1225,26 @@ fn number_piece(c: char) -> String {
     }
 }
 
+/// The text of a `\pn` marker or of its level is written: the tests count how often.
+fn text_built() {
+    #[cfg(test)]
+    tests::BUILT.with(|n| n.set(n.get() + 1));
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use vectorcraft_doc::ParaDirection;
     use vectorcraft_doc::text::ParaList;
 
     use super::super::{Paint, Story, import};
     use super::*;
+
+    thread_local! {
+        /// How many times [`text_built`] has been called in this test.
+        pub(super) static BUILT: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// A level of a list: the control words of its format, those after it, and its text with its
     /// length.
@@ -1386,6 +1471,38 @@ mod tests {
     }
 
     #[test]
+    fn older_multilevel_numbering_starts_again_in_a_section_that_says_so() {
+        let goes_on = r"\sectd{\*\pnseclvl1\pndec\pnstart1{\pntxta .}}{\*\pnseclvl2\pnlcltr\pnstart1\pnprev}";
+        let restarts = r"\sectd{\*\pnseclvl1\pndec\pnstart1\pnrestart{\pntxta .}}{\*\pnseclvl2\pnlcltr\pnstart1\pnprev}";
+        let item = |level: usize, text: &str, end: &str| format!(r"\pard{{\*\pn\pnlvl{level}}}{text}{end}");
+        let (par, sect) = (r"\par ", r"\sect ");
+        let sections = [
+            [restarts, &item(1, "one", par), &item(1, "two", par), &item(2, "part", sect)].concat(),
+            [restarts, &item(2, "part", par), &item(1, "two", sect)].concat(),
+            [goes_on, &item(2, "part", par), &item(1, "three", r"{\v\sect}")].concat(),
+            [restarts, r"\pard more\par ", &item(1, "one", par)].concat(),
+        ];
+        let expected = ["1. one", "2. two", "- 2.a\tpart", "- 1.a\tpart", "2. two", "- 2.a\tpart", "3. threemore", "1. one"];
+        assert_eq!(shown(&read(&file(&[], "", &sections.concat())).0), expected);
+        // Headings that say so themselves, in sections that don't.
+        let own = |text: &str, end: &str| format!(r"\pard{{\*\pn\pnlvl1\pnrestart}}{text}{end}");
+        let body = [goes_on, &own("one", par), &own("two", sect), goes_on, &item(2, "part", par), &own("two", par)].concat();
+        assert_eq!(shown(&read(&file(&[], "", &body)).0), ["1. one", "2. two", "- 1.a\tpart", "2. two"]);
+        // A paragraph whose `\pn` is that of the paragraph before, in the section before.
+        let body = [goes_on, &item(1, "one", par), "two", sect, restarts, r"three\par "].concat();
+        assert_eq!(shown(&read(&file(&[], "", &body)).0), ["1. one", "2. two", "1. three"]);
+    }
+
+    /// The second level of the numbering has no paragraph, and the first gets another format.
+    #[test]
+    fn an_older_number_with_those_before_it_follows_their_levels() {
+        let levels = r"\sectd{\*\pnseclvl1\pndec{\pntxta .}}{\*\pnseclvl2\pnlcltr\pnprev{\pntxta .}}{\*\pnseclvl3\pnlcrm\pnprev}";
+        let third = r"\pard{\*\pn\pnlvl3}x\par ";
+        let body = [levels, third, r"\pard{\*\pn\pnlvl1\pndec{\pntxtb (}{\pntxta )}}x\par ", third].concat();
+        assert_eq!(shown(&read(&file(&[], "", &body)).0), ["- 1.a.i\tx", "- (1)\tx", "- (1)a.i\tx"]);
+    }
+
+    #[test]
     fn older_numbers_follow_the_numbers_written_in_the_file() {
         let item = |format: &str, number: &str| format!(r"\pard{{\pntext {number}\tab}}{{\*\pn\pnlvlbody{format}\pnstart1{{\pntxta .}}}}x\par ");
         // Letters inside numbers, twice, numbers left out, a text that is no number, and a format
@@ -1531,7 +1648,39 @@ mod tests {
         let long = level(r"\levelnfcn0", "", &format!(r"\'ff{}", "x".repeat(255)));
         let cells = |n: usize| file(std::slice::from_ref(&long), "", &format!(r"\pard\intbl\ls1{}\row", r"\cell".repeat(n)));
         assert_eq!(read(&cells(3)).0.plain_text().len(), 255 * 3 + 2);
-        let error = import(cells(text::MAX_TEXT / 255 + 1).as_bytes(), "file.place").err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(error.contains("the RTF file's list numbers and bullets are too much text to place as type (at most 4 MB)"), "{error}");
+        let refused = |rtf: String| {
+            let error = import(rtf.as_bytes(), "file.place").err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains("the RTF file's list numbers and bullets are too much text to place as type (at most 4 MB)"), "{error}");
+        };
+        let too_many = text::MAX_TEXT / 255 + 1;
+        refused(cells(too_many));
+        // Hidden and blank markers, which place nothing, count too.
+        let hidden = level(r"\levelnfcn0", r"\v", &format!(r"\'ff{}", "x".repeat(255)));
+        let hidden = |n: usize| file(std::slice::from_ref(&hidden), "", &format!(r"\pard\intbl\ls1{}\row", r"\cell".repeat(n)));
+        assert_eq!(read(&hidden(too_many - 1)).0.plain_text().trim(), "");
+        refused(hidden(too_many));
+        let blank = format!(r"{{\*\pn\pnlvlblt\pnf1{{\pntxtb{}}}}}", r"\'20".repeat(255));
+        let blank = |n: usize| file(&[], "", &format!(r"\pard\intbl{blank}{}\row", r"\cell".repeat(n)));
+        assert_eq!(read(&blank(too_many - 1)).0.plain_text().trim(), "");
+        refused(blank(too_many));
+    }
+
+    /// The work of a cell or paragraph isn't in the length of a `\pn` marker that hasn't changed.
+    #[test]
+    fn the_text_of_an_older_marker_is_written_once() {
+        let built = |body: &str| {
+            BUILT.set(0);
+            read(&file(&[], "", &format!(r"\trowd\pard\intbl{body}\row")));
+            BUILT.get()
+        };
+        // The text of the `\pn`, and that of its level.
+        let blank = format!(r"{{\*\pn\pnlvlblt\pnf1{{\pntxtb{}}}}}", r"\'20".repeat(200));
+        assert_eq!(built(&format!("{blank}{}", r"\cell".repeat(500))), 2, "simple numbering");
+        // A second level in between, whose own `\pn` is written each time, leaves the first as it is.
+        let long = format!(r"{{\*\pn\pnlvl1\pndec{{\pntxta {}}}}}", "x".repeat(200));
+        assert_eq!(built(&format!("{long}{}", r"{{\*\pn\pnlvl2}\cell}\cell".repeat(50))), 2 + 2 * 50, "multilevel numbering");
+        // The section's levels before the paragraph's are written once too.
+        let section = format!(r"{{\*\pnseclvl1\pndec{{\pntxta {}}}}}", "x".repeat(200));
+        assert_eq!(built(&format!("{section}{}", r"{{\*\pn\pnlvl2}\cell}".repeat(50))), 2 + 2 * 50, "a section's levels");
     }
 }

@@ -583,6 +583,9 @@ impl Reader {
             if matches!(w, "par" | "sect") {
                 self.join_line();
             }
+            if w == "sect" {
+                self.lists.end_section();
+            }
             return;
         }
         if self.paras.len() >= MAX_PARAGRAPHS {
@@ -590,6 +593,9 @@ impl Reader {
             return;
         }
         let para = self.end_line(w);
+        if w == "sect" {
+            self.lists.end_section();
+        }
         self.cell_tab = false;
         self.paras.push(para);
         self.push('\n');
