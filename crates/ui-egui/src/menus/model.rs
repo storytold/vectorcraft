@@ -134,10 +134,11 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// which each of its previews changes, and changes as it ends. The hash stays the same as a tool's drag begins. An
 /// interaction that a dialog, a panel or the font menu begins changes the hash as it begins, since commands that check
 /// for an open interaction change state then and the menus stay open while it previews. The window's keymap, which the
-/// shown shortcuts are read from, is in the hash too.
+/// shown shortcuts are read from, is in the hash too, and whether the Type tool types, when an item can lose its
+/// shortcut to one of the tool's own commands.
 pub(crate) fn state_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let mut h = DefaultHasher::new();
-    (rows_key(app, input), window_keymap(app).map(|k| Arc::as_ptr(&k).addr())).hash(&mut h);
+    (rows_key(app, input), window_keymap(app).map(|k| Arc::as_ptr(&k).addr()), crate::type_editing::keeps_own_keys(app)).hash(&mut h);
     h.finish()
 }
 
@@ -800,9 +801,9 @@ fn row_refs(rows: &[TreeRow]) -> Arc<[RowRef]> {
 /// place ([`patch_bar`]), and the tree is built again when a row comes or goes. Returns whether the tree was built.
 fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     // A plug-in effect installed or removed, or back with other options, keeps its shortcut under what its item runs now.
-    let moved = crate::keymap::effect_keys_in(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
-    if moved.iter().any(|(k, _)| app.shortcut_overrides.get(k).is_none()) {
-        app.shortcut_overrides = std::sync::Arc::new(moved);
+    let in_use = crate::keymap::overrides_in_use(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
+    if in_use != *app.shortcut_overrides {
+        app.shortcut_overrides = std::sync::Arc::new(in_use);
     }
     // The Symbols panel menu's states read the selection's instances from the walk this keeps.
     crate::panels::symbols::cache_instances(app);

@@ -5,12 +5,14 @@
 //! arrival order, and reports whether the tool still shows marked text so the engine interrupts a composition the tool
 //! ended. The caret itself is still drawn by the tool's overlay.
 
+use std::collections::HashSet;
+
 // PLAN: assumed `craft = { workspace = true }` in this crate's Cargo.toml (owner: hub-w1); `craft_ui` does not re-export
 // the editor input types, so they come through the `craft::behavior` facade.
 use craft::behavior::{
     EditCommand, EditorInput, Granularity, Metrics, MoveMods, NavMove, PartKey, PressPhase, Sense, SurroundingUnit as ImeUnit, TextPos,
 };
-use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides};
+use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides, Trigger};
 use craft::ui::contract::{
     CommandSet, Commands as _, Common, Component, Cx, EditorStep, Focus as _, MeasureCx, NoValue, Outcome, PaintUi, PartsCx, Props as _,
     Remember as _, Role, Show as _,
@@ -203,7 +205,8 @@ const APP_COMMANDS: [(TypeEditorCommand, &str); 24] = [
 ];
 
 /// Each of the Type tool's commands with the chords of its app command among `defs`, the user's own (`overrides`)
-/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it.
+/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it. A chord the user gives
+/// to one of the editor's own commands is that command's while the tool types ([`own_keys`]).
 pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'static str, Vec<Binding>)> {
     // A set can spell a key with params its own way (`type.changeCase {"case": "upper"}`), which the keymap reads too.
     let respelled = |id: &str| {
@@ -215,16 +218,59 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
         Some(scope) if scope.is_app() => Binding::new(binding.trigger),
         _ => binding,
     };
+    let platform = crate::keymap::platform();
+    let own = own_keys(overrides);
+    // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
+    let given = |texts: &[String]| -> Vec<Binding> { crate::keymap::usable_bindings(texts, platform).map(without_app).collect() };
+    let defaults = |id: &str| defs.iter().find(|def| def.command.key_text() == id).map(|def| def.defaults.clone()).unwrap_or_default();
     APP_COMMANDS
         .iter()
         .map(|(command, id)| {
-            let keys = match overrides.get(id).or_else(|| respelled(id)) {
-                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).map(without_app).collect(),
-                None => defs.iter().find(|def| def.command.key_text() == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
+            // The keymap keeps a command's defaults when it can use none of its entry's texts, and an empty entry clears them.
+            let mut keys = match overrides.get(id).or_else(|| respelled(id)) {
+                Some(texts) => Some(given(texts)).filter(|keys| !keys.is_empty() || texts.is_empty()).unwrap_or_else(|| defaults(id)),
+                None => defaults(id),
             };
+            keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
             (command.id(), keys)
         })
         .collect()
+}
+
+/// The shortcuts, as [`Trigger::effective`] gives them on this platform, that `overrides` give to the editor's own
+/// commands (Step, Commit) while the tool types, without the ones the keymap drops.
+pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
+    let platform = crate::keymap::platform();
+    // A chord a set gives such a command in another scope is free while the tool types.
+    let while_typing = |binding: &Binding| binding.scope.as_ref().is_none_or(|scope| scope.as_str() == TYPE_EDITOR_SCOPE.name());
+    let (defs, no_default) = (TypeEditorCommand::defs().unwrap_or_default(), TypeEditorCommand::no_default_on());
+    let mut own = HashSet::new();
+    let is_own = |command: &CommandRef| command.id.starts_with(TYPE_EDITOR_SCOPE.name()) && copied_command(command).is_none();
+    for (command, texts) in crate::keymap::read_entries(overrides).filter(|(command, _)| is_own(command)) {
+        let Some(def) = defs.iter().find(|def| def.command.key() == command.key()) else { continue };
+        let has_defaults = !no_default.contains(&(def.command.id.as_str(), platform));
+        let is_default = |trigger: &Trigger| has_defaults && def.defaults.iter().any(|default| default.trigger.effective(platform) == *trigger);
+        let bindings = crate::keymap::usable_bindings(texts, platform).filter(|binding| !binding.trigger.is_hold());
+        let given: HashSet<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
+        // An entry of several shortcuts lists the defaults the command kept too, which the user did not choose over an app
+        // command. The only shortcut of an entry, also when the entry lists it twice, is the user's choice.
+        let only = given.len() == 1;
+        own.extend(given.into_iter().filter(|trigger| only || !is_default(trigger)));
+    }
+    own
+}
+
+/// Whether the Type tool types, with no text field focused, in a set that has a shortcut of its own for one of the tool's
+/// commands: the native menu bar then leaves [`own_keys`] to the tool.
+pub(crate) fn keeps_own_keys(app: &VectorcraftApp) -> bool {
+    let field = || app.ui_ctx.as_ref().is_some_and(|ctx| WindowHost::of(ctx).typing());
+    app.session.tool_wants_text() && app.shortcut_overrides.iter().any(|(key, _)| key.starts_with(TYPE_EDITOR_SCOPE.name())) && !field()
+}
+
+/// The entry key of the app command that `command` is the Type tool's copy of ([`APP_COMMANDS`]), `None` for any other
+/// command. A copy has its app command's shortcut and none of its own, so Keyboard Shortcuts lists the app command alone.
+pub(crate) fn copied_command(command: &CommandRef) -> Option<&'static str> {
+    TypeEditorCommand::from_ref(command)?.app_command()
 }
 
 // PLAN: `#[command(scope = ..)]` takes a string literal, so the scope is named here once and the set's own constant is

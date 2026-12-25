@@ -10,10 +10,11 @@
 //! by [`stored`] are VectorCraft's (`Cmd+Shift+]`, `Comma`, `Period`, `~` for the backtick key, `=`
 //! for Plus with modifiers). Inside an [`Overrides`] keys and texts are the crate's.
 
-use std::sync::RwLock;
+use std::collections::HashSet;
+use std::sync::{OnceLock, RwLock};
 
 use craft::keymap::{Binding, Chord, CommandDef, CommandKind, CommandRef, Key, Mods, Overrides, Platform, Scope};
-use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _};
+use craft::ui::runtime::commands::{self, ChromeCommand, CommandSet as _};
 use serde_json::{Value, json};
 
 use crate::shortcut_editor::{self, EffectItem, Entry, Snapshot};
@@ -115,11 +116,49 @@ pub(crate) fn state_id(command: &CommandRef) -> &str {
     chrome_entry(command).unwrap_or(&command.id)
 }
 
-/// `overrides` with each Effect menu item's shortcut under the command its item runs while the
-/// menu holds `effects`: a shortcut saved while a plug-in effect was missing, or while it had
-/// options it no longer has, stays that effect's.
-pub(crate) fn effect_keys_in(overrides: &Overrides, effects: &[EffectItem]) -> Overrides {
+/// The entries of `overrides` that the keymap reads, each with its command: one per command, the plain key's, else the
+/// first other spelling of it (`edit.undo {}`).
+pub(crate) fn read_entries(overrides: &Overrides) -> impl Iterator<Item = (CommandRef, &[String])> {
+    let mut seen = HashSet::new();
+    overrides.iter().filter_map(move |(key, texts)| {
+        let command = CommandRef::parse_key(key)?;
+        let plain = command.key();
+        let read = key == plain || (overrides.get(&plain).is_none() && !seen.contains(&plain));
+        seen.insert(plain);
+        read.then_some((command, texts))
+    })
+}
+
+/// The bindings that the keymap on platform `p` takes from `texts`, an entry's in a set. It keeps a command's defaults
+/// when its entry has texts and none of them is one.
+pub(crate) fn usable_bindings(texts: &[String], p: Platform) -> impl Iterator<Item = Binding> {
+    let reserved = craft::keymap::reserved::system(p);
+    let is_reserved = move |chord: Chord| reserved.iter().any(|r| r.effective(p) == chord.effective(p));
+    let parsed = texts.iter().filter_map(|text| Binding::parse(text).ok());
+    parsed
+        .filter(move |b| in_known_scope(b) && b.trigger.chord().is_none_or(|chord| !is_reserved(chord) && (!b.trigger.is_hold() || holdable(chord))))
+}
+
+/// Whether the keymap takes a hold of `chord`: a letter, digit or symbol key other than the backtick, without Cmd or Ctrl.
+fn holdable(Chord { mods, key }: Chord) -> bool {
+    (key.is_letter() || key.is_digit() || key.is_symbol()) && key != Key::Backtick && !(mods.cmd || mods.ctrl)
+}
+
+/// Whether the keymap knows the scope of `binding`, which is no scope, the application's or that of a linked command set.
+/// The keymap drops a binding in any other scope (`No Such Panel: Alt+K`).
+fn in_known_scope(binding: &Binding) -> bool {
+    static LINKED: OnceLock<HashSet<Scope>> = OnceLock::new();
+    let linked = || commands::sets().into_iter().filter_map(|set| (set.defs)().ok()).flatten().map(|def| def.scope).collect();
+    binding.scope.as_ref().is_none_or(|scope| scope.is_app() || LINKED.get_or_init(linked).contains(scope))
+}
+
+/// `overrides` as the window's keymap takes them. Each Effect menu item's shortcut is under the
+/// command its item runs while the menu holds `effects`: a shortcut saved while a plug-in effect was
+/// missing, or while it had options it no longer has, stays that effect's. The Type tool's copies of
+/// app commands have no entry of their own ([`shortcut_editor::move_type_copies`]).
+pub(crate) fn overrides_in_use(overrides: &Overrides, effects: &[EffectItem]) -> Overrides {
     let mut out = overrides.clone();
+    shortcut_editor::move_type_copies(&mut out, platform());
     for (k, texts) in overrides.iter() {
         let entry = entry_of_stored(k);
         if !entry.starts_with("effect:") {
