@@ -1326,6 +1326,28 @@ fn a_long_pattern_name_only_the_page_defines_finds_its_pattern() {
     }
 }
 
+/// A palette swatch of a pattern the file doesn't define takes no other pattern that is shown by that
+/// name, numbered or shown up to its newline.
+#[test]
+fn a_missing_patterns_swatch_takes_no_pattern_shown_by_its_name() {
+    let long = "p".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let numbered = format!("{} 2", &short[..1003]);
+    let def = |name: &str| DOTS.replace("(Dots)", &format!("({name})"));
+    let tile = |name: &str, own: &str| format!("({name}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({own})\nPc\n");
+    for (defs, defined, shown) in [(def(&short) + &def(&long), long.as_str(), numbered.as_str()), (def("Dots\\n1"), "Dots\\n1", "Dots")] {
+        let palette = format!("%AI5_BeginPalette\n0 0 Pb\n{}{}PB\n%AI5_EndPalette\n", tile(defined, "Kept"), tile(shown, "Missing"));
+        let doc = read_ok(&format!("{defs}{palette}{}", layer(""))).doc;
+        let kept = doc.swatch("Kept").expect("the defined pattern's swatch");
+        assert!(matches!(&kept.paint, Paint::Pattern { pattern, .. } if pattern == shown), "{shown}");
+        assert!(doc.swatch("Missing").is_none(), "{shown}");
+        // The same for the palette of a file whose layers aren't read.
+        let data = stream(&format!("{defs}{palette}"));
+        let read = super::palette(data.as_bytes(), &[], ColorMode::Rgb, &mut obj::Names::default()).expect("the palette");
+        assert_eq!(read.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["[None]", "Kept"], "{shown}");
+    }
+}
+
 /// A palette read without the layers keeps both notes on a gradient's name for the swatch it names.
 #[test]
 fn a_palette_swatch_keeps_the_notes_on_its_inherited_gradient_name() {

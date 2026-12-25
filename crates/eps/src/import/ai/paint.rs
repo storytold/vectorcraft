@@ -602,7 +602,12 @@ impl ShownNames {
     /// The name the object of `kind` defined as `name` in the file got ([`Self::define`]), or
     /// `name` for one not defined.
     pub fn get<'n>(&'n self, kind: Global, name: &'n str) -> &'n str {
-        self.by_file(kind).get(name).map_or(name, String::as_str)
+        self.defined(kind, name).unwrap_or(name)
+    }
+
+    /// The name the object of `kind` defined as `name` in the file got, `None` for one not defined.
+    pub fn defined(&self, kind: Global, name: &str) -> Option<&str> {
+        self.by_file(kind).get(name).map(String::as_str)
     }
 
     /// The document names assigned to patterns defined in the file.

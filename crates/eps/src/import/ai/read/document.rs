@@ -1702,12 +1702,11 @@ impl<'a> Reader<'a> {
                     (Paint::Gradient(Box::new(gp)), false, false)
                 }
                 Cell::Pattern(p) => {
-                    let defined = self.global_names.get(Global::Pattern, &p);
-                    let pattern = if defined == p { obj::paint_text(&p) } else { defined.to_string() };
-                    // A page pattern can stand in for a shortened reference only if the editing
-                    // data did not assign that name to another pattern.
-                    let fallback = defined == p && pattern != p;
-                    if fallback
+                    let defined = self.global_names.defined(Global::Pattern, &p);
+                    let pattern = defined.map_or_else(|| obj::paint_text(&p), str::to_string);
+                    // A page pattern can stand in for a reference the editing data doesn't define
+                    // only if the editing data did not assign that name to another pattern.
+                    if defined.is_none()
                         && defined_patterns
                             .get_or_insert_with(|| self.global_names.pattern_names().collect::<HashSet<_>>())
                             .contains(pattern.as_str())
@@ -1720,7 +1719,7 @@ impl<'a> Reader<'a> {
                     {
                         return None;
                     }
-                    if fallback {
+                    if defined.is_none() && pattern != p {
                         shown.push((p, pattern.clone()));
                     }
                     if e.from_paint {
