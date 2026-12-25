@@ -67,7 +67,7 @@ const fn max_live() -> usize {
 /// The most memory (bytes) the strings, arrays, dictionaries and graphics states a program holds
 /// take at one time: [`LIVE_LIMIT`] of this thread.
 #[cfg(test)]
-fn max_live() -> usize {
+pub(crate) fn max_live() -> usize {
     LIVE_LIMIT.get()
 }
 
@@ -87,8 +87,19 @@ pub(crate) fn with_live_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
 /// More operations a file may run for each byte of its program: a large file that draws a lot
 /// runs proportionally more, and stays bounded by its length.
 const OPS_PER_BYTE: u64 = 64;
-/// Deepest procedure nesting.
-const MAX_DEPTH: u32 = 400;
+/// Deepest procedure nesting, where the stack has room for it ([`Interp::stack_room`]).
+pub(super) const MAX_DEPTH: u32 = 400;
+/// Most operators other than the control ones ([`is_control`]) that may run procedures inside one
+/// another on the caller's thread. The engine that runs the web app keeps part of each level on a
+/// stack of its own, which can't be measured: a `kshow`, its procedure and the name that runs it
+/// take 17 kB together, 24 of them about 400 kB.
+pub(super) const MAX_NESTED_OPS: u32 = 24;
+/// Most stack (bytes) nested procedures may take on the caller's thread, whose stack may be 1 MB
+/// (the web's only one). A level takes 0.5 to 5.6 kB, by the operator that runs the procedure.
+pub(super) const STACK_ROOM: usize = 384 << 10;
+/// Most stack (bytes) nested procedures may take on a thread with a deep stack
+/// ([`vectorcraft_text::with_deep_stack`], 16 MB): the rest is left for what the innermost one runs.
+pub(super) const DEEP_STACK_ROOM: usize = 12 << 20;
 /// Most operands on the stack.
 const MAX_STACK: usize = 100_000;
 /// Largest array, string or dictionary a program may make.
@@ -103,6 +114,18 @@ const MAX_READONLY: usize = 1 << 16;
 /// saved paths. The strings, arrays and dictionaries a program holds at one time have a limit of
 /// their own, as large ([`max_live`]).
 const MAX_MEMORY: usize = 1 << 30;
+
+/// Whether `op` is a control operator: a level through one takes about 1 kB of stack, as a call does.
+fn is_control(op: Op) -> bool {
+    matches!(op, Op::Exec | Op::If | Op::IfElse | Op::For | Op::Repeat | Op::Loop | Op::Forall | Op::Stopped)
+}
+
+/// Where the stack of this thread has grown to: the address of a value on it.
+#[inline(never)]
+fn stack_address() -> usize {
+    let here = 0u8;
+    std::ptr::from_ref(std::hint::black_box(&here)).addr()
+}
 
 pub(crate) struct Interp<'a> {
     /// The list of the arrays and dictionaries made since this started ([`super::obj::track`]).
@@ -132,6 +155,13 @@ pub(crate) struct Interp<'a> {
     /// Resources by category (`defineresource`).
     resources: DictRef,
     pub(super) depth: u32,
+    /// The operators running now other than the control ones ([`is_control`]).
+    nested_ops: u32,
+    /// Where the stack was when this was made ([`stack_address`]).
+    stack_start: usize,
+    /// Most stack (bytes) nested procedures may take from there: [`STACK_ROOM`], or
+    /// [`DEEP_STACK_ROOM`] where there is that much.
+    pub(super) stack_room: usize,
     ops: u64,
     /// Most operations this program may run: [`MAX_OPS`] and [`OPS_PER_BYTE`] for each byte.
     max_ops: u64,
@@ -387,6 +417,9 @@ impl<'a> Interp<'a> {
             fonts,
             resources,
             depth: 0,
+            nested_ops: 0,
+            stack_start: stack_address(),
+            stack_room: STACK_ROOM,
             ops: 0,
             max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
@@ -965,8 +998,14 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Go one level deeper: every procedure, file and string run, by whatever operator, comes through
+    /// here. An error past [`MAX_DEPTH`] levels, when they took [`Self::stack_room`], or, on the
+    /// caller's stack, past [`MAX_NESTED_OPS`].
     fn enter(&mut self) -> Res {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= MAX_DEPTH
+            || self.stack_start.abs_diff(stack_address()) > self.stack_room
+            || (self.nested_ops > MAX_NESTED_OPS && self.stack_room <= STACK_ROOM)
+        {
             return Err(PsError::Limit("procedures nest too deeply"));
         }
         self.depth += 1;
@@ -1126,7 +1165,11 @@ impl<'a> Interp<'a> {
     // ---------- operators ----------
 
     pub fn op(&mut self, op: Op) -> Res {
-        self.op_inner(op).map_err(|e| match e {
+        let counted = u32::from(!is_control(op));
+        self.nested_ops += counted;
+        let done = self.op_inner(op);
+        self.nested_ops -= counted;
+        done.map_err(|e| match e {
             PsError::Ps(name, at) => {
                 // The innermost operator raised it (`exec` running a procedure doesn't).
                 self.fault.get_or_insert(Fault { op: Some(op.name()), procs: vec![] });

@@ -550,7 +550,8 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
         let (tx, read) = std::sync::mpsc::channel();
         // The automation roots in force here are in force there.
         let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
-        let spawned = std::thread::Builder::new().name("vectorcraft-place-info".into()).spawn(move || {
+        // Room for files that hold others, each read inside the one around it.
+        let spawned = std::thread::Builder::new().name("vectorcraft-place-info".into()).stack_size(8 << 20).spawn(move || {
             let lines: Vec<String> = scope.run(|| {
                 sources
                     .iter()

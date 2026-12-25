@@ -56,14 +56,20 @@ pub fn symbols_note() -> String {
 /// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
 /// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
 /// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
-/// the sink in effect here ([`crate::cancel::scope`]).
+/// the sink in effect here ([`crate::cancel::scope`]). The color settings in effect here
+/// ([`vectorcraft_color::cms::with_active`]) are in effect there.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use vectorcraft_color::cms;
         let carried = crate::cancel::carried();
+        let colors = cms::scoped();
         let threaded = std::thread::scope(|s| {
             let (relay, handover) = crate::cancel::relay();
-            let f = &f;
+            let f = || match colors {
+                Some(colors) => cms::with_active(colors, &f),
+                None => f(),
+            };
             let thread =
                 std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || crate::cancel::run_carried(carried, relay, f)).ok()?;
             // Returns once the thread has ended.
@@ -677,8 +683,21 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_color::cms;
+
     use super::*;
     use crate::{NodeId, OpacityMask};
+
+    /// A thread with a deep stack converts colors as the thread that asked for it does.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_color_settings() {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        let green = vectorcraft_color::Color::rgb(0.2, 0.7, 0.3);
+        let usual = with_deep_stack(|| green.to_rgb());
+        let (here, there) = cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || (green.to_rgb(), with_deep_stack(|| green.to_rgb())));
+        assert_ne!(here, usual);
+        assert_eq!(there, here);
+    }
 
     /// One path in `levels` groups, each holding a second path beside the next group.
     fn nested(levels: usize) -> Arc<Node> {

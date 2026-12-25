@@ -1883,6 +1883,12 @@ pub fn active() -> Arc<Cms> {
     installed()
 }
 
+/// The settings [`with_active`] has in effect on this thread, to carry to another thread that does
+/// part of the work; `None` outside it.
+pub fn scoped() -> Option<Arc<Cms>> {
+    SCOPED.with(|s| s.borrow().clone())
+}
+
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them
 /// in place.
 fn installed() -> Arc<Cms> {

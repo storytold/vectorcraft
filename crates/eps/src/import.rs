@@ -54,6 +54,8 @@ mod type1;
 mod type42;
 
 #[cfg(test)]
+mod testing;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_cid;
@@ -73,6 +75,8 @@ mod tests_images;
 mod tests_memory;
 #[cfg(test)]
 mod tests_native;
+#[cfg(test)]
+mod tests_nesting;
 #[cfg(test)]
 mod tests_page_fonts;
 #[cfg(test)]
@@ -370,12 +374,11 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
     let page = Affine::new([1.0, 0.0, 0.0, -1.0, -llx, ury]);
     let ran = run_program(ps, &dsc, page, frame);
-    let drew = !ran.out.drawn.is_empty();
-    let why = match (&ran.result, drew) {
-        (Ok(()), true) if editing_data => return native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names),
-        (Ok(()), true) => return Ok(ran.finish()),
-        (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
-        (Err(e), _) => reason(e, ran.fault.as_ref()),
+    let why = match &ran.result {
+        Ok(()) if ran.drew && editing_data => return native::layered(ps, ran.read, page, trust, &dsc, ai_file, names),
+        Ok(()) if ran.drew => return Ok(ran.read),
+        Ok(()) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
+        Err(why) => why.clone(),
     };
     // A file in the legacy Illustrator format whose program can't be run (a `.ai` that names the
     // prolog defining its operators without including it): its layers, which the program has, or
@@ -391,35 +394,58 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
 
 /// A PostScript program run to its end, or to the error that stopped it ([`run_program`]).
 struct Ran {
-    result: Result<(), PsError>,
-    fault: Option<Fault>,
-    out: Out,
+    /// `Err` with what stopped it ([`reason`]).
+    result: Result<(), String>,
+    /// Whether it drew anything.
+    drew: bool,
+    /// The document of what it drew ([`finish`]).
+    read: Box<Imported>,
 }
 
-impl Ran {
-    /// The document of what the program drew ([`finish`]).
-    #[inline(never)]
-    fn finish(self: Box<Self>) -> Box<Imported> {
-        Box::new(finish(self.out))
+/// Run the program `ps`, whose header is `dsc`, drawing on `frame` by `page`, on a thread with a deep
+/// stack: its procedures can nest [`interp::MAX_DEPTH`] deep. Nothing in it reads another file, so
+/// an EPS file that includes others takes one such thread at a time.
+#[inline(never)]
+fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
+    let caller = std::thread::current().id();
+    #[cfg(test)]
+    let limits = testing::Limits::here();
+    let run = || {
+        // It runs on the caller's own stack where there are no threads, or none could be started.
+        let room = if std::thread::current().id() == caller { interp::STACK_ROOM } else { interp::DEEP_STACK_ROOM };
+        run_within(ps, dsc, page, frame, room)
+    };
+    #[cfg(not(test))]
+    return vectorcraft_text::with_deep_stack(run);
+    #[cfg(test)]
+    {
+        let (ran, counts) = vectorcraft_text::with_deep_stack(|| limits.count(run));
+        counts.add();
+        ran
     }
 }
 
-/// Run the program `ps`, whose header is `dsc`, drawing on `frame` by `page`.
-#[inline(never)]
-fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
+/// [`run_program`] on this thread, its procedures taking at most `stack_room` bytes of stack.
+fn run_within(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize) -> Box<Ran> {
     let mut doc = Document::new(frame.width(), frame.height());
     doc.layers.clear();
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
+    it.stack_room = stack_room;
     it.illustrator = dsc.illustrator;
     it.own_file = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
-    let fault = it.fault.take();
+    let result = result.map_err(|e| reason(&e, it.fault.as_ref()));
     let mut out = it.out;
     if let Some(n) = dsc.pages.filter(|n| *n > 1) {
         out.warn(&format!("only the first of the file's {n} pages was read"));
     }
-    Box::new(Ran { result, fault, out })
+    // The caller gives up on a canceled import whose program stopped: no document of it is made.
+    if result.is_err() && vectorcraft_doc::cancel::check().is_err() {
+        out.drawn.clear();
+    }
+    let drew = !out.drawn.is_empty();
+    Box::new(Ran { result, drew, read: Box::new(finish(out)) })
 }
 
 /// The file `bytes` whose program `ps` can't be shown whole, `why` saying what stopped it: its
@@ -430,14 +456,14 @@ fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Box<Ran>, why
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Box::new(Imported { document: p.document, warnings, preview: true, line_strokes: HashMap::new() }));
     }
-    if !ran.out.drawn.is_empty() {
-        ran.out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
-        return Ok(ran.finish());
+    if ran.drew {
+        ran.read.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
+        return Ok(ran.read);
     }
     match ran.result {
         Ok(()) => {
-            ran.out.warn("the file draws nothing");
-            Ok(ran.finish())
+            ran.read.warnings.push("the file draws nothing".into());
+            Ok(ran.read)
         }
         Err(_) => Err(format!("this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it")),
     }
