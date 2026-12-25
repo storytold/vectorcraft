@@ -16,11 +16,14 @@
 //!   the numbers in a table, which go down the columns. A text that isn't a number in the format
 //!   of `\pn` is placed as it is, and so is that of a bullet that `\pn` gives no character.
 //! - Else the text in `\listtext` or `\pntext` is placed as it is, also for a level of the list table
-//!   without a `\leveltext`. It is not cut to [`MAX_MARKER`] bytes.
+//!   without a `\leveltext`. It is not cut to [`MAX_MARKER`] bytes. Its hidden characters and
+//!   line-end codes (`\'0a`, `\'0d`) are left out, and a tab in it is a space in a table and in a
+//!   right-aligned or right-to-left paragraph.
 //!
 //! The markers of lists are counted, written and placed as those of a Word document are
 //! ([`Lists`](docx::Lists)), and the same limits hold. A file with more than [`text::MAX_TEXT`]
-//! bytes of markers is refused.
+//! bytes of markers is refused. One whose list definitions are past the most that are kept is placed
+//! without the ones after that, with a warning.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -300,11 +303,9 @@ pub(super) struct FileLists {
 }
 
 impl FileLists {
-    /// What the markers placed changed.
+    /// What the markers placed changed, and that lists were left out.
     pub(super) fn warnings(&self) -> Vec<String> {
-        let numbers = "the RTF file's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
-        let bullets = "the RTF file's list bullets from a symbol font that no list bullet is like were placed as dots";
-        let mut warnings = self.lists.told(numbers, bullets);
+        let mut warnings = self.lists.warnings("RTF file");
         if self.picture_bullets {
             warnings.push("the RTF file's picture bullets were left out, and the characters it has for them were placed".into());
         }
@@ -1527,6 +1528,43 @@ mod tests {
         // A numbering that goes on after a paragraph without one.
         let body = [item(dec, "1."), item(dec, "2."), r"\pard plain\par ".into(), item(dec, "3."), item(dec, "4.")].concat();
         assert_eq!(shown(&read(&file(&[], "", &body)).0), ["1. x", "2. x", "- plain", "3. x", "4. x"]);
+    }
+
+    #[test]
+    fn older_letters_and_roman_numbers_past_3999_go_on_from_their_digits() {
+        for format in [r"\pnucltr", r"\pnlcltr", r"\pnucrm", r"\pnlcrm"] {
+            let item = |drawn: &str| format!(r"\pard{drawn}{{\*\pn\pnlvlbody{format}\pnstart1{{\pntxta .}}}}x\par ");
+            let (story, _) = read(&file(&[], "", &[item(r"{\pntext 4000.\tab}"), item("")].concat()));
+            assert_eq!(shown(&story), ["4000. x", "4001. x"], "{format}");
+        }
+    }
+
+    #[test]
+    fn an_older_number_0_starts_only_a_list_that_starts_there() {
+        for (format, first, third) in [(r"\pndec", "1. x", "3. x"), (r"\pnucltr", "A. x", "C. x"), (r"\pnlcrm", "i. x", "iii. x")] {
+            let item = |start: usize, drawn: &str| format!(r"\pard{drawn}{{\*\pn\pnlvlbody{format}\pnstart{start}{{\pntxta .}}}}x\par ");
+            let zero = r"{\pntext 0.\tab}";
+            let (story, _) = read(&file(&[], "", &[item(1, ""), item(1, zero), item(1, "")].concat()));
+            assert_eq!(shown(&story), [first, "- 0.\tx", third], "{format}: a list from 1 goes on");
+            let (story, _) = read(&file(&[], "", &[item(0, ""), item(0, ""), item(0, zero), item(0, "")].concat()));
+            assert_eq!(shown(&story), ["- 0.\tx", first, "- 0.\tx", first], "{format}: a list from 0 starts again");
+        }
+    }
+
+    #[test]
+    fn list_definitions_past_the_bytes_kept_are_left_out_with_a_warning() {
+        let warning = "the RTF file's list definitions past 16 MB were not read, so list numbers and bullets can be missing";
+        let bare = r"{\listlevel}".repeat(LIST_LEVELS);
+        let mut lists = vec![bare; (16 << 20) / (LIST_LEVELS * size_of::<Level>()) + 1];
+        lists.push(level(r"\levelnfcn0", "", r"\'02\'00.").repeat(LIST_LEVELS));
+        let named = format!(r"{{\listoverride\listid{}\listoverridecount0\ls1}}", lists.len());
+        let (story, warnings) = read(&file(&lists, &named, &para(1, 0, "x")));
+        assert_eq!(shown(&story), ["- x"]);
+        assert_eq!(warnings, [warning]);
+        // The same list in a file without the others.
+        let (story, warnings) = read(&file(&lists.split_off(lists.len() - 1), "", &para(1, 0, "x")));
+        assert_eq!(shown(&story), ["1. x"]);
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     /// The code page of the paragraph's font isn't that of the number's text.

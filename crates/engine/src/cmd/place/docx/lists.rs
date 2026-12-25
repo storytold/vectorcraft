@@ -97,6 +97,8 @@ pub(in crate::cmd::place) struct Lists {
     other_numbers: bool,
     /// A symbol font's bullet that no list bullet is like is a dot.
     other_bullets: bool,
+    /// A list definition, or an instance of one, was past [`MAX_LISTS`] and isn't kept.
+    left_out: bool,
 }
 
 /// The marker of a paragraph of a list.
@@ -120,23 +122,25 @@ impl Lists {
     pub(in crate::cmd::place) fn keep(&mut self, bytes: usize) -> bool {
         let kept = self.kept.saturating_add(bytes);
         if kept > MAX_LISTS {
+            self.left_out = true;
             return false;
         }
         self.kept = kept;
         true
     }
 
-    /// What the markers written changed.
-    pub(super) fn warnings(&self) -> Vec<String> {
-        let numbers = "the Word document's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
-        let bullets = "the Word document's list bullets from a symbol font that no list bullet is like were placed as dots";
-        self.told(numbers, bullets)
-    }
-
-    /// `numbers` when a number was written in Arabic digits instead of its own format, and `bullets`
-    /// when a dot was placed for a bullet that no list bullet is like.
-    pub(in crate::cmd::place) fn told(&self, numbers: &str, bullets: &str) -> Vec<String> {
-        [(self.other_numbers, numbers), (self.other_bullets, bullets)].into_iter().filter(|(told, _)| *told).map(|(_, w)| w.to_string()).collect()
+    /// What the markers written changed, and that lists were left out, in the words for `file` ("RTF
+    /// file").
+    pub(in crate::cmd::place) fn warnings(&self, file: &str) -> Vec<String> {
+        let most = MAX_LISTS >> 20;
+        [
+            (self.other_numbers, format!("the {file}'s list numbers in a format VectorCraft doesn't have were written in Arabic digits")),
+            (self.other_bullets, format!("the {file}'s list bullets from a symbol font that no list bullet is like were placed as dots")),
+            (self.left_out, format!("the {file}'s list definitions past {most} MB were not read, so list numbers and bullets can be missing")),
+        ]
+        .into_iter()
+        .filter_map(|(told, warning)| told.then_some(warning))
+        .collect()
     }
 
     /// Adds a list definition with `levels`, and returns its place. None: it is past [`MAX_LISTS`].
@@ -191,7 +195,8 @@ impl Lists {
             let part = |text: &str| self.number_text(num, level, text, index, 0).0;
             number_of(text.strip_prefix(part(before).trim_start())?.strip_suffix(part(after).trim_end())?, style)
         });
-        let Some(number) = written else { return false };
+        // Only a list that starts at 0 has that number.
+        let Some(number) = written.filter(|&n| n > 0 || self.start(num, index) == 0) else { return false };
         let definition = self.nums.get(num).and_then(|n| self.definitions.get_mut(n.definition));
         let Some(count) = definition.and_then(|d| d.counts.get_mut(index)) else { return false };
         // A list that starts at 0 starts there.
@@ -391,6 +396,10 @@ pub(in crate::cmd::place) fn marker_stop(marker_tab: bool, first: f64, left: f64
 /// The number that `text` is in `style` (that of [`NumberStyle::format`], which writes any other
 /// text of the number another way). None: it is none.
 fn number_of(text: &str, style: NumberStyle) -> Option<u32> {
+    // Large letter and roman numbers are written in Arabic digits.
+    if let Some(number) = text.parse().ok().filter(|&n| style.format(n) == text) {
+        return Some(number);
+    }
     let digit = |c: char| match c.to_ascii_uppercase() {
         'M' => Some(1000),
         'D' => Some(500),
@@ -649,6 +658,22 @@ mod tests {
         assert!(r.lists.kept <= MAX_LISTS, "{} bytes kept", r.lists.kept);
         assert!(!r.lists.nums.is_empty() && r.lists.nums.len() < many, "{} of {many} instances", r.lists.nums.len());
         assert_eq!(r.lists.nums.iter().map(|n| spare(&n.levels)).sum::<usize>(), 0, "room for levels that aren't counted");
+        let warning = "the Word document's list definitions past 16 MB were not read, so list numbers and bullets can be missing";
+        assert_eq!(r.lists.warnings("Word document"), [warning]);
+        assert_eq!(reader(&definition(0)).lists.warnings("Word document"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_number_is_read_back_as_its_style_writes_it() {
+        for style in NumberStyle::ALL {
+            for number in [1, 4, 26, 27, 49, 999, 3999, 4000, 4001, u32::MAX] {
+                assert_eq!(number_of(&style.format(number), style), Some(number), "{number} in {style:?}");
+            }
+        }
+        // A smaller number in digits is no letter or roman number.
+        for style in [NumberStyle::UpperLetters, NumberStyle::LowerLetters, NumberStyle::UpperRoman, NumberStyle::LowerRoman] {
+            assert_eq!(number_of("3999", style), None, "{style:?}");
+        }
     }
 
     #[test]

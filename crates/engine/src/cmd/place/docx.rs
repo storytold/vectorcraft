@@ -190,7 +190,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     // Pictures aren't read after Cancel.
     vectorcraft_doc::cancel::check()?;
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
-    let warnings = missing.into_iter().chain(unread).chain(r.lists.warnings()).chain(boxes).chain(r.pictures.warnings()).collect();
+    let warnings = missing.into_iter().chain(unread).chain(r.lists.warnings("Word document")).chain(boxes).chain(r.pictures.warnings()).collect();
     Ok((r.finish(cmd)?, warnings))
 }
 
