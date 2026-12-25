@@ -1965,11 +1965,11 @@ fn turns_shear(grid: &RepeaterGrid) -> bool {
     (tone_turns(grid) && grid.backdrop.tone_aspect != 1.0) || grid.copy_stretch() > 1.0 + 1e-9
 }
 
-/// Reflection across the line through `c` with direction angle `deg`.
+/// Reflection across the line through `c` with direction angle `deg`. At a multiple of 45° its linear part
+/// is exact.
 pub fn reflect_about(c: Point, deg: f64) -> Affine {
-    let t = (2.0 * deg).to_radians();
-    let (s2, c2) = t.sin_cos();
-    Affine::translate(c.to_vec2()) * Affine::new([c2, s2, s2, -c2, 0.0, 0.0]) * Affine::translate(-c.to_vec2())
+    let mirror = craft_geom::rotate_deg(2.0 * deg) * Affine::FLIP_Y;
+    Affine::translate(c.to_vec2()) * mirror * Affine::translate(-c.to_vec2())
 }
 
 /// The minimum tile pitch of a Grid Repeat, in document units.
@@ -2167,8 +2167,8 @@ fn repeat_transform_prefix(kind: &RepeatKind, source_bounds: Option<Rect>, kept:
                 .take(kept)
                 .map(|k| {
                     let index = if *reverse_overlap { n - 1 - k } else { k };
-                    let a = (start_angle + step * index as f64).to_radians();
-                    Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()) * pre
+                    let turn = craft_geom::rotate_deg(start_angle + step * index as f64);
+                    Affine::translate(center.to_vec2()) * turn * Affine::translate(-center.to_vec2()) * pre
                 })
                 .collect()
         }
@@ -3984,7 +3984,7 @@ impl RepeatSpec {
             }
             RepeatKind::Mirror { angle, center } => {
                 *center = a * *center;
-                let d = a * Point::new(angle.to_radians().cos(), angle.to_radians().sin()) - a * Point::ZERO;
+                let d = a.with_translation(Vec2::ZERO) * craft_geom::rotate_deg(*angle) * Point::new(1.0, 0.0);
                 *angle = d.y.atan2(d.x).to_degrees();
             }
             RepeatKind::Repeater(g) => g.transform(a),
@@ -6784,6 +6784,36 @@ mod tests {
         // Horizontal axis.
         let h = reflect_about(Point::new(0.0, 10.0), 0.0);
         assert!((h * Point::new(4.0, 0.0) - Point::new(4.0, 20.0)).hypot() < 1e-9);
+    }
+
+    #[test]
+    fn upright_and_diagonal_reflections_have_no_rounding() {
+        // Across a vertical axis x changes sign; across the diagonal x and y change places.
+        assert_eq!(reflect_about(Point::ZERO, 90.0).as_coeffs(), [-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(reflect_about(Point::ZERO, 45.0).as_coeffs(), [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        // Any other axis keeps its own points and swaps the two sides.
+        let axis = reflect_about(Point::ZERO, 30.0);
+        let along = Point::new(3f64.sqrt(), 1.0);
+        assert!((axis * along - along).hypot() < 1e-9);
+        assert!((axis * Point::new(-1.0, 3f64.sqrt()) - Point::new(1.0, -(3f64.sqrt()))).hypot() < 1e-9);
+    }
+
+    #[test]
+    fn radial_copies_a_quarter_turn_apart_have_no_rounding() {
+        let t = RepeatSpec::radial(vec![sq(-5.0, -105.0, 10.0)], 4, Some(100.0)).transforms(None);
+        assert_eq!(t[1].as_coeffs()[..4], [0.0, 1.0, -1.0, 0.0]);
+        assert_eq!(t[2].as_coeffs()[..4], [-1.0, 0.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn an_upright_mirror_axis_stays_upright() {
+        // The move is so long that a point 1 pt away rounds to the same place.
+        for (what, xf) in [("a stretch", Affine::scale_non_uniform(4.0, 0.25)), ("a long move", Affine::translate((0.0, 1e17)))] {
+            let mut m = RepeatSpec::mirror(vec![sq(0.0, 0.0, 10.0)], 90.0, 5.0);
+            m.transform(xf, false);
+            let RepeatKind::Mirror { angle, .. } = m.kind else { panic!("a Mirror") };
+            assert_eq!(angle, 90.0, "{what}");
+        }
     }
 
     #[test]
