@@ -281,7 +281,7 @@ impl Exporter<'_> {
         match p {
             Paint::Gradient(g) => parts.several |= g.gradient.kind == GradientKind::Diamond && opaque_paint(p),
             Paint::Pattern { pattern, xf } => {
-                if let Some(def) = self.doc.pattern(pattern).filter(|def| !writes_tiling(def, *xf, self.pattern_depth)) {
+                if let Some(def) = self.doc.pattern(pattern).filter(|def| !writes_tiling(def, *xf)) {
                     parts.several = true;
                     for art in &def.art {
                         self.held_parts(art, parts);
