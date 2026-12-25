@@ -327,6 +327,30 @@ fn a_freehand_extension_alone_does_not_displace_an_installed_importer() {
     assert_eq!(place(&mut s, "art.fh11", &drawing, json!({"importer":"plugin.test.place.shared"})).unwrap()["format"], "plugin.test.place.shared");
 }
 
+/// With a FreeHand limit below the importers', as on 32-bit builds, a stream of an importer's
+/// extension is read up to the importers' limit, and past it only for a format VectorCraft reads.
+#[test]
+fn an_importers_stream_past_the_freehand_limit_stops_at_the_importers_limit() {
+    use std::io::Read;
+    use vectorcraft_plugins::import::{MAX_INPUT_BYTES, Mode};
+    let mut s = with_document();
+    install(&mut s, &tpl::returning(&tpl::importer("test.place.reach", r#"["tpr"]"#, "{}"), ART));
+    // `start` followed by spaces, 100 bytes past the importers' limit.
+    let length = MAX_INPUT_BYTES + 100;
+    let long = |start: &'static [u8]| start.chain(std::io::repeat(b' ')).take(length as u64);
+
+    let mut other = long(b"other drawing");
+    let error = fileio::read_document_stream_for("large.tpr", &mut other, 8, Some(Mode::Import)).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
+    assert_eq!(other.limit(), 99, "one byte past the limit is read");
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"/>"#;
+    let read = fileio::read_document_stream_for("svg.tpr", long(svg), 8, Some(Mode::Import)).unwrap();
+    assert_eq!(read.len(), length, "an SVG named as the importer's file");
+    let read = fileio::read_document_stream_for("small.tpr", b"other drawing".as_slice(), 8, Some(Mode::Import)).unwrap();
+    assert_eq!(read, b"other drawing");
+}
+
 /// File › Place's dialog lists a placing importer's extensions, under its name and in "All placeable
 /// files", and not an open-only importer's; relinking an image keeps the built-in filters. A file only
 /// a placing importer reads is dropped onto the canvas to be placed rather than opened.

@@ -226,6 +226,10 @@ impl Builder {
             return Err(DAMAGED);
         }
         let r = read.map_err(|_| DAMAGED)?;
+        // What the picture leaves out of its file, as Place says it.
+        if let Some(note) = &r.note {
+            self.warn(note);
+        }
         self.doc.images.entry(r.key.clone()).or_insert(r.blob);
         Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), gray: is_gray(file) })
     }
@@ -739,6 +743,14 @@ mod tests {
                 assert_eq!((builder.image_bytes, builder.doc.images.len()), (left, usize::from(kept)), "{name} {allowance}");
             }
         }
+    }
+
+    #[test]
+    fn a_picture_read_without_all_of_its_file_is_named_in_a_warning() {
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        // Color mode 7 is Multichannel, whose plates are read as one picture.
+        assert!(builder.image(&placed(&psd(7, &[]))).is_some());
+        assert_eq!(builder.warnings, [psdread::MULTICHANNEL_NOTE]);
     }
 
     #[test]

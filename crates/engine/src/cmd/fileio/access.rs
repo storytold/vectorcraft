@@ -427,14 +427,17 @@ pub fn read_document_stream_for(name: &str, mut stream: impl std::io::Read, limi
     }
     stream.by_ref().take((limit as u64).saturating_add(1).saturating_sub(bytes.len() as u64)).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        if let Some(max) = document_prefix_limit(name, &bytes, mode)? {
-            stream.take((max + 1).saturating_sub(bytes.len()) as u64).read_to_end(&mut bytes)?;
-            if bytes.len() > max {
+        let cap = document_prefix_limit(name, &bytes, mode)?;
+        if let Some(max) = cap.or_else(|| importer_reach(name, limit, mode)) {
+            stream.by_ref().take((max + 1).saturating_sub(bytes.len()) as u64).read_to_end(&mut bytes)?;
+            if bytes.len() <= max {
+                return Ok(bytes);
+            }
+            if cap.is_some() || past_importer_limit(name, &bytes, mode) {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, import::too_large().to_string()));
             }
-        } else {
-            stream.read_to_end(&mut bytes)?;
         }
+        stream.read_to_end(&mut bytes)?;
     }
     Ok(bytes)
 }
