@@ -2129,6 +2129,63 @@ fn the_control_bar_s_smart_guides_menu_leaves_before_snapping() {
     assert_eq!(stages, [(true, true), (false, true), (false, false)]);
 }
 
+/// In the Control bar's Smart Guides and Snapping menus a group's heading is nearer to its own rows than to the row
+/// above it, which belongs to another group.
+#[test]
+fn the_control_bar_s_snapping_menu_headings_stand_apart_from_the_group_above() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    // Tall enough for every row of the menus.
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    for (menu, above, heading, below) in [
+        ("Smart Guides Options", "Invoke Distance Guides", "Highlights and Labels", "Object Highlighting"),
+        ("Snapping", "Snap to Slices", "Snapping Scope", "Snap Only to the Active Artboard"),
+    ] {
+        bar.click(menu).settle();
+        let [above, title, below] = [above, heading, below].map(|name| bar.find(name).unwrap_or_else(|| panic!("no {name:?} in {menu}")).rect);
+        let (before, after) = (title.top() - above.bottom(), below.top() - title.bottom());
+        assert!(before > after, "{heading}: {before} points under the row above, {after} over its own rows");
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The rows of the Control bar's Smart Guides and Snapping menus show the shortcut their command has now: a new one
+/// after a change, and none once it is removed.
+#[test]
+fn the_control_bar_s_snapping_menus_show_the_current_shortcuts() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    let shown = |bar: &mut Shown, menu: &str, row: &str| {
+        bar.click(menu).settle();
+        let node = review_8687_menu_row(bar, row).node;
+        let shortcut = bar.tree().shortcut_of(node).map(str::to_owned);
+        bar.key(egui::Key::Escape).settle();
+        shortcut
+    };
+    let chord = |text: &str| Some(crate::keymap::chord_text(text));
+    assert_eq!(shown(&mut bar, "Smart Guides Options", "Smart Guides"), chord("Cmd+U"));
+    assert_eq!(shown(&mut bar, "Smart Guides Options", "Object Highlighting"), None, "a command with no shortcut");
+    assert_eq!(shown(&mut bar, "Snapping", "Snap to Tangent"), None, "a row that sets a preference");
+
+    for (menu, row, id) in [
+        ("Smart Guides Options", "Smart Guides", "view.smartGuides"),
+        ("Smart Guides Options", "Object Highlighting", "view.smartGuides.objectHighlighting"),
+        ("Snapping", "Snap to Glyph", "view.snapToGlyph"),
+    ] {
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+        bar.settle();
+        assert_eq!(shown(&mut bar, menu, row), chord("Shift+F11"), "{row} after a change");
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": ""})).unwrap();
+        bar.settle();
+        assert_eq!(shown(&mut bar, menu, row), None, "{row} once its shortcut is removed");
+    }
+}
+
 /// With the Rotate tool, the Control bar's Angle Ticks and Level Guides buttons show their preferences pressed or not,
 /// and a click flips each one alone. They leave with the tool.
 #[test]

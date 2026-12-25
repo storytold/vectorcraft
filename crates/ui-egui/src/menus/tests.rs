@@ -136,6 +136,23 @@ fn view_smart_guides_submenu_has_the_switch_first_and_preferences_last() {
     assert_eq!(switch.shortcut, shortcut_of(&app, "view.smartGuides").map(|c| c.to_string()).unwrap_or_default());
 }
 
+/// Every group heading in View › Smart Guides and View › Snapping starts after a separator, so it reads as the title of
+/// the rows under it and not as one more row of the group above.
+#[test]
+fn the_headings_of_the_smart_guides_and_snapping_submenus_follow_a_separator() {
+    let view = menu_nodes("View");
+    for (submenu, wanted) in [("Smart Guides", "Angles"), ("Snapping", super::smart_guides::SCOPE_HEADING)] {
+        let items = submenu_nodes(&view, submenu).unwrap_or_else(|| panic!("View › {submenu}"));
+        let headings: Vec<(usize, &str)> =
+            items.iter().enumerate().filter_map(|(i, n)| if let Node::Heading(title) = n { Some((i, title.as_str())) } else { None }).collect();
+        assert!(headings.iter().any(|(_, title)| *title == wanted), "{submenu} has {wanted}: {headings:?}");
+        let breaks = separators(items);
+        for (i, title) in headings {
+            assert!(i > 0 && breaks.contains(&(i - 1)), "{submenu}: a separator comes before {title}");
+        }
+    }
+}
+
 /// A choice's command flips the preference that `prefs.get` reads, keeps Smart Guides as they are, adds no undo step and
 /// refuses parameters without changing anything.
 #[test]

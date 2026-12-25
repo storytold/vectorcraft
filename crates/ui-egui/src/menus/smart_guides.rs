@@ -189,7 +189,7 @@ pub(crate) fn icon(id: &str) -> Option<IconId> {
 pub(super) fn menu_items() -> Vec<Node> {
     let mut items = vec![c("Smart Guides", SMART_GUIDES)];
     for (group, title) in SECTIONS {
-        items.push(heading(title));
+        items.extend([Sep, heading(title)]);
         for (_, option) in of_group(group) {
             items.push(c(option.label, option.id));
             if option.id == CONSTRUCTION {

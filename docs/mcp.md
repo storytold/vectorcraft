@@ -17538,9 +17538,10 @@ Without a document, the readouts that need one show a dash.
 
 The Smart Guides preferences (Preferences › Smart Guides) apply to `pointer_gesture` with Smart Guides on (the
 default view) and to the mouse; they change what the tools show, how far a target pulls and what moved or drawn art
-lands on. In the desktop app, View › Smart Guides and View › Snapping have a command for the choices that are on or
-off, such as `view.smartGuides.rotationAngleTicks`, `view.smartGuides.objectHighlighting` and `view.allowSnapping`.
+lands on. In the desktop app, View › Smart Guides and View › Snapping have commands for some of the choices that are on
+or off, such as `view.smartGuides.rotationAngleTicks`, `view.smartGuides.objectHighlighting` and `view.allowSnapping`.
 Each one takes no parameters, flips its preference and returns the new state. None of them turns Smart Guides on.
+Choices with no command there, such as `snapToSlices` and `snapMovedNearest`, change with `prefs.set`.
 `view.smartGuides.constructionAngles {angles?}` sets `constructionAngles` to one of the sets listed below, or with `{}`
 reads the set in use, and returns `{angles}`; any other value or parameter is refused and changes nothing.
 `view.smartGuides.preferences` opens Preferences at Smart Guides. Use `prefs.set` to set a preference to a given value.

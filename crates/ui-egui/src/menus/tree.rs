@@ -774,6 +774,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Snap to Grid", "view.snapToGrid"),
                         c("Snap to Pixel", "view.snapToPixel"),
                         c("Snap to Glyph", "view.snapToGlyph"),
+                        Sep,
                         super::heading(SCOPE_HEADING),
                     ]);
                     snapping.extend(rows(Group::Scope));
