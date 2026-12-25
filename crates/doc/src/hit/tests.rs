@@ -2478,6 +2478,38 @@ fn a_walk_places_only_the_blends_that_hold_what_it_reads() {
     assert_eq!(walked(None, first), (1, vec![first]));
 }
 
+/// The outline of a mesh's drawn art is hit from all of the tolerance away, at any angle and with no
+/// tolerance at all, and the edge that its two pieces share is not, also where an effect has moved them
+/// apart by less than a fifth of the tolerance.
+#[test]
+fn the_painted_edge_of_adjoining_pieces_is_hit_within_the_whole_tolerance() {
+    let d = Document::new(100.0, 100.0);
+    let symbols = d.kept_symbol_boxes();
+    for (degrees, gap) in [(0.0_f64, 0.0), (22.5, 0.0), (22.5, 0.15)] {
+        let turn = craft_geom::Affine::rotate(degrees.to_radians());
+        let piece = |x0: f64, x1: f64| {
+            let corners = [(x0, -10.0), (x1, -10.0), (x1, 10.0), (x0, 10.0)].map(|(x, y)| turn * Point::new(x, y));
+            let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(NodeId(0), craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true)), filled)
+        };
+        let art = [piece(-10.0, -gap / 2.0), piece(gap / 2.0, 10.0)];
+        let at = |x: f64, y: f64, tol: f64| {
+            on_painted_edge(&art, turn * Point::new(x, y), HitOptions { path_only: true, tol, ..Default::default() }, &symbols)
+        };
+        for (x, y) in [(9.03, 3.0), (-9.03, 3.0), (5.0, 9.03), (5.0, -9.03), (10.97, 3.0)] {
+            assert!(at(x, y, 1.0), "within the tolerance at ({x}, {y}), turned {degrees}, gap {gap}");
+        }
+        for (x, y) in [(8.9, 3.0), (5.0, 8.9), (11.1, 3.0), (0.0, 3.0), (0.4, 3.0)] {
+            assert!(!at(x, y, 1.0), "off the outline at ({x}, {y}), turned {degrees}, gap {gap}");
+        }
+        if degrees == 0.0 {
+            assert!(at(-10.0, 3.0, 0.0), "no tolerance: on the outline");
+            assert!(!at(0.0, 3.0, 0.0), "no tolerance: on the shared edge");
+            assert!(!at(-9.9, 3.0, 0.0), "no tolerance: inside");
+        }
+    }
+}
+
 /// Hit tests and transform lookups reuse the placement of turned keys until the blend changes.
 #[test]
 fn moving_over_a_blend_with_turned_keys_places_them_once_until_it_changes() {

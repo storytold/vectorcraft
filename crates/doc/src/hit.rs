@@ -4088,22 +4088,40 @@ fn drawn_leaf_hit(n: &Node, art: &[Node], p: Point, opt: HitOptions, symbols: &S
 }
 
 /// Is `p` within the tolerance of the edge of the area that `art`, the drawn art of a mesh, paints as a
-/// whole: on the art, with a point the tolerance away off it? The art is made of adjoining pieces,
-/// whose shared edges are not an outline of the mesh.
+/// whole: on the art, with a point off it the tolerance away, or beside the nearest point of an edge
+/// that lies within the tolerance? The art is made of adjoining pieces, whose shared edges are not an
+/// outline of the mesh.
 fn on_painted_edge(art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
     let on = |p: Point, tol: f64| art.iter().any(|a| hit_any(a, p, HitOptions { path_only: false, tol, ..opt }, symbols).is_some());
-    // The small tolerance closes the seams between the pieces.
-    let around = |i: i32| p + craft_geom::Vec2::from_angle(f64::from(i) * std::f64::consts::FRAC_PI_4) * opt.tol;
-    on(p, opt.tol) && (0..8).any(|i| !on(around(i), opt.tol * 0.1))
+    // `steps` points around `q`.
+    let around = |q: Point, radius: f64, steps: u32| {
+        (0..steps).map(move |i| q + craft_geom::Vec2::from_angle(f64::from(i) * std::f64::consts::TAU / f64::from(steps)) * radius)
+    };
+    // How far off a piece still counts as on it, which closes the seams between the pieces, also with
+    // no tolerance.
+    let seam = (opt.tol * 0.1).max(1e-4);
+    if !on(p, opt.tol) {
+        return false;
+    }
+    if around(p, opt.tol, 8).any(|q| !on(q, seam)) {
+        return true;
+    }
+    // The points above miss an edge that only just comes within the tolerance. Past the nearest point of
+    // such an edge the art ends, and past that of a shared edge the next piece goes on.
+    let beside = 2.0 * seam;
+    let pieces = painted_pieces(art, seam, |reach| reach.inflate(opt.tol + beside, opt.tol + beside).contains(p));
+    let painted =
+        |q: Point| pieces.iter().any(|(bp, rule, reach)| reach.contains(q) && (fill_contains(bp, *rule, q) || stroke_contains(bp, 0.0, seam, q)));
+    pieces.iter().flat_map(|(bp, ..)| bp.segments()).any(|seg| {
+        let near = seg.nearest(p, 1e-9);
+        near.distance_sq.sqrt() <= opt.tol && around(seg.eval(near.t), beside, 16).any(|q| !painted(q))
+    })
 }
 
-/// Does the line `segs` (in `bounds`) cross the edge of the area that `art`, the drawn art of a mesh,
-/// paints as a whole, touch it or run along it? As in [`on_painted_edge`], the edges that adjoining pieces
-/// share do not count: a segment crosses the edge where it is painted in one part and not in another.
-fn crosses_painted_edge(art: &[Node], segs: &[(Point, Point)], bounds: Rect) -> bool {
-    /// How near the edge a segment touches it (document units).
-    const TOUCH: f64 = 1e-3;
-    let mut pieces: Vec<(BezPath, FillRule, Rect)> = Vec::new();
+/// The filled paths and compound paths in `art`, with their subpaths closed, each with its fill rule
+/// and its box grown by `margin`. Only those whose grown box `near` accepts are kept.
+fn painted_pieces(art: &[Node], margin: f64, near: impl Fn(Rect) -> bool) -> Vec<(BezPath, FillRule, Rect)> {
+    let mut pieces = Vec::new();
     for a in art {
         a.walk(&mut |n| {
             let (bp, rule) = match &n.kind {
@@ -4115,12 +4133,22 @@ fn crosses_painted_edge(art: &[Node], segs: &[(Point, Point)], bounds: Rect) -> 
                 return;
             }
             let bp = close_open_subpaths(&bp).into_owned();
-            let reach = bp.bounding_box().inflate(2.0 * TOUCH, 2.0 * TOUCH);
-            if segs_meet_box(segs, bounds, reach) {
+            let reach = bp.bounding_box().inflate(margin, margin);
+            if near(reach) {
                 pieces.push((bp, rule, reach));
             }
         });
     }
+    pieces
+}
+
+/// Does the line `segs` (in `bounds`) cross the edge of the area that `art`, the drawn art of a mesh,
+/// paints as a whole, touch it or run along it? As in [`on_painted_edge`], the edges that adjoining pieces
+/// share do not count: a segment crosses the edge where it is painted in one part and not in another.
+fn crosses_painted_edge(art: &[Node], segs: &[(Point, Point)], bounds: Rect) -> bool {
+    /// How near the edge a segment touches it (document units).
+    const TOUCH: f64 = 1e-3;
+    let pieces = painted_pieces(art, 2.0 * TOUCH, |reach| segs_meet_box(segs, bounds, reach));
     // Is the line from `a` to `b` painted all along, or nowhere? `None` when it is painted in part.
     let painted = |a: Point, b: Point| {
         let mut spans: Vec<(f64, f64)> = pieces

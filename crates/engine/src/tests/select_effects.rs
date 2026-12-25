@@ -953,7 +953,7 @@ fn path_only_hits_a_moved_mesh_on_its_outline_alone() {
     mesh.points[0].color = vectorcraft_color::Color::rgb(0.0, 0.0, 1.0);
     let opt = vectorcraft_doc::hit::HitOptions { path_only: true, tol: 1.0, ..Default::default() };
     let at = |x: f64, y: f64| vectorcraft_doc::hit::hit_test(doc, Point::new(x, y), opt).map(|h| h.leaf);
-    for (x, y) in [(120.2, 30.0), (139.8, 30.0), (130.0, 20.2), (130.0, 39.8)] {
+    for (x, y) in [(120.2, 30.0), (139.8, 30.0), (130.0, 20.2), (130.0, 39.8), (120.95, 30.0), (139.05, 30.0), (130.0, 20.95), (130.0, 39.05)] {
         assert_eq!(at(x, y), Some(id), "on the outline at ({x}, {y})");
     }
     for x in 123..138 {
