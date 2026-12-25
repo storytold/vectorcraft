@@ -1048,7 +1048,7 @@ impl Texts {
                         }
                     }
                 }
-                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef { name: name.clone(), attrs })
+                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
     }
@@ -1071,7 +1071,7 @@ impl Texts {
                     let sets = |keys: &[&str]| keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some()));
                     attrs.retain(|field, _| PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys)));
                 }
-                Some(TextStyleDef { name: name.clone(), attrs })
+                Some(TextStyleDef::new(name, attrs))
             })
             .collect()
     }

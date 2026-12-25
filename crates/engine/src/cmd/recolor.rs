@@ -2013,16 +2013,18 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         // The group's global swatches that its rewrite gives a color: art linked to one of them
-        // whose row's new color is that color stays linked.
+        // whose row's new color is that color stays linked. No art is linked to a later swatch of a
+        // name.
         let kept: Vec<GroupSwatch> = group
-            .and_then(|g| d.swatch_groups.iter().find(|x| x.name == g))
-            .map(|g| {
+            .and_then(|g| d.swatch_groups.iter().enumerate().find(|(_, x)| x.name == g))
+            .map(|(gi, g)| {
                 g.swatches
                     .iter()
-                    .filter_map(|w| Some((w, w.paint.color()?)))
+                    .zip(super::swatch::firsts_of_names(d, gi))
+                    .filter_map(|(w, first)| Some((w, first, w.paint.color()?)))
                     .zip(&new)
-                    .filter(|((w, _), _)| w.global && !w.is_reserved())
-                    .filter_map(|((w, own), c)| {
+                    .filter(|((w, first, _), _)| *first && w.global && !w.is_reserved())
+                    .filter_map(|((w, _, own), c)| {
                         let color = (*c)?;
                         let shown = d.linked_color(color, w.spot);
                         Some(GroupSwatch { name: w.name.clone(), own, color, shown, changes: shown != d.linked_color(own, w.spot) })

@@ -108,10 +108,11 @@ impl Writer<'_> {
         self.meshes_live && self.clip.is_none() && self.defining.is_empty()
     }
 
-    /// Would mesh `m`, which is not one of the document's own, be written here as a mesh, whole and
-    /// with room for it ([`Self::mesh_art`])?
-    pub(super) fn mesh_fits(&self, m: &GradientMesh) -> bool {
-        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some_and(|a| a.record.is_some())
+    /// May mesh `m`, which is not one of the document's own, be written here as a mesh
+    /// ([`Self::mesh_art`])? Past the object limit this holds for a mesh whose record was not
+    /// built: the caller checks the room for its patches.
+    pub(super) fn mesh_writable(&self, m: &GradientMesh) -> bool {
+        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some()
     }
 
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
@@ -148,7 +149,7 @@ impl Writer<'_> {
         }
         // In a symbol's art, corners are written in the space an image's matrix is written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
-        let (first, own) = self.mesh_objects(id, patches(m));
+        let (first, own) = self.mesh_objects(id, patch_objects(m));
         // Without room for the mesh's own objects, or for one anchor of a region, it is left out
         // ([`Self::write_mesh`]) before its corners are measured and a region is cut for it. A mesh none
         // of whose region is near doesn't show, so it isn't art left out.
@@ -284,7 +285,7 @@ impl Writer<'_> {
     /// ([`Self::mesh_art`]) or there is no room for it.
     pub(super) fn styled_mesh(&self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
         let record = self.mesh_art(id, m)?.record?;
-        Some(StyledMesh { id, patches: patches(m), record })
+        Some(StyledMesh { id, patches: patch_objects(m), record })
     }
 
     /// The drawn look of `mesh`, opaque ([`Self::write_mesh`]). Nothing is written when there is no
@@ -319,6 +320,11 @@ impl Writer<'_> {
     }
 }
 
+/// The objects a mesh that isn't the document's own counts as ([`Writer::write_mesh`]): its patches.
+pub(super) fn patch_objects(m: &GradientMesh) -> usize {
+    (m.rows as usize).saturating_mul(m.cols as usize).max(1)
+}
+
 /// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art
 /// included, by id, in each place one is written ([`Writer::mesh_place`]).
 pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 4]> {
@@ -332,11 +338,6 @@ pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usiz
         });
     }
     own
-}
-
-/// How many objects a copy of mesh `m` counts as: its patches.
-fn patches(m: &GradientMesh) -> usize {
-    (m.rows as usize).saturating_mul(m.cols as usize).max(1)
 }
 
 /// A mesh to be written with an art style ([`Writer::styled_mesh`]).
