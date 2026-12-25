@@ -89,15 +89,15 @@ pub use distort::transform_move;
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
-    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder,
-    member_leaves, member_shapes, paints, pathfinder_children, pinned_container_appearance, shape_art, takes_pathfinder_options,
-    within_budget as pathfinder_within_budget,
+    compound_shape_area, compound_shape_art, draws_effects, evaluate_container, evaluate_container_rows, has_container_appearance, has_pathfinder,
+    is_pathfinder, member_leaves, member_shapes, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, shape_art,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
-    expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing, expanded_live_group,
-    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object,
-    text_outliner,
+    expand_knockout_blend_mounted, expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing,
+    expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing,
+    outline_object, text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
@@ -106,16 +106,17 @@ pub use placed::{draw_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset,
-    raster_effects, raster_effects_draw, raster_effects_of, rasterize_stage, stage_maps, staged_effects, without_geometry,
+    pin_transforms, raster_effects, raster_effects_draw, raster_effects_of, rasterize_stage, stage_maps, staged_effects, valid_stored_raster_effects,
+    without_geometry,
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,
-    clipping_text_outline, clipping_text_runs, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
+    clipping_text_outline, clipping_text_runs, drawn_outer_effects, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art,
     has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text,
-    outline_text_with_inlines, paint_type_piece, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
-    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
-    try_separate_type_clip_reserving, unmark_inlines,
+    outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, paint_type_piece,
+    project_leaves, project_leaves_reserving, reshape, reshape_type_checked, reshape_type_with_inline_art_checked, reshape_with_complete_inlines,
+    separate_clipping_text_paint, separate_type_clip, try_separate_type_clip, try_separate_type_clip_reserving, unmark_inlines,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -124,13 +125,13 @@ pub use revolve::{
 pub use solids::rendered::{rendered_warning, three_d_bounds_art_in};
 pub use solids::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, GRAPHICS, GraphicFrame, INFLATE, MATERIAL, MAX_GRAPHICS, MappedGraphic,
-    MeshGraphics, RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, ROTATE, ROTATE_SURFACES, ROTATION_PRESETS,
-    RenderSettings, SHADING_COLORS, SOLIDS, SolidMesh, THREE_D_TYPES, WireStrokes, classic_extrude_options, classic_shading, extrude_options,
-    graphic_bounds, graphic_frame, graphic_symbols, has_solid, inflate_options, is_classic_three_d, is_three_d, mapped_graphics, mesh_graphics_art,
-    mesh_graphics_read, missing_symbol, render_settings, rendered, renders_image, renders_wireframe, solid_art, solid_art_draft_in,
-    solid_art_drawn_in, solid_art_in, takes_graphics, three_d_meshes, three_d_meshes_in, three_d_meshes_of, three_d_meshes_of_in, three_d_params_as,
-    three_d_wireframe_in, three_d_wireframe_with, validate_solid, validate_solid_in, validate_three_d, validate_three_d_at, validate_three_d_at_in,
-    validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,
+    MeshGraphics, MeshPaint, RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, ROTATE, ROTATE_SURFACES,
+    ROTATION_PRESETS, RenderSettings, SHADING_COLORS, SOLIDS, SolidMesh, THREE_D_TYPES, WireStrokes, classic_extrude_options, classic_shading,
+    extrude_options, graphic_bounds, graphic_frame, graphic_symbols, has_solid, inflate_options, is_classic_three_d, is_three_d, mapped_graphics,
+    mesh_graphics_art, mesh_graphics_read, missing_symbol, render_settings, rendered, renders_image, renders_wireframe, solid_art,
+    solid_art_draft_in, solid_art_drawn_in, solid_art_in, takes_graphics, three_d_meshes, three_d_meshes_in, three_d_meshes_of, three_d_meshes_of_in,
+    three_d_params_as, three_d_wireframe_in, three_d_wireframe_with, validate_solid, validate_solid_in, validate_three_d, validate_three_d_at,
+    validate_three_d_at_in, validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, appearance_graphic_symbols, exports_three_d,
@@ -143,7 +144,7 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
-pub use type_reach::{ProjectedBounds, glyphs_box, placed_type_reach, type_reach_past, type_reach_within};
+pub use type_reach::{ProjectedBounds, glyphs_box, past_box, placed_type_reach, type_reach_past, type_reach_within};
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
@@ -167,8 +168,8 @@ pub use geometry::{
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};
 pub use params::{
-    any_plugin_paints_output, check_returned_effect, default_params, has_geometry, has_painted_plugin_effect, has_plugin_effect, is_geometry,
-    is_geometry_only, is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
+    any_plugin_paints_output, check_returned_effect, default_params, has_effect_shaped_by_paint, has_geometry, has_painted_plugin_effect,
+    has_plugin_effect, is_geometry, is_geometry_only, is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
 };
 /// What a live-effect plug-in shows besides its geometry: lines the canvas draws above the artwork
 /// and nothing else does ([`apply_geometry_bez_showing`]).
