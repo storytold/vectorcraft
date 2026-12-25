@@ -7703,6 +7703,78 @@ fn layers_drag_out_of_a_live_paint_group_makes_its_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1);
 }
 
+/// Collect in New Layer makes a Live Paint group's faces again when one of its paths leaves, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[held.id]));
+    assert!(s.execute("layer.collectInNew", &json!({"ids": [held.id.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let r = s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]).map(|p| json!(p.0)), Some(r["id"].clone()));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+}
+
+/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
+/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
+/// offer it there.
+#[test]
+fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
+    use craft_geom::{Anchor, SubPath};
+    use vectorcraft_tools::builder::sources;
+    let mut s = session();
+    let g = live(&mut s);
+    let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
+    let lone = [0.0, 10.0].map(|x| SubPath::new(vec![Anchor::corner(Point::new(x, 0.0))], false)).to_vec();
+    for left in [sizeless, lone] {
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        *doc.node_mut(paths[0]).unwrap().path_data_mut().unwrap() = PathData::new(left);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+/// Collect in New Layer takes a Live Paint group's last shown path while a hidden one stays. The group
+/// keeps the hidden path and has no faces or edges, as after a row drag, and Undo brings them back.
+#[test]
+fn collecting_live_paints_last_shown_path_leaves_no_faces() {
+    use vectorcraft_tools::builder::{edges, faces, is_live_paint, sources};
+    for (command, params) in [("layer.collectInNew", json!({})), ("layer.move", json!({"place": "above"}))] {
+        let mut s = session();
+        let g = live(&mut s);
+        let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        s.execute("layer.setProps", &json!({"ids": [paths[0].0], "visible": false})).unwrap();
+        let before = faces(&node(&s, g)).len();
+        assert!(before > 0);
+        assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        let mut params = params;
+        params["ids"] = json!([paths[1].0]);
+        if command == "layer.move" {
+            params["target"] = json!(g.0);
+        }
+        s.execute(command, &params).unwrap();
+        let n = node(&s, g);
+        assert!(is_live_paint(&n), "{command}");
+        assert_eq!(sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [paths[0]], "{command}");
+        assert!(faces(&n).is_empty() && edges(&n).is_empty(), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(faces(&node(&s, g)).len(), before, "{command}");
+    }
+}
+
 /// A path dragged from a Live Paint group's sources into the group itself stays among its paths,
 /// and the faces it bounds keep their paint, also when it is the group's only path.
 #[test]
@@ -9462,6 +9534,44 @@ fn image_trace_ignore_background_keeps_the_color_inside_the_art() {
     assert!((bb.x0 - 57.0).abs() < 1.5 && (bb.x1 - 143.0).abs() < 1.5 && (bb.y0 - 32.0).abs() < 1.5 && (bb.y1 - 118.0).abs() < 1.5, "{bb:?}");
     // The params doc tells agents about the option.
     assert!(find_command("imageTrace.make").unwrap().params.contains("ignoreBackground: false"));
+}
+
+#[test]
+fn image_trace_variable_width_gives_strokes_width_profiles() {
+    // A bar that tapers from 10 px wide to 2 along 160 px, with soft edges.
+    let art = vectorcraft_trace::Raster::from_fn(200, 80, |x, y| {
+        let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let inside = (5.0 - 4.0 * (x - 20.0) / 160.0 - (y - 40.0).abs()).min(x - 20.0).min(180.0 - x);
+        let v = (255.0 * (0.5 - inside).clamp(0.0, 1.0)).round() as u8;
+        [v, v, v, 255]
+    });
+    let stroke = |settings: serde_json::Value| {
+        let mut s = session();
+        // Two points for each pixel.
+        add_image(&mut s, &art, Affine::scale(2.0));
+        let r = s.execute("imageTrace.makeAndExpand", &json!({"params": settings})).unwrap();
+        let paths = traced_paths(&node(&s, NodeId(r["id"].as_u64().unwrap())));
+        let strokes: Vec<_> = paths.iter().filter_map(|n| n.appearance.stroke().cloned()).collect();
+        assert_eq!((paths.len(), strokes.len()), (1, 1), "{paths:?}");
+        strokes[0].clone()
+    };
+    let one = stroke(json!({"ignoreWhite": true, "strokes": true, "strokeWidth": 12}));
+    assert!(one.profile.is_none() && (10.0..=14.0).contains(&one.width), "{one:?}");
+
+    let varies = stroke(json!({"ignoreWhite": true, "strokes": true, "strokeWidth": 12, "variableWidth": true}));
+    assert!((17.6..=20.4).contains(&varies.width), "{varies:?}");
+    let profile = varies.profile.unwrap();
+    assert!(profile.points.len() <= 12, "few enough points to edit: {}", profile.points.len());
+    let ends = [profile.at(0.0), profile.at(1.0)].map(|(left, right)| {
+        assert_eq!(left, right, "the path runs along the middle");
+        varies.width * left
+    });
+    assert!(ends[0].max(ends[1]) > 17.6 && ends[0].min(ends[1]) < 5.6, "{ends:?}");
+
+    let mut s = session();
+    add_image(&mut s, &art, Affine::IDENTITY);
+    assert!(s.execute("imageTrace.make", &json!({"params": {"strokes": true, "variableWidth": "yes"}})).is_err());
+    assert!(find_command("imageTrace.make").unwrap().params.contains("variableWidth: false"));
 }
 
 /// A Document Library trace made away from its command no longer applies once the library's

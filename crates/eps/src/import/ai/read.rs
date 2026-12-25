@@ -800,6 +800,9 @@ struct Reader<'a> {
     symbol_bounds: HashMap<String, Rect>,
     /// The symbols read, by their name in the file → their name in the document.
     symbol_names: HashMap<String, String>,
+    /// The variants among the symbols read, by their name in the document, with the symbols they
+    /// name as the file does ([`Reader::keep_variants`]).
+    symbol_variants: Vec<(String, vectorcraft_doc::SymbolVariant)>,
     /// The heads of the arrowhead symbols the art styles' strokes name, by the symbol's name in
     /// the file (`None`: not a symbol read, or not one read as a head), read with the styles
     /// ([`Reader::read_arrowheads`]).
@@ -1257,6 +1260,7 @@ impl<'a> Reader<'a> {
             unread: UnreadMarks::default(),
             symbol_bounds: HashMap::new(),
             symbol_names: HashMap::new(),
+            symbol_variants: Vec::new(),
             arrowheads: HashMap::new(),
             symbol_taken: HashSet::new(),
             symbol_suffix: HashMap::new(),
