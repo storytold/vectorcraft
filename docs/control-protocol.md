@@ -719,7 +719,8 @@ Flattener Preview: `window.panel {panel: "flattenerPreview"}` shows the panel; `
 overprints?, preset?, options?, showOptions?}` sets it (a preset loads its options, `options` adjust them), shows it
 and refreshes its snapshot of the document, answering as `flattener.preview` does. `ui.inspect` reports the settings
 as `ui.flattener_preview`. The panel keeps its snapshot until Refresh (it notes when the document or the settings
-changed since); its preview greys the art and paints the highlighted objects or areas red.
+changed since); its preview greys the art and paints the highlighted objects or areas red. When flattening refuses the
+art, `ui.flattenerPreview` answers with the error, and the panel shows it until the document or the settings change.
 
 Expand: Object → Expand… (`ui.expandDialog`, or `object.expand` without params from the menus, palette and shortcuts)
 opens the `expand` dialog for the selection. Fields: `object`, `fill`, `stroke` (all on; `__canObject`, `__canFill`

@@ -12020,7 +12020,8 @@ paths in it and those only around it: art at 0% opacity that knocks nothing out 
 object or a clip group in it that lies outside the exported area. Art that only a clipping path around it hides takes
 from the first limit. The live clipping path of a group or layer that shows no other art takes from the second limit and
 does not make the command fail; one that does not fit keeps its type when the command keeps the object that holds it. A
-hidden one takes nothing when all the other art there is hidden too. The symbol art in the opacity masks of a placed
+hidden one takes nothing when all the other art there is hidden too. Neither rule applies when a fill or stroke of that
+group or layer, or of one around it, paints its region. The symbol art in the opacity masks of a placed
 file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry effects and
 the objects that effects such as Transform make in the masks, those that a later effect takes away again and the copies
 inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. The mask
@@ -13117,7 +13118,9 @@ flattens with the paint of its clipping path is one object, with the `id` of the
 `outlinedText` and `expandedPatterns` list the stroked, type and patterned objects in it with their own ids.
 `rasterizedRegions` and `allRasterized` list areas, with their bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
-was too complex to trim and kept its inner stroke lobes.
+was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
+that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or
+`strokesToOutlines` changes.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}
