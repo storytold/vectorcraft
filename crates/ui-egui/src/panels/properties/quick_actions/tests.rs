@@ -873,6 +873,23 @@ fn saved_quick_actions_read_what_they_can() {
     assert_eq!(read.quick_actions, expected);
 }
 
+/// A saved button for the snapping presets' read-only Custom row is dropped and can't be added again. The rows that
+/// apply a preset stay, and a list that held only the Custom row reads as an empty one.
+#[test]
+fn a_saved_custom_snapping_preset_is_dropped() {
+    const CUSTOM: &str = r#"view.snappingPreset {"preset":"custom"}"#;
+    const GRID: &str = r#"view.snappingPreset {"preset":"grid"}"#;
+    let saved = json!({"quick_actions": {"path": [GRID, CUSTOM, SEND_TO_BACK], "group": [CUSTOM]}});
+    let mut app = new_app();
+    app.ui = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
+    let expected: BTreeMap<String, Vec<String>> =
+        [("group".to_string(), vec![]), ("path".to_string(), vec![GRID.to_string(), SEND_TO_BACK.to_string()])].into();
+    assert_eq!(app.ui.quick_actions, expected);
+    front_rect(&mut app);
+    assert!(app.run(ADD, json!({"command": CUSTOM})).is_err());
+    assert_eq!(app.ui.quick_actions, expected, "a refused button changes nothing");
+}
+
 /// A saved list of 65 distinct commands keeps its first 64 in order.
 #[test]
 fn saved_quick_actions_keep_the_first_64_commands() {

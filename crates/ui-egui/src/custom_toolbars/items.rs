@@ -194,9 +194,12 @@ pub(crate) fn current_id(id: &str) -> String {
 /// a click drops ([`shortcut_editor::UI_ANSWERS`]), and the read-only Custom row of the snapping
 /// presets.
 pub(super) fn retired(id: &str) -> bool {
-    ["object.slice.select", "variable.highlight"].contains(&id)
-        || shortcut_editor::UI_ANSWERS.contains(&id)
-        || CommandRef::parse_key(id).is_some_and(|c| is_custom_preset(&c))
+    ["object.slice.select", "variable.highlight"].contains(&id) || shortcut_editor::UI_ANSWERS.contains(&id) || names_custom_preset(id)
+}
+
+/// Does the saved button `id` name the Custom row of the snapping presets ([`is_custom_preset`])?
+pub(crate) fn names_custom_preset(id: &str) -> bool {
+    CommandRef::parse_key(id).is_some_and(|c| is_custom_preset(&c))
 }
 
 /// Is `command` the Custom row of View › Snapping › Presets, which shows that the switches match no

@@ -1134,6 +1134,35 @@ fn a_key_on_eyedropper_options_opens_the_tools_options() {
     assert_eq!(undo_len(&app), before);
 }
 
+/// A key on a panel's setting shows the panel, and a second press leaves it showing, though the panel's own function
+/// key hides it. A press opens a group minimized to its title bar.
+#[test]
+fn a_key_on_a_panels_setting_shows_the_panel_and_never_hides_it() {
+    let mut app = app_with_shortcut("ui.layersFilter", "F");
+    app.run("window.panel.close", json!({"panel": "layers"})).unwrap();
+    assert!(!crate::panel_docking::visible(&app, "layers"));
+    for press in ["first", "second"] {
+        frame(&mut app, tap(Key::F, Modifiers::NONE));
+        assert!(crate::panel_docking::visible(&app, "layers"), "{press} press: {}", app.ui.status);
+    }
+    let minimized = |app: &VectorcraftApp| crate::panel_docking::group_minimized(crate::panel_docking::layout_of(&app.ui), "layers");
+    app.run("window.panel.collapse", json!({"panel": "layers", "collapsed": true})).unwrap();
+    assert!(minimized(&app));
+    frame(&mut app, tap(Key::F, Modifiers::NONE));
+    assert!(!minimized(&app), "{}", app.ui.status);
+}
+
+/// A key on Toolbar: Show Controls opens the All Tools drawer, and a second press leaves it open.
+#[test]
+fn a_key_on_the_tools_panel_controls_opens_the_drawer_and_never_closes_it() {
+    let mut app = app_with_shortcut("toolbar.show", "F");
+    assert!(!app.ui.tools_drawer);
+    for press in ["first", "second"] {
+        frame(&mut app, tap(Key::F, Modifiers::NONE));
+        assert!(app.ui.tools_drawer, "{press} press: {}", app.ui.status);
+    }
+}
+
 /// A key saved for such a command stays its key: Keyboard Shortcuts lists the command with it, and the key opens the
 /// command's dialog.
 #[test]

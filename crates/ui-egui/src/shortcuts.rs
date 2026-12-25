@@ -186,6 +186,15 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
                 app.status(why);
                 return;
             }
+            // A key on a panel's setting shows the panel, where `window.panel` would put a showing one away.
+            if stand_in.id == "window.panel"
+                && let Some(panel) = stand_in.params.get("panel").and_then(serde_json::Value::as_str)
+            {
+                if let Err(e) = crate::panel_docking::reveal_tool_panel(app, panel) {
+                    app.status(e);
+                }
+                return;
+            }
             asks = stand_in;
             &asks
         }

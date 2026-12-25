@@ -983,8 +983,12 @@ pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
 /// What a key press that gives no params runs for command `id`: its [`stand_in`], or, for another
 /// command of [`NEEDS_A_PARAM`], the reason the press runs nothing. `None` for any other command,
 /// and for one that a Command Palette pick runs with no params ([`crate::palette::PICK_RUNS`]),
-/// which the press runs as it is.
+/// which the press runs as it is. Toolbar: Show Controls opens the All Tools drawer and leaves an
+/// open one open, where Edit Toolbar, its stand-in on a saved toolbar button, closes it.
 pub(crate) fn key_press_target(id: &str) -> Option<Result<craft::keymap::CommandRef, String>> {
+    if id == "toolbar.show" {
+        return Some(Ok(craft::keymap::CommandRef::with_params("window.editToolbar", json!({"open": true}))));
+    }
     if let Some(command) = stand_in(id) {
         return Some(Ok(command));
     }
