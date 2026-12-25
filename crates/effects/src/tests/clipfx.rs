@@ -807,10 +807,16 @@ fn the_stroke_that_a_clipping_paths_fill_outlines_adds_nothing_to_the_region() {
             let winding = region.winding(craft_geom::Point::new(x, 100.0));
             if rule == craft_geom::FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
         };
-        // The scaled square's left edge is at 0: the 12 pt outline is around it, the inset 20 pt inside.
-        for (x, inside) in [(-9.0, false), (-3.0, true), (3.0, true), (13.0, false), (30.0, true)] {
+        // The scaled square's left edge is at 0: the 12 pt outline is around it. Scale Strokes & Effects
+        // doubles the inset as well, so the stroke's path starts at 40.
+        for (x, inside) in [(-9.0, false), (-3.0, true), (3.0, true), (13.0, false), (37.0, false), (43.0, true), (100.0, true)] {
             assert_eq!(holds(x), inside, "{what}: at {x}");
         }
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, clip_group(2, clip)).unwrap();
+        let stroke = baked_clip(&d).clip_paint().stroke.and_then(|n| n.geometric_bounds()).unwrap();
+        assert!(same_box(stroke, Rect::new(40.0, 40.0, 160.0, 160.0)), "{what}: the exported stroke {stroke:?}");
     }
 }
 
