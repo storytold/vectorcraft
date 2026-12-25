@@ -1427,7 +1427,8 @@ impl<'a> SymbolBoxes<'a> {
     /// Grid Repeats in the art that `xf` shrinks, whose tiles keep the minimum pitch. Where they could
     /// do so ([`crate::pattern::shrunk_grid_reach`]), the art is placed and measured, once for each
     /// linear part of `xf`. Without enough work left for that ([`Self::charge_shrunk_copy`]), the box
-    /// grows by the farthest they can reach.
+    /// grows by the farthest they can reach. A side past the largest finite number stops there, so the
+    /// box still holds the tiles at finite coordinates.
     ///
     /// Limitation: that estimate leaves out how an envelope in the art enlarges the tiles in it.
     pub(crate) fn with_shrunk_grids(&self, name: &str, xf: Affine, bounds: Rect) -> Rect {
@@ -1468,8 +1469,7 @@ impl<'a> SymbolBoxes<'a> {
                 let before = self.copies_left.get();
                 if pieces > MAX_SYMBOL_NODES || !self.charge_shrunk_copy(work.saturating_add(pieces)) {
                     let (across, down) = self.shrunk_estimate(name, &art, linear, past);
-                    let grown = bounds.inflate(across, down);
-                    return if grown.is_finite() { grown } else { bounds };
+                    return with_finite_sides(bounds.inflate(across, down));
                 }
                 // The guides place some objects whole by the cell of their center, hidden members
                 // included.
@@ -1481,7 +1481,7 @@ impl<'a> SymbolBoxes<'a> {
                     None => transformed(&art, linear),
                 };
                 let refused = self.copy_refused.replace(false);
-                let placed = placed.geometric(Some(self)).filter(Rect::is_finite);
+                let placed = placed.geometric(Some(self));
                 // A box that holds an estimate can be smaller with more work left, so it is not kept.
                 let exact = !self.copy_refused.get();
                 self.copy_refused.set(refused || !exact);
@@ -1492,7 +1492,7 @@ impl<'a> SymbolBoxes<'a> {
                 placed
             }
         };
-        placed.map_or(bounds, |placed| bounds.union(placed + Point::new(x, y).to_vec2()))
+        placed.map_or(bounds, |placed| with_finite_sides(bounds.union(placed + Point::new(x, y).to_vec2())))
     }
 
     /// How far across and down the drawn art `art` of the symbol named `name` can reach past its box
@@ -2416,6 +2416,12 @@ fn minimum_uniform_scale(node: &Node) -> f64 {
 fn positive_uniform_scale([a, b, c, d]: [f64; 4]) -> Option<f64> {
     // Repeat spacing uses the square root of the determinant.
     (a == d && b == 0.0 && c == 0.0 && a > 0.0 && (a * a).is_normal()).then_some(a)
+}
+
+/// `b` with each side that overflows at the largest finite number, so that it holds everything in `b`
+/// at finite coordinates.
+fn with_finite_sides(b: Rect) -> Rect {
+    Rect::new(b.x0.max(-f64::MAX), b.y0.max(-f64::MAX), b.x1.min(f64::MAX), b.y1.min(f64::MAX))
 }
 
 /// The linear part of `xf`.

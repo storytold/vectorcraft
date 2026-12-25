@@ -7090,6 +7090,40 @@ mod tests {
         assert!((hidden.width() - 5.0).abs() < 1e-9 && (hidden.height() - 10.0).abs() < 1e-9, "{hidden:?}");
     }
 
+    /// Where the box of an instance of a Grid overflows on one side, it still holds the tiles at finite
+    /// coordinates that lie past the placed box of the symbol's art.
+    #[test]
+    fn overflowing_boxes_of_shrunk_instances_hold_the_finite_tiles() {
+        let mut doc = Document::new(200.0, 200.0);
+        for (name, shape, spacing) in [("Grid", (2, 3), (1e307, 2e307)), ("Column", (4, 1), (0.0, 1e307))] {
+            let mut grid = RepeatSpec::grid(vec![sq(0.0, 0.0, 1.0)], spacing.0, spacing.1);
+            let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a Grid") };
+            (*rows, *cols) = shape;
+            let art = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(grid)));
+            doc.symbols.push(crate::Symbol { name: name.into(), art, dynamic: false });
+        }
+        let show = |symbol: &str, xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        let drawn_boxes = || doc.symbol_boxes().quick().with_drawn_envelopes();
+
+        // The flipped Grid lays its tiles out to the right again, past its placed box, which ends at 0.
+        // The estimate made without work left overflows below the Grid only.
+        let flipped = show("Grid", Affine::new([-1.0, 0.0, 0.0, 0.5, 0.0, 1.6e308]));
+        let drawn = flipped.geometric_bounds_with(&drawn_boxes()).unwrap();
+        assert!(drawn.is_finite() && drawn.x1 > 1.4e307, "{drawn:?}");
+        let spent = drawn_boxes();
+        assert!(!spent.charge_placed_copy(u64::MAX));
+        let estimate = flipped.geometric_bounds_with(&spent).unwrap();
+        assert!(estimate.is_finite() && estimate.contains_rect(drawn), "{estimate:?} {drawn:?}");
+
+        // The last tiles go past the largest finite number, here because of where the Grid is placed.
+        let far = show("Grid", Affine::new([-1.0, 0.0, 0.0, 0.5, 1.79e308, 0.0])).geometric_bounds_with(&drawn_boxes()).unwrap();
+        assert!(far.is_finite() && far.x1 > 1.79e308, "{far:?}");
+        // Here the stretch spaces the tiles about 7.07e307 apart, so the third is at about 1.41e308 and
+        // the fourth overflows.
+        let tall = show("Column", Affine::scale_non_uniform(100.0, 0.5)).geometric_bounds_with(&drawn_boxes()).unwrap();
+        assert!(tall.is_finite() && tall.y1 > 1.41e308, "{tall:?}");
+    }
+
     #[test]
     fn template_accepts_tiny_sources() {
         use crate::repeater_template::{RepeaterTemplate, TemplateArea};
