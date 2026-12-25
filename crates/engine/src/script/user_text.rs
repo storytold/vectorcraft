@@ -30,9 +30,22 @@ pub(crate) struct UserText {
     /// The document from before the run, which the run's undo step holds once it is made: ending
     /// the edit as the run ends is part of that step.
     pub(super) run_step: Option<Arc<Document>>,
+    /// Whether the person chose another tool while the script ran, which ends the edit, also when
+    /// they chose `tool` again after it ([`Self::tool_switched`]).
+    left: bool,
 }
 
 impl UserText {
+    /// Notes that the person switched from tool `from` to tool `to` while the script ran. A type tool
+    /// and the Eyedropper hand selected characters to each other, as they do without a script; any
+    /// other switch ends the edit.
+    pub(crate) fn tool_switched(&mut self, from: &str, to: &str) {
+        let holds = crate::tooling::holds_text_selection;
+        let hands_on = holds(from) && holds(to) && (from == "eyedropper") != (to == "eyedropper");
+        let selected = self.selection.get("story").is_some() || self.selection["anchor"] != self.selection["caret"];
+        self.left |= !(hands_on && selected);
+    }
+
     /// Whether `text` is in the type object the person edits.
     pub(super) fn edits(&self, text: &ToolText) -> bool {
         text.uid == self.uid && text.selection["editing"] == self.frame.0
@@ -66,7 +79,14 @@ impl Session {
             selection["story"] = story.clone();
         }
         let before = if discarded { None } else { self.tool.replace_text_reselection(None) };
-        Some(UserText { uid, frame, tool: self.tool_id(), selection, prev_tool: options["prevTool"].clone(), before, new_type, run_step: None })
+        let (tool, prev_tool) = (self.tool_id(), options["prevTool"].clone());
+        Some(UserText { uid, frame, tool, selection, prev_tool, before, new_type, run_step: None, left: false })
+    }
+
+    /// Whether the tool that held `text` is still the current one, with no other tool chosen by the
+    /// person since the run started.
+    pub(super) fn keeps_tool_of(&self, text: &UserText) -> bool {
+        self.tool_id() == text.tool && !text.left
     }
 
     /// Whether the active document is the one `text` is in and the type object, or a group it is
@@ -90,10 +110,10 @@ impl Session {
         }
     }
 
-    /// Gives the text `selection` back to the tool that held `text`. With another tool, which the
-    /// person chose while the script ran, the edit ends.
+    /// Gives the text `selection` back to the tool that held `text`. When the person chose another
+    /// tool while the script ran, the edit ends.
     pub(super) fn give_back_user_text(&mut self, text: UserText, selection: &Value) {
-        if self.tool_id() == text.tool {
+        if self.keeps_tool_of(&text) {
             let prev_tool = text.prev_tool.clone();
             self.select_user_text(text, selection);
             self.set_tool_option("prevTool", &prev_tool);

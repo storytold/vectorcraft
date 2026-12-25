@@ -445,6 +445,88 @@ fn a_run_in_the_app_gives_the_text_back_when_it_ends_or_is_stopped() {
     }
 }
 
+/// Another tool the person chooses while a script runs ends the edit, also when they choose the
+/// first tool again before the run ends, fails or is stopped.
+#[test]
+fn a_tool_chosen_again_in_a_run_does_not_have_the_text_again() {
+    let start = |s: &mut Session, source: &str| {
+        s.script_frames = true;
+        assert_eq!(run(s, source).unwrap()["running"], true);
+    };
+    let pump = |s: &mut Session| (0..10_000).find_map(|_| s.script_pump()).expect("the run ends");
+    let choose = |s: &mut Session, tools: &[&str]| {
+        for tool in tools {
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+        }
+    };
+    let away_and_back = ["selection", "type"];
+    for source in ["vc.log(app.selection.contents);", "throw new Error('no');", "while (true) {}"] {
+        let (mut s, id) = editing(7, 4);
+        start(&mut s, source);
+        if source.starts_with("while") {
+            assert!(s.script_pump().is_none());
+            choose(&mut s, &away_and_back);
+            assert!(s.script_abandon());
+        } else {
+            choose(&mut s, &away_and_back);
+            assert_eq!(pump(&mut s).is_err(), source.starts_with("throw"), "{source}");
+        }
+        assert_eq!(s.tool_id(), "type", "{source}");
+        assert_eq!(s.tool_options()["editing"], Value::Null, "{source}");
+        assert_eq!(selected(&s), [id], "{source}");
+    }
+    // Also with the whole story selected, whose selected text is then in either frame.
+    for caret_in in [0, 1] {
+        let (mut s, frames, _) = threaded("ab");
+        select_text(&mut s, "type", frames[caret_in], 0, 0);
+        s.set_tool_option("selectAll", &json!({"story": frames.map(|id| id.0), "editing": frames[caret_in].0}));
+        start(&mut s, "var st = app.activeDocument.stories[0]; st.words[0].duplicate(st.textRange, ElementPlacement.PLACEATEND);");
+        choose(&mut s, &away_and_back);
+        pump(&mut s).unwrap();
+        assert_eq!(plain(&s, frames[0]), "abab", "{caret_in}");
+        assert_eq!(s.tool_options()["editing"], Value::Null, "{caret_in}");
+    }
+    // New type is not new any more, and the objects from before it are selected.
+    for (source, stays) in [("vc.log(1);", true), ("app.activeDocument.textFrames[0].contents = '';", false)] {
+        let (mut s, id, rect) = new_type();
+        s.tool_text("new", ViewInfo::default()).unwrap();
+        start(&mut s, source);
+        choose(&mut s, &away_and_back);
+        pump(&mut s).unwrap();
+        assert_eq!(s.tool_options()["editing"], Value::Null, "{source}");
+        assert_eq!(s.active().unwrap().doc.node(id).is_some(), stays, "{source}");
+        assert_eq!(selected(&s), [rect], "{source}");
+    }
+    // Text the script selects itself is selected in the tool.
+    let (mut s, id) = editing(7, 4);
+    start(&mut s, "app.activeDocument.textFrames[0].words[0].select();");
+    choose(&mut s, &away_and_back);
+    pump(&mut s).unwrap();
+    assert_eq!(s.tool_id(), "type");
+    assert_eq!(in_tool(&s), [json!(id.0), json!(0), json!(3)]);
+}
+
+/// A type tool and the Eyedropper hand selected characters to each other while a script runs, as
+/// they do without one, so the edit goes on. An insertion point is not handed over.
+#[test]
+fn the_eyedropper_chosen_and_left_in_a_run_keeps_the_selected_characters() {
+    for (tool, by_way_of, anchor, kept) in
+        [("type", "eyedropper", 7, true), ("eyedropper", "type", 7, true), ("type", "eyedropper", 4, false), ("type", "areaType", 7, false)]
+    {
+        let (mut s, id) = editing(0, 0);
+        select_text(&mut s, tool, id, anchor, 4);
+        s.script_frames = true;
+        assert_eq!(run(&mut s, "vc.log(1);").unwrap()["running"], true);
+        for tool in [by_way_of, tool] {
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+        }
+        (0..10_000).find_map(|_| s.script_pump()).expect("the run ends").unwrap();
+        assert_eq!(s.tool_id(), tool, "{tool} {by_way_of} {anchor}");
+        let now = if kept { [json!(id.0), json!(anchor), json!(4)] } else { [const { Value::Null }; 3] };
+        assert_eq!(in_tool(&s), now, "{tool} {by_way_of} {anchor}");
+    }
+}
+
 /// The tool edits text of the active document. A document in the back has objects selected, and the
 /// person's text is not given to the tool when the script makes another document active.
 #[test]

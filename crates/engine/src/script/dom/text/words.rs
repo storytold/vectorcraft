@@ -18,7 +18,8 @@ use vectorcraft_doc::{RubySpan, TextObject};
 use vectorcraft_js::{Data, HostError};
 use vectorcraft_text::edit;
 
-use super::super::{Answer, Host, Item, STALE_ITEM, edit_item_with, with_doc};
+use super::super::{Answer, Host, Item, STALE_ITEM, with_doc};
+use super::edits::one_step;
 use super::threads::{self, StorySpan};
 use super::{How, Index, STALE_RANGE, Span, edit_text, record, refuse_protected, resolve, text_of, touched};
 use crate::NodeId;
@@ -141,37 +142,37 @@ pub(super) fn remove_all(h: &Host, r: Span) -> Answer {
     let (index, s, e, _) = resolve(h, r)?;
     if let Some(c) = cut(h, &index, s, e)? {
         edit_frame(h, r.item, c.from, c.to)?;
-        record(h, r.item, &index, c.at, c.units, &c.kept, How::Removed(&c.gaps))?;
+        record(h, r.item, &index, c.at, c.units, &c.kept, How::Cut(&c.gaps))?;
     }
     Ok(Data::Undefined)
 }
 
 /// `removeAll()` on the words of a story of two or more frames: a frame at a time from the end, as
-/// [`threads::replace`] edits them, all of them or none. Throws `Cannot edit`, with nothing changed,
-/// when a frame that holds some of the words is protected.
+/// [`threads::replace`] edits them, all of them or none, as one undo step. Throws `Cannot edit`, with
+/// nothing changed, when a frame that holds some of the words is protected.
 pub(super) fn remove_all_of_story(h: &Host, r: StorySpan) -> Answer {
     let (index, s, e, _) = threads::resolve(h, r)?;
     let Some(c) = cut(h, &index, s, e)? else { return Ok(Data::Undefined) };
     let frame = |id: NodeId| Item { doc: r.story.doc, id };
     // Whether the frame that holds bytes `x..y` of the story has some of the words before `end`.
     let holds = |x: usize, y: usize, end: usize| index.text.get(x.max(c.from)..y.min(end)).is_some_and(|text| !text.trim().is_empty());
-    for (id, x, y) in threads::story_spans(h, r.story)? {
+    for (id, x, y) in threads::frame_spans(h, r.story)? {
         if holds(x, y, c.to) {
             refuse_protected(h, frame(id), "TextFrame")?;
         }
     }
-    edit_item_with(h, r.story, |h| {
+    one_step(h, r.story, |h| {
         // The text before the frame that was edited last is still the text of `index`.
         let mut end = c.to;
         loop {
-            let spans = threads::story_spans(h, r.story)?;
+            let spans = threads::frame_spans(h, r.story)?;
             let Some(&(id, x, y)) = spans.iter().rev().find(|&&(_, x, y)| holds(x, y, end)) else { return Ok(()) };
             let from = x.max(c.from);
             edit_frame(h, frame(id), from - x, y.min(end) - x)?;
             end = from;
         }
     })?;
-    threads::record(h, r.story, &index, c.at, c.units, &c.kept, How::Removed(&c.gaps))?;
+    threads::record(h, r.story, &index, c.at, c.units, &c.kept, How::Cut(&c.gaps))?;
     Ok(Data::Undefined)
 }
 
@@ -200,12 +201,12 @@ mod tests {
         let mut l = Log { doc: Weak::new(), reverts: 0, index: Rc::new(Index::new(String::new())), stamp: 0, floor: 0, edits: VecDeque::new() };
         let words = |n: usize| Rc::new(Gaps::new((0..n).map(|i| (2 * i, 2 * i + 1))));
         l.push(0, 0, 1, How::Replaced);
-        l.push(0, MAX_EDITS, 0, How::Removed(&words(MAX_EDITS)));
+        l.push(0, MAX_EDITS, 0, How::Cut(&words(MAX_EDITS)));
         assert_eq!((l.edits.len(), l.floor), (2, 0));
-        l.push(0, 1, 0, How::Removed(&words(1)));
+        l.push(0, 1, 0, How::Cut(&words(1)));
         // The first edit and the one with most of the words are gone.
         assert_eq!((l.edits.len(), l.floor), (1, 2));
-        l.push(0, MAX_EDITS + 1, 0, How::Removed(&words(MAX_EDITS + 1)));
+        l.push(0, MAX_EDITS + 1, 0, How::Cut(&words(MAX_EDITS + 1)));
         assert_eq!((l.edits.len(), l.floor), (1, 3));
     }
 }

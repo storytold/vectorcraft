@@ -519,8 +519,7 @@ const INSIDE: &[(&str, &str)] = &[
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
          insertionPoints kind lines matrix matrix= nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection \
-         words",
+         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
     ),
     ("TextRange.", "prototype"),
     (

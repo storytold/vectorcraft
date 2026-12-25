@@ -312,7 +312,15 @@ impl Session {
             *points = restored.clone();
         }
         self.keep_tool_settings();
+        let from = self.tool.id();
         self.tool = self.make_tool(id);
+        self.tool_pressed = false;
+        // A script's own command that switches the tool is not the person's choice.
+        if !self.script_in_run
+            && let Some(text) = &mut self.script_user_text
+        {
+            text.tool_switched(from, id);
+        }
         self.clear_lent_selection_override();
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).
         self.stop_pick = None;
@@ -659,6 +667,8 @@ impl Session {
             .and_then(|_| self.tool.options().get("meshPoints").cloned());
         self.keep_tool_settings();
         self.tool = lender;
+        // The lent tool took the press, if one is held.
+        self.tool_pressed = false;
         // Back with the Selection or Group Selection tool, a symbol part the lent Direct
         // Selection picked gives way to its instance, as choosing the tool does.
         self.select_whole_instance(self.tool.id());
@@ -924,7 +934,6 @@ impl Session {
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
             paintbrush_click_dot: self.prefs.paintbrush_click_draws_dot,
-            corner_tool_last_radius: self.prefs.corner_tool_uses_last_radius,
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
@@ -999,6 +1008,7 @@ impl Session {
                     self.lender = Some(tool);
                 } else {
                     self.tool = tool;
+                    self.tool_pressed = false;
                 }
                 let _ = self.cancel_interaction();
                 self.tool_panic = Some(EngineError::Internal { cmd: format!("tool `{id}`"), msg });
@@ -1460,6 +1470,9 @@ impl Session {
             PointerKind::Up | PointerKind::Move => self.pointer_held = false,
             PointerKind::DoubleClick | PointerKind::TripleClick => {}
         }
+        if matches!(ev.kind, PointerKind::Down | PointerKind::Up | PointerKind::Move) {
+            self.tool_pressed = false;
+        }
         // A press acts on the document without a dialog's live preview, as the edit it begins will.
         if ev.kind == PointerKind::Down {
             self.press_left_dialog_preview = self.leave_dialog_preview()?;
@@ -1513,6 +1526,9 @@ impl Session {
         // Refuse an unavailable drawing target before Circle accepts its first point and values.
         if self.tool.id() == vectorcraft_tools::circle::ID && !self.tool.busy() && ev.kind == PointerKind::Down {
             self.doc()?.target_parent()?;
+        }
+        if ev.kind == PointerKind::Down {
+            self.tool_pressed = true;
         }
         let mut acts = self.with_tool_cx(view, |t, cx| t.pointer(cx, ev));
         if !keep {
@@ -2068,6 +2084,23 @@ impl Session {
     /// Dimension tool after its first point).
     pub fn pointer_held(&self) -> bool {
         self.pointer_held
+    }
+
+    /// Does the active tool, or the tool it lends for the press, hold the press the pointer holds:
+    /// did it take that press, and is the press not over ([`Self::forget_tool_press`])? Some tools
+    /// take a press before they are busy: the Dimension tool until its first point is picked, and
+    /// the Rotate tool until its drag begins. A tool chosen or started afresh during the press (by a
+    /// document switch, a script or a pick) holds none, and neither does the tool a Cmd press lent
+    /// from once it is given back during the press, though it may be busy between its own clicks.
+    pub fn tool_holds_press(&self) -> bool {
+        self.pointer_held && self.tool_pressed
+    }
+
+    /// The press the active tool took is over with the button still down: the app passes on no drag
+    /// of it. A color pick acts when the button goes down, and Escape on the canvas ends a press
+    /// ([`Self::tool_holds_press`]).
+    pub fn forget_tool_press(&mut self) {
+        self.tool_pressed = false;
     }
 
     /// Whether a tool gesture is holding a dialog's preview until its edit ends.
@@ -2843,18 +2876,23 @@ impl Session {
         }
     }
 
+    /// Whether the Corner Tool is active with its option Use Last Corner Radius on.
+    pub fn corner_tool_uses_last_radius(&self) -> bool {
+        use vectorcraft_tools::addons::corner_tool::{ID, USE_LAST_RADIUS};
+        self.tool.id() == ID && self.tool.options()[USE_LAST_RADIUS] == true
+    }
+
     /// Before the press or double-click `ev`, give the tool the release that never came of the drag
     /// it has open, when it is a selection tool, which then takes `ev` on the moved art, or when it
     /// does not see `ev` because Cmd lends another tool for it. The Corner Tool gets it too with
-    /// General › Corner Tool Uses Last Corner Radius on, so that `ev` cuts with the radius that drag
-    /// left. Any other tool takes `ev` with its drag open.
+    /// its option Use Last Corner Radius on, so that `ev` cuts with the radius that drag left. Any
+    /// other tool takes `ev` with its drag open.
     fn end_lost_drag(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         let presses = matches!(ev.kind, PointerKind::Down | PointerKind::DoubleClick | PointerKind::TripleClick);
         if !presses || self.open_press_drag().is_none() {
             return Ok(vec![]);
         }
-        let leaves_radius = self.prefs.corner_tool_uses_last_radius && self.tool.id() == vectorcraft_tools::addons::corner_tool::ID;
-        if leaves_radius || vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
+        if self.corner_tool_uses_last_radius() || vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
             return self.release_lost_press(view);
         }
         Ok(vec![])

@@ -1802,8 +1802,30 @@ fn image_doc(img: &image::RgbaImage, scale: f64) -> Document {
     d
 }
 
+/// An image tagged with an RGB profile is written in the colors it shows, which carry no profile:
+/// the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is sRGB 128. EPS and older `.ai`
+/// files alike.
+#[test]
+fn tagged_images_are_written_in_srgb() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let img = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![109; 3]).unwrap().with_icc(Some(icc));
+    let encode = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &encode).unwrap();
+    let mut d = image_doc(&image::RgbaImage::new(1, 1), 40.0);
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let eps = ps::inflate(&image_data(&page), 1 << 20).unwrap();
+    let ai = String::from_utf8(export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes).unwrap();
+    let hex = ai.split_once("XI\n%").and_then(|(_, rest)| rest.lines().next()).unwrap();
+    let ai: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    for (what, px) in [("EPS", eps), (".ai", ai)] {
+        assert_eq!(px.len(), 3, "{what}: {px:?}");
+        assert!(px[0].abs_diff(128) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(128) <= 1, "{what}: {px:?}");
+    }
+}
+
 /// The image data after the first image procedure, ASCII85-decoded.
-fn image_data(page: &str) -> Vec<u8> {
+pub(crate) fn image_data(page: &str) -> Vec<u8> {
     let at = page.find("} exec\n").unwrap() + 7;
     let end = page[at..].find("~>").unwrap() + at + 2;
     ps::ascii85_decode(&page[at..end]).unwrap()

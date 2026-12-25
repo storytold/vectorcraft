@@ -2181,6 +2181,13 @@ impl Session {
         self.script_key.is_some() || !self.script_queue.is_empty()
     }
 
+    /// How many runs started in this session, which is the number of the run that started last. A
+    /// caller that waits for the run it started compares it, since another run replaces that run's
+    /// report ([`Self::script_report`]).
+    pub fn script_run_count(&self) -> u64 {
+        self.script_runs
+    }
+
     /// The named engine of the running script.
     fn running_engine(&self) -> Option<String> {
         self.script_key.as_ref().and_then(|k| with_job(k, |j| j.engine.clone())).flatten()
@@ -3149,7 +3156,7 @@ impl Session {
         // on in other text of the document: a cut or a paste can move the insertion point to
         // another frame of the story.
         let same_tool =
-            |user: &&user_text::UserText| tool.is_none() && user.tool == self.tool_id() && text.as_ref().is_some_and(|text| text.uid == user.uid);
+            |user: &&user_text::UserText| tool.is_none() && self.keeps_tool_of(user) && text.as_ref().is_some_and(|text| text.uid == user.uid);
         let prev_tool = user_text.as_ref().filter(same_tool).map(|user| user.prev_tool.clone());
         if let Some(mut ended) = user_text.take_if(|user| !text.as_ref().is_some_and(|text| user.edits(text))) {
             if objects_chosen {
@@ -3165,7 +3172,7 @@ impl Session {
             report["toolError"] = json!(e.to_string());
         } else if let Some(text) = text {
             match user_text {
-                Some(user_text) if tool.is_none() && (text.users || user_text.tool == self.tool_id()) => {
+                Some(user_text) if tool.is_none() && (text.users || self.keeps_tool_of(&user_text)) => {
                     self.give_back_user_text(user_text, &text.selection);
                 }
                 Some(user_text) => self.select_user_text(user_text, &text.selection),
