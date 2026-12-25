@@ -4074,16 +4074,19 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
   `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
   file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
-  of a shape that comes in as a path, and the images stored without the profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
-  it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
+  of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
+  or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
+  image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
+  are converted to sRGB through it and the image is stored without a profile. A gray or CMYK JPEG 2000 file is converted
+  to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
   colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
   description names the Display P3 primaries with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
   can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
   numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
   is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
   A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
-  the SDR range. The policies leave all of these as they are, and also the images inside a vector file or a Word
-  document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
+  the SDR range. The policies leave all the images stored without a profile as they are, and also the images inside a
+  vector file or a Word document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. A linked image
   keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
   in force, also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
@@ -10217,10 +10220,12 @@ already walks Image Trace. Short agent entry points:
   does not return this ink-count warning, even with gradients on when no gradients are found.
   Within the canvas profile display dimension limit, unreadable CMYK alpha samples stop the trace.
   If other CMYK inks cannot be read, the trace uses the decoded RGB
-  and returns a warning that its colors may differ from the canvas. A library palette matches the swatches' RGB
-  whenever tracing uses decoded RGB. When tracing through a profile, it matches each swatch by the color it shows
-  as through the profile the image is shown with. The paths keep the
-  swatch's own paint. Ignore Color samples the same colors the CMYK trace uses and rejects fully transparent pixels.
+  and returns a warning that its colors may differ from the canvas. A gray or RGB image that embeds an ICC profile
+  is traced in the colors it shows on the canvas, converted from that profile; an RGB document keeps the numbers of
+  an image in its own RGB profile, and a library palette matches those with each swatch's numbers in that profile.
+  A library palette matches the swatches' RGB whenever tracing uses other decoded RGB. When tracing through a profile,
+  it matches each swatch by the color it shows as through the profile the image is shown with. The paths keep the
+  swatch's own paint. Ignore Color samples the same colors the trace uses and rejects fully transparent pixels.
   CMYK raster conversion preserves source alpha through fitting and excludes fully transparent pixels from source-ink
   matching. The canvas preserves the same alpha in display colors and ink planes, including reduced images.
   The Eyedropper continues to sample stored ink amounts; Image Trace samples straight inks when alpha is associated.
@@ -29026,9 +29031,16 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
 - Crop Image cuts what the mask shows together with the image's own pixels: the pixels that were hidden stay hidden and
   no others are hidden, also when only hidden pixels are left. The mask keeps its settings.
 - When the image's own pixels are replaced later (Update Link, Relink, or a linked file read again when the document
-  opens), the mask is made again for the new pixels. When the new pixels can't be masked (CMYK pixels, missing
-  pixels, an image too large to change, every pixel would be hidden, or the image is grayscale and colorized with a
-  process color and the mask would hide some of its pixels), the mask keeps its settings and hides nothing.
+  opens), the mask is made again for the new pixels. When either the old pixels or the
+  new ones carry an RGB profile other than sRGB and the others are in sRGB (tagged so, or without an RGB profile), the
+  mask's `colors` are converted between the two, so the mask hides the same shown color. A profile that has no
+  conversion from sRGB gives the numbers that show nearest to each color. Earlier versions read a linked JPEG 2000 or
+  HEIC image as sRGB, so a color outside sRGB was picked as the clipped one. The conversion can't bring the original
+  back, and the mask can hide another color than before once the image is read again: pick the color again then.
+  When the new pixels can't
+  be masked (CMYK pixels, missing pixels, an image too large to change, every pixel would be hidden, or the image is
+  grayscale and colorized with a process color and the mask would hide some of its pixels), the mask keeps its
+  settings and hides nothing.
 - After a recolor (Edit Colors, Recolor Artwork) the image shows its new colors, the pixels the mask hides stay hidden,
   and no others are hidden. When the recolor changes the image's pixels, each of the mask's `colors` is recolored on
   its own as well. They are used only when the

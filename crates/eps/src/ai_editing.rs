@@ -675,7 +675,7 @@ fn export_held_inner(
         && let Some(name) = doc.color_profiles.rgb.as_deref()
     {
         w.warnings.push(format!(
-            "RGB images whose pixels aren't in the assigned color profile “{name}” keep their own numbers in the editing data for other apps, which may show their colors differently"
+            "RGB images whose pixels aren't in the assigned color profile “{name}” are written in sRGB numbers in the editing data for other apps, which may show their colors differently"
         ));
     }
     if let (_, Some(warning)) = raster_colors(doc) {

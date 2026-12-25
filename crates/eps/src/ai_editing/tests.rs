@@ -112,9 +112,9 @@ fn assigned_icc_replaced_by_another_color_space_is_not_embedded() {
     assert!(warnings.iter().any(|w| w.contains(GRAY) && w.contains("color space")), "{warnings:?}");
 }
 
-/// An image's RGB samples are written as they are: in another space than the assigned profile's
-/// (sRGB without a profile of their own) they are warned about, and samples in its space, gray
-/// samples and data without a profile aren't.
+/// RGB samples in another space than the assigned profile's are written in sRGB: beside a profile
+/// that isn't sRGB they are warned about, and samples in its space, gray samples and data without a
+/// profile aren't.
 #[test]
 fn rgb_images_beside_another_rgb_profile_are_warned_about() {
     use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
@@ -127,13 +127,13 @@ fn rgb_images_beside_another_rgb_profile_are_warned_about() {
         craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap()
     };
     let gray = png_of(image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(3, 2, image::Luma([90]))));
-    let warned = |warnings: &[String]| warnings.iter().any(|w| w.contains("keep their own numbers"));
+    let warned = |warnings: &[String]| warnings.iter().any(|w| w.contains("are written in sRGB numbers"));
     for (png, profile, want) in [
         (rgb_png(), DISPLAY_P3, true),
         (rgb_png(), SRGB, false),
         (tagged(DISPLAY_P3), DISPLAY_P3, false),
         (tagged(SRGB), SRGB, false),
-        (tagged(WIDE_GAMUT_RGB), SRGB, true),
+        (tagged(WIDE_GAMUT_RGB), SRGB, false),
         (tagged(WIDE_GAMUT_RGB), DISPLAY_P3, true),
         (gray, DISPLAY_P3, false),
     ] {
@@ -149,6 +149,35 @@ fn rgb_images_beside_another_rgb_profile_are_warned_about() {
             assert!(!warned(&export_ai_editing(&doc, &opts()).unwrap().warnings), "{profile}: no profile written");
         });
     }
+}
+
+/// An image tagged with another profile is written in the colors it shows, and its tints as an ink
+/// come from the numbers it stores: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is
+/// sRGB 128. In a document in ProPhoto RGB its own numbers are written.
+#[test]
+fn tagged_images_are_written_in_the_colors_they_show() {
+    use vectorcraft_color::cms::{self, PROPHOTO_RGB};
+    use vectorcraft_color::swatch::REGISTRATION;
+
+    let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgb, vec![109, 109, 109, 255, 255, 255]).unwrap();
+    let img = img.with_icc(Some(cms::icc_bytes(PROPHOTO_RGB).unwrap().to_vec()));
+    let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap();
+    let gray_of = |working: Option<&str>, colorize: bool| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut im = image_node(&mut doc, ImageBlob::png(png.clone()), (2, 1), Affine::scale(10.0), None);
+        if colorize {
+            im.extras_mut().colorize = Some(Box::new(Paint::Solid { color: Color::BLACK, swatch: Some(REGISTRATION.into()), tint: 1.0 }));
+        }
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        let program = cms::with_active(cms::for_document(working, None), || export_ai_editing(&doc, &opts()).unwrap().program);
+        let at = program.windows(4).position(|w| w == b"XI\r\n").unwrap() + 4;
+        program[at]
+    };
+    assert!(gray_of(None, false).abs_diff(128) <= 1, "{}", gray_of(None, false));
+    assert_eq!(gray_of(Some(PROPHOTO_RGB), false), 109);
+    assert_eq!(gray_of(None, true), 255 - 109, "the tint of the stored number");
 }
 
 /// `doc` written, then read back from the private data alone.
