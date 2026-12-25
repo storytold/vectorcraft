@@ -1616,6 +1616,12 @@ pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
 }
 
+/// Count art that a hook left out for a limit of its own among the [`generation_refusals`]. Takes
+/// nothing from the budget.
+pub fn note_generation_refusal() {
+    GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+}
+
 std::thread_local! {
     static PLACEMENT_BUDGET: std::cell::Cell<Option<PlacementWork>> = const { std::cell::Cell::new(None) };
 }

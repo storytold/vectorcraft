@@ -27,8 +27,8 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
-    PerspectiveAttachment, SymbolBoxes, TextObject,
+    Appearance, AppearanceItem, BlendSpec, Document, Effect, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
+    PerspectiveAttachment, RepeatKind, RepeatSpec, SymbolBoxes, TextObject,
 };
 
 use crate::live::separate_type_paint;
@@ -2800,7 +2800,8 @@ pub(crate) fn flat_art_drawn(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// on their planes ([`draw_instance_on_plane`]), and then `n` itself when it is marked. Fitted gradients
 /// stay fitted ([`FittedGradients`]). All of them share `nodes`, the objects that one evaluation may
 /// make ([`vectorcraft_doc::live::MAX_GENERATED`]) and the placement limit running here. Flat art that
-/// one of these has no room for is empty, and so is the flat art after it.
+/// one of these has no room for is empty, and so is the flat art after it. Art left out so adds to the
+/// [`vectorcraft_doc::live::generation_refusals`].
 fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
     fn draw_members(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes, fits: &mut bool) {
         for c in n.children_mut().into_iter().flatten() {
@@ -2821,10 +2822,14 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
         vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
             let mut fits = true;
             draw_members(doc, n, nodes, &mut fits);
-            if let Some(h) = n.extras_if_any().and_then(|e| e.flat_of.take())
-                && !(fits && draw_on_plane(doc, n, *h, nodes))
-            {
-                *n = Node::group(n.id, vec![]);
+            if let Some(h) = n.extras_if_any().and_then(|e| e.flat_of.take()) {
+                fits = fits && draw_on_plane(doc, n, *h, nodes);
+                if !fits {
+                    *n = Node::group(n.id, vec![]);
+                }
+            }
+            if !fits {
+                vectorcraft_doc::live::note_generation_refusal();
             }
         });
     }
@@ -2833,7 +2838,8 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
 /// [`draw_on_plane`] for group `n`, the flat art of a symbol instance with the instance's own effects.
 /// Its geometry effects run on the flat art, as on the page, and are gone from `n`. The objects they
 /// add count toward `nodes` and the placement limit too, and the copies that the Transform effects of
-/// `n` and of the groups in it ask for are counted before any is made.
+/// `n` and of the groups in it ask for, and the characters of the type that the effects outline, are
+/// counted before any is made.
 pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography, nodes: &SymbolNodes) -> bool {
     use vectorcraft_doc::live;
 
@@ -2848,7 +2854,11 @@ pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: cr
             return false;
         }
         let growth = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
-        let Some(art) = live::charging_unreserved(|| crate::group::evaluate_container(doc, n), growth) else { return false };
+        let evaluate = || {
+            let room = live::reserve_placement_work(|| TypeCount::new(doc, combines_instances(n), true).of(n));
+            if room { crate::group::evaluate_container(doc, n) } else { None }
+        };
+        let Some(art) = live::charging_unreserved(evaluate, growth) else { return false };
         if live::generation_refusals() != refusals || !nodes.charge_count(growth(&art) as u64) {
             return false;
         }
@@ -2876,19 +2886,26 @@ fn draw_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography
         if is_live || matches!(n.kind, NodeKind::Text(_)) {
             *n = Node::group(n.id, vec![Arc::new(n.clone())]);
         }
-        if is_live || live::subtree_has_live(n) {
+        let has_live = is_live || live::subtree_has_live(n);
+        // Evaluation outlines the type in envelopes, and leaves type that it copies as type.
+        let typed = TypeCount::new(doc, has_live, false).of(n);
+        if !live::reserve_placement_work(|| typed) {
+            return None;
+        }
+        if has_live {
             *n = nodes.apart(|nodes| evaluated_with(doc, doc, n, &|m| crate::outline_object(doc, m), nodes));
             if nodes.spent() {
                 return None;
             }
         }
-        if !fits() || !reserve_type(n) {
+        if !fits() || !live::reserve_placement_work(|| characters(n).saturating_sub(typed)) {
             return None;
         }
         outline_nested_text(doc, n, false);
         transform_items(n, doc);
         // As `project_leaves` projects it, with the type in each mask reserved as well.
-        let outlined = |m: &Node| if fits() { crate::group::as_painted(|| outlined_unreserved(doc, m, &reserve_type)) } else { m.clone() };
+        let room = |typed: usize| live::reserve_placement_work(|| typed);
+        let outlined = |m: &Node| if fits() { crate::group::as_painted(|| outlined_unreserved(doc, m, Some(&room))) } else { m.clone() };
         linking_design_masks(n, Some(&h), &outlined, |art| project_art(art, &h, false, None));
         project_instances(n, &h, &|_| {});
         Some(n.count_with_masks())
@@ -2902,16 +2919,106 @@ fn characters(n: &Node) -> usize {
     let mut count = 0_usize;
     n.walk(&mut |c| {
         if let NodeKind::Text(t) = &c.kind {
-            count = t.runs.iter().fold(count, |count, r| count.saturating_add(r.text.chars().count()));
+            count = count.saturating_add(characters_in(t));
         }
     });
     count
 }
 
-/// Does the placement limit running here have room for the characters of the type under `n`? They are
-/// reserved in it, before the type is outlined.
-fn reserve_type(n: &Node) -> bool {
-    vectorcraft_doc::live::reserve_placement_work(|| characters(n))
+fn characters_in(t: &TextObject) -> usize {
+    t.runs.iter().fold(0, |count: usize, r| count.saturating_add(r.text.chars().count()))
+}
+
+/// Does each instance of `r` draw one of its source objects and not all of them?
+fn places_one_source(r: &RepeatSpec) -> bool {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_sources::SourceSelection;
+
+    let RepeatKind::Repeater(grid) = &r.kind else { return false };
+    grid.geometry == RepeaterGeometry::Template || grid.source_selection != SourceSelection::Together
+}
+
+/// Is there a compound shape or a Pathfinder effect under `n`, which takes the symbol instances among
+/// its members as their art? Outlining other art leaves them instances.
+fn combines_instances(n: &Node) -> bool {
+    let mut any = false;
+    n.walk(&mut |c| any |= crate::group::has_pathfinder(c));
+    any
+}
+
+/// Counts the characters that outlining art outlines, before the live objects in it are made: the type
+/// in a Repeat once for each instance, the longest of its sources when an instance draws one of them,
+/// and the type in a blend once more for each step, whose two keys give it the longer of theirs.
+struct TypeCount<'a> {
+    doc: Option<&'a Document>,
+    /// Is the type in the art of symbol instances outlined too?
+    symbols: bool,
+    /// Is the type in linked opacity masks outlined too?
+    masks: bool,
+    /// The symbols whose art is being counted, outermost first. One inside itself adds nothing, nor does
+    /// one inside [`vectorcraft_doc::depth::MAX_DEPTH`] others, as [`art_of`] draws neither.
+    shown: Vec<&'a str>,
+    /// The characters in each symbol counted so far, by how many others it was in.
+    seen: HashMap<(&'a str, usize), usize>,
+}
+
+impl<'a> TypeCount<'a> {
+    fn new(doc: Option<&'a Document>, symbols: bool, masks: bool) -> Self {
+        Self { doc, symbols, masks, shown: Vec::new(), seen: HashMap::new() }
+    }
+
+    fn of(&mut self, n: &'a Node) -> usize {
+        let mask = n.extras().mask.as_deref().filter(|m| self.masks && m.linked);
+        let mask = mask.map_or(0, |m| self.of(&m.art));
+        let own = match &n.kind {
+            NodeKind::Text(t) => characters_in(t),
+            NodeKind::SymbolInstance { symbol, .. } if self.symbols => self.of_symbol(symbol),
+            NodeKind::Repeat(r) => {
+                let each = if places_one_source(r) {
+                    r.repeated().iter().map(|source| self.of(source)).max().unwrap_or(0)
+                } else {
+                    self.of_all(r.repeated())
+                };
+                if each == 0 { 0 } else { each.saturating_mul(r.instances(self.doc)) }
+            }
+            NodeKind::Blend { children, spec } => self.of_blend(children, spec),
+            _ => n.children().map_or(0, |children| self.of_all(children)),
+        };
+        mask.saturating_add(own)
+    }
+
+    fn of_all(&mut self, nodes: &'a [Arc<Node>]) -> usize {
+        nodes.iter().fold(0, |count: usize, n| count.saturating_add(self.of(n)))
+    }
+
+    fn of_symbol(&mut self, symbol: &'a str) -> usize {
+        let depth = self.shown.len();
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || self.shown.contains(&symbol) {
+            return 0;
+        }
+        if let Some(count) = self.seen.get(&(symbol, depth)) {
+            return *count;
+        }
+        let Some(sym) = self.doc.and_then(|d| d.symbols.iter().find(|s| s.name == symbol)) else { return 0 };
+        self.shown.push(symbol);
+        let count = self.of(&sym.art);
+        self.shown.pop();
+        self.seen.insert((symbol, depth), count);
+        count
+    }
+
+    fn of_blend(&mut self, keys: &'a [Arc<Node>], spec: &BlendSpec) -> usize {
+        let counts: Vec<usize> = keys.iter().map(|key| self.of(key)).collect();
+        let all = counts.iter().fold(0, |all: usize, count| all.saturating_add(*count));
+        if all == 0 {
+            return 0;
+        }
+        let steps = vectorcraft_doc::blend::blend_steps(keys, spec);
+        steps.iter().zip(counts.windows(2)).fold(all, |all, (steps, pair)| {
+            let each = pair.iter().copied().max().unwrap_or(0);
+            all.saturating_add(steps.saturating_mul(each))
+        })
+    }
 }
 
 thread_local! {
@@ -4646,20 +4753,22 @@ pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Opt
     crate::group::as_painted(|| outlined_painted_art(doc, art, reserve))
 }
 
-/// [`outlined_mask_art`] without `reserve`, for painted art. `room` is asked about the art before the
-/// type under it is outlined, once the live objects in it are evaluated, and the type stays type when it
-/// says no.
-fn outlined_unreserved(doc: Option<&Document>, art: &Node, room: &dyn Fn(&Node) -> bool) -> Node {
+/// [`outlined_mask_art`] without `reserve`, for painted art. `room` is asked about the characters of the
+/// type in the art before it is outlined and before the live objects in it are evaluated
+/// ([`TypeCount`]), and the art stays as it is when it says no.
+fn outlined_unreserved(doc: Option<&Document>, art: &Node, room: Option<&dyn Fn(usize) -> bool>) -> Node {
+    let typed = room.map_or(0, |_| TypeCount::new(doc, combines_instances(art), false).of(art));
+    let fits = |typed: usize| room.is_none_or(|room| room(typed));
+    if !fits(typed) {
+        return art.clone();
+    }
     let outlined = |mut out: Node| {
-        if room(&out) {
+        if fits(room.map_or(0, |_| characters(&out).saturating_sub(typed))) {
             outline_nested_text(doc, &mut out, false);
         }
         out
     };
     if matches!(art.kind, NodeKind::Text(_)) {
-        if !room(art) {
-            return art.clone();
-        }
         let mut out = as_art(doc, art, None).unwrap_or_else(|| art.clone());
         outline_nested_text(doc, &mut out, false);
         return out;
@@ -4674,7 +4783,7 @@ fn outlined_unreserved(doc: Option<&Document>, art: &Node, room: &dyn Fn(&Node) 
 }
 
 fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
-    let Some(charge) = reserve else { return outlined_unreserved(doc, art, &|_| true) };
+    let Some(charge) = reserve else { return outlined_unreserved(doc, art, None) };
     let nodes = SymbolNodes::default();
     let live_member = |m: &Node, reserve| live_member_art(doc, doc, m, &outline_text, (&nodes, &[], reserve), None);
     let whole = |reserve| match art.kind {

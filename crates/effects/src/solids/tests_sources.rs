@@ -886,14 +886,99 @@ fn type_in_a_mask_on_a_plane_is_counted_before_it_is_outlined() {
         assert!(fits && used >= 1000 && size > 2 && !typed, "{what}: {fits} {used} {size} {typed}");
         assert_eq!(drawn(&member, 100), (false, 0, 1, false), "{what}: refused before the type is outlined");
     }
-    // The type of all 20 copies of a Repeat, which are made by then.
+    // The type of all 20 copies of a Repeat, before any copy is made.
     let mut spec = RepeatSpec::grid(vec![Arc::new(text())], 1.0, 1.0);
     let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
     (*rows, *cols) = (4, 5);
-    let (fits, used, size, _) = drawn(&masked(square(51), repeat(spec), true), 10_000);
-    assert!(!fits && (20..1000).contains(&used) && size == 1, "a Repeat: {fits} {used} {size}");
+    let repeated = masked(square(51), repeat(spec), true);
+    assert_eq!(drawn(&repeated, 10_000), (false, 0, 1, false), "a Repeat");
+    let (fits, used, _, typed) = drawn(&repeated, 100_000);
+    assert!(fits && used >= 20 * 1000 && !typed, "a Repeat: {fits} {used} {typed}");
     let unlinked = masked(square(51), text(), false);
     assert_eq!(drawn(&unlinked, 100), (true, 0, 3, true), "an unlinked mask");
+}
+
+/// The type that the geometry effects of an instance on a plane outline, and the type that an envelope,
+/// a Repeat or a blend in its symbol outlines or copies, is counted before it is outlined: without room
+/// for it, it takes nothing from the limit.
+#[test]
+fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
+    let text = |id: u64, y: f64| {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, y), &"x".repeat(100), Default::default());
+        Node::new(NodeId(id), NodeKind::Text(Box::new(t)))
+    };
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Words".into(), art: Arc::new(Node::group(NodeId(29), vec![Arc::new(text(60, 10.0))])) });
+    // What the limit of `left` gives, what it is charged and whether type is left.
+    let drawn = |member: &Node, offset: bool, mut left: usize| {
+        let mut n = Node::group(NodeId(50), vec![Arc::new(member.clone())]);
+        if offset {
+            n = with(n, "path.offsetPath", json!({"offset": 1}));
+        }
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let group = Node::group(NodeId(49), vec![Arc::new(n)]);
+        let (room, mut art) = (left, None);
+        let fits = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            art = crate::reshape::flat_art_drawn(Some(&d), &group);
+            ((), 0)
+        });
+        let (art, mut typed) = (art.unwrap(), false);
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| typed |= matches!(n.kind, NodeKind::Text(_)));
+        (fits.is_some(), room - left, art.children().unwrap()[0].count_with_masks(), typed)
+    };
+    let envelope = |member: Node| {
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(member)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        Node::new(NodeId(70), kind)
+    };
+    let mut grid = RepeatSpec::grid(vec![Arc::new(text(61, 10.0))], 1.0, 1.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+    (*rows, *cols) = (2, 5);
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+    let blended = NodeKind::Blend { children: vec![Arc::new(text(63, 10.0)), Arc::new(text(64, 60.0))], spec: Box::new(spec) };
+    let masked = {
+        let mut n = rect(65, 0.0, 0.0, 10.0, 10.0, 0.0);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(text(66, 10.0), true)));
+        n
+    };
+    let cases = [
+        ("an effect", text(62, 10.0), true, 100),
+        ("an effect on a mask", masked, true, 100),
+        ("an effect on a Repeat", repeat(grid.clone()), true, 1000),
+        ("an envelope", envelope(text(62, 10.0)), false, 100),
+        ("an envelope around an instance", envelope(instance(67, "Words", Affine::IDENTITY)), false, 100),
+        ("a Repeat", repeat(grid), false, 1000),
+        ("a blend", Node::new(NodeId(68), blended), false, 500),
+    ];
+    for (what, member, offset, characters) in cases {
+        let (fits, used, size, typed) = drawn(&member, offset, 100_000);
+        assert!(fits && used >= characters && size > 1 && !typed, "{what}: {fits} {used} {size} {typed}");
+        assert_eq!(drawn(&member, offset, characters - 1), (false, 0, 1, false), "{what}: refused before the type is outlined");
+    }
+}
+
+/// Art on a plane that is left out for its number of copies is told to the evaluation around it.
+#[test]
+fn flat_art_left_out_for_its_copies_is_a_generation_refusal() {
+    use vectorcraft_doc::live::generation_refusals;
+    let refused = |copies: u32| {
+        let params = json!({"moveH": 1, "copies": copies});
+        let squares = [rect(31, 0.0, 0.0, 10.0, 10.0, 0.0), rect(32, 20.0, 0.0, 30.0, 10.0, 0.0)];
+        let mut n = Node::group(NodeId(50), squares.into_iter().map(Arc::new).collect());
+        n = with(with(n, "distort.transform", params.clone()), "distort.transform", params);
+        n.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let before = generation_refusals();
+        let art = crate::reshape::flat_art_drawn(None, &Node::group(NodeId(49), vec![Arc::new(n)])).unwrap();
+        (generation_refusals() > before, art.children().unwrap()[0].count_with_masks() == 1)
+    };
+    assert_eq!(refused(3), (false, false));
+    assert_eq!(refused(1000), (true, true));
 }
 
 /// An envelope around a Repeat of more copies, or a blend of more steps, than a 3D effect takes is
