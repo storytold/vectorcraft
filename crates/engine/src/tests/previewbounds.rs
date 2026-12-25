@@ -641,6 +641,23 @@ fn reflected_group_copies_carry_their_own_shadows() {
 }
 
 #[test]
+fn reflected_group_copies_carry_their_fills_shadows() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 0.0);
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+    run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "color": "#000000"}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(30.0, 0.0, 0.0), "ids": [g.0], "item": 0}));
+    let copies = json!({"moveH": 200, "reflectX": true, "copies": 1});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [g.0], "item": null}));
+    preview(&mut s, true);
+    // The reflected copy's shadow falls to its left, inside the box.
+    let art = geometric(&s, id).union(geometric(&s, id) + craft_geom::Vec2::new(200.0, 0.0));
+    let v = s.transform_bounds(&[g]).unwrap();
+    assert!(near(v, art, 1e-6), "{v:?}");
+}
+
+#[test]
 fn a_group_fill_shadow_follows_the_group_transform_and_its_own_offset_path() {
     let mut s = session();
     rect(&mut s, 100.0, 100.0, 0.0);
@@ -2157,6 +2174,61 @@ fn transform_review_requires_exact_symbol_sizing_but_allows_a_move() {
     run(&mut s, "object.setBounds", json!({"x": target}));
     let moved = s.transform_box(&[id]).unwrap();
     assert!((moved.center().x - target).abs() < 1e-6, "{moved:?}");
+}
+
+/// Replace with Top Object, Match Objects and Swap Objects refuse to size an object by an estimated
+/// box, under their own name and before anything changes. A copy that keeps its size and a match of the rotation alone still work.
+#[test]
+fn arrange_commands_do_not_size_objects_by_an_estimated_box() {
+    let (d, estimated) = expensive_symbol_group();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    preview(&mut s, false);
+    let top = rect(&mut s, 250.0, 50.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [estimated.0, top.0]}));
+    let was = (s.transform_box(&[estimated]).unwrap(), s.transform_box(&[top]).unwrap());
+    let steps = s.active().unwrap().history.undo.len();
+    for (cmd, params) in [
+        ("addon.arrange.replace", json!({"fit": "bounds"})),
+        ("addon.arrange.replace", json!({"fit": "proportional", "keep": true})),
+        ("addon.arrange.match", json!({"size": "both", "source": "bottom"})),
+        ("addon.arrange.match", json!({"size": "width", "source": "bottom", "rotate": true})),
+        ("addon.arrange.match", json!({"size": "both", "source": "top"})),
+        ("addon.arrange.swap", json!({"size": true})),
+    ] {
+        let err = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(err.contains(cmd) && err.contains("exact bounds exceed the work limit"), "{cmd} {params}: {err}");
+        assert_eq!((s.transform_box(&[estimated]).unwrap(), s.transform_box(&[top]).unwrap()), was, "{cmd} {params}");
+        assert_eq!(s.active().unwrap().history.undo.len(), steps, "{cmd} {params}");
+    }
+
+    run(&mut s, "addon.arrange.match", json!({"rotate": true, "source": "bottom"}));
+    assert!((s.doc().unwrap().doc.bbox_angle(&[top]) - 15.0).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+
+    let ids = run(&mut s, "addon.arrange.replace", json!({"fit": "keep"}))["ids"].clone();
+    let copy = NodeId(ids[0].as_u64().unwrap());
+    let copied = s.transform_box(&[copy]).unwrap();
+    assert!((copied.rect.width() - 50.0).abs() < 1e-6 && (copied.rect.height() - 50.0).abs() < 1e-6, "{copied:?}");
+    assert!((copied.center() - was.0.center()).hypot() < 1e-6, "{copied:?} at {:?}", was.0);
+    assert!(s.doc().unwrap().doc.node(estimated).is_none(), "the copy replaces the object");
+}
+
+/// Match Objects checks the size it gives with the measurement that gave it. The stroke of the small
+/// square stays inside the wide one's sides, so the Repeat is no wider for it.
+#[test]
+fn match_objects_gives_a_repeat_the_size_that_its_strokes_reach() {
+    let mut s = session();
+    let small = rect(&mut s, 90.0, 20.0, 10.0);
+    let wide = rect(&mut s, 50.0, 100.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [small.0, wide.0]}));
+    let repeat = NodeId(run(&mut s, "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 5}))["id"].as_u64().unwrap());
+    let source = rect(&mut s, 400.0, 300.0, 0.0);
+    preview(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [repeat.0, source.0]}));
+    run(&mut s, "addon.arrange.match", json!({"size": "both", "source": "top", "scaleStrokes": false}));
+    let matched = s.transform_box(&[repeat]).unwrap().rect;
+    assert!((matched.width() - 300.0).abs() < 1e-6 && (matched.height() - 50.0).abs() < 1e-6, "{matched:?}");
 }
 
 #[test]

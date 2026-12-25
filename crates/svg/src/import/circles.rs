@@ -483,7 +483,7 @@ struct Reader<'a, 'i, 'm> {
     held: &'m Held<'a, 'i>,
     /// The style sheets' rules that give any of [`PROPS`].
     rules: Vec<&'m simplecss::Rule<'a>>,
-    /// The last element of each id.
+    /// The last element usvg makes with each id: a span may be one in the copy of a text.
     ids: HashMap<&'a str, XNode<'a, 'i>>,
     /// The ids more than one element has.
     repeated: HashSet<&'a str>,
@@ -581,7 +581,7 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     let measure = Measure::new(xml);
     // Without a resource, usvg makes each element once, but may copy its long values, make many
     // curves or pieces of it, or make a clip path or filter for it.
-    let has_filter = |n: XNode| attribute(n, "filter").is_some() || attribute(n, "style").is_some_and(|style| style.contains("filter"));
+    let has_filter = |n: XNode| attribute(n, "filter").is_some() || n.attribute("style").is_some_and(|style| style.contains("filter"));
     // Dashes or fonts that count for more than one element, in what gives them to those inside too.
     let has_long = |n: XNode| {
         n.attributes().any(|a| (a.name() == "style" || copied_kind(a.name()).is_some()) && is_long(a.value().len() as u64)) || values::is_long(n)
@@ -604,10 +604,10 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     }
     let held = Held::new(&measure, xml.root_element());
     let base = curves::base(&measure, &held);
-    let (mut ids, mut repeated) = (HashMap::new(), HashSet::new());
+    let (mut ids, mut repeated) = (HashSet::new(), HashSet::new());
     for n in &elements {
         if let Some(id) = id_of(*n)
-            && ids.insert(id, *n).is_some()
+            && !ids.insert(id)
         {
             repeated.insert(id);
         }
@@ -634,7 +634,7 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
         rules: measure.rules().iter().filter(gives).collect(),
         measure: &measure,
         held: &held,
-        ids,
+        ids: held.named(),
         repeated,
         own: HashMap::new(),
         givers: vec![],
@@ -725,14 +725,31 @@ fn longest(elements: &[XNode], rules: &[simplecss::Rule]) -> (Longest, HashMap<r
     for n in elements.iter().filter(|n| svg_name(**n) == Some("use")) {
         let _ = n.ancestors().find(|a| !around_use.insert(a.id()));
     }
+    // A `font` may hold it as the name of the fonts.
+    let inherits = |property: &str, value: &str| value.trim() == "inherit" || (property == "font" && value.contains("inherit"));
+    // The kinds an element may take from around it, whatever it gives itself: a rule gives `inherit`.
+    let mut inherited = [false; 3];
+    for d in rules.iter().flat_map(|rule| &rule.declarations).filter(|d| inherits(d.name, d.value)) {
+        if let Some(kind) = copied_kind(d.name).and_then(|kind| inherited.get_mut(kind)) {
+            *kind = true;
+        }
+    }
     for n in elements {
-        let mut own = Longest::default();
-        for a in n.attributes() {
-            if a.name() == "style" {
-                simplecss::DeclarationTokenizer::from(a.value()).for_each(|d| add(&mut own, d.name, d.value));
-            } else {
-                add(&mut own, a.name(), a.value());
+        let (mut own, mut gives, mut takes) = (Longest::default(), [false; 3], inherited);
+        let mut give = |property: &str, value: &str| {
+            add(&mut own, property, value);
+            let kind = copied_kind(property);
+            if inherits(property, value) {
+                kind.and_then(|kind| takes.get_mut(kind)).into_iter().for_each(|takes| *takes = true);
+            } else if property != "font" {
+                // usvg leaves out a `font` it can't read.
+                kind.and_then(|kind| gives.get_mut(kind)).into_iter().for_each(|gives| *gives = true);
             }
+        };
+        n.attributes().filter(|a| read_ns(a.namespace()) && a.name() != "style").for_each(|a| give(a.name(), a.value()));
+        // usvg reads the first `style` of any namespace.
+        if let Some(style) = n.attribute("style") {
+            simplecss::DeclarationTokenizer::from(style).for_each(|d| give(d.name, d.value));
         }
         for (_, most) in long_rules.iter().filter(|(rule, _)| rule_matches(rule, *n)) {
             own = longer(own, *most);
@@ -740,7 +757,13 @@ fn longest(elements: &[XNode], rules: &[simplecss::Rule]) -> (Longest, HashMap<r
         if around_use.contains(&n.id()) {
             any = longer(any, own);
         }
-        let around = n.parent().and_then(|p| at.get(&p.id())).copied().unwrap_or_default();
+        let mut around: Longest = n.parent().and_then(|p| at.get(&p.id())).copied().unwrap_or_default();
+        // Its own value, or that of a rule for it, is used instead of the one around it.
+        for ((most, gives), takes) in around.iter_mut().zip(gives).zip(takes) {
+            if gives && !takes {
+                *most = 0;
+            }
+        }
         let most = longer(around, own);
         if most != Longest::default() {
             at.insert(n.id(), most);
@@ -1083,14 +1106,6 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             _ => 0,
         };
         reads.own.saturating_add(reads.taken.saturating_mul(takers))
-    }
-
-    /// The bytes of the `filter` that `n` may have as its own: with `inherit`, usvg copies the value
-    /// around it.
-    fn filter_bytes(&mut self, n: XNode<'a, 'i>) -> u64 {
-        let taken = self.taken_there(n, FILTER);
-        let givers = [(n, false)].into_iter().chain(self.sources(taken));
-        givers.filter_map(|(e, _)| self.own(e)[FILTER].value).map(|v| v.len() as u64).sum()
     }
 
     /// What gives the elements in `source` the property at index `prop` for `inherit`, by index into
@@ -1548,7 +1563,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// The bytes of the long dashes and fonts usvg copies into `n`, `shown` as in
     /// [`Reader::longest_of`]: the dashes into a shape, and both into each piece of a text. Short ones
-    /// are part of the text, but where it has more pieces than one, each counts as an element.
+    /// are part of the text, but where it has more pieces than one, each counts as an element. The
+    /// lines of a text have the dashes of the element that gives them.
     fn shared(&mut self, n: XNode<'a, 'i>, shown: bool) -> u64 {
         let Some(name) = svg_name(n) else { return 0 };
         let longest = self.longest_of(n, shown);
@@ -1559,10 +1575,12 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             return 0;
         }
         let all = longest.into_iter().fold(0, u64::saturating_add);
-        match self.pieces(n) {
+        let own = match self.pieces(n) {
             pieces @ (0 | 1) => all.saturating_mul(pieces),
             pieces => all.max(ELEMENT_BYTES / VALUE_BYTES).saturating_mul(pieces),
-        }
+        };
+        let lines = if longest[0] > 0 { longest[0].saturating_mul(self.drawn_lines(n)) } else { 0 };
+        own.saturating_add(lines)
     }
 
     /// At most how many pieces usvg makes of the text directly in `n`, a text or a span: one of each run
@@ -1604,13 +1622,18 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     }
 
     /// How many times usvg looks for each paint of text or span `n`, or copies it: for each of its pieces,
-    /// and for each kind of line that it gives those inside it. A text gives the lines asked for around it
-    /// or in a copy too, which aren't followed: any in the SVG count.
+    /// and for each line of [`Reader::drawn_lines`].
     fn painted(&mut self, n: XNode<'a, 'i>) -> u64 {
+        self.pieces(n).saturating_add(self.drawn_lines(n))
+    }
+
+    /// How many lines text or span `n` gives the pieces inside it: one of each kind for each. A text
+    /// gives the lines asked for around it or in a copy too, which aren't followed: any in the SVG
+    /// count.
+    fn drawn_lines(&mut self, n: XNode<'a, 'i>) -> u64 {
         let own = self.own(n)[DECORATION];
         let kinds = if self.lined && (own.inherits || svg_name(n) == Some("text")) { 3 } else { own.value.map_or(0, lines) };
-        let lined = if kinds > 0 { self.all_pieces(n).saturating_mul(kinds) } else { 0 };
-        self.pieces(n).saturating_add(lined)
+        if kinds > 0 { self.all_pieces(n).saturating_mul(kinds) } else { 0 }
     }
 
     /// [`vertices`] of shape `n`, found once; 0 in an SVG without markers.
@@ -1673,10 +1696,11 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
     }
 
-    /// Links filter `node` to the elements its `feImage`s show.
+    /// Links filter `node` to the elements its `feImage`s show. usvg makes nothing of a span one names.
     fn link_images(&mut self, at: usize, node: XNode<'a, 'i>) {
+        let is_span = |n: &XNode| svg_name(*n) != Some("text") && is_in_text(*n);
         for image in node.children().filter(|c| svg_name(*c) == Some("feImage")) {
-            if let Some(target) = self.shown_by(image) {
+            if let Some(target) = self.shown_by(image).filter(|n| !is_span(n)) {
                 let to = self.part(target, true);
                 self.add_link(Link { from: at, to, own: None, kind: Kind::Other }, Times::used(1, 1));
             }
@@ -3005,10 +3029,10 @@ mod tests {
         assert_eq!(given(&rect, ""), with_shapes(1 + 2, 2));
         assert_eq!(given("", &rect), twice(1 + 1));
         assert_eq!(given("<use href='#g'/>", &rect), twice(1 + 2));
-        // The longest of those around a shape counts, whichever gives it.
+        // Of those around a shape the nearest counts, also when it isn't the longest.
         let longer = |inside: &str| format!("<g stroke-dasharray='{}'>{inside}</g>", "1 ".repeat(1536));
         assert_eq!(given(&longer(&rect), ""), with_shapes(1 + 3, 3));
-        assert_eq!(counted(&longer(&format!("<g stroke-dasharray='{dashes}'>{rect}</g>"))), with_shapes(1 + 3, 3));
+        assert_eq!(counted(&longer(&format!("<g stroke-dasharray='{dashes}'>{rect}</g>"))), with_shapes(1 + 2, 2));
         // The shapes with the mask aren't what the rule is for.
         assert_eq!(counted(&format!("<style>.a{{stroke-dasharray:{dashes}1}}</style>{rect}")), twice(1 + 3));
         // Fonts count for text, and a value usvg copies into nothing doesn't.
@@ -3057,6 +3081,46 @@ mod tests {
         // Text along a path copies the path, and not its dashes.
         let along = format!("<defs><path id='p' d='M0 0h1' stroke-dasharray='{dashes}'/></defs><text><textPath href='#p'>a</textPath></text>");
         assert_eq!(counted(&along), (0, 0), "text along a path");
+    }
+
+    /// A shape or text with dashes or fonts of its own takes none from around it, unless a rule or its
+    /// own value is `inherit`.
+    #[test]
+    fn a_short_value_of_its_own_replaces_the_long_one_around_an_element() {
+        let long = "1 ".repeat(1024);
+        let rects = |sheet: &str, given: &str| {
+            let rects = format!("<rect {given}/>").repeat(5);
+            counted(&format!("<style>.a{{stroke-dasharray:{long}1}}{sheet}</style><g stroke-dasharray='{long}'>{rects}</g>"))
+        };
+        assert_eq!(rects("", "stroke-dasharray='1'"), (0, 0), "an attribute");
+        assert_eq!(rects("", "style='stroke-dasharray:none'"), (0, 0), "a style");
+        assert_eq!(rects("", "stroke-dasharray='inherit'"), (5 * 2, 0), "inherit");
+        assert_eq!(rects("", "stroke-dasharray='1' style='stroke-dasharray:inherit'"), (5 * 2, 0), "inherit in a style");
+        assert_eq!(rects("rect{stroke-dasharray:inherit}", "stroke-dasharray='1'"), (5 * 2, 0), "inherit in a rule");
+        assert_eq!(rects("", "stroke-dasharray='1' class='a'"), (5 * 2, 0), "a long rule");
+        let texts = |given: &str| counted(&format!("<g font-family='{}'><text {given}>ab</text></g>", "a".repeat(2048)));
+        assert_eq!(texts("font-family='b'"), (0, 0));
+        assert_eq!(texts("style='font:none'"), (2, 0), "a font usvg can't read");
+        assert_eq!(texts("font-family='b' style='font:12px inherit'"), (2, 0), "inherit in a font");
+        // usvg reads the first `style`, of whatever namespace.
+        let foreign = |given: &str| rects("", &format!("xmlns:x='urn:x' {given}"));
+        assert_eq!(foreign("x:style='' style='stroke-dasharray:1'"), (5 * 2, 0), "a second style");
+        assert_eq!(foreign("x:style='stroke-dasharray:1'"), (0, 0), "a style of another namespace");
+        assert_eq!(foreign("x:stroke-dasharray='1'"), (5 * 2, 0), "dashes of another namespace");
+    }
+
+    /// The lines of a text have the dashes of the element that gives them, whatever the spans inside it
+    /// give themselves. The first assertion gives (2, 0) when the lines don't count.
+    #[test]
+    fn long_dashes_count_for_the_lines_of_a_text() {
+        let long = "1 ".repeat(1024);
+        let spans = "<tspan stroke-dasharray='1'>a</tspan>".repeat(5);
+        let line = |dashes: &str| format!("<tspan text-decoration='underline' stroke-dasharray='{dashes}'>{spans}</tspan>");
+        // A text or span without text of its own counts as a piece too. The span around the five gives
+        // the one kind of line it asks for, and the text all three.
+        assert_eq!(counted(&format!("<text>{}</text>", line(&long))), ((1 + (5 + 1)) * 2, 0), "a span");
+        assert_eq!(counted(&format!("<text stroke-dasharray='{long}'>{}</text>", line("1"))), ((1 + 3 * (5 + 2)) * 2, 0), "a text");
+        assert_eq!(counted(&format!("<text stroke-dasharray='{long}'>{spans}</text>")), (2, 0), "no lines");
     }
 
     /// The first assertion fails when the pieces of a text with short values don't count, the last two
@@ -3398,6 +3462,18 @@ mod tests {
         }
     }
 
+    /// usvg reads a `style` of any namespace. The last assertion gives 0 when only one of the SVG's own
+    /// counts.
+    #[test]
+    fn filters_in_a_style_of_another_namespace_count() {
+        let compared = |name: &str| {
+            let rects = format!("<rect width='2' height='2' xmlns:x='urn:x' {name}='filter:blur(1)'/>").repeat(200);
+            measured(&rects).unwrap().listed.compared()
+        };
+        assert_ne!(compared("style"), 0);
+        assert_eq!(compared("x:style"), compared("style"));
+    }
+
     /// `inherit` on what a `<use>` shows takes the value of the `<use>`, and nothing from the elements
     /// around it in the SVG, read or not.
     #[test]
@@ -3469,6 +3545,151 @@ mod tests {
         let drawn = "<use href='#s' fill='url(#b)'/>".repeat(4000);
         // About 12,000 elements, gone through twice for the fill and once for the stroke.
         assert!(searched(&format!("{symbol}{pattern}{drawn}")) < 4 * 12_000 / 16);
+    }
+
+    /// The copies of one element in patterns take no value from the copies drawn, so no link leads
+    /// back. The assertion fails when all copies count as taking the values of all `<use>`s: then the
+    /// search starts again for each pattern.
+    #[test]
+    fn copies_in_patterns_take_no_value_from_those_drawn() {
+        let symbol = "<symbol id='s'><rect width='2' height='2' fill='inherit'/></symbol>";
+        let both = |i: usize| {
+            let pattern = format!("<pattern id='b{i}' width='9' height='9'><use href='#s' fill='red'/></pattern>");
+            format!("{pattern}<use href='#s' fill='url(#b{i})'/>")
+        };
+        let all: String = (0..1000).map(both).collect();
+        // About 7,000 elements: gone through a few times, not a thousand.
+        assert!(searched(&format!("{symbol}{all}")) < 10 * 7_000 / 16);
+    }
+
+    /// A link leads back too when what it names holds a resource that is itself inside the element
+    /// with the value. Each circle here makes usvg go through the 1,600 rectangles again. The first
+    /// two fail when only the element that gives the value counts, the last when only the resources
+    /// inside it do.
+    #[test]
+    fn values_from_around_a_resource_lead_back_to_it() {
+        let rects = "<rect width='2' height='2'/>".repeat(1600);
+        let pattern = |id: &str, inside: &str| format!("<pattern id='{id}' width='4' height='4'>{inside}</pattern>");
+        let inherits = "<rect width='2' height='2' fill='inherit'/>";
+        let more = |circle: &str, other: &str| searched(&format!("{rects}{circle}")) - searched(&format!("{rects}{other}"));
+        let around = |id: &str| format!("<g fill='url(#a)'>{}</g>", pattern(id, inherits));
+        assert!(more(&around("a"), &around("b")) >= 1600 / 16, "in the pattern itself");
+        let through = |link: &str| format!("{}{}", around("b"), pattern("a", &format!("<rect width='2' height='2' fill='{link}'/>")));
+        assert!(more(&through("url(#b)"), &through("red")) >= 2 * 1600 / 16, "through another pattern");
+        let given = |link: &str| pattern("a", &format!("<g fill='{link}'>{inherits}</g>"));
+        assert!(more(&given("url(#a)"), &given("red")) >= 2 * 1600 / 16, "from inside the pattern");
+        // A link in another pattern beside it leads nowhere back.
+        let many = |link: &str| inherits.replace("inherit", link).repeat(100);
+        let beside = |link: &str| format!("<g fill='url(#a)'>{}{}</g>", pattern("a", inherits), pattern("c", &many(link)));
+        assert!(more(&beside("inherit"), &beside("red")) < 1600 / 16, "beside the pattern");
+    }
+
+    /// A link names an element where it stands, here a span in a text, and not the copy a `<use>` shows.
+    /// The assertion fails when it leads to the copy, which has no value around it.
+    #[test]
+    fn a_link_to_a_span_a_use_shows_leads_to_the_text() {
+        let rects = "<rect width='2' height='2'/>".repeat(1600);
+        let pattern = "<pattern id='p' width='4' height='4'><rect width='2' height='2' fill='url(#t)'/></pattern>";
+        let text = |fill: &str| {
+            let spans = "<tspan fill='inherit'>a</tspan>".repeat(10);
+            searched(&format!("{rects}{pattern}<g fill='{fill}'><text><a id='t'>{spans}</a></text></g><use href='#t'/>"))
+        };
+        assert!(text("url(#p)") - text("red") >= 10 * 1600 / 16);
+    }
+
+    /// usvg finds a paint that leads back to a pattern by the id of the pattern, also when another
+    /// element is the last with that id. Without that the first assertion gives (407 + 207) / 16: no
+    /// link leads back, and the search never starts again.
+    #[test]
+    fn a_paint_leads_back_to_each_pattern_with_the_id_it_names() {
+        let pattern = |id: &str, inside: &str| format!("<pattern id='{id}' width='4' height='4'>{inside}</pattern>");
+        let rects = |n: usize, id: &str| format!("<rect width='2' height='2' fill='url(#{id})'/>").repeat(n);
+        let last = pattern("a", "<rect/>");
+        // All 104 elements, the 101 of the first pattern, the last one's 2 for each of its 100 links, and
+        // the 2 of the last one, again for each link. The search for `stroke` has no links.
+        let twice = format!("{}{last}", pattern("a", &rects(100, "a")));
+        assert_eq!(searched(&twice), ((104 + 101 + 200 + 2) * 101 + 104 + 101 + 2) / 16);
+        // The last one needn't be a pattern.
+        let group = format!("{}<g id='a'><rect/></g>", pattern("a", &rects(100, "a")));
+        assert_eq!(searched(&group), ((104 + 101 + 200) * 101 + 104 + 101) / 16);
+        // Through another pattern: the 100 links in it, and the one to it.
+        let through = format!("{}{}{last}", pattern("a", &rects(1, "b")), pattern("b", &rects(100, "a")));
+        assert_eq!(searched(&through), ((106 + 2 + 101 + 101 + 200 + 2) * 102 + 106 + 2 + 101 + 2) / 16);
+        // With an id of its own, nothing leads back to the first.
+        let other = format!("{}{last}", pattern("b", &rects(100, "a")));
+        assert_eq!(searched(&other), (2 * (104 + 101 + 2) + 200) / 16);
+    }
+
+    /// The spans of a text a `<use>` shows keep their ids in the copy, so a link names the one in the last
+    /// copy, unless another element with the id comes after it. Without the ids of the copy, the first
+    /// assertion lacks the 100 * 1001, and the second has 100 * 1 instead.
+    #[test]
+    fn a_link_names_the_span_in_the_last_copy_of_a_text() {
+        let text = format!("<text id='t'><tspan id='x'>{}</tspan></text>", "<tspan/>".repeat(1000));
+        let pattern = format!("<pattern id='p' width='4' height='4'>{}</pattern>", "<rect width='2' height='2' fill='url(#x)'/>".repeat(100));
+        let (group, copy) = ("<g id='x'/>", "<use href='#t'/>");
+        // The text is read nowhere but in the copy: 1,105 elements, of which 101 in the pattern.
+        let only = format!("<metadata>{text}</metadata>{pattern}{copy}");
+        assert_eq!(searched(&only), (2 * (1105 + 101) + 100 * 1001) / 16);
+        // With the text where it stands, and a group with the id of the span.
+        let before = format!("<defs>{text}</defs>{group}{pattern}{copy}");
+        assert_eq!(searched(&before), (2 * (2109 + 101) + 100 * 1001) / 16);
+        let after = format!("<defs>{text}</defs>{pattern}{copy}{group}");
+        assert_eq!(searched(&after), (2 * (2109 + 101) + 100) / 16);
+    }
+
+    /// A `feImage` shows the span in the last copy of a text too, with the `filter` that copy takes from the
+    /// `<use>`. The first assertion fails when the filter is looked for where the text stands. The second
+    /// one fails when the rectangle counts as the one shown: usvg drops the filter of that one only.
+    #[test]
+    fn a_filter_image_shows_the_span_in_the_last_copy_of_a_text() {
+        let long = "url(#g) ".repeat(400);
+        let bytes = |given: &str| {
+            let images = "<feImage href='#x'/>".repeat(100);
+            let text = "<defs><text id='t' filter='inherit'><tspan id='x' filter='inherit'/></text></defs>";
+            searched(&format!("<filter id='f'>{images}</filter>{text}<use href='#t' {given}/>"))
+        };
+        // 3,200 bytes for each of the 100.
+        assert_eq!(bytes(&format!("filter='{long}'")) - bytes(""), 100 * 3200 / 32);
+        let read = |id: &str| {
+            let text = format!("<defs><text id='t'><tspan id='{id}'>a</tspan></text></defs>");
+            let rect = "<rect id='x' width='2' height='2' filter='url(#f)'/>";
+            counted(&format!("{text}<filter id='f'><feImage href='#x'/></filter>{rect}<use href='#t'/>")).1
+        };
+        assert!(read("x") > read("y"));
+    }
+
+    /// usvg makes nothing of a span a `feImage` names, so an `<a>` in a text leads into no circle, where it
+    /// stands or in a copy. It fails when the `<a>` counts as the group it is outside a text.
+    #[test]
+    fn a_link_in_a_text_a_filter_image_names_makes_no_circle() {
+        let resources = "<mask id='m'><rect width='2' height='2' filter='url(#f)'/></mask><filter id='f'><feImage href='#x'/></filter>";
+        let rect = "<rect width='2' height='2' filter='url(#f)'/>";
+        for (around, copy) in [("defs", ""), ("metadata", "<use href='#t'/>")] {
+            let text = "<text id='t'><a id='x' mask='url(#m)'>a</a></text>";
+            assert_read(&format!("<{around}>{text}</{around}>{resources}{copy}{rect}"));
+        }
+        // Outside a text it is a group.
+        assert!(is_endless(&format!("<defs><a id='x' mask='url(#m)'><rect width='2' height='2'/></a></defs>{resources}{rect}")));
+    }
+
+    /// A `<use>` that shows a `<use>` of itself shows it with nothing in it, and usvg goes through what that
+    /// one names too. Each assertion lacks 100 * 1001 when it doesn't count.
+    #[test]
+    fn a_use_shown_alone_is_searched_for_what_it_names() {
+        for (name, prop, times) in [("pattern", "fill", 2), ("clipPath", "clip-path", 1), ("mask", "mask", 1), ("filter", "filter", 1)] {
+            let uses = |id: &str, to: &str, given: &str| (0..100).map(|i| format!("<use id='{id}{i}' href='#{to}{i}' {given}/>")).collect::<String>();
+            let body = |inside: &str, shown: &str| {
+                let last = format!("<{name} id='b'>{}</{name}>", "<rect width='2' height='2'/>".repeat(1000));
+                format!("<{name} id='a'>{}</{name}><defs>{}</defs>{last}", uses("u", "v", inside), uses("v", "u", shown))
+            };
+            // All 1,404 elements, and those in the two resources, once for each property that names them.
+            let all = times * (1404 + 201 + 1001);
+            let link = format!("{prop}='url(#b)'");
+            assert_eq!(searched(&body("", &link)), (all + 100 * 1001) / 16, "{name}");
+            // It takes a value from the `<use>` that shows it too.
+            assert_eq!(searched(&body(&link, &format!("{prop}='inherit'"))), (all + 200 * 1001) / 16, "{name}");
+        }
     }
 
     /// Two copies in each of 18 levels, each with a value of its own besides `inherit`, give the

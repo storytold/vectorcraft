@@ -319,9 +319,12 @@ impl Given {
     fn of(n: XNode, rules: &[&simplecss::Rule]) -> Given {
         let mut given = Given::default();
         let is_image = matches!(svg_name(n), Some("image" | "feImage"));
-        for a in n.attributes().filter(|a| read_ns(a.namespace())) {
+        // usvg reads the first `style` of any namespace.
+        if let Some(style) = n.attribute("style") {
+            simplecss::DeclarationTokenizer::from(style).for_each(|d| given.add(d.name, d.value));
+        }
+        for a in n.attributes().filter(|a| read_ns(a.namespace()) && a.name() != "style") {
             match a.name() {
-                "style" => simplecss::DeclarationTokenizer::from(a.value()).for_each(|d| given.add(d.name, d.value)),
                 // The links of images are counted with the images, but not those to elements.
                 "href" if is_image && !a.value().starts_with('#') => {}
                 name if DATA.contains(&name) => {}
