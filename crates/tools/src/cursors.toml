@@ -358,7 +358,7 @@ look = "TypeOnPath turned a quarter turn."
 id = "Crosshair"
 group = "Transform and resize"
 shown_when = [
-    "The generic drawing cursor: all shape, line, grid, flare, cut, graph and liquify tools, and Place.",
+    "The generic drawing cursor: the shape, flare, cut, graph and liquify tools, and Place.",
     "The Rotate, Reflect, Scale and Shear tools with a selection (Reflect, Scale and Shear even mid-drag).",
     "The Artboard tool outside every artboard; the Gradient tool away from the annotator; Free Transform corners in Distort or Perspective mode.",
     "With Use Precise Cursors on, it replaces the drawing tools' cursors: the Pen's, the Pencil's, the brushes', the Eyedropper's, the Slice, Blend and Shape Builder tools' and the rest of `Cursor::precise`.",
@@ -833,6 +833,48 @@ hotspot = "The nib's tip."
 look = "The Pen nib with a four-pointed sparkle badge."
 
 [[cursor]]
+id = "LineSegment"
+group = "Drawing and editing tools"
+shown_when = ["The Line Segment tool: a drag draws a straight line."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair, unchanged, with a small slanted line at its lower right. Arc, ThreePointArc, Spiral, RectangularGrid and PolarGrid are the same crosshair with a small picture of what the tool draws."
+
+[[cursor]]
+id = "Arc"
+group = "Drawing and editing tools"
+shown_when = ["The Arc tool: a drag draws an arc."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with a small curve."
+
+[[cursor]]
+id = "ThreePointArc"
+group = "Drawing and editing tools"
+shown_when = ["The Three-Point Arc tool: an arc through three points."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with a small curve through three rings."
+
+[[cursor]]
+id = "Spiral"
+group = "Drawing and editing tools"
+shown_when = ["The Spiral tool: a drag draws a spiral."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with a small spiral."
+
+[[cursor]]
+id = "RectangularGrid"
+group = "Drawing and editing tools"
+shown_when = ["The Rectangular Grid tool: a drag draws a grid of rows and columns."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with a small grid of nine squares, white inside."
+
+[[cursor]]
+id = "PolarGrid"
+group = "Drawing and editing tools"
+shown_when = ["The Polar Grid tool: a drag draws a grid of rings and spokes."]
+hotspot = "The center of the crosshair's open gap."
+look = "The Crosshair with two small rings and a cross, white inside."
+
+[[cursor]]
 id = "PrintTiling"
 group = "Drawing and editing tools"
 shown_when = ["The Print Tiling tool: a drag moves the printable page area over the artboard (it snaps to the artboard's edges)."]
@@ -939,5 +981,5 @@ what = "Liquify tools (Warp, Twirl, Pucker, Bloat, Scallop, Crystallize, Wrinkle
 why = "They show the Crosshair, and the app draws the brush's real size and tilt as an outline; a fixed-size cursor would disagree with it."
 
 [[not_needed]]
-what = "Shape, line, grid, flare, graph, cut and gradient tools"
+what = "Shape, flare, graph, cut and gradient tools"
 why = "The generic Crosshair is the intended drawing cursor for them."

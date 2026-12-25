@@ -8433,9 +8433,13 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a visible Rasterize or SVG filter also listed before that Transform effect, and one with a linked opacity mask, a 3D
-effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
-geometry effects of its own. The group's
+a visible Rasterize or SVG filter also listed before that Transform effect, and one with a linked opacity mask,
+Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
+geometry effects of its own. The copies of the solids that a 3D effect of the group or of any other object draws carry
+those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize, SVG
+filter or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
+group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
 group with a geometry or Pathfinder effect, or with a painted fill or stroke of its own, turns it into an ordinary group
 without its original shapes.
@@ -8461,7 +8465,11 @@ opacity masks and inline graphics in type do not change the areas.
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
 in the plain group Object › Expand makes. The group's raster effects draw around all of that art, the copies of a
 Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
-Intertwine tool, take places on the objects as they are without them.
+Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
+and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
+values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
+limit on generated objects: the part of it drawn over others can then take other values than the blend, and
+`object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
@@ -19747,8 +19755,8 @@ The text of the text boxes in headers and footers follows them by the same rules
 text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
 footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
-places as its result. Hidden and deleted text, field instructions, floating pictures and shapes, shapes drawn in the
-text, symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
+places as its result. Hidden and deleted text, field instructions, drawn shapes, pictures in a group or filling a shape,
+symbols that name their own font and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
 such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
 A text box whose anchor can't be read is placed after the text boxes with an anchor, among the ones in a group in the
@@ -19756,9 +19764,10 @@ order the document lists them all, even when it is anchored in hidden or deleted
 and a warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong
 size, or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a
 position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
-that no text box takes count as floating pictures. A text box, note, header or footer with only blank text places nothing, and no
+that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
-`warnings` names the kinds of content left out or changed (floating pictures and drawn shapes, symbols, fields, tracked
+`warnings` names the kinds of content left out or changed (drawn shapes, with the floating pictures in a
+group or filling a shape, floating pictures and shapes that can't be read, symbols, fields, tracked
 changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
 footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
@@ -19769,10 +19778,15 @@ total before it is unpacked. One that doesn't fit is left out without being unpa
 after it can still be placed. An `.emz` or `.wmz` file in a picture follows the rule of a `.docx` document. A picture both linked and embedded
 is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
 left out without a warning of its own. A picture whose shape has more than 256 records is left out as damaged, whatever
-its size. So is one whose file is past the first 256 after the shape, except that one that is linked as well is left out
-as linked, and one whose crop leaves less than a thousandth of the image has no warning. A document last saved with fast save places as it was
+its size. So is an inline one whose file is past the first 256 after the shape, except that one that is linked as well is left out
+as linked, and one whose crop leaves less than a thousandth of the image has no warning. A floating picture is an inline graphic
+where its anchor is in the main text or in a placed header or footer, at the size of the rectangle the document gives it, with the same rules and limits,
+with three exceptions. The shape holds the file or gives its number among the files of the document's drawings, which can be past 256. A floating picture
+whose shape is damaged or has more than 256 records is left out under the warning about floating pictures and shapes that can't be read. The file counts
+towards the 64 MiB of the stream that holds it, and a document with a larger stream is refused. No more than 65,536
+records of the document's drawings are read, and floating pictures and shapes after those are left out. A document last saved with fast save places as it was
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
-are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+are refused, and so are a stream of text, formatting or floating pictures larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
 properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
@@ -21698,11 +21712,20 @@ effect, flat and unlit. Every face shows the point of the art it is made from: a
 with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
 end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
-gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
-type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
-3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's or
-an Extrude & Bevel's side that shows graphics are exported in one color, the average of the gradient's stops, or gray
-for a pattern. So is a pattern that the document does not have. A solid with a library surface has no texture of its
+gradient that the clipping path shows. The effects before the 3D effect, of the object, its groups, and its fill or
+stroke, move the paint as they move it on flat art: a gradient follows Transform, Free Distort and the Warp effects, and
+a pattern follows Transform with Transform Patterns on. When that gives a paint that the 3D effect draws a different
+place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
+Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies of an
+Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
+an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
+many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
+paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
+stroke, a freeform gradient on type, on art inside a clipping path or on art that one of these effects moves, and the
+paint of a Revolve's or an Extrude & Bevel's side that shows graphics are exported in one color, the average of the
+gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
+reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
 one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
@@ -21776,8 +21799,8 @@ picture, and leaves them out. Graphics mapped onto an object with a library surf
 shows its own maps. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
 4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
 the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
-for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its
-kind or its place, such as a contour gradient. The pictures of one
+for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color under a library
+surface. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
