@@ -32,6 +32,9 @@ pub struct Loaded {
     /// Only a stand-in picture of the file (an Affinity document whose native data couldn't be
     /// read): Open shows it with its warning; Place, templates and libraries refuse it.
     pub preview_only: bool,
+    /// An EPS or PostScript `.ai` whose program couldn't be read: the document shows the preview
+    /// the file carries. It opens and places all the same, with its warning.
+    pub eps_preview: bool,
     /// A PDF, or a `.ai` or `.ait` that holds a PDF, read through the editor's own copy of its art
     /// that it carries (its layers), not from its PDF part alone.
     pub editing_data: bool,
@@ -890,6 +893,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: &std::syn
     let mut file_info = None;
     let mut converted = false;
     let mut preview_only = false;
+    let mut eps_preview = false;
     let mut icc_left_out = false;
     let mut editing_data = false;
     let mut visual_mismatch = false;
@@ -913,6 +917,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: &std::syn
             restore_or_import(editing, || {
                 let r = import(bytes, opts.editing_data, opts.trust_editing_data, opts.legacy_names)
                     .map_err(|e| err(format!("can't open `{}`: {e}", file_name(name))))?;
+                eps_preview = r.preview;
                 Ok((r.document, r.warnings))
             })?
         }
@@ -1290,6 +1295,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: &std::syn
         restored,
         converted,
         preview_only,
+        eps_preview,
         editing_data,
         editor_copy,
         text_as,
@@ -1404,12 +1410,13 @@ pub struct ReadFile {
     type_left: bool,
     /// The loaded fonts and search notes, held until the document opens.
     document_fonts: Option<crate::cmd::documentfonts::Loaded>,
-    /// The images of a raster image file as they were before the policies took them in.
-    taken: Option<TakenImages>,
+    /// The images of a raster image file as they were before the policies took them in. Boxed, as are
+    /// `tagged` and `decoded`: each holds a document, and an app keeps the read file in its own state.
+    taken: Option<Box<TakenImages>>,
     /// A document tagged with a profile as it was before the policies, unless an answer decided.
-    tagged: Option<TaggedDocument>,
+    tagged: Option<Box<TaggedDocument>>,
     /// A raster image file as it was before the policies, unless it has an answer.
-    decoded: Option<DecodedImages>,
+    decoded: Option<Box<DecodedImages>>,
     /// The question the answer in `answered` was given to, which it stays the answer to when the
     /// file is decoded again.
     decided: Option<crate::cmd::colormgmt::ProfileQuestion>,
@@ -1465,12 +1472,12 @@ struct TaggedDocument {
 
 impl TaggedDocument {
     /// `doc` before the policies of `working`. `None` when it has no profile, which they leave alone.
-    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Self> {
+    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Box<Self>> {
         if crate::cmd::colormgmt::doc_profiles(doc) == (None, None) {
             return None;
         }
         let policies = ImagePolicies::of_settings(doc, working.settings());
-        Some(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest })
+        Some(Box::new(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest }))
     }
 
     /// Can the policies in force now do otherwise with the document's profiles?
@@ -1632,6 +1639,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: opts.text_as,
@@ -1846,7 +1854,7 @@ impl ReadFile {
             crate::cmd::colormgmt::ProfileQuestion::of(&tagged.doc, &st).is_some_and(|q| q.asked(&st))
         };
         if !self.as_template && self.choice.is_none() {
-            if self.tagged.as_ref().is_some_and(asks) {
+            if self.tagged.as_deref().is_some_and(asks) {
                 self.apply_policies_again();
             }
             self.wait_with_images();
@@ -1891,7 +1899,7 @@ impl ReadFile {
             || self.left.is_some()
             || self.type_left
             || self.inks_changed().is_some()
-            || self.tagged.as_ref().is_some_and(TaggedDocument::changed)
+            || self.tagged.as_deref().is_some_and(TaggedDocument::changed)
             || self.taken.as_ref().is_some_and(|taken| taken.changed(&vectorcraft_color::cms::working_settings()).is_some())
     }
 
@@ -1991,7 +1999,7 @@ impl ReadFile {
         self.links = links;
         self.loaded.warnings.extend(notes.iter().cloned());
         let notes = [left.shown_notes, notes].concat();
-        self.taken = left.images.map(|policies| TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed });
+        self.taken = left.images.map(|policies| Box::new(TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed }));
         self.policy_changed |= changed;
         self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
@@ -2027,7 +2035,8 @@ impl ReadFile {
     /// Put a document tagged with a profile back as it was decoded, for [`Self::apply_answer`] to do
     /// the rest, when Color Settings changed since so that its policies can do otherwise with it.
     fn apply_policies_again(&mut self) {
-        if let Some(TaggedDocument { doc, warnings, rest, .. }) = self.tagged.take_if(|tagged| tagged.changed()) {
+        if let Some(tagged) = self.tagged.take_if(|tagged| tagged.changed()) {
+            let TaggedDocument { doc, warnings, rest, .. } = *tagged;
             (self.loaded.doc, self.loaded.warnings, self.rest) = (doc, warnings, Some(rest));
         }
     }
@@ -2037,7 +2046,8 @@ impl ReadFile {
     fn wait_with_images(&mut self) {
         let working = vectorcraft_color::cms::working();
         let asks = self.profile_question(&working).is_some_and(|q| q.asked(working.settings()));
-        if let Some(DecodedImages { doc, warnings, rest }) = self.decoded.take_if(|_| asks) {
+        if let Some(decoded) = self.decoded.take_if(|_| asks) {
+            let DecodedImages { doc, warnings, rest } = *decoded;
             (self.loaded.doc, self.loaded.warnings, self.rest) = (doc, warnings, Some(rest));
             self.taken = None;
         }
@@ -2060,11 +2070,8 @@ impl ReadFile {
         };
         let tagged = if answered.is_none() { TaggedDocument::of(&self.loaded.doc, &self.loaded.warnings, rest, context) } else { None };
         // A template asks nothing.
-        let decoded = (self.loaded.format.raster && self.choice.is_none() && !self.as_template).then(|| DecodedImages {
-            doc: self.loaded.doc.clone(),
-            warnings: self.loaded.warnings.clone(),
-            rest,
-        });
+        let decoded = (self.loaded.format.raster && self.choice.is_none() && !self.as_template)
+            .then(|| Box::new(DecodedImages { doc: self.loaded.doc.clone(), warnings: self.loaded.warnings.clone(), rest }));
         // A failure leaves the file waiting, unchanged.
         let (notes, changed) =
             crate::cmd::colormgmt::apply_open_policies_choosing(&mut self.loaded.doc, question.as_ref(), self.choice.as_ref(), &working)?;
@@ -2150,6 +2157,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         restored: false,
         converted: false,
         preview_only: false,
+        eps_preview: false,
         editing_data: false,
         editor_copy: false,
         text_as: opts.text_as,
@@ -2509,7 +2517,8 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// A Pixar picture file is recognized by its magic number ([`super::pxrread::is_pxr`]) and read by
 /// [`super::pxrread::decode`], which does the same.
 /// A HEIC or HEIF file is recognized by its `ftyp` brands ([`super::heifread::is_heif`]) and read
-/// by [`super::heifread::decode`], which does the same.
+/// by [`super::heifread::decode`], which does the same. Its RGB samples, and those of a JPEG 2000
+/// file ([`super::jp2read::decode`]), keep their numbers and the RGB ICC profile they are in.
 /// An AVIF file is recognized by its `ftyp` brands ([`super::avifread::is_avif`]) and read by
 /// [`super::avifread::decode`], which does the same; its EXIF resolution sizes it.
 /// A Targa file, which starts with no signature, is recognized by its header
@@ -2572,12 +2581,14 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
         return as_png(img, icc, jxlread::oriented_resolution(ppi, orientation));
     }
     if super::jp2read::is_jpeg2000(bytes) {
-        return as_png(super::jp2read::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
+        let (img, icc) = super::jp2read::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        return samples_png(img.into(), icc, ppi);
     }
     if super::heifread::is_heif(bytes) {
         // The EXIF resolution describes the stored pixels; a quarter turn swaps its axes.
         let ppi = ppi.map(|(x, y)| if super::heifread::quarter_turned(bytes) { (y, x) } else { (x, y) });
-        return as_png(super::heifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
+        let (img, icc) = super::heifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        return samples_png(img.into(), icc, ppi);
     }
     if super::avifread::is_avif(bytes) {
         // The resolution is read from the EXIF item the decoder finds, with the container's turn.
@@ -2651,11 +2662,11 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
                     vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?
                 };
                 // A profile the decoder can't read leaves the image without one. A TIFF's profile is
-                // read by the TIFF reader, as before.
-                icc = match f.id {
-                    "tiff" => vectorcraft_doc::cmyk::tiff_icc_profile(bytes),
-                    _ => profile,
-                };
+                // read by the TIFF reader, as before, which reads the first page of a file that is not
+                // a BigTIFF. That of a BigTIFF, or of a later page, shown when the first is a reduced
+                // copy, is the decoder's.
+                let first_page = || craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
+                icc = if f.id == "tiff" && first_page() { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { profile };
                 img
             }
         },
@@ -2735,8 +2746,9 @@ pub(crate) fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
 
 /// Effect › Distort › Glass › Load Texture…: encoded image `bytes`, in any format [`raster_image`]
 /// reads, as the `textureImage` Glass stores ([`LoadedTexture::to_stored`]). The pixels are decoded
-/// within [`MAX_RASTER_ALLOC`], counted as RGBA, as the renderer decodes them (#1717); a CMYK image
-/// is converted with the active color settings.
+/// within [`MAX_RASTER_ALLOC`], counted as RGBA, as the renderer decodes them (#1717). A texture has
+/// no profile: gray and RGB samples are converted to sRGB from the one the image embeds, and a CMYK
+/// image is converted with the active color settings.
 pub fn texture_image(bytes: &[u8]) -> Result<String> {
     if let Some(note) = too_large_note(bytes) {
         return Err(err(note));
@@ -2760,7 +2772,8 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
         }
         None => {
             let kind = craft_image_codecs::detect(&blob.bytes).ok_or_else(|| err("the image can't be read as a texture"))?;
-            let img = vectorcraft_doc::decode::decode_image(kind, &blob.bytes, MAX_RASTER_ALLOC).map_err(err)?.0.to_rgba8();
+            let (img, icc) = vectorcraft_doc::decode::decode_image(kind, &blob.bytes, MAX_RASTER_ALLOC).map_err(err)?;
+            let img = vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()).into_rgba8();
             LoadedTexture::from_rgba(img.width(), img.height(), img.as_raw())
         }
     };

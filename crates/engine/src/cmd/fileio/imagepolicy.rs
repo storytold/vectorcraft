@@ -17,7 +17,7 @@
 
 use std::borrow::Borrow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
@@ -60,8 +60,8 @@ type Remade = std::result::Result<RasterImage, &'static str>;
 pub(crate) enum ImageProfile {
     /// There is nothing to ask. These are VectorCraft's own rules: an image of gray samples, or a
     /// BMP or PCX one whose palette holds only grays, has no gray working space to compare with, and
-    /// an image that was read into other colors than its file stores, or without the profile its
-    /// file has, says nothing about that file.
+    /// an image that was, or may have been, read into other colors than its file stores, or without
+    /// the profile its file has, says nothing about that file.
     Unasked,
     /// The image has colors of this model and no profile that can be used for them.
     Missing(ColorMode),
@@ -96,7 +96,8 @@ impl ImageProfile {
             Some(Self::Embedded { model: ColorMode::Rgb, icc, own: Arc::new(own) })
         });
         let untagged = || match format {
-            // These readers give sRGB pixels, whatever profile the file has.
+            // An image without a profile from these readers may have been converted to sRGB from the
+            // colors its file stores.
             "heif" | "avif" | "jpeg2000" | "jxl" => false,
             "psd" | "psb" => psdread::untagged_rgb(file),
             "pcraft" => pcraftread::untagged_rgb(file),
@@ -426,17 +427,31 @@ impl ImagePolicies {
         if made.is_empty() {
             return Ok((notes, false));
         }
-        d.edit_nodes_where(
-            |n| matches!(&n.kind, NodeKind::Image(im) if made.contains_key(&im.key)),
-            |n| {
-                if let NodeKind::Image(im) = &mut n.kind
-                    && let Some(img) = made.get(&im.key)
-                {
-                    im.key.clone_from(&img.key);
+        let changed = |n: &Node| matches!(&n.kind, NodeKind::Image(im) if made.contains_key(&im.key));
+        let show_made = |n: &mut Node| {
+            if let NodeKind::Image(im) = &mut n.kind
+                && let Some(img) = made.get(&im.key)
+            {
+                im.key.clone_from(&img.key);
+            }
+        };
+        if self.assigns_rgb() {
+            // An opacity mask whose image has the pixels of a layer's shares its blob, and keeps it.
+            for n in &mut d.layers {
+                edit_outside_masks(n, &changed, &show_made);
+            }
+        } else {
+            d.edit_nodes_where(changed, show_made);
+        }
+        let mut shown = HashSet::new();
+        for n in &d.layers {
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    shown.insert(im.key.as_str());
                 }
-            },
-        );
-        d.images.retain(|key, _| !made.contains_key(key));
+            });
+        }
+        d.images.retain(|key, _| !made.contains_key(key) || shown.contains(key.as_str()));
         d.images.extend(made.into_values().map(|img| (img.key, img.blob)));
         Ok((notes, true))
     }
@@ -562,6 +577,23 @@ impl ImagePolicies {
     }
 }
 
+/// Change with `f` the nodes of `n`'s tree for which `wants` holds, except those of opacity masks.
+/// Copies out of the shared art only the branches that hold one.
+fn edit_outside_masks(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &impl Fn(&mut Node)) {
+    let mut any = false;
+    n.walk(&mut |c| any |= wants(c));
+    if !any {
+        return;
+    }
+    let node = Arc::make_mut(n);
+    if wants(node) {
+        f(node);
+    }
+    for c in node.children_mut().into_iter().flatten() {
+        edit_outside_masks(c, wants, f);
+    }
+}
+
 /// An 8-bit sample as 0..1.
 fn from8(v: u8) -> f32 {
     f32::from(v) / 255.0
@@ -614,7 +646,7 @@ fn is_cmyk_space(cms: &Cms, icc: &[u8]) -> bool {
 /// The profile the PNG, JPEG or WebP image `bytes` embeds for its RGB samples, whether it can be
 /// used or not: empty when it embeds none. `None` for an image without RGB samples, and for one that
 /// can't be read. Reads only the file's headers.
-fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::ImageDecoder as _;
     let mut decoder = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
     if !decoder.color_type().has_color() {

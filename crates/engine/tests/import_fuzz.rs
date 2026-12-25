@@ -25,6 +25,7 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_engine::cmd::clipboard;
 use vectorcraft_testkit::catch_quiet;
 use vectorcraft_testkit::fixtures::rich_session;
 
@@ -3714,6 +3715,29 @@ proptest! {
     fn pasted_eps_never_panics(cut in 0usize..400_000, edits in prop::collection::vec((0usize..400_000, any::<u8>()), 0..12)) {
         static SAMPLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         paste_from_elsewhere("clipboard.importEps", json!({"dataBase64": mutated_b64(SAMPLE.get_or_init(foreign_eps_sample).clone(), cut, &edits)}))?;
+    }
+
+    /// Damaged FreeHand clipboard data: Paste reads it as an error or as objects.
+    #[test]
+    fn pasted_freehand_data_never_panics(version in 8u8..=11, cut in 0usize..8_000, edits in prop::collection::vec((0usize..8_000, any::<u8>()), 0..12)) {
+        let bytes = vectorcraft_freehand::synth::demo_at(version);
+        paste_from_elsewhere("clipboard.importFreeHand", json!({"dataBase64": mutated_b64(bytes, cut, &edits)}))?;
+    }
+
+    /// Any bytes read on a paste's thread as a type of art another app copies: an error or objects,
+    /// and the checks of what was read hold.
+    #[test]
+    fn art_read_from_any_bytes_never_panics(
+        mime in prop::sample::select(vec![clipboard::FREEHAND_9, clipboard::AICB, clipboard::EPS, clipboard::EMF]),
+        head in prop::sample::select(vec![&b""[..], b"AGD4", b"%!PS-Adobe-3.0\n%AI3_TemplateBox: 0 0 0 0\n%%EndComments\n%%EndSetup\n", b"\xC5\xD0\xD3\xC6"]),
+        tail in prop::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let bytes = [head, &tail].concat();
+        let r = catch_quiet(|| {
+            // The read turns a reader's panic into an internal error.
+            let _ = no_panic(clipboard::read_art(mime, &bytes).map(|read| json!([read.is_preview(), read.is_picture()])));
+        });
+        prop_assert!(r.is_ok(), "{mime}: panicked: {:?}", r.err());
     }
 
     /// Hostile PostScript programs: operators in any order with any operands, opened and placed;

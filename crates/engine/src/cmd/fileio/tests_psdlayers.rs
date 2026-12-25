@@ -2405,6 +2405,30 @@ fn an_assigned_profile_leaves_the_layer_masks_alone() {
     assert_eq!(px.get_pixel(0, 0).0, [128, 128, 128, 255], "the mask's coverage");
 }
 
+/// A layer whose image has the very pixels of its mask shares one stored image with it. The assigned
+/// profile goes to the layer's alone, and the mask keeps the stored one.
+#[test]
+fn an_assigned_profile_leaves_a_mask_with_the_pixels_of_its_layer_alone() {
+    use super::tests_psdread::tagged_png;
+    let mut masked = layer("Masked", [0, 0, 1, 1], [128, 128, 128, 255]);
+    masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
+    let wide = vectorcraft_color::cms::WIDE_GAMUT_RGB;
+    let icc = vectorcraft_color::cms::icc_bytes(wide).unwrap();
+    let f = file(4, 4, &[masked], 8, false, false);
+    let (s, _) = open(&f, json!({"profileChoice": "leave"}));
+    assert_eq!(s.doc().unwrap().doc.images.len(), 1, "the layer and its mask share an image");
+    let (s, _) = open(&f, json!({"profileChoice": "assign", "assignProfile": wide}));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.images.len(), 2, "one image for the layer and one for the mask");
+    let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+    let own = d.layers[0].children().unwrap()[0].clone();
+    for (what, node, want) in [("layer", &*own, Some(&icc[..])), ("mask", &*mask.art, None)] {
+        let (stored, px) = tagged_png(cmyk_blob(d, node));
+        assert!(stored.as_deref() == want, "{what}: the profile");
+        assert_eq!(px.get_pixel(0, 0).0, [128, 128, 128, 255], "{what}: the numbers");
+    }
+}
+
 /// A Grayscale fill keeps its tone in a file tagged with a profile of another curve: 50% black is
 /// half of sRGB's range, linear 0.214, which ProPhoto RGB's gamma of 1.8 stores as 108.
 #[test]

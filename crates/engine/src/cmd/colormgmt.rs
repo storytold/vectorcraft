@@ -27,6 +27,7 @@ use vectorcraft_render::proof;
 #[cfg(not(target_arch = "wasm32"))]
 use super::EngineError;
 use super::dimension::cmyk_ink;
+use super::graph::each_kept_paint;
 use super::{CommandSpec, Result, Session, always, bad, cmd, color_value, has_doc, switch_or, targets, text_param};
 
 pub mod proof_file;
@@ -940,6 +941,8 @@ fn shown_profile_name(name: &str) -> String {
             continue;
         }
         if count == MAX_SHOWN_PROFILE_NAME {
+            // The ellipsis takes the place of the last character.
+            shown.pop();
             shown.truncate(shown.trim_end().len());
             shown.push('…');
             return shown;
@@ -1570,33 +1573,20 @@ fn map_effect_colors(a: &mut vectorcraft_doc::Appearance, f: &mut dyn FnMut(&Col
 }
 
 /// `f` applied to the series paints, the label styles and the line rows that graph `g` keeps, which
-/// its marks, labels and lines take each time it is drawn again.
+/// its marks, labels and lines take each time it is drawn again. A default color kept with a size, a
+/// weight or an opacity becomes the default of the color mode that `f` converts it to.
 fn map_graph_colors(g: &mut vectorcraft_doc::GraphSpec, f: &mut dyn FnMut(&Color, proof::Link) -> Color) {
-    for p in g.series_paints.iter_mut() {
-        for paint in [&mut p.fill, &mut p.stroke].into_iter().flatten() {
-            map_paint_colors(paint, f);
+    // A legend fill of the labels' own stays theirs when `f` makes it black. The default black legend fill stays the
+    // default, so the labels on dark pie wedges are still drawn white.
+    g.label_styles.mark_own_legend_fill();
+    each_kept_paint(g, &mut |paint, defaults| match defaults.and_then(|d| Some((d, d.shown(paint)?))) {
+        Some((d, shown)) => {
+            if let Some(color) = d.like(&f(&shown, None)) {
+                *paint = Paint::solid(color);
+            }
         }
-    }
-    let styles = &mut g.label_styles;
-    // A legend fill of the labels' own stays theirs when `f` makes it black. The default black legend fill stays black,
-    // so the labels on dark pie wedges are still drawn white.
-    styles.mark_own_legend_fill();
-    let own = styles.legend_fill_is_own();
-    for (st, fill) in [(&mut styles.values, true), (&mut styles.categories, true), (&mut styles.legend, own)] {
-        let Some(st) = st else { continue };
-        if fill {
-            map_paint_colors(&mut st.fill, f);
-        }
-        map_paint_colors(&mut st.stroke, f);
-    }
-    for r in [&mut styles.values_rows, &mut styles.categories_rows, &mut styles.legend_rows, &mut styles.axis_rows, &mut styles.ring_rows]
-        .into_iter()
-        .flatten()
-    {
-        for paint in [&mut r.paint.fill, &mut r.paint.stroke].into_iter().flatten() {
-            map_paint_colors(paint, f);
-        }
-    }
+        None => map_paint_colors(paint, f),
+    });
 }
 
 /// `f` applied to solid, gradient-stop and freeform-control colors, with any swatch link.
@@ -1938,7 +1928,9 @@ mod tests {
         assert_eq!(shown(""), "Untitled profile");
         let long = "é".repeat(MAX_SHOWN_PROFILE_NAME);
         assert_eq!(shown(&long), long, "a name of the limit is whole");
-        assert_eq!(shown(&format!("{long}é")), format!("{long}…"));
+        let cut = shown(&format!("{long}é"));
+        assert_eq!(cut, format!("{}…", "é".repeat(MAX_SHOWN_PROFILE_NAME - 1)), "a longer name is cut");
+        assert_eq!(cut.chars().count(), MAX_SHOWN_PROFILE_NAME, "the ellipsis counts");
         assert_eq!(shown(&format!("{long}  \n")), long, "nothing is cut but spaces");
     }
 }
