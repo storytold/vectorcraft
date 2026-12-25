@@ -3384,7 +3384,8 @@ impl Lines {
             return None;
         }
         let side = |op| po::try_boolean(part, FillRule::NonZero, &self.path, self.rule, op, po::DEFAULT_PRECISION).ok().filter(|p| !p.is_empty());
-        Some([side(BoolOp::Difference)?, side(BoolOp::Intersect)?])
+        let inside = side(BoolOp::Intersect)?;
+        Some([side(BoolOp::Difference)?, inside])
     }
 }
 
@@ -3415,22 +3416,21 @@ fn cut_along(path: &PathData, rule: FillRule, cutter: &Lines) -> std::result::Re
     let reach = cutter.path.bounds().unwrap_or_default();
     let (mut uncut, mut pieces) = (vec![], vec![]);
     for ((bounds, outline, part), faces) in parts.into_iter().zip(faces_of) {
-        if faces.len() < 2 {
-            let near = bounds.overlaps(reach);
-            match near.then(|| cutter.closed_cut(&part, &outline)).flatten() {
-                Some(sides) => pieces.extend(sides.iter().flat_map(super::draw2::components)),
-                None => match &refused {
-                    Some(e) if near => return Err(e.clone()),
-                    _ => uncut.extend(part.subpaths),
-                },
-            }
-            continue;
-        }
         let area: f64 = faces.iter().map(|face| face.to_bezpath().area().abs()).sum();
-        if (area - outline.area().abs()).abs() > po::DEFAULT_PRECISION * (part.length() + cutter.cuts.length()) {
+        let adds_up = (area - outline.area().abs()).abs() <= po::DEFAULT_PRECISION * (part.length() + cutter.cuts.length());
+        if faces.len() > 1 && adds_up {
+            pieces.extend(faces);
+        } else if !bounds.overlaps(reach) {
+            uncut.extend(part.subpaths);
+        } else if let Some(sides) = cutter.closed_cut(&part, &outline) {
+            pieces.extend(sides.iter().flat_map(super::draw2::components));
+        } else if let Some(e) = &refused {
+            return Err(e.clone());
+        } else if faces.len() > 1 {
             return Err("the pieces don't add up to the object".into());
+        } else {
+            uncut.extend(part.subpaths);
         }
-        pieces.extend(faces);
     }
     if pieces.is_empty() {
         return Ok(None);
