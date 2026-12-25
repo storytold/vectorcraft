@@ -4,6 +4,7 @@
 //! a click on a circle or arc gives its radius. With Alt (Option on macOS) held, a Linear click or
 //! drag on a path measures the whole path's width or height instead. Escape cancels without
 //! leaving any artwork.
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use craft_geom::{BezPath, CubicBez, PathSeg, Point, Rect, Vec2, path::measured_arclen};
 use serde_json::{Value, json};
@@ -1556,7 +1557,7 @@ impl Tool for DimensionTool {
                         if cx.measurement_labels
                             && let Ok(text) = self.style.label(measured_arclen(&PathSeg::Cubic(c), 1e-6), false)
                         {
-                            out.push(Overlay::Measure { p: self.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text });
+                            out.push(Overlay::Measure { p: past_mark(cx, self.at), text });
                         }
                     }
                 }
@@ -1592,7 +1593,7 @@ impl Tool for DimensionTool {
                         if cx.measurement_labels
                             && let (Ok(w), Ok(h)) = (self.style.label(b.width(), false), self.style.label(b.height(), false))
                         {
-                            out.push(Overlay::Measure { p: self.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("W: {w}\nH: {h}") });
+                            out.push(Overlay::Measure { p: past_mark(cx, self.at), text: format!("W: {w}\nH: {h}") });
                         }
                     }
                 }
