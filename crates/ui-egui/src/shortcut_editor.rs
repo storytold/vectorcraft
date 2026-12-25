@@ -678,6 +678,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("imageTrace.", "Window › Image Trace"),
     ("livePaint.", "Object › Live Paint"),
     ("plugin.", "Object › Plug-ins"),
+    ("pointOptions.", "Window › Control"),
     ("svgFilter.", "SVG Filters"),
     ("svgInteractivity.", "Window › SVG Interactivity"),
     ("threeD.", "Window › 3D and Materials"),

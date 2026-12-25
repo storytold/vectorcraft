@@ -2143,6 +2143,127 @@ fn the_control_slot_follows_the_interpolate_preference() {
     assert_ne!(super::control_version(&app, &ctx), Some(before));
 }
 
+/// The Control bar over a new document with one open path and the Direct Selection tool, in a window with room for a
+/// menu, and the path's id. Nothing is selected.
+fn direct_selection_bar() -> (Shown, serde_json::Value) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("directSelection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 500.0)).settle();
+    (bar, id)
+}
+
+/// Each row of the Point Options menu turns its preference the other way, which `prefs.get` and the saved preferences
+/// then hold, and shows it when the menu opens again. The other three stay as they were.
+#[test]
+fn the_point_options_menu_sets_each_preference() {
+    let (mut bar, _) = direct_selection_bar();
+    let rows = [
+        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", false),
+        ("Delete Removes Anchor Points and Keeps Paths Joined", "deleteKeepsPathsJoined", true),
+        ("Double-Click Adds Anchor Points", "doubleClickAddsAnchorPoints", true),
+        ("Keep Handle Angles When Reshaping Segments", "reshapeKeepsHandleAngles", true),
+    ];
+    let values = |bar: &Shown| rows.map(|(_, key, _)| bar.app().run("prefs.get", json!({ "key": key })).unwrap());
+    for (i, (label, key, want)) in rows.into_iter().enumerate() {
+        let mut expected = values(&bar);
+        bar.click("Point Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), !want, "{label} before the click");
+        bar.click_on(&row).settle();
+        expected[i] = json!(want);
+        assert_eq!(values(&bar), expected, "{label} changes its own preference");
+        assert_eq!(bar.app().ui.engine_prefs[key], json!(want), "{label} is saved");
+        bar.click("Point Options").settle();
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), want, "{label} after the click");
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
+/// The Point Options menu shows a change made in Preferences or by `prefs.set`.
+#[test]
+fn the_point_options_menu_follows_the_preferences() {
+    let (mut bar, _) = direct_selection_bar();
+    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": false, "reshapeKeepsHandleAngles": true}})).unwrap();
+    bar.settle().click("Point Options").settle();
+    for (label, on) in [
+        ("Show Handles When Multiple Anchors Are Selected", false),
+        ("Double-Click Adds Anchor Points", false),
+        ("Keep Handle Angles When Reshaping Segments", true),
+    ] {
+        let row = bar.named(label);
+        assert_eq!(bar.checked(&row), on, "{label}");
+    }
+}
+
+/// The Point Options menu shows only with the Direct Selection tool, a document open and the bar's Tool Options on, with
+/// or without the anchor buttons beside it.
+#[test]
+fn the_point_options_menu_shows_only_with_direct_selection() {
+    let (mut bar, id) = direct_selection_bar();
+    let shows = |bar: &mut Shown| bar.settle().find("Point Options").is_some();
+    assert!(shows(&mut bar), "nothing is selected");
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    assert!(shows(&mut bar), "an anchor point is selected");
+    assert!(bar.find("Remove Anchor Points").is_some());
+    for tool in ["selection", "groupSelection", "anchorPoint", "pen"] {
+        bar.app().select_tool(tool);
+        assert!(!shows(&mut bar), "{tool}");
+    }
+    bar.app().select_tool("directSelection");
+    assert!(shows(&mut bar), "the menu comes back with the tool");
+    for (group, menu) in [("anchors", true), ("toolOptions", false)] {
+        bar.app().run("window.control.options", json!({"group": group, "visible": false})).unwrap();
+        assert_eq!(shows(&mut bar), menu, "{group} is off");
+        bar.app().run("window.control.options", json!({"group": group, "visible": true})).unwrap();
+        assert!(shows(&mut bar), "{group} is on again");
+    }
+    bar.app().run("file.close", json!({"force": true})).unwrap();
+    assert!(!shows(&mut bar), "no document is open");
+}
+
+/// With an anchor point selected, a narrow bar leaves Snapping out before the Point Options menu, and the menu before the
+/// Interpolate switch and the anchor buttons.
+#[test]
+fn the_point_options_menu_leaves_a_narrow_bar_between_snapping_and_interpolate() {
+    let (mut bar, id) = direct_selection_bar();
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let names = ["Point Options", "Snapping", "Interpolate Control Points When Moving Anchors", "Remove Anchor Points"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|shown| shown.iter().all(|shows| *shows)), "a wide bar shows them all");
+    assert!(seen.iter().any(|shown| shown[0] && !shown[1]), "some width shows the menu without Snapping");
+    assert!(seen.iter().all(|shown| !shown[1] || shown[0]), "Snapping leaves before the menu");
+    assert!(seen.iter().any(|shown| !shown[0] && shown[2] && shown[3]), "some width shows the anchor controls without the menu");
+    assert!(seen.iter().all(|shown| !shown[0] || shown[2] && shown[3]), "the menu leaves before the anchor controls");
+}
+
+/// The Control slot, which replays while its inputs stay the same, follows the preferences of the Point Options menu and
+/// the Tool Icons style of its button.
+#[test]
+fn the_control_slot_follows_the_point_options() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for (key, value) in [
+        ("showHandlesMultipleAnchors", json!(false)),
+        ("deleteKeepsPathsJoined", json!(true)),
+        ("doubleClickAddsAnchorPoints", json!(true)),
+        ("reshapeKeepsHandleAngles", json!(true)),
+        ("uiToolIcons", json!("current")),
+    ] {
+        let before = super::control_version(&app, &ctx).expect("the slot has a version");
+        assert_eq!(super::control_version(&app, &ctx), Some(before), "nothing changed before {key}");
+        app.run("prefs.set", json!({"key": key, "value": value})).unwrap();
+        assert_ne!(super::control_version(&app, &ctx), Some(before), "{key}");
+    }
+}
+
 /// With the Circle tool, the Control bar shows From Center unchecked; a click on it turns the option on and checks
 /// it, and a second click turns it off and unchecks it.
 #[test]

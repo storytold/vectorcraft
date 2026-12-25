@@ -284,6 +284,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle General › Use Precise Cursors: the drawing tools' pointers become a crosshair → true when on",
     ),
     (
+        "pointOptions.showHandles",
+        "Show Handles When Multiple Anchors Are Selected",
+        "",
+        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected: off, Direct Selection, the Anchor Point tool and the Pen with Alt show direction handles only while a single anchor is selected → true when on",
+    ),
+    (
+        "pointOptions.deleteKeepsPathsJoined",
+        "Delete Removes Anchor Points and Keeps Paths Joined",
+        "",
+        "{} toggle General › Delete Removes Anchor Points and Keeps Paths Joined, the default of edit.clear's keepJoined: Delete removes the direct-selected anchors and refits the curve around each one instead of opening the path → true when on",
+    ),
+    (
+        "pointOptions.doubleClickAddsAnchors",
+        "Double-Click Adds Anchor Points",
+        "",
+        "{} toggle General › Double-Click Adds Anchor Points: a double-click on a path segment with Direct Selection adds an anchor there → true when on",
+    ),
+    (
+        "pointOptions.keepHandleAngles",
+        "Keep Handle Angles When Reshaping Segments",
+        "",
+        "{} toggle Selection & Anchor Display › Keep Handle Angles When Reshaping Segments, the default of path.reshapeSegment's keepAngles: both handles of a dragged curved segment keep their directions and only change length → true when on",
+    ),
+    (
         "imageTrace.preview",
         "Image Trace Preview",
         "",
