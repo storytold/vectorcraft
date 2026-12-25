@@ -977,8 +977,9 @@ fn on_path_follows_slots(doc: &mut Document, filled: &std::collections::HashMap<
 /// a live envelope of type, or a text object its type took the place of ([`settle_warped_type`]).
 /// An envelope given its drawn art back holds them again.
 fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId, NodeId>) {
+    let there = doc.index_paths(retyped.values().copied());
     let live: std::collections::HashMap<NodeId, NodeId> =
-        retyped.iter().filter(|(_, new)| doc.node(**new).is_some()).map(|(old, new)| (*old, *new)).collect();
+        retyped.iter().filter(|(_, new)| there.contains_key(new)).map(|(old, new)| (*old, *new)).collect();
     for a in &mut doc.assets {
         if !a.nodes.iter().any(|id| live.contains_key(id)) {
             continue;
@@ -2347,22 +2348,30 @@ fn type_drawn(doc: &mut Document, drawn: &[(NodeId, Vec<Node>, &str)], held: &BT
 /// no listed image survives replacement.
 #[inline(never)]
 fn elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document>> {
-    if placed.is_empty() {
+    let mut doc = moved_elsewhere(doc, placed)?;
+    // Area type wrapped around a moved image flows around it where it now is.
+    relayout_wrapped(&mut doc);
+    Some(doc)
+}
+
+/// [`elsewhere`], with area type still laid out around the images' first placement: for a look at where the
+/// placed files are.
+#[inline(never)]
+fn moved_elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document>> {
+    // Looked up together, in one walk of the document: a listed image that isn't on its layers (one in an
+    // opacity mask, which keeps its placement) would take a walk of its own.
+    let mut paths = doc.index_paths(placed.iter().map(|(id, _)| *id));
+    paths.retain(|_, path| doc.node_at(path).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
+    if paths.is_empty() {
         return None;
     }
     let mut doc = Box::new(doc.clone());
-    let mut moved = false;
     for (id, shift) in placed {
-        if let Some(NodeKind::Image(im)) = doc.node_mut(*id).map(|n| &mut n.kind) {
+        if let Some(NodeKind::Image(im)) = paths.get(id).and_then(|path| doc.node_mut_at(path)).map(|n| &mut n.kind) {
             im.xf *= *shift;
-            moved = true;
         }
     }
-    // Area type wrapped around a moved image flows around it where it now is.
-    if moved {
-        relayout_wrapped(&mut doc);
-    }
-    moved.then_some(doc)
+    Some(doc)
 }
 
 /// The page's type that needs no text object of the layers, taken out of `shown` and `hidden` (the
@@ -2449,15 +2458,18 @@ fn in_placed_files(objects: &[Vec<Arc<Node>>], doc: &Document, placed: &[(NodeId
                 .iter()
                 .all(|o| extent(o).is_some_and(|r| files.iter().any(|f: &Rect| f.inflate(OUTLINE_REACH, OUTLINE_REACH).contains_rect(r))))
     };
-    inside(doc) || elsewhere(doc, placed).is_some_and(|other| inside(&other))
+    inside(doc) || moved_elsewhere(doc, placed).is_some_and(|other| inside(&other))
 }
 
 /// The page's text objects in `objects` that don't lie inside a placed file that shows in `doc`, at
 /// either placement (see [`in_placed_files`]): the placed file's preview has the others.
 fn outside_placed_files(objects: &[Vec<Arc<Node>>], doc: &Document, placed: &[(NodeId, Affine)]) -> Vec<Vec<Arc<Node>>> {
+    if objects.is_empty() {
+        return vec![];
+    }
     let mut files = vec![];
     placed_files(&doc.layers, &mut files);
-    if let Some(other) = elsewhere(doc, placed) {
+    if let Some(other) = moved_elsewhere(doc, placed) {
         placed_files(&other.layers, &mut files);
     }
     if files.is_empty() {
@@ -3963,6 +3975,77 @@ mod candidate_tests {
         assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked]));
         assert!(doc.variables.objects_of("v_graph").is_empty());
         assert_eq!(notes, ai::bindings_note(4 + 3).into_iter().collect::<Vec<_>>());
+    }
+
+    /// What took the place of the assets' objects is looked up in one walk of the document, however much of it
+    /// isn't on the layers: an asset follows what is there.
+    #[test]
+    fn assets_look_up_what_took_their_objects_places_in_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let there = insert_area(&mut doc, 0, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let old = doc.alloc_id();
+        let gone: Vec<(NodeId, NodeId)> = (0..20).map(|_| (doc.alloc_id(), doc.alloc_id())).collect();
+        let mut retyped: std::collections::HashMap<NodeId, NodeId> = gone.iter().copied().collect();
+        retyped.insert(old, there);
+        doc.assets.push(vectorcraft_doc::ExportAsset { id: 1, name: "Asset".into(), nodes: vec![gone[0].0, old], format_3d: None });
+        let walks = vectorcraft_doc::tree_walks();
+        assets_follow(&mut doc, &retyped);
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
+        assert_eq!(doc.assets[0].nodes, [gone[0].0, there]);
+    }
+
+    /// A linked 10 × 10 image at the page's origin.
+    fn linked_image(id: NodeId) -> Node {
+        let link = Some(vectorcraft_doc::LinkInfo::new("/a.png"));
+        let im = ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link, placement: Default::default(), pixels: None };
+        Node::new(id, NodeKind::Image(Box::new(im)))
+    }
+
+    /// The placed files' images are looked up in one walk of the document, however many of them aren't on its
+    /// layers. Each move of an image on the layers is made, on the first of two that share an id; an image in an
+    /// opacity mask keeps its placement.
+    #[test]
+    fn placed_files_are_looked_up_in_one_walk() {
+        let mut doc = Document::new(1000.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [once, twice, repeated, masked, owner] = std::array::from_fn(|_| doc.alloc_id());
+        let mut with_mask = Node::group(owner, vec![]);
+        with_mask.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(linked_image(masked), true)));
+        let nodes = [linked_image(once), linked_image(twice), linked_image(repeated), linked_image(repeated), with_mask];
+        for (i, n) in nodes.into_iter().enumerate() {
+            doc.insert(Some(layer), i, n).unwrap();
+        }
+        let aside = Affine::translate(Vec2::new(200.0, 0.0));
+        let mut placed: Vec<(NodeId, Affine)> = [once, twice, repeated, masked, owner, twice].map(|id| (id, aside)).to_vec();
+        placed.extend((0..20).map(|_| (doc.alloc_id(), aside)));
+        let xs = |d: &Document| -> Vec<Option<f64>> {
+            let x = |n: &Node| if let NodeKind::Image(im) = &n.kind { Some(im.xf.as_coeffs()[4]) } else { None };
+            let on_layer = d.layers[0].children().unwrap();
+            on_layer.iter().map(|n| x(n)).chain([x(&on_layer[4].extras().mask.as_ref().unwrap().art)]).collect()
+        };
+
+        let walks = vectorcraft_doc::tree_walks();
+        let moved = elsewhere(&doc, &placed).unwrap();
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
+        assert_eq!(xs(&moved), [Some(200.0), Some(400.0), Some(200.0), Some(0.0), None, Some(0.0)]);
+        assert_eq!(xs(&doc), [Some(0.0), Some(0.0), Some(0.0), Some(0.0), None, Some(0.0)], "the document keeps the first placement");
+        assert!(elsewhere(&doc, &placed[6..]).is_none(), "none of the images is on the layers");
+
+        // The page's type at the images' first placement, at the other one, and at neither.
+        let object = |x: f64| {
+            let text = craft_geom::shapes::rectangle(Rect::new(x + 2.0, 2.0, x + 8.0, 8.0));
+            vec![Arc::new(Node::path(NodeId(9000), text, Default::default()))]
+        };
+        let walks = vectorcraft_doc::tree_walks();
+        assert_eq!(outside_placed_files(&[object(0.0), object(400.0), object(600.0)], &doc, &placed), [object(600.0)]);
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document for the page's type");
+        let walks = vectorcraft_doc::tree_walks();
+        assert!(outside_placed_files(&[], &doc, &placed).is_empty());
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 0, "no type to look for");
+        let walks = vectorcraft_doc::tree_walks();
+        assert!(in_placed_files(&[object(0.0), object(400.0)], &doc, &placed));
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document for type inside placed files");
+        assert!(!in_placed_files(&[object(600.0)], &doc, &placed));
     }
 
     /// Area type wrapped around a placed image flows around it at the image's other placement.
