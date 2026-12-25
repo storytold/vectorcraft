@@ -15,7 +15,7 @@ use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::symbol_overrides::{dynamic_art, scales_art_strokes};
 use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
 
-use super::super::brushsym::drawn_symbols;
+use super::super::brushsym::placed_symbols;
 use super::report::FlattenReport;
 use super::{is_container, needs_shown};
 
@@ -33,7 +33,7 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     }
     let anchored = symbols_with(doc, &holds_anchored_paint);
     // Type can still show a deleted symbol inline, which draws nothing: no new symbol takes its name.
-    let mut names = drawn_symbols(doc);
+    let mut names: HashSet<String> = placed_symbols(doc, vec![]).into_iter().collect();
     names.extend(doc.symbols.iter().map(|s| s.name.clone()));
     let mut sizing = Sizing {
         out: doc.clone(),
@@ -62,7 +62,7 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     }
     // What still draws these: instances at the size of the art, inline graphics and live objects.
     // They change once all others are made from the art they had.
-    let drawn = drawn_symbols(&sizing.out);
+    let drawn = placed_symbols(&sizing.out, vec![]);
     let mut definitions = vec![];
     for (i, s) in doc.symbols.iter().enumerate().filter(|(_, s)| drawn.contains(&s.name) || in_placed_document(&s.name)) {
         sizing.within.push(s.name.clone());
@@ -166,12 +166,12 @@ struct Sizing {
 }
 
 impl Sizing {
-    /// The symbols that nothing in the document draws ([`drawn_symbols`]), among those made here and
+    /// The symbols that nothing in the document draws ([`placed_symbols`]), among those made here and
     /// those they replace. Their images would be made, and their resolution reported, for no one.
     /// The symbols of placed documents stay ([`in_placed_document`]).
     fn undrawn(&self) -> HashSet<String> {
         let own = |(look, name): (&Look, &Option<String>)| name.clone().map(|name| [look.0.clone(), name]);
-        let drawn = drawn_symbols(&self.out);
+        let drawn = placed_symbols(&self.out, vec![]);
         let names = self.made.iter().filter_map(own).flatten();
         names.filter(|name| !drawn.contains(name) && !in_placed_document(name)).collect()
     }

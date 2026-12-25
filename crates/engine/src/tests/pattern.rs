@@ -817,7 +817,7 @@ fn cancel_new_pattern_forgets_hidden_paints_and_new_art_defaults() {
         unit_box: true,
     });
     let attrs = json!({"fill": p, "stroke": p, "size": 12});
-    d.char_styles.push(vectorcraft_doc::TextStyleDef { name: "Char".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(vectorcraft_doc::TextStyleDef::new("Char", attrs.as_object().unwrap().clone()));
     if let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) {
         text.runs[0].style.fill = p.clone();
     }
@@ -1221,7 +1221,7 @@ fn paint_outside_the_layers(s: &mut Session, name: &str) {
         unit_box: true,
     });
     let attrs = json!({"fill": p});
-    d.char_styles.push(vectorcraft_doc::TextStyleDef { name: "Char".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(vectorcraft_doc::TextStyleDef::new("Char", attrs.as_object().unwrap().clone()));
     if let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) {
         text.runs[0].style.fill = p.clone();
     }

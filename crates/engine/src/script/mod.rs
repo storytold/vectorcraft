@@ -612,19 +612,20 @@ impl Choices {
 /// The preferences after a run: `current`, the session's, which the app may have changed while the
 /// run went on, with each preference the run changed from `start` set to the run's value. A
 /// preference the run emptied, which is then left out of the saved form, is left out of the result.
-/// The values scripts store with `app.preferences` are merged the same way one key at a time.
+/// The values scripts store with `app.preferences` are merged the same way one key at a time, and the
+/// perspective grid presets the run imported are added to the saved ones.
 fn merged_prefs(start: &crate::Prefs, run: &crate::Prefs, current: &crate::Prefs) -> crate::Prefs {
-    const SCRIPT_KEYS: &str = "scriptPreferences";
+    const MERGED_BELOW: [&str; 2] = ["scriptPreferences", "perspectivePresets"];
     let (Ok(Value::Object(start_json)), Ok(Value::Object(run_json)), Ok(Value::Object(mut out))) =
         (serde_json::to_value(start), serde_json::to_value(run), serde_json::to_value(current))
     else {
         return current.clone();
     };
-    for key in start_json.keys().filter(|k| *k != SCRIPT_KEYS && !run_json.contains_key(*k)) {
+    for key in start_json.keys().filter(|k| !MERGED_BELOW.contains(&k.as_str()) && !run_json.contains_key(*k)) {
         out.remove(key);
     }
     for (key, value) in run_json {
-        if key != SCRIPT_KEYS && start_json.get(&key) != Some(&value) {
+        if !MERGED_BELOW.contains(&key.as_str()) && start_json.get(&key) != Some(&value) {
             out.insert(key, value);
         }
     }
@@ -638,6 +639,7 @@ fn merged_prefs(start: &crate::Prefs, run: &crate::Prefs, current: &crate::Prefs
             script.insert(key.clone(), value.clone());
         }
     }
+    cmd::perspgrid::merge_run_presets(&start.perspective_presets, &run.perspective_presets, &mut merged.perspective_presets);
     merged
 }
 
@@ -2139,6 +2141,13 @@ impl Session {
     /// [`Self::script_pump`]? While one is, the commands that change anything are refused.
     pub fn script_running(&self) -> bool {
         self.script_key.is_some() || !self.script_queue.is_empty()
+    }
+
+    /// How many runs started in this session, which is the number of the run that started last. A
+    /// caller that waits for the run it started compares it, since another run replaces that run's
+    /// report ([`Self::script_report`]).
+    pub fn script_run_count(&self) -> u64 {
+        self.script_runs
     }
 
     /// The named engine of the running script.

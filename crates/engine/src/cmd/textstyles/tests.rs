@@ -1,5 +1,7 @@
 use super::*;
 
+mod paragraph_characters;
+
 #[test]
 fn a_style_can_replace_or_clear_the_fonts_optional_selectors() {
     let before = CharStyle {
@@ -971,7 +973,7 @@ fn new_styles_trim_their_names_as_a_rename_does() {
     }
     // A style whose name has spaces around it, as a saved file can hold, is copied under the
     // trimmed name, numbered past the copies there are.
-    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef { name: " Old ".into(), attrs: Map::new() });
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef::new(" Old ", Map::new()));
     s.execute("charStyle.new", &json!({"name": "Old copy"})).unwrap();
     assert_eq!(s.execute("charStyle.duplicate", &json!({"name": " Old "})).unwrap()["name"], "Old copy 2");
 }
@@ -1076,12 +1078,95 @@ fn styles_file(char: &[(&str, Value)], para: &[(&str, Value)]) -> String {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let mut d = (*s.doc().unwrap().doc).clone();
-    let defs = |v: &[(&str, Value)]| {
-        v.iter().map(|(n, a)| TextStyleDef { name: n.to_string(), attrs: a.as_object().cloned().unwrap_or_default() }).collect::<Vec<_>>()
-    };
+    let defs = |v: &[(&str, Value)]| v.iter().map(|(n, a)| TextStyleDef::new(*n, a.as_object().cloned().unwrap_or_default())).collect::<Vec<_>>();
     d.char_styles = defs(char).into();
     d.para_styles = defs(para).into();
     vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))
+}
+
+/// The attributes of the style `Body` of each kind, as a file that writes its numbers whole stores
+/// them.
+fn whole_number_styles() -> (Value, Value) {
+    (json!({"size": 20, "stroke_width": 2}), json!({"left_indent": 12, "tabs": [{"position": 36, "align": "left", "alignOn": "."}]}))
+}
+
+/// An opened file with type in the character and paragraph styles `Body` ([`whole_number_styles`]).
+fn opened_with_whole_numbers() -> (Session, u64) {
+    let (char, para) = whole_number_styles();
+    let (mut s, id) = session_with_text("Title");
+    for (p, attrs) in [("charStyle", &char), ("paraStyle", &para)] {
+        s.execute(&format!("{p}.new"), &json!({"name": "Body", "attrs": attrs})).unwrap();
+        s.execute(&format!("{p}.apply"), &json!({"name": "Body", "id": id})).unwrap();
+    }
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.char_styles[0].attrs = char.as_object().unwrap().clone();
+    d.para_styles[0].attrs = para.as_object().unwrap().clone();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false));
+    s.execute("document.open", &json!({"name": "whole.vectorcraft", "dataBase64": data})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!((json!(d.char_styles[0].attrs), json!(d.para_styles[0].attrs)), (char, para), "the file's styles open as saved");
+    (s, id)
+}
+
+/// A style of an opened file that stores its numbers whole (`2`, not `2.0`) is the style its type
+/// has: the type follows a changed and a removed attribute, giving the style the values it has
+/// records no undo step, and loading the same style again adds none.
+#[test]
+fn a_files_whole_numbers_match_the_type_in_its_styles() {
+    let (mut s, id) = opened_with_whole_numbers();
+    let undo = s.doc().unwrap().history.undo.len();
+    let (char, para) = whole_number_styles();
+    for (p, attrs) in [("charStyle", &char), ("paraStyle", &para)] {
+        s.execute(&format!("{p}.setAttrs"), &json!({"name": "Body", "attrs": attrs})).unwrap();
+        s.execute(&format!("{p}.edit"), &json!({"name": "Body", "to": "Body", "attrs": attrs})).unwrap();
+        let file = [("Body", attrs.clone())];
+        let r = s.execute(&format!("{p}.load"), &json!({"dataBase64": styles_file(&file, &file), "name": "Other.vectorcraft"}));
+        assert_eq!(r.unwrap(), json!({"added": [], "existing": ["Body"], "skipped": []}), "{p}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{p}: the style has these values");
+    }
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"size": 20, "stroke_width": 5}})).unwrap();
+    s.execute("paraStyle.setAttrs", &json!({"name": "Body", "attrs": {"left_indent": 30, "tabs": []}})).unwrap();
+    let style = &runs(&s, id)[0].style;
+    assert_eq!((style.size, style.stroke_width), (20.0, 5.0));
+    let para = &paras(&s, id)[0];
+    assert_eq!((para.left_indent, para.tabs.len()), (30.0, 0));
+
+    let (mut s, id) = opened_with_whole_numbers();
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"size": 20}})).unwrap();
+    s.execute("paraStyle.setAttrs", &json!({"name": "Body", "attrs": {}})).unwrap();
+    let style = &runs(&s, id)[0].style;
+    assert_eq!((style.size, style.stroke_width), (20.0, CharStyle::default().stroke_width));
+    let para = &paras(&s, id)[0];
+    assert_eq!((para.left_indent, para.tabs.len()), (0.0, 0));
+}
+
+/// A paragraph style whose file stores a count as `6.0` does not read; giving it the same count, or
+/// loading a good style of its name, does not take it for the good style.
+#[test]
+fn a_style_that_does_not_read_is_not_the_same_style() {
+    let good = json!({"hyphenation": {"words_longer_than": 6}});
+    let (mut s, id) = session_with_text("Title");
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": good})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).para_styles[0].attrs["hyphenation"]["words_longer_than"] = json!(6.0);
+    let apply = json!({"name": "Body", "id": id});
+    assert!(s.execute("paraStyle.apply", &apply).is_err(), "the count does not read");
+    let data = styles_file(&[], &[("Body", good.clone())]);
+    let r = s.execute("paraStyle.load", &json!({"dataBase64": data, "name": "Other.vectorcraft"})).unwrap();
+    assert_eq!(r["added"], json!(["Body 2"]));
+    s.execute("paraStyle.setAttrs", &json!({"name": "Body", "attrs": good})).unwrap();
+    s.execute("paraStyle.apply", &apply).unwrap();
+    assert_eq!(paras(&s, id)[0].hyphenation.words_longer_than, 6);
+}
+
+/// A style that sets a font and its Variable Font settings keeps them for its type when a file
+/// stores a setting as a whole number.
+#[test]
+fn a_font_change_keeps_whole_number_variable_font_settings() {
+    let before = CharStyle::default();
+    let st = CharStyle { font_family: "Two".into(), font_axes: [("wght".to_string(), 600.0)].into(), ..before.clone() };
+    let kept = |attrs: Value| font_change(&before, st.clone(), attrs.as_object().unwrap()).font_axes.get("wght").copied();
+    assert_eq!(kept(json!({"font_family": "Two", "fontAxes": {"wght": 600}})), Some(600.0));
+    assert_eq!(kept(json!({"font_family": "Two", "fontAxes": {"wght": 700}})), None);
 }
 
 /// Load Character Styles and Load Paragraph Styles copy the other document's styles of their kind
@@ -1331,7 +1416,7 @@ fn a_style_in_a_loop_is_not_matched_to_a_style_that_paints_with_another_pattern(
     let square = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap()["id"].clone();
     s.execute("object.pattern.make", &json!({"name": "Dots", "edit": false, "ids": [square]})).unwrap();
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    doc.char_styles.push(TextStyleDef { name: "Accent".into(), attrs: painted });
+    doc.char_styles.push(TextStyleDef::new("Accent", painted));
     let load = json!({"dataBase64": data, "name": "Other.vectorcraft"});
     let r = s.execute("charStyle.load", &load).unwrap();
     assert_eq!(r["added"], json!(["Accent 2"]), "{r}");
@@ -1348,7 +1433,7 @@ fn a_style_in_a_loop_is_not_matched_to_a_style_that_paints_with_another_pattern(
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let at = doc.char_styles.iter().position(|c| c.name == "Accent 2").unwrap();
     doc.char_styles[at].name = "Accent 3".into();
-    let copy = TextStyleDef { name: "Accent 2".into(), attrs: doc.char_styles[at].attrs.clone() };
+    let copy = TextStyleDef::new("Accent 2", doc.char_styles[at].attrs.clone());
     doc.char_styles.insert(at, copy);
     let tile = doc.patterns.iter_mut().find(|p| p.name == "Dots 2").unwrap();
     let NodeKind::Text(text) = &mut std::sync::Arc::make_mut(&mut tile.art[0]).kind else { panic!("pattern art should be type") };
@@ -1927,10 +2012,13 @@ fn char_style_start_only_capture_affinity_controls() {
 #[test]
 fn para_style_range_capture_samples_start_paragraph() {
     for redefine in [false, true] {
-        for (start, end, justify) in [(0, 7, "Left"), (4, 7, "Right"), (4, 0, "Right")] {
+        // 5 to 0: the caret is after the "T", whose size it takes.
+        for (start, end, justify, size) in [(0, 7, "Left", 10.0), (4, 7, "Right", 24.0), (4, 0, "Right", 24.0), (5, 0, "Right", 24.0)] {
             let (mut s, id) = session_with_text("One\nTwo");
             s.execute("text.setStyle", &json!({"id": id, "justify": "left"})).unwrap();
             s.execute("text.setStyle", &json!({"id": id, "start": 4, "end": 7, "justify": "right"})).unwrap();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 4, "size": 10.0})).unwrap();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 4, "end": 7, "size": 24.0})).unwrap();
             if redefine {
                 s.execute("paraStyle.new", &json!({"name": "Captured", "attrs": {"justify": "Center"}})).unwrap();
             }
@@ -1942,6 +2030,7 @@ fn para_style_range_capture_samples_start_paragraph() {
             let st = s.doc().unwrap();
             let def = st.doc.para_styles.iter().find(|d| d.name == "Captured").unwrap();
             assert_eq!(def.attrs["justify"], json!(justify), "paragraph capture still samples start, not the end or a normalized range");
+            assert_eq!(def.char_attrs["size"], json!(size), "{start} to {end}: the characters are those at start too");
             assert_eq!(st.doc.node(NodeId(id)), before.node(NodeId(id)));
             assert_eq!(st.selection, selection);
             assert_eq!(st.history.undo.len(), undo + 1);

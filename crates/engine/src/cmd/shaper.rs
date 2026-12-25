@@ -576,6 +576,16 @@ fn source_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.parent_of(source).filter(|g| doc.node(*g).and_then(source_group).is_some_and(|s| s.id == source))
 }
 
+/// Fails when one of `rows` is a Shaper Group's sources group, the row that holds its original shapes: without it
+/// the group has nothing to draw and is removed ([`refresh`]), and the shapes moved out are transparent.
+pub(super) fn keep_source_groups(doc: &Document, rows: &[NodeId]) -> Result<()> {
+    let holds_originals = |id: &NodeId| doc.parent_of(*id).and_then(|g| doc.node(g)).and_then(source_group).is_some_and(|s| s.id == *id);
+    if rows.iter().any(holds_originals) {
+        return Err(EngineError::Other("a Shaper Group's sources group stays in the group: move the shapes in it instead".into()));
+    }
+    Ok(())
+}
+
 /// The objects a scribble may take: everything the Selection tool reaches, or in isolation mode the
 /// objects in the isolated layer or plain group, else the isolated object itself (a Shaper Group in
 /// Construction mode or with an original source isolated).
