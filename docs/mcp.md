@@ -29,7 +29,9 @@ restart, also one saved from another VectorCraft window. Only the person
 changes these settings: a click, key or `prefs.agents` request from an agent or a `--control` client changes
 none of them. With the suite's `AI-MCP` flag, the ArtCraft Launcher's
 *Settings › AI agents* switch decides instead, the same for every Craft app, and the page shows the folders and
-the closed-app choice as well. VectorCraft writes no MCP client configuration of its own.
+the closed-app choice as well. VectorCraft writes no MCP client configuration of its own: the page has a setup
+command and a JSON configuration to copy (see [The open window](#the-open-window)), and neither holds the port or
+the token. A copy that an agent's click asks for leaves the clipboard as it was.
 
 While agents may use VectorCraft, the open window serves its control channel on loopback and publishes
 `agent-connection.json` (port, process id, token file) in its settings folder; the token stays in
@@ -947,9 +949,19 @@ command, with the arguments below. Nothing else needs to run first. There are tw
 ### The open window
 
 1. In VectorCraft, open *Edit › Preferences › AI Integrations*, turn on **Let AI agents use this window**, keep **Allow
-   Agent Control** on and click OK. The window starts serving agents at once, on a free port (or the Control
+   Agent Control** on and click Apply. The window starts serving agents at once, on a free port (or the Control
    Port you set).
-2. Register plain `mcp`, with no folders and no `--headless`:
+2. On the same page, under *Connect an AI App*, press **Copy Setup Command** and run the copied command in a
+   terminal, or press **Copy JSON Configuration** for a client that reads its servers from a file. Both hold the
+   path of this install's `vectorcraft-cli`, and the command quotes it where it has spaces; a Flatpak runs the tool
+   through `flatpak run`, and an AppImage through the `.AppImage` file with `--cli`. The command registers the server
+   for every folder (`--scope user`). When the window was started with `VECTORCRAFT_CONFIG_DIR`, both pass it on.
+   After VectorCraft moves, or an update gives the AppImage file a new name, run
+   `claude mcp remove --scope user vectorcraft` and then the new command: `claude mcp add` refuses a name it already has.
+   The page has no command to copy while the saved settings keep agents out, in a window started with `--control`,
+   or while the app runs from a disk image; it says what to do instead.
+
+To register plain `mcp` by hand, give it no folders and no `--headless`:
 
 ```sh
 claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp

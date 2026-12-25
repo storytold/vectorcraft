@@ -220,7 +220,8 @@ Cargo's `bin` folder with its fonts compiled in, and release packages ship it be
 `Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
-(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
+(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`. **Copy Setup Command** on
+that page copies this command with your install's path in it:
 
 ```sh
 claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp

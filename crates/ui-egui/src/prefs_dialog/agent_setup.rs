@@ -1,0 +1,68 @@
+//! Preferences › AI Integrations › Connect an AI App: the command that registers this install's `vectorcraft-cli mcp`
+//! with an MCP client, and buttons that copy it and the JSON for clients set up in a file
+//! ([`AgentSetup`](crate::agents::AgentSetup)). It changes no preference and writes no other app's settings.
+
+use craft::theme::TypeRole;
+use craft::theme::variant::Tone;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Politeness, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::notices::{Notice, NoticeLayout};
+use craft::ui::text::SelectableText;
+
+use super::PrefsWindow;
+use crate::VectorcraftApp;
+
+/// What the last press of a copy button did: the line that says what was copied, in English, or the clipboard's error.
+pub(super) type Copied = Result<&'static str, String>;
+
+/// Shows the section. A copy reaches the clipboard at once; one an agent's input asks for is dropped, and says nothing.
+pub(super) fn show(app: &mut VectorcraftApp, w: &mut PrefsWindow, ui: &mut egui::Ui) {
+    let Some(setup) = app.agents.as_mut().map(|agents| agents.setup()) else { return };
+    let mut copy = None;
+    Stack::new().id_salt("prefs-agent-setup").label(tl!("Connect an AI App")).fill_width().show(ui, |ui, _| {
+        Text::new(tl!("Connect an AI App")).role(TypeRole::BodyStrong).show(ui);
+        let setup = match &setup {
+            Ok(setup) => setup,
+            Err(problem) => {
+                Text::new(problem.text()).shade(Shade::Muted).show(ui);
+                return;
+            }
+        };
+        Text::new(tl!(
+            "Run the setup command in a terminal to add VectorCraft to Claude Code. For an AI app that lists its MCP servers in a JSON file, copy the JSON configuration into that file."
+        ))
+        .shade(Shade::Muted)
+        .show(ui);
+        if setup.in_app_image() {
+            Text::new(tl!(
+                "An update can change the name of the AppImage file. If it does, run “claude mcp remove --scope user vectorcraft”, then run the new setup command."
+            ))
+            .shade(Shade::Muted)
+            .show(ui);
+        }
+        let command = setup.command();
+        SelectableText::new(tl!("Setup Command"), &command).mono().multiline().show(ui);
+        Row::new().wrap(true).show(ui, |ui, _| {
+            if Button::new(tl!("Copy Setup Command")).show(ui).clicked() {
+                copy = Some((command.clone(), tl_later!("Setup command copied.")));
+            }
+            if Button::new(tl!("Copy JSON Configuration")).show(ui).clicked() {
+                copy = Some((setup.json(), tl_later!("JSON configuration copied.")));
+            }
+        });
+    });
+    if let Some((text, done)) = copy {
+        w.agent_setup_copied = app.copy_text_now(&text).map(|written| written.then_some(done)).transpose();
+    }
+    let Some(copied) = &w.agent_setup_copied else { return };
+    let notice = match copied {
+        Ok(done) => Notice::new(Tone::Neutral, tl!(*done)).announce(Politeness::Polite),
+        Err(e) => {
+            let message = crate::i18n::fmt(tl!("Couldn't copy to the system clipboard: {error}"), &[("error", e)]);
+            Notice::new(Tone::Bad, message).announce(Politeness::Assertive)
+        }
+    };
+    notice.layout(NoticeLayout::Inline).show(ui);
+}

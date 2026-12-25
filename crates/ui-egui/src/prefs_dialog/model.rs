@@ -139,7 +139,8 @@ pub(super) const AGENTS_KEY: &str = "integrations";
 /// choice. Without it, Let AI agents use this window ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent)
 /// comes first, under a line that says what it does, then the page's Allow Agent Control (a veto either way) and
 /// Control Port. A pass driven by the agent link or the control channel (a simulated click or key) changes none of
-/// them: an agent can't grant itself access. Returns whether the draft changed.
+/// them: an agent can't grant itself access. The setup command for an AI app ends the page either way
+/// ([`super::agent_setup`]). Returns whether the draft changed.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
     use craft::ui::choice::Checkbox;
@@ -164,6 +165,7 @@ fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
         }
     }
     changed |= craft::automation::ui::agents::AgentsPage::new(AGENTS_KEY, &mut live.w.draft, &status).mcp_flag(mcp_flag).show(ui).changed;
+    super::agent_setup::show(live.app, live.w, ui);
     if changed && live.app.automation_is_acting() {
         if let Some(before) = before {
             live.w.draft.set(AGENTS_KEY, &before);
@@ -723,7 +725,7 @@ impl PreferencesModel for Live<'_> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.app.agents.is_some() {
             use crate::agents::PAGE_TITLE;
-            let keywords = "agents AI MCP ArtCraft Launcher control port folders";
+            let keywords = "agents AI MCP ArtCraft Launcher control port folders setup command JSON Claude Code vectorcraft-cli";
             pages.push(PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false));
         }
         pages

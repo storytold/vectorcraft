@@ -1706,12 +1706,18 @@ impl VectorcraftApp {
         }
     }
 
-    /// Writes `text` to the system clipboard at once, for a copy button that shows why a write failed.
-    pub(crate) fn copy_text_now(&mut self, text: &str) -> Result<(), String> {
-        if self.clipboard.write_text(text).map_err(|e| e.to_string())? == Written::Written {
+    /// Writes `text` to the system clipboard at once, for a copy button that shows why a write failed. `false` when
+    /// injected input asked for the copy, which leaves the clipboard as it was.
+    pub(crate) fn copy_text_now(&mut self, text: &str) -> Result<bool, String> {
+        let written = self.clipboard.write_text(text).map_err(|e| e.to_string())? == Written::Written;
+        if written {
+            // The formats of an earlier Copy not written yet would replace the text. A failed write keeps them.
+            self.drop_unwritten_formats();
+            // The text is not the art in the internal clipboard: a paste takes it as another app's copy.
+            self.clipboard.forget_ours();
             self.clipboard_publishing.replace_import();
         }
-        Ok(())
+        Ok(written)
     }
 
     /// End of a frame: when something copied text or a picture through egui this frame (a text

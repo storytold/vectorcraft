@@ -2552,6 +2552,91 @@ fn only_the_persons_click_lets_agents_use_the_window() {
     assert!(on(&a), "the person's click");
 }
 
+/// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
+/// space in its name, or where `setup` found no command.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>) -> VectorcraftApp {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    let install = std::path::Path::new("/Apps/Vector Craft/vectorcraft");
+    let setup = problem.map_or_else(|| crate::agents::AgentSetup::of(install, |_| None, |_| true), Err);
+    let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
+        .with_default_folder(None)
+        .with_connect_agents(true)
+        .with_setup(setup);
+    let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), services)).with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a
+}
+
+/// Whether the settled window says something that starts with `line`, on screen or to a screen reader.
+#[cfg(not(target_arch = "wasm32"))]
+fn says(a: &mut VectorcraftApp, line: &str) -> bool {
+    let tree = settled_tree(a);
+    names(&tree).iter().chain(&painted_texts(a)).any(|text| text.starts_with(line))
+}
+
+/// AI Integrations shows the setup command, and its buttons put the command or the JSON on the system clipboard and say
+/// so, without changing a preference.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agent_setup_buttons_copy_the_command_and_the_json() {
+    use egui::accesskit::Role;
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    let (_, copy_command) = the_control(&mut a, "Copy Setup Command", Role::Button);
+    let tree = settled_tree(&mut a);
+    let shown = tree.nodes.iter().find(|(_, n)| n.label() == Some("Setup Command")).and_then(|(_, n)| n.value()).unwrap_or_default();
+    assert!(shown.starts_with("claude mcp add ") && shown.contains("Vector Craft"), "{shown}");
+
+    click_at(&mut a, copy_command);
+    assert_eq!(a.system_clipboard_text().as_deref(), Some(shown));
+    assert!(says(&mut a, "Setup command copied."));
+
+    let (_, copy_json) = the_control(&mut a, "Copy JSON Configuration", Role::Button);
+    click_at(&mut a, copy_json);
+    let json: Value = serde_json::from_str(&a.system_clipboard_text().unwrap()).unwrap();
+    assert_eq!(json["mcpServers"]["vectorcraft"]["args"], json!(["mcp"]));
+    assert!(says(&mut a, "JSON configuration copied."));
+
+    let w = a.prefs.as_ref().unwrap();
+    assert_eq!(w.draft.get::<Value>("integrations"), w.opened.get::<Value>("integrations"));
+}
+
+/// A copy the system clipboard refuses says why, and one an agent's click asks for changes nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agent_setup_copy_that_fails_or_an_agent_asks_for_leaves_the_clipboard() {
+    use egui::accesskit::Role;
+    let refusing = Services { clipboard: Some(Box::new(crate::tests_sysclip::write_refusing_clipboard("Older words"))), ..Default::default() };
+    let mut a = with_agent_setup(refusing, None);
+    let (_, copy) = the_control(&mut a, "Copy Setup Command", Role::Button);
+    click_at(&mut a, copy);
+    assert!(says(&mut a, "Couldn't copy to the system clipboard: "));
+    assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"));
+
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    settled_tree(&mut a);
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let control = json!({"control": {"name": "Copy Setup Command", "role": "Button"}});
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", control);
+    if let craft::automation::Reply::Done(r) = crate::control::handle(&mut a, &ctx, &request) {
+        assert_eq!(r["ok"], true, "the agent's click: {r}");
+    }
+    settled_tree(&mut a);
+    assert!(a.prefs.as_ref().is_some_and(|w| w.automated), "the agent's click reached the window");
+    assert_eq!(a.system_clipboard_text(), None);
+}
+
+/// Where the command-line tool is missing, the page says so and has nothing to copy.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_install_without_the_tool_offers_no_setup_command() {
+    let mut a = with_agent_setup(Services::default(), Some(crate::agents::SetupProblem::NoCli));
+    let tree = settled_tree(&mut a);
+    assert!(names(&tree).iter().all(|name| !name.starts_with("Copy Setup") && !name.starts_with("Copy JSON")));
+    assert!(says(&mut a, "vectorcraft-cli was not found beside VectorCraft"));
+}
+
 /// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own
 /// widgets are laid out right to left.
 fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
