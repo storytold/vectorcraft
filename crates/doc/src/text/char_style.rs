@@ -267,8 +267,9 @@ pub struct CharStyle {
 
 /// What new type takes from the program where no style and no document setting gives it a value: the
 /// default language of Preferences › Hyphenation, and the em box center alignment of a Japanese
-/// interface. Characters that still have such a value follow their styles, and get it back where no
-/// style sets the attribute. Setting the attribute on the characters clears it here.
+/// interface. Characters that still have such a value follow their styles, and get it back when a
+/// redefined style, another paragraph style or Clear Overrides leaves the attribute unset. Setting
+/// the attribute on the characters clears it here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct NewTypeDefaults {
     /// As [`CharStyle::language`] holds it.

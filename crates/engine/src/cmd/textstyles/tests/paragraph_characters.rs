@@ -496,7 +496,8 @@ fn a_reopened_document_keeps_what_nobody_set() {
 }
 
 /// A character style, applied or redefined, and a redefined Normal style replace the language and
-/// alignment that nobody set. They come back once no style sets them, and with Clear Overrides.
+/// alignment that nobody set. They come back when a redefined style no longer sets them, and with
+/// Clear Overrides. A style applied without it leaves them as the other attributes it does not set.
 #[test]
 fn a_character_style_replaces_the_language_and_alignment_nobody_set() {
     let (mut s, id) = german_japanese_session();
@@ -510,12 +511,34 @@ fn a_character_style_replaces_the_language_and_alignment_nobody_set() {
     s.execute("charStyle.new", &json!({"name": "Emphasis", "attrs": {"tracking": 50.0}})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Emphasis", "id": id})).unwrap();
     assert_eq!(language_and_align(&s, id), made_with());
-    assert_eq!(define(&mut s, "Emphasis", given), body_gives());
+    assert_eq!(define(&mut s, "Emphasis", given.clone()), body_gives());
     assert_eq!(define(&mut s, "Emphasis", json!({"tracking": 20.0})), made_with());
     s.execute("text.setFormat", &json!({"ids": [id], "tracking": 70.0})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Emphasis", "id": id, "clearOverrides": true})).unwrap();
     assert_eq!(language_and_align(&s, id), made_with());
     assert_eq!(runs(&s, id)[0].style.tracking, 20.0);
+    assert_eq!(define(&mut s, "Emphasis", given), body_gives());
+    for (clear, look) in [(false, body_gives()), (true, made_with())] {
+        s.execute("charStyle.apply", &json!({"name": NORMAL_CHAR, "id": id, "clearOverrides": clear})).unwrap();
+        assert_eq!(language_and_align(&s, id), look, "clear: {clear}");
+    }
+}
+
+/// A redefined character style or Normal style that sets a language reaches type in the document's
+/// language, and gives that language back when it no longer sets one.
+#[test]
+fn a_redefined_character_style_reaches_type_in_the_documents_language() {
+    for name in [NORMAL_CHAR, "Emphasis"] {
+        let (mut s, id) = session_with_text("One two");
+        s.execute("document.setup", &json!({"language": "German"})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id], "language": "de"})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Emphasis", "attrs": {"tracking": 50.0}})).unwrap();
+        s.execute("charStyle.apply", &json!({"name": name, "id": id})).unwrap();
+        for (attrs, language) in [(json!({"language": "fr"}), "fr"), (json!({"tracking": 20.0}), "de")] {
+            s.execute("charStyle.setAttrs", &json!({"name": name, "attrs": attrs})).unwrap();
+            assert_eq!(language_and_align(&s, id).0.as_deref(), Some(language), "{name}");
+        }
+    }
 }
 
 /// Clear Overrides leaves type in the document's language where no style sets one.
@@ -548,6 +571,28 @@ fn a_noted_alignment_follows_a_style_in_a_replay() {
         assert_eq!(language_and_align(&s, id).1, after, "noted: {noted}");
         let refused = s.execute("charStyle.new", &json!({"name": "Mark", "attrs": {"newType": {"language": "de"}}}));
         assert!(refused.unwrap_err().to_string().contains("unknown attribute `newType`"));
+    }
+}
+
+/// `charAlignFromInterface: false` makes the alignment of a Japanese interface the type's own, also
+/// in a replay of the journal's entry in another interface language. Left out, it follows a style.
+#[test]
+fn the_alignment_of_the_interface_can_be_the_types_own() {
+    use vectorcraft_doc::CharAlign::{EmBoxCenter, IcfTop};
+    for (own, after) in [(false, IcfTop), (true, EmBoxCenter)] {
+        let mut p = json!({"x": 10, "y": 90, "text": "Three"});
+        if own {
+            p["charAlignFromInterface"] = json!(false);
+        }
+        for interface in ["ja", "en"] {
+            let (mut s, _) = german_japanese_session();
+            s.ui_language = Some(interface.into());
+            let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+            p = s.journal.last().unwrap().1.clone();
+            assert_eq!(language_and_align(&s, id).1, EmBoxCenter, "{interface}");
+            s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+            assert_eq!(language_and_align(&s, id).1, after, "own: {own}, {interface}");
+        }
     }
 }
 
