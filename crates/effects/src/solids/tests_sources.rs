@@ -782,10 +782,11 @@ fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves(
     let mut hidden = rect(35, 0.0, 0.0, 40.0, 40.0, 0.0);
     hidden.visible = false;
     assert_eq!(fewest(&repeater(vec![blend(30, 3), hidden])), 0);
+    // The original shapes of a Shaper group are not drawn.
+    let square = |id| rect(id, 0.0, 0.0, 40.0, 40.0, 0.0);
+    assert_eq!(counted(shaper_group(36, vec![square(37), square(38)], vec![square(39)])), 1);
     assert_eq!(counted(mesh(50, 2, 3, |_| 0.5)), 6, "a piece for each patch");
     assert_eq!(counted(intertwine(50)), 2, "the members, without the raised part");
-    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
-    assert_eq!(counted(shaper_group(50, vec![square(51), square(52), square(53)], vec![square(54), square(55)])), 2, "the shapes drawn");
 }
 
 /// The solids of a live object or a symbol instance that an envelope with Distort Appearance bends

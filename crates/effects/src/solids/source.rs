@@ -116,7 +116,8 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
         // Each patch gives at least one piece.
         NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
         NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
-        NodeKind::Group { .. } | NodeKind::Layer { .. } if n.clips() => inside(kids(n).get(1..).unwrap_or_default(), placed).0,
+        _ if n.clips() => inside(kids(n).get(1..).unwrap_or_default(), placed).0,
+        // A Shaper group's original shapes are not drawn.
         NodeKind::Group { .. } | NodeKind::Layer { .. } => inside(n.editing_children(), placed).0,
         _ => 0,
     }
@@ -124,12 +125,11 @@ fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> us
 
 /// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
 /// is one [`resolves`] takes, otherwise a group with `n`'s id, appearance and transparency holding
-/// that art (a symbol instance's symbol art from `doc`). A Shaper group
-/// becomes a plain group without its original shapes, which are not drawn, so the first piece of
-/// the art made from it is not taken for them. An error names what can't be resolved: an image, a
-/// missing symbol, art nested or numbering past the limits, or a clipping path too complex to cut
-/// the art with. `label` is the effect's name. The art is cut for the solid effect `n` carries
-/// ([`resolve_for`]).
+/// that art (a symbol instance's symbol art from `doc`). A Shaper group becomes a plain group
+/// without its original shapes, which are not drawn, so the first piece of the art made from it is
+/// not taken for them. An error names what can't be resolved: an image, a missing symbol, art nested
+/// or numbering past the limits, or a clipping path too complex to cut the art with. `label` is the
+/// effect's name. The art is cut for the solid effect `n` carries ([`resolve_for`]).
 pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
     let every_fill = super::solid(&n.appearance.effects).is_some_and(|(_, fx)| super::is_plane(&fx.id));
     resolve_for(doc, n, label, every_fill)
@@ -366,9 +366,9 @@ impl Resolver<'_> {
 
     /// The visible members of `children` as plain art: images refused, guides and the original
     /// shapes of a Shaper group among them left out, objects that [`resolves`] takes resolved into
-    /// groups with their transparency and geometry effects, groups holding them rebuilt. Also
-    /// whether any member changed: a group whose members did not is kept as it is. Each object is
-    /// visited once.
+    /// groups with their transparency and geometry effects, groups holding them rebuilt. Also whether
+    /// any member changed: a group whose members did not is kept as it is. Each object is visited
+    /// once.
     fn list(&mut self, children: &[Arc<Node>], depth: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
         let mut out = Vec::with_capacity(children.len());
         let mut changed = false;
