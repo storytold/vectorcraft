@@ -21078,6 +21078,19 @@ fn customized_labels_of_scatter_and_pie_graphs_keep_their_style() {
     assert!(g.pie_legend_in_wedges && !g.picks_legend_fill());
 }
 
+/// Legend labels with a character style that are drawn before any color, in a file that nowhere sets the black
+/// of its color mode, keep that black without the mark of a fill set on them.
+#[test]
+fn a_legend_drawn_before_any_color_keeps_the_default_black() {
+    let names = [("East", 190.0), ("West", 178.0)].map(|(name, y)| label7((326.0, y), name, 11.0, "").replace(" k\n", "")).concat();
+    let text = plain_columns("%_10 Gp\n%_15 0 Gx\n%_GX\n").replace("%_GT\nu\n", &format!("%_GT\nu\nu\n{names}U\n"));
+    let text = text.replace("0 0 0 1 k", "1 0 0 0 k").replace("0 0 0 1 K", "1 0 0 0 K");
+    assert!(text.contains(&names), "{text}");
+    let g = one_live_graph(&text);
+    assert_eq!(label_styles7(&g), [None, None, Some((11.0, black_ink()))]);
+    assert!(!g.label_styles.legend_fill_set, "{:?}", g.label_styles);
+}
+
 /// Customized labels that a graph would draw otherwise when its data changes leave it plain art with its
 /// type, and one note: labels of one kind in two styles, turned or on a hidden layer of paint, text that is
 /// none of the graph's labels, a target or part the model holds nothing for, and damaged records.

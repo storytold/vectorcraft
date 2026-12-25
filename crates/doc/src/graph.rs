@@ -232,10 +232,12 @@ impl LabelStyles {
 
     /// Is the kept legend fill the legend labels' own: set on them ([`Self::legend_fill_set`]), or not the default black
     /// of either color mode (a file saved without the mark)? Otherwise it is the default black, which edits that map the
-    /// kept paints leave as it is and which the graph draws in the document's color mode.
+    /// kept paints leave as it is and which the graph draws in the document's color mode. An RGB color with no component
+    /// above 0 is that black too: a reader keeps one so until it knows the color mode.
     pub fn legend_fill_is_own(&self) -> bool {
         use vectorcraft_color::Paint;
-        let default = |fill: &Paint| [Color::BLACK, Color::cmyk(0.0, 0.0, 0.0, 1.0)].into_iter().any(|black| *fill == Paint::solid(black));
+        let black = |c: Color| c == Color::cmyk(0.0, 0.0, 0.0, 1.0) || matches!(c, Color::Rgb { r, g, b } if r <= 0.0 && g <= 0.0 && b <= 0.0);
+        let default = |fill: &Paint| fill.color().is_some_and(|c| black(c) && *fill == Paint::solid(c));
         self.legend.as_ref().is_some_and(|st| self.legend_fill_set || !default(&st.fill))
     }
 
