@@ -2307,7 +2307,8 @@ pub(crate) fn symbol_art_with(paint_doc: Option<&Document>, art: &Node, outline:
 /// or a repeat with a 3D effect keeps all of them in order on the group, as a group with one does
 /// ([`crate::group::members_as_drawn`]); any other live object draws flat, so its 3D effects are
 /// left out ([`builds_solid`]). An Intertwine takes no geometry effects of its own, so they are left
-/// out. The art keeps the Knockout Group of `n` ([`live_knockout`]). Type in the art stays type
+/// out. The Knockout Group of the art is that of a blend, and Off for the other live objects and
+/// where a 3D effect builds a solid ([`live_knockout`]). Type in the art stays type
 /// unless geometry effects, a 3D effect or a distorted Repeater reshape it. `None` when `n` has no
 /// visible effect. With `reserve`, live art is charged while it is generated, and what outlining
 /// type and the effects add to it once `n`'s art is made; a refusal gives an empty group. The other

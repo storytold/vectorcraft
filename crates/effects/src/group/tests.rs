@@ -1329,6 +1329,47 @@ fn the_solids_of_a_live_member_never_knock_each_other_out() {
     }
 }
 
+/// An envelope or a repeat without effects of its own never knocks out its parts in the art made of
+/// what is around it: a group with a geometry effect, or another repeat with a raster effect.
+#[test]
+fn a_live_member_without_effects_never_knocks_itself_out() {
+    use vectorcraft_doc::{Knockout, RepeatSpec};
+    let warp = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square_at_100())],
+        kind: Box::new(warp),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 0.0,
+        editing: false,
+    };
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 10.0));
+    for (what, kind) in [("envelope", envelope), ("repeat", repeat)] {
+        for (own, around) in [(Knockout::On, Knockout::Off), (Knockout::Neutral, Knockout::On)] {
+            let member = Arc::new(Node { knockout: own, ..Node::new(NodeId(20), kind.clone()) });
+            let moved = effect("distort.transform", serde_json::json!({"moveH": 50}));
+            let g = with_effect(Node { knockout: around, ..Node::group(NodeId(10), vec![member]) }, moved);
+            let art = evaluate_container(None, &g).unwrap();
+            assert_eq!(art.knockout, around, "{what}: the group keeps its setting");
+            let drawn = &art.children().unwrap()[0];
+            assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{what}: {:?}", drawn.kind);
+            assert_eq!(drawn.knockout, Knockout::Off, "{what} with {own:?} in a group with {around:?}");
+        }
+        let member = Arc::new(Node { knockout: Knockout::On, ..Node::new(NodeId(20), kind) });
+        let outer = Node::new(NodeId(30), NodeKind::Repeat(RepeatSpec::grid(vec![member], 10.0, 10.0)));
+        let outer = with_effect(outer, effect("stylize.dropShadow", serde_json::json!({})));
+        let art = crate::outline_art(None, &outer, None).unwrap();
+        let copies = art.children().unwrap();
+        assert!(!copies.is_empty(), "{what}: the outer repeat has copies");
+        for copy in copies {
+            // A copy is a group of the art it places.
+            let drawn = &copy.children().unwrap()[0];
+            assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{what}: {:?}", drawn.kind);
+            assert_eq!(drawn.knockout, Knockout::Off, "{what} in a repeat with a shadow");
+        }
+    }
+}
+
 /// A nested group's Pathfinder effect runs before the outer group's geometry effects: the back
 /// square minus the front one is 50 pt wide, and offset by 10 pt it is 70 pt (offsetting the
 /// squares first leaves 50 pt).
