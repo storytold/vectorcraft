@@ -117,6 +117,11 @@ impl Pixels {
     }
 }
 
+/// The 8-bit amount stored for a decoded tint.
+pub(super) fn ink_amount(tint: f64) -> u8 {
+    (tint.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 /// What an image in a DeviceN space over CMYK lays of each ink.
 pub(super) struct Plates {
     /// Its inks, in the order of the space.
@@ -135,15 +140,15 @@ impl Plates {
         self.pixels * self.names.len()
     }
 
-    /// Does `color`, which the tint transform gives for tints `comps`, show the inks mixed
-    /// ([`mixes_inks`])?
+    /// Does the transform's color at the original tints agree with the stored 8-bit amounts?
     pub(super) fn mixed_in(&self, color: Color, comps: &[f64]) -> bool {
-        let tints: Vec<f32> = comps.iter().map(|v| v.clamp(0.0, 1.0) as f32).collect();
-        matches!(color, Color::Cmyk { c, m, y, k } if mixes_inks(&tints, &self.equivalents, [c, m, y, k]))
+        let amounts: Vec<f32> = comps.iter().map(|&v| f32::from(ink_amount(v)) / 255.0).collect();
+        matches!(color, Color::Cmyk { c, m, y, k } if mixes_inks(&amounts, &self.equivalents, [c, m, y, k]))
     }
 
     /// The `w` × `h` pixel image of these plates: a separated one, or a CMYK one when the space has
-    /// process inks only. `None` when it can't be made.
+    /// process inks only. `None` when it can't be made. The caller counts a second set of ink
+    /// bytes while the interleaved amounts are split into planes.
     pub(super) fn into_image(self, w: u32, h: u32) -> Option<ImageBlob> {
         let n = self.names.len();
         let mut plates = Vec::with_capacity(n);

@@ -1,5 +1,5 @@
 use super::filters::{Cost, Filter, Predictor, Stream, decode, decode_into, encoded_len, fax_settings, io};
-use super::pixels::{Pixels, Plates, Spec, by_rows, by_samples, masked, source};
+use super::pixels::{Pixels, Plates, Spec, by_rows, by_samples, ink_amount, masked, source};
 use super::{
     Affine, Color, DictRef, HashMap, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint, PsError,
     Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
@@ -1236,8 +1236,8 @@ impl Interp<'_> {
         }
     }
 
-    /// The image's pixels, straight RGBA, rows from the first one read, and a CMYK image's ink
-    /// amounts. Only the pixels it gives still count against the memory the program may use.
+    /// The image's pixels and any CMYK or DeviceN ink amounts, in rows from the first one read.
+    /// The returned buffers still count against the program's memory limit.
     fn decode_image(&mut self, s: Spec) -> Res<Option<Pixels>> {
         let mut held = 0;
         let img = self.decode_holding(s, &mut held);
@@ -1395,7 +1395,7 @@ impl Interp<'_> {
                     *slot = d0 + f64::from(*raw.get(c).unwrap_or(&0)) * (d1 - d0) / max;
                 }
                 if let Some(inks) = inks.as_mut().or(plates.as_mut().map(|p| &mut p.amounts)) {
-                    inks.extend(comps.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    inks.extend(comps.iter().copied().map(ink_amount));
                 }
                 let rgb = match (&space, raw.as_slice()) {
                     (Space::Gray, [v]) if bpc == 8 && decode == [0.0, 1.0] => [*v as u8; 3],
@@ -1600,12 +1600,35 @@ impl Interp<'_> {
         }
     }
 
-    /// Drop `plates` when `color`, which their space's tint transform gives for tints `comps`,
-    /// doesn't show their inks mixed. Gives the bytes that stop counting for it.
+    /// Drop `plates` when the transform's color at `comps` disagrees with the stored amounts.
+    /// Returns the freed byte count.
     fn drop_unmixed(&mut self, plates: &mut Option<Plates>, color: Color, comps: &[f64]) -> usize {
         let bytes = plates.take_if(|p| !p.mixed_in(color, comps)).map_or(0, |p| p.bytes());
         self.unalloc(bytes);
         bytes
+    }
+
+    /// Make an image from the plates and register its spot swatches if it succeeds.
+    fn plate_image(&mut self, plates: Plates, w: u32, h: u32) -> Option<ImageBlob> {
+        let bytes = plates.bytes();
+        let blob = self.alloc(bytes).ok().and_then(|()| {
+            let spots: Vec<_> =
+                plates.names.iter().cloned().zip(plates.equivalents.iter().copied()).filter(|(name, _)| !PROCESS_PLATES.contains(&&**name)).collect();
+            let blob = plates.into_image(w, h);
+            self.unalloc(bytes);
+            let blob = blob?;
+            for (name, [c, m, y, k]) in spots {
+                if self.spot_color(&name).is_none() {
+                    self.list_spot(&name, Color::cmyk(c, m, y, k));
+                }
+            }
+            Some(blob)
+        });
+        if blob.is_none() {
+            self.unalloc(bytes);
+            self.out.warn(LOST_INKS);
+        }
+        blob
     }
 
     /// Place decoded pixels in user space (its unit square through the image matrix).
@@ -1651,20 +1674,8 @@ impl Interp<'_> {
         }
         // Samples in a DeviceN space keep a plate per ink, as in PDF import, and its spot inks are
         // swatches.
-        if let Some(plates) = img.plates {
-            let spots: Vec<_> =
-                plates.names.iter().cloned().zip(plates.equivalents.iter().copied()).filter(|(name, _)| !PROCESS_PLATES.contains(&&**name)).collect();
-            let bytes = plates.bytes();
-            if let Some(blob) = plates.into_image(img.w, img.h) {
-                for (name, [c, m, y, k]) in spots {
-                    if self.spot_color(&name).is_none() {
-                        self.list_spot(&name, Color::cmyk(c, m, y, k));
-                    }
-                }
-                return self.add_image(blob, img.w, img.h, xf, mask, pixelated);
-            }
-            self.unalloc(bytes);
-            self.out.warn(LOST_INKS);
+        if let Some(blob) = img.plates.and_then(|plates| self.plate_image(plates, img.w, img.h)) {
+            return self.add_image(blob, img.w, img.h, xf, mask, pixelated);
         }
         if let Some(paint) = img.paint {
             // What it paints with a gradient or a pattern is its area, seen through the mask: all of

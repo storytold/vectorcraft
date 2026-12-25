@@ -2050,6 +2050,23 @@ fn a_devicen_image_whose_plates_would_show_other_colors_stays_rgb() {
     }
 }
 
+/// An additive transform can differ from the stored plates after tint rounding.
+#[test]
+fn a_devicen_image_whose_rounded_plates_would_show_other_colors_stays_rgb() {
+    let space = "[/DeviceN [/S1 /S2 /S3 /S4 /S5] /DeviceCMYK { add add add add 0 exch 0 0 }]";
+    let image = |data| devicen_image(space, 5, (1, 1), "", data).replace("/BitsPerComponent 8", "/BitsPerComponent 12");
+    let zero = read(&image("000 000 000 000 000 0"));
+    assert!(blob(&zero, &first_image(&zero)).is_separated());
+
+    // Each 8/4095 tint is about 0.498 of an 8-bit step and rounds to zero.
+    // Together they give 40/4095 magenta, about 2.49 steps above the stored mix.
+    let r = read(&image("008 008 008 008 008 0"));
+    assert!(!r.preview);
+    assert!(matches!(&r.warnings[..], [w] if w.contains("mix spot inks")), "{:?}", r.warnings);
+    let image = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
+    assert_eq!(blob(&r, &image).mime, "image/png");
+}
+
 /// What a transform allocates while its inks are probed stops counting once they are known.
 #[test]
 fn a_devicen_image_releases_the_arrays_allocated_by_its_probes() {
@@ -2085,4 +2102,41 @@ fn the_plates_of_a_devicen_image_are_counted_while_it_keeps_them() {
         let used = super::tests::run_looking(&devicen_image(space, 2, (1000, 1000), "", "8080"), |it| it.used().0);
         assert!((bytes..bytes + 100_000).contains(&used), "{space}: {used} bytes");
     }
+}
+
+/// An image falls back to RGB when two sets of plate bytes cannot fit together.
+#[test]
+fn a_devicen_image_stays_rgb_when_its_temporary_planes_do_not_fit() {
+    use craft_geom::{Affine, Rect};
+
+    use super::graphics::{GState, Out};
+    use super::interp::Interp;
+
+    const SIDE: u32 = 512;
+    const PIXELS: usize = SIDE as usize * SIDE as usize;
+    const MEMORY_LIMIT: usize = 1 << 30;
+    let program = devicen_image(BLACK_AND_S, 2, (SIDE, SIDE), "", "55").replace("/BitsPerComponent 8", "/BitsPerComponent 1");
+    let run = |charged| {
+        let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut it = Interp::new(program.as_bytes(), GState::default(), Out::new(Document::new(100.0, 100.0), page, frame));
+        it.alloc(charged).unwrap();
+        it.run().unwrap();
+        let used = it.used().0 - charged;
+        let image = it.out.doc.images.values().next().expect("an image");
+        let separated = image.is_separated();
+        assert!(separated || image.mime == "image/png");
+        let warnings = std::mem::take(&mut it.out.warnings);
+        it.release();
+        (used, separated, warnings)
+    };
+    let (with_plates, separated, warnings) = run(0);
+    assert!(separated && warnings.is_empty(), "{warnings:?}");
+
+    // Decoding needs 4 RGBA bytes, 2 ink bytes, and 1/4 sample byte per pixel.
+    // Splitting the plates needs 8 bytes per pixel, beyond the 7 left here.
+    let (rgb_only, separated, warnings) = run(MEMORY_LIMIT - 7 * PIXELS);
+    assert!(!separated);
+    assert!(matches!(&warnings[..], [w] if w.contains("mix spot inks")), "{warnings:?}");
+    assert_eq!(with_plates - rgb_only, 2 * PIXELS);
 }
