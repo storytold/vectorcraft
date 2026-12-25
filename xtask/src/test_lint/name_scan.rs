@@ -17,7 +17,7 @@
 //! A search in a function that the loop calls, and a `contains` on a list of names, are not found.
 
 use super::flow::{Span, arguments, receiver};
-use super::loops::{constant, goes_on, loops, ships};
+use super::loops::{constant, goes_on, loops, shipped};
 use super::{File, Hit, Rule, calls_at, contains, find_all, is_ident, norm, norm_words, statement_end, words};
 
 const SEARCHES: &[&str] = &["any", "all", "find", "find_map", "position", "rposition"];
@@ -27,16 +27,17 @@ const GROWS: &[&str] = &["push", "push_back", "insert", "extend"];
 /// The fields that name an entry.
 const NAMES: &[&str] = &["name", "key", "family"];
 
-pub(super) fn hits(file: &File) -> Vec<Hit> {
-    let m = &file.m;
-    if file.path.starts_with("xtask/") || !contains(m, b".iter") || !GROWS.iter().any(|g| contains(m, g.as_bytes())) {
+pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
+    if !contains(&file.m, b".iter") || !GROWS.iter().any(|g| contains(&file.m, g.as_bytes())) {
         return vec![];
     }
+    let Some(m) = shipped(file, module_cfgs) else { return vec![] };
+    let m = m.as_slice();
     let all = loops(m);
     let mut hits = vec![];
     for around in &all {
         let (from, to) = around.repeated();
-        if around.is_fixed(m) || !ships(file, from) {
+        if around.is_fixed(m) {
             continue;
         }
         let calls = calls_at(m, from, to);
@@ -191,7 +192,44 @@ mod tests {
         for path in ["xtask/src/main.rs", "crates/x/build.rs", "crates/x/examples/bench.rs", "crates/x/src/tests.rs", "crates/x/tests/it/read.rs"] {
             assert!(hits_in(path, &src).is_empty(), "{path}");
         }
-        assert!(hits_in("crates/x/src/read.rs", &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")).is_empty());
+        for test in [format!("#[cfg(test)]\nmod tests {{\n{src}}}\n"), format!("#![cfg(test)]\n{src}")] {
+            assert!(hits_in("crates/x/src/read.rs", &test).is_empty(), "{test}");
+        }
+    }
+
+    #[test]
+    fn test_code_inside_a_loop_that_ships_is_not_read() {
+        for (body, hits) in [
+            (
+                "for i in items {\n    #[cfg(test)]\n    {\n        if !out.iter().any(|o| o.name == i.name) {\n            out.push(i.clone());\n        }\n    }\n}",
+                0,
+            ),
+            // Only the search, or only the `push`, is test code.
+            ("for i in items {\n    #[cfg(test)]\n    assert!(!out.iter().any(|o| o.name == i.name));\n    out.push(i);\n}", 0),
+            ("for i in items {\n    if !out.iter().any(|o| o.name == i.name) {\n        #[cfg(all(test, unix))]\n        out.push(i);\n    }\n}", 0),
+            ("for i in items {\n    #[cfg(not(test))]\n    if !out.iter().any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}", 1),
+            // A limit that only a test build has.
+            (
+                "for i in items {\n    #[cfg(test)]\n    assert!(out.len() < MAX_ITEMS);\n    if !out.iter().any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+                1,
+            ),
+        ] {
+            assert_eq!(in_reader(body), hits, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_module_that_only_test_builds_have_is_not_read() {
+        let src = format!("fn read(sheet: &mut Sheet, items: &[Item]) {{\n{PLAIN}\n}}\n");
+        let path = "crates/x/src/support.rs";
+        // The last one also has a declaration without a `cfg`.
+        for (pred, hits) in
+            [("test", 0), ("all(test,unix)", 0), ("any(all(test),all(unix,test))", 0), ("not(test)", 1), ("unix", 1), ("any(all(test),all())", 1)]
+        {
+            let ctx = Ctx { module_cfgs: [(path.to_owned(), vec![pred.to_owned()])].into(), ..Ctx::default() };
+            let found = lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule.id() == "name-scan-in-loop").count();
+            assert_eq!(found, hits, "{pred}");
+        }
     }
 
     #[test]

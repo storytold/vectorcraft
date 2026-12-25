@@ -314,22 +314,21 @@ impl Rasterize {
             let weight = if straight {
                 let (a, b) = (to_image(space.to_doc * Point::new(x, y)), to_image(space.to_doc * Point::new(x + 1.0, y + 1.0)));
                 let (u0, u1, v0, v1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
-                let (i0, i1) = (u0.floor().max(c0), u1.ceil().min(c1));
-                let (j0, j1) = (v0.floor().max(r0), v1.ceil().min(r1));
-                let mut j = j0;
-                #[allow(clippy::while_float, reason = "the rows and columns are kept inside the image's")]
-                while j < j1 {
-                    let mut i = i0;
-                    while i < i1 {
-                        let share = (u1.min(i + 1.0) - u0.max(i)).max(0.0) * (v1.min(j + 1.0) - v0.max(j)).max(0.0);
-                        if let Some(q) = at(i, j) {
+                // Counted from the part's own corner: past 2^53, adding 1 to a whole-image column no
+                // longer changes it.
+                let (left, right, top, bottom) = (u0 - c0, u1 - c0, v0 - r0, v1 - r0);
+                let within = |from: f64, to: f64, len: usize| from.floor().max(0.0) as usize..to.ceil().min(len as f64) as usize;
+                for row in within(top, bottom, rows) {
+                    let j = row as f64;
+                    for col in within(left, right, cols) {
+                        let i = col as f64;
+                        let share = (right.min(i + 1.0) - left.max(i)).max(0.0) * (bottom.min(j + 1.0) - top.max(j)).max(0.0);
+                        if let Some(q) = src.get(row * cols + col) {
                             for (s, v) in acc.iter_mut().zip(q) {
-                                *s += share * f64::from(v);
+                                *s += share * f64::from(*v);
                             }
                         }
-                        i += 1.0;
                     }
-                    j += 1.0;
                 }
                 (u1 - u0) * (v1 - v0)
             } else {

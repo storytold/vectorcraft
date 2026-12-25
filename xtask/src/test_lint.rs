@@ -662,7 +662,7 @@ impl Rule {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
             Rule::PairedSearch => {
-                "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs, or search for the second only up to the first: a text that holds one of them many times makes each pass read all of the rest"
+                "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
         }
     }
@@ -749,6 +749,12 @@ fn route_gate_changed(
     gate_changed(gates, changed)
         || base_gates.is_some_and(|g| g.sources.iter().any(|(parent, _)| changed.contains_key(parent)))
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
+}
+
+/// Whether `hit` is a slow loop that ships now in a module that only test builds had at the base,
+/// where it inherited the `cfg` predicates `base_cfgs`.
+fn newly_shipped(hit: &Hit, base_cfgs: Option<&Vec<String>>) -> bool {
+    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch) && base_cfgs.is_some_and(|preds| preds.iter().any(|pred| loops::test_only(pred)))
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
@@ -849,6 +855,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         for hit in hits {
             if touches(&hit, changed.get(&path).and_then(Option::as_ref))
                 || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
+                || newly_shipped(&hit, base_ctx.module_cfgs.get(&path))
             {
                 counted.push(hit);
             } else {
@@ -858,7 +865,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
-        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
+        counted.extend(
+            lint_file(path, &src, &ctx)
+                .into_iter()
+                .filter(|h| (h.rule == Rule::NeverRun && newly_off(path, &src, h)) || newly_shipped(h, base_ctx.module_cfgs.get(path))),
+        );
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -3052,8 +3063,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(color_presence::hits(&file));
     hits.extend(unpainted_stroke::hits(&file));
     hits.extend(unpainted_bounds::hits(&file));
-    hits.extend(name_scan::hits(&file));
-    hits.extend(paired_search::hits(&file));
+    hits.extend(name_scan::hits(&file, inherited_cfgs));
+    hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -21572,6 +21583,22 @@ mod tests {
         let gates = module_gates(&["crates/x/src/platform/child.rs".to_owned()], &read, &Overrides::new());
         assert!(gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[3])), "a line inside the inline module's predicate");
         assert!(!gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[8])), "a declaration outside the inline module");
+    }
+
+    #[test]
+    fn a_slow_loop_counts_when_its_module_stops_being_test_code() {
+        let child = "crates/x/src/child.rs";
+        let src = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
+        let cfgs = |lib: &str| {
+            let read = |p: &str| (p == "crates/x/src/lib.rs").then(|| lib.to_owned());
+            module_cfgs(&[child.to_owned()], &read, &Overrides::new())
+        };
+        let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+        assert_eq!(hits.iter().map(|h| h.rule).collect::<Vec<_>>(), [Rule::PairedSearch]);
+        assert!(newly_shipped(&hits[0], cfgs("#[cfg(test)]\nmod child;\n").get(child)), "test code at the base");
+        assert!(!newly_shipped(&hits[0], cfgs("mod child;\n").get(child)), "it shipped at the base");
+        assert!(!newly_shipped(&hits[0], cfgs("#[cfg(unix)]\nmod child;\n").get(child)), "it shipped on some systems at the base");
+        assert!(!newly_shipped(&hits[0], None), "a new file, whose own lines count");
     }
 
     #[test]

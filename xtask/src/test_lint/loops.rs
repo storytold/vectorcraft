@@ -2,8 +2,8 @@
 
 use super::flow::Span;
 use super::{
-    File, after_let, bound_at, in_regions, is_ident, let_binding, let_pattern_end, loop_open, matching, norm, norm_words, pattern_names, skip_ws,
-    statement_end, words,
+    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, is_ident, is_test_file, let_binding, let_pattern_end, loop_open, matching, norm,
+    norm_words, pattern_names, skip_ws, statement_end, words,
 };
 
 /// A `for`, `while` or `loop`.
@@ -163,14 +163,28 @@ fn is_word(m: &[u8], at: usize, word: &[u8]) -> bool {
         && !m.get(at + word.len()).copied().is_some_and(is_ident)
 }
 
-/// Whether the code at `at` is part of the app or a library: no test, example, fuzz target, build
-/// script or `xtask`.
-pub(super) fn ships(file: &File, at: usize) -> bool {
+/// Whether the `cfg` predicate `pred` holds in no build without `test`.
+pub(super) fn test_only(pred: &str) -> bool {
+    cfg_expr_value(pred, &|atom| (atom == "test").then_some(false)) == Some(false)
+}
+
+/// The masked code of `file` that is part of the app or a library, with spaces for its tests and for
+/// what a `cfg` keeps to test builds. `None` for a test file, an example, a fuzz target, a build
+/// script, `xtask` and a module that `module_cfgs`, which it inherits, keep to test builds.
+pub(super) fn shipped(file: &File, module_cfgs: &[String]) -> Option<Vec<u8>> {
     let path = file.path;
     // `crates/x/build.rs` is a build script, and `crates/x/src/import/build.rs` is a module.
     let script = path.ends_with("/build.rs") && !path.contains("/src/");
     let tool = script || path.starts_with("xtask/") || path.split('/').any(|d| d == "examples" || d == "fuzz");
-    !tool && !in_regions(&file.regions, at)
+    if tool || is_test_file(path) || module_cfgs.iter().any(|pred| test_only(pred)) {
+        return None;
+    }
+    let mut m = file.m.clone();
+    let gated = cfg_spans_of(&file.m, file.src, true).into_iter().filter(|cfg| test_only(&cfg.pred)).map(|cfg| cfg.span);
+    for (from, to) in file.tests.iter().map(|t| (t.attr, t.close)).chain(gated) {
+        blank(&mut m, from, to + 1);
+    }
+    Some(m)
 }
 
 /// Whether the loop `of` goes on after the statement that ends at `end`: the next one is neither a
