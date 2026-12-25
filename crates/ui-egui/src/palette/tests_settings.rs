@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use craft::keymap::CommandRef;
+use craft::ui::patterns::panels::CommandPalette;
 use craft::ui::runtime::commands::FireSource;
 use serde_json::json;
 use vectorcraft_engine::Session;
@@ -131,6 +132,58 @@ fn a_preference_with_its_control_elsewhere_opens_that_panel_or_dialog() {
         }
     }
     assert!(!crate::prefs_dialog::is_open(&app));
+}
+
+/// Trace Strokes as Single Lines does not show on every page of the 3D and Materials panel: a pick of it, by the name on
+/// the box or the preference's own, opens a page that does. The panel's own result keeps the page, and a pick refused
+/// in Presentation Mode does too.
+#[test]
+fn a_setting_on_some_pages_of_a_panel_opens_one_of_them() {
+    let mut app = listing();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    let built = built_for(&app);
+    let ids = ["Trace Strokes as Single Lines", "Expand as Wireframes Traces Strokes as Single Lines"].map(|name| format!("panel:threeD#{name}"));
+    for id in &ids {
+        app.three_d.page = "lighting".into();
+        pick(&mut app, &built, "panel:threeD");
+        assert_eq!(app.three_d.page, "lighting", "{id}");
+        pick(&mut app, &built, id);
+        assert!(crate::panel_docking::showing(&app.ui, "threeD"), "{id}: {}", app.ui.status);
+        assert_eq!(app.three_d.page, "object", "{id}");
+    }
+    app.three_d.page = "lighting".into();
+    app.ui.screen_mode = 3;
+    pick(&mut app, &built, &ids[0]);
+    assert!(app.ui.status.contains("Presentation Mode"), "{}", app.ui.status);
+    assert_eq!(app.three_d.page, "lighting");
+    app.ui.screen_mode = 0;
+    pick(&mut app, &built, &ids[0]);
+    assert!(Panel::new(app, crate::panels::three_d::show).shows("Trace Strokes as Single Lines"));
+}
+
+/// A setting that opens a page of its panel is recorded as a pick of the panel, as the panel's other settings are.
+#[test]
+fn a_setting_on_one_page_is_a_recent_pick_of_its_panel() {
+    let mut window = Window::new();
+    window.app.run("prefs.set", json!({"key": "searchFindsSettings", "value": true})).unwrap();
+    let query = "Trace Strokes as Single Lines, in 3D and Materials";
+    let built = built_for(&window.app);
+    assert_eq!(ranked(&built, query).first().map(String::as_str), Some("panel:threeD#Trace Strokes as Single Lines"));
+    window.pick_typed(query, 0);
+    let panel = entry(&built.entries, "panel:threeD").command();
+    assert_eq!(window.app.ui.recent_commands, std::slice::from_ref(panel));
+    assert_eq!(window.app.ui.command_uses.count_of(&panel.key_text()), 1);
+    assert_eq!(window.app.three_d.page, "object");
+
+    // In a full list that holds the panel, the pick moves the panel to the front and drops nothing.
+    let recent = &mut window.app.ui.recent_commands;
+    for at in 0..100 {
+        CommandPalette::remember(recent, CommandRef::new(format!("test.earlier{at}")));
+    }
+    CommandPalette::remember(recent, panel.clone());
+    let full = recent.clone();
+    window.pick_typed(query, 0);
+    assert_eq!(window.app.ui.recent_commands, full);
 }
 
 /// The name of a setting in a tool's options finds the tool while settings have no results of their own.

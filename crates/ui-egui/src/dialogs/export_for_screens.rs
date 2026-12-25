@@ -1303,18 +1303,26 @@ fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended
     }
     let before = (flag(fields, "subfolders"), text(fields, "subfolderBy").to_string());
     check(ui, fields, "subfolders", tl!("Create Sub-folders"));
-    let mut by = if before.1 == "format" { "format" } else { "scale" }.to_string();
+    // The item folders of More Options are neither Scale nor Format: neither is selected, and a click on either one
+    // replaces them.
+    let shown = match folders(fields) {
+        "item" | "itemFormat" => "",
+        _ if before.1 == "format" => "format",
+        _ => "scale",
+    };
+    let mut by = shown.to_string();
     RadioGroup::new(tl!("Create Sub-folders"), Bind::bound(&mut by)).enabled(flag(fields, "subfolders")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             Radio::new("scale".to_string()).label(tl!("Scale")).show(ui);
             Radio::new("format".to_string()).label(tl!("Format")).show(ui);
         });
     });
-    if by != before.1 {
+    let picked = by != shown;
+    if by != before.1 && !by.is_empty() {
         fields.insert("subfolderBy".into(), json!(by));
     }
     // A change to the sub-folder controls replaces an applied preset's item folders.
-    if (flag(fields, "subfolders"), text(fields, "subfolderBy")) != (before.0, before.1.as_str()) {
+    if picked || flag(fields, "subfolders") != before.0 {
         fields.remove("__itemFolders");
     }
 }
@@ -1500,7 +1508,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     // Set before the dialog reads the preference below, so the options show in the next pass.
     let picked = dialogs.with(|host| host.get_mut_by_id::<ExportForScreensDialog>(id).and_then(|d| d.extended_picked.take()));
     if let Some(on) = picked {
-        if let Err(e) = app.run("prefs.set", json!({ "key": "exportForScreensExtended", "value": on })) {
+        if let Err(e) = crate::prefs_dialog::moved::set(app, "exportForScreensExtended", on) {
             app.status(e);
         }
         ctx.request_repaint();

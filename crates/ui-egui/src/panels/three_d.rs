@@ -647,6 +647,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(action) = out.values.as_ref().and_then(action_of) {
             run_action(app, action);
         }
+        // The setting stays at hand too. The button needs a 3D object, which can be selected after another one.
+        let any = can_export_3d_shown(app);
+        quick_actions(app, ui, any);
         material_library::show(app, ui);
         export_button(app, ui);
         return;
@@ -680,31 +683,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     if quick_actions_shown(&t.effect, &app.three_d.page) {
-        Text::new(tl!("Quick Actions")).show(ui);
-        let tip = tl!("Replace the selected 3D objects with the edges of their faces, as stroked paths.");
-        let single = app.session.prefs.wireframes_trace_strokes_as_lines;
-        let (mut expand, mut picked) = (false, None);
-        Row::new().wrap(true).show(ui, |ui, _| {
-            expand = clicked(&Button::new(tl!("Expand as Wireframes")).tooltip(tip).show(ui));
-            picked = Checkbox::new(Bind::given(single))
-                .label(tl!("Trace Strokes as Single Lines"))
-                .tooltip(crate::prefs_dialog::moved::description(SINGLE_LINES))
-                .id_salt("wireframesSingleLines")
-                .show(ui)
-                .value()
-                .copied();
-        });
-        if let Some(on) = picked.filter(|on| *on != single)
-            && let Err(e) = app.run("prefs.set", json!({ "key": SINGLE_LINES, "value": on }))
-        {
-            app.status(e);
-        }
-        if expand {
-            finish(app);
-            if let Err(e) = expand_as_wireframes(app) {
-                app.ui.status = e;
-            }
-        }
+        quick_actions(app, ui, true);
     }
     if let Some(action) = action {
         run_action(app, action);
@@ -990,6 +969,36 @@ fn set_selected_graphic(app: &mut VectorcraftApp, index: usize) {
 fn quick_actions_shown(effect: &str, page: &str) -> bool {
     let object_tab = [EXTRUDE, INFLATE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE].contains(&effect);
     page != "lighting" && (!object_tab || page != "rotation")
+}
+
+/// Quick Actions: Expand as Wireframes, dimmed unless `enabled`, and the preference that tells how it traces strokes,
+/// which can be set at any time.
+fn quick_actions(app: &mut VectorcraftApp, ui: &mut Ui, enabled: bool) {
+    Text::new(tl!("Quick Actions")).show(ui);
+    let tip = tl!("Replace the selected 3D objects with the edges of their faces, as stroked paths.");
+    let single = app.session.prefs.wireframes_trace_strokes_as_lines;
+    let (mut expand, mut picked) = (false, None);
+    Row::new().wrap(true).show(ui, |ui, _| {
+        expand = clicked(&Button::new(tl!("Expand as Wireframes")).tooltip(tip).enabled(enabled).show(ui));
+        picked = Checkbox::new(Bind::given(single))
+            .label(tl!("Trace Strokes as Single Lines"))
+            .tooltip(crate::prefs_dialog::moved::description(SINGLE_LINES))
+            .id_salt("wireframesSingleLines")
+            .show(ui)
+            .value()
+            .copied();
+    });
+    if let Some(on) = picked.filter(|on| *on != single)
+        && let Err(e) = crate::prefs_dialog::moved::set(app, SINGLE_LINES, on)
+    {
+        app.status(e);
+    }
+    if expand {
+        finish(app);
+        if let Err(e) = expand_as_wireframes(app) {
+            app.ui.status = e;
+        }
+    }
 }
 
 /// Quick Actions › Expand as Wireframes: each selected object with a 3D effect becomes a group of

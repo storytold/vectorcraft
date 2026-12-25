@@ -357,7 +357,7 @@ fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result
         }
         "groupFolders" => {
             let on = !app.session.prefs.swatch_group_folders;
-            app.run("prefs.set", json!({ "key": "swatchGroupFolders", "value": on }))
+            crate::prefs_dialog::moved::set(app, "swatchGroupFolders", on)
         }
         "options" => match opts {
             Some(n) => app.run("ui.swatchOptions", json!({ "name": n })),

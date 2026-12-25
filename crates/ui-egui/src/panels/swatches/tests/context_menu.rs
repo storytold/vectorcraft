@@ -123,6 +123,8 @@ fn the_panel_menu_turns_color_group_folders_on_and_off() {
         assert_eq!((checked(&app), app.session.prefs.swatch_group_folders), (Some(!on), !on));
         actions::run(&mut app, ROW, &json!({})).expect("the panel's row").unwrap();
         assert_eq!((checked(&app), app.session.prefs.swatch_group_folders), (Some(on), on));
+        assert!(app.take_prefs_changed(), "{on}: the host saves the preference now");
+        assert_eq!(app.ui.engine_prefs["swatchGroupFolders"], json!(on));
     }
     assert_eq!(undo_steps(&app), undo);
 }

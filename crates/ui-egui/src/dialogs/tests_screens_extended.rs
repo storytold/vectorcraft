@@ -139,6 +139,26 @@ fn a_closed_more_options_names_the_choices_still_in_use() {
     assert_eq!(line(&panel), None, "the standard controls show every choice");
 }
 
+/// With More Options closed, item folders select neither Scale nor Format, and a click on either one replaces them.
+#[test]
+fn scale_and_format_replace_item_folders_with_more_options_closed() {
+    let on = Some(Mixed::Same(true));
+    for (before, name, after) in [("item", "Scale", "rows"), ("item", "Format", "format"), ("itemFormat", "Scale", "rows")] {
+        let mut panel = panel(false);
+        set(&panel, "folders", json!(before));
+        panel.frame();
+        for radio in ["Scale", "Format"] {
+            assert_eq!(panel.toggled_role(radio, Role::RADIO_BUTTON), Some(Mixed::Same(false)), "{before}: {radio}");
+        }
+        assert_eq!(fields(&panel)["folders"], before, "showing the controls keeps the folders");
+        panel.click_role(name, Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(fields(&panel)["folders"], after, "{before}: {name}");
+        assert_eq!(panel.toggled_role(name, Role::RADIO_BUTTON), on, "{before}: {name}");
+        assert!(!panel.texts().iter().any(|(text, _)| text.starts_with("In use from More Options")), "{before}: {name}");
+    }
+}
+
 /// More Options opens and closes the extended options, with a click and with Space, keeps the choices made in the
 /// dialog, and the dialog opens the next time as it was left.
 #[test]
@@ -155,6 +175,7 @@ fn more_options_opens_and_closes_the_extended_options_and_is_remembered() {
     assert_eq!(panel.toggled(MORE), Some(Mixed::Same(true)));
     assert_eq!(fields(&panel)["name"], "<name>-kept");
     assert!(panel.app().session.prefs.export_for_screens_extended);
+    assert!(panel.app().take_prefs_changed(), "the host saves the preference now");
 
     panel.key(egui::Key::Escape, egui::Modifiers::NONE);
     panel.frame();
