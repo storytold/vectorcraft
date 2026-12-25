@@ -67,7 +67,9 @@
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
 //!   not inverted). A mask's filter that only makes its art white (how cairo writes a group's opacity)
-//!   becomes white art. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   becomes white art. A group our export marked as a knockout group is one again, without the
+//!   groups that draw its elements through masks (`knockout` in the same attribute), unless another
+//!   app changed the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
@@ -342,10 +344,13 @@ pub struct ExportOptions {
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
     /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
     /// carries is written as outlines, with a warning, unless the font is embedded here with every
-    /// glyph the type uses.
+    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
+    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
+    /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
+    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object

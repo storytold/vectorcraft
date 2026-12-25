@@ -277,6 +277,9 @@ struct Queued {
     scope: ScopeHandle,
     /// A control client asked for it.
     automated: bool,
+    /// It goes on from a control request's answer, with no reply that tells what fails
+    /// ([`crate::app::DialogWork::after_reply`]).
+    after_reply: bool,
     /// The files a replace question allowed the request to replace.
     allowance: crate::io::save::Allowance,
     start: Start,
@@ -658,9 +661,10 @@ pub fn in_foreground<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vectorcraf
 }
 
 /// Whether a control client asked for what runs now, and waits for its answer: the work that has to
-/// follow the jobs in progress blocks until they are done instead of being queued.
+/// follow the jobs in progress blocks until they are done instead of being queued. No client waits for what a
+/// dialog pump runs after a request ([`crate::app::DialogWork::after_reply`]).
 pub(crate) fn answers_client(app: &VectorcraftApp) -> bool {
-    app.background.foreground || app.automation_asked()
+    app.background.foreground || (app.automation_asked() && !app.dialog_work.after_reply())
 }
 
 /// Whether a save or an export of the document in front has to be queued ([`queue`]) behind the jobs
@@ -749,6 +753,7 @@ pub(crate) fn queue_for(
     let allowance = crate::io::save::take_allowance(app);
     let scope = ScopeHandle::capture();
     let automated = app.automation_asked();
+    let after_reply = automated && !app.file_asks.automated() && app.dialog_work.after_reply();
     let queued = Queued {
         waits,
         kind,
@@ -761,6 +766,7 @@ pub(crate) fn queue_for(
         flow: false,
         scope,
         automated,
+        after_reply,
         allowance,
         start: Box::new(start),
     };
@@ -810,7 +816,7 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
 /// in front comes back unless the work asks a question first. The work was asked for before the request
 /// being answered and the action that records now, so neither takes it for its own.
 fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
-    let Queued { doc, scope, automated, allowance, start, view, .. } = queued;
+    let Queued { doc, scope, automated, after_reply, allowance, start, view, .. } = queued;
     let position = |app: &VectorcraftApp, uid: u64| app.session.documents().iter().position(|d| d.uid == uid);
     let Some(index) = position(app, doc) else {
         app.status(crate::file_asks::closed());
@@ -829,14 +835,15 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     // A panic caught further up still leaves this state as it was.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         scope.run(|| {
-            crate::file_asks::as_automated(app, automated, |app| {
+            let start = |app: &mut VectorcraftApp| {
                 crate::io::save::give_allowance(app, allowance);
                 let r = start(app)?;
                 if view {
                     crate::io::save::view_written(app, &r);
                 }
                 Ok::<_, String>(r)
-            })
+            };
+            app.after_reply(after_reply, |app| crate::file_asks::as_automated(app, automated && !after_reply, start))
         })
     }));
     app.ui.recording = recording;
@@ -957,14 +964,35 @@ pub fn wait_all(app: &mut VectorcraftApp) {
     }
 }
 
+/// [`wait_all`] that ends once no file of document `uid` is being written or queued: jobs started later
+/// may still run. A queued file waits for the running jobs and the queued work that can start, those of
+/// other documents too. Without a file of `uid` it does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wait_for_files_of(app: &mut VectorcraftApp, uid: u64) {
+    while app.background.writes_for(uid) {
+        wait_until(app, |app| !app.background.writes_for(uid));
+        if app.background.writes_for(uid) && !start_queued(app) {
+            return;
+        }
+    }
+}
+
 /// [`wait_all`] for work of the document in front, which is in front again afterwards, also when the
-/// queued work of another document asks something.
-fn wait_all_behind(app: &mut VectorcraftApp) {
+/// queued work of another document asks something → that document, which had come to the front.
+pub(crate) fn wait_all_behind(app: &mut VectorcraftApp) -> Option<u64> {
     let front = app.session.active().map(|d| d.uid);
     wait_all(app);
-    if let Some(front) = front
-        && app.session.active().is_none_or(|d| d.uid != front)
-        && let Some(index) = app.session.documents().iter().position(|d| d.uid == front)
+    let asks = app.session.active().map(|d| d.uid).filter(|asks| Some(*asks) != front);
+    if let Some(front) = front {
+        bring_to_front(app, front);
+    }
+    asks
+}
+
+/// Bring document `uid` to the front, when it is still open.
+pub(crate) fn bring_to_front(app: &mut VectorcraftApp, uid: u64) {
+    if app.session.active().is_none_or(|d| d.uid != uid)
+        && let Some(index) = app.session.documents().iter().position(|d| d.uid == uid)
     {
         app.session.set_active(index);
     }

@@ -194,6 +194,20 @@ fn auto_leading_style_marks_only_real_overrides() {
     assert!(!overridden(&mut app, Kind::Char, "Automatic"), "no override after clearing");
 }
 
+/// Type in a style whose file stores a size as a whole number shows no override until its size
+/// changes.
+#[test]
+fn a_whole_number_in_a_style_is_no_override() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi", "size": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    for (size, expected) in [(20, false), (21, true)] {
+        let attrs = json!({ "size": size });
+        assert_eq!(has_overrides(&app, Kind::Char, attrs.as_object().unwrap()), expected, "{size}");
+    }
+}
+
 /// An imported style gives the PostScript name of its font, or null for none.
 #[test]
 fn a_style_with_a_font_selector_marks_only_real_overrides() {
