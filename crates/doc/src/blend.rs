@@ -1483,8 +1483,10 @@ fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
     item.visible() && !source_paint(s).is_none() && item.opacity() > 0.0 && s.width > 0.0
 }
 
-/// Whether stroke `s` draws differently on a contour that starts elsewhere or runs the other way.
-fn depends_on_start(s: &StrokeLayer) -> bool {
+/// Whether stroke `s` draws differently on a contour that starts elsewhere or runs the other way:
+/// it is dashed, or has a width profile, a brush, a gradient laid on its path, an arrowhead, pen
+/// data or an effect.
+pub fn depends_on_start(s: &StrokeLayer) -> bool {
     s.dash.as_ref().is_some_and(Dash::is_dashed)
         || s.profile.is_some()
         || s.brush.is_some()
@@ -4280,8 +4282,9 @@ fn member_pairing(a: &Node, b: &Node) -> Option<(bool, MemberPairs)> {
     }
 }
 
-/// The member pairs of two keys as nodes, or `None` when they do not pair member by member.
-pub(crate) fn member_pairs_of<'a>(a: &'a Node, b: &'a Node) -> Option<Vec<(Option<&'a Node>, Option<&'a Node>)>> {
+/// The member pairs of two keys as nodes, or `None` when they do not pair member by member. Each
+/// step between the keys draws one member for each pair.
+pub fn member_pairs_of<'a>(a: &'a Node, b: &'a Node) -> Option<Vec<(Option<&'a Node>, Option<&'a Node>)>> {
     let (_, pairs) = member_pairing(a, b)?;
     Some(pairs.into_iter().map(|(i, j)| (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j)))).collect())
 }
@@ -6285,6 +6288,11 @@ impl Spine {
     /// Arc length at anchor `i`.
     pub fn anchor_length(&self, i: usize) -> Option<f64> {
         self.anchors.get(i).copied()
+    }
+    /// The points of the polyline the spine is flattened to, at least two, each with the arc length
+    /// there.
+    pub fn flattened(&self) -> impl Iterator<Item = (f64, Point)> + '_ {
+        self.cum.iter().copied().zip(self.pts.iter().copied())
     }
     /// Arc length of the point of the spine nearest `p`. An open spine's end segments run on past
     /// its ends as lines, so the result is below 0 before the start and above [`Spine::length`]

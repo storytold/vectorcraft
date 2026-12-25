@@ -6,21 +6,21 @@
 //! What counts is the tree usvg walks, not the XML alone: a `<use>` holds a copy of what it
 //! refers to, and a clip path, mask, pattern, marker or filter is converted where it is used
 //! (`clip-path: url(#a)` on an element of a clip path makes a chain as deep as there are clip
-//! paths). So each element's depth is the deepest of what it holds and what it refers to.
+//! paths). So each element's depth is the deepest of what it holds and what it refers to
+//! ([`nesting`]).
 //!
 //! An SVG image (`<image>` of SVG data or an SVG file) is read while the SVG showing it is, on
 //! the same stack: the depths of the SVGs around it are added to its own, and an image past the
 //! cap is left out (`files`).
 
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::SVG_NS;
 use super::budget::{XLINK_NS, is_part, svg_name};
-use super::css::{Styles, XNode, parse_decls};
+use super::css::XNode;
+use super::{SVG_NS, nesting};
 
 /// The deepest an SVG's elements may nest, references followed. Far beyond what drawing apps
 /// write, and deeper than a document's objects may nest ([`vectorcraft_doc::MAX_DEPTH`]: wrappers
@@ -44,15 +44,11 @@ const LEVEL_STACK: usize = 15 << 10;
 /// measure. 1,048,576 / (2 × 15,360) = 34.
 const WEB_DEPTH: usize = WEB_STACK / (2 * LEVEL_STACK);
 
-/// Properties whose value an element's descendants use too: the paint server they name is
-/// converted at each descendant, under everything between.
-const INHERITED: [&str; 6] = ["fill", "stroke", "marker", "marker-start", "marker-mid", "marker-end"];
-
 /// The ids of the `url(#id)` references in a property value, as usvg reads them: one in quotes goes
 /// up to the closing quote, a `)` in it included, and any other up to a space or `)`. A `filter`
 /// may have spaces before its `(`. Only spaces may come before the `)` that closes it: usvg reads
 /// nothing from there on otherwise.
-fn urls(value: &str) -> impl Iterator<Item = &str> {
+pub(super) fn urls(value: &str) -> impl Iterator<Item = &str> {
     let mut left = value;
     std::iter::from_fn(move || {
         loop {
@@ -76,29 +72,11 @@ fn urls(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The elements the ids of an SVG name in usvg, which differ where several have one id.
-struct Ids<'a, 'i> {
-    /// For `<use>` and `<tref>`, looked up in the XML: the first element with the id.
-    first: HashMap<&'a str, XNode<'a, 'i>>,
-    /// For every other link, looked up in the tree usvg made: the last element it kept with the id.
-    last: HashMap<&'a str, XNode<'a, 'i>>,
-}
-
-impl<'a, 'i> Ids<'a, 'i> {
-    fn of(xml: &'a roxmltree::Document<'i>) -> Self {
-        let (mut first, mut last) = (HashMap::new(), HashMap::new());
-        for n in xml.descendants() {
-            if let Some(id) = n.attribute("id") {
-                first.entry(id).or_insert(n);
-            }
-        }
-        for n in kept(xml) {
-            if let Some(id) = kept_id(n) {
-                last.insert(id, n);
-            }
-        }
-        Ids { first, last }
-    }
+/// The elements the ids of an SVG name in usvg, for every link but that of a `<use>`: it looks them up
+/// in the tree it made, where the last element it kept with an id is the one the id names. (A `<use>`
+/// shows the first element of the XML with the id: `budget`.)
+pub(super) fn by_id<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
+    kept(xml).filter_map(|n| Some((kept_id(n)?, n))).collect()
 }
 
 /// The elements of `xml` that usvg keeps with their ids, in document order. It skips the elements it
@@ -132,34 +110,6 @@ fn kept<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<
 fn kept_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let read = |ns: Option<&str>| matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI));
     n.attributes().find(|a| a.name() == "id" && read(a.namespace())).map(|a| a.value())
-}
-
-/// Do two elements of `xml` have one id? Then a link can go to another element once the text usvg
-/// reads differs from `xml`: the import replaces each `<text>`, and the ids in it are gone.
-pub(super) fn repeats_ids(xml: &roxmltree::Document) -> bool {
-    let mut seen = HashSet::new();
-    xml.descendants().flat_map(|n| n.attributes()).any(|a| a.name() == "id" && !seen.insert(a.value()))
-}
-
-/// The elements `n` refers to, each with whether `n`'s descendants use it too.
-fn references<'a, 'i>(n: XNode<'a, 'i>, ids: &Ids<'a, 'i>, css: &Styles, out: &mut Vec<(XNode<'a, 'i>, bool)>) {
-    let add = |out: &mut Vec<(XNode<'a, 'i>, bool)>, name: &str, value: &str| {
-        let inherited = INHERITED.contains(&name);
-        out.extend(urls(value).filter_map(|id| ids.last.get(id)).map(|t| (*t, inherited)));
-    };
-    let linked = if matches!(svg_name(n), Some("use" | "tref")) { &ids.first } else { &ids.last };
-    for a in n.attributes() {
-        match a.name() {
-            "href" => out.extend(svgtypes::IRI::from_str(a.value()).ok().and_then(|iri| linked.get(iri.0)).map(|t| (*t, false))),
-            // Read with the style sheets' rules below.
-            "style" if css.has_rules() => {}
-            "style" => parse_decls(a.value()).iter().for_each(|(k, v, _)| add(out, k, v)),
-            name => add(out, name, a.value()),
-        }
-    }
-    if css.has_rules() {
-        css.declared(n).iter().for_each(|(k, v)| add(out, k, v));
-    }
 }
 
 /// What one pass over the XML text `svg` finds before any XML reader: whether its elements nest
@@ -305,46 +255,10 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
 }
 
 /// How deep the elements of `xml` nest, references followed (the root alone is 1); `None` past
-/// `most`. Without recursion.
+/// `most`. At least as deep as usvg goes, whichever values its cascade picks ([`nesting`]); for an SVG
+/// `budget` passed, which bounds the rules matched here. Without recursion.
 pub(super) fn height(xml: &roxmltree::Document, most: usize) -> Option<usize> {
-    // As usvg resolves references: another element of the same id would hide a deep target behind a
-    // shallow one.
-    let ids = Ids::of(xml);
-    let css = Styles::new(xml);
-    // How deep each element's own tree goes, itself included; 0 while it is being worked out: a
-    // reference back to it then is a loop, which usvg leaves out.
-    let mut heights: HashMap<roxmltree::NodeId, usize> = HashMap::new();
-    enum Step<'a, 'i> {
-        Enter(XNode<'a, 'i>),
-        Leave(XNode<'a, 'i>, Vec<(XNode<'a, 'i>, bool)>),
-    }
-    let mut stack = vec![Step::Enter(xml.root_element())];
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Enter(n) => {
-                match heights.entry(n.id()) {
-                    Entry::Occupied(_) => continue,
-                    Entry::Vacant(v) => v.insert(0),
-                };
-                let mut refs = vec![];
-                references(n, &ids, &css, &mut refs);
-                let targets: Vec<XNode> = refs.iter().map(|(t, _)| *t).collect();
-                stack.push(Step::Leave(n, refs));
-                stack.extend(n.children().filter(|c| c.is_element()).chain(targets).map(Step::Enter));
-            }
-            Step::Leave(n, refs) => {
-                let of = |n: XNode| heights.get(&n.id()).copied().unwrap_or(0);
-                let held = n.children().filter(|c| c.is_element()).map(of).max().unwrap_or(0);
-                let used = |inherited: bool| refs.iter().filter(|(_, i)| *i == inherited).map(|(t, _)| of(*t)).max().unwrap_or(0);
-                let height = 1 + held.max(used(false)) + used(true);
-                if height > most {
-                    return None;
-                }
-                heights.insert(n.id(), height);
-            }
-        }
-    }
-    heights.get(&xml.root_element().id()).copied()
+    Some(nesting::deepest(xml)).filter(|height| *height <= most)
 }
 
 #[cfg(test)]
@@ -575,14 +489,6 @@ mod tests {
         };
         assert!(!deep(&chain(MAX_ELEMENT_DEPTH - 2)));
         assert!(deep(&chain(MAX_ELEMENT_DEPTH)));
-    }
-
-    #[test]
-    fn repeated_ids_are_found_wherever_they_are() {
-        assert!(!repeats_ids(&roxmltree::Document::parse(&svg("<g id='a'/><g id='b'/><g/><g/>")).unwrap()));
-        for body in ["<g id='a'/><g><g id='a'/></g>", "<g id='a'/><g xml:id='a'/>", "<g id='a'/><text><tspan id='a'/></text>"] {
-            assert!(repeats_ids(&roxmltree::Document::parse(&svg(body)).unwrap()), "{body}");
-        }
     }
 
     #[test]

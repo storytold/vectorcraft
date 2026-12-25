@@ -860,6 +860,23 @@ impl crate::Node {
             }
         });
     }
+
+    /// Keeps the strokes [`Self::transform`] scales in this object and all it holds (opacity-mask
+    /// art included) within the ranges a document takes
+    /// ([`crate::Appearance::keep_strokes_in_range`]): the objects' own and those of type paths. An
+    /// importer calls it after it scales the art. A character's stroke is at the size of its type,
+    /// whose transform scales it. It recurses through the art, as [`Self::keep_values_in_range`]
+    /// does.
+    pub fn keep_strokes_in_range(&mut self) {
+        crate::placed_document::each_mut(self, &mut |n| {
+            n.appearance.keep_strokes_in_range();
+            if let crate::NodeKind::Text(t) = &mut n.kind
+                && let Some(paint) = t.type_path_paint.as_deref_mut()
+            {
+                paint.keep_strokes_in_range();
+            }
+        });
+    }
 }
 
 impl crate::Document {
@@ -884,7 +901,8 @@ impl crate::Document {
     }
 
     /// The character dimensions, indents, paragraph spacing and tab stops of the character and
-    /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's.
+    /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's, and a
+    /// null miter limit of a character style as the number type reads it as.
     fn keep_style_dimensions_in_range(&mut self) {
         // Styles store the attributes they set by their serialized names (a number, or null for
         // Auto leading); a number is rewritten only when it changes.
@@ -922,6 +940,12 @@ impl crate::Document {
                     // Within the range's u8 bounds after the clamp, so the cast keeps the value.
                     *old = (v as u8).into();
                 }
+            }
+            // JSON holds an infinite miter limit as null, which type reads as the largest one.
+            if let Some(limit) = def.attrs.get_mut("stroke_miter_limit")
+                && limit.is_null()
+            {
+                *limit = (*super::CHAR_MITER_LIMIT.end()).into();
             }
             let kept = [
                 ("warichuGap", Some(st.warichu_gap)),

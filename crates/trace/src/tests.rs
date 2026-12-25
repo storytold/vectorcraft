@@ -2318,7 +2318,7 @@ fn small_accents_of_other_colors_leave_a_tinted_photo_continuous_tone() {
 
 /// `img` saved as a JPEG of `quality` and read back. The `image` crate's encoder stays the fixture:
 /// `a_jpegs_blocks_are_not_traced_as_steps` measures block artifacts, which differ by encoder.
-fn through_jpeg(img: &Raster, quality: u8) -> Raster {
+pub(crate) fn through_jpeg(img: &Raster, quality: u8) -> Raster {
     let rgb: Vec<u8> = img.rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
     let mut bytes = vec![];
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
