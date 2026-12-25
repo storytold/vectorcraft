@@ -242,9 +242,10 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// `hook`); type its first style; a compound shape its own; a group or an Intertwine those of its
 /// frontmost member that has a shape. A shape taken from inside a group or an Intertwine, or from the
 /// art of a blend, an envelope or a warped group, also takes that object's opacity and blend mode.
-/// A hidden object gives none.
+/// `None` for a hidden object, and for a compound shape that its own Pathfinder effects leave nothing
+/// of, which adds no area.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
-    if !n.visible {
+    if !n.visible || (n.is_compound_shape() && super::pathops::effect_leaves_nothing(d, n)) {
         return None;
     }
     if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
