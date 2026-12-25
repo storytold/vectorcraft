@@ -30,9 +30,9 @@ use super::command_specs::{self, Code, Spec, text_of};
 use super::flow::{Span, arguments, callables, path_start, plain_let, type_name, unborrowed};
 use super::shared_process::type_head;
 use super::{
-    File, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, closure_param_patterns, closure_params_end, command_params, contains, find,
-    in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel, read_all, skip_ws, split_args, statement_start,
-    test_regions, tests_in, words,
+    File, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end, command_params,
+    contains, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel, read_all, skip_ws, split_args,
+    statement_start, test_regions, tests_in, words,
 };
 
 const ENGINE: &str = "crates/engine/src/";
@@ -111,7 +111,7 @@ struct Engine {
     modules: HashSet<String>,
     /// The names that imports from the engine give with `as`.
     aliases: HashSet<String>,
-    /// The imports of each file outside its test code: those from the engine, and the others.
+    /// What each file imports ([`import_paths`]) outside its test code: from the engine, and from elsewhere.
     imports: Vec<(Vec<Span>, Vec<Span>)>,
     /// The imports of each file from other crates.
     foreign: Vec<Vec<Span>>,
@@ -241,7 +241,7 @@ impl Engine {
         codes.extend(more.map(|(path, src)| Code { path: path.clone(), used_at: None, src: src.clone(), m: mask(src) }));
         let read = |code: &Code| {
             let tests = test_code(code);
-            let imports: Vec<Span> = imports(&code.m).into_iter().filter(|&(from, _)| !in_regions(&tests, from)).collect();
+            let imports: Vec<Span> = import_paths(&code.m).into_iter().filter(|&(from, _)| !in_regions(&tests, from)).collect();
             (shipped(code, &tests), imports)
         };
         let (shipped, imported): (Vec<Vec<u8>>, Vec<Vec<Span>>) = parallel::map(&codes, read).into_iter().unzip();
@@ -274,7 +274,7 @@ impl Engine {
         let common = common.into_iter().filter_map(|(name, text)| Some((name, text?))).collect();
         let (followed, callers, uses) = (HashSet::new(), HashMap::new(), HashMap::new());
         let is_foreign = |m: &[u8], span: Span| !matches!(&*import_root(m, span), "super" | "crate" | "self");
-        let foreign = codes.iter().map(|code| imports(&code.m).into_iter().filter(|&span| is_foreign(&code.m, span)).collect()).collect();
+        let foreign = codes.iter().map(|code| import_paths(&code.m).into_iter().filter(|&span| is_foreign(&code.m, span)).collect()).collect();
         Engine {
             codes,
             shipped,
@@ -360,12 +360,22 @@ impl Engine {
     /// `use super::*; use helper::size;`, where the parent has `use b as helper;`.
     fn can_be_renamed(&self, path: &str, code: usize) -> bool {
         let Some((m, (own, others))) = self.imports_of(code) else { return false };
-        let renamed = |root: &str| self.aliases.contains(root);
-        own.iter().any(|&span| gives_items(m, span))
-            && match path.split_once("::") {
-                Some((root, _)) => renamed(root) && !others.iter().any(|&span| gives_name(m, span, root)),
-                None => others.iter().any(|&span| (gives_name(m, span, path) || gives_items(m, span)) && renamed(&import_root(m, span))),
-            }
+        if !own.iter().any(|&span| gives_items(m, span)) {
+            return false;
+        }
+        let renamed = |span: Span| self.aliases.contains(&import_root(m, span));
+        let (root, rest) = path.split_once("::").map_or((path, None), |(root, rest)| (root, Some(rest)));
+        let given: Vec<Span> = others.iter().copied().filter(|&span| gives_name(m, span, root)).collect();
+        if given.iter().copied().any(renamed) {
+            return true;
+        }
+        // `use serde_json::to_value;` gives the name before a `use helper::*;` next to it can. One in a
+        // function gives it only there, and a `use helper::*;` in a function comes before both.
+        let named = given.iter().any(|&span| is_for_whole_file(m, span));
+        match rest {
+            Some(_) => !named && self.aliases.contains(root),
+            None => others.iter().any(|&span| gives_items(m, span) && renamed(span) && !(named && is_for_whole_file(m, span))),
+        }
     }
 
     /// The keys that the code of a command reads, with where each is written.
@@ -677,7 +687,13 @@ fn test_code(code: &Code) -> Vec<Span> {
     let tests = if code.used_at.is_none() { test_regions(&code.path, m, &tests_in(m)) } else { vec![] };
     // A region that `#[cfg(test)]` starts begins at `cfg`.
     let start = |from: usize| m[..from].iter().rposition(|&c| c == b'#').filter(|_| m[from..].starts_with(b"cfg")).unwrap_or(from);
-    tests.into_iter().map(|(from, to)| (start(from), to)).collect()
+    // `#[cfg(test)] use super::draw;` has no block, and is in none of the regions.
+    let import = |(from, to): Span| {
+        let only_test = |&(open, close): &Span| cfg_requires_test(&m[open + 1..close]);
+        import_cfgs(m, from).iter().any(only_test).then(|| (item_start(m, from), to))
+    };
+    let imports = if code.used_at.is_none() { imports(m) } else { vec![] };
+    tests.into_iter().map(|(from, to)| (start(from), to)).chain(imports.into_iter().filter_map(import)).collect()
 }
 
 /// The masked source without the test code `tests`, imports and the macros that [`command_specs`] writes
@@ -700,9 +716,43 @@ fn imports(m: &[u8]) -> Vec<Span> {
     words(m, b"use", 0, m.len()).into_iter().filter_map(import).collect()
 }
 
-/// The first name of the path that an import starts with. Empty for `use ::serde_json::Value`.
+/// What the imports of a file name, each without its `use`. Each item of `use {serde_json::Value, super::b};`
+/// has a path of its own and counts as an import of its own.
+fn import_paths(m: &[u8]) -> Vec<Span> {
+    imports(m).into_iter().flat_map(|(from, to)| items(m, (from + "use".len(), to))).collect()
+}
+
+/// The items of the import `from..to` when it is a list, or the import itself.
+fn items(m: &[u8], (from, to): Span) -> Vec<Span> {
+    let first = skip_ws(m, from);
+    let close = (m.get(first) == Some(&b'{')).then(|| matching(m, first)).flatten();
+    close.map_or_else(|| vec![(first, to)], |close| split_args(m, first + 1, close).into_iter().flat_map(|item| items(m, item)).collect())
+}
+
+/// Where the item whose `use` is at `from` starts, with its attributes.
+fn item_start(m: &[u8], from: usize) -> usize {
+    m[..from].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |end| end + 1)
+}
+
+/// The brackets of each `cfg(…)` of the import whose `use` is at `from`.
+fn import_cfgs(m: &[u8], from: usize) -> Vec<Span> {
+    let brackets = |at: usize| {
+        let open = skip_ws(m, at + "cfg".len());
+        (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten().map(|close| (open, close))
+    };
+    words(m, b"cfg", item_start(m, from), from).into_iter().filter_map(brackets).collect()
+}
+
+/// Whether an import is in no function and no module inside the file, and in every build.
+fn is_for_whole_file(m: &[u8], (from, _): Span) -> bool {
+    let count = |bracket: u8, to: usize| m[..to].iter().filter(|&&c| c == bracket).count();
+    let around = imports(m).into_iter().find(|&(start, end)| start <= from && from <= end);
+    around.is_some_and(|(start, _)| count(b'{', start) == count(b'}', start) && import_cfgs(m, start).is_empty())
+}
+
+/// The first name of the path of an import. Empty for `use ::serde_json::Value`.
 fn import_root(m: &[u8], (from, _): Span) -> String {
-    let from = skip_ws(m, from + "use".len());
+    let from = skip_ws(m, from);
     String::from_utf8_lossy(&m[from..from + m[from..].iter().take_while(|&&c| is_ident(c)).count()]).into_owned()
 }
 
@@ -992,6 +1042,19 @@ mod tests {
             ("mod b;", "use inner::size;\nuse helper::inner;\nuse super::other as helper;", "size"),
             (renamed, "use super::*;\nuse helper::size;", "size"),
             (renamed, "use super::*;", "helper::size"),
+            (renamed, "use super::*;\nuse helper::*;\nuse serde_json::Value;", "size"),
+            // An import in another function, and one of the test code.
+            (renamed, "use super::*;\nuse helper::*;\nfn other(v: &Value) { use serde_json::size; size(v); }", "size"),
+            (renamed, "use super::*;\nuse helper::*;\n#[cfg(test)]\nuse serde_json::size;", "size"),
+            ("mod b;", "use super::b::*;\n#[cfg(all(test, unix))]\n#[allow(unused)]\npub(crate) use serde_json::size;", "size"),
+            // An import for some builds only, and one that comes before those of the file.
+            (renamed, "use super::*;\n#[cfg(windows)]\nuse serde_json::size;\n#[cfg(not(windows))]\nuse helper::*;", "size"),
+            (renamed, "use super::*;\nuse serde_json::size;\nfn other(v: &Value) { use helper::*; size(v); }", "size"),
+            ("mod b;\nuse crate::cmd as up;\nuse b as helper;", "use super::*;\nuse up::helper;", "helper::size"),
+            // Each item of a list has a path of its own.
+            ("mod b;", "use {super::b as helper};\nuse helper::*;", "size"),
+            ("mod b;", "use {serde_json::to_value, super::b::size};", "size"),
+            ("mod b;", "use {serde_json::to_value, {super::b::{self as helper}}};\nuse helper::size;", "size"),
         ] {
             assert!(read(parent, imports, call).is_empty(), "the engine gives the function a value of its own: {imports} {call}");
         }
@@ -1001,6 +1064,9 @@ mod tests {
             (renamed, "use helper::size;", "size"),
             (renamed, "use vectorcraft_doc::*;", "helper::size"),
             (renamed, "use super::*;\nuse serde_json as helper;", "helper::size"),
+            // An import of the name comes before one of all items.
+            (renamed, "use super::*;\nuse helper::*;\nuse serde_json::size;", "size"),
+            ("mod b;", "use {super::b, serde_json::size};", "size"),
             // The variants of an enum are no functions.
             ("mod b;", "use super::Kind;\nuse Kind::*;", "size"),
         ] {
