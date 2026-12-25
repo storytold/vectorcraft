@@ -842,6 +842,20 @@ proptest! {
         prop_assert_eq!(lines, if text.is_empty() { vec![] } else { vec![text] });
     }
 
+    // Arrowhead art of any kind and size, some of it past the limits of an arrowhead.
+    #[test]
+    fn freehand_arrowheads_render_and_export(
+        kind in 0u16..8,
+        art in prop::collection::vec([-300.0f64..300.0, -300.0f64..300.0], 0..8),
+        shrink in any::<bool>(),
+        version in 8u8..=11,
+    ) {
+        let scale = if shrink { 0.005 } else { 1.0 };
+        let art: Vec<[f64; 2]> = art.iter().map(|p| p.map(|v| v * scale)).collect();
+        let bytes = vectorcraft_freehand::synth::arrow_lines(kind, &art, version);
+        prop_assert_eq!(freehand_artboards("FreeHand arrowheads", &bytes)?, Some(1));
+    }
+
     // Whatever the placed file holds, the drawing around it opens.
     #[test]
     fn freehand_placed_files_render_and_export(file in prop::collection::vec(any::<u8>(), 0..256), bmp in any::<bool>(), version in 8u8..=11) {

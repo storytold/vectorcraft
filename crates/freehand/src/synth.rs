@@ -84,14 +84,45 @@ fn line_pat(a: f64, b: f64) -> Vec<u8> {
 }
 
 fn basic_line(color: u32, dashes: u32, width: f64) -> Vec<u8> {
+    arrow_line(color, dashes, width, [0, 0])
+}
+
+/// A stroke that names the arrowheads `arrows` for the first and the last point of its path.
+fn arrow_line(color: u32, dashes: u32, width: f64, arrows: [u32; 2]) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.id(color);
     w.id(dashes);
-    w.id(0);
-    w.id(0);
+    for id in arrows {
+        w.id(id);
+    }
     w.fixed(4.0);
     w.fixed(width);
     w.u32(0);
+    w.0
+}
+
+/// Arrowhead art with straight sides, and room for one point more than it has. Only version 8 stores
+/// the empty room.
+fn arrow_path(kind: u16, art: &[[f64; 2]], version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    let count = u16::try_from(art.len()).unwrap_or(0);
+    w.u16(count.saturating_add(1));
+    w.id(0);
+    w.id(0);
+    w.u32(0);
+    w.zeros(8);
+    w.u16(1);
+    w.u16(count);
+    w.fixed(3.8637);
+    w.u16(kind);
+    w.zeros(2);
+    for p in art.iter().take(usize::from(count)) {
+        node(&mut w, p[0], p[1]);
+    }
+    if version <= 8 {
+        // Unused room can hold old bytes.
+        w.0.extend_from_slice(&[0x5A; 27]);
+    }
     w.0
 }
 
@@ -874,6 +905,40 @@ pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
     pack_at(&records, block_id, props, version)
 }
 
+/// A 200 by 100 pt page with five red 2 pt strokes and an unpainted triangle, stored in that order
+/// after the arrowhead art. Four strokes are on level lines from 20 to 120 pt across, 80, 70, 60 and
+/// 50 pt from the top. The first has the arrowhead `art` at its start, the second at its end and the
+/// third at both. The fourth names arrowheads without a point. The fifth is on a closed path and names
+/// `art` for both ends. `art` is in FreeHand's units for an `ArrowPath` of `kind`.
+pub fn arrow_lines(kind: u16, art: &[[f64; 2]], version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    records.push(("MName".into(), mname("stroke")));
+    let red = push(&mut records, "Color6", color6_at(65535, 0, 0, version));
+    let head = push(&mut records, "ArrowPath", arrow_path(kind, art, version));
+    let empty = push(&mut records, "ArrowPath", arrow_path(kind, &[], version));
+    let mut drawn = Vec::new();
+    for (arrows, y) in [([head, 0], 20.0), ([0, head], 30.0), ([head, head], 40.0), ([empty, empty], 50.0)] {
+        let line = push(&mut records, "BasicLine", arrow_line(red, 0, 2.0, arrows));
+        let style = push(&mut records, "ElemPropLst", elem_at(&[(3, line)], version));
+        drawn.push(push(&mut records, "Path", path(style, 0, &[[20.0, y], [120.0, y]])));
+    }
+    let line = push(&mut records, "BasicLine", arrow_line(red, 0, 2.0, [head, head]));
+    let style = push(&mut records, "ElemPropLst", elem_at(&[(3, line)], version));
+    drawn.push(push(&mut records, "Path", path(style, 1, &[[20.0, 60.0], [40.0, 60.0], [40.0, 80.0]])));
+    drawn.push(push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]])));
+    let layer_list = push(&mut records, "MList", list(&drawn));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
 /// `piece` in a Data record, which is padded to whole 4-byte blocks.
 fn data(piece: &[u8]) -> Vec<u8> {
     let blocks = piece.len().div_ceil(4);
@@ -1093,6 +1158,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("far-ids.fh".into(), far_ids(65_300, 9)),
         ("blend-of-groups.fh".into(), blend_of_groups(9)),
         ("cyclic-compound.fh".into(), cyclic_compound()),
+        ("arrow-lines.fh".into(), arrow_lines(5, &[[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]], 9)),
     ]);
     seeds
 }

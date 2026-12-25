@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod arrow;
 mod container;
 mod cursor;
 mod mac;
@@ -15,6 +16,7 @@ mod records;
 #[cfg(any(test, feature = "synth"))]
 pub mod synth;
 
+pub use arrow::Arrowhead;
 pub use container::{Limits, has_drawing_structure, has_header, is_freehand, may_be_drawing};
 pub use model::{Document, Fill, Image, Item, Layer, Page, Path, Rgba, Stop, Stroke, Subpath, Text, TextRun, read};
 

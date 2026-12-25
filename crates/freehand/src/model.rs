@@ -7,6 +7,7 @@ use std::sync::Arc;
 use kurbo::{Affine, CubicBez, ParamCurveExtrema, Point, Rect, Vec2};
 
 use crate::Error;
+use crate::arrow::Arrowhead;
 use crate::container::{self, Limits};
 use crate::records::{ColorRec, FillRec, GradNote, IDENTITY, ImageRec, Matrix, Node3, Prop, RawFile, Rec, ShapeRec, StrokeRec, TextRec};
 
@@ -54,6 +55,10 @@ pub struct Stroke {
     pub color: Rgba,
     pub width: f64,
     pub dash: Vec<f64>,
+    /// The arrowhead at the start of the first subpath. Strokes that name one record share it.
+    pub start_arrow: Option<Arc<Arrowhead>>,
+    /// The arrowhead at the end of the last subpath.
+    pub end_arrow: Option<Arc<Arrowhead>>,
 }
 
 /// One cubic segment. The three points are control 1, control 2 and the end, in absolute points.
@@ -207,6 +212,9 @@ struct Builder<'a> {
     attribute_bytes: usize,
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
+    /// Cubic segments of arrowheads still allowed, counted each time one is drawn. Starts at
+    /// `Limits::max_geometry`.
+    arrow_geometry: usize,
     notes: BTreeMap<String, usize>,
     // Cache only local data by source record. Parent transforms and style overrides
     // are applied separately on each visit. Record sizes are charged by the parser.
@@ -215,6 +223,8 @@ struct Builder<'a> {
     style_parts: HashMap<u32, StylePick>,
     styles: HashMap<u32, (u32, u32, u32)>,
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
+    /// Arrowheads by the id of their record, or why one was left off. `None` draws nothing.
+    arrows: HashMap<u32, Result<Option<Arc<Arrowhead>>, &'static str>>,
     /// Image files by the id of their data list, or why one could not be read.
     images: HashMap<u32, Result<Arc<Vec<u8>>, &'static str>>,
     /// The joined image files, by size.
@@ -251,12 +261,14 @@ impl<'a> Builder<'a> {
             // Cubic segments still allowed across every path and shape. A shared path
             // record is charged again each time its geometry is built.
             geometry: limits.max_geometry,
+            arrow_geometry: limits.max_geometry,
             notes: BTreeMap::new(),
             frames: HashMap::new(),
             fonts: HashMap::new(),
             style_parts: HashMap::new(),
             styles: HashMap::new(),
             text_styles: HashMap::new(),
+            arrows: HashMap::new(),
             images: HashMap::new(),
             files: HashMap::new(),
             stack: Vec::new(),
@@ -1023,7 +1035,10 @@ impl<'a> Builder<'a> {
         }
         // Resolve bounds-relative paint while the local outline is still available.
         let fill = self.fill_of(fill_id, matrix, &subpaths);
-        let stroke = self.stroke_of(stroke_id);
+        let mut stroke = self.stroke_of(stroke_id);
+        if let Some(stroke) = &mut stroke {
+            [stroke.start_arrow, stroke.end_arrow] = self.arrowheads(stroke_id, &subpaths);
+        }
         for sub in &mut subpaths {
             sub.start = apply(matrix, sub.start);
             for p in sub.cubics.iter_mut().flatten() {
@@ -1261,7 +1276,7 @@ impl<'a> Builder<'a> {
             if let Some(Rec::Fill(FillRec::Custom { color, width })) = self.raw.get(id) {
                 self.note("procedure paints were drawn as a solid colour");
                 let color = self.rgba(*color, 0)?;
-                return Some(Stroke { color, width: stroke_width(width.unwrap_or(1.0)), dash: Vec::new() });
+                return Some(Stroke { color, width: stroke_width(width.unwrap_or(1.0)), dash: Vec::new(), start_arrow: None, end_arrow: None });
             }
             return None;
         };
@@ -1270,9 +1285,6 @@ impl<'a> Builder<'a> {
     }
 
     fn stroke_rec(&mut self, stroke: &StrokeRec) -> Option<Stroke> {
-        if stroke.arrows {
-            self.note("arrowheads were left off");
-        }
         if stroke.patterned {
             self.note("pattern strokes were drawn solid");
         }
@@ -1285,7 +1297,51 @@ impl<'a> Builder<'a> {
             Some(Rec::Dashes(v)) if v.len() >= 2 && v.iter().all(|n| n.is_finite() && *n >= 0.0) => v.clone(),
             _ => Vec::new(),
         };
-        Some(Stroke { color, width, dash })
+        // The arrowheads depend on the path the stroke is on, so `paint` adds them.
+        Some(Stroke { color, width, dash, start_arrow: None, end_arrow: None })
+    }
+
+    /// The arrowheads of stroke `id` on a path of `subpaths`: at the start of the first subpath and at
+    /// the end of the last. A closed subpath has no ends, and one without a segment is not drawn.
+    fn arrowheads(&mut self, id: u32, subpaths: &[Subpath]) -> [Option<Arc<Arrowhead>>; 2] {
+        let Some(Rec::Stroke(stroke)) = self.raw.get(id) else { return [None, None] };
+        let arrows = stroke.arrows;
+        // A line without a width is not drawn, and neither are its heads.
+        if arrows == [0, 0] || stroke_width(stroke.width) <= 0.0 {
+            return [None, None];
+        }
+        let drawn = || subpaths.iter().filter(|sub| !sub.cubics.is_empty());
+        if drawn().nth(1).is_some() && drawn().any(|sub| !sub.closed) {
+            self.note("a compound path has arrowheads only at the start of its first path and the end of its last");
+        }
+        let [start, end] = arrows;
+        [(start, drawn().next()), (end, drawn().next_back())].map(|(id, sub)| sub.filter(|sub| !sub.closed).and_then(|_| self.arrowhead(id)))
+    }
+
+    /// The arrowhead in record `id`, or a warning that says why it was left off.
+    fn arrowhead(&mut self, id: u32) -> Option<Arc<Arrowhead>> {
+        if id == 0 {
+            return None;
+        }
+        let raw = self.raw;
+        let found = self.arrows.entry(id).or_insert_with(|| match raw.get(id) {
+            Some(Rec::Arrow(arrow)) => Ok(arrow.head()?.map(Arc::new)),
+            _ => Err("arrowheads whose art could not be read were left off"),
+        });
+        let head = match found.clone() {
+            Ok(head) => head?,
+            Err(why) => {
+                self.note(why);
+                return None;
+            }
+        };
+        let Some(left) = self.arrow_geometry.checked_sub(head.outline.cubics.len()) else {
+            self.note("arrowheads past the safety limit were left off");
+            return None;
+        };
+        self.arrow_geometry = left;
+        self.note("arrowheads were sized by the width of their line, and can be a little larger or smaller than in the drawing");
+        Some(head)
     }
 
     fn rgba(&self, id: u32, depth: u8) -> Option<Rgba> {
@@ -1489,7 +1545,7 @@ fn path_segments(path: &Path) -> usize {
     path.subpaths.iter().map(|sub| sub.cubics.len()).sum()
 }
 
-fn subpath(nodes: &[Node3], closed: bool) -> Result<Option<Subpath>, Error> {
+pub(crate) fn subpath(nodes: &[Node3], closed: bool) -> Result<Option<Subpath>, Error> {
     let Some(first) = nodes.first() else { return Ok(None) };
     if !finite_pt(first.a) {
         return Ok(None);
@@ -1769,6 +1825,7 @@ impl RawFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::ArrowRec;
 
     #[test]
     fn page_origin_prefers_position_over_alternate_coordinates() {
@@ -1937,7 +1994,7 @@ mod tests {
                 recs: vec![
                     Rec::Color(ColorRec::Rgb(0., 0., 0.)),
                     Rec::Fill(FillRec::Custom { color: 1, width: Some(width) }),
-                    Rec::Stroke(StrokeRec { color: 1, dashes: 0, width, arrows: false, patterned: false, postscript: false }),
+                    Rec::Stroke(StrokeRec { color: 1, dashes: 0, width, arrows: [0, 0], patterned: false, postscript: false }),
                 ],
             };
             let mut builder = Builder::new(&file, &Limits::default());
@@ -1946,6 +2003,80 @@ mod tests {
             assert_eq!(custom, builder.stroke_of(3).unwrap());
         }
     }
+
+    /// Record 1 is a three-sided arrowhead, and record 2 a stroke with `arrows` at its ends.
+    fn arrow_file(arrows: [u32; 2]) -> RawFile {
+        let nodes = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+        RawFile {
+            version: 9,
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            names: vec![],
+            recs: vec![
+                Rec::Arrow(ArrowRec { nodes, kind: 5 }),
+                Rec::Stroke(StrokeRec { color: 0, dashes: 0, width: 1.0, arrows, patterned: false, postscript: false }),
+            ],
+        }
+    }
+
+    fn line(closed: bool) -> Subpath {
+        Subpath { start: [0.0, 0.0], cubics: vec![line_to([10.0, 0.0])], closed }
+    }
+
+    #[test]
+    fn arrowheads_past_the_segment_limit_are_left_off() {
+        let file = arrow_file([1, 1]);
+        for (max_geometry, shown) in [(6, [true, true]), (5, [true, false]), (2, [false, false])] {
+            let mut builder = Builder::new(&file, &Limits { max_geometry, ..Limits::default() });
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), shown, "{max_geometry}");
+            let lost = shown.iter().filter(|shown| !**shown).count();
+            assert_eq!(builder.notes.get("arrowheads past the safety limit were left off").copied().unwrap_or(0), lost, "{max_geometry}");
+            assert_eq!(builder.geometry, max_geometry, "the paths keep their own limit");
+        }
+    }
+
+    #[test]
+    fn an_arrowhead_id_without_art_leaves_that_end_plain_with_a_warning() {
+        for missing in [2, 9] {
+            let file = arrow_file([missing, 1]);
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &[line(false)]);
+            assert_eq!(heads.map(|head| head.is_some()), [false, true], "record {missing}");
+            assert_eq!(builder.notes.get("arrowheads whose art could not be read were left off"), Some(&1), "record {missing}");
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_width_has_no_arrowheads_and_no_warning() {
+        let mut file = arrow_file([1, 1]);
+        if let Some(Rec::Stroke(stroke)) = file.recs.last_mut() {
+            stroke.width = 0.0;
+        }
+        let mut builder = Builder::new(&file, &Limits::default());
+        assert_eq!(builder.arrowheads(2, &[line(false)]), [None, None]);
+        assert!(builder.notes.is_empty(), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn a_compound_path_has_arrowheads_at_its_outer_ends_only() {
+        let file = arrow_file([1, 1]);
+        let dot = Subpath { cubics: vec![], ..line(false) };
+        for (subpaths, shown, warns) in [
+            (vec![line(false), line(false)], [true, true], true),
+            (vec![line(true), line(false)], [false, true], true),
+            (vec![line(false), line(true)], [true, false], true),
+            (vec![line(true), line(true)], [false, false], false),
+            (vec![dot.clone(), line(false), dot], [true, true], false),
+        ] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let heads = builder.arrowheads(2, &subpaths);
+            assert_eq!(heads.map(|head| head.is_some()), shown, "{subpaths:?}");
+            assert_eq!(builder.notes.keys().any(|note| note.starts_with("a compound path has arrowheads only")), warns, "{subpaths:?}");
+        }
+    }
+
     #[test]
     fn shared_font_keeps_each_character_styles_overrides() {
         let reference = |id, num| Prop { kind: 2, id, num };

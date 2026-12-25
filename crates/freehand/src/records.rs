@@ -3,6 +3,7 @@
 //! stops.
 
 use crate::Error;
+use crate::arrow::ArrowRec;
 use crate::container::Limits;
 use crate::cursor::{Cur, Piece, mul_size};
 use crate::mac;
@@ -82,7 +83,8 @@ pub(crate) struct StrokeRec {
     pub color: u32,
     pub dashes: u32,
     pub width: f64,
-    pub arrows: bool,
+    /// The arrowhead art at the path's first point and at its last. 0 is none.
+    pub arrows: [u32; 2],
     /// A pattern stroke, drawn as this solid colour.
     pub patterned: bool,
     /// A PostScript stroke, drawn as this solid colour.
@@ -174,6 +176,7 @@ pub(crate) enum Rec {
     Xform(Matrix),
     Fill(FillRec),
     Stroke(StrokeRec),
+    Arrow(ArrowRec),
     Dashes(Vec<f64>),
     Color(ColorRec),
     Stops(Vec<(u32, f64)>),
@@ -397,7 +400,7 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
             let color = x.c.id()?;
             let _ = x.c.id()?;
             let width = x.c.fixed()?;
-            Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: false, patterned: false, postscript: true }))
+            Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: [0, 0], patterned: false, postscript: true }))
         }
         "LineTable" => line_table(x),
         // A separate block of glyph placement metadata for path text. FreeHand 9 and MX files
@@ -859,25 +862,24 @@ fn polygon(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 }
 
 fn arrow_path(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let count = if x.version > 8 {
-        x.c.skip(20)?;
-        let count = x.c.u16()?;
-        if x.version > 3 {
-            x.c.skip(4)?;
-        }
+    let capacity = x.c.u16()?;
+    let _style = x.c.id()?;
+    let _parent = x.c.id()?;
+    if x.version > 3 {
         x.c.skip(4)?;
-        count
-    } else {
-        let count = x.c.u16()?;
-        x.c.skip(20)?;
-        if x.version > 3 {
-            x.c.skip(4)?;
-        }
-        x.c.skip(4)?;
-        count
-    };
-    x.c.skip(mul_size(u32::from(count), 27, x.limits.max_decompressed)?)?;
-    Ok(Rec::None)
+    }
+    x.c.skip(10)?;
+    let count = x.c.u16()?;
+    let _miter = x.c.fixed()?;
+    let kind = x.c.u16()?;
+    x.c.skip(2)?;
+    // Version 8 stores the unused room as well, so the capacity sizes the record there.
+    let live = if x.version <= 8 { count.min(capacity) } else { count };
+    let nodes = read_nodes(x, u32::from(live))?;
+    if x.version <= 8 {
+        x.c.skip(mul_size(u32::from(capacity - live), 27, x.limits.max_decompressed)?)?;
+    }
+    Ok(Rec::Arrow(ArrowRec { nodes, kind }))
 }
 
 fn bag(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -890,12 +892,11 @@ fn bag(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 fn basic_line(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let color = x.c.id()?;
     let dashes = x.c.id()?;
-    let a0 = x.c.id()?;
-    let a1 = x.c.id()?;
+    let arrows = [x.c.id()?, x.c.id()?];
     let _miter = x.c.fixed()?;
     let width = x.c.fixed()?;
     x.c.skip(4)?;
-    Ok(Rec::Stroke(StrokeRec { color, dashes, width, arrows: a0 != 0 || a1 != 0, patterned: false, postscript: false }))
+    Ok(Rec::Stroke(StrokeRec { color, dashes, width, arrows, patterned: false, postscript: false }))
 }
 
 fn line_pat(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -921,7 +922,7 @@ fn pattern_line(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let _miter = x.c.fixed()?;
     let width = x.c.fixed()?;
     x.c.skip(4)?;
-    Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: false, patterned: true, postscript: false }))
+    Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: [0, 0], patterned: true, postscript: false }))
 }
 
 fn linear(x: &mut Ctx<'_, '_>, tail16: bool, note: GradNote) -> Result<Rec, Error> {

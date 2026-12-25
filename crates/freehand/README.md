@@ -17,6 +17,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Paths (cubic nodes, closed, even-odd) | paths |
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
 | Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
+| Arrowheads (`ArrowPath` kinds 1 and 5) at either end of a stroke | custom arrowheads in the color of the stroke. The line keeps its full length, and the head's own origin sits on the end of the line. One unit of the art is drawn 4 line widths long, which is an estimate, so a warning says that the size can differ a little |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Text on a path (`TFOnPath`), in versions 9 to 11 | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
@@ -43,9 +44,14 @@ fill) becomes a clip group: the shape clips that drawing, and a stroke on the sh
 When the referenced art is missing or empty, the shape stays and one warning is recorded. A
 zero id is no paint. Blends, those of groups (`MultiBlend`) included, open as the objects they
 blend. The steps in between are not stored, and are left out with a warning.
-Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
-does not say how that art is placed, scaled or rotated onto the stroke. Brushes, envelopes,
-perspective, extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
+Arrowheads drawn as an outline (`ArrowPath` kinds 2 and 6) are left off, because an arrowhead in
+VectorCraft is a filled shape. So are heads of an unknown kind and heads larger than 64 line widths.
+Heads are drawn no smaller than on a line of 0.25 pt, with a warning, and a head whose outline
+crosses itself is filled whole. Heads take their size and direction from the finished line, as the
+stroke's width does, so a group or a symbol that is scaled or mirrored does not scale or mirror them.
+A closed path has no arrowheads. A compound path has them only at the start of its first path and at
+the end of its last, with a warning. Brushes, envelopes, perspective, extrusion, shadows, glows and
+other filters are not applied. Guides are not drawn.
 Text on a path is laid out again from the start of its path with its baseline on the path, and a
 warning says so. The letter positions the file stores and the other placement properties of
 `TFOnPath` are not used, and letters past the end of the path are hidden. In the one FreeHand 9
@@ -151,6 +157,10 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
   repeat the paths of the first and the last object, with the same boxes and paint. No version 8
   or MX file with a blend was available to check.
+* **Arrowheads.** The reference gives the size of `ArrowPath` and does not say how its art is
+  placed. That comes from real drawings: the art points along +x and its 0, 0 is the end of the
+  line. The line ends that could be measured put one unit of art at 3.5 to 4 line widths. Kinds 1
+  and 2 store the same shapes as kinds 5 and 6, twelve times larger.
 
 ## Validation
 
@@ -194,6 +204,8 @@ budget before it is walked, including a zero id and an entry the cycle or depth 
 skips. Each inherited or nested style visit spends one unit, and attribute lists spend
 their length before traversal. Local text frames, font properties and graphic style pairs
 are decoded once per source record. Each instance keeps its transform and overrides.
+Arrowheads have a budget of their own, as large as the geometry budget, and each stroke that shows
+one spends its segments. A head past it is left off with a warning.
 A compound path's children spend the same object budget and the same geometry budget
 as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs

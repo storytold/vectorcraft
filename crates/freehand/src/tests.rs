@@ -804,6 +804,69 @@ fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
     }
 }
 
+/// The strokes of [`synth::arrow_lines`] in order. The unpainted triangle after them only comes back
+/// right when the reader took the whole of each arrowhead record.
+fn arrow_strokes(doc: &crate::Document, what: &str) -> Vec<Stroke> {
+    let mut items = doc.layers[0].items.iter();
+    let Some(Item::Path(triangle)) = items.next_back() else { panic!("{what}: {:?}", doc.layers) };
+    assert_eq!((triangle.subpaths[0].start, &triangle.stroke), ([0.0, 100.0], &None), "{what}");
+    let strokes: Vec<Stroke> = items
+        .map(|item| match item {
+            Item::Path(path) => path.stroke.clone().unwrap_or_else(|| panic!("{what}: a path without its stroke")),
+            other => panic!("{what}: {other:?}"),
+        })
+        .collect();
+    assert_eq!(strokes.len(), 5, "{what}");
+    strokes
+}
+
+#[test]
+fn strokes_keep_the_arrowhead_of_each_end() {
+    // The older kind stores the same shape twelve times larger.
+    for (kind, size) in [(5, 1.0), (1, 12.0)] {
+        let art = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.25]].map(|p| p.map(|v| v * size));
+        for version in 8..=11u8 {
+            let what = format!("kind {kind} v{version}");
+            let doc = read(&synth::arrow_lines(kind, &art, version), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let strokes = arrow_strokes(&doc, &what);
+            let ends: Vec<_> = strokes.iter().map(|stroke| (stroke.start_arrow.is_some(), stroke.end_arrow.is_some())).collect();
+            // Art without a point draws nothing, and a closed path has no ends.
+            assert_eq!(ends, [(true, false), (false, true), (true, true), (false, false), (false, false)], "{what}");
+            let head = strokes[0].start_arrow.as_ref().expect("a start");
+            for other in [&strokes[1].end_arrow, &strokes[2].start_arrow, &strokes[2].end_arrow] {
+                assert!(other.as_ref().is_some_and(|other| std::sync::Arc::ptr_eq(other, head)), "{what}: one record, one arrowhead");
+            }
+            // One unit is four line widths, and y runs down.
+            let sides = head.outline.cubics.iter().map(|side| side[2]);
+            let corners: Vec<[f64; 2]> = std::iter::once(head.outline.start).chain(sides).collect();
+            let expected = [[-1.0, -2.0], [4.0, 0.0], [-1.0, 1.0], [-1.0, -2.0]];
+            assert_eq!(corners.len(), expected.len(), "{what}: {corners:?}");
+            assert!(corners.iter().zip(expected).all(|(got, want)| near(got[0], want[0]) && near(got[1], want[1])), "{what}: {corners:?}");
+            assert!(head.outline.closed, "{what}");
+            assert_eq!(
+                doc.warnings,
+                ["arrowheads were sized by the width of their line, and can be a little larger or smaller than in the drawing (4)"],
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arrowheads_that_are_not_filled_shapes_are_left_off_with_a_warning() {
+    let art = [[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]];
+    for (kind, warning) in [
+        (2, "arrowheads drawn as an outline were left off (4)"),
+        (6, "arrowheads drawn as an outline were left off (4)"),
+        (3, "arrowheads of an unknown kind were left off (4)"),
+    ] {
+        let what = format!("kind {kind}");
+        let doc = read(&synth::arrow_lines(kind, &art, 9), Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(arrow_strokes(&doc, &what).iter().all(|stroke| stroke.start_arrow.is_none() && stroke.end_arrow.is_none()), "{what}");
+        assert_eq!(doc.warnings, [warning], "{what}");
+    }
+}
+
 /// Path nodes have a limit of their own. A drawing can hold more of them than the reader may
 /// visit objects.
 #[test]
@@ -834,7 +897,7 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 17);
+    assert_eq!(seeds.len(), 18);
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }
