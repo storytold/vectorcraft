@@ -2319,25 +2319,26 @@ fn toggle_field(ui: &mut Ui, d: &mut Fields, key: &str, label: &'static str, ico
     }
 }
 
+/// The Assign and Edit tabs; a pick writes `tab`.
+fn tab_row(ui: &mut Ui, d: &mut Fields) {
+    let titles = [tl!("Assign").to_owned(), tl!("Edit").to_owned()];
+    let tabs = [0usize, 1];
+    let source = keyed(&tabs, |k| *k).with_text(|k| Cow::Owned(titles.get(*k).cloned().unwrap_or_default()));
+    let shown = usize::from(d.str("tab") == "edit");
+    let strip = TabStrip::new(tl!(TITLE))
+        .kind(TabKind::Text)
+        .shown(shown)
+        .show_items(ui, &source, &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()));
+    if let Some(k) = crate::tab_picks::picked_tab(strip, Some(&shown)) {
+        d.fields.insert("tab".into(), json!(if k == 1 { "edit" } else { "assign" }));
+    }
+}
+
 /// The toolbar: the Assign and Edit tabs, the Color Theme Picker, Undo Changes and Redo Changes
 /// (`can` says whether each has a step), Show Color Groups and the preset menu.
 fn toolbar(ui: &mut Ui, d: &mut Fields, feed: &Feed, filed: &mut Filed, (can_undo, can_redo): (bool, bool)) {
     Row::new().show(ui, |ui, _| {
-        let titles = [tl!("Assign").to_owned(), tl!("Edit").to_owned()];
-        let tabs = [0usize, 1];
-        let source = keyed(&tabs, |k| *k).with_text(|k| Cow::Owned(titles.get(*k).cloned().unwrap_or_default()));
-        let shown = usize::from(d.str("tab") == "edit");
-        let strip = TabStrip::new(tl!(TITLE))
-            .kind(TabKind::Text)
-            .shown(shown)
-            .show_items(ui, &source, &mut |key, _| Tab::new(titles.get(*key).cloned().unwrap_or_default()));
-        for event in strip.response.events {
-            if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-                && let Some(&k) = keys.last()
-            {
-                d.fields.insert("tab".into(), json!(if k == 1 { "edit" } else { "assign" }));
-            }
-        }
+        tab_row(ui, d);
         toggle_field(ui, d, THEME_PICKER, tl!("Color Theme Picker"), "pipette", true);
         if IconButton::new(IconId::new("undo-2")).label(tl!("Undo Changes")).enabled(can_undo).show(ui).clicked() {
             filed.step = Some(true);
@@ -3713,6 +3714,17 @@ mod tests {
     use super::fixture::Recolor;
     use super::*;
     use vectorcraft_engine::Session;
+
+    /// In a row too narrow for both tabs, the More tabs menu opens the tab that does not fit.
+    #[test]
+    fn the_more_tabs_menu_opens_the_edit_tab() {
+        let fields = std::rc::Rc::new(RefCell::new(Fields::new(json!({"tab": "assign"}))));
+        let drawn = std::rc::Rc::clone(&fields);
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| tab_row(ui, &mut drawn.borrow_mut()));
+        panel.pick_hidden_tab("Edit");
+        assert_eq!(fields.borrow().str("tab"), "edit");
+    }
 
     fn real_key(rc: &mut Recolor, key: egui::Key) {
         for pressed in [true, false] {

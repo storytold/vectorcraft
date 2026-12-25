@@ -118,6 +118,18 @@ fn an_object_type_applies_its_effect_then_changes_it_in_place() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.
+#[test]
+fn the_more_tabs_menu_applies_an_object_type_that_does_not_fit() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    let history = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.pick_hidden_tab("Inflate");
+    assert_eq!(effect(&panel.app()).0, "threeD.inflate");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+}
+
 /// The ids of the effects of objects `ids`, in order.
 fn effect_ids(app: &VectorcraftApp, ids: &[u64]) -> Vec<Vec<String>> {
     let st = app.session.active().unwrap();

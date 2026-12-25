@@ -13,10 +13,10 @@ use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 
 use craft::behavior::EditEvents;
-use craft::behavior::{CancelReason, EditEvent, GestureId, SelectionChange, keyed};
+use craft::behavior::{CancelReason, EditEvent, GestureId, keyed};
 use craft::theme::Srgba;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, Trigger, clicked};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowCollection as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamRows};
@@ -34,6 +34,7 @@ use crate::dialogs::revolve::{self, Place};
 use crate::dialogs::three_d as host;
 use crate::dialogs::three_d_classic::{SHADING_CUSTOM, parse_shading_color};
 use crate::dialogs::three_d_materials as materials;
+use crate::tab_picks::picked_tab;
 
 pub(crate) mod handles;
 pub(crate) use handles::FrameKey;
@@ -606,13 +607,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         strip = strip.shown(kind);
     }
     let out = strip.show_items(ui, &source, &mut |key, _| Tab::new(tabs.iter().find(|tab| tab.0 == *key).map_or("", |tab| tab.1)));
-    for event in out.response.events {
-        if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
-            && let Some(kind) = keys.last()
-            && let Err(e) = set_type(app, kind)
-        {
-            app.ui.status = e;
-        }
+    if let Some(kind) = picked_tab(out, current.as_ref())
+        && let Err(e) = set_type(app, kind)
+    {
+        app.ui.status = e;
     }
     // Shown while any selected object's 3D effect takes render settings, whichever is first.
     let renders = selected_renders(app);
