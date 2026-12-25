@@ -4633,7 +4633,7 @@ A byte offset must be a whole number of at least 0. `at` in `text.startList`, an
 `text.editRange`, `text.paste`, `text.getRange` and `text.setRangeStyle`, `start` in `text.touchType`, `text.glyphAlternates` and
 `text.setGlyphAlternate`, and `start` and `end` in `type.step` and `addon.type.textTweaker` given an `id`,
 refuse a negative or fractional number with
-`` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`, and a null as the key left out.
+`` `at` must be a whole number ``, naming the key, and change nothing. `2.0` is read as `2`. A null is refused too: leave the key out for its default.
 `start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
 `` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
 

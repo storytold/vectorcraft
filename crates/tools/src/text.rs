@@ -354,6 +354,8 @@ struct Pasting {
     id: NodeId,
     /// The object's plain text before the paste.
     text: String,
+    /// The hash of the story's text and formatting before the paste ([`TypeTool::story_look`]).
+    look: u64,
     /// Where the replaced text ends.
     end: usize,
     /// Where the pasted text ends.
@@ -367,6 +369,8 @@ struct EditPlace {
     caret: usize,
     /// The hash of the object's plain text then.
     text: u64,
+    /// The hash of the whole story's text and formatting then ([`TypeTool::story_look`]).
+    look: u64,
 }
 
 /// How far (screen px) inside area type's frame, or on the characters' side of a path, a port still
@@ -706,7 +710,7 @@ impl TypeTool {
         let (start, end) = (edit::floor_char(&text, start), edit::floor_char(&text, end));
         let clear: Vec<u64> = self.story_others(cx).iter().map(|f| f.0).collect();
         let mut out = self.commit();
-        self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, end });
+        self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, look: Self::story_look(cx, id), end });
         out.push(Action::Exec(PASTE.into(), json!({"id": id.0, "start": start, "end": end, "clear": clear})));
         out.push(Action::Notify(PASTE.into()));
         out
@@ -721,7 +725,7 @@ impl TypeTool {
         self.anchor = self.caret;
         self.story.clear();
         self.goal_x = None;
-        self.pasted_from = Some(EditPlace { id, caret: paste.end, text: text_hash(&paste.text) });
+        self.pasted_from = Some(EditPlace { id, caret: paste.end, text: text_hash(&paste.text), look: paste.look });
         if text == paste.text {
             self.known = Some((id, text));
         } else {
@@ -737,21 +741,24 @@ impl TypeTool {
         if self.followed.len() >= OWN_EDITS_MAX {
             self.followed.remove(0);
         }
-        self.followed.push((from, EditPlace { id, caret: self.caret, text }));
+        self.followed.push((from, EditPlace { id, caret: self.caret, text, look: Self::story_look(cx, id) }));
         self.remember(cx);
     }
 
     /// After Undo of a paste whose caret followed the text into another frame, the edit goes back to
     /// the frame pasted into, and after Redo to the other frame → whether it did. The texts of the
-    /// two frames before and after the step tell which paste it was.
+    /// two frames before and after the step tell which paste it was, and the story's formatting tells
+    /// it for a paste of the same characters.
     fn follow_step(&mut self, cx: &ToolContext, undo: bool) -> bool {
         let Some((id, known)) = &self.known else { return false };
         let (id, was) = (*id, text_hash(known));
         let now = |place: &EditPlace| Self::text(cx, place.id).is_some_and(|t| text_hash(&t.plain_text()) == place.text);
         let step = self.followed.iter().rfind(|(from, to)| {
             let (left, entered) = if undo { (to, from) } else { (from, to) };
-            // The steps that leave the pasted text where it is (a style given to it) stay in the frame.
-            (left.id, left.text) == (id, was) && now(entered) && !(undo && now(to))
+            // The steps that leave the pasted text where it is (a style given to it) stay in the frame,
+            // unless they give the story back the look it had before the paste.
+            let looks_undone = || from.look != to.look && Self::story_look(cx, from.id) == from.look;
+            (left.id, left.text) == (id, was) && now(entered) && !(undo && now(to) && !looks_undone())
         });
         let Some((from, to)) = step.copied() else { return false };
         let entered = if undo { from } else { to };
@@ -764,6 +771,13 @@ impl TypeTool {
         self.start_editing(entered.id, entered.caret);
         self.remember(cx);
         true
+    }
+
+    /// The hash of the text and formatting of the story `id` belongs to: each frame's runs, ruby and
+    /// paragraph styles.
+    fn story_look(cx: &ToolContext, id: NodeId) -> u64 {
+        let frames: Vec<_> = cx.doc.story_of(id).into_iter().map(|f| Self::text(cx, f).map(|t| (&t.runs, &t.ruby, &t.para, &t.paras))).collect();
+        text_hash(&format!("{frames:?}"))
     }
 
     /// Whether `id` or a group or layer that holds it is selected.

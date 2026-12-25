@@ -366,6 +366,21 @@ fn clear_text(d: &mut vectorcraft_doc::Document, clear: &[NodeId]) -> Result<()>
     Ok(())
 }
 
+/// Whether a frame of the story `id` belongs to differs between the documents, once the story's text
+/// has flowed again. The cached measurements of the text are not compared.
+fn story_differs(before: &vectorcraft_doc::Document, after: &vectorcraft_doc::Document, id: NodeId) -> bool {
+    let stored = |d: &vectorcraft_doc::Document, f: NodeId| match d.node(f).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => {
+            let mut t = (**t).clone();
+            (t.cached_bounds, t.cached_ink) = (None, None);
+            t.cached_baselines.clear();
+            Some(t)
+        }
+        _ => None,
+    };
+    after.story_of(id).into_iter().any(|f| stored(before, f) != stored(after, f))
+}
+
 /// `text.paste`: the characters the clipboard holds, in place of a range of a type object's text,
 /// with the resources they use. A paste that leaves the document as it is makes no undo step.
 fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
@@ -405,7 +420,7 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
     // Colors from another document take its profiles and color mode, as `edit.paste`'s do.
     let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, same_doc);
     let clip = converted.unwrap_or(clip);
-    let changed = std::cell::Cell::new(true);
+    let added = std::cell::Cell::new(false);
     let (caret, imported) = s.edit_validated(
         "Paste",
         |d, _| {
@@ -420,16 +435,15 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
             clear_text(d, &clear)?;
             let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
             t.first_para_continues = first_continues;
-            let before = t.clone();
             let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
             let caret = edit::paste_range(t, a, b, &f, continues);
-            changed.set(imported.added > 0 || !clear.is_empty() || *t != before);
+            added.set(imported.added > 0);
             refresh_bounds(t);
             Ok((caret, imported))
         },
         |stage| {
-            if let crate::session::EditValidation::BeforeCommit { commit, .. } = stage {
-                *commit = changed.get();
+            if let crate::session::EditValidation::BeforeCommit { before, doc, commit, .. } = stage {
+                *commit = added.get() || std::iter::once(&id).chain(&clear).any(|f| story_differs(before, doc, *f));
             }
             Ok(())
         },

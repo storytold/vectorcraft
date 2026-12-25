@@ -551,6 +551,74 @@ fn the_caret_follows_a_paste_that_flows_into_the_next_frame() {
     assert_eq!(edit(&s), (json!(b.0), json!(14), vec![a, b]));
 }
 
+/// Undo of a paste of the same characters with other formatting over a whole story puts the edit back
+/// in the frame it was in. Undo of a color given to the pasted text leaves it where the paste ended.
+#[test]
+fn undo_of_a_paste_that_changes_only_formatting_moves_the_edit_back() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let (a, b) = threaded(&mut s);
+    let story = text_of(&s, a).plain_text() + &text_of(&s, b).plain_text();
+    let first_len = text_of(&s, a).plain_text().len();
+    let from = text(&mut s, &story);
+    run(&mut s, "charStyle.new", json!({"name": "Accent", "attrs": {"size": 12}}));
+    run(&mut s, "charStyle.apply", json!({"name": "Accent", "id": from.0}));
+    copy_type(&mut s, from);
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let edit = |s: &Session| (s.tool_options()["editing"].clone(), s.active().unwrap().selection.objects.clone());
+    let accent = |s: &Session| first(&text_of(s, a)).style_name.is_some();
+    for both in [false, true] {
+        let (before, after) = if both { (vec![a, b], vec![a, b]) } else { (vec![a], vec![b]) };
+        run(&mut s, "select.set", json!({"ids": before.iter().map(|id| id.0).collect::<Vec<_>>()}));
+        s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": a.0}));
+        let mut copy = json!(**s.clipboard.type_range.as_ref().unwrap());
+        copy["clipboard"] = json!(true);
+        s.set_tool_option("copy", &copy);
+        s.tool_text(&story, ViewInfo::default()).unwrap();
+        assert_eq!(text_of(&s, a).plain_text() + &text_of(&s, b).plain_text(), story);
+        assert_eq!((accent(&s), edit(&s)), (true, (json!(b.0), after.clone())));
+
+        run(&mut s, "paint.setFill", json!({"ids": [b.0], "color": "#ff0000"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((accent(&s), edit(&s)), (true, (json!(b.0), after.clone())), "the color's undo");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((accent(&s), edit(&s)), (false, (json!(a.0), before.clone())), "the paste's undo");
+        assert_eq!(s.tool_options()["caret"], json!(first_len));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((accent(&s), edit(&s)), (true, (json!(b.0), after)));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(edit(&s), (json!(a.0), before));
+    }
+}
+
+/// A paste over a whole story that leaves its text and formatting as they were makes no undo step, and
+/// neither does one that clears type without text. One that empties other type does.
+#[test]
+fn a_paste_that_changes_nothing_makes_no_step_with_clear() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let (a, b) = threaded(&mut s);
+    let story = text_of(&s, a).plain_text() + &text_of(&s, b).plain_text();
+    let from = text(&mut s, &story);
+    run(&mut s, "text.setStyle", json!({"ids": [from.0], "size": 12}));
+    let (empty, other) = (text(&mut s, "x"), text(&mut s, "cd"));
+    run(&mut s, "text.editRange", json!({"id": empty.0, "start": 0, "end": 1, "text": ""}));
+    copy_type(&mut s, from);
+    let mut paste = |clear: &[NodeId]| {
+        let steps = undo_steps(&s);
+        let end = text_of(&s, a).plain_text().len();
+        run(&mut s, "text.paste", json!({"id": a.0, "start": 0, "end": end, "clear": clear.iter().map(|id| id.0).collect::<Vec<_>>()}));
+        assert_eq!(text_of(&s, a).plain_text() + &text_of(&s, b).plain_text(), story);
+        undo_steps(&s) - steps
+    };
+    // The first paste may give the story the copied type's formatting.
+    paste(&[b]);
+    assert_eq!(paste(&[b]), 0, "the same text flows into the same frames");
+    assert_eq!(paste(&[b, empty]), 0, "the cleared type has no text");
+    assert_eq!(paste(&[b, other]), 1, "the cleared type had text");
+    assert_eq!(paste(&[b, other]), 0);
+}
+
 /// With the `pasteTextFormatting` preference `plain`, a script's paste brings no resource.
 #[test]
 fn a_plain_paste_brings_nothing() {
