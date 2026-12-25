@@ -4391,6 +4391,84 @@ fn the_blob_brush_drag_area_keeps_the_edges_of_a_thin_crossed_step() {
     assert!(gap(127.5, 150.0) > 0.9, "nothing inside where they cross");
 }
 
+/// A short straight edge between two wide, flat Blob Brush tips loses only the stretch that lies
+/// inside a thin step that crosses its middle.
+#[test]
+fn the_blob_brush_drag_area_keeps_a_short_straight_edge_a_thin_step_crosses() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let mut t = GestureTool::new("blobBrush");
+    for (k, v) in [
+        ("size", json!(500)),
+        ("sizeMode", json!("pressure")),
+        ("sizeVariation", json!(500)),
+        ("angle", json!(90)),
+        ("angleMode", json!("pressure")),
+        ("angleVariation", json!(1)),
+        ("roundness", json!(1)),
+    ] {
+        t.set_option(k, &v);
+    }
+    // An upright tip 500 pt tall and 5 pt wide goes 20 pt to the right. The pen then goes round
+    // barely pressed, and down across the middle of the first step's upper edge, 1 pt wide at most.
+    let path = [
+        (1000.0, 1500.0, 0.5),
+        (1020.0, 1500.0, 0.5002),
+        (3000.0, 3500.0, 0.001),
+        (3000.0, 1000.0, 0.001),
+        (1010.0, 1000.0, 0.001),
+        (1010.0, 1400.0, 0.001),
+    ];
+    for (i, (x, y, pressure)) in path.into_iter().enumerate() {
+        let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
+        t.pointer(&cx, &PointerEvent { pressure, ..PointerEvent::new(kind, x, y) });
+    }
+    drain_area(&t, &cx);
+    let lines = shown_points(&t.overlays(&cx));
+    for x in [1004.0, 1007.0, 1013.0, 1016.0] {
+        let gap = lines.iter().map(|l| distance_to_line(Point::new(x, 1250.0), *l)).fold(f64::INFINITY, f64::min);
+        assert!(gap < 0.5, "the upper edge at {x} is {gap} from the outline shown");
+    }
+}
+
+/// A flat Blob Brush tip whose angle, roundness or size follows the pen shows 0.01 pt thick or more, as
+/// `path.blob` paints it, at the pointer and along the drag. One with only its size on Pressure is
+/// painted thinner, and shows so.
+#[test]
+fn a_flat_blob_brush_tip_shows_as_thick_as_it_is_painted() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let precise = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
+    let pen = Some(PenPose { tilt: Some([0.0, 0.0]), rotation: Some(0.0), wheel: Some(0.0) });
+    for (mode_key, mode, variation_key, thick) in [
+        ("roundnessMode", "stylusWheel", "roundnessVariation", 0.01),
+        ("angleMode", "rotation", "angleVariation", 0.01),
+        ("sizeMode", "tilt", "sizeVariation", 0.01),
+        // 0.1% of 1 pt.
+        ("sizeMode", "pressure", "sizeVariation", 0.001),
+    ] {
+        let mut t = GestureTool::new("blobBrush");
+        for (k, v) in [("size", json!(1)), ("roundness", json!(0)), (mode_key, json!(mode)), (variation_key, json!(0.5))] {
+            t.set_option(k, &v);
+        }
+        for (kind, x) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 150.0)] {
+            t.pointer(&cx, &PointerEvent { pen, pressure: 0.5, ..PointerEvent::new(kind, x, 150.0) });
+        }
+        let o = t.overlays(&cx);
+        let [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] = &o[..] else { panic!("{o:?}") };
+        let tip = craft_geom::Shape::bounding_box(path).height();
+        assert!((tip - thick).abs() < 0.1 * thick, "{mode_key} {mode}: the tip is {tip} thick");
+        drain_area(&t, &precise);
+        let points = shown_points(&t.overlays(&precise)).into_iter().map(|(a, _)| a.y);
+        let (low, high) = points.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), y| (low.min(y), high.max(y)));
+        assert!((high - low - thick).abs() < 0.1 * thick, "{mode_key} {mode}: the area is {} thick", high - low);
+    }
+}
+
 /// The outline of a Blob Brush drag whose angle follows the pen keeps up with the pen: a call for
 /// each step of a wide, flat tip that turns 25° a step leaves nothing for later calls.
 #[test]

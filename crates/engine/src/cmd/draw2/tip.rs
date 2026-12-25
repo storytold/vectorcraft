@@ -10,7 +10,7 @@ use std::f64::consts::{PI, TAU};
 
 use vectorcraft_brush::track::{Rng, seed_of};
 use vectorcraft_brush::{Calligraphic, Variation};
-use vectorcraft_tools::draw2::pressure_size;
+use vectorcraft_tools::draw2::{MIN_HALF_AXIS, pressure_size};
 
 use super::common::{PenRecord, SIZE_VARIATIONS, SWEEP_TOL, flatten_spine, ranged, spine_point_at};
 use super::{EngineError, FillRule, PathData, Point, Result, SubPath, Value, Vec2, bad, number_or, po};
@@ -104,10 +104,6 @@ const MAX_RUN: usize = 256;
 /// neighboring tips overlap, and uniting them all at once compares each with every other.
 const HULLS_AT_ONCE: usize = 32;
 
-/// The least half-length of a tip's short axis, in points. A thinner sliver is below what the
-/// union resolves.
-const MIN_HALF_AXIS: f64 = 0.005;
-
 /// A tip as an ellipse about the origin.
 #[derive(Clone, Copy, Debug)]
 struct Ellipse {
@@ -121,8 +117,8 @@ struct Ellipse {
 
 impl Ellipse {
     /// The tip `size` points long and `roundness` percent as wide (at least 0.1 %, as
-    /// [`vectorcraft_tools::draw2::blob_tip`] draws it), its long axis `angle` degrees
-    /// counter-clockwise on the page.
+    /// [`vectorcraft_tools::draw2::blob_tip`] draws it, and at least twice [`MIN_HALF_AXIS`]), its
+    /// long axis `angle` degrees counter-clockwise on the page.
     fn new([angle, roundness, size]: [f64; 3]) -> Self {
         let t = angle.to_radians();
         let u = Vec2::new(t.cos(), -t.sin());

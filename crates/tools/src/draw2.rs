@@ -114,6 +114,10 @@ pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
 pub const MIN_BRUSH_SIZE: f64 = 0.1;
 
+/// The least half-length, in points, of the short axis of a Blob Brush tip that `path.blob` paints as
+/// the area between neighboring tips. A thinner sliver is below what uniting those areas resolves.
+pub const MIN_HALF_AXIS: f64 = 0.005;
+
 /// A pen's tilt as a lean on the page (each tilt's tangent) and its angle from upright in degrees,
 /// as Pointer Events' tiltX and tiltY convert to an altitude and an azimuth.
 fn pen_lean(tilt: [f32; 2]) -> ([f64; 2], f64) {

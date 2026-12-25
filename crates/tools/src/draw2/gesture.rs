@@ -848,6 +848,13 @@ fn angle_step(a: f64, b: f64) -> (f64, f64) {
     (from, if turn.abs() > 180.0 - 1e-9 { 180.0 } else { turn })
 }
 
+/// A Blob Brush tip (angle, roundness, size) that follows the pen, as thick as `path.blob` paints it:
+/// half its short axis is at least [`super::MIN_HALF_AXIS`].
+fn at_least_a_sliver([angle, roundness, size]: [f64; 3]) -> [f64; 3] {
+    let least = 200.0 * super::MIN_HALF_AXIS / size.max(super::MIN_BRUSH_SIZE);
+    [angle, roundness.max(least), size]
+}
+
 /// The paths a stroke can redraw for selected object `id`: the path itself, or a compound path's
 /// member paths.
 fn redraw_targets(cx: &ToolContext, id: NodeId) -> Vec<NodeId> {
@@ -1342,6 +1349,16 @@ impl GestureTool {
         self.tip_modes().map(reads)
     }
 
+    /// Does `path.blob` paint a stroke whose tip varies in `varies` ([`Self::tip_varies`]) as the area
+    /// between neighboring tips along it? It does when the roundness, or the angle of a tip that is
+    /// not round, follows the pen, and when the size follows the tilt, bearing or rotation.
+    fn paints_between_tips(&self, [angle, roundness, size]: [bool; 3]) -> bool {
+        self.id == "blobBrush"
+            && (roundness
+                || (angle && self.roundness < 100.0)
+                || (size && matches!(self.size_mode, Variation::Tilt | Variation::Bearing | Variation::Rotation)))
+    }
+
     /// Does the release read the stroke's pressures ([`Self::stroke_json`]): one for every point,
     /// with the pen pressed less than fully somewhere? A mode set to Pressure during the drag
     /// leaves the points before it without one.
@@ -1446,7 +1463,8 @@ impl GestureTool {
     /// less than fully, the tilt, rotation and wheel of the last point, and the bearing of the last
     /// point the pen leaned 1° or more at), as `path.blob` and `path.eraseRegion` read the stroke;
     /// before a press, and for Random, Fixed, a pen that gives no reading and a reading the release
-    /// does not send (a mode set during the drag), the values themselves.
+    /// does not send (a mode set during the drag), the values themselves. A Blob Brush tip that
+    /// follows the pen is as thick as `path.blob` paints it ([`at_least_a_sliver`]).
     fn tip_now(&self) -> [f64; 3] {
         if !self.has_tip_modes() || !self.active {
             return [self.angle, self.roundness, self.size];
@@ -1454,7 +1472,8 @@ impl GestureTool {
         // What the release does not read ([`Self::reads_pressures`], [`Self::reads_poses`]) reads ½.
         let pressure = if self.reads_pressures() { self.pressures.last().map_or(0.5, |p| f64::from(*p)) } else { 0.5 };
         let (pose, bearing) = if self.reads_poses() { (self.poses.last().copied().flatten(), self.bearing) } else { (None, None) };
-        self.tip_for(pressure, pose, bearing)
+        let tip = self.tip_for(pressure, pose, bearing);
+        if self.paints_between_tips(self.tip_varies()) { at_least_a_sliver(tip) } else { tip }
     }
 
     /// The tip's angle, roundness and size for a pen at `pressure` held as `pose`, leaning toward
@@ -2174,9 +2193,12 @@ impl Tool for GestureTool {
         // command sweeps them. So does a round Blob Brush tip: a line as wide as the brush would end
         // square, where the stroke it adds is round at both ends (#4343). The outline is built a
         // bounded amount per call ([`AreaPreview`]).
-        let [angle_varies, roundness_varies, size_varies] = self.tip_varies();
-        // An angle varies the tip only when it is not round.
-        let shaped = roundness_varies || (angle_varies && self.roundness < 100.0);
+        let varies = self.tip_varies();
+        let [angle_varies, roundness_varies, size_varies] = varies;
+        let between_tips = self.paints_between_tips(varies);
+        // An angle varies the tip only when it is not round, and a tip kept from getting too thin
+        // changes its roundness with its size.
+        let shaped = roundness_varies || (angle_varies && self.roundness < 100.0) || between_tips;
         if matches!(self.id, "eraser" | "blobBrush") && (self.roundness < 100.0 || shaped || self.id == "blobBrush") && !self.smoothing {
             let key = AreaKey {
                 blob: self.id == "blobBrush",
@@ -2192,8 +2214,11 @@ impl Tool for GestureTool {
                 variations: [self.angle_variation, self.roundness_variation, self.size_variation],
             };
             let mut area = self.area.take().filter(|a| a.fits(key, &self.points)).unwrap_or_else(|| AreaPreview::new(key, self.points[0]));
-            let sized = |[angle, roundness, size]: [f64; 3]| [angle, roundness, if size_varies { size } else { self.size }];
-            area.step(&self.points, &StepTips { at: &|j, t| sized(self.tip_along(j, t)), jumps: &|j| self.tip_jumps(j) });
+            let shown = |[angle, roundness, size]: [f64; 3]| {
+                let tip = [angle, roundness, if size_varies { size } else { self.size }];
+                if between_tips { at_least_a_sliver(tip) } else { tip }
+            };
+            area.step(&self.points, &StepTips { at: &|j, t| shown(self.tip_along(j, t)), jumps: &|j| self.tip_jumps(j) });
             let paths = area.paths(&self.points);
             o.extend(paths.settled.into_iter().map(|path| Overlay::SharedPath { path, color, dash: None }));
             o.extend(paths.live.into_iter().map(|path| Overlay::Path { path, color, width: 1.0, dashed: false }));

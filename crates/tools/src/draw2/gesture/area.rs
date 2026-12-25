@@ -84,11 +84,9 @@ const BESIDE: f64 = 1e-9;
 const PART_WORK: usize = 256;
 /// How many directions, evenly round the circle, a tip's reach is compared in.
 const REACHES: usize = 24;
-/// How many points the outline of a tip at the end of a part has.
+/// How many points the outline of a tip at the end of a part has. A side of a part's outline between
+/// two neighboring ones, at most a tenth of the tip's radius long, is checked at its middle.
 const TIP_POINTS: usize = 64;
-/// A side of a part's outline is checked at its middle when it is at most this share of the tip's
-/// radius long, as the sides round a tip are.
-const SHORT_SIDE: f64 = 0.12;
 
 /// What the outline depends on besides the drag's points: a change starts it again.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -260,7 +258,7 @@ struct Part {
 
 impl Part {
     fn new(ends: [(Point, Affine); 2]) -> Self {
-        Self { ends, inner: hull(ends, 1.0 - INSIDE) }
+        Self { ends, inner: hull(ends, 1.0 - INSIDE).into_iter().map(|c| c.at).collect() }
     }
     /// Does `q` lie inside its area by more than the edge?
     fn holds(&self, q: Point) -> bool {
@@ -288,19 +286,42 @@ impl Part {
     }
 }
 
-/// The convex hull of the tips `ends` ([`Part::ends`]) at `scale` of their size: its points in order
+/// A corner of a [`hull`].
+#[derive(Clone, Copy)]
+struct Corner {
+    at: Point,
+    /// Which of the two tips it is on, and which of the [`TIP_POINTS`] points round that tip it is.
+    tip: usize,
+    k: usize,
+}
+
+impl Corner {
+    /// Is the side from here to `next` round one tip, not a straight one that joins two tips?
+    fn round_to(self, next: Self) -> bool {
+        self.tip == next.tip && matches!(self.k.abs_diff(next.k), 1 | LAST_TIP_POINT)
+    }
+}
+
+/// The last of the points round a tip, next to the first.
+const LAST_TIP_POINT: usize = TIP_POINTS - 1;
+
+/// The convex hull of the tips `ends` ([`Part::ends`]) at `scale` of their size: its corners in order
 /// round it, each seen counter-clockwise from the one before where y goes up.
-fn hull(ends: [(Point, Affine); 2], scale: f64) -> Vec<Point> {
+fn hull(ends: [(Point, Affine); 2], scale: f64) -> Vec<Corner> {
     let round = |k: usize| Vec2::from_angle(std::f64::consts::TAU * k as f64 / TIP_POINTS as f64) * scale;
-    let mut pts: Vec<Point> = ends.iter().flat_map(|&(at, tip)| (0..TIP_POINTS).map(move |k| at + (tip * round(k).to_point()).to_vec2())).collect();
-    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
-    pts.dedup();
+    let corners = ends
+        .iter()
+        .enumerate()
+        .flat_map(|(tip, &(middle, map))| (0..TIP_POINTS).map(move |k| Corner { at: middle + (map * round(k).to_point()).to_vec2(), tip, k }));
+    let mut pts: Vec<Corner> = corners.collect();
+    pts.sort_by(|a, b| a.at.x.total_cmp(&b.at.x).then(a.at.y.total_cmp(&b.at.y)));
+    pts.dedup_by(|a, b| a.at == b.at);
     // The two sides of the hull, from the first point to the last and back.
-    let side = |pts: &mut dyn Iterator<Item = Point>| {
-        let mut out: Vec<Point> = vec![];
+    let side = |pts: &mut dyn Iterator<Item = Corner>| {
+        let mut out: Vec<Corner> = vec![];
         for p in pts {
             while let [.., a, b] = out[..]
-                && (b - a).cross(p - a) <= 0.0
+                && (b.at - a.at).cross(p.at - a.at) <= 0.0
             {
                 out.pop();
             }
@@ -324,6 +345,8 @@ struct Side {
     closes: bool,
     /// The part of the piece's one segment whose outline it is on, for a segment in parts.
     part: usize,
+    /// It is one of the short sides round a tip of that part ([`Corner::round_to`]).
+    round: bool,
 }
 
 /// The work of the last call.
@@ -577,38 +600,40 @@ impl AreaPreview {
         (round, round * self.sq[m], round * self.sq[m + 1], self.radius[m])
     }
 
-    /// Does `q`, in the grid's space, lie inside the area of segment `m` by more than the edge
-    /// ([`INSIDE`])? Adds the areas it was tested against to `tested`.
-    fn holds(&self, m: usize, q: Point, tested: &mut usize) -> bool {
+    /// Do all of `points`, in the grid's space, lie inside the area of segment `m`, or of one of its
+    /// parts, by more than the edge ([`INSIDE`])? Adds the areas they were tested against to `tested`.
+    fn holds(&self, m: usize, points: &[Point], tested: &mut usize) -> bool {
         let parts = self.parts_of(m);
         if parts.is_empty() {
             *tested += 1;
             let (round, a, b, radius) = self.whole(m);
-            return distance_to_segment(round * q, a, b) < radius * (1.0 - INSIDE);
+            return points.iter().all(|q| distance_to_segment(round * *q, a, b) < radius * (1.0 - INSIDE));
         }
         parts.iter().any(|p| {
             *tested += 1;
-            p.holds(q)
+            points.iter().all(|q| p.holds(*q))
         })
     }
 
-    /// Does `q` lie inside the area of a segment of the drag other than `own`, or of a part of `own`
-    /// other than `part`? The areas nearest along the drag, which hold most such points, are tested
-    /// first.
-    fn covered(&mut self, q: Point, own: usize, part: usize) -> bool {
+    /// Do all of `points` lie inside the area of one segment of the drag other than `own`, or of one
+    /// part of `own` other than `part`? The areas nearest along the drag, which hold most such points,
+    /// are tested first.
+    fn covered(&mut self, points: &[Point], own: usize, part: usize) -> bool {
         let mut tested = 1;
         let parts = self.parts_of(own);
         let mut beside = (1..parts.len()).flat_map(|k| [Some(part + k), part.checked_sub(k)]).flatten().filter_map(|i| parts.get(i));
         let in_own = beside.any(|p| {
             tested += 1;
-            p.holds(q)
+            points.iter().all(|q| p.holds(*q))
         });
-        let listed = self.square(q).and_then(|key| self.squares.get(&key)).map_or(&[][..], Vec::as_slice);
+        // An area that holds them all is listed in the square of each of them.
+        let square = points.first().and_then(|q| self.square(*q));
+        let listed = square.and_then(|key| self.squares.get(&key)).map_or(&[][..], Vec::as_slice);
         // The squares list the segments in the drag's order.
         let at = listed.partition_point(|m| (*m as usize) < own);
         let outward =
             (0..listed.len()).flat_map(|k| [Some(at + k), at.checked_sub(k + 1)]).flatten().filter_map(|i| listed.get(i)).map(|m| *m as usize);
-        let covered = in_own || outward.chain(self.wide.iter().copied()).any(|m| m != own && self.holds(m, q, &mut tested));
+        let covered = in_own || outward.chain(self.wide.iter().copied()).any(|m| m != own && self.holds(m, points, &mut tested));
         self.work.work += tested;
         covered
     }
@@ -770,15 +795,19 @@ impl AreaPreview {
             let (mut area, mut outline) = (BezPath::new(), vec![]);
             for (i, part) in self.parts_of(p.from).iter().enumerate() {
                 let mut one = BezPath::new();
-                for (k, q) in hull(part.ends, 1.0).into_iter().enumerate() {
+                let corners = hull(part.ends, 1.0);
+                for (k, c) in corners.iter().enumerate() {
                     if k == 0 {
-                        one.move_to(q);
+                        one.move_to(c.at);
                     } else {
-                        one.line_to(q);
+                        one.line_to(c.at);
                     }
                 }
                 one.close_path();
-                outline.extend(segments(&one, i));
+                // One side from each corner to the next, the last one back to the first.
+                let next = corners.iter().cycle().skip(1);
+                outline
+                    .extend(segments(&one, i).into_iter().zip(corners.iter().zip(next)).map(|(side, (a, b))| Side { round: a.round_to(*b), ..side }));
                 area.extend(one);
             }
             if outline.is_empty() {
@@ -820,7 +849,7 @@ impl AreaPreview {
                 },
             };
             let Some(p) = self.pieces.get(c.piece) else { continue };
-            let Some(&Side { seg, starts, closes, part }) = p.outline.get(c.at) else {
+            let Some(&Side { seg, starts, closes, part, round }) = p.outline.get(c.at) else {
                 // The whole outline is checked.
                 let settled = self.settled_count();
                 let shown = self.stretch * std::mem::take(&mut c.out);
@@ -837,7 +866,7 @@ impl AreaPreview {
                 c.pen = None;
                 c.whole = true;
             }
-            let runs = self.visible(seg, own, part);
+            let runs = self.visible(seg, own, part, round);
             if !matches!(runs[..], [(a, b)] if a == 0.0 && b == 1.0) {
                 c.whole = false;
             }
@@ -870,13 +899,20 @@ impl AreaPreview {
 
     /// The stretches of `seg` (from and to, 0 at its start, 1 at its end) that lie inside no area
     /// of a segment of the drag but `own`, nor in another part of `own` than `part` when it is a
-    /// segment in parts. Each area is tested where its tip is round.
-    fn visible(&mut self, seg: PathSeg, own: std::ops::Range<usize>, part: usize) -> Vec<(f64, f64)> {
+    /// segment in parts. Each area is tested where its tip is round. A side with `round` shows
+    /// whole or not at all ([`Side::round`]).
+    fn visible(&mut self, seg: PathSeg, own: std::ops::Range<usize>, part: usize, round: bool) -> Vec<(f64, f64)> {
         match seg {
-            // A side round a tip of a part.
-            PathSeg::Line(line) if !self.parts_of(own.start).is_empty() && line.p0.distance(line.p1) <= SHORT_SIDE * self.radius[own.start] => {
-                if self.covered(line.p0.midpoint(line.p1), own.start, part) { vec![] } else { vec![(0.0, 1.0)] }
+            PathSeg::Line(line) if round => {
+                if self.covered(&[line.p0.midpoint(line.p1)], own.start, part) {
+                    vec![]
+                } else {
+                    vec![(0.0, 1.0)]
+                }
             }
+            // A straight side of a part, with both ends inside one area: areas are convex, so all of
+            // it is.
+            PathSeg::Line(line) if !self.parts_of(own.start).is_empty() && self.covered(&[line.p0, line.p1], own.start, part) => vec![],
             PathSeg::Line(line) => {
                 let len = line.p0.distance(line.p1);
                 let n = (len / self.side).ceil().max(1.0);
@@ -918,7 +954,7 @@ impl AreaPreview {
                 for i in 0..n {
                     let mid = seg.eval((i as f64 + 0.5) / n as f64);
                     let near = self.candidates(self.square(mid), &own);
-                    shows.push(!near.iter().any(|m| self.holds(*m, mid, &mut 0)));
+                    shows.push(!near.iter().any(|m| self.holds(*m, &[mid], &mut 0)));
                 }
                 let mut runs: Vec<(f64, f64)> = vec![];
                 for (i, show) in shows.into_iter().enumerate() {
@@ -952,7 +988,7 @@ fn segments(path: &BezPath, part: usize) -> Vec<Side> {
             PathEl::CurveTo(p1, p2, p3) => PathSeg::Cubic(craft_geom::CubicBez::new(pen, p1, p2, p3)),
             PathEl::ClosePath => {
                 if pen != start {
-                    out.push(Side { seg: PathSeg::Line(Line::new(pen, start)), starts: first, closes: false, part });
+                    out.push(Side { seg: PathSeg::Line(Line::new(pen, start)), starts: first, closes: false, part, round: false });
                     first = false;
                 }
                 if !first && let Some(last) = out.last_mut() {
@@ -963,7 +999,7 @@ fn segments(path: &BezPath, part: usize) -> Vec<Side> {
                 continue;
             }
         };
-        out.push(Side { seg, starts: first, closes: false, part });
+        out.push(Side { seg, starts: first, closes: false, part, round: false });
         first = false;
         pen = seg.end();
     }
