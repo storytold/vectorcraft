@@ -430,12 +430,14 @@ pub(crate) fn tiff(bytes: &[u8]) -> Option<(tiff::ColorType, tiff::decoder::Deco
     Some((d.colortype().ok()?, d))
 }
 
-/// Whether TIFF `bytes` stores the colors of its first image as RGB, as YCbCr or in a palette of RGB
-/// colors, by its PhotometricInterpretation (2, 6 or 3). Reads only its header; no for other images.
+/// Whether TIFF `bytes` stores the colors of the page that is shown as RGB, as YCbCr or in a palette
+/// of RGB colors, by its PhotometricInterpretation (2, 6 or 3). That page is the one the decoder
+/// opens: the first that is not a reduced copy or a mask. Reads only the directories; no for other
+/// images.
 pub fn tiff_is_rgb(bytes: &[u8]) -> bool {
-    let Some(mut d) = tiff_decoder(bytes) else { return false };
-    let photometric = d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation);
-    matches!(photometric, Ok(Some(2 | 3 | 6)))
+    let Ok(info) = craft_image_codecs::tiff_info(bytes) else { return false };
+    let page = info.default_page().and_then(|page| info.pages.get(page));
+    matches!(page.and_then(|page| page.photometric), Some(2 | 3 | 6))
 }
 
 /// The Orientation tag of TIFF `bytes`' first image, of any unsigned type; `None` for other images

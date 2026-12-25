@@ -2480,11 +2480,10 @@ fn placing_an_rgb_image_embedded_follows_the_rgb_policy() {
     }
 }
 
-/// The RGB policy acts on the profile a JPEG 2000 image embeds as it does on a PNG's.
-#[test]
-fn placing_a_jpeg_2000_image_follows_the_rgb_policy() {
-    let _g = settings();
-    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+/// A 2 × 2 JPEG 2000 checker, red at its top left and white at its bottom right, that embeds an ICC
+/// profile, and that profile: sRGB with its red and green primaries exchanged.
+#[allow(clippy::unwrap_used, reason = "a test helper: a fixture without the boxes it needs fails the test")]
+fn tagged_jpeg_2000() -> (Vec<u8>, Vec<u8>) {
     // sRGB with its red and green primaries exchanged.
     let mut icc = cms::icc_bytes(cms::SRGB).unwrap().to_vec();
     let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
@@ -2495,8 +2494,7 @@ fn placing_a_jpeg_2000_image_follows_the_rgb_policy() {
             _ => {}
         }
     }
-    // The 2 × 2 checker, red at its top left and white at its bottom right, with that profile in
-    // place of its 15-byte color box, the last one of the image header box.
+    // The profile goes in place of the 15-byte color box, the last one of the image header box.
     let mut file = include_bytes!("fixtures/jpeg2000/checker.jp2").to_vec();
     let at = |name: &[u8]| file.windows(4).position(|w| w == name).unwrap() - 4;
     let (header, color) = (at(b"jp2h"), at(b"colr"));
@@ -2505,7 +2503,15 @@ fn placing_a_jpeg_2000_image_follows_the_rgb_policy() {
     let header_size = size(color - header + colr.len());
     file.splice(color..color + 15, colr);
     file[header..header + 4].copy_from_slice(&header_size);
+    (file, icc)
+}
 
+/// The RGB policy acts on the profile a JPEG 2000 image embeds as it does on a PNG's.
+#[test]
+fn placing_a_jpeg_2000_image_follows_the_rgb_policy() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (file, icc) = tagged_jpeg_2000();
     let (red, green, white) = ([255, 0, 0], [0, 255, 0], [255; 3]);
     for (policy, first, profile) in [("preserveEmbedded", red, Some(&icc)), ("off", red, None), ("convert", green, None)] {
         let mut s = session();
@@ -4307,6 +4313,25 @@ fn the_question_about_an_image_file_is_about_its_image() {
     let see_through = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
     let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None };
     let see_through = write(&see_through, &layout).unwrap();
+    // A TIFF file whose first page is a gray reduced copy of `page`, which is shown.
+    let after_a_thumbnail = |mut page: Vec<u8>| {
+        page.resize(page.len().next_multiple_of(2), 0);
+        let thumbnail = page.len() as u32;
+        let next = page.splice(4..8, thumbnail.to_le_bytes()).collect::<Vec<_>>();
+        let entries = [(254u16, 1u32), (256, 1), (257, 1), (258, 8), (259, 1), (262, 1), (273, 0), (277, 1), (278, 1), (279, 1)];
+        page.extend((entries.len() as u16).to_le_bytes());
+        for (tag, value) in entries {
+            // One LONG value each.
+            page.extend([tag.to_le_bytes(), 4u16.to_le_bytes()].concat());
+            page.extend([1, value].map(u32::to_le_bytes).concat());
+        }
+        page.extend(next);
+        page
+    };
+    let green = GREEN.repeat(16);
+    let green = Image { width: 4, height: 4, data: &green, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
+    let untagged_tiff = write(&green, &layout).unwrap();
+    let (jpeg_2000, swapped) = tagged_jpeg_2000();
     // A header that reads as one of a known version, still without a transform.
     let mut empty = broken_cmyk_icc();
     empty[8] = 4;
@@ -4337,6 +4362,10 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("broken.tif", magenta_cmyk_tiff(Some(&broken_cmyk_icc())), Some((missing, Cmyk, None, "leave"))),
         ("empty.tif", magenta_cmyk_tiff(Some(&empty)), Some((missing, Cmyk, None, "leave"))),
         ("see-through.tif", see_through, None),
+        ("thumbnail.tif", after_a_thumbnail(untagged_tiff), Some((missing, Rgb, None, "assignWorking"))),
+        ("wide-thumbnail.tif", after_a_thumbnail(green_tiff(&wide)), Some((mismatch, Rgb, name_of(&wide), "convert"))),
+        ("swapped.jp2", jpeg_2000, Some((mismatch, Rgb, name_of(&swapped), "convert"))),
+        ("plain.jp2", include_bytes!("fixtures/jpeg2000/checker.jp2").to_vec(), None),
     ] {
         let read = |p: &serde_json::Value, ask: bool| read_for_open_asking(name, &bytes, None, p, false, false, ask).unwrap();
         let asked = read(&json!({}), true).question();

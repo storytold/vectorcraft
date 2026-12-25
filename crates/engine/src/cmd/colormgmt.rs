@@ -941,6 +941,8 @@ fn shown_profile_name(name: &str) -> String {
             continue;
         }
         if count == MAX_SHOWN_PROFILE_NAME {
+            // The ellipsis takes the place of the last character.
+            shown.pop();
             shown.truncate(shown.trim_end().len());
             shown.push('…');
             return shown;
@@ -1926,7 +1928,9 @@ mod tests {
         assert_eq!(shown(""), "Untitled profile");
         let long = "é".repeat(MAX_SHOWN_PROFILE_NAME);
         assert_eq!(shown(&long), long, "a name of the limit is whole");
-        assert_eq!(shown(&format!("{long}é")), format!("{long}…"));
+        let cut = shown(&format!("{long}é"));
+        assert_eq!(cut, format!("{}…", "é".repeat(MAX_SHOWN_PROFILE_NAME - 1)), "a longer name is cut");
+        assert_eq!(cut.chars().count(), MAX_SHOWN_PROFILE_NAME, "the ellipsis counts");
         assert_eq!(shown(&format!("{long}  \n")), long, "nothing is cut but spaces");
     }
 }

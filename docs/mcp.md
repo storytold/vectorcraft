@@ -4041,7 +4041,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
   an RGB one that carry the file's profile. The document is
-  not tagged with the image's profile. `profileChoice` is about the image of such a file: `useEmbedded`, `convert` and
+  not tagged with the image's profile. The `profileChoice` of `document.open` is about the image of such a file
+  (`file.newFromTemplate` takes none, so a template's images follow the policies): `useEmbedded`, `convert` and
   `discard` take the place of its model's policy for an image whose profile is not the working space
   (`useEmbedded` keeps the profile of a CMYK image that is not a TIFF, and a warning says that its inks show through
   the working CMYK profile), and `assignWorking` and `assign` tag the document of an image without a
@@ -4049,8 +4050,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   CMYK profile). A choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the
   palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
-  file stores (JPEG 2000, HEIC, AVIF and JPEG XL without a stored profile, CMYK with transparency), and for one read
-  without the profile its file has (`.pcraft`, BMP). `warnings` say whether the image's RGB
+  file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
+  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). `warnings` say whether the image's RGB
   or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
   changes when its image changed. When Color Settings change while
   the desktop app reads such a file, or a document tagged with a profile, for the user, the policies are applied again
