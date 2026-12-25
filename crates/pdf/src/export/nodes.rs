@@ -201,13 +201,13 @@ impl Exporter<'_> {
         let overprint = std::mem::take(&mut self.overprint);
         let darken = std::mem::take(&mut self.darken_overprints);
         let image_left_out = self.image_left_out.replace(false);
-        let brush_plate = self.brush_plate.take();
+        let (brush_plate, brush_colors) = (self.brush_plate.take(), self.brush_colors.take());
         let shared_masks = std::mem::take(&mut self.shared_masks);
         self.node(&mut ms, &m.art, page, true);
         (self.ink_colors, self.rich_black) = (ink_colors, rich_black);
         self.tagging = tagging;
         self.shared_masks = shared_masks;
-        self.brush_plate = brush_plate;
+        (self.brush_plate, self.brush_colors) = (brush_plate, brush_colors);
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         (self.knockout, self.overprint, self.darken_overprints) = (knockout, overprint, darken);
@@ -1657,8 +1657,14 @@ impl Exporter<'_> {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
-        let (art, blend_mode) =
-            vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, self.brush_plate, (self.mounted_origin, source), &mut budget);
+        // Brush colors converted here convert once, from the paint the stroke was given.
+        let given = self.brush_colors.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
+        let drawn = given.as_ref().unwrap_or(st);
+        let (mut art, blend_mode) =
+            vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
+        if let Some(colors) = self.brush_colors {
+            art.iter_mut().for_each(|piece| colors.convert(piece));
+        }
         self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
         overprint.draw(self, s, &st.paint, |ex, s| {
             let mut pushes = 0;

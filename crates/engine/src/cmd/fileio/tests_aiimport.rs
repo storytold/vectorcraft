@@ -3662,6 +3662,32 @@ fn an_imported_thread_keeps_its_carried_font_when_wrap_shapes_change_after_measu
     assert_eq!(format!("{}{}", imported_frame(&doc, a).plain_text(), imported_frame(&doc, b).plain_text()), story);
 }
 
+/// Frames in a carried font leave their thread when they are placed, which keeps their text and font;
+/// in an installed font they stay threaded.
+#[test]
+fn placed_threads_in_a_carried_font_become_separate_frames() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    load::initialize_file_threads(&mut doc, false, true);
+    assert!(!imported_frame(&doc, a).file_fonts_in_use().is_empty());
+    let nodes: Vec<_> = doc.layers[0].children().unwrap().iter().map(|n| (**n).clone()).collect();
+
+    assert!(imported_frame(&doc, b).first_para_continues, "the second frame starts inside the paragraph");
+
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &nodes, &doc.text_threads);
+    assert!(threads.is_empty(), "{threads:?}");
+    let continues = |node: &Node| matches!(&node.kind, NodeKind::Text(t) if t.first_para_continues);
+    assert!(!copies.iter().any(|copy| continues(copy)), "each separate frame starts a paragraph");
+
+    let mut installed = nodes;
+    for node in &mut installed {
+        let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
+        t.file_fonts = None;
+    }
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &installed, &[vec![a, b]]);
+    assert_eq!(threads, [copies.iter().map(|n| n.id).collect::<Vec<_>>()]);
+}
+
 /// A thread in a carried font whose frames did not change is left as it is by a reflow.
 #[test]
 fn an_unchanged_thread_in_a_carried_font_is_left_alone_by_reflow() {
