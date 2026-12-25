@@ -67,6 +67,7 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub mod paired_pdf;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
@@ -516,6 +517,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(scripts::specs());
         v.extend(cut::specs());
         v.extend(cutjob::specs());
+        v.extend(paired_pdf::specs());
         v.extend(halftone::specs());
         v.extend(perspgrid::specs());
         v.extend(shortcutset::specs());

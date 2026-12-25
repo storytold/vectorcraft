@@ -20433,6 +20433,24 @@ send may still write the piece it is in, and its result is not shown. Send is a 
 send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
 dry-run and export a cut job but not run a machine.
 
+### Paired print and cut PDFs
+
+On desktop, choose **Object > Cutting > Export Print and Cut PDFs**. The command is disabled on the web
+because it needs a destination folder. Confirm the two layers, edit the job name and suffixes, then choose
+the output folder. Keep artwork, contours and registration marks on separate top-level layers. Each chosen
+layer is exported as a whole, including its visible group members.
+
+`cut.exportPdfs` takes `folder` (absolute), `name`, optional `printSuffix` and `cutSuffix` (defaults `_print` and
+`_cut`), and optional top-level layer ids `cut` and `marks`. The Cut swatch role and the layer created by
+`cut.marks` supply the defaults. Specify an id for ambiguous matches and for cut paths without a role.
+Use `marks: null` to omit marks. Unchosen candidates are excluded from both outputs.
+
+The print PDF shows printable artwork and the shared marks. It keeps the chosen cut layer hidden with printing
+disabled, so you can show its paths again to adjust the artwork. The cut PDF contains contours and the same
+marks. Both use every artboard, with Preserve Editing off. Both render before either file is written.
+Existing files are never replaced. A failure writing the second file reports the first file's path.
+Success returns `print`, `cut` and `warnings`. No data is sent to a device.
+
 ### Registration marks for print and cut
 
 `cut.marks` (Object › Cutting › Add Registration Marks) adds the marks a cutter's optical sensor finds on a printed

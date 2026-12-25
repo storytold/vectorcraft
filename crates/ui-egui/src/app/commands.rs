@@ -26,6 +26,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     if matches!(
         id,
         "cut.export"
+            | "cut.exportPdfs"
             | "document.open"
             | "document.save"
             | "file.newFromTemplate"

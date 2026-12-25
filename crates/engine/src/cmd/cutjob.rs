@@ -155,7 +155,7 @@ fn machines(_: &mut Session, _: &Value) -> Result<Value> {
 pub(crate) const MARKS_KEY: &str = "vectorcraft-registration-marks";
 
 /// The value of [`MARKS_KEY`] on `node`, when it is a layer that carries the key.
-fn marks_value(node: &Node) -> Option<&str> {
+pub(super) fn marks_value(node: &Node) -> Option<&str> {
     if !matches!(node.kind, NodeKind::Layer { .. }) {
         return None;
     }

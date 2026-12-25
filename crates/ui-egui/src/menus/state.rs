@@ -434,6 +434,10 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if id == "path.join" {
         return vectorcraft_engine::cmd::can_join_selection(&app.session).err().map(Some);
     }
+    // The paired export needs a native folder picker. Engine commands return before ui_enabled.
+    if cfg!(target_arch = "wasm32") && id == crate::dialogs::paired_pdf::CMD {
+        return Some(None);
+    }
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
