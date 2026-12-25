@@ -294,10 +294,11 @@ pub(super) fn is_value(property: &str, v: &str) -> bool {
     is_settings || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
 }
 
-/// Leave out the optical size setting of `st` that its face, an installed one, has without it: export
-/// writes the size of a named instance (`10pt Bold`), which readers would otherwise take from the font size.
-fn drop_own_optical_size(st: &mut CharStyle) {
-    let Some(size) = st.font_axes.get("opsz").copied() else { return };
+/// Leave out the optical size setting of `st` that its face, an installed one, has without it. Export
+/// writes the size of a named instance (`10pt Bold`), which readers would otherwise take from the font
+/// size, with `font-optical-sizing: none` beside it (`fixed`), and a size set on the type without.
+fn drop_own_optical_size(st: &mut CharStyle, fixed: impl Fn() -> bool) {
+    let Some(size) = st.font_axes.get("opsz").copied().filter(|_| fixed()) else { return };
     let face = FontDb::global().resolve(&st.font_family, &st.font_style).filter(|(_, found)| *found != FontMatch::Missing);
     // Export writes three decimals.
     if face.and_then(|(face, _)| face.axis_value(*b"opsz")).is_some_and(|own| (f64::from(own) - size).abs() < 1e-3) {
@@ -1374,7 +1375,7 @@ impl Ctx {
         if !style_known && let Some((family, style)) = self.named_face(&st, weight, italic) {
             (st.font_family, st.font_style) = (family, style);
         }
-        drop_own_optical_size(&mut st);
+        drop_own_optical_size(&mut st, || self.prop(n, "font-optical-sizing").is_some_and(|v| v.eq_ignore_ascii_case("none")));
         let (fill, mut fill_url) = self.paint(n, "fill");
         st.fill = fill;
         let (stroke, mut stroke_url) = self.paint(n, "stroke");

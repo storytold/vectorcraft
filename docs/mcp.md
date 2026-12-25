@@ -2823,18 +2823,27 @@ warning. Import reads these names back to the face's family and style. When the 
 are the ones written and the family is still one of the list's first four names, unless the first name is another
 installed family's. Export writes the attribute next to the family alone too, when the face has no name to list and
 import would read another installed style of the family from the weight and slant.
-With `embedFonts: true`, two fonts whose family name (in any case), weight, slant and width are the same each get a rule: the
-second one's goes by a family name made of its family and style (and a number when that name is taken), which its
-type lists before the other names.
+With `embedFonts: true`, two fonts whose first listed names match (in any case) and whose weight, slant and width are
+the same each get a rule. The first one keeps its name. The second one's rule goes by a name made of its family and
+style (and a number when that name is taken), which its type lists before the other names. Another font that draws the
+characters a run's own font lacks goes by the run's names, weight, slant and width, with a `unicode-range` of its
+characters. When two fonts that go by the same ones draw some of the same characters, a warning says that browsers draw
+those characters in one of the fonts.
 Live type says what a viewer would otherwise draw differently from the canvas, when it differs: `font-feature-settings`
 has the capital forms of All Caps (`"case" 1`), and the font's standard ligatures and contextual alternates
-(`liga`, `clig`, `calt`), on or off, where letter spacing would change them; `font-optical-sizing: none` or an `opsz`
-setting in `font-variation-settings` keeps the optical size that the canvas draws; `text-decoration-skip-ink: none`
+(`liga`, `clig`, `calt`), on or off, where letter spacing would change them; `font-optical-sizing: none` keeps the
+optical size that the canvas draws, with an `opsz` setting in `font-variation-settings` when the font's style has a size
+other than the font's default; `text-decoration-skip-ink: none`
 keeps underlines unbroken; and `dy` moves characters that Character Alignment takes off the baseline. SVG Tiny 1.2 has no
 attributes for the first three, so `profile: "tiny12"` leaves them out, with a warning. Import reads
 `font-feature-settings` back as OpenType features, Proportional Metrics and East Asian glyph forms, and as All Caps for
 characters that are all capitals. It ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
-valid CSS or is longer than 4,096 bytes, and an earlier valid one applies.
+valid CSS or is longer than 4,096 bytes, and an earlier valid one applies. A declaration with a `var()` that turns out
+not to be valid once the variable is known still overrides the earlier ones, and the type has the settings it inherits.
+`font: inherit`, `unset` or `revert` gives the type the family, size, weight, slant and settings it inherits, and
+`font: initial` gives it size 12, normal weight and slant, no settings and the inherited family.
+Shapes sized in `em` follow it too. An `opsz` setting beside `font-optical-sizing: none` is left out when the installed
+font has that size by itself, and any other `opsz` setting is kept.
 `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge

@@ -280,6 +280,38 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
     assert_eq!(size("", &format!(r#"style="{plain};font-size:var(--s,30px)""#)), 30.0);
     assert_eq!(size("", &format!(r#"style="font-size:var(--s,30px);{plain}""#)), 10.0);
     assert_eq!(size("", &format!(r#"style="{plain}!important;font-size:20px;fill:var(--c,red)""#)), 10.0);
+    // A keyword too. In a `style` attribute, `revert-layer` leaves what a rule sets.
+    assert_eq!(size("", r#"style="font-size:20px;font:initial;fill:var(--c,red)""#), 12.0);
+    assert_eq!(size("text{font-size:20px}", r#"style="font:revert-layer""#), 20.0);
+    // An `inherit` that is overridden doesn't bring the importance of the size above to a length in `em`.
+    let group = r#"<g style="font-size:1px!important"><rect width="2em" height="2em" style="font:inherit;font-size:20px;fill:var(--c,red)"/></g>"#;
+    assert_eq!(drawn("", group).0, "red");
+    // The initial size is a length in `em` too, not the size above.
+    for style in ["font:initial;fill:var(--c,red)", "font-size:var(--s,initial);fill:red", "font:var(--f,initial);fill:red"] {
+        let group = format!(r#"<g style="font-size:1px"><rect width="2em" height="2em" style="{style}"/></g>"#);
+        assert_eq!(drawn("", &group).0, "red", "{style}");
+    }
+    // So it is in a document without variables, set in a `style` attribute or a style sheet: the square
+    // is 24 units wide.
+    for (sheet, style) in [("", "font:initial"), ("", "font-size:1px;font:Initial"), ("rect{font-size:1px}#a{font:initial}", "")] {
+        let group = format!(r#"<g style="font-size:1px"><rect id="a" width="2em" height="2em" fill="red" style="{style}"/></g>"#);
+        assert_eq!(drawn(sheet, &group), ("red", vec![]), "{sheet} {style}");
+        let past = group.replace("<rect", r#"<rect x="-4" y="-4""#);
+        assert_eq!(drawn(sheet, &past).0, "nothing", "{sheet} {style}");
+    }
+    // The inherited size, 20 units, counts once: a square 40 units wide.
+    for size in ["2em", "2em!important"] {
+        let square = |at: i32| {
+            let rect = format!(r#"<rect x="{at}" y="{at}" width="2em" height="2em" fill="red" style="font-size:1px;font:inherit"/>"#);
+            drawn("", &format!(r#"<g style="font-size:10px"><g style="font-size:{size}">{rect}</g></g>"#))
+        };
+        assert_eq!((square(-10), square(-30).0), (("red", vec![]), "nothing"), "{size}");
+    }
+    // It leaves a size from a rule that only usvg matches, and an important one that overrides it.
+    for rules in ["*{font:inherit}rect:first-child{font-size:20px}", "rect{font:initial!important}rect{font-size:20px!important}"] {
+        let square = |at: i32| drawn(rules, &format!(r#"<g><rect x="{at}" y="{at}" width="2em" height="2em" fill="red"/></g>"#)).0;
+        assert_eq!((square(-10), square(-30)), ("red", "nothing"), "{rules}");
+    }
     // usvg stops at the line height.
     let group = format!(r#"<g style="fill:red">{RECT}/></g>"#);
     assert_eq!(drawn(&format!("{sheet}g{{font:var(--f)}}"), &group).0, "red");

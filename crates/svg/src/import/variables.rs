@@ -52,7 +52,7 @@ const MAX_AT_USES: usize = 4 << 20;
 const NAME_LEN: usize = 60;
 
 /// The properties import reads, each with its value when it counts as not set.
-const PROPERTIES: [(&str, &str); 60] = [
+const PROPERTIES: [(&str, &str); 61] = [
     ("alignment-baseline", "baseline"),
     ("baseline-shift", "baseline"),
     ("clip-path", "none"),
@@ -72,6 +72,7 @@ const PROPERTIES: [(&str, &str); 60] = [
     ("font-family", "inherit"),
     ("font-feature-settings", "inherit"),
     ("font-kerning", "inherit"),
+    ("font-optical-sizing", "inherit"),
     ("font-size", "inherit"),
     ("font-stretch", "inherit"),
     ("font-style", "inherit"),
@@ -176,10 +177,10 @@ pub(super) fn is_valid(value: &str) -> bool {
     !has_var(value) || value.len() <= MAX_VALUE && tokens(value).iter().all(names_one)
 }
 
-/// Does the `value` of a declaration that is valid ([`is_valid`]) have a `var(`? None longer than
-/// [`MAX_VALUE`] does, and those aren't searched.
-pub(super) fn may_have_var(value: &str) -> bool {
-    value.len() <= MAX_VALUE && has_var(value)
+/// Does the `value` of a declaration that is valid ([`is_valid`]) have a `var()`? One in quotes is
+/// text. None longer than [`MAX_VALUE`] does, and those aren't searched.
+pub(super) fn has_reference(value: &str) -> bool {
+    value.len() <= MAX_VALUE && has_var(value) && tokens(value).iter().any(|t| matches!(t, Token::Var(..)))
 }
 
 /// Does `css` have a `var(`, in any case?
@@ -585,7 +586,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 // usvg doesn't read `initial`, and gives an inherited property its initial value then.
                 "initial" if unset != "inherit" => unset.to_string(),
                 // Text import takes one for the inherited size and weight.
-                "initial" if name == "font-size" => "medium".into(),
+                "initial" if name == "font-size" => css::initial_font_size(),
                 "initial" if name.starts_with("font-") && name != "font-family" => "normal".into(),
                 "inherit" => "inherit".into(),
                 _ if font.is_some() => {
@@ -606,8 +607,12 @@ impl<'a, 'i> Walk<'a, 'i> {
 
     /// `value` of property `name` as it is written on the last element entered. usvg passes over
     /// `color:inherit` where no element above has a `color`: nothing is above the root, and
-    /// [`resolve`] gives the root one for the others.
+    /// [`resolve`] gives the root one for the others. It takes `font-size:inherit` for the length above as
+    /// written, and one in `em` would count twice.
     fn written(&mut self, name: &str, value: String) -> String {
+        if name == "font-size" && value == "inherit" {
+            return css::INHERITED_FONT_SIZE.into();
+        }
         if name != "color" || value != "inherit" {
             return value;
         }
@@ -662,7 +667,9 @@ impl<'a, 'i> Walk<'a, 'i> {
             let wins = |d: &String| parse_decls(d).iter().all(|(name, value, _)| declared.get(name).is_none_or(|v| v == value));
             let kept = split_decls(&kept).into_iter().filter(|d| !d.trim().is_empty()).flat_map(longhands);
             // One usvg can't read whole goes last, where it would win over those that override it.
-            let kept = kept.filter(|d| is_whole(d) || wins(d));
+            // An overridden `inherit` is left out: usvg gives it the importance of the value above.
+            let inherits = |d: &String| parse_decls(d).iter().any(|(_, value, _)| value == "inherit");
+            let kept = kept.filter(|d| is_whole(d) && !inherits(d) || wins(d));
             let (whole, partly): (Vec<String>, Vec<String>) = kept.chain(style).partition(|d| is_whole(d));
             edits.set(svg, n, "style", &crate::xml_escape(&[whole, partly].concat().join(";")));
         }

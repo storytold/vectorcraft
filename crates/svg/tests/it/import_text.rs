@@ -1533,7 +1533,7 @@ fn ignored_font_settings_leave_the_ones_they_follow() {
     let long = format!("{}1", " ".repeat(5000));
     let d = open(&format!(
         r#"<style>.r {{ font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300 }} .s {{ font-feature-settings: 'dlig' maybe; font-variation-settings: 'wght' }}</style>
-        <text y="20" style="--bad: nope; font-feature-settings: 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'liga' nope; font-variation-settings: 'wght' 300; font-variation-settings: 'wght' heavy">b</tspan><tspan class="r s">c</tspan><tspan class="r" style="font-feature-settings: {long}; font-variation-settings: 'wdth' 80{long}">d</tspan><tspan class="r" style="font-feature-settings: var(--bad); font-variation-settings: var(--bad)">e</tspan><tspan class="r" style="font-feature-settings: unset; font-variation-settings: inherit">f</tspan><tspan font-feature-settings="{long}" font-variation-settings="{long}">g</tspan></text>"#
+        <text y="20" style="--bad: nope; font-feature-settings: 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'liga' nope; font-variation-settings: 'wght' 300; font-variation-settings: 'wght' heavy">b</tspan><tspan class="r s">c</tspan><tspan class="r" style="font-feature-settings: {long}; font-variation-settings: 'wdth' 80{long}">d</tspan><tspan class="r" style="font-feature-settings: var(--bad); font-variation-settings: var(--bad)">e</tspan><tspan class="r" style="font-feature-settings: unset; font-variation-settings: inherit">f</tspan><tspan font-feature-settings="{long}" font-variation-settings="{long}">g</tspan><tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'var(' -1; font-variation-settings: 'wght' 300; font-variation-settings: 'var(' heavy">h</tspan></text>"#
     ));
     let t = only_text(&d);
     for (c, features, weight) in [
@@ -1544,6 +1544,8 @@ fn ignored_font_settings_leave_the_ones_they_follow() {
         ('e', "-liga", 650.0),
         ('f', "-liga", 650.0),
         ('g', "-liga", 650.0),
+        // A `var(` in quotes is no variable.
+        ('h', "dlig", 300.0),
     ] {
         let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
         assert_eq!((st.features.join(" ").as_str(), st.font_axes.get("wght")), (features, Some(&weight)), "{c}");
@@ -1555,12 +1557,41 @@ fn ignored_font_settings_leave_the_ones_they_follow() {
 #[test]
 fn the_font_shorthand_clears_inherited_font_settings() {
     let d = open(
-        r#"<text y="20" style="--size: 12px; font-feature-settings: 'smcp', 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font: 12px Inter">b</tspan><tspan style="font: var(--size) Inter">c</tspan><tspan style="font: 12px Inter; font-feature-settings: 'dlig'">d</tspan></text>"#,
+        r#"<text y="20" style="--size: 12px; font-feature-settings: 'smcp', 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font: 12px Inter">b</tspan><tspan style="font: var(--size) Inter">c</tspan><tspan style="font: 12px Inter; font-feature-settings: 'dlig'">d</tspan><tspan style="font-feature-settings: 'dlig'; font: 12px 'var(x'">e</tspan></text>"#,
     );
     let t = only_text(&d);
-    for (c, features, axes) in [('a', "-liga smcp", 1), ('b', "", 0), ('c', "", 0), ('d', "dlig", 0)] {
+    for (c, features, axes) in [('a', "-liga smcp", 1), ('b', "", 0), ('c', "", 0), ('d', "dlig", 0), ('e', "", 0)] {
         let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
         assert_eq!((st.features.join(" ").as_str(), st.font_axes.len()), (features, axes), "{c}");
+    }
+}
+
+/// A `font` that is a keyword sets the size and the settings too: `initial` to the ones type starts
+/// with, and the others to the ones around the element, over those that the element sets before.
+#[test]
+fn a_font_keyword_sets_the_size_and_the_font_settings() {
+    for (font, inherits) in [
+        ("initial", false),
+        ("Initial", false),
+        ("var(--missing, initial)", false),
+        ("inherit", true),
+        ("unset", true),
+        ("revert", true),
+        ("var(--missing, inherit)", true),
+    ] {
+        let d = open(&format!(
+            r#"<text y="20" style="font-size: 30px; font-feature-settings: 'smcp'; font-variation-settings: 'wght' 650">a<tspan style="font-size: 20px; font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300; font: {font}">b</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        let style = |c: char| &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        let (around, st) = (style('a'), style('b'));
+        assert_eq!((around.features.join(" ").as_str(), around.font_axes.get("wght")), ("smcp", Some(&650.0)), "{font}");
+        if inherits {
+            assert_eq!((&st.features, &st.font_axes, st.size), (&around.features, &around.font_axes, around.size), "{font}");
+        } else {
+            assert!(st.features.is_empty() && st.font_axes.is_empty(), "{font}: {:?} {:?}", st.features, st.font_axes);
+            assert!((st.size - 12.0).abs() < 1e-9, "{font}: {}", st.size);
+        }
     }
 }
 
