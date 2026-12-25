@@ -6919,6 +6919,44 @@ fn a_member_without_points_takes_no_part_in_a_compound_shape() {
     }
 }
 
+/// A symbol instance whose art has no points takes no part in a compound shape. A bounded placement is
+/// charged for that art once, and not again for the look at whether it had geometry, for an instance
+/// with an effect of its own too.
+#[test]
+fn a_member_without_points_is_charged_to_a_placement_once() {
+    use vectorcraft_doc::live::with_placement_work;
+
+    let doc = doc_with_symbols(vec![("s", Node::path(NodeId(1), PathData::default(), black()))]);
+    let outline = |n: &Node| crate::live::outline_object(Some(&doc), n);
+    let hook = Some(&outline as OutlineHook);
+    let cost = |evaluate: &dyn Fn()| {
+        let mut left = 1000;
+        let made = with_placement_work(&mut left, || {
+            evaluate();
+            ((), 0)
+        });
+        assert!(made.is_some(), "there is room");
+        1000 - left
+    };
+    let moved = with_effect(instance_of(2, "s"), effect("distort.transform", serde_json::json!({"moveH": 20})));
+    for (what, mut member) in [("an instance", instance_of(2, "s")), ("an instance with an effect", moved)] {
+        let nodes = SymbolNodes::default;
+        let once = cost(&|| {
+            instance_as_drawn(Some(&doc), &member, &outline, &nodes()).expect("the instance has art");
+        });
+        assert!(once > 0, "{what}: the art is charged");
+        let taken = cost(&|| leaves(Some(&doc), &member, hook, &nodes(), &mut vec![]));
+        assert_eq!(taken, once, "{what}: the member alone");
+        member.extras_mut().shape_mode = ShapeMode::Intersect;
+        let mut shape = Node::group(NodeId(10), vec![sq(3, 0.0, Color::BLACK), Arc::new(member)]);
+        shape.extras_mut().compound_shape = true;
+        let mut left = once;
+        let made = with_placement_work(&mut left, || (compound_shape_area(Some(&doc), &shape, hook), 0));
+        let (area, _) = made.unwrap_or_else(|| panic!("{what}: room for the art once is enough"));
+        assert!((po::area(&area.unwrap(), FillRule::NonZero).abs() - 100.0).abs() < 0.01, "{what}: it takes no part");
+    }
+}
+
 /// A fill whose Transform copies each carry a shadow keeps both effects on the result.
 #[test]
 fn a_fill_effect_that_copies_its_shadow_stays_on_the_result() {

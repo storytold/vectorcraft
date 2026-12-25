@@ -28,7 +28,7 @@ use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, without_raised_copies};
-use vectorcraft_doc::live::RepeaterCharges;
+use vectorcraft_doc::live::{RepeaterCharges, generation_refusals, without_second_charge};
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
@@ -244,6 +244,7 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
     let is_instance_art = matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape();
     // A blend, an envelope, an object with a warp or a group with a Pathfinder effect takes part as
     // the art it draws.
+    let refusals = generation_refusals();
     if let Some(mut art) = shape_art_in(doc, n, hook, nodes) {
         if is_instance_art {
             // The reshaped paths receive the instance's transparency below.
@@ -251,12 +252,11 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         }
         let first = out.len();
         in_symbol_of(n, || leaves(doc, &art, hook, nodes, out));
-        // Visible geometry that a Pathfinder or geometry effect removes still takes part.
+        // Visible geometry that a Pathfinder or geometry effect removes still takes part. A placement
+        // was charged for the art above, and is not charged again for the look at it.
         let drawn = out.get(first..).unwrap_or_default();
-        if !nodes.spent()
-            && drawn.iter().all(has_no_points)
-            && ((!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
-        {
+        let takes_part = || (!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes);
+        if !nodes.spent() && drawn.iter().all(has_no_points) && without_second_charge(refusals, takes_part) {
             out.truncate(first);
             out.push(empty_operand(n));
         }
@@ -1000,13 +1000,14 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
     for c in n.children()? {
-        let before = all.len();
+        let (before, refusals) = (all.len(), generation_refusals());
         leaves(doc, c, hook, nodes, &mut all);
         // A member that only gives paths without points takes no part ([`takes_part`]). A compound shape whose
         // members leave no area has points, and takes part without area. `leaves` has counted the member's
-        // symbol art in `nodes`: the count here only bounds the look at it.
+        // symbol art in `nodes` and charged a placement for it: the count here only bounds the look at it.
         let own = SymbolNodes::default();
-        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !has_visible_geometry(doc, c, hook, &own, false) {
+        let supplies = || has_visible_geometry(doc, c, hook, &own, false);
+        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !without_second_charge(refusals, supplies) {
             all.truncate(before);
         } else {
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
