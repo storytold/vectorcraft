@@ -173,6 +173,14 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
     out
 }
 
+/// Does `n` take part in a Pathfinder operation: does it give a shape ([`member_leaves`]), or show one
+/// that the effects on it or in its art leave nothing of?
+pub fn takes_part(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> bool {
+    let mut out = vec![];
+    leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
+    out.iter().any(|l| is_empty_operand(l) || !has_no_points(l))
+}
+
 /// What an object whose Pathfinder operation or geometry effects leave nothing of it takes part as:
 /// a shape without area. An object that has no points of its own takes no part.
 fn empty_operand(n: &Node) -> Node {
@@ -466,7 +474,7 @@ fn shaped_item(
         leaves(doc, &art, None, &SymbolNodes::default(), &mut pieces);
         if !path.is_empty() && pieces.iter().all(has_no_points) {
             let mut it = item.clone();
-            crate::bake::clear_item_effects(&mut it);
+            crate::bake::clear_item_effects(&mut it, ctx.seed);
             return Some((PathData::default(), it));
         }
         let [one] = pieces.as_slice() else { return None };
@@ -475,7 +483,7 @@ fn shaped_item(
         return Some((g, it.clone()));
     }
     let (g, mut it) = crate::bake::apply_item(item, item, path, ctx);
-    crate::bake::clear_item_effects(&mut it);
+    crate::bake::clear_item_effects(&mut it, ctx.seed);
     Some((g, it))
 }
 

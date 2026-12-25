@@ -373,6 +373,16 @@ fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
     }
 }
 
+/// The members of `n`, a group or layer, that take part in Pathfinder operations: all but the original
+/// shapes a Shaper group keeps as its first member, which it does not draw. None for other objects.
+pub(crate) fn members(n: &Node) -> &[Arc<Node>] {
+    let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.get(sources..).unwrap_or_default(),
+        _ => &[],
+    }
+}
+
 /// [`pf_leaves`] of what is shown: a hidden object, and everything inside a hidden group, is
 /// skipped, and a group, layer or compound shape with a Pathfinder effect is the shapes that effect
 /// leaves ([`operated_leaves`]).
@@ -385,11 +395,11 @@ pub(crate) fn shown_pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
         return;
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
             match vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
                 Some(art) => out.push(art),
-                None => children.iter().for_each(|c| shown_pf_leaves(d, c, out)),
+                None => members(n).iter().for_each(|c| shown_pf_leaves(d, c, out)),
             }
         }
         _ => leaves(n, out),
@@ -404,9 +414,7 @@ pub(crate) fn effect_leaves_nothing(d: &Document, n: &Node) -> bool {
     }
     match (operated_leaves(d, n), &n.kind) {
         (Some(lv), _) => lv.is_empty() && shows_shape(d, n),
-        (None, NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) if !n.is_compound_shape() => {
-            children.iter().any(|c| effect_leaves_nothing(d, c))
-        }
+        (None, NodeKind::Group { .. } | NodeKind::Layer { .. }) if !n.is_compound_shape() => members(n).iter().any(|c| effect_leaves_nothing(d, c)),
         _ => false,
     }
 }
@@ -437,10 +445,8 @@ pub(crate) fn operated_leaves(d: &Document, n: &Node) -> Option<Vec<Node>> {
     m.appearance.effects.truncate(last + 1);
     let hook = |c: &Node| effects::outline_object(Some(d), c);
     let pieces = effects::pathfinder_children(Some(d), &m, Some(&hook))?;
-    // Past the budget the members themselves come back, without the original shapes of a Shaper group;
-    // an operation makes new shapes.
-    let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
-    if let (Some(piece), Some(member)) = (pieces.first(), n.children().and_then(|ch| ch.get(sources)))
+    // Past the budget the members themselves come back; an operation makes new shapes.
+    if let (Some(piece), Some(member)) = (pieces.first(), members(n).first())
         && Arc::ptr_eq(piece, member)
     {
         return None;
@@ -464,23 +470,19 @@ fn name_pieces(n: &Node, pieces: &mut [Node]) {
             return None;
         }
         match &n.kind {
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
-                children.iter().find_map(|c| backmost_name(c))
-            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => members(n).iter().find_map(|c| backmost_name(c)),
             NodeKind::Path { guide: true, .. } => None,
             _ => n.name.as_ref(),
         }
     }
-    // The original shapes of a Shaper group give no name.
-    let members = || n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some() && !n.clips()));
     let joins = |e: &Effect| matches!(e.id.as_str(), "pathfinder.add" | "pathfinder.intersect" | "pathfinder.exclude");
     if n.appearance.effects.iter().filter(|e| operates(e)).all(joins) {
-        let name = members().find_map(|c| backmost_name(c));
+        let name = members(n).iter().find_map(|c| backmost_name(c));
         pieces.iter_mut().for_each(|p| p.name = name.cloned());
         return;
     }
     let mut names: HashMap<NodeId, &String> = HashMap::new();
-    for member in members() {
+    for member in members(n) {
         let shared = backmost_name(member);
         member.walk(&mut |c| {
             if let Some(name) = c.name.as_ref().or(shared) {
@@ -512,21 +514,18 @@ fn paint_as_compound_shape(n: &Node, pieces: &mut [Node]) {
     }
 }
 
-/// Does `n` show a shape that a Pathfinder operation can take, whatever the Pathfinder effects on it
-/// and in its groups leave?
+/// Does `n` show a shape that a Pathfinder operation can take, whatever the Pathfinder effects on it,
+/// in its groups and in the art of its symbol instances leave?
 fn shows_shape(d: &Document, n: &Node) -> bool {
     use vectorcraft_render::effects;
     if !n.visible {
         return false;
     }
     match &n.kind {
-        // The original shapes of a Shaper group are not drawn.
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            children.iter().skip(usize::from(n.extras().shaper.is_some() && !n.clips())).any(|c| shows_shape(d, c))
-        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n).iter().any(|c| shows_shape(d, c)),
         _ => {
             let hook = |c: &Node| effects::outline_object(Some(d), c);
-            effects::member_leaves(Some(d), n, Some(&hook)).iter().any(|l| node_path(l).is_some_and(|(p, _)| !p.is_empty()))
+            effects::takes_part(Some(d), n, Some(&hook))
         }
     }
 }
@@ -537,11 +536,11 @@ fn shows_shape(d: &Document, n: &Node) -> bool {
 /// see [`shown_pf_leaves`] and [`clipped_pf_leaves`].
 pub(crate) fn pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
             match vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
                 Some(art) => out.push(art),
-                None => children.iter().for_each(|c| pf_leaves(d, c, out)),
+                None => members(n).iter().for_each(|c| pf_leaves(d, c, out)),
             }
         }
         _ => leaves(n, out),
@@ -619,7 +618,7 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         return Ok(());
     }
     if !*clips {
-        return children.iter().try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
+        return members(n).iter().try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
     }
     let Some((first, rest)) = children.split_first() else { return Ok(()) };
     let mut region = match vectorcraft_render::effects::clip_outline(first) {
@@ -684,9 +683,9 @@ pub fn shape_count(n: &Node) -> usize {
     // Counted without copying the shapes: the panel asks every frame.
     fn count(n: &Node, in_shape: bool, total: &mut usize) {
         match &n.kind {
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => {
                 let in_shape = in_shape || n.is_compound_shape() || last_operation(n).is_some();
-                for c in children {
+                for c in members(n) {
                     count(c, in_shape, total);
                 }
             }
