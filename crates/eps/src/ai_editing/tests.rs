@@ -14,6 +14,7 @@ use super::*;
 
 mod copies;
 mod on_path;
+mod read_symbols;
 mod v14;
 mod v15_v16;
 
@@ -2365,9 +2366,9 @@ fn a_template_sublayer_of_a_9_slice_symbol_keeps_its_art() {
     assert_eq!(held(&baked(&doc).unwrap()), [(false, square)], "the editing data");
 }
 
-/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance in the
-/// editing data, as on the pages, and both keep the art of their template sublayers. An instance on its
-/// own that no effect reads makes no copy.
+/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance while
+/// the editing data is baked, as on the pages, and both keep the art of their template sublayers. An
+/// instance on its own that no effect reads makes no copy.
 #[test]
 fn a_symbol_read_by_one_instance_has_a_copy_that_keeps_its_template_art() {
     let mut doc = Document::new(100.0, 80.0);

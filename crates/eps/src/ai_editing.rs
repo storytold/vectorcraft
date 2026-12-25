@@ -318,6 +318,7 @@ use vectorcraft_pdf::PrivateData;
 
 use crate::ps;
 
+mod read_symbols;
 mod writer;
 mod zstd;
 pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
@@ -511,8 +512,9 @@ fn export_held_inner(
 ) -> Result<AiEditingOutput, String> {
     let drawn = source.with_open_fills_hidden();
     // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
-    // pages.
-    let doc = &*drawn.with_read_symbols_apart();
+    // pages, until the document is baked.
+    let apart = drawn.read_symbols_apart();
+    let doc = apart.as_ref().map_or(&*drawn, |(apart, _)| apart);
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -533,13 +535,10 @@ fn export_held_inner(
         BTreeMap::new()
     };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
-    let links = writer::style_links(doc);
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
     let unbaked_on_path = writer::unbaked_on_path(doc);
     let hidden_moved = moved_from_hidden(doc);
-    // The meshes the document holds, before baking copies them.
-    let own_meshes = writer::own_meshes(doc);
     // The symbol instances, before baking makes art of those with live effects.
     let instances = writer::instance_ids(doc);
     // Live geometry effects as their result, as the PDF part draws them.
@@ -547,6 +546,17 @@ fn export_held_inner(
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
     }
+    // The document as it is before baking, with the symbols that are written.
+    let mut unbaked = Cow::Borrowed(doc);
+    if let Some((_, copies)) = &apart {
+        let kept = styled.values_mut().chain(symbol_styled.values_mut().chain(pattern_styled.values_mut()).flat_map(|m| m.values_mut()));
+        let left_out = read_symbols::join(baked.get_or_insert_with(|| doc.clone()), &drawn, copies, kept);
+        symbol_styled.retain(|name, _| !left_out.contains(name));
+        unbaked.to_mut().symbols.retain(|s| !left_out.contains(&s.name));
+    }
+    let links = writer::style_links(&unbaked);
+    // The meshes the document holds, before baking copies them.
+    let own_meshes = writer::own_meshes(&unbaked);
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();

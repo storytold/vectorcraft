@@ -1,0 +1,1 @@
+A saved `.ai` file has a symbol once when an effect reads one instance of it and a repeat, blend or envelope places another. The editing data no longer holds a second symbol named `<name> read`, unless the art that the effect reads is drawn otherwise than the symbol's own.
