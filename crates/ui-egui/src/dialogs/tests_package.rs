@@ -797,21 +797,27 @@ fn a_save_as_to_a_path_saves_for_the_waiting_package() {
     }
 }
 
-/// Cancel on the question about the changed file ends the package also when a Save As to a given path is written before
-/// the app takes that answer.
+/// Cancel on the question about the changed file, by its button or by closing it, ends the package also when a Save As
+/// to a given path is written before the app takes that answer.
 #[test]
 fn a_canceled_question_makes_no_package_after_a_save_as() {
-    let dir = Folder::new("canceled-save-as");
-    let mut app = saved(&dir);
-    let (second, out) = (dir.path("second.vectorcraft"), dir.path("out"));
-    package_over_a_changed_file(&mut app, &dir, &out);
-    let id = question_id(&app).expect("the changed-on-disk question is open");
-    crate::tests::picks::cancel_dialog(&mut app, id);
-    app.run("file.saveAs", json!({"path": second})).unwrap();
-    background::wait_all(&mut app);
-    assert!(std::path::Path::new(&second).is_file(), "the Save As is written: {}", app.ui.status);
-    assert!(!crate::io::save::followed(&app), "no package waits");
-    assert!(!std::path::Path::new(&out).join("card Folder").exists(), "no package: {}", app.ui.status);
+    for button in [false, true] {
+        let dir = Folder::new(if button { "canceled-by-button" } else { "canceled-by-closing" });
+        let mut app = saved(&dir);
+        let (second, out) = (dir.path("second.vectorcraft"), dir.path("out"));
+        package_over_a_changed_file(&mut app, &dir, &out);
+        let id = question_id(&app).expect("the changed-on-disk question is open");
+        if button {
+            crate::tests::picks::answer_dialog(&mut app, id, &[("choice", json!("cancel"))], true);
+        } else {
+            crate::tests::picks::cancel_dialog(&mut app, id);
+        }
+        app.run("file.saveAs", json!({"path": second})).unwrap();
+        background::wait_all(&mut app);
+        assert!(std::path::Path::new(&second).is_file(), "button {button}: the Save As is written: {}", app.ui.status);
+        assert!(!crate::io::save::followed(&app), "button {button}: no package waits");
+        assert!(!std::path::Path::new(&out).join("card Folder").exists(), "button {button}: no package: {}", app.ui.status);
+    }
 }
 
 /// A Save As to a given path that fails leaves the question about the changed file open: its Replace still writes the

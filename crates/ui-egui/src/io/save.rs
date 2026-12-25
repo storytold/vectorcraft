@@ -785,7 +785,8 @@ fn finish(
             && let (Some(dialogs), Some(ctx)) = (app.dialogs(), app.ui_ctx.clone())
         {
             dialogs.with(|host| match host.take_by_id::<StandardPrompt>(id) {
-                Some(DialogResult::Ok(_)) => {}
+                // The Cancel button and Escape answer with the choice Cancel.
+                Some(DialogResult::Ok(a)) if a.choice != PromptChoice::Cancel => {}
                 Some(_) => ended = Err("cancelled".into()),
                 None => {
                     host.cancel_by_id(&ctx, id);
