@@ -24484,8 +24484,8 @@ one subpath is a plain path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
-opacity mask and appearance (Release on a group around the keys and spine when the blend has any), and
-`object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
+opacity mask and appearance (Release on a group around the keys and spine when the blend has any), except that
+Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)), and `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 
