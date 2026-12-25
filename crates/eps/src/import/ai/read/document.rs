@@ -1990,7 +1990,8 @@ impl<'a> Reader<'a> {
             .chain(self.envelopes_drawn.iter_mut().map(|(_, drawn)| drawn))
     }
 
-    pub(super) fn finish(mut self) -> Result<Structure, Unread> {
+    /// Settle the objects that the data never closed, each with a warning.
+    fn settle_unclosed(&mut self) {
         if self.graph.is_some() {
             self.graph_plain();
             self.graph = None;
@@ -2004,6 +2005,10 @@ impl<'a> Reader<'a> {
         if self.trace.take().is_some() {
             self.warn(super::trace::DRAWN);
         }
+    }
+
+    pub(super) fn finish(mut self) -> Result<Structure, Unread> {
+        self.settle_unclosed();
         self.check_supported()?;
         if self.doc.layers.is_empty() {
             return Err("it has no layers".to_string().into());
