@@ -146,8 +146,8 @@ impl Document {
     /// Visit every color that can link to a swatch (solid paints and gradient stops of fills,
     /// strokes and text runs, and the gradient mesh points that do link to one) in the art (opacity masks included), symbol definitions, graph
     /// designs, pattern tiles and the tile that pattern editing's Cancel puts back, graphic styles,
-    /// character styles' fill and stroke and the swatches themselves (tint swatches, gradient
-    /// swatches' stops).
+    /// character styles' fill and stroke, those paragraph styles give their characters, and the
+    /// swatches themselves (tint swatches, gradient swatches' stops).
     /// `f(colour, link, tint)` may change them and returns true when it did
     /// ([`Paint::map_links`]). Only nodes holding a changed paint (and the paths to them) are
     /// copied. Returns the number of changed paints.
@@ -161,10 +161,19 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(w.paint.map_links(f));
         }
-        let mut g = relink(f);
-        for def in &mut self.char_styles {
+        n + self.map_style_paints(&mut relink(f))
+    }
+
+    /// Apply `f` to the fill and stroke of the character styles, and to those the paragraph styles
+    /// give their characters. Returns the number of changed paints.
+    fn map_style_paints(&mut self, f: &mut PaintFn) -> usize {
+        let mut n = 0;
+        // Paragraph styles without character attributes stay shared with other copies.
+        let held = self.para_styles.iter().any(|s| !s.char_attrs.is_empty());
+        let paras: &mut [crate::TextStyleDef] = if held { &mut self.para_styles } else { &mut [] };
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(paras.iter_mut().map(|s| &mut s.char_attrs)) {
             for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, &mut g));
+                n += usize::from(map_style_paint(attrs, key, f));
             }
         }
         n
@@ -173,8 +182,8 @@ impl Document {
     /// Visit every paint in the places [`Document::map_solid_paints`] visits (fills, strokes, text
     /// runs, image colorize paints, dynamic symbol instances' own paints and graphs' stored series and
     /// label paints in the art, opacity masks included, symbol definitions, graph designs, pattern tiles and the tile that pattern
-    /// editing's Cancel puts back; graphic styles; the swatches; character styles' fill and
-    /// stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
+    /// editing's Cancel puts back; graphic styles; the swatches; character and paragraph styles'
+    /// fill and stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
     /// solid paint. `f(paint)` gives the paint to put in its place (a mesh point takes a solid one
     /// only), or `None` to keep it. Only nodes holding a changed paint (and the paths to them) are copied. Returns the number
     /// of changed paints.
@@ -188,12 +197,7 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(replace_paint(&mut w.paint, f));
         }
-        for def in &mut self.char_styles {
-            for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, f));
-            }
-        }
-        n
+        n + self.map_style_paints(f)
     }
 
     /// [`Document::map_paints`] limited to the node trees: the art, symbol definitions, graph

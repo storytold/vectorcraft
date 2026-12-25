@@ -266,6 +266,10 @@ impl Builder {
             let paint = self.tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
             items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
         }
+        // The reader gives the arrowheads it read without a warning.
+        if s.arrowheads.start.is_some() || s.arrowheads.end.is_some() {
+            self.note(Warning::Arrowheads);
+        }
         if let Some(o) = s.outline.as_ref().filter(|o| !o.behind_fill) {
             items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
         }

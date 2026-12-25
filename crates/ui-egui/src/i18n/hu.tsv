@@ -731,7 +731,7 @@ arrowhead	Target	Céltábla
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK-szín
-	CMYK colours print with their own values; off, they go through the colour settings too.	A CMYK-színek a saját értékükkel nyomtatódnak; kikapcsolva ezek is átmennek a színbeállításokon.
+	CMYK colors print with their own values; off, they go through the color settings too.	A CMYK-színek a saját értékükkel nyomtatódnak; kikapcsolva ezek is átmennek a színbeállításokon.
 	CMYK Equivalents	CMYK-megfelelők
 	CMYK profile in effect	Érvényes CMYK-profil
 	CMYK:	CMYK:
@@ -859,7 +859,7 @@ arrowhead	Target	Céltábla
 	Complete	Teljes
 	Complexity:	Összetettség:
 	Composite	Kompozit
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	A kompozit színek erre alakulnak át; ha CMYK-profil, a színkivonatok is ezzel készülnek.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	A kompozit színek erre alakulnak át; ha CMYK-profil, a színkivonatok is ezzel készülnek.
 	Compound	Összetett
 	Compound 2	Összetett 2
 	Compound Path	Összetett útvonal
@@ -1848,6 +1848,176 @@ file-filter	Templates	Sablonok
 	Variable Font	Változó betűtípus
 	Font:	Betűtípus:
 	Fonts	Betűtípusok
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} alkalmazása
+	Available to all apps	Minden alkalmazásban elérhető
+	Cancel the download	Letöltés megszakítása
+	Cancel the download of {style}	{style} letöltésének megszakítása
+	Couldn't save where this family should be available: {error}	Nem sikerült menteni, hogy hol legyen elérhető ez a betűcsalád: {error}
+	Left in your system's fonts folder because the copies changed: {files}	A rendszer betűtípusmappájában maradt, mert a másolatok megváltoztak: {files}
+	Couldn't copy to your system's fonts folder: {error}	Nem sikerült a rendszer betűtípusmappájába másolni: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Nem lett a rendszer betűtípusmappájába másolva, mert már van ott ilyen nevű fájl: {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Nem lett a rendszer betűtípusmappájába másolva: a(z) {file} fájl betűtípusneve már {name}
+	Couldn't download	A letöltés nem sikerült
+	Couldn't install	A telepítés nem sikerült
+	Couldn't remove	Az eltávolítás nem sikerült
+	Couldn't update system fonts	A rendszer betűtípusainak frissítése nem sikerült
+	Designed by {designer}	Tervezte: {designer}
+	Downloading	Letöltés
+	Install All	Összes telepítése
+	Install for All Apps	Telepítés minden alkalmazáshoz
+	More Install All options	Összes telepítése: további beállítások
+	Install for Craft Apps Only	Telepítés csak a Craft-alkalmazásokhoz
+	Install {style}	{style} telepítése
+	Installed on this system	Telepítve ezen a rendszeren
+	Installing	Telepítés
+	Keep in Craft apps only	Megtartás csak a Craft-alkalmazásokban
+	Kept in Craft apps only	Csak a Craft-alkalmazásokban érhető el
+	Languages · {n}	Nyelvek · {n}
+	{list} and {n} more	{list} és még {n}
+	License	Licenc
+	License text	Licencszöveg
+	Loading…	Betöltés…
+	Make available to all apps	Elérhetővé tétel minden alkalmazásban
+	No styles	Nincsenek stílusok
+	Not curated	Nem felülvizsgált
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Ez a betűcsalád egy Ön által hozzáadott forrásból származik ({url}). A Craft nem vizsgálja felül a forrás betűtípusait és azok licenceit.
+	Select a font to see its styles.	Válasszon ki egy betűtípust a stílusai megtekintéséhez.
+	Notice	Jogi közlemény
+	Only in Craft apps: {reason}	Csak a Craft-alkalmazásokban: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Az Előnézet erre a munkamenetre letölti ezt a betűtípust ({size}), de nem telepíti.
+	{what} {percent}	{what}: {percent}
+	{what}…	{what}…
+	Remove All	Összes eltávolítása
+	Remove {style}	{style} eltávolítása
+	Removing	Eltávolítás
+	Retry	Újra
+	Show License Text	Licencszöveg megjelenítése
+	Show Notice	Jogi közlemény megjelenítése
+@plural	{n} style|{n} styles	{n} stílus|{n} stílus
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} stílus telepítve|{n} stílus telepítve
+	Some styles haven't been copied to your system's fonts folder yet	Néhány stílus még nincs a rendszer betűtípusmappájába másolva
+	System fonts are removed with your system's own font tools.	A rendszer betűtípusai a rendszer saját betűtípuskezelőjével távolíthatók el.
+	Remove it with your system's font tools	A rendszer betűtípuskezelőjével távolítható el
+	Updating system fonts	A rendszer betűtípusainak frissítése
+	Upstream: {url}	Eredeti projekt: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Nem sikerült eltávolítani a másolatokat a rendszer betűtípusmappájából: {error}
+	Preview of {family} unavailable	{family} előnézete nem érhető el
+	Unavailable	Nem érhető el
+	Add a source	Forrás hozzáadása
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Az Ön által hozzáadott források nincsenek felülvizsgálva: csak olyan indexet adjon hozzá, amelyben megbízik. A program használat előtt így is minden betűtípust összevet a hozzá tartozó indexszel.
+	Added. It downloads once downloads are allowed.	Hozzáadva. A letöltése akkor indul el, amikor a letöltések engedélyezve vannak.
+	Allow downloads to update	A frissítéshez engedélyezze a letöltéseket
+	Changed since added	Megváltozott a hozzáadás óta
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Az ezen a címen található index nem az, amelyet a program először letöltött innen. Ellenőrizze a forrást, mielőtt telepít belőle.
+	The source couldn't be added: {error}	A forrást nem sikerült hozzáadni: {error}
+	The source couldn't be removed: {error}	A forrást nem sikerült eltávolítani: {error}
+	Downloading the sources…	Források letöltése…
+@plural	{n} family|{n} families	{n} betűcsalád|{n} betűcsalád
+	Index address	Index címe
+	Font list from {date}	Betűtípuslista dátuma: {date}
+	Remove {source}	{source} eltávolítása
+	Font sources	Betűtípusforrások
+	Update sources	Források frissítése
+	All categories	Összes kategória
+	All sources	Összes forrás
+	Allow Downloads	Letöltések engedélyezése
+	Allow font downloads	Betűtípusok letöltésének engedélyezése
+	Alphabet	Ábécé
+	Answer the question about downloads first.	Előbb válaszoljon a letöltésekre vonatkozó kérdésre.
+	Any language	Bármely nyelv
+	Any script	Bármely írásrendszer
+	Apply {family}	{family} alkalmazása
+	Cancel the download of {family}	{family} letöltésének megszakítása
+	Families	Betűcsaládok
+	Clear Filters	Szűrők törlése
+	Clear Search	Keresés törlése
+	Keep fonts in Craft apps only	Betűtípusok megtartása csak a Craft-alkalmazásokban
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Kikapcsolva a Telepítés a rendszer betűtípusmappájába is bemásolja a betűtípusokat, minden alkalmazás számára. A már telepített betűtípusok megtartják saját beállításukat.
+	From each font's source, only when you install or preview a font.	Az egyes betűtípusok forrásából, és csak akkor, amikor betűtípust telepít vagy előnézetet kér.
+	Downloads are off	A letöltések ki vannak kapcsolva
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	A nem telepített betűtípusokhoz akkor jelenik meg minta, ha megnyitja az előnézetüket. Amíg nem engedélyezi, semmi sem töltődik le.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	A szűrők szűkítik a listát. Törölje őket, ha az összes betűtípus között szeretne keresni.
+@plural	Filters: {n} on|Filters: {n} on	Szűrők: {n} bekapcsolva|Szűrők: {n} bekapcsolva
+	Hide installed fonts	Telepített betűtípusok elrejtése
+	The font indexes can't be read: {error}	A betűtípusindexek nem olvashatók: {error}
+	Install {family}	{family} telepítése
+	Fonts you install from Browse go here, for every Craft app.	A Tallózás lapról telepített betűtípusok ide kerülnek, minden Craft-alkalmazás számára.
+	Installed from {source}	Telepítve innen: {source}
+	The {source} family of this name is installed. Install offers to replace it.	Már telepítve van egy ugyanilyen nevű betűcsalád ebből a forrásból: {source}. A Telepítés felajánlja a cseréjét.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Minden Craft-alkalmazás a betűtípustár betűtípusait használja. A rendszer betűtípusai a rendszer saját betűtípuskezelőjével adhatók hozzá és távolíthatók el.
+	Nothing is installed until you allow downloads.	Amíg nem engedélyezi a letöltéseket, semmi sem települ.
+	Can't open the font list	Nem nyitható meg a betűtípuslista
+	The list on this computer is damaged. Your installed fonts still work.	A számítógépen lévő lista sérült. A telepített betűtípusok továbbra is működnek.
+	A newer font list couldn't be used in full, so the list in use stays.	Egy újabb betűtípuslistát nem lehetett teljes egészében felhasználni, ezért a jelenlegi lista marad használatban.
+	A newer font list needs an app update.	Egy újabb betűtípuslistához frissíteni kell az alkalmazást.
+	A newer font list failed its check, so it wasn't used.	Egy újabb betűtípuslista nem felelt meg az ellenőrzésen, ezért a program nem használta fel.
+	The font list offered is older than the one in use, so it wasn't used.	A felkínált betűtípuslista régebbi a jelenleg használtnál, ezért a program nem használta fel.
+	Couldn't check for a newer font list. Showing the built-in list.	Nem sikerült újabb betűtípuslistát keresni. A beépített lista látható.
+	Couldn't check for a newer font list. Showing the list from {date}.	Nem sikerült újabb betűtípuslistát keresni. A látható lista dátuma: {date}.
+	Loading fonts…	Betűtípusok betöltése…
+	Looking for installed fonts…	Telepített betűtípusok keresése…
+	More options for {family}	További beállítások: {family}
+	{shown} of {total} families	{shown} / {total} betűcsalád
+	No installed fonts match	Nincs egyező telepített betűtípus
+	No fonts match	Nincs egyező betűtípus
+	No fonts match “{text}”	Nincs egyező betűtípus erre: „{text}”
+	This family comes from a source you added. Craft doesn't review it.	Ez a betűcsalád egy Ön által hozzáadott forrásból származik. A Craft nem vizsgálja felül.
+	You're offline	Nincs internetkapcsolat
+	Samples load when you reconnect.	A minták betöltődnek, amint helyreáll a kapcsolat.
+	Font previews are unavailable	A betűtípus-előnézetek nem érhetők el
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Az előnézeti kiszolgáló nem érhető el ({server}): {error}. Ellenőrizze a címet itt: Beállítások → Speciális.
+	{what} {percent} %	{what}: {percent}%
+	{what}, {percent}% of {size}	{what}: {percent}%, összesen {size}
+	Remove…	Eltávolítás…
+	Try {family} again	Újra: {family}
+	Same name installed	Azonos nevű telepítve
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Egy, a betűtípustáron kívül telepített betűtípusnak ugyanez a neve. Ennek a telepítéséhez távolítsa el azt a rendszer betűtípuskezelőjével.
+	Sample Text	Mintaszöveg
+@id	fontsBrowse.script	Írásrendszer
+	Search fonts	Betűtípusok keresése
+	Search installed fonts	Telepített betűtípusok keresése
+	Selected text	Kijelölt szöveg
+	Sentence	Mondat
+	Show Details	Részletek megjelenítése
+	Show Installed	Telepítettek megjelenítése
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} betűtípusforrást nem sikerült betölteni|{n} betűtípusforrást nem sikerült betölteni
+	Try Again	Újra
+	Try another name.	Próbálkozzon másik névvel.
+	Your text	Saját szöveg
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} mérete {size}, forrása: {source}. A válasza minden ArtCraft-alkalmazásra érvényes.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} mérete {size}, és innen töltődik le: {host}. Ez egy Ön által hozzáadott forrás ({source}) kiszolgálója. A válasza minden ArtCraft-alkalmazásra érvényes.
+	Allow font downloads?	Engedélyezi a betűtípusok letöltését?
+	Downloads stay allowed until you turn them off.	A letöltések engedélyezve maradnak, amíg ki nem kapcsolja őket.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	A Craft Font Manager letölti a következőt: {family} ({size}), forrás: {source}. Használat előtt minden fájlt ellenőriz.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	A Craft Font Manager letölti a következőt: {family} ({size}), innen: {host}. Ez egy Ön által hozzáadott forrás ({source}) kiszolgálója. Használat előtt minden fájlt ellenőriz.
+	Download from {source}?	Letölti innen: {source}?
+	The Craft apps only setting couldn't be applied: {error}	A „csak a Craft-alkalmazásokban” beállítást nem sikerült alkalmazni: {error}
+	Download canceled.	Letöltés megszakítva.
+	{family} is installed.	{family} telepítve.
+	Font store	Betűtípustár
+	Handwriting	Kézírásos
+	Monospace	Fix szélességű
+	There are no font files to remove.	Nincs eltávolítható betűtípusfájl.
+	Not Now	Most nem
+	Only you can make this change, with your own click or key press. An automation client can't.	Ezt a módosítást csak Ön végezheti el, saját kattintással vagy billentyűleütéssel. Automatizálási kliens nem.
+	{family} couldn't be removed: {error}	{family} eltávolítása nem sikerült: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	A Craft-alkalmazások többé nem használják ezt a betűtípust. Az ezt használó dokumentumokban másik betűtípus jelenik meg helyette.
+	Remove {family}?	Eltávolítja ezt: {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} már telepítve van innen: {installed}. Lecseréli a(z) {source} forrásból származó változatra?
+	Replace {family}?	Lecseréli ezt: {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{family} telepítése folyamatban van innen: {installed}. Ha befejeződött, lecserélheti a(z) {source} forrásból származó változatra.
+	A font from {installed} is being removed. Try again when that finishes.	Egy innen telepített betűtípus eltávolítása folyamatban van: {installed}. Próbálja újra, ha befejeződött.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Egy, a betűtípustáron kívül telepített betűtípus neve már megegyezik a(z) {family} betűcsalád vagy valamelyik stílusának nevével, és a betűtípustár nem tudja lecserélni. A(z) {source} forrásból származó változat telepítéséhez előbb távolítsa el azt a betűtípust a rendszer betűtípuskezelőjével.
+	{family} can't be installed	{family} nem telepíthető
+	Sans serif	Talpatlan
+	Serif	Talpas
+	The download setting couldn't be saved: {error}	A letöltési beállítást nem sikerült menteni: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	A következők betűtípusait nem sikerült frissíteni a rendszer betűtípusmappájában: {families}. Az okát egy betűcsalád megnyitásával tekintheti meg.
+	Your system's fonts folder couldn't be updated: {error}	A rendszer betűtípusmappáját nem sikerült frissíteni: {error}
 	Fonts in Document	A dokumentum betűtípusai
 	Fonts in Document: {count}	A dokumentum betűtípusai: {count}
 	fonts not copied: {fonts}	nem másolt betűtípusok: {fonts}
@@ -2320,7 +2490,7 @@ file-filter	Templates	Sablonok
 	Horizontal Plane	Vízszintes sík
 	Horizontal Scale %	Vízszintes méretezés %
 	Horizontal:	Vízszintes:
-	How colours outside the press's gamut are separated.	A nyomdagép színtartományán kívüli színek szétválasztásának módja.
+	How colors outside the press's gamut are separated.	A nyomdagép színtartományán kívüli színek szétválasztásának módja.
 	HTML and Images	HTML és képek
 	Hue	Színárnyalat
 	Hue Shift	Színárnyalat-eltolás

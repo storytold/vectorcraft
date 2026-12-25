@@ -539,7 +539,7 @@ font-technology	Variable	Variabel
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK-Farbe
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-Farben werden mit ihren eigenen Werten gedruckt; ist die Option aus, durchlaufen auch sie die Farbeinstellungen.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-Farben werden mit ihren eigenen Werten gedruckt; ist die Option aus, durchlaufen auch sie die Farbeinstellungen.
 	Collapse Panels to Icons	Bedienfelder auf Symbole minimieren
 	Collapse to Icons	Auf Symbole minimieren
 	Collate	Sortieren
@@ -648,7 +648,7 @@ font-technology	Variable	Variabel
 	Compatible Gradient and Gradient Mesh Printing	Kompatibles Drucken von Verläufen und Verlaufsgittern
 	Complement	Komplementär
 	Complexity:	Komplexität:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Composite-Farben werden in dieses Profil konvertiert; Separationen werden damit erzeugt, wenn es ein CMYK-Profil ist.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Composite-Farben werden in dieses Profil konvertiert; Separationen werden damit erzeugt, wenn es ein CMYK-Profil ist.
 	Compound Path	Zusammengesetzter Pfad
 	Compound Shape	Zusammengesetzte Form
 	Compress (RLE)	Komprimieren (RLE)
@@ -1524,6 +1524,176 @@ file-filter	Templates	Vorlagen
 	Variable Font	Variable Schrift
 	Font:	Schrift:
 	Fonts	Schriften
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} anwenden
+	Available to all apps	Für alle Apps verfügbar
+	Cancel the download	Download abbrechen
+	Cancel the download of {style}	Download von {style} abbrechen
+	Couldn't save where this family should be available: {error}	Es konnte nicht gespeichert werden, wo diese Familie verfügbar sein soll: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Im System-Schriftenordner belassen, weil die Kopien geändert wurden: {files}
+	Couldn't copy to your system's fonts folder: {error}	Kopieren in den System-Schriftenordner fehlgeschlagen: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Nicht in den System-Schriftenordner kopiert: {file} ist dort bereits vorhanden
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Nicht in den System-Schriftenordner kopiert: {file} verwendet bereits den Schriftnamen {name}
+	Couldn't download	Download fehlgeschlagen
+	Couldn't install	Installation fehlgeschlagen
+	Couldn't remove	Entfernen fehlgeschlagen
+	Couldn't update system fonts	Systemschriften konnten nicht aktualisiert werden
+	Designed by {designer}	Gestaltet von {designer}
+	Downloading	Wird heruntergeladen
+	Install All	Alle installieren
+	Install for All Apps	Für alle Apps installieren
+	More Install All options	Weitere Optionen für „Alle installieren“
+	Install for Craft Apps Only	Nur für Craft-Apps installieren
+	Install {style}	{style} installieren
+	Installed on this system	Auf diesem System installiert
+	Installing	Wird installiert
+	Keep in Craft apps only	Nur in Craft-Apps behalten
+	Kept in Craft apps only	Nur in Craft-Apps verfügbar
+	Languages · {n}	Sprachen · {n}
+	{list} and {n} more	{list} und {n} weitere
+	License	Lizenz
+	License text	Lizenztext
+	Loading…	Wird geladen…
+	Make available to all apps	Für alle Apps verfügbar machen
+	No styles	Keine Schriftschnitte
+	Not curated	Nicht geprüft
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Diese Familie stammt aus einer von Ihnen hinzugefügten Quelle ({url}). Craft prüft weder deren Schriften noch die zugehörigen Lizenzen.
+	Select a font to see its styles.	Wählen Sie eine Schrift aus, um ihre Schriftschnitte zu sehen.
+	Notice	Rechtlicher Hinweis
+	Only in Craft apps: {reason}	Nur in Craft-Apps: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	„Vorschau“ lädt diese Schrift ({size}) nur für diese Sitzung herunter, ohne sie zu installieren.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Alle entfernen
+	Remove {style}	{style} entfernen
+	Removing	Wird entfernt
+	Retry	Erneut versuchen
+	Show License Text	Lizenztext anzeigen
+	Show Notice	Rechtlichen Hinweis anzeigen
+@plural	{n} style|{n} styles	{n} Schriftschnitt|{n} Schriftschnitte
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} Schriftschnitt installiert|{n} Schriftschnitte installiert
+	Some styles haven't been copied to your system's fonts folder yet	Einige Schriftschnitte wurden noch nicht in den System-Schriftenordner kopiert
+	System fonts are removed with your system's own font tools.	Systemschriften werden mit den Schriftwerkzeugen Ihres Systems entfernt.
+	Remove it with your system's font tools	Mit den Schriftwerkzeugen Ihres Systems entfernen
+	Updating system fonts	Systemschriften werden aktualisiert
+	Upstream: {url}	Herkunft: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Kopien konnten nicht aus dem System-Schriftenordner entfernt werden: {error}
+	Preview of {family} unavailable	Vorschau von {family} nicht verfügbar
+	Unavailable	Nicht verfügbar
+	Add a source	Quelle hinzufügen
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Eine von Ihnen hinzugefügte Quelle wird nicht geprüft: Fügen Sie nur Verzeichnisse hinzu, denen Sie vertrauen. Jede Schrift wird vor der Verwendung dennoch mit ihrem Verzeichnis abgeglichen.
+	Added. It downloads once downloads are allowed.	Hinzugefügt. Die Quelle wird heruntergeladen, sobald Downloads erlaubt sind.
+	Allow downloads to update	Zum Aktualisieren Downloads erlauben
+	Changed since added	Seit dem Hinzufügen geändert
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Das Verzeichnis unter dieser Adresse ist nicht mehr das, das zuerst von dort heruntergeladen wurde. Prüfen Sie die Quelle, bevor Sie daraus installieren.
+	The source couldn't be added: {error}	Die Quelle konnte nicht hinzugefügt werden: {error}
+	The source couldn't be removed: {error}	Die Quelle konnte nicht entfernt werden: {error}
+	Downloading the sources…	Quellen werden heruntergeladen…
+@plural	{n} family|{n} families	{n} Familie|{n} Familien
+	Index address	Verzeichnisadresse
+	Font list from {date}	Schriftenliste vom {date}
+	Remove {source}	{source} entfernen
+	Font sources	Schriftquellen
+	Update sources	Quellen aktualisieren
+	All categories	Alle Kategorien
+	All sources	Alle Quellen
+	Allow Downloads	Downloads erlauben
+	Allow font downloads	Schrift-Downloads erlauben
+	Alphabet	Alphabet
+	Answer the question about downloads first.	Beantworten Sie zuerst die Frage zu Downloads.
+	Any language	Beliebige Sprache
+	Any script	Beliebiges Schriftsystem
+	Apply {family}	{family} anwenden
+	Cancel the download of {family}	Download von {family} abbrechen
+	Families	Familien
+	Clear Filters	Filter zurücksetzen
+	Clear Search	Suche leeren
+	Keep fonts in Craft apps only	Schriften nur in Craft-Apps behalten
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Aus: „Installieren“ kopiert Schriften auch in den System-Schriftenordner, für alle Apps. Bereits installierte Schriften behalten ihre eigene Einstellung.
+	From each font's source, only when you install or preview a font.	Von der Quelle der jeweiligen Schrift, nur wenn Sie eine Schrift installieren oder in der Vorschau ansehen.
+	Downloads are off	Downloads sind deaktiviert
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Nicht installierte Schriften zeigen ein Muster, sobald Sie ihre Vorschau aufrufen. Ohne Ihre Erlaubnis wird nichts heruntergeladen.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Filter schränken die Liste ein. Setzen Sie sie zurück, um alle Schriften zu durchsuchen.
+@plural	Filters: {n} on|Filters: {n} on	Filter: {n} aktiv|Filter: {n} aktiv
+	Hide installed fonts	Installierte Schriften ausblenden
+	The font indexes can't be read: {error}	Die Schriftverzeichnisse können nicht gelesen werden: {error}
+	Install {family}	{family} installieren
+	Fonts you install from Browse go here, for every Craft app.	Schriften, die Sie über „Durchsuchen“ installieren, erscheinen hier, für jede Craft-App.
+	Installed from {source}	Aus {source} installiert
+	The {source} family of this name is installed. Install offers to replace it.	Die gleichnamige Familie aus {source} ist installiert. „Installieren“ bietet an, sie zu ersetzen.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Jede Craft-App nutzt die Schriften im Schriftenspeicher. Systemschriften werden mit den Schriftwerkzeugen Ihres Systems hinzugefügt und entfernt.
+	Nothing is installed until you allow downloads.	Es wird nichts installiert, bis Sie Downloads erlauben.
+	Can't open the font list	Schriftenliste kann nicht geöffnet werden
+	The list on this computer is damaged. Your installed fonts still work.	Die Liste auf diesem Computer ist beschädigt. Ihre installierten Schriften funktionieren weiterhin.
+	A newer font list couldn't be used in full, so the list in use stays.	Eine neuere Schriftenliste konnte nicht vollständig verwendet werden, daher bleibt die aktuelle Liste in Gebrauch.
+	A newer font list needs an app update.	Für eine neuere Schriftenliste ist ein App-Update erforderlich.
+	A newer font list failed its check, so it wasn't used.	Eine neuere Schriftenliste hat die Prüfung nicht bestanden und wurde daher nicht verwendet.
+	The font list offered is older than the one in use, so it wasn't used.	Die angebotene Schriftenliste ist älter als die aktuell verwendete und wurde daher nicht übernommen.
+	Couldn't check for a newer font list. Showing the built-in list.	Es konnte nicht nach einer neueren Schriftenliste gesucht werden. Die integrierte Liste wird angezeigt.
+	Couldn't check for a newer font list. Showing the list from {date}.	Es konnte nicht nach einer neueren Schriftenliste gesucht werden. Die Liste vom {date} wird angezeigt.
+	Loading fonts…	Schriften werden geladen…
+	Looking for installed fonts…	Installierte Schriften werden gesucht…
+	More options for {family}	Weitere Optionen für {family}
+	{shown} of {total} families	{shown} von {total} Familien
+	No installed fonts match	Keine passenden installierten Schriften
+	No fonts match	Keine passenden Schriften
+	No fonts match “{text}”	Keine passenden Schriften für „{text}“
+	This family comes from a source you added. Craft doesn't review it.	Diese Familie stammt aus einer von Ihnen hinzugefügten Quelle. Craft prüft sie nicht.
+	You're offline	Sie sind offline
+	Samples load when you reconnect.	Muster werden geladen, sobald Sie wieder verbunden sind.
+	Font previews are unavailable	Schriftvorschauen sind nicht verfügbar
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Der Vorschau-Server {server} ist nicht erreichbar: {error}. Prüfen Sie die Adresse unter Einstellungen → Erweitert.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % von {size}
+	Remove…	Entfernen…
+	Try {family} again	{family} erneut versuchen
+	Same name installed	Gleicher Name installiert
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Eine außerhalb des Schriftenspeichers installierte Schrift hat diesen Namen. Entfernen Sie sie mit den Schriftwerkzeugen Ihres Systems, um die hier angebotene Schrift zu installieren.
+	Sample Text	Mustertext
+@id	fontsBrowse.script	Schriftsystem
+	Search fonts	Schriften suchen
+	Search installed fonts	Installierte Schriften suchen
+	Selected text	Ausgewählter Text
+	Sentence	Satz
+	Show Details	Details anzeigen
+	Show Installed	Installierte anzeigen
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} Schriftquelle konnte nicht geladen werden|{n} Schriftquellen konnten nicht geladen werden
+	Try Again	Erneut versuchen
+	Try another name.	Versuchen Sie einen anderen Namen.
+	Your text	Eigener Text
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} ist {size} groß und kommt von {source}. Ihre Antwort gilt für alle ArtCraft-Apps.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} ist {size} groß und kommt von {host}, dem Server der von Ihnen hinzugefügten Quelle {source}. Ihre Antwort gilt für alle ArtCraft-Apps.
+	Allow font downloads?	Schrift-Downloads erlauben?
+	Downloads stay allowed until you turn them off.	Downloads bleiben erlaubt, bis Sie sie ausschalten.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager lädt {family} ({size}) von {source} herunter und prüft jede Datei vor der Verwendung.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager lädt {family} ({size}) von {host}, dem Server der von Ihnen hinzugefügten Quelle {source}, herunter und prüft jede Datei vor der Verwendung.
+	Download from {source}?	Von {source} herunterladen?
+	The Craft apps only setting couldn't be applied: {error}	Die Einstellung „Nur in Craft-Apps“ konnte nicht angewendet werden: {error}
+	Download canceled.	Download abgebrochen.
+	{family} is installed.	{family} ist installiert.
+	Font store	Schriftenspeicher
+	Handwriting	Handschrift
+	Monospace	Dicktengleich
+	There are no font files to remove.	Es sind keine Schriftdateien zum Entfernen vorhanden.
+	Not Now	Nicht jetzt
+	Only you can make this change, with your own click or key press. An automation client can't.	Nur Sie selbst können diese Änderung vornehmen, per Mausklick oder Tastendruck. Ein Automatisierungs-Client kann das nicht.
+	{family} couldn't be removed: {error}	{family} konnte nicht entfernt werden: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft-Apps verwenden diese Schrift dann nicht mehr. Dokumente, die sie verwenden, zeigen stattdessen eine andere Schrift.
+	Remove {family}?	{family} entfernen?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} ist bereits aus {installed} installiert. Durch die Version aus {source} ersetzen?
+	Replace {family}?	{family} ersetzen?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{family} aus {installed} wird gerade installiert. Danach können Sie die Schrift durch die Version aus {source} ersetzen.
+	A font from {installed} is being removed. Try again when that finishes.	Eine Schrift aus {installed} wird gerade entfernt. Versuchen Sie es erneut, sobald der Vorgang abgeschlossen ist.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Eine außerhalb des Schriftenspeichers installierte Schrift trägt bereits den Namen von {family} oder von einem der Schriftschnitte dieser Familie, und der Schriftenspeicher kann sie nicht ersetzen. Um die Version aus {source} zu installieren, entfernen Sie zuerst jene Schrift mit den Schriftwerkzeugen Ihres Systems.
+	{family} can't be installed	{family} kann nicht installiert werden
+	Sans serif	Serifenlos
+	Serif	Serifen
+	The download setting couldn't be saved: {error}	Die Download-Einstellung konnte nicht gespeichert werden: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Die Schriften für {families} konnten im System-Schriftenordner nicht aktualisiert werden. Öffnen Sie eine Familie, um den Grund zu sehen.
+	Your system's fonts folder couldn't be updated: {error}	Der System-Schriftenordner konnte nicht aktualisiert werden: {error}
 	Fonts in Document	Schriften im Dokument
 	Fonts in Document: {count}	Schriften im Dokument: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	Schriften, deren Lizenz das Einbetten nicht erlaubt, werden nicht kopiert.
@@ -1916,7 +2086,7 @@ file-filter	Templates	Vorlagen
 	Horizontal Plane	Horizontale Ebene
 	Horizontal Scale %	Horizontale Skalierung %
 	Horizontal:	Horizontal:
-	How colours outside the press's gamut are separated.	Wie Farben außerhalb des Farbumfangs der Druckmaschine separiert werden.
+	How colors outside the press's gamut are separated.	Wie Farben außerhalb des Farbumfangs der Druckmaschine separiert werden.
 	Hue	Farbton
 	Hue/Saturation…	Farbton/Sättigung…
 	Hyphenate	Silbentrennung

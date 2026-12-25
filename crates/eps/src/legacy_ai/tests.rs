@@ -428,41 +428,42 @@ fn write_with(doc: &Document, o: LegacyAiOptions) -> LegacyAiOutput {
 /// hidden objects shown when `o` writes them visible, and its gradient fills and strokes painted
 /// in their first stop's color.
 fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
-    // A run's glyphs, laid out, with its ruby's, as one path with the run's fill (the renderer
-    // draws no type), and its colour bitmap glyphs as images (their pixels added to `images`), its
-    // COLR glyphs as their layers.
+    // A run's glyphs, laid out, with its ruby's and its underline and strikethrough bars, as one
+    // path with the run's fill (the renderer draws no type), over its colour bitmap glyphs as
+    // images (their pixels added to `images`) and its COLR glyphs as their layers.
     fn outlined(t: &vectorcraft_doc::TextObject, images: &mut std::collections::BTreeMap<String, ImageBlob>) -> Node {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let mut nodes: Vec<Arc<Node>> = t
-            .runs
-            .iter()
-            .enumerate()
-            .map(|(i, run)| {
-                let mut bp = kurbo::BezPath::new();
-                for g in layout.glyphs.iter().chain(&layout.ruby).filter(|g| g.run == i) {
-                    bp.extend(g.outline.iter());
+        let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
+        let mut nodes: Vec<Arc<Node>> = vec![];
+        for (i, run) in t.runs.iter().enumerate() {
+            for g in layout.glyphs.iter().filter(|g| g.run == i) {
+                if let Some((image, to_text)) = g.placed_image() {
+                    let key = image.blob.content_key();
+                    images.insert(key.clone(), image.blob.clone());
+                    let im = ImageObject {
+                        key,
+                        width: image.width,
+                        height: image.height,
+                        xf: t.xf * to_text,
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    };
+                    nodes.push(Arc::new(Node::new(vectorcraft_doc::NodeId(0), NodeKind::Image(Box::new(im)))));
                 }
-                let path = PathData::from_bezpath(&bp).transformed(t.xf);
-                Arc::new(Node::path(vectorcraft_doc::NodeId(0), path, Appearance::basic(run.style.fill.clone(), Paint::None, 0.0)))
-            })
-            .collect();
-        for g in &layout.glyphs {
-            let Some((image, to_text)) = g.placed_image() else { continue };
-            let key = image.blob.content_key();
-            images.insert(key.clone(), image.blob.clone());
-            let im = ImageObject {
-                key,
-                width: image.width,
-                height: image.height,
-                xf: t.xf * to_text,
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            };
-            nodes.push(Arc::new(Node::new(vectorcraft_doc::NodeId(0), NodeKind::Image(Box::new(im)))));
+                // COLR glyphs: their layers.
+                nodes.extend(g.placed_colour(t.xf).map(Arc::new));
+            }
+            let mut bp = kurbo::BezPath::new();
+            for g in layout.glyphs.iter().chain(&layout.ruby).filter(|g| g.run == i) {
+                bp.extend(g.outline.iter());
+            }
+            for (_, bar) in bars.iter().filter(|(r, _)| *r == i) {
+                bp.extend(bar.iter());
+            }
+            let path = PathData::from_bezpath(&bp).transformed(t.xf);
+            nodes.push(Arc::new(Node::path(vectorcraft_doc::NodeId(0), path, Appearance::basic(run.style.fill.clone(), Paint::None, 0.0))));
         }
-        // COLR glyphs: their layers.
-        nodes.extend(layout.glyphs.iter().filter_map(|g| g.placed_colour(t.xf)).map(Arc::new));
         Node::group(vectorcraft_doc::NodeId(0), nodes)
     }
     fn plain(doc: &Document, nodes: &mut Vec<Arc<Node>>, o: &LegacyAiOptions, images: &mut std::collections::BTreeMap<String, ImageBlob>) {
@@ -1228,6 +1229,37 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
     assert!(close, "{samples:?}, expected {expected:?}");
     assert_eq!(samples[3..], [255; 3]);
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// An opaque colorized image takes its tints from the numbers the image stores, not from the
+/// colors its profile shows them in: the ProPhoto RGB gray 109, sRGB 128, gives a tint of 146 of
+/// 255. A pixel half transparent shows that tint half over paper.
+#[test]
+fn an_opaque_colorized_image_is_tinted_by_its_stored_numbers() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let pixels = vec![109, 109, 109, 255, 109, 109, 109, 128];
+    let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgba, pixels).unwrap().with_icc(Some(icc));
+    let encode = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &encode).unwrap();
+    let mut doc = Document::new(200.0, 100.0);
+    let color = Color::rgb(1.0, 0.0, 0.0);
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0; 2], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    doc.images.insert(im.key.clone(), ImageBlob::new("image/png", png));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let samples: Vec<u8> =
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+    let tint = color.tinted(146.0 / 255.0).to_rgb().map(|v| (v * 255.0).round());
+    let over = tint.map(|v| (v * 128.0 + 255.0 * 127.0) / 255.0);
+    let expected: Vec<u8> = tint.into_iter().chain(over).map(|v| v.round() as u8).collect();
+    assert_eq!(samples.len(), 6);
+    assert!(samples.iter().zip(&expected).all(|(s, e)| s.abs_diff(*e) <= 1), "{samples:?}, expected {expected:?}");
 }
 
 /// An opaque colorized image in a spot color is written in RGB, so the export warns that the
@@ -3605,6 +3637,33 @@ fn type_with_ruby_is_outlines_with_the_reading() {
     assert_eq!(moves(&with_ruby), moves(&plain) + reading, "the reading's contours are written");
 }
 
+/// Type written as outlines, with [`LegacyAiOptions::outline_text`] or because its characters are
+/// rotated, keeps the underline and strikethrough of its runs in each run's paint, and doesn't warn
+/// that they are left out.
+#[test]
+fn type_as_outlines_keeps_its_underline_and_strikethrough() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let blue = || Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    for (outline_text, rotation) in [(true, 0.0), (false, 20.0)] {
+        // Wide spaces: the middle of a bar is clear of the letters.
+        let mut t = TextObject::point(craft_geom::Point::new(10.0, 60.0), "I     I", CharStyle { underline: true, rotation, ..style(30.0, red()) });
+        t.runs.push(TextRun::new("I     I", CharStyle { strikethrough: true, rotation, ..style(30.0, blue()) }));
+        let middles = crate::tests::bar_middles(&t);
+        assert_eq!(middles.len(), 2, "an underline and a strikethrough");
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let out = write_with(&doc, LegacyAiOptions { outline_text, ..LegacyAiOptions::default() });
+        assert!(!String::from_utf8_lossy(&out.bytes).contains(" To\n"), "not a text object");
+        assert!(!out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+        let img = vectorcraft_testkit::raster::render_region(&crate::import(&out.bytes).unwrap().document, Rect::new(0.0, 0.0, 200.0, 100.0), 4.0);
+        for (p, paint) in middles.iter().zip([[255, 0, 0, 255], [0, 0, 255, 255]]) {
+            vectorcraft_testkit::raster::assert_pixel(&img, (p.x * 4.0) as u32, (p.y * 4.0) as u32, paint, 24);
+        }
+    }
+}
+
 /// A layer `Art` holding a group of a shown square and a hidden one; a hidden layer `Off` holding
 /// a hidden square.
 fn with_hidden() -> Document {
@@ -3735,6 +3794,62 @@ fn colr_glyphs_of_outlined_type_are_vector_art() {
     let text = String::from_utf8(write(&doc).bytes).unwrap();
     assert!(rasters(&text).is_empty(), "no images: {text}");
     assert!(text.contains("1 0 0 Xa"), "the red layer: {text}");
+}
+
+/// A gradient without a set position on type written as outlines runs across the type's bounds, as
+/// on the canvas, not across an underline that reaches past them under trailing spaces.
+#[test]
+fn an_underline_does_not_stretch_the_gradient_of_outlined_type() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let across = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let t = TextObject::point(craft_geom::Point::new(20.0, 70.0), "I        ", CharStyle { underline: true, ..style(60.0, across) });
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    // The middle of the letter, clear of the underline.
+    let stem = t.xf * kurbo::Shape::bounding_box(&layout.glyphs[0].outline).center();
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write_with(&doc, LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() });
+    let read = crate::import(&out.bytes).unwrap().document;
+    let at = |d: &Document| {
+        vectorcraft_testkit::raster::render_region(d, Rect::new(0.0, 0.0, 200.0, 100.0), 4.0).pixel((stem.x * 4.0) as u32, (stem.y * 4.0) as u32)
+    };
+    let (canvas, file) = (at(&doc), at(&read));
+    assert!(canvas[0] > 60 && canvas[2] > 60, "both colors mix in the middle of the letter: {canvas:?}");
+    assert!(vectorcraft_testkit::raster::channel_diff(canvas, file) < 24, "canvas {canvas:?}, file {file:?}");
+}
+
+/// The strikethrough of type written as outlines is drawn over its color bitmap glyphs, as the
+/// canvas draws it.
+#[test]
+fn a_strikethrough_is_written_over_color_glyphs() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(false).unwrap());
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let st = CharStyle { font_family: colour_bitmap_family(false).into(), strikethrough: true, ..style(60.0, blue) };
+    let t = TextObject::point(craft_geom::Point::new(20.0, 70.0), &COLOUR_CHAR.to_string(), st);
+    let middles = crate::tests::bar_middles(&t);
+    assert_eq!(middles.len(), 1, "a strikethrough");
+    let mut doc = Document::new(200.0, 100.0);
+    let l = doc.layers[0].id;
+    let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.insert(Some(l), 0, n).unwrap();
+    let out = write_with(&doc, LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() });
+    let area = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let read = crate::import(&out.bytes).unwrap().document;
+    let (x, y) = ((middles[0].x * 4.0) as u32, (middles[0].y * 4.0) as u32);
+    for (name, d) in [("canvas", &doc), ("file", &read)] {
+        let img = vectorcraft_testkit::raster::render_region(d, area, 4.0);
+        assert!(img.count(|p| p == [255, 0, 0, 255]) > 1000, "{name}: the red bitmap shows");
+        assert!(
+            vectorcraft_testkit::raster::channel_diff(img.pixel(x, y), [0, 0, 255, 255]) < 24,
+            "{name}: the bar is over it: {:?}",
+            img.pixel(x, y)
+        );
+    }
 }
 
 /// An instance stained blue by its fill writes its symbol's red art in blue, as the canvas draws it.
@@ -4003,6 +4118,31 @@ fn review6_baked_frame_preserves_lock() {
         doc.node_mut(id).unwrap().locked = locked;
         let back = crate::import(&write(&doc).bytes).unwrap().document;
         assert_eq!(texts(&back)[1].0.locked, locked);
+    }
+}
+
+/// A pattern fill or stroke that needs more tiles than a fill places is written as the shape filled
+/// with its art's color, with a warning, instead of as an empty clipping group.
+#[test]
+fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
+    let tiled = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(1e-3) };
+    for (fill, stroke) in [(tiled.clone(), Paint::None), (Paint::None, tiled)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]));
+        let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill, stroke);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        // Not [`write`]: the canvas draws the pattern, not the color that stands in for it.
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{:?}", out.warnings);
+        let back = crate::import(&out.bytes).unwrap().document;
+        let mut fills = vec![];
+        back.walk(|n| {
+            if matches!(n.kind, NodeKind::Path { clipping: false, .. } | NodeKind::Compound { .. }) {
+                fills.extend(n.appearance.fill().and_then(|f| f.paint.color()));
+            }
+        });
+        assert!(!fills.is_empty() && fills.iter().all(|c| *c == Color::rgb(1.0, 0.0, 0.0)), "{fills:?}");
     }
 }
 

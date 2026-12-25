@@ -49,13 +49,13 @@ pub(super) fn target(s: &Session, params: &Value, command: &str) -> Result<NodeI
     }
 }
 
-fn source_list(id: NodeId, spec: &RepeatSpec) -> Value {
+fn source_list(doc: &Document, id: NodeId, spec: &RepeatSpec) -> Value {
     let sources: Vec<_> = spec
         .repeated()
         .iter()
         .map(|source| {
             let symbol = match &source.kind {
-                NodeKind::SymbolInstance { symbol, .. } => Some(symbol),
+                NodeKind::SymbolInstance { symbol, .. } => Some(doc.base_symbol(symbol)),
                 _ => None,
             };
             json!({ "id": source.id.0, "name": source.name, "symbol": symbol })
@@ -73,8 +73,8 @@ pub(super) fn read(doc: &Document, id: NodeId, command: &str) -> Result<RepeatSp
 
 fn list(s: &mut Session, params: &Value) -> Result<Value> {
     let id = target(s, params, LIST)?;
-    let spec = read(&s.doc()?.doc, id, LIST)?;
-    Ok(source_list(id, &spec))
+    let doc = &s.doc()?.doc;
+    Ok(source_list(doc, id, &read(doc, id, LIST)?))
 }
 
 fn edit(s: &mut Session, params: &Value) -> Result<Value> {
@@ -98,9 +98,9 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
             let index = source_index(doc, &original, params)?;
             let old = &original.source[index];
             if let NodeKind::SymbolInstance { symbol, .. } = &old.kind
-                && Some(symbol.as_str()) == str_param(params, "symbol")
+                && Some(doc.base_symbol(symbol)) == str_param(params, "symbol")
             {
-                return Ok(source_list(id, &original));
+                return Ok(source_list(doc, id, &original));
             }
             let symbols = doc.symbol_boxes();
             let at = old.geometric_bounds_with(&symbols).map_or(Point::ZERO, |bounds| bounds.center());
@@ -132,7 +132,7 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
         _ => return Err(bad(EDIT, "action must be add, replace, remove, or move")),
     };
     if proposal == original {
-        return Ok(source_list(id, &original));
+        return Ok(source_list(doc, id, &original));
     }
     if let Some(index) = added {
         Arc::make_mut(&mut proposal.source[index]).id = NodeId(doc.peek_next_id());
@@ -157,7 +157,7 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
         if added.is_some() {
             doc.alloc_id();
         }
-        let answer = source_list(id, &proposal);
+        let answer = source_list(doc, id, &proposal);
         let node = doc.node_mut(id).ok_or_else(|| bad(EDIT, "the Repeater no longer exists"))?;
         node.kind = NodeKind::Repeat(proposal);
         Ok(answer)

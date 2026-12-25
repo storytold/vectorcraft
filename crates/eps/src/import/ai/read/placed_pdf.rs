@@ -13,7 +13,7 @@ use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_doc::swatches::{map_node_paints, visit_node_paints, walk_with_masks};
 
 use super::types::MAX_PATTERNS;
-use super::{Arc, Document, Global, Node, NodeId, NodeKind, Paint, PatternDef, ShownNames, Swatch};
+use super::{Arc, Document, Global, Node, NodeId, NodeKind, Paint, PatternDef, ShownNames, Swatch, obj};
 
 /// The name of a placed PDF's pattern, numbered when the file has it. The page's own patterns are
 /// `Pattern 1`, `Pattern 2` and so on.
@@ -134,7 +134,9 @@ impl PlacedParts {
                     continue;
                 }
                 self.links.insert(link.clone());
-                self.inks.push(PlacedInk { link: link.clone(), name: swatch.name.clone(), color: *color });
+                // Shortened as the names of the file's own colors are.
+                let name = obj::short_swatch_name(&swatch.name).unwrap_or_else(|| swatch.name.clone());
+                self.inks.push(PlacedInk { link: link.clone(), name, color: *color });
             }
             brought.links.insert(swatch.name.clone(), link);
         }
@@ -369,6 +371,18 @@ mod tests {
         assert!(!known.patterns_left_out, "a tile kept before");
         assert_eq!((known.objects(), renamed(&known, "Known").len()), (0, 1));
         assert_eq!(parts.patterns.len(), MAX_PATTERNS);
+    }
+
+    /// An ink's long name is shortened as those of the file's colors are, so that the two match.
+    #[test]
+    fn a_long_ink_name_is_shortened() {
+        let long = "x".repeat(obj::MAX_SWATCH_NAME + 1);
+        let mut doc = Document::new(10.0, 10.0);
+        doc.swatches = vec![Swatch { name: long.clone(), paint: Paint::solid(Color::BLACK), global: true, spot: true }];
+        let mut parts = PlacedParts::default();
+        parts.read(&doc, &mut ShownNames::default());
+        let names: Vec<Option<String>> = parts.inks.iter().map(|ink| Some(ink.name.clone())).collect();
+        assert_eq!(names, [obj::short_swatch_name(&long)]);
     }
 
     /// Spot inks past the most are read unlinked, those of the same name and color as one kept stay

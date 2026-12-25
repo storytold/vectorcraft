@@ -20,7 +20,8 @@
 //!    paper's, and the ink's centroid is the line's middle there and its sum the line's width (an
 //!    anti-aliased or blurred line says both to a fraction of a pixel). The stroke width is the
 //!    median of those widths, and each end is put where the ink ends, less the half width a round
-//!    cap adds.
+//!    cap adds. With Variable Width, a run whose width changes along it keeps its widths instead
+//!    ([`profile`]).
 //! 6. **Curves**: each polyline is fitted as outlines are ([`fit::fit_piece`]): a straight line
 //!    is two anchors, corners stay corners, the rest is as few curves as Paths allows.
 
@@ -29,6 +30,7 @@ mod graph;
 #[cfg(test)]
 mod mask_tests;
 mod outline;
+mod profile;
 mod source;
 mod thin;
 
@@ -411,8 +413,11 @@ fn branch_component_count(graph: &graph::Graph) -> Option<usize> {
 /// One line of a colour layer: its centre lines and the width to stroke them with.
 pub(crate) struct Line {
     pub path: PathData,
-    /// Stroke width in pixels.
+    /// Stroke width in pixels (the widest, with `widths`).
     pub width: f64,
+    /// Variable Width: how the width changes along `path`, one subpath, as (position 0..1, factor
+    /// of `width`). Empty for a line of one width.
+    pub widths: Vec<(f64, f64)>,
     pub pixels: usize,
     /// Its ends are cut square (the ink is as long beside the line's middle as along it), not round.
     pub square: bool,
@@ -421,14 +426,15 @@ pub(crate) struct Line {
 /// The lines of colour `label` in `labels` (`w` × `h`, row-major) no wider than `max_width`
 /// pixels, and which pixels they cover (to leave out of the filled areas).
 /// `ink` is the colour of the layer's ink in `img` (its palette colour; in Black and White the
-/// image's own black), which the lines' middles and widths are read against.
+/// image's own black), which the lines' middles and widths are read against. With `vary`, a line
+/// whose width changes along it keeps its widths ([`Line::widths`]), and each of its runs is a line.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lines(
     labels: &[u16],
     label: u16,
     w: usize,
     h: usize,
-    max_width: f64,
+    (max_width, vary): (f64, bool),
     img: &Raster,
     ink: [f64; 3],
     style: &Style,
@@ -480,17 +486,17 @@ pub(crate) fn lines(
         let widest = 2.0 * f64::from(dt.iter().copied().fold(0.0f32, f32::max)).sqrt() - 1.0;
         let found = if widest > max_width {
             // A wider shape keeps its wide part as an area; its thin features are lines.
-            arm_lines(&g, &dt, w, max_width, img, ink, style, &mut cells_left)
+            arm_lines(&g, &dt, w, (max_width, vary), img, ink, style, &mut cells_left)
         } else {
-            trace_line(g, &dt, comp.len(), max_width, img, ink, style, None).map(|line| (comp, line)).into_iter().collect()
+            trace_line(g, &dt, comp.len(), (max_width, vary), img, ink, style, None).map(|lines| (comp, lines)).into_iter().collect()
         };
-        for (pixels, line) in found {
+        for (pixels, lines) in found {
             for &i in &pixels {
                 if let Some(v) = thin.get_mut(i) {
                     *v = true;
                 }
             }
-            out.push(line);
+            out.extend(lines);
         }
     }
     (thin, out)
@@ -504,12 +510,12 @@ fn arm_lines(
     g: &Grid,
     dt: &[f32],
     w: usize,
-    max_width: f64,
+    (max_width, vary): (f64, bool),
     img: &Raster,
     ink: [f64; 3],
     style: &Style,
     cells_left: &mut usize,
-) -> Vec<(Vec<usize>, Line)> {
+) -> Vec<(Vec<usize>, Vec<Line>)> {
     let mut out = vec![];
     for arm in arms(g, dt, w, max_width).unwrap_or_default() {
         let pixels: Vec<usize> = arm.iter().map(|&(i, _)| i).collect();
@@ -532,8 +538,8 @@ fn arm_lines(
         if 2.0 * f64::from(adt.iter().copied().fold(0.0f32, f32::max)).sqrt() - 1.0 > max_width {
             continue;
         }
-        if let Some(line) = trace_line(ag, &adt, pixels.len(), max_width, img, ink, style, Some(&cut)) {
-            out.push((pixels, line));
+        if let Some(lines) = trace_line(ag, &adt, pixels.len(), (max_width, vary), img, ink, style, Some(&cut)) {
+            out.push((pixels, lines));
         }
     }
     out
@@ -693,18 +699,19 @@ impl Grid {
 
 /// The center lines of one line component (pixel indices of the `w`-wide image). `cut`, for a thin
 /// feature of a wider shape, marks (in `g`) its pixels that touch the shape's area: an end there is
-/// not an end of the ink, and goes to the cut, its cap reaching into the area.
+/// not an end of the ink, and goes to the cut, its cap reaching into the area. The center lines are
+/// one [`Line`], or with `vary`, when the width of any run changes along it, one for each run.
 #[allow(clippy::too_many_arguments)]
 fn trace_line(
     mut g: Grid,
     dist: &[f32],
     pixels: usize,
-    max_width: f64,
+    (max_width, vary): (f64, bool),
     img: &Raster,
     ink: [f64; 3],
     style: &Style,
     cut: Option<&[bool]>,
-) -> Option<Line> {
+) -> Option<Vec<Line>> {
     thin::thin(&mut g);
     let mut graph = graph::build(&g, dist)?;
     graph.simplify(max_width)?;
@@ -722,55 +729,52 @@ fn trace_line(
     };
     let coarse = width(&runs);
     let ink = Ink { img, color: ink, reach: (max_width / 2.0).ceil().clamp(1.0, 64.0) as i64 + 2 };
-    let (mut widths, mut soft, mut read) = (vec![], 0usize, 0usize);
-    for r in &mut runs {
-        let n = r.pts.len();
-        let old = r.pts.clone();
-        for i in 0..n {
-            // A junction stays where its pixels put it.
-            let end = if i == 0 {
-                r.ends[0]
-            } else if i + 1 == n {
-                r.ends[1]
-            } else {
-                None
-            };
-            if end.is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1)) {
-                continue;
-            }
-            let (a, b) = if r.closed {
-                (*old.get((i + n - 2 % n) % n)?, *old.get((i + 2) % n)?)
-            } else {
-                (*old.get(i.saturating_sub(2))?, *old.get((i + 2).min(n - 1))?)
-            };
-            let d = b - a;
-            if d.hypot() < 1e-9 {
-                continue;
-            }
-            let upright = d.x.abs() >= d.y.abs();
-            let Some(across) = ink.across(*old.get(i)?, upright) else {
-                continue;
-            };
-            *r.pts.get_mut(i)? = *old.get(i)? + if upright { kurbo::Vec2::new(0.0, across.middle) } else { kurbo::Vec2::new(across.middle, 0.0) };
-            widths.push(across.width * if upright { d.x.abs() } else { d.y.abs() } / d.hypot());
-            read += 1;
-            soft += usize::from(across.soft);
-        }
-    }
+    let shape = vary.then_some(Shape { g: &g, dist, most: max_width.max(1.0) });
+    let Reading { mut widths, measured, steps, hard } = read_ink(&mut runs, &meet, &ink, shape.as_ref())?;
     // The stroke is as wide as the ink at the line's middle point (where no ink could be read, as
     // wide as its pixels make it).
     widths.sort_by(f64::total_cmp);
     let width = widths.get(widths.len() / 2).copied().unwrap_or(coarse).clamp(0.25, max_width.max(1.0));
+    let profiles: Vec<Option<profile::Profile>> = runs
+        .iter()
+        .zip(measured.iter().zip(steps))
+        .map(|(r, (measured, steps))| {
+            let ends = [(0, r.pts.first(), r.d.first()), (1, r.pts.last(), r.d.last())].map(|(k, tip, d)| {
+                let meets = r.ends[k].is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1));
+                let cut = tip.zip(cut).is_some_and(|(&tip, cut)| g.near_cut(cut, tip, width / 2.0 + 1.5));
+                if meets || cut { profile::End::Joined(d.copied().unwrap_or(0.0)) } else { profile::End::Free }
+            });
+            vary.then(|| profile::Profile::read(&r.pts, (measured, &r.d), r.closed, ends, steps)).flatten()
+        })
+        .collect();
+    let varies = profiles.iter().any(Option::is_some);
+    // Each run's one width: the line's, or when a run varies, where the runs become lines of their
+    // own, the run's.
+    let even: Vec<f64> = measured
+        .iter()
+        .map(|measured| {
+            let mut own: Vec<f64> = measured.iter().copied().flatten().filter(|_| varies).collect();
+            own.sort_by(f64::total_cmp);
+            own.get(own.len() / 2).map_or(width, |w| w.max(0.25))
+        })
+        .collect();
+    // Where to read each profile for each point: a moved end is past, or short of, its old place.
+    let mut along: Vec<Vec<f64>> =
+        runs.iter().zip(&profiles).map(|(r, p)| p.as_ref().map_or_else(Vec::new, |_| profile::distances(&r.pts))).collect();
     // Each end goes where the ink ends, less the half width its cap adds. The cap is square when
     // the ends wide enough to tell are, taken together: the ink reaches as far a third of the width to either side
     // of the line's middle as along it, where a round end stops short by a seventh of the width.
     let (mut short_by, mut told) = (0.0, 0);
-    for r in runs.iter_mut().filter(|r| !r.closed && r.pts.len() >= 2) {
+    let own = profiles.iter().zip(&even).zip(&mut along);
+    for (r, ((profile, &width), along_run)) in runs.iter_mut().zip(own).filter(|(r, _)| !r.closed && r.pts.len() >= 2) {
         for k in 0..2 {
             if r.ends.get(k).copied().flatten().is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1)) {
                 continue;
             }
             let n = r.pts.len();
+            let place = if k == 0 { 0 } else { n - 1 };
+            // The width at this end.
+            let width = profile.as_ref().zip(along_run.get(place)).map_or(width, |(p, &s)| p.at(s));
             let at = |i: usize| {
                 if k == 0 { i.min(n - 1) } else { n - 1 - i.min(n - 1) }
             };
@@ -813,26 +817,189 @@ fn trace_line(
             let more = reach - width / 2.0;
             if more.abs() > 0.05 && more > 1.0 - (tip - inner).hypot() {
                 *r.pts.get_mut(at(0))? = tip + along * more;
+                if let Some(s) = along_run.get_mut(place) {
+                    *s += if k == 0 { -more } else { more };
+                }
             }
         }
     }
     let mut style = *style;
-    if read > 0 && soft * 4 < read {
+    if hard {
         // Hard pixels: the middle is only known to about half a pixel (as for outlines).
         style.tol *= 2.5;
         style.line_tol *= 2.5;
         style.sigma = 1.5;
     }
-    let subs: Vec<_> = runs
-        .iter()
-        .filter_map(|r| {
-            if r.closed { fit::subpath(&fit::fit_closed(&r.pts, &style)?, true) } else { fit::subpath(&fit::fit_piece(&r.pts, &style, false), false) }
-        })
-        .collect();
+    let square = told > 0 && short_by / f64::from(told) < 0.07;
+    let fitted = |r: &graph::Branch| {
+        if r.closed { fit::subpath(&fit::fit_closed(&r.pts, &style)?, true) } else { fit::subpath(&fit::fit_piece(&r.pts, &style, false), false) }
+    };
+    if varies {
+        let lines: Vec<Line> = runs
+            .iter()
+            .zip(&profiles)
+            .zip(along.iter().zip(&even))
+            .filter_map(|((r, profile), (along, &width))| {
+                let sub = fitted(r)?;
+                let (width, widths) = profile.as_ref().and_then(|p| p.follow(&r.pts, along, &sub)).unwrap_or((width, vec![]));
+                Some(Line { path: PathData::single(sub), width, widths, pixels, square })
+            })
+            .collect();
+        return (!lines.is_empty()).then_some(lines);
+    }
+    let subs: Vec<_> = runs.iter().filter_map(fitted).collect();
     if subs.is_empty() {
         return None;
     }
-    Some(Line { path: PathData::new(subs), width, pixels, square: told > 0 && short_by / f64::from(told) < 0.07 })
+    Some(vec![Line { path: PathData::new(subs), width, widths: vec![], pixels, square }])
+}
+
+/// The fewest measurements that tell whether a run's own edges are anti-aliased.
+const LEAST_TOLD: usize = 20;
+
+/// The widths read along the runs of a line.
+struct Reading {
+    /// Every width read.
+    widths: Vec<f64>,
+    /// Variable Width: the width at each point of each run, where it was read.
+    measured: Vec<Vec<Option<f64>>>,
+    /// Whether each run's widths in `measured` go in steps of whole pixels: the shape's edges have
+    /// no anti-aliasing along that run.
+    steps: Vec<bool>,
+    /// The ink's edges have no anti-aliasing.
+    hard: bool,
+}
+
+/// Moves the points of `runs` to the middle of the ink and reads its width there. `meet` is how
+/// many runs meet at each node. With `shape`, also reads the width of that shape at each point.
+fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option<&Shape>) -> Option<Reading> {
+    let (mut widths, mut measured, mut edges, mut soft) = (vec![], vec![], vec![], 0usize);
+    for r in runs {
+        let (mut told, mut own_soft) = (0usize, 0usize);
+        let n = r.pts.len();
+        let old = r.pts.clone();
+        let mut here = vec![None; shape.map_or(0, |_| n)];
+        for i in 0..n {
+            // A junction stays where its pixels put it.
+            let end = if i == 0 {
+                r.ends[0]
+            } else if i + 1 == n {
+                r.ends[1]
+            } else {
+                None
+            };
+            if end.is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1)) {
+                continue;
+            }
+            let (a, b) = if r.closed {
+                (*old.get((i + n - 2 % n) % n)?, *old.get((i + 2) % n)?)
+            } else {
+                (*old.get(i.saturating_sub(2))?, *old.get((i + 2).min(n - 1))?)
+            };
+            let d = b - a;
+            if d.hypot() < 1e-9 {
+                continue;
+            }
+            let upright = d.x.abs() >= d.y.abs();
+            let Some(across) = ink.across(*old.get(i)?, upright) else {
+                continue;
+            };
+            *r.pts.get_mut(i)? = *old.get(i)? + if upright { kurbo::Vec2::new(0.0, across.middle) } else { kurbo::Vec2::new(across.middle, 0.0) };
+            let slant = if upright { d.x.abs() } else { d.y.abs() } / d.hypot();
+            widths.push(across.width * slant);
+            soft += usize::from(across.soft);
+            if let (Some(shape), Some(m), Some(&disc)) = (shape, here.get_mut(i), r.d.get(i)) {
+                let read = shape.width(ink, *old.get(i)?, upright, slant, disc);
+                *m = read.map(|(width, _)| width);
+                told += usize::from(read.is_some());
+                own_soft += usize::from(read.is_some_and(|(_, soft)| soft));
+            }
+        }
+        measured.push(here);
+        edges.push((own_soft, told));
+    }
+    let hard = !widths.is_empty() && soft * 4 < widths.len();
+    // A run of few measurements goes by those of all the runs.
+    let all = edges.iter().fold((0, 0), |all, run| (all.0 + run.0, all.1 + run.1));
+    let steps = edges.into_iter().map(|run| if run.1 < LEAST_TOLD { all } else { run }).map(|(soft, told)| soft * 4 < told).collect();
+    Some(Reading { widths, measured, steps, hard })
+}
+
+/// The pixels of a line, for its width at one point ([`Ink::across`] reads on through a colour
+/// beside the line that is between its own and the paper's, and at a bend through the line's other
+/// arm: the middle one of a line's widths passes over both, a width of its own at each point does not).
+struct Shape<'a> {
+    g: &'a Grid,
+    /// The squared distance of each of the line's pixels to the nearest other one; 0 off the line.
+    dist: &'a [f32],
+    /// The widest a line can be.
+    most: f64,
+}
+
+impl Shape<'_> {
+    /// The width of the line at its pixel under `p`, read along its column (`upright`) or row,
+    /// which crosses the line with this cosine (`slant`), and whether the line's edges are soft
+    /// there. `None` where it crosses more than the line here, whose largest disc of ink has the
+    /// radius `disc`, and where a side has no one colour, or one too like the line's.
+    fn width(&self, ink: &Ink, p: Point, upright: bool, slant: f64, disc: f64) -> Option<(f64, bool)> {
+        let (x, y) = (p.x.floor() as i64, p.y.floor() as i64);
+        let on = |k: i64| {
+            let (x, y) = if upright { (x, y + k) } else { (x + k, y) };
+            let (x, y) = (usize::try_from(x - self.g.x0).ok(), usize::try_from(y - self.g.y0).ok());
+            x.zip(y).filter(|&(x, y)| x < self.g.w && y < self.g.h).and_then(|(x, y)| self.dist.get(y * self.g.w + x)).is_some_and(|&d| d > 0.0)
+        };
+        if !on(0) {
+            return None;
+        }
+        // (Slack for the pixels' steps, and for a line that tapers: its disc touches its edges past
+        // the point, where they are closer together.)
+        let most = ((2.0 * disc + (0.2 * disc).max(0.7)) / slant.max(0.5)).floor().clamp(1.0, 1e6) as i64;
+        let to = |side: i64| (1..=most).take_while(|&k| on(side * k)).last().unwrap_or(0);
+        let (before, after) = (to(-1), to(1));
+        if before + after + 1 > most {
+            return None;
+        }
+        let far = |k: i64| if upright { ink.far(x, y + k) } else { ink.far(x + k, y) };
+        // The pixels nearer to a side are measured against the colour just past the line's edge there.
+        let (mut sum, mut soft, count) = (0.0, false, before + after + 1);
+        // The line's own ink here, which may be paler than elsewhere. (One or two pixels may all be
+        // part paper.)
+        let core = if count > 2 { (-before..=after).filter_map(far).fold(f64::MAX, f64::min) } else { 0.0 };
+        for (side, edge) in [(-1, before), (1, after)] {
+            let (paper, past) = beside(|k| far(side * (edge + k)), disc.clamp(1.0, 64.0).ceil() as i64 + 4)?;
+            if paper.is_some_and(|paper| paper - core < 24.0) {
+                return None;
+            }
+            // (Past the image's edge there is nothing: the line's own pixels are all ink.)
+            let tone = |k: i64| paper.zip(far(side * k)).map_or(1.0, |(paper, d)| (1.0 - (d - core) / (paper - core)).clamp(0.0, 1.0));
+            for k in edge + 1 - count / 2..=edge + past {
+                let t = tone(k);
+                sum += t;
+                soft |= t > 0.1 && t < 0.9;
+            }
+            if count % 2 == 1 {
+                sum += tone(edge - count / 2) / 2.0;
+            }
+        }
+        Some(((sum * slant).min(self.most), soft))
+    }
+}
+
+/// The colour beside a line, as its distance from the line's, and how many pixels past the edge it
+/// starts. `far` gives the distance of the pixel 1, 2, … past the edge, `None` off the image. An
+/// edge gets paler for a few pixels at most and then meets one colour: `None` where it goes on for
+/// `most` (shading), or turns back to ink before it is as pale as the paper (another line close by).
+fn beside(far: impl Fn(i64) -> Option<f64>, most: i64) -> Option<(Option<f64>, i64)> {
+    let (mut paper, mut past) = (None, 0);
+    while let Some(d) = far(past + 1).filter(|&d| paper.is_none_or(|paper| d > 1.04 * paper)) {
+        if past == most {
+            return None;
+        }
+        paper = Some(d);
+        past += 1;
+    }
+    let level = |k: i64| far(past + k).zip(paper).is_none_or(|(d, paper)| (d - paper).abs() <= 0.1 * paper);
+    (level(1) && level(2)).then_some((paper, past))
 }
 
 /// What the image says of a line's ink.
