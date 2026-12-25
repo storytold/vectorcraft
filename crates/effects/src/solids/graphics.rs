@@ -32,7 +32,7 @@ use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolBoxes, VariantBases};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
 
 use map_art::{MeshMap, SurfaceMap};
@@ -1752,8 +1752,8 @@ pub fn rename_appearance_graphic_symbol(appearance: &mut Appearance, from: &str,
 
 /// Does renaming symbol `from` to `to` change `n` itself, not the objects in it: does it name `from`
 /// as an instance, in an inline graphic of its type or in a graphic of its 3D effects or its type
-/// path's, or do the areas of its Repeater template take their art by that name?
-fn names_symbol(n: &Node, from: &str, to: &str) -> bool {
+/// path's, or do the areas of its Repeater template take their art by that name (with `bases`)?
+fn names_symbol(n: &Node, from: &str, to: &str, bases: Option<&VariantBases>) -> bool {
     let graphics = |appearance: &Appearance| appearance_graphic_symbols(appearance).iter().any(|s| s == from);
     graphics(&n.appearance)
         || match &n.kind {
@@ -1762,14 +1762,14 @@ fn names_symbol(n: &Node, from: &str, to: &str) -> bool {
                 t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|inline| inline.symbol == from)
                     || t.type_path_paint.as_deref().is_some_and(graphics)
             }
-            NodeKind::Repeat(spec) => spec.symbol_rename_moves_template_art(from, to),
+            NodeKind::Repeat(spec) => bases.is_some_and(|bases| spec.symbol_rename_moves_template_art(from, to, bases)),
             _ => false,
         }
 }
 
 /// Makes `n` itself name symbol `to` wherever it names `from` ([`names_symbol`]). The areas
 /// of a Repeater template keep their art ([`vectorcraft_doc::RepeatSpec::keep_template_art`]).
-fn rename_symbol(n: &mut Node, from: &str, to: &str) {
+fn rename_symbol(n: &mut Node, from: &str, to: &str, bases: Option<&VariantBases>) {
     // Checked first, so an appearance that names another symbol is not copied.
     if graphic_symbols(n).iter().any(|s| s == from) {
         rename_appearance_graphic_symbol(&mut n.appearance, from, to);
@@ -1784,21 +1784,27 @@ fn rename_symbol(n: &mut Node, from: &str, to: &str) {
                 rename_appearance_graphic_symbol(appearance, from, to);
             }
         }
-        NodeKind::Repeat(spec) if spec.symbol_rename_moves_template_art(from, to) => spec.keep_template_art(from, to),
+        NodeKind::Repeat(spec) => {
+            if let Some(bases) = bases.filter(|bases| spec.symbol_rename_moves_template_art(from, to, bases)) {
+                spec.keep_template_art(from, to, bases);
+            }
+        }
         _ => {}
     }
 }
 
 /// `n` with symbol `to` named wherever it or an object in it, at any depth and in opacity masks,
 /// names symbol `from` ([`names_symbol`]). `None` when nothing in it does. Only the objects on the
-/// way to a changed name are copied.
-pub fn with_symbol_renamed(n: &Node, from: &str, to: &str) -> Option<Node> {
-    let mut out = names_symbol(n, from, to).then(|| {
+/// way to a changed name are copied. `bases` gives the base symbols of the document's variants, whose
+/// instances fill the areas of a Repeater template by the base's name; with `None`, for a variant
+/// whose base keeps its name, the templates stay as they are.
+pub fn with_symbol_renamed(n: &Node, from: &str, to: &str, bases: Option<&VariantBases>) -> Option<Node> {
+    let mut out = names_symbol(n, from, to, bases).then(|| {
         let mut renamed = n.clone();
-        rename_symbol(&mut renamed, from, to);
+        rename_symbol(&mut renamed, from, to, bases);
         renamed
     });
-    if let Some(art) = n.extras().mask.as_deref().and_then(|mask| with_symbol_renamed(&mask.art, from, to))
+    if let Some(art) = n.extras().mask.as_deref().and_then(|mask| with_symbol_renamed(&mask.art, from, to, bases))
         && let Some(mask) = out.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|x| x.mask.as_deref_mut())
     {
         mask.art = Arc::new(art);
@@ -1806,7 +1812,7 @@ pub fn with_symbol_renamed(n: &Node, from: &str, to: &str) -> Option<Node> {
     for i in 0..n.children().map_or(0, Vec::len) {
         // From the copy when there is one: a Repeater can have named the instances in it.
         let child = out.as_ref().unwrap_or(n).children().and_then(|children| children.get(i));
-        if let Some(child) = child.and_then(|child| with_symbol_renamed(child, from, to))
+        if let Some(child) = child.and_then(|child| with_symbol_renamed(child, from, to, bases))
             && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i))
         {
             *slot = Arc::new(child);

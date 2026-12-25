@@ -87,7 +87,8 @@ pub use clip::{
     warp_pieces_translucent_under, without_clipped_raster,
 };
 pub use distort::{
-    forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps, transform_move, valid_placement_map,
+    TransformGrowth, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps, transform_growth,
+    transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
@@ -135,8 +136,8 @@ pub use solids::{
     extrude_options, graphic_bounds, graphic_frame, graphic_symbols, has_solid, inflate_options, is_classic_three_d, is_three_d, mapped_graphics,
     mesh_graphics_art, mesh_graphics_read, missing_symbol, render_settings, rendered, renders_image, renders_wireframe, solid_art,
     solid_art_draft_in, solid_art_drawn_in, solid_art_in, takes_graphics, three_d_meshes, three_d_meshes_in, three_d_meshes_of, three_d_meshes_of_in,
-    three_d_params_as, three_d_wireframe_in, three_d_wireframe_with, validate_solid, validate_solid_in, validate_three_d, validate_three_d_at,
-    validate_three_d_at_in, validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,
+    three_d_meshes_to_export, three_d_params_as, three_d_wireframe_in, three_d_wireframe_with, validate_solid, validate_solid_in, validate_three_d,
+    validate_three_d_at, validate_three_d_at_in, validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, SymbolArt, appearance_graphic_symbols, exports_three_d, graphic_fitting_scale,

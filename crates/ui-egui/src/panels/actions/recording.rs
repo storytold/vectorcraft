@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use craft::automation::actions::{Action, ActionList, ActionListError, ActionStep};
 use craft::automation::ui::actions::ActionSelection;
 use serde_json::{Value, json};
+use vectorcraft_doc::Document;
 
 use super::model::{self, recorded_steps_fit, recording_room, steps_that_fit};
 use super::playback::{close_step_dialog, close_stop_message};
@@ -257,6 +259,13 @@ impl WriteSnapshot {
         }
     }
 
+    /// The snapshot of an export of `doc` that waited for earlier files: the steps those journaled
+    /// meanwhile do not keep the export from being journaled, while an edit of the document does.
+    pub(crate) fn after_waiting(self, app: &VectorcraftApp, doc: Option<&Arc<Document>>) -> Self {
+        let same = doc.zip(app.session.active()).is_some_and(|(doc, now)| now.same_content(doc));
+        if same { Self { journal: Self::capture(app).journal, ..self } } else { self }
+    }
+
     /// Whether the recording that prepared the export is still in progress.
     pub(crate) fn is_recording(self, app: &VectorcraftApp) -> bool {
         self.recording.is_some() && self.recording == recording_id(app)
@@ -358,6 +367,12 @@ impl WrittenStep {
             super::model::recording_room_for(app, &proposed)?;
         }
         Ok(steps)
+    }
+
+    /// The step of an export of `doc` that waited for earlier files ([`WriteSnapshot::after_waiting`]).
+    pub(crate) fn after_waiting(mut self, app: &VectorcraftApp, doc: Option<&Arc<Document>>) -> Self {
+        self.made_at = self.made_at.map(|snapshot| snapshot.after_waiting(app, doc));
+        self
     }
 
     fn will_record(&self, app: &VectorcraftApp) -> bool {
