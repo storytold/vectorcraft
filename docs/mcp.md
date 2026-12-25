@@ -6284,7 +6284,8 @@ through `$`:
   or gone to another document or view while the script ran, even if they went back to the first one, unless the
   script has selected text of that frame itself or left an insertion point there with `app.cut()` or `app.paste()`.
   When the person goes from a type tool with characters selected to the Eyedropper Tool, or the other way around, the
-  edit goes on in the tool they chose. A run that fails leaves the person's text selection as it was. In a document in the back, `selection` lists
+  edit goes on in the tool they chose. A run that fails leaves the person's text selection as it was, unless the
+  person ended the edit while the script ran, with another tool, document or view. In a document in the back, `selection` lists
   objects until the script selects text there. Commands run with `vc.run` act on the selected objects.
 - `app.copy()`, `app.cut()` and `app.paste()` while text of the active document is selected, by the script or by the
   person (https://ai-scripting.docsforadobe.dev/jsobjref/Application/), follow Copy, Cut and Paste in the Type Tool.

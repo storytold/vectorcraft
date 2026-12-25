@@ -309,6 +309,47 @@ fn the_print_question_opens_over_text_the_run_left_in_edit() {
     }
 }
 
+/// A key, a character or a click in the frame the question could open in goes to the text the run left in
+/// edit: the poll runs before the canvas is drawn, so the question waits for a frame without input, and it
+/// goes on waiting when the input changed the text.
+#[test]
+fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
+    let view = vectorcraft_engine::ViewInfo::default;
+    let press = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    let click = egui::Event::PointerButton { pos: Pos2::ZERO, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    for (event, typed) in [
+        (press(egui::Key::A, true), true),
+        (egui::Event::Text("a".into()), true),
+        (press(egui::Key::A, false), false),
+        (click, false),
+        (egui::Event::Copy, false),
+    ] {
+        let (mut app, sent, _) = print_app(true);
+        let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].clone();
+        app.session.select_tool("type", view()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
+        (0..10_000).find(|_| {
+            app.session.script_pump();
+            !app.session.script_running()
+        });
+        assert!(app.session.script_prints_waiting());
+        let ctx = app.ui_ctx.clone().unwrap();
+        let poll_in_a_frame = |app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { time: Some(time), events, ..Default::default() };
+            ctx.run_ui(raw, |_| script_runs::poll(app)).textures_delta.clear();
+        };
+        poll_in_a_frame(&mut app, 1.0, vec![event.clone()]);
+        assert!(!asking(&app), "{event:?}: the text has not taken the input yet");
+        if typed {
+            app.session.tool_text("a", view()).unwrap();
+        }
+        poll_in_a_frame(&mut app, 1.1, vec![]);
+        assert_eq!(asking(&app), !typed, "{event:?}");
+        assert!(sent.borrow().is_empty());
+    }
+}
+
 /// A palette's click waits while the last run's print jobs wait for their answer, and runs after it.
 #[test]
 fn a_palette_click_waits_for_the_answer_to_the_last_runs_print_jobs() {

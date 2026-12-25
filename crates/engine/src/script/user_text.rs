@@ -33,7 +33,7 @@ pub(crate) struct UserText {
     /// Whether the person chose a tool that does not take the text over while the script ran, which
     /// ends the edit, also when they chose `tool` again after it ([`Self::tool_switched`]), or went
     /// to another document or view, also when they came back ([`Session::leave_user_text`]).
-    left: bool,
+    pub(super) left: bool,
 }
 
 impl UserText {

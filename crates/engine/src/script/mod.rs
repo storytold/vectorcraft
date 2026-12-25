@@ -3158,6 +3158,9 @@ impl Session {
         let same_tool =
             |user: &&user_text::UserText| tool.is_none() && self.keeps_tool_of(user) && text.as_ref().is_some_and(|text| text.uid == user.uid);
         let prev_tool = user_text.as_ref().filter(same_tool).map(|user| user.prev_tool.clone());
+        // The person ended the edit of their own text while the script ran, which a tool the script
+        // chooses does not undo.
+        let left = text.as_ref().is_some_and(|text| text.users) && user_text.as_ref().is_some_and(|user| user.left);
         if let Some(mut ended) = user_text.take_if(|user| !text.as_ref().is_some_and(|text| user.edits(text))) {
             if objects_chosen {
                 ended.keep_selection();
@@ -3175,8 +3178,11 @@ impl Session {
                 Some(user_text) if tool.is_none() && (text.users || self.keeps_tool_of(&user_text)) => {
                     self.give_back_user_text(user_text, &text.selection);
                 }
+                Some(user_text) if left => self.end_user_text(user_text),
                 Some(user_text) => self.select_user_text(user_text, &text.selection),
-                // The person chose another tool while the script ran.
+                None if left => {}
+                // The person's text is in another frame, and the tool they chose while the script ran
+                // does not have it.
                 None if text.users && tool.is_none() && prev_tool.is_none() => {}
                 None => {
                     self.set_tool_option("textSelection", &text.selection);
