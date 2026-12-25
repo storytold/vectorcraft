@@ -2499,6 +2499,41 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// The copies of a distorted Repeater whose 3D effect builds nothing, as each copy holds an image,
+/// stay apart under its Pathfinder effect too.
+#[test]
+fn a_distorted_repeater_without_3d_faces_is_not_combined_by_its_pathfinder_effect() {
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 5,
+        height: 5,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let picture = Arc::new(Node::new(NodeId(904), NodeKind::Image(Box::new(picture))));
+    let drawn = |effects: Vec<Effect>| {
+        let mut n = distorted_repeater(900);
+        let source = n.children_mut().expect("a source");
+        source[0] = Arc::new(Node::group(NodeId(903), vec![source[0].clone(), picture.clone()]));
+        n.appearance.effects = effects;
+        let out = bake(&doc_with(n), None).unwrap();
+        let (mut paths, mut listed) = (0, vec![]);
+        out.node(NodeId(900)).expect("the baked Repeater").walk(&mut |n| {
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            listed.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
+            assert!(!n.extras().object_pieces);
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "the Repeater is baked");
+        });
+        (paths, listed)
+    };
+    let extrude = || fx("threeD.extrude", json!({}));
+    let plain = drawn(vec![extrude()]);
+    assert!(plain.0 > 1, "{plain:?}");
+    assert_eq!(drawn(vec![extrude(), fx("pathfinder.intersect", json!({}))]), plain);
+}
+
 /// The distorted Repeaters of placed documents in a clipping path share the objects that a bake lets
 /// them generate too: with room for one of them, the second stays live.
 #[test]

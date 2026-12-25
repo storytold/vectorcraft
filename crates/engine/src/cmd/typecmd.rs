@@ -1224,7 +1224,8 @@ fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, p
         reshapes.then(|| vectorcraft_render::effects::clipping_text_outline(n)).flatten()
     });
     let Some(runs) = runs.filter(|runs| runs.children().is_some_and(|children| !children.is_empty())) else { return Ok(None) };
-    let mut g = super::flatten::carry(n, d.reid(&runs));
+    let runs = d.reid(&runs);
+    let mut g = super::flatten::carry(d, n, runs, true);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.extras_mut().perspective = plane_attachment(n);
     let gid = g.id;
@@ -1253,7 +1254,7 @@ fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId) -> R
     let (par, idx, _) = d.position(n.id).ok_or(EngineError::NoNode(n.id))?;
     d.remove(n.id)?;
     g.id = if d.node(seed).is_none() { seed } else { n.id };
-    let mut g = super::flatten::carry(n, g);
+    let mut g = super::flatten::carry(d, n, g, true);
     (g.visible, g.locked) = (n.visible, n.locked);
     let gid = g.id;
     d.insert(par, idx, g)?;
@@ -1501,7 +1502,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 n.id = seed;
                 outlines_on_plane(d, &n, &g, clipping)?
             } else {
-                super::flatten::carry(&n, g)
+                super::flatten::carry(d, &n, g, clipping)
             };
             (g.visible, g.locked) = (n.visible, n.locked);
             if !clipping && pieces.contains(&tid) {
