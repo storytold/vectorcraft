@@ -908,7 +908,7 @@ fn selection_attrs_as(
         Kind::Char => {
             let style = match p.get("end").and_then(Value::as_u64).map(index) {
                 Some(end) => vectorcraft_text::edit::insertion_style(&t.runs, at.min(end), at.max(end)),
-                None => vectorcraft_text::edit::style_at(&t.runs, at),
+                None => vectorcraft_text::edit::insertion_style(&t.runs, at, at),
             };
             StyleAttrs { attrs: char_map(&style), chars: Map::new() }
         }
