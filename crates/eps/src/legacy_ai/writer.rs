@@ -1,6 +1,6 @@
 use super::encoding::{
-    Ink, average, direct_fill, direct_stroke, finite, font_of, holds_as_text, in_japanese, invertible, latin_string, lost_attributes, rotated,
-    segment_point, shown_text, unit, writable,
+    Ink, average, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible, latin_string, lost_attributes,
+    near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer, FillRule,
@@ -9,7 +9,7 @@ use super::{
     PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES,
     TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
-use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
+use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED, TYPE_STROKES};
 use crate::gradient_key::gradient_key;
 
 #[cfg(test)]
@@ -809,11 +809,7 @@ impl<'a> Writer<'a> {
     /// gradient with stops as their average color, any other paint as a middle gray.
     pub(super) fn ink(&self, p: &Paint) -> Ink {
         let Paint::Solid { color, swatch, tint } = p else {
-            let near = match p {
-                Paint::Gradient(g) if !g.gradient.stops.is_empty() => average(&g.gradient),
-                _ => Color::gray(0.5),
-            };
-            return self.ink(&Paint::solid(near));
+            return self.ink(&Paint::solid(near_color(p)));
         };
         let doc = self.doc;
         let intent = self.cms.settings().intent;
@@ -1227,11 +1223,69 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Type as its glyphs' outlines: a group of a compound path for each run, with the run's fill
-    /// and stroke.
+    /// The paths of a run's glyphs `path` (in the type's space, where the layout's bounds are
+    /// `bounds`) in style `style`, placed by the type's transform `xf` as the canvas paints them
+    /// ([`vectorcraft_effects::paint_type_piece`]): one path, or when the transform stretches or
+    /// shears a stroke, that stroke as a filled path over the run's fill. A stroke too complex
+    /// or too thin for that keeps its weight scaled evenly, as a plain line ([`plain_line`]) when
+    /// its outline at that weight fails or is empty too. A stroke whose dashes all miss the glyphs
+    /// is left out, as on the canvas.
+    pub(super) fn run_paths(&mut self, path: PathData, style: &CharStyle, bounds: Rect, xf: Affine) -> Vec<Node> {
+        let mut piece = Node::path(vectorcraft_doc::NodeId(0), path, vectorcraft_doc::Appearance::default());
+        let painted = vectorcraft_effects::try_live_outlines(|| {
+            let mut fill = piece.clone();
+            let stroke = vectorcraft_effects::paint_type_piece(&mut fill, style, bounds, xf);
+            (fill, stroke)
+        });
+        match painted {
+            Ok((fill, None))
+                if !style.has_stroke()
+                    || fill.appearance.stroke().is_some()
+                    || piece.path_data().is_some_and(|p| draws_nothing(p, &style.stroke_layer())) =>
+            {
+                vec![fill]
+            }
+            Ok((fill, Some(stroke))) => {
+                self.warn(STROKES);
+                if style.fill.is_none() { vec![stroke] } else { vec![fill, stroke] }
+            }
+            Ok((_, None)) | Err(_) => {
+                self.warn(TYPE_STROKES);
+                let mut ap = style.appearance();
+                ap.pin_gradients(bounds);
+                piece.appearance = ap.into();
+                piece.transform(xf, vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() });
+                // `shape` writes a stroke that isn't direct as its outline, which must be whole.
+                let plain = piece.appearance.stroke().filter(|s| !direct_stroke(s)).and_then(|s| {
+                    let outline = stroke::try_outline_region(piece.path_data()?, FillRule::NonZero, s);
+                    (!outline.is_ok_and(|o| !o.is_empty())).then(|| plain_line(s))
+                });
+                if let Some(plain) = plain
+                    && let Some(s) = piece.appearance.stroke_mut()
+                {
+                    let faded = matches!(&s.paint, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
+                    *s = plain;
+                    if faded {
+                        self.warn(TRANSPARENCY);
+                    }
+                }
+                vec![piece]
+            }
+        }
+    }
+
+    /// The paths of a run's glyphs ([`Self::run_paths`]), written.
+    pub(super) fn run_art(&mut self, path: PathData, style: &CharStyle, bounds: Rect, xf: Affine) {
+        for n in self.run_paths(path, style, bounds, xf) {
+            if let Some(path) = n.path_data() {
+                self.shape(&n, path, FillRule::NonZero);
+            }
+        }
+    }
+
+    /// Type as its glyphs' outlines: a group of the paths of each run ([`Self::run_art`]).
     fn outlines(&mut self, t: &TextObject) {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let scale = t.xf.determinant().abs().sqrt();
         self.line("u");
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
@@ -1244,19 +1298,7 @@ impl<'a> Writer<'a> {
             if bp.elements().is_empty() {
                 continue;
             }
-            bp.apply_affine(t.xf);
-            let path = PathData::from_bezpath(&bp);
-            let fill =
-                (!run.style.fill.is_none()).then(|| FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(run.style.fill.clone()) });
-            let stroke = run.style.has_stroke().then(|| {
-                let mut s = run.style.stroke_layer();
-                s.width *= scale;
-                s
-            });
-            let items: Vec<AppearanceItem> = fill.map(AppearanceItem::Fill).into_iter().chain(stroke.map(AppearanceItem::Stroke)).collect();
-            let mut n = Node::path(vectorcraft_doc::NodeId(0), path.clone(), vectorcraft_doc::Appearance::default());
-            n.appearance = vectorcraft_doc::Appearance { items, ..vectorcraft_doc::Appearance::default() }.into();
-            self.shape(&n, &path, FillRule::NonZero);
+            self.run_art(PathData::from_bezpath(&bp), &run.style, layout.bounds, t.xf);
         }
         // Colour bitmap glyphs (emoji): their images, which the runs' paint doesn't paint.
         for g in &layout.glyphs {

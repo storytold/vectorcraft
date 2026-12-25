@@ -127,6 +127,68 @@ fn dialog_lengths_show_in_the_general_unit() {
     cancel_dialog(&mut window.app());
 }
 
+/// The dialog that playback shows for a recorded step has a shape's size in the General unit and a stroke's weight in
+/// the Stroke unit.
+#[test]
+fn a_recorded_steps_distances_show_in_their_units() {
+    use super::actions::tests_support::{action, push_set, set_dialog};
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+    let mut app = app_with_rect();
+    general_mm(&mut app);
+    app.run("prefs.set", json!({"key": "unitsStroke", "value": "inches"})).unwrap();
+    app.ui.actions = Default::default();
+    let rectangle = action("Draw", &[("shape.rectangle", json!({"x": 0, "y": 0, "width": 37, "height": 41}))]);
+    let each = |relative: bool| action("Each", &[("object.transformEach", json!({"relative": relative, "scaleH": 53, "moveH": 43}))]);
+    // A command with a dialog of its own, which shows its distances in the General unit.
+    let dashes = action("Dashes", &[("addon.pathtools.divideDashes", json!({"dash": 47, "gap": 59}))]);
+    push_set(&mut app, "Set", vec![rectangle, action("Stroke", &[("stroke.set", json!({"weight": 7}))]), each(false), each(true), dashes]);
+    app.run(actions::STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(egui::vec2(1440.0, 900.0));
+    // Transform Each's scales are sizes when they are absolute, and percentages when they are relative.
+    let mm = Unit::Millimeters;
+    let cases = [
+        (0, mm, [37.0, 41.0], true),
+        (1, Unit::Inches, [7.0, 7.0], true),
+        (2, mm, [43.0, 53.0], true),
+        (3, mm, [43.0, 53.0], false),
+        (4, mm, [47.0, 59.0], true),
+    ];
+    for (at, unit, distances, second) in cases {
+        actions::play(&mut window.app(), 0, at).unwrap();
+        window.frame();
+        let shown = distances.map(|pt| window.shows_value_with(|v| reads(Some(v.to_owned()), unit, pt)));
+        assert_eq!(shown, [true, second], "action {at}: {distances:?} pt in {unit:?}");
+        if at == 3 {
+            // The unit follows the dialog's own Relative box.
+            set_dialog::<HostedParamDialog>(&mut window.app(), "relative", json!(false));
+            window.frame();
+            assert!(window.shows_value_with(|v| reads(Some(v.to_owned()), mm, 53.0)), "an absolute scale is a size");
+        }
+        cancel_dialog(&mut window.app());
+        // The frame after the close still began with the dialog's layer shown.
+        window.frame();
+        window.frame();
+    }
+}
+
+/// A step recorded with a whole number shows the fraction that is typed in its place.
+#[test]
+fn a_recorded_steps_whole_number_takes_a_fraction() {
+    use super::actions::tests_support::{action, push_set, set_dialog};
+    let mut app = app_with_rect();
+    app.ui.actions = Default::default();
+    push_set(&mut app, "Set", vec![action("Turn", &[("object.rotate", json!({"angle": 45}))])]);
+    app.run(actions::STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(egui::vec2(1440.0, 900.0));
+    actions::play(&mut window.app(), 0, 0).unwrap();
+    window.frame();
+    set_dialog::<HostedParamDialog>(&mut window.app(), "angle", json!(22.5));
+    window.frame();
+    assert!(window.shows_value_with(|v| v.starts_with("22.5")), "{:?}", window.values());
+}
+
 #[test]
 fn type_sizes_follow_units_type() {
     let mut app = app_with_rect();

@@ -1712,6 +1712,50 @@ fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
         // A caller that measures or counts art finds none, not even a guide path.
         let bare = d.without_template_layers();
         assert_eq!(held_in(&bare.symbols[0].art, notes), Some(0), "shape {shape}: every template layer is emptied");
+        // One that writes it finds the box that the guides cut, whether or not an appearance reads the art.
+        for reads in [true, false] {
+            if !reads {
+                d.node_mut(layer).unwrap().appearance = Appearance::default().into();
+            }
+            for doc in [&d, &*d.without_template_sublayers()] {
+                let out = doc.without_template_layers_for_output().into_owned();
+                let mut guides = vec![];
+                crate::swatches::walk_with_masks(&out.symbols[0].art, &mut |n| {
+                    if n.id == notes {
+                        guides.extend(n.children().into_iter().flatten().map(|c| c.is_guide()));
+                    }
+                });
+                assert_eq!(guides, [true], "shape {shape}, read {reads}: a guide path in place of the art");
+                assert_eq!(size(&out), size(&d), "shape {shape}, read {reads}: the box that the guides cut in written art");
+            }
+        }
+    }
+}
+
+/// A blend in the art of a symbol with 9-slice guides that holds only template art is emptied for
+/// written art too: the guide path that keeps its box is not other art.
+#[test]
+fn a_blend_of_template_art_in_sliced_art_is_emptied_for_output() {
+    for other_art in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let (template_art, notes) = group_with_template(&mut d);
+        let mut children = vec![Arc::new(template_art)];
+        if other_art {
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::default());
+            children.push(Arc::new(square));
+        }
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::default() });
+        let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(blend)]));
+        d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+        d.set_symbol_nine_slice("Art", Some(SymbolNineSlice::default()));
+        let out = d.without_template_layers_for_output();
+        let mut guides = vec![];
+        crate::swatches::walk_with_masks(&out.symbols[0].art, &mut |n| {
+            if n.id == notes {
+                guides.extend(n.children().into_iter().flatten().map(|c| c.is_guide()));
+            }
+        });
+        assert_eq!(guides, [!other_art], "other art: {other_art}");
     }
 }
 
@@ -1847,6 +1891,19 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
                 found
             };
             assert_eq!(transforms(&out), transforms(&d), "{case}: where the copies go");
+            // Written art without any template layers has its copies and steps in the same places.
+            for doc in [&d, &out] {
+                let written = doc.without_template_layers_for_output();
+                assert_eq!(boxed(&written, placing_id), boxed(&d, placing_id), "{case}: the box in written art");
+                assert_eq!(transforms(&written), transforms(&d), "{case}: where the copies go in written art");
+                let mut guides = vec![];
+                crate::swatches::walk_with_masks(&written.symbols[0].art, &mut |n| {
+                    if n.id == notes {
+                        guides.extend(n.children().into_iter().flatten().map(|c| c.is_guide()));
+                    }
+                });
+                assert_eq!(guides, [true], "{case}: a guide path in place of the template art");
+            }
             let held = |name: &str| held_in(&out.symbols.iter().find(|s| s.name == name).unwrap().art, notes);
             assert_eq!((held("Art"), held("Art read")), (Some(1), Some(0)), "{case}: the template art of the symbol and of its copy");
             let NodeKind::SymbolInstance { symbol, .. } = &out.node(reading_id).unwrap().kind else { panic!("an instance") };

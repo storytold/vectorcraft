@@ -20,6 +20,7 @@ use craft::ui::dialog::{DialogResult, HostedUnsavedChangesDialog, PromptChoice, 
 use serde_json::{Value, json};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::SaveMode;
+use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::{VectorcraftApp, background, export_progress, io};
 
@@ -126,6 +127,15 @@ pub(crate) struct Closing {
     saving: Option<u64>,
     /// That save has written its file ([`save_written`]).
     written: bool,
+    /// The file-access scope and automation flag of the caller that gave the last answer, or asked to close before one
+    /// came: what goes on in a later frame ([`finish_save`]) runs under them. The save it waits for narrows them
+    /// ([`save_goes_on`]).
+    answered: (ScopeHandle, bool),
+}
+
+/// The file-access scope and automation flag of the caller.
+fn access(app: &VectorcraftApp) -> (ScopeHandle, bool) {
+    (ScopeHandle::capture(), app.automation_asked())
 }
 
 /// Nothing closes while a file dialog's sheet is on the window (macOS): what asked for it runs
@@ -513,7 +523,7 @@ fn ask(app: &mut VectorcraftApp, i: usize, then: Then) -> Result<Value, String> 
     let front = app.session.active().map(|d| d.uid).filter(|f| then == Then::Close && *f != uid);
     let guard = CloseGuard::new(then.scope(), uids);
     show_question(app, &guard, uid)?;
-    app.closing = Some(Closing { guard, front, then, saving: None, written: false });
+    app.closing = Some(Closing { guard, front, then, saving: None, written: false, answered: access(app) });
     Ok(json!({ "pending": KIND }))
 }
 
@@ -592,6 +602,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<HostedUnsavedChangesDialog>())) else { return };
     let Some(mut closing) = app.closing.take() else { return };
+    closing.answered = access(app);
     // Closed from outside: the same as Cancel.
     let (answer, all) = result.ok().map_or((CloseAnswer::Cancel, false), |a| (a.answer, a.apply_to_all));
     let step = if all { closing.guard.answer_all(answer) } else { closing.guard.answer(answer) };
@@ -601,6 +612,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     advance(app, closing, step);
     ctx.request_repaint();
+}
+
+/// Notes that document `uid` was saved under the file-access scope in force, `automated` for a control request, for the
+/// close that waits for its save: when a request saved it, or answered what its save asked, the documents the close goes
+/// on to keep to the request's file access as well. A save that was refused changes nothing.
+pub(crate) fn save_goes_on(app: &mut VectorcraftApp, uid: u64, automated: bool) {
+    if let Some(closing) = app.closing.as_mut().filter(|c| c.saving == Some(uid)) {
+        let (scope, was_automated) = &mut closing.answered;
+        *scope = scope.clone().within_current();
+        *was_automated |= automated;
+    }
 }
 
 /// Notes that a save of document `uid` to its own file is written, for the close that waits for it.
@@ -646,11 +668,17 @@ fn finish_save(app: &mut VectorcraftApp, uid: u64) {
     let edited = unsaved.is_some() && !app.ui.svg_source_editor.dirty_for(uid);
     let failure = unsaved.map(|d| unsaved_close_status(app, d));
     let Some(mut closing) = app.closing.take() else { return };
+    let (scope, automated) = closing.answered.clone();
     if closing.written && edited {
-        ask_again(app, uid, &closing);
+        scope.run(|| app.after_reply(automated, |app| ask_again(app, uid, &closing)));
         return;
     }
     closing.saving = None;
+    scope.run(|| app.after_reply(automated, |app| after_save(app, uid, closing, failure)));
+}
+
+/// Closes document `uid`, whose save ended with `failure` or none, and carries the operation on.
+fn after_save(app: &mut VectorcraftApp, uid: u64, mut closing: Closing, failure: Option<String>) {
     let step = match (position(app, uid), failure) {
         (Some(i), None) => match close_now(app, i, closing.front) {
             Ok(_) => closing.guard.saved(),
@@ -748,7 +776,7 @@ pub(crate) fn ready_for_test(app: &mut VectorcraftApp) -> egui::Context {
 pub(crate) fn saving_for_test(app: &mut VectorcraftApp, uid: u64) {
     let mut guard = CloseGuard::new(Then::Close.scope(), vec![uid]);
     let _ = guard.answer(CloseAnswer::Save);
-    app.closing = Some(Closing { guard, front: None, then: Then::Close, saving: Some(uid), written: false });
+    app.closing = Some(Closing { guard, front: None, then: Then::Close, saving: Some(uid), written: false, answered: access(app) });
 }
 
 #[cfg(test)]
@@ -996,7 +1024,7 @@ mod tests {
     const CONTROL_DONT_SAVE: &str = r#"`ui.dialog.set {field: "choice", value: "dontSave"}` then confirm"#;
     const CONTROL_APPLY_TO_ALL: &str = r#"`ui.dialog.set {field: "applyToAll", value: true}` before confirm"#;
     const CONTROL_ONE_REQUEST: &str = r#"`ui.dialog.set {fields: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
-    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}`"#;
+    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
     const MCP_APPLY_TO_ALL: &str = r#"adding `{field: "applyToAll", value: true}` to `set`"#;
 
     /// Each documented Don't Save sequence closes the requested documents without writing a file,
@@ -1043,31 +1071,15 @@ mod tests {
                     ("ui.dialog.confirm", json!({})),
                 ],
             ),
+            // MCP's answer_dialog sends the same request for its documented calls.
+            ("one request", false, vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))]),
             (
-                "control protocol one request",
-                false,
-                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))],
-            ),
-            (
-                "control protocol one request applyToAll",
+                "one request applyToAll",
                 true,
                 vec![(
                     "ui.dialog.set",
                     json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }], "action": "confirm" }),
                 )],
-            ),
-            (
-                "MCP Don't Save",
-                false,
-                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }] })), ("ui.dialog.confirm", json!({}))],
-            ),
-            (
-                "MCP applyToAll",
-                true,
-                vec![
-                    ("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }] })),
-                    ("ui.dialog.confirm", json!({})),
-                ],
             ),
         ] {
             let mut app = app();
@@ -1079,6 +1091,10 @@ mod tests {
             for (method, params) in requests {
                 let r = control(&mut app, &ctx, method, params.clone());
                 assert!(r.get("error").is_none_or(Value::is_null), "{name}: {method} {params} is refused: {r}");
+                // A reply without `dialog` makes answer_dialog confirm again, which would answer the next question.
+                if params.get("action").is_some() {
+                    assert_eq!(r["result"]["dialog"]["fields"]["choice"], "dontSave", "{name}: {r}");
+                }
             }
             pump(&mut app, &ctx);
             assert_eq!(docs(&app), if apply_to_all { 0 } else { 1 }, "{name}: the requested documents close");
@@ -1324,6 +1340,17 @@ mod tests {
             answer(&mut app, &ctx, CloseAnswer::Save);
             crate::background::wait_all(&mut app);
             pump(&mut app, &ctx);
+            // The message about the failed save is open: a save in the background keeps the quit waiting for it.
+            let told = Some(("Can't save “a.vectorcraft”.".to_string(), "disk full".to_string()));
+            assert_eq!(crate::dialogs::confirm::open_message(&app), told);
+            assert_eq!((docs(&app), app.closing.is_some()), (2, background));
+            // Closed as its Close button closes it.
+            let message = crate::tests_picks::open_dialogs(&app).last().map(|d| d.id).unwrap();
+            app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, message));
+            pump(&mut app, &ctx);
+            // The quit has stopped, and does not start again.
+            pump_waiting(&mut app, &ctx);
+            assert!(!app.close_waits.any() && !app.close_waits.quits());
             assert_eq!((docs(&app), copies(&store)), (2, 2));
             let dirty: Vec<bool> = app.session.documents().iter().map(|d| d.is_dirty()).collect();
             assert_eq!(dirty, vec![true, true]);
