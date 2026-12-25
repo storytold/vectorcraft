@@ -638,6 +638,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} turn the view about the center of the canvas to the angle the selected objects share (selectionRotation in document.inspect, 0 when they differ), so their bounding box is square to the window; returns {angle}",
     ),
     ("view.rotateReset", "Reset Rotate View", "Cmd+Shift+1", "{}"),
+    (
+        "view.printSize",
+        "Print Size at 100%",
+        "",
+        "{} toggle the status bar's Zoom Presets › Print Size at 100% (the displayPrintSize preference): at 100% the artwork shows at its printed size → true when on",
+    ),
+    (
+        "view.resetConstrainAngle",
+        "Reset Constrain Angle",
+        "",
+        "{} set the constrainAngle preference to 0, as a click on the angle in the status bar does; it changes nothing at 0 → null",
+    ),
     ("window.control", "Control", "", "{}"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (

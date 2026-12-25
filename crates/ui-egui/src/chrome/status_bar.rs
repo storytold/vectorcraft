@@ -11,9 +11,9 @@ use craft::ui::contract::{
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
-use craft::ui::menu::Menu;
+use craft::ui::menu::{Menu, MenuItem, entry_rows};
 use craft::ui::pickers::{Select, SelectLook};
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::style::TypeRole;
 use craft::ui::text::ZoomField;
 use vectorcraft_engine::doc::CanvasKind;
@@ -31,6 +31,7 @@ pub(super) struct Navigation {
     has_view: bool,
     turned: usize,
     degrees: f64,
+    print_size: bool,
 }
 
 impl Navigation {
@@ -53,6 +54,7 @@ impl Navigation {
             turned: ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX),
             // Adding 0.0 turns the -0 of a small negative angle into 0.
             degrees: rotation.round() + 0.0,
+            print_size: app.session.prefs.display_print_size,
         }
     }
 
@@ -72,6 +74,7 @@ impl Navigation {
             shown_zoom: self.shown_zoom,
             canvas: self.canvas,
             has_view: self.has_view,
+            print_size: self.print_size,
             framed,
             lang: crate::i18n::current(),
             picked: Outbox::new(picks),
@@ -95,11 +98,13 @@ impl Navigation {
 /// Runs the command of the last choice of each kind in `picks`, as the controls report one choice of each in a pass.
 pub(super) fn run_picks(app: &mut VectorcraftApp, picks: Vec<NavigationPick>) {
     let (mut zoom_to, mut invalid_zoom, mut preset_pick, mut rotate_to, mut go) = (None, None, None, None, None);
+    let mut print_size = false;
     for pick in picks {
         match pick {
             NavigationPick::Zoom(zoom) => zoom_to = Some(zoom),
             NavigationPick::InvalidZoom(message) => invalid_zoom = Some(message),
             NavigationPick::Preset(preset) => preset_pick = Some(preset),
+            NavigationPick::PrintSize => print_size = true,
             NavigationPick::Rotate(i) => rotate_to = Some(i),
             NavigationPick::Artboard(to) => go = Some(to),
         }
@@ -119,6 +124,9 @@ pub(super) fn run_picks(app: &mut VectorcraftApp, picks: Vec<NavigationPick>) {
             app.run("view.fitAll", json!({})).ok();
         }
         None => {}
+    }
+    if print_size {
+        crate::menus::invoke(app, "view.printSize", json!({}));
     }
     if let Some(&(_, angle)) = rotate_to.and_then(|i| ROTATE_VIEW_ANGLES.get(i)) {
         app.run("view.rotate", json!({"angle": angle})).ok();
@@ -179,7 +187,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         ctx,
         "status-slot",
         (
-            Navigation::of(app),
+            (Navigation::of(app), app.session.prefs.constrain_angle),
             artboards,
             // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
             // bar. Language and number format changes can resize their reserved rooms.
@@ -236,8 +244,22 @@ fn timings_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut 
     });
 }
 
-/// Shows the status bar: zoom, rotation, artboard navigator, the info field with its Show menu, the readouts, Stop,
-/// the background-work progress and last the message, so a narrow bar elides the message before anything else.
+/// The button that shows Constrain Angle's `angle` (degrees) while it is not 0. Returns whether it was clicked, which sets
+/// the angle back to 0 (`view.resetConstrainAngle`).
+fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
+    let shown = Env::of(ui).units().text(UnitKind::Degrees, angle, 0..=2);
+    Button::new(format!("{}: {shown}", tl!("Constrain Angle")))
+        .painted(shown)
+        .icon(IconId::new("dc-constrain-angle"))
+        .tooltip(tl!("Shift and the arrow keys follow Constrain Angle. Click to set it to 0°."))
+        .show(ui)
+        .response()
+        .clicked()
+}
+
+/// Shows the status bar: zoom, rotation, Constrain Angle while it is not 0, artboard navigator, the info field with its
+/// Show menu, the readouts, Stop, the background-work progress and last the message, so a narrow bar elides the message
+/// before anything else.
 pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A replay audit's run of the body checks a replay: it is not a run of the pass.
     #[cfg(test)]
@@ -256,7 +278,8 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         StatusBarShow::ALL.into_iter().map(|s| Entry::new(s, s.label()).checked(app.ui.status_bar_show == s)).collect();
     let busy = busy_labels(app);
 
-    let (mut show_pick, mut stop) = (None, false);
+    let (mut show_pick, mut stop, mut reset_angle) = (None, false, false);
+    let constrain_angle = app.session.prefs.constrain_angle;
     let mut snapping = Vec::new();
     let checks = super::control_bar::SnapChecks::of(app);
     // Convenience controls leave first: direct toggles, then the menu. The existing timings and pointer position
@@ -291,6 +314,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         nav.show_zoom("status-bar-zoom", false, &mut picks, ui);
         let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-rotation", rotation, show_rotation).show(ui);
+        if constrain_angle != 0.0 {
+            reset_angle = constrain_angle_button(constrain_angle, ui);
+        }
         // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
         // centers it on its line.
         Divider::vertical().show(ui);
@@ -336,6 +362,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if stop {
         app.session.script_interrupt().set();
     }
+    if reset_angle {
+        crate::menus::invoke(app, "view.resetConstrainAngle", json!({}));
+    }
     // The menu reports after the toggles, and the last choice counts.
     if let Some((id, params)) = snapping.pop() {
         crate::menus::invoke(app, id, params);
@@ -367,6 +396,8 @@ struct ZoomControls<'a> {
     canvas: CanvasKind,
     /// Whether the active document has a view to zoom.
     has_view: bool,
+    /// Display Print Size at 100% Zoom is on, which the menu's last row checks.
+    print_size: bool,
     /// The Zoom field has a field's own frame and size instead of the status bar's look.
     framed: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -399,9 +430,16 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
     }
     let presets = zoom_presets(p.shown_zoom, p.print, p.canvas);
     let open_presets = IconButton::new(IconId::new("chevron_down")).label(tl!("Zoom Presets")).enabled(p.has_view).show(ui);
-    if let Some(preset) = Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).pick(ui, &presets).picked {
-        p.picked.send(NavigationPick::Preset(preset));
-    }
+    // Print Size is a switch beside the zooms, so its row shows a check mark, not the radio mark of a value menu's entry.
+    Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).show(ui, |ui, _| {
+        if let Some(preset) = entry_rows(ui, &presets).and_then(|at| presets.get(at)).and_then(Entry::value) {
+            p.picked.send(NavigationPick::Preset(*preset));
+        }
+        Divider::horizontal().show(ui);
+        if MenuItem::new(tl!("Print Size at 100%")).check(p.print_size).show(ui).ran {
+            p.picked.send(NavigationPick::PrintSize);
+        }
+    });
 }
 
 /// What the status bar's Rotation menu reads. The bar replays it while these hold still and nothing reaches it
@@ -446,6 +484,8 @@ pub(super) enum NavigationPick {
     InvalidZoom(String),
     /// The entry chosen in the Zoom Presets menu.
     Preset(ZoomPreset),
+    /// Print Size at 100%, the check row under the entries of the Zoom Presets menu (`view.printSize`).
+    PrintSize,
     /// The Rotate View preset chosen (an index into [`ROTATE_VIEW_ANGLES`]).
     Rotate(usize),
     /// The `index` of `view.goToArtboard`: an artboard's index, or first, previous, next or last.
@@ -1473,6 +1513,58 @@ mod tests {
         let app = panel.app();
         assert_eq!(app.session.active().unwrap().doc, document);
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "zooming records no undo step");
+    }
+
+    /// Constrain Angle shows as a button while it is not 0, in the bar the window replays, and a click on it sets the
+    /// angle back to 0, which takes the button away.
+    #[test]
+    fn the_constrain_angle_button_shows_while_the_angle_is_not_0_and_resets_it() {
+        let mut panel = settled_status_bar();
+        let buttons = |panel: &Panel| panel.read_out().into_iter().filter(|node| node.contains("Constrain Angle")).count();
+        assert_eq!(buttons(&panel), 0, "an angle of 0 takes no room");
+        for (angle, name) in [(15.0, "Constrain Angle: 15\u{b0}"), (-22.5, "Constrain Angle: -22.5\u{b0}")] {
+            panel.app().run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
+            panel.frame();
+            assert!(panel.shows_role(name, Role::BUTTON), "{angle}: {:?}", panel.read_out());
+        }
+        let document = panel.app().session.active().unwrap().doc.clone();
+        panel.click_role("Constrain Angle: -22.5\u{b0}", Role::BUTTON);
+        panel.frame();
+        assert_eq!(panel.app().session.prefs.constrain_angle, 0.0, "the click resets the angle");
+        assert_eq!(buttons(&panel), 0, "and the button leaves");
+        assert_eq!(panel.app().session.active().unwrap().doc, document, "the document stays as it was");
+    }
+
+    /// Print Size at 100%, the check row of the Zoom Presets menu, turns Display Print Size at 100% Zoom off and on and
+    /// shows a change made elsewhere. It is a check box beside the radio rows of the zooms, and a click on it leaves the
+    /// view's zoom request alone.
+    #[test]
+    fn the_print_size_row_of_the_zoom_presets_menu_toggles_the_preference() {
+        const ROW: &str = "Print Size at 100%";
+        for bar in [shell_status_bar as fn(&mut VectorcraftApp, &mut Ui), super::super::document_bar::document_bar] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            app.view_mut().unwrap().request = None;
+            let mut panel = Panel::new(app, bar);
+            // Room for the whole menu, so the row at its foot is on screen.
+            panel.room(egui::vec2(1600.0, 1600.0));
+            panel.frame();
+            let checked = |panel: &mut Panel| {
+                panel.click_role("Zoom Presets", Role::BUTTON);
+                assert!(panel.shows_role(ROW, Role::MENU_ITEM_CHECK_BOX), "the row is a check box");
+                panel.toggled(ROW)
+            };
+            assert_eq!(checked(&mut panel), Some(craft::behavior::Mixed::Same(true)), "print size is on to start with");
+            panel.click_menu_item(ROW);
+            assert!(!panel.app().session.prefs.display_print_size, "a click turns it off");
+            assert!(panel.app().view().unwrap().request.is_none(), "and asks for no fit");
+            assert_eq!(checked(&mut panel), Some(craft::behavior::Mixed::Same(false)));
+            panel.click_menu_item(ROW);
+            assert!(panel.app().session.prefs.display_print_size, "the next click turns it on");
+            panel.app().run("prefs.set", json!({"key": "displayPrintSize", "value": false})).unwrap();
+            panel.frame();
+            assert_eq!(checked(&mut panel), Some(craft::behavior::Mixed::Same(false)), "a change made in Preferences shows");
+        }
     }
 
     #[test]

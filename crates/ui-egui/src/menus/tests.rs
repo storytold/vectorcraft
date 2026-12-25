@@ -2480,6 +2480,54 @@ fn precise_cursors_command_toggles_the_preference() {
     assert!(!app.session.prefs.use_precise_cursors);
 }
 
+/// Print Size at 100% turns Display Print Size at 100% Zoom off and on, reports the new state, and shows it as the
+/// checked state the palette reads.
+#[test]
+fn the_print_size_command_toggles_the_preference() {
+    const ID: &str = "view.printSize";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let start = app.session.prefs.display_print_size;
+    assert_eq!(checked(&app, ID, &json!({})), Some(start));
+    for on in [!start, start] {
+        assert_eq!(app.run(ID, json!({})).unwrap(), json!(on), "the new state");
+        assert_eq!(app.session.prefs.display_print_size, on);
+        assert_eq!(checked(&app, ID, &json!({})), Some(on));
+        assert_eq!(app.ui.engine_prefs["displayPrintSize"], json!(on), "saved with the UI state");
+    }
+    assert!(UI_COMMANDS.iter().any(|c| c.0 == ID && c.2.is_empty()), "assignable, no default key");
+}
+
+/// Reset Constrain Angle sets the angle to 0, and at 0 it changes nothing.
+#[test]
+fn the_reset_constrain_angle_command_sets_the_angle_to_0() {
+    const ID: &str = "view.resetConstrainAngle";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let untouched = app.ui.engine_prefs.clone();
+    assert_eq!(app.run(ID, json!({})).unwrap(), Value::Null);
+    assert_eq!(app.ui.engine_prefs, untouched, "nothing to save at 0");
+    app.run("prefs.set", json!({"key": "constrainAngle", "value": 30.0})).unwrap();
+    crate::prefs_dialog::snapshot(&mut app);
+    assert_eq!(app.run(ID, Value::Null).unwrap(), Value::Null);
+    assert_eq!(app.session.prefs.constrain_angle, 0.0);
+    assert_eq!(app.ui.engine_prefs["constrainAngle"], json!(0.0), "saved with the UI state");
+    assert!(UI_COMMANDS.iter().any(|c| c.0 == ID && c.2.is_empty()), "assignable, no default key");
+}
+
+/// Print Size at 100% and Reset Constrain Angle take no parameters: a call with one is refused and changes nothing.
+#[test]
+fn the_print_size_and_reset_constrain_angle_commands_refuse_parameters() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("prefs.set", json!({"key": "constrainAngle", "value": 30.0})).unwrap();
+    let print_size = app.session.prefs.display_print_size;
+    for id in ["view.printSize", "view.resetConstrainAngle"] {
+        for params in [json!({"on": true}), json!(5)] {
+            let refused = app.run(id, params.clone()).unwrap_err().to_string();
+            assert!(refused.contains("takes no parameters"), "{id} {params}: {refused}");
+        }
+    }
+    assert_eq!((app.session.prefs.display_print_size, app.session.prefs.constrain_angle), (print_size, 30.0));
+}
+
 /// The command is listed in Edit › Keyboard Shortcuts without a key and takes one the user types; with the
 /// key it is the command that runs.
 #[test]

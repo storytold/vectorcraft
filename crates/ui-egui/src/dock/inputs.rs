@@ -228,7 +228,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 alignment(app),
                 transform(app),
                 (ui.view.snap_to_point, ui.view.snap_to_grid, ui.view.rulers, ui.view.grid, ui.view.guides, ui.view.smart_guides),
-                (prefs.keyboard_increment, prefs.hide_properties_snap_options),
+                (prefs.keyboard_increment, prefs.constrain_angle, prefs.hide_properties_snap_options),
                 ui.open_panel.clone(),
                 ui.paint_popover,
                 (

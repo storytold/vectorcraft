@@ -2216,7 +2216,7 @@ pub(crate) mod tests {
     #[test]
     fn what_the_properties_panel_reads_without_a_command_runs_it() {
         type Change = fn(&mut VectorcraftApp);
-        let changes: [(&str, Change); 33] = [
+        let changes: [(&str, Change); 34] = [
             ("the reference point", |app| app.ui.transform_panel.reference_point = 0),
             ("the Align To choice", |app| app.ui.align_to = crate::panels::align::AlignTo::Artboard),
             ("the distribute spacing", |app| app.ui.align_spacing = 12.0),
@@ -2249,6 +2249,7 @@ pub(crate) mod tests {
                 app.session.prefs.numbers_without_units_are_points = !points;
             }),
             ("the keyboard increment", |app| app.session.prefs.keyboard_increment = 3.0),
+            ("Constrain Angle", |app| app.session.prefs.constrain_angle = 15.0),
             ("Scale Corners", |app| app.session.prefs.scale_corners = !app.session.prefs.scale_corners),
             ("Scale Strokes & Effects", |app| app.session.prefs.scale_strokes = !app.session.prefs.scale_strokes),
             ("new art with basic appearance", |app| app.session.prefs.new_art_basic = !app.session.prefs.new_art_basic),

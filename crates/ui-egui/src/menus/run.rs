@@ -635,6 +635,23 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
             Ok(Value::Null)
         }
+        "view.printSize" | "view.resetConstrainAngle" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
+            Err(format!("{id} takes no parameters"))
+        }
+        // The preferences themselves (Display Print Size at 100% Zoom and Constrain Angle, both on the General page), so the
+        // status bar, the dialog and the saved preferences share one value.
+        "view.printSize" => {
+            let on = !app.session.prefs.display_print_size;
+            app.run("prefs.set", json!({"key": "displayPrintSize", "value": on})).map(|_| {
+                crate::prefs_dialog::snapshot(app);
+                json!(on)
+            })
+        }
+        "view.resetConstrainAngle" if app.session.prefs.constrain_angle == 0.0 => Ok(Value::Null),
+        "view.resetConstrainAngle" => app.run("prefs.set", json!({"key": "constrainAngle", "value": 0.0})).map(|_| {
+            crate::prefs_dialog::snapshot(app);
+            Value::Null
+        }),
         "window.control" => flag(&mut app.ui.control_bar),
         "window.helpBar" => flag(&mut app.ui.help_bar),
         "window.documentBar" => {
