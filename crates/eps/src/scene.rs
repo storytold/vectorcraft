@@ -281,6 +281,12 @@ impl InkLight {
         }
         code.push_str(" 4 -1 roll pop");
         if let InkLight::Lab(_) = self {
+            // The cube roots x, y and z of a color within the ranges of L, a and b, as `roots_to_lab`
+            // gives it: y - z is b / 200, x - y is a / 500 and y is (L + 16) / 116.
+            code.push_str(" 1 index exch sub dup -0.64 lt {pop -0.64} if dup 0.635 gt {pop 0.635} if");
+            code.push_str(" 3 1 roll dup 3 1 roll sub dup -0.256 lt {pop -0.256} if dup 0.254 gt {pop 0.254} if");
+            code.push_str(" exch dup 0.137931 lt {pop 0.137931} if dup 1 gt {pop 1} if");
+            code.push_str(" dup 3 1 roll add 3 1 roll dup 3 -1 roll sub");
             // Each cube root to its share of white's light, through Lab's straight stretch near black.
             code.push_str(" 3 {dup 0.206897 gt {3 exp} {0.137931 sub 0.128419 mul} ifelse 3 1 roll} repeat");
             for (j, row) in XYZ_TO_SRGB.iter().enumerate() {

@@ -42,20 +42,24 @@ fn num(v: f32) -> String {
     if s == "-0" { "0".into() } else { s.into() }
 }
 
-/// `lab` within [`RANGE`].
-fn in_range(lab: Lab) -> [f32; 3] {
-    [lab.l.clamp(0.0, 100.0), lab.a.clamp(-128.0, 127.0), lab.b.clamp(-128.0, 127.0)]
-}
-
 /// The Lab colour space, for PDF syntax.
 fn lab_space() -> String {
     let [x, y, z] = D50.map(num);
     format!("[/Lab<</WhitePoint[{x} {y} {z}]/Range[-128 127 -128 127]>>]")
 }
 
+/// `lab` as a tint function takes it. A color past [`RANGE`] stays as it is, since the function's
+/// result is clipped to the range and a tint can be within it. A file can hold a component of any
+/// size, an infinite one included, so it stops at one that PDF can hold.
+fn written(lab: Lab) -> Lab {
+    let [l, a, b] = [lab.l, lab.a, lab.b].map(|v| v.clamp(-1000.0, 1000.0));
+    Lab::new(l, a, b)
+}
+
 /// The function from the tint of one ink to Lab: from paper white at 0 to `lab` at 1.
 fn tint_function(lab: Lab) -> String {
-    let [l, a, b] = in_range(lab).map(num);
+    let Lab { l, a, b } = written(lab);
+    let [l, a, b] = [l, a, b].map(num);
     format!("<</FunctionType 2/Domain[0 1]/Range[{RANGE}]/C0[100 0 0]/C1[{l} {a} {b}]/N 1>>")
 }
 
@@ -81,13 +85,7 @@ fn device_n_function(inks: &[LabSpot]) -> String {
     match inks {
         [(_, lab)] => tint_function(*lab),
         _ => {
-            let taken: Vec<[f32; 3]> = inks
-                .iter()
-                .map(|(_, lab)| {
-                    let [l, a, b] = in_range(*lab);
-                    lab_to_roots(Lab::new(l, a, b)).map(|root| 1.0 - root)
-                })
-                .collect();
+            let taken: Vec<[f32; 3]> = inks.iter().map(|(_, lab)| lab_to_roots(written(*lab)).map(|root| 1.0 - root)).collect();
             mix_function(&taken, FROM_ROOTS, RANGE)
         }
     }
@@ -161,6 +159,15 @@ pub(crate) fn xref_offset(pdf: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A component too large to store is read as an infinity, which PDF has no number for.
+    #[test]
+    fn an_infinite_component_is_written_as_a_number() {
+        let endless = Lab::new(55.0, f32::INFINITY, f32::NEG_INFINITY);
+        assert!(tint_function(endless).contains("/C1[55 1000 -1000]"), "{}", tint_function(endless));
+        let mix = device_n_function(&[("Endless".into(), endless), ("Sage".into(), Lab::new(70.0, -30.0, 25.0))]);
+        assert!(!mix.contains("inf") && !mix.contains("NaN"), "{mix}");
+    }
 
     #[test]
     fn only_cmyk_alternates_are_rewritten() {

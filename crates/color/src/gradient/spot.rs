@@ -16,7 +16,8 @@ const SPOT_MIX_DEPTH: u32 = 6;
 #[derive(Clone, Copy)]
 pub enum SpotMix<'a> {
     /// In CMYK when both stops are CMYK or gray, in Lab ([`lab_to_roots`]) when both inks and their
-    /// stops are Lab and print no process plates, otherwise in display RGB.
+    /// stops are Lab and print no process plates and the gradient prints no spot ink of another
+    /// model, otherwise in display RGB.
     Color,
     /// In CMYK, using the ink amounts (0..1) for each color. The separation function returns
     /// existing CMYK amounts unchanged. When stops are added to a gradient with RGB or Lab stops,
@@ -57,10 +58,25 @@ fn two_links(a: &GradientStop, b: &GradientStop) -> bool {
     a.offset < b.offset && a.swatch.is_some() && b.swatch.is_some() && a.swatch != b.swatch
 }
 
+/// The color of the spot ink that stop `s` is linked to, in full; `None` for a stop without one.
+/// `inks` keeps what `spot_ink` gave for each name, as looking one up can search all the document's
+/// swatches, and stops share names.
+fn stop_ink<'g>(s: &'g GradientStop, inks: &mut HashMap<&'g str, Option<Color>>, spot_ink: &impl Fn(&str) -> Option<Color>) -> Option<Color> {
+    let name = s.swatch.as_deref()?;
+    *inks.entry(name).or_insert_with(|| spot_ink(name))
+}
+
+/// Does stop `s` print `ink`, a spot ink that isn't defined in Lab? The inks of a gradient share one
+/// DeviceN space, which mixes them in Lab only when every one of them is.
+fn prints_other_than_lab(s: &GradientStop, ink: Option<Color>) -> bool {
+    (s.tint > 0.0 || s.plates.is_some()) && ink.is_some_and(|c| !matches!(c, Color::Lab { .. }))
+}
+
 /// The stops between `a` and `b`, two stops with the spot inks of these colors in full, that show
-/// the inks' tints overlapping (see [`Gradient::with_spot_mixes`]). Empty when the mix is a
-/// straight line or no offset lies between the two stops.
-fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, Color), mix: SpotMix) -> Vec<GradientStop> {
+/// the inks' tints overlapping (see [`Gradient::with_spot_mixes`]). `lab_inks` tells whether every
+/// spot ink the gradient prints is defined in Lab. Empty when the mix is a straight line or no
+/// offset lies between the two stops.
+fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, Color), mix: SpotMix, lab_inks: bool) -> Vec<GradientStop> {
     let in_cmyk = match mix {
         SpotMix::Color => process(&a.color).is_some() && process(&b.color).is_some(),
         SpotMix::Inks(_) => true,
@@ -68,8 +84,10 @@ fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, 
     };
     let has_plates = a.plates.is_some() || b.plates.is_some();
     let prints_plates = [a, b].iter().any(|s| s.plates.is_some_and(|p| p.iter().any(|v| *v > 0.0)));
-    let in_lab =
-        matches!(mix, SpotMix::Color) && !prints_plates && [&a.color, &b.color, &ink_a, &ink_b].into_iter().all(|c| matches!(c, Color::Lab { .. }));
+    let in_lab = lab_inks
+        && matches!(mix, SpotMix::Color)
+        && !prints_plates
+        && [&a.color, &b.color, &ink_a, &ink_b].into_iter().all(|c| matches!(c, Color::Lab { .. }));
     let plate_light = |amounts: [f32; 4]| {
         let [c, m, y, k] = amounts;
         match mix {
@@ -148,10 +166,11 @@ impl Gradient {
     /// In each channel, the light both let through is the product of what each lets through: for
     /// amounts `a` and `b` of one process ink in the two spot colors,
     /// `1 - (1 - a(1 - v))(1 - bv)` at mix position `v`. `mix` tells whether the channels are
-    /// CMYK's, display RGB's or, for two Lab inks, the cube roots of X, Y and Z, as the tint
-    /// function PDF export writes for their DeviceN space has them. The process plates interpolate in CMYK amounts, with missing
-    /// plates contributing zero ink. The two spots overlap on those mixed plates, converted to
-    /// display RGB when needed. Each spot layer comes from its stop's color and process plates.
+    /// CMYK's, display RGB's or, in a gradient whose spot inks are all Lab, the cube roots of X, Y
+    /// and Z, as in the tint functions PDF and EPS export write for a DeviceN space of such inks.
+    /// The process plates interpolate in CMYK amounts, with missing plates contributing zero ink.
+    /// The two spots overlap on those mixed plates, converted to display RGB when needed. Each spot
+    /// layer comes from its stop's color and process plates.
     ///
     /// The added stops follow the midpoint and the opacity, are unlinked, and keep a straight mix
     /// between them within half a color level, with at most 63 between two stops (126 between
@@ -166,16 +185,16 @@ impl Gradient {
         if !self.links_two_inks() {
             return None;
         }
-        // Looking a name up can search all the document's swatches, and stops share names.
         let mut inks: HashMap<&str, Option<Color>> = HashMap::new();
+        let lab_inks =
+            self.stops.iter().zip(self.drawn_stops()).all(|(s, drawn)| !drawn || !prints_other_than_lab(s, stop_ink(s, &mut inks, &spot_ink)));
         let mut stops = Vec::with_capacity(self.stops.len());
         for (i, a) in self.stops.iter().enumerate() {
             let mut added = Vec::new();
             if let Some(b) = self.stops.get(i + 1).filter(|b| two_links(a, b))
-                && let [Some(ink_a), Some(ink_b)] =
-                    [a, b].map(|s| s.swatch.as_deref().and_then(|name| *inks.entry(name).or_insert_with(|| spot_ink(name))))
+                && let [Some(ink_a), Some(ink_b)] = [a, b].map(|s| stop_ink(s, &mut inks, &spot_ink))
             {
-                added = between_inks((a, ink_a), (b, ink_b), mix);
+                added = between_inks((a, ink_a), (b, ink_b), mix, lab_inks);
             }
             let mut a = a.clone();
             if !added.is_empty() {

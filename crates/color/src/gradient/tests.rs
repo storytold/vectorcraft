@@ -64,6 +64,49 @@ fn two_lab_spot_inks_multiply_their_light() {
     assert!(matches!(middle(&other, &|name| Some(if name == "First" { coral } else { rgb })), Color::Rgb { .. }), "an RGB ink");
 }
 
+/// The inks of a gradient share one DeviceN space, so two Lab inks side by side mix in Lab only
+/// when no other stop that draws prints a spot ink of another model. A stop without a spot ink, as
+/// one added to the gradient is, leaves the mix as it was.
+#[test]
+fn two_lab_spot_inks_mix_in_lab_when_the_whole_gradient_prints_lab_inks() {
+    let (coral, sage, green) = (Color::lab(55.0, 60.0, 40.0), Color::lab(70.0, -30.0, 25.0), Color::rgb(0.2, 0.6, 0.4));
+    let third = |color: Color, swatch: Option<&str>| GradientStop { swatch: swatch.map(Into::into), ..GradientStop::new(1.0, color) };
+    let none = |color: Color| GradientStop { tint: 0.0, ..third(color, Some("Green")) };
+    let ink = |name: &str| match name {
+        "First" => Some(coral),
+        "Second" | "Third" => Some(sage),
+        _ => Some(green),
+    };
+    for (what, last, in_lab) in [
+        ("an RGB ink", third(green, Some("Green")), false),
+        ("a process color", third(Color::cmyk(0.0, 0.0, 0.5, 0.0), None), true),
+        ("paper white", third(Color::WHITE, None), true),
+        ("a third Lab ink", third(sage, Some("Third")), true),
+        ("no tint of an RGB ink", none(Color::WHITE), true),
+        (
+            "no tint of an RGB ink on a process plate",
+            GradientStop { plates: Some([0.0, 0.0, 0.5, 0.0]), ..none(Color::cmyk(0.0, 0.0, 0.5, 0.0)) },
+            false,
+        ),
+    ] {
+        let mut g = two_swatches(coral, sage);
+        g.stops[1].offset = 0.5;
+        g.stops.push(last);
+        let mixed = g.with_spot_mixes(ink, SpotMix::Color).unwrap();
+        let added: Vec<&GradientStop> = mixed.stops.iter().filter(|s| s.offset > 0.0 && s.offset < 0.5).collect();
+        assert!(!added.is_empty(), "{what}: {:?}", mixed.stops);
+        assert!(added.iter().all(|s| matches!(s.color, Color::Lab { .. }) == in_lab), "{what}: {added:?}");
+    }
+
+    // A stop that doesn't draw prints nothing: its pairs are clear.
+    let mut g = two_swatches(coral, sage);
+    g.stops[1].offset = 0.5;
+    g.stops.push(GradientStop { opacity: 0.0, ..GradientStop::new(0.75, Color::WHITE) });
+    g.stops.push(GradientStop { opacity: 0.0, ..third(green, Some("Green")) });
+    let mixed = g.with_spot_mixes(ink, SpotMix::Color).unwrap();
+    assert!(matches!(mixed.sample_keep_model(0.25).0, Color::Lab { .. }), "{:?}", mixed.stops);
+}
+
 #[test]
 fn spot_mixes_follow_the_clamped_midpoint() {
     let mut g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);

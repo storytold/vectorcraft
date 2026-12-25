@@ -1603,15 +1603,26 @@ fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
             holds(&read, &|t| channels(shown.sample(t).0));
 
             // Two Lab inks multiply their light (X, Y and Z), and the file has the canvas's RGB colors.
+            // So it does where that light is past the range of b, and where a third ink, defined in
+            // RGB, has all three multiply their RGB colors.
             let (coral, sage) = (Color::lab(55.0, 60.0, 40.0), Color::lab(70.0, -30.0, 25.0));
-            let mut d =
-                spot_gradient_doc_of(Gradient::new(kind, vec![spot_stop(0.0, "Coral Ink", coral, 1.0), spot_stop(1.0, "Sage Ink", sage, 1.0)]));
-            d.swatches.extend([spot_swatch("Coral Ink", coral), spot_swatch("Sage Ink", sage)]);
-            let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
-            let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap();
-            assert!(matches!(shown.sample_keep_model(0.5).0, Color::Lab { .. }), "{shown:?}");
-            let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
-            holds(&import(&out.bytes).unwrap().document, &|t| shown.sample(t).0.to_rgb().to_vec());
+            let (violet, azure) = (Color::lab(90.0, 100.0, -128.0), Color::lab(90.0, -20.0, -128.0));
+            for (inks, in_lab) in [
+                (vec![("Coral Ink", coral), ("Sage Ink", sage)], true),
+                (vec![("Violet Ink", violet), ("Deep Azure Ink", azure)], true),
+                (vec![("Coral Ink", coral), ("Sage Ink", sage), ("Navy Ink", navy)], false),
+            ] {
+                let last = (inks.len() - 1) as f32;
+                let stops = inks.iter().enumerate().map(|(i, (name, color))| spot_stop(i as f32 / last, name, *color, 1.0)).collect();
+                let mut d = spot_gradient_doc_of(Gradient::new(kind, stops));
+                d.swatches.extend(inks.iter().map(|(name, color)| spot_swatch(name, *color)));
+                let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
+                let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap();
+                // Halfway between the first two inks.
+                assert_eq!(matches!(shown.sample_keep_model(0.5 / last).0, Color::Lab { .. }), in_lab, "{shown:?}");
+                let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+                holds(&import(&out.bytes).unwrap().document, &|t| shown.sample(t).0.to_rgb().to_vec());
+            }
 
             let (read, _) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
             holds(&read, &|t| channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect());

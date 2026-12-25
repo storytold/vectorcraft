@@ -71,6 +71,25 @@ fn gradients_and_images_in_lab_spot_inks_have_a_lab_alternate() {
     }
 }
 
+/// The tint function that file `pdf` has for its one DeviceN space of two Lab inks, from the tints
+/// of the two to a color.
+fn mix_of(pdf: Vec<u8>) -> impl Fn([f32; 2]) -> Color {
+    let file = Pdf::new(Arc::new(pdf)).unwrap();
+    let mut functions: Vec<Function> = file
+        .objects()
+        .into_iter()
+        .filter(|o| matches!(o, Object::Stream(s) if s.dict().get::<i32>(b"FunctionType") == Some(4)))
+        .map(|o| Function::new(&o).unwrap())
+        .collect();
+    assert_eq!(functions.len(), 1, "calculator functions");
+    let mix = functions.remove(0);
+    move |tints| {
+        let out = mix.eval(tints.into_iter().collect()).unwrap();
+        let [l, a, b] = out.as_slice().try_into().unwrap();
+        Color::Lab { l, a, b }
+    }
+}
+
 /// The tint function of a DeviceN space of two inks: paper white without ink, each ink's own color
 /// at 100%, one ink's tints on the line its flat fills take, and where both print, each filters the
 /// light that the other lets through.
@@ -78,19 +97,7 @@ fn gradients_and_images_in_lab_spot_inks_have_a_lab_alternate() {
 fn a_mix_of_lab_spot_inks_multiplies_their_light() {
     let mut d = doc(ColorMode::Rgb);
     rect(&mut d, gradient(coral(), sage()));
-    let file = Pdf::new(Arc::new(pdf(&d, json!({})))).unwrap();
-    let functions: Vec<Function> = file
-        .objects()
-        .into_iter()
-        .filter(|o| matches!(o, Object::Stream(s) if s.dict().get::<i32>(b"FunctionType") == Some(4)))
-        .map(|o| Function::new(&o).unwrap())
-        .collect();
-    let [mix] = &functions[..] else { panic!("{} functions", functions.len()) };
-    let color = |tints: [f32; 2]| -> Color {
-        let out = mix.eval(tints.into_iter().collect()).unwrap();
-        let [l, a, b] = out.as_slice().try_into().unwrap();
-        Color::Lab { l, a, b }
-    };
+    let color = mix_of(pdf(&d, json!({})));
     let half_coral = Lab::new(77.5, 30.0, 20.0);
     let [paper, over, under] = [Lab::new(100.0, 0.0, 0.0), half_coral, Lab::new(70.0, -30.0, 25.0)].map(lab_to_xyz);
     let both = xyz_to_lab([0, 1, 2].map(|i| over[i] * under[i] / paper[i]));
@@ -108,6 +115,31 @@ fn a_mix_of_lab_spot_inks_multiplies_their_light() {
     let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).expect("two inks printed over each other");
     assert!(shown.stops.len() > 2, "{:?}", shown.stops);
     for s in &shown.stops {
+        let written = color([1.0 - s.offset, s.offset]);
+        assert!(near(written, s.color), "at {}: {written:?} is not {:?}", s.offset, s.color);
+    }
+}
+
+/// A document can hold an ink past Lab's range of a and b, which `/Range` clips only once the tint
+/// is worked out: its tints and its mixes are those the canvas shows.
+#[test]
+fn an_ink_past_the_lab_range_has_the_canvas_colors() {
+    let deep = Color::Lab { l: 55.0, a: 150.0, b: 40.0 };
+    let mut d = doc(ColorMode::Rgb);
+    add_spot(&mut d, "Deep Red", deep);
+    let paint = gradient(spot("Deep Red", deep), sage());
+    rect(&mut d, paint.clone());
+    let out = pdf(&d, json!({}));
+    assert!(text(&out).contains("/C0[100 0 0]/C1[55 150 40]/N 1"), "{}", text(&out));
+    let color = mix_of(out);
+    for (tints, want) in [([0.5, 0.0], deep.tinted(0.5)), ([1.0, 0.0], Color::Lab { l: 55.0, a: 127.0, b: 40.0 })] {
+        assert!(near(color(tints), want), "{tints:?}: {:?} is not {want:?}", color(tints));
+    }
+    let Paint::Gradient(g) = paint else { panic!() };
+    let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).expect("two inks printed over each other");
+    let [_, between @ .., _] = &shown.stops[..] else { panic!("{:?}", shown.stops) };
+    assert!(!between.is_empty());
+    for s in between {
         let written = color([1.0 - s.offset, s.offset]);
         assert!(near(written, s.color), "at {}: {written:?} is not {:?}", s.offset, s.color);
     }
