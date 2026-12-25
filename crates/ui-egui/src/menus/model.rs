@@ -115,9 +115,12 @@ pub(crate) fn home_key(app: &VectorcraftApp) -> (Option<u64>, usize) {
 
 /// Whether the Home screen is up: chosen with the Home button (`app.home`), or no document is open
 /// and Preferences › General › Show The Home Screen When No Documents Are Open is on (#394). Off,
-/// an app with no document shows an empty window, and the Home button still opens the screen.
+/// an app with no document shows an empty window, and the Home button still opens the screen. With
+/// the Application Frame off ([`crate::application_frame`]) only the Home button opens it, so that
+/// it does not cover the desktop.
 pub(crate) fn home_showing(app: &VectorcraftApp) -> bool {
-    app.ui.home == Some(home_key(app)) || (app.session.active().is_none() && app.session.prefs.show_home_screen)
+    app.ui.home == Some(home_key(app))
+        || (app.session.active().is_none() && app.session.prefs.show_home_screen && !crate::application_frame::see_through(app))
 }
 
 /// A label the layout writes itself, in the UI language: `{app}` is filled in before the lookup
@@ -186,6 +189,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
     prefs.repeat_options_on_make.hash(&mut h);
+    crate::application_frame::menu_key(app).hash(&mut h);
     prefs.menu_toggle_checkmarks.hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Appearance, Effect, ImageBlob, Node, NodeId, NodeKind, PatternDef};
 
-use super::envelope::{Shared, Spent, warped_alike};
+use super::envelope::{Shared, Spent, copied_alike, copies, warped_alike};
 
 /// `object`, an image, with `appearance` as its drawn look shows it: with its geometry effects and
 /// without its opacity mask and its shadows, glows, feathers and blurs, which a drawn look doesn't
@@ -91,7 +91,11 @@ pub(crate) fn image_draws_as(
     for n in [&mut live, &mut drawn] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    Some(warped_alike(&live, &drawn, None, NodeId(0), &Shared { patterns, images }, &[], &mut Spent::default()))
+    let shared = Shared { patterns, images };
+    Some(match copies(appearance) {
+        0 => warped_alike(&live, &drawn, None, NodeId(0), &shared, &[], &mut Spent::default()),
+        made => copied_alike(&live, &drawn, made, None, NodeId(0), &shared),
+    })
 }
 
 /// Take the effects off `n` and everything in it.

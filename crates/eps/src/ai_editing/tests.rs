@@ -1696,8 +1696,29 @@ fn strokes_in_inline_graphics_scale_with_the_type_alone() {
     assert!((stroke.width - 6.0).abs() < 0.01, "{}", stroke.width);
 }
 
-/// A scaled instance of a symbol with 9-slice guides is written as the canvas draws it: the corner
-/// keeps its size while the rest stretches.
+/// What `doc`'s first layer draws: the boxes of its paths, rounded to a point, symbol instances
+/// placed as the canvas draws them.
+fn drawn_sizes(doc: &Document) -> Vec<(i64, i64)> {
+    let mut all = vec![];
+    for n in doc.layers[0].children().unwrap() {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let art = &doc.symbols.iter().find(|s| s.name == *symbol).unwrap().art;
+                paths(&[Arc::new(doc.place_symbol_art(symbol, art, *xf).unwrap())], &mut all);
+            }
+            _ => paths(std::slice::from_ref(n), &mut all),
+        }
+    }
+    all.iter().filter_map(|p| p.geometric_bounds()).map(|b| (b.width().round() as i64, b.height().round() as i64)).collect()
+}
+
+/// `symbol`'s 9-slice guides in `doc` as `[left, top, right, bottom]`, to nine decimals.
+fn slices(doc: &Document, symbol: &str) -> Option<[f64; 4]> {
+    doc.symbol_nine_slice(symbol).map(|g| [g.left, g.top, g.right, g.bottom].map(|v| (v * 1e9).round() / 1e9))
+}
+
+/// A scaled instance of a symbol with 9-slice guides stays an instance with them: the corner keeps
+/// its size while the rest stretches.
 #[test]
 fn a_scaled_nine_slice_symbol_instance_keeps_its_corner_size() {
     let mut doc = Document::new(400.0, 400.0);
@@ -1714,19 +1735,18 @@ fn a_scaled_nine_slice_symbol_instance_keeps_its_corner_size() {
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
     doc.insert(Some(layer), usize::MAX, instance).unwrap();
     let back = read_back(&doc);
-    let mut all = vec![];
-    paths(back.layers[0].children().unwrap(), &mut all);
-    let sizes: Vec<(i64, i64)> =
-        all.iter().filter_map(|p| p.geometric_bounds()).map(|b| (b.width().round() as i64, b.height().round() as i64)).collect();
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(slices(&back, "S"), Some([0.25; 4]));
+    let sizes = drawn_sizes(&back);
     assert!(sizes.contains(&(10, 10)), "the corner keeps its size: {sizes:?}");
     assert!(sizes.contains(&(200, 150)), "the frame is scaled: {sizes:?}");
 }
 
-/// A scaled instance of a symbol whose left 9-slice guide lies outside its art is written as the
-/// canvas draws it: the corner square is in the center column, which runs 0..75 in the art and
-/// 0..175 in the instance, so it is about 23 wide. The editing copy read alone has no guides.
+/// A scaled instance of a symbol whose left 9-slice guide lies outside its art stays an instance
+/// with that guide: the corner square is in the center column, which runs 0..75 in the art and
+/// 0..175 in the instance, so it is about 23 wide.
 #[test]
-fn a_nine_slice_instance_with_a_guide_outside_its_art_is_written_as_drawn() {
+fn a_nine_slice_instance_with_a_guide_outside_its_art_stays_an_instance() {
     let mut doc = Document::new(400.0, 400.0);
     let layer = doc.layers[0].id;
     let square = |doc: &mut Document, r: Rect| {
@@ -1741,13 +1761,163 @@ fn a_nine_slice_instance_with_a_guide_outside_its_art_is_written_as_drawn() {
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
     doc.insert(Some(layer), usize::MAX, instance).unwrap();
     let back = read_back(&doc);
-    let mut all = vec![];
-    paths(back.layers[0].children().unwrap(), &mut all);
-    let sizes: Vec<(i64, i64)> =
-        all.iter().filter_map(|p| p.geometric_bounds()).map(|b| (b.width().round() as i64, b.height().round() as i64)).collect();
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(slices(&back, "S"), Some([-0.25, 0.25, 0.25, 0.25]));
+    let sizes = drawn_sizes(&back);
     assert!(sizes.contains(&(23, 10)), "the corner stretches with the center column: {sizes:?}");
     assert!(sizes.contains(&(200, 150)), "the frame is scaled: {sizes:?}");
-    assert!(back.symbol_nine_slice("S").is_none());
+}
+
+/// A 40 × 20 symbol `S` of a square in the middle of a rectangle, with 9-slice guides 10 pt from
+/// the left, 4 pt from the right, 2 pt from the top and 5 pt from the bottom, and an instance of it
+/// placed by `xf`.
+fn sliced_document(xf: Affine) -> Document {
+    let mut doc = Document::new(400.0, 400.0);
+    let frame = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 20.0), LEAF);
+    let middle = square(&mut doc, Rect::new(15.0, 5.0, 25.0, 10.0), Color::BLACK);
+    let art = group(&mut doc, vec![frame, middle], false);
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    doc.set_symbol_nine_slice("S", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+    let one = instance(&mut doc, "S", xf);
+    doc.insert(Some(doc.layers[0].id), usize::MAX, one).unwrap();
+    doc
+}
+
+/// A symbol's export type and 9-slice guides are entries of its art's dictionary after its
+/// registration point, the guides in points from the lower-left corner of the art, and are read
+/// back. A symbol without guides that is a Movie Clip has neither entry.
+#[test]
+fn a_symbols_export_type_and_nine_slice_guides_are_written_and_read_back() {
+    let mut doc = sliced_document(Affine::scale(2.0));
+    doc.set_symbol_export_type("S", vectorcraft_doc::SymbolExportType::Graphic);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let p = shown(&out.program);
+    let entries = "%_5 /Int (AI13PatternRegistrationType) ,\n%_1 /Int (AI13PatternExportType) ,\n%_1 /Bool (AI13PatternEnableGuides) ,\n\
+                   %_10 36 18 5 0 0 /RealMatrix\n%_ (AI13Pattern9SliceScalingGridKey) ,\n%_;\n";
+    assert!(p.contains(entries), "{p}");
+    let back = read_back(&doc);
+    assert_eq!(back.symbol_export_type("S"), vectorcraft_doc::SymbolExportType::Graphic);
+    assert_eq!(slices(&back, "S"), Some([0.25, 0.1, 0.1, 0.25]));
+    doc.set_symbol_export_type("S", vectorcraft_doc::SymbolExportType::MovieClip);
+    doc.set_symbol_nine_slice("S", None);
+    let p = program_shown(&doc);
+    assert!(p.contains("%_5 /Int (AI13PatternRegistrationType) ,\n%_;\n"), "{p}");
+    let back = read_back(&doc);
+    assert_eq!((back.symbol_export_type("S"), slices(&back, "S")), (vectorcraft_doc::SymbolExportType::MovieClip, None));
+}
+
+/// A symbol made in the app keeps its art in a square with its natural size beside it. With
+/// 9-slice guides, its definition holds the art at that size, where the guides cut it, and its
+/// instances are placed from there: they come back in place and draw the same.
+#[test]
+fn a_nine_slice_symbol_is_written_at_its_natural_size() {
+    let mut doc = Document::new(400.0, 400.0);
+    let frame = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+    let middle = square(&mut doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+    let art = group(&mut doc, vec![frame, middle], false);
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"S": [80.0, 40.0]}));
+    assert_eq!(doc.symbol_natural_xf("S"), Affine::scale_non_uniform(4.0, 2.0));
+    doc.set_symbol_nine_slice("S", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+    // Twice the natural size.
+    let one = instance(&mut doc, "S", Affine::translate((30.0, 10.0)) * Affine::scale_non_uniform(8.0, 4.0));
+    doc.insert(Some(doc.layers[0].id), usize::MAX, one).unwrap();
+    let p = program_shown(&doc);
+    assert!(p.contains("%_20 72 36 10 0 0 /RealMatrix\n"), "{p}");
+    let back = read_back(&doc);
+    let NodeKind::SymbolInstance { xf, .. } = &back.layers[0].children().unwrap()[0].kind else { panic!("an instance") };
+    assert_eq!(xf.as_coeffs().map(r3), [2.0, 0.0, 0.0, 2.0, 30.0, 10.0].map(r3));
+    assert_eq!(slices(&back, "S"), Some([0.25, 0.1, 0.1, 0.25]));
+    assert_eq!(drawn_sizes(&back), drawn_sizes(&doc));
+}
+
+/// The part between a symbol's 9-slice guides takes up what the parts outside them don't: an
+/// instance that stretches it more than 100 times is written as its art, though it scales the
+/// symbol as a whole less than that. The columns outside the guides of the 40 pt wide symbol are 35%
+/// of it, so 66 times the width stretches the rest 101 times, and 65 times stretches it 99.5 times.
+#[test]
+fn a_nine_slice_instance_that_stretches_its_middle_too_far_is_written_as_its_art() {
+    for (scale, live) in [(65.0, true), (66.0, false)] {
+        let doc = sliced_document(Affine::scale_non_uniform(scale, 1.0));
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::SYMBOL_ART), !live, "{scale}: {warnings:?}");
+        let back = read_back(&doc);
+        assert_eq!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), live, "{scale}");
+        assert_eq!(drawn_sizes(&back)[0], ((40.0 * scale) as i64, 20), "{scale}");
+    }
+}
+
+/// The 9-slice guides of a symbol whose art has no height, which no scale can cut, are left out
+/// with a warning, and its instance stays one.
+#[test]
+fn nine_slice_guides_of_a_flat_symbol_are_reported() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut line = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 0.0), LEAF);
+    line.appearance = Appearance::basic(Paint::None, solid(Color::BLACK), 2.0).into();
+    doc.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
+    doc.set_symbol_nine_slice("Line", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let one = instance(&mut doc, "Line", Affine::translate((20.0, 20.0)));
+    doc.insert(Some(doc.layers[0].id), usize::MAX, one).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_GUIDES]);
+    let back = read_back(&doc);
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(slices(&back, "Line"), None);
+}
+
+/// The 9-slice guides of a symbol whose definition can't hold the box they cut are left out with a
+/// warning: art with an Offset Path, which the definition holds as its result, and art with a
+/// brushed stroke, whose brush art reaches past its weight. An instance that only moves the symbol
+/// stays one, and a scaled one, which other apps would scale whole, is written as its art.
+#[test]
+fn nine_slice_guides_of_art_that_draws_past_their_box_are_reported() {
+    for brushed in [false, true] {
+        for (xf, live) in [(Affine::translate((20.0, 20.0)), true), (Affine::scale(2.0), false)] {
+            let mut doc = sliced_document(xf);
+            let art = Arc::make_mut(&mut doc.symbols[0].art);
+            let frame = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+            if brushed {
+                frame.appearance = Appearance::basic(Paint::None, solid(Color::BLACK), 1.0).into();
+                frame.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+            } else {
+                frame.appearance.effects.push(fx("path.offsetPath", serde_json::json!({"offset": 6.0})));
+            }
+            let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+            assert!(warnings.iter().any(|w| w == writer::SYMBOL_GUIDES), "brushed: {brushed}, {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w == writer::SYMBOL_ART), !live, "brushed: {brushed}, {warnings:?}");
+            let back = read_back(&doc);
+            assert_eq!(slices(&back, "S"), None, "brushed: {brushed}");
+            assert_eq!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), live, "brushed: {brushed}");
+        }
+    }
+}
+
+/// A stroke that is written as its outline is part of the box the symbol's art has when it is read
+/// back. An outside stroke on the 40 × 20 frame makes that box 44 × 24, where the same guides are other
+/// fractions, so they are left out with a warning, also those of a symbol that shows this one. An
+/// inside stroke on the filled frame, or an outside one on the square in the middle, leaves the box as
+/// it is, and the guides are kept.
+#[test]
+fn nine_slice_guides_of_art_that_outlined_strokes_enlarge_are_reported() {
+    use vectorcraft_doc::StrokeAlign;
+    for (part, align, kept) in [(0, StrokeAlign::Outside, false), (0, StrokeAlign::Inside, true), (1, StrokeAlign::Outside, true)] {
+        let what = format!("{align:?} on part {part}");
+        let mut doc = sliced_document(Affine::translate((20.0, 20.0)));
+        let art = Arc::make_mut(&mut doc.symbols[0].art);
+        let stroked = Arc::make_mut(&mut art.children_mut().unwrap()[part]);
+        stroked.appearance = Appearance::basic(solid(LEAF), solid(Color::BLACK), 2.0).into();
+        stroked.appearance.stroke_mut().unwrap().align = align;
+        let outer = instance(&mut doc, "S", Affine::IDENTITY);
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        doc.set_symbol_nine_slice("Outer", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::SYMBOL_GUIDES), !kept, "{what}: {warnings:?}");
+        let back = read_back(&doc);
+        for name in ["S", "Outer"] {
+            let near = |g: [f64; 4]| g.iter().zip([0.25, 0.1, 0.1, 0.25]).all(|(a, b)| (a - b).abs() < 1e-3);
+            assert_eq!(slices(&back, name).map(near), kept.then_some(true), "{what}: {name}, {:?}", slices(&back, name));
+        }
+    }
 }
 
 /// Nested symbols whose instances multiply, written as their art (on a large canvas), stop at
@@ -2557,32 +2727,39 @@ fn a_group_fill_in_a_pattern_tile_is_written() {
 }
 
 /// A pattern fill written as its tiles (its pattern can't be defined) that would place more tiles than
-/// a fill places is written as the shape filled gray, as a pattern that isn't found is, instead of
-/// as nothing.
+/// a fill places is written as the shape in the color of its art, with that art's opacity and blend
+/// mode, and gray when the art gives no color.
 #[test]
-fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
-    let mut doc = Document::new(1200.0, 1200.0);
-    let layer = doc.layers[0].id;
-    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
-    let tiny = vectorcraft_doc::PatternDef {
-        tile: Rect::new(0.0, 0.0, 1.0, 1.0),
-        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
-        ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
-    };
-    doc.patterns.push(tiny);
-    let filled = Node::path(
-        doc.alloc_id(),
-        shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
-        Appearance::basic(Paint::Pattern { pattern: "Tiny".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
-    );
-    doc.insert(Some(layer), usize::MAX, filled).unwrap();
-    let back = as_tiles(|| read_back(&doc));
-    let mut all = vec![];
-    paths(back.layers[0].children().unwrap(), &mut all);
-    let gray = paint(&solid(Color::gray(0.5)));
-    assert!(all.iter().any(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == gray)), "{}", all.len());
-    let out = as_tiles(|| export_ai_editing(&doc, &opts()).unwrap());
-    assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+fn a_pattern_fill_of_too_many_tiles_is_written_as_one_color() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    for (fill, color) in [(solid(red), red), (vectorcraft_doc::pattern::pattern_paint("Other"), Color::gray(0.5))] {
+        let mut doc = Document::new(1200.0, 1200.0);
+        let layer = doc.layers[0].id;
+        let mut dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Appearance::basic(fill, Paint::None, 0.0));
+        (dot.opacity, dot.blend) = (0.4, BlendMode::Multiply);
+        let tiny = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 1.0, 1.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Tiny", vec![Arc::new(dot)])
+        };
+        doc.patterns.push(tiny);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(100.0, 100.0, 1100.0, 1100.0)),
+            Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiny"), Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        let back = as_tiles(|| read_back(&doc));
+        let mut all = vec![];
+        paths(back.layers[0].children().unwrap(), &mut all);
+        let shape = all.iter().find(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == paint(&solid(color))));
+        let shape = shape.unwrap_or_else(|| panic!("{color:?}: no such shape in {}", all.len()));
+        // The gray stands for art that isn't looked at, so it has none of its transparency.
+        let look = if color == red { (0.4, BlendMode::Multiply) } else { (1.0, BlendMode::Normal) };
+        assert!((shape.opacity - look.0).abs() < 0.01 && shape.blend == look.1, "{color:?}: {} {:?}", shape.opacity, shape.blend);
+        let out = as_tiles(|| export_ai_editing(&doc, &opts()).unwrap());
+        assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+    }
 }
 
 /// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of
@@ -5233,6 +5410,40 @@ fn an_image_in_a_pattern_tile_reads_back_in_its_tile() {
     }
 }
 
+/// An image in the tile of a pattern that another pattern's tile is filled with is written where each
+/// of the inner tiles is placed, by the inner paint's transform and the tile's offset.
+#[test]
+fn an_image_in_a_nested_patterns_tile_is_placed_with_its_tile() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let xf = Affine::translate((33.0, 0.0)) * Affine::scale(5.0);
+    let pic = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut inner = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(pic)]);
+    inner.tile = Rect::new(33.0, 0.0, 53.0, 20.0);
+    let half = Affine::scale(0.5);
+    let fill = vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Pic".into(), xf: half }))];
+    let filled = painted(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), fill);
+    let mut outer = vectorcraft_doc::PatternDef::new("Outer", vec![Arc::new(filled)]);
+    outer.tile = Rect::new(0.0, 0.0, 20.0, 10.0);
+    doc.patterns.extend([inner, outer]);
+    let fill = vec![AppearanceItem::Fill(FillLayer::new(vectorcraft_doc::pattern::pattern_paint("Outer")))];
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 80.0)), fill);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let mut corners = vec![];
+    for art in &back.pattern("Outer").expect("the outer pattern is defined").art {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let r = im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 3.0, 2.0));
+                corners.push([r.x0, r.y0, r.x1, r.y1].map(|v| (v * 100.0).round() as i64));
+            }
+        });
+    }
+    corners.sort_unstable();
+    // Two inner tiles of 10 x 10 pt, each with the 15 x 10 pt image at half its size, in 1/100 pt.
+    assert_eq!(corners, [[0, 0, 750, 500], [1000, 0, 1750, 500]]);
+}
+
 /// @yoriswind's check from #10321: both matrices `.ai` save writes for an image in a pattern's tile
 /// (the `Xh` and the raster's own) are in the canvas's space turned y up about art space's origin,
 /// as Illustrator writes them, and the image reopens with the same place and pixels. A round trip
@@ -6117,6 +6328,32 @@ fn freeform_gradients_leave_envelopes_and_symbols_live() {
     let live = kept.iter().map(|n| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Badge")).collect::<Vec<_>>();
     assert_eq!(live, [true, false], "{kept:?}");
     assert!(holds_a_mesh(&back), "{:?}", back.symbols);
+}
+
+/// 9-slice guides cut the mesh of a freeform gradient where the canvas mixes the colors again, so
+/// only instances that move such a symbol stay live, inside another symbol too.
+#[test]
+fn an_instance_of_a_nine_slice_symbol_with_a_freeform_gradient_is_live_only_when_moved() {
+    let moved = Affine::translate((40.0, 10.0));
+    let halved = moved * Affine::scale(0.5);
+    let live = |place: Affine, outer: Option<Affine>| {
+        let mut doc = Document::new(200.0, 100.0);
+        let art = freeform_square(&mut doc, Rect::new(0.0, 0.0, 40.0, 40.0));
+        doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+        doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let mut one = instance(&mut doc, "Badge", place);
+        if let Some(outer) = outer {
+            let art = group(&mut doc, vec![one], false);
+            doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(art) });
+            one = instance(&mut doc, "Holder", outer);
+        }
+        doc.insert(Some(doc.layers[0].id), usize::MAX, one).unwrap();
+        matches!(read_back(&doc).layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. })
+    };
+    assert!(live(moved, None));
+    assert!(!live(halved, None));
+    assert!(live(moved, Some(moved)));
+    assert!(!live(moved, Some(halved)));
 }
 
 /// Art that would open in other colors than it is drawn in is written as drawn: an envelope of a
@@ -12314,9 +12551,10 @@ fn type_with_an_effect_keeps_its_variable() {
 /// Type is still written as its outlines, with the warning, where its appearance is one the reader
 /// wouldn't read back (a gradient fill, a pattern fill, a Warp, a brush, dashes aligned to corners),
 /// its story leaves out what it paints (an underline, its type path's fill, a character's pattern that
-/// can't be written as a pattern: bricks, one repeat of them past the object limit) or it is somewhere
-/// a style isn't written on type (in perspective, a thread, an opacity mask's art, a symbol, a large
-/// canvas, a clipping object). Neither its story nor a style of its own is left behind.
+/// can't be written as a pattern: bricks, one repeat of them past the object limit), it is in a thread
+/// with a frame whose appearance is one of these, or it is somewhere a style isn't written on type (in
+/// perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither its story
+/// nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
@@ -12391,15 +12629,15 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
             put(doc, n);
         }),
-        ("a thread", |doc| {
+        ("a thread with a Warp on one frame", |doc| {
             use vectorcraft_doc::{TextKind, TextObject};
             let mut frames = vec![];
-            for (y, text) in [(10.0, "One story in two frames"), (60.0, "")] {
+            for (y, text, effect) in [(10.0, "One story ", drop_shadow()), (60.0, "in two frames", fx("warp.arc", serde_json::json!({})))] {
                 let mut t = TextObject::point(craft_geom::Point::ZERO, text, style(12.0, Color::BLACK));
                 t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, y, 90.0, y + 20.0)) };
                 t.xf = Affine::IDENTITY;
                 let mut n = text_node(doc, t);
-                n.appearance.effects = vec![drop_shadow()];
+                n.appearance.effects = vec![effect];
                 frames.push(n.id);
                 put(doc, n);
             }
@@ -12432,6 +12670,353 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         assert!(!text.contains("/AI11Text :") && !text.contains("%AI11_BeginTextDocument"), "{name}: {text}");
         assert!(!text.contains("1 (Anon 1) XW"), "{name}: {text}");
     }
+}
+
+/// Area type threaded through a frame for each of `slices`, side by side from the left, each frame
+/// holding its slice of the story and named after its place in the thread, in a document it fills.
+fn threaded_slices(slices: &[&str]) -> (Document, Vec<NodeId>) {
+    let mut doc = one_swatch_document(100.0 * slices.len() as f64, 100.0);
+    let mut ids = vec![];
+    for (i, slice) in slices.iter().enumerate() {
+        let x = 100.0 * i as f64;
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, slice, style(12.0, Color::BLACK));
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x + 10.0, 10.0, x + 90.0, 60.0)) };
+        t.xf = Affine::IDENTITY;
+        let n = named(text_node(&mut doc, t), &format!("Frame {i}"));
+        ids.push(n.id);
+        put(&mut doc, n);
+    }
+    doc.text_threads.push(ids.clone());
+    (doc, ids)
+}
+
+/// `doc`, whose one thread is `ids`, is written with `warnings` alone, as one story that each frame
+/// names once as its own frame, the same story as without the frames' appearances; it comes back as
+/// one thread of the same frames in the same order, with the whole story in the first, each at its
+/// place with its state, transparency, opacity mask and appearance. The program is returned.
+fn assert_thread_kept(doc: &Document, ids: &[NodeId], warnings: &[&str], what: &str) -> String {
+    let out = export_ai_editing(doc, &opts()).unwrap();
+    assert_eq!(out.warnings, warnings, "{what}");
+    let text = program(doc);
+    assert_eq!(text.matches("/AI11Text :").count(), ids.len(), "{what}: one text object each: {text}");
+    assert_eq!(text.matches("0 /StoryIndex ,").count(), ids.len(), "{what}: all name one story: {text}");
+    for i in 0..ids.len() {
+        assert_eq!(text.lines().filter(|l| l.trim_start_matches("%_") == format!("{i} /FrameIndex ,")).count(), 1, "{what}: frame {i}: {text}");
+    }
+    let mut plain = doc.clone();
+    for id in ids {
+        plain.node_mut(*id).unwrap().appearance = Appearance::default().into();
+    }
+    let plain = program(&plain);
+    assert!(!plain.contains("(Anon "), "{what}: type without an appearance has no style: {plain}");
+    assert_eq!(text_document_bytes(&text), text_document_bytes(&plain), "{what}: the story is written once, as without appearances");
+
+    let back = read_back(doc);
+    let [thread] = back.text_threads.as_slice() else { panic!("{what}: one thread: {:?}", back.text_threads) };
+    assert_eq!(thread.len(), ids.len(), "{what}");
+    let story: String = ids.iter().map(|id| story_of(doc, *id)).collect();
+    assert_eq!(story_of(&back, thread[0]), story, "{what}");
+    for (got, want) in thread.iter().zip(ids) {
+        let (got, want) = (back.node(*got).unwrap(), doc.node(*want).unwrap());
+        assert_eq!(got.name, want.name, "{what}");
+        let frame = |n: &Node| {
+            let NodeKind::Text(t) = &n.kind else { panic!("{what}: type: {n:?}") };
+            let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("{what}: area type: {n:?}") };
+            let b = frame.transformed(t.xf).to_bezpath().bounding_box();
+            [b.x0, b.y0, b.x1, b.y1].map(r3)
+        };
+        assert_eq!(frame(got), frame(want), "{what}: {:?}", want.name);
+        let state = |n: &Node| (n.visible, n.locked, r3(f64::from(n.opacity)), n.blend);
+        assert_eq!(state(got), state(want), "{what}: {:?}", want.name);
+        let mask =
+            |n: &Node| n.extras().mask.as_ref().map(|m| (m.clip, m.invert, m.art.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(r3))));
+        assert_eq!(mask(got), mask(want), "{what}: {:?}", want.name);
+        assert!(writer::same_appearance(&got.appearance, &want.appearance), "{what}: {:?}\n{:?}\n{:?}", want.name, got.appearance, want.appearance);
+    }
+    text
+}
+
+/// The characters type `id` of `doc` holds.
+fn story_of(doc: &Document, id: NodeId) -> String {
+    match &doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t.plain_text(),
+        other => panic!("type: {other:?}"),
+    }
+}
+
+/// A fill in `SKY` under a stroke, both over the characters.
+fn sky_over_type() -> Appearance {
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(solid(Color::rgb(0.9, 0.2, 0.1)), 1.0));
+    Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(SKY))), stroke], ..Appearance::default() }
+}
+
+/// Threaded type whose frames have fills, strokes or effects of their own stays one thread of type,
+/// each frame with its own appearance: every frame with one, only the middle one, a different one
+/// on each (two of them with geometry effects, which draw the frame as outlines), and a last frame
+/// that the story doesn't reach.
+#[test]
+fn threaded_type_keeps_the_appearance_of_each_frame() {
+    let shadow = || Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+    let grown = || {
+        let offset = fx("path.offsetPath", serde_json::json!({"offset": 3.0}));
+        let fill = FillLayer { effects: vec![offset], ..FillLayer::new(solid(SKY)) };
+        Appearance { items: vec![AppearanceItem::Fill(fill)], effects: vec![drop_shadow()], contents_index: Some(1) }
+    };
+    let moved = || Appearance { effects: vec![fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0}))], ..Appearance::default() };
+    let slices = ["One story ", "in three ", "frames"];
+    type Styled = [Option<Appearance>; 3];
+    let cases: [(&str, [&str; 3], Styled, usize); 5] = [
+        ("one style on every frame", slices, [Some(shadow()), Some(shadow()), Some(shadow())], 1),
+        ("a style on the middle frame", slices, [None, Some(sky_over_type()), None], 1),
+        ("a style on the last frame", slices, [None, None, Some(shadow())], 1),
+        ("a style for each frame", slices, [Some(sky_over_type()), Some(grown()), Some(moved())], 3),
+        ("an empty last frame", ["One story ", "in one", ""], [Some(shadow()), None, Some(sky_over_type())], 2),
+    ];
+    for (what, slices, styled, styles) in cases {
+        let (mut doc, ids) = threaded_slices(&slices);
+        let count = styled.iter().flatten().count();
+        for (id, ap) in ids.iter().zip(styled) {
+            if let Some(ap) = ap {
+                doc.node_mut(*id).unwrap().appearance = ap.into();
+            }
+        }
+        let text = assert_thread_kept(&doc, &ids, &[], what);
+        assert_eq!(text.lines().filter(|l| l.starts_with("1 (Anon ") && l.ends_with(") XW")).count(), count, "{what}: {text}");
+        assert_eq!(
+            text.matches("/ActiveStyle :").count(),
+            styles + program(&threaded_slices(&slices).0).matches("/ActiveStyle :").count(),
+            "{what}: {text}"
+        );
+    }
+}
+
+/// The frames of a thread keep their appearances whatever order they are stacked in: the last one at
+/// the bottom, the second one hidden and locked, the first one on another layer at half opacity in
+/// Multiply.
+#[test]
+fn threaded_type_with_appearances_is_written_in_any_order() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    for id in &ids {
+        doc.node_mut(*id).unwrap().appearance = sky_over_type().into();
+    }
+    let nodes: Vec<Node> = ids.iter().map(|id| doc.node(*id).unwrap().clone()).collect();
+    for id in &ids {
+        doc.remove(*id).unwrap();
+    }
+    let over = doc.add_layer(Some("Over"));
+    let [first, mut second, third] = nodes.try_into().unwrap_or_else(|_| panic!("three frames"));
+    (second.visible, second.locked) = (false, true);
+    put(&mut doc, third);
+    put(&mut doc, second);
+    doc.insert(Some(over), usize::MAX, see_through(first, 0.5, BlendMode::Multiply)).unwrap();
+    doc.text_threads = vec![ids.clone()];
+    assert_thread_kept(&doc, &ids, &[], "last frame at the bottom");
+}
+
+/// Frames with an appearance of their own and an opacity mask keep both.
+#[test]
+fn threaded_type_with_appearances_and_opacity_masks_keeps_both() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    for id in &ids {
+        doc.node_mut(*id).unwrap().appearance.effects = vec![drop_shadow()];
+    }
+    assert_eq!(mask_each_type(&mut doc), 3);
+    let text = assert_thread_kept(&doc, &ids, &[], "a mask on every frame");
+    assert_eq!(text.matches("(AI9_Mask)").count(), 3, "{text}");
+}
+
+/// A frame without an appearance of its own whose underline the text document leaves out only warns,
+/// as in a thread without appearances: the other frames keep theirs.
+#[test]
+fn a_plain_frame_that_loses_attributes_leaves_its_thread_type() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    doc.node_mut(ids[0]).unwrap().appearance = sky_over_type().into();
+    let NodeKind::Text(t) = &mut doc.node_mut(ids[2]).unwrap().kind else { panic!("type") };
+    t.runs[0].style.underline = true;
+    assert_thread_kept(&doc, &ids, &[writer::TYPE_ATTRIBUTES], "an underline in the last frame");
+}
+
+/// A frame whose own effect is hidden draws nothing but its characters: its thread stays type, with
+/// the warning, when a paragraph split between two frames has other attributes in the second, as it
+/// does without the effect.
+#[test]
+fn a_hidden_effect_leaves_a_thread_with_a_split_paragraph_type() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+    doc.node_mut(ids[0]).unwrap().appearance.effects = vec![vectorcraft_doc::Effect { visible: false, ..drop_shadow() }];
+    let NodeKind::Text(t) = &mut doc.node_mut(ids[1]).unwrap().kind else { panic!("type") };
+    t.set_paragraph_styles(vec![vectorcraft_doc::ParaStyle { left_indent: 9.0, ..Default::default() }]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    let back = read_back(&doc);
+    let [thread] = back.text_threads.as_slice() else { panic!("one thread: {:?}", back.text_threads) };
+    assert_eq!((thread.len(), story_of(&back, thread[0])), (2, "One story in two".to_owned()));
+}
+
+/// Frames linked to a graphic style name it and come back linked.
+#[test]
+fn threaded_type_keeps_its_links_to_a_graphic_style() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+    let mut lit = vectorcraft_doc::GraphicStyle::new("Lit", sky_over_type());
+    lit.id = 7;
+    doc.graphic_styles.push(lit);
+    for id in &ids {
+        let n = doc.node_mut(*id).unwrap();
+        n.appearance = sky_over_type().into();
+        n.extras_mut().graphic_style = Some(7);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS || w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("\n1 (Lit) XW\n").count(), 2, "{text}");
+    let back = read_back(&doc);
+    let [thread] = back.text_threads.as_slice() else { panic!("one thread: {:?}", back.text_threads) };
+    assert_eq!(thread.iter().filter(|id| back.node(**id).unwrap().extras().graphic_style.is_some()).count(), 2);
+}
+
+/// A thread with one frame that can't be written as type with its appearance is written as its
+/// outlines, every frame of it, and leaves neither a story nor a style behind: type after it has the
+/// first number an object's style can have.
+#[test]
+fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
+    type Change = fn(&mut Document, &[NodeId]);
+    fn text_of(doc: &mut Document, id: NodeId) -> &mut vectorcraft_doc::TextObject {
+        match &mut doc.node_mut(id).unwrap().kind {
+            NodeKind::Text(t) => t,
+            other => panic!("type: {other:?}"),
+        }
+    }
+    let cases: [(&str, Change); 5] = [
+        ("a gradient fill", |doc, ids| {
+            let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, SKY)];
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let items = vec![AppearanceItem::Fill(FillLayer::new(fill))];
+            doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+        }),
+        ("a Warp", |doc, ids| doc.node_mut(ids[2]).unwrap().appearance.effects = vec![fx("warp.arc", serde_json::json!({}))]),
+        ("an underline in a frame with a style", |doc, ids| text_of(doc, ids[0]).runs[0].style.underline = true),
+        ("a paragraph with other attributes in the next frame", |doc, ids| {
+            text_of(doc, ids[1]).set_paragraph_styles(vec![vectorcraft_doc::ParaStyle { left_indent: 9.0, ..Default::default() }]);
+        }),
+        ("a frame of type on a path", |doc, ids| {
+            let path = shapes::line((210.0, 60.0).into(), (290.0, 60.0).into());
+            text_of(doc, ids[2]).kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None };
+        }),
+    ];
+    for (what, change) in cases {
+        let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+        for id in &ids[..2] {
+            doc.node_mut(*id).unwrap().appearance.effects = vec![drop_shadow()];
+        }
+        change(&mut doc, &ids);
+        let mut after = label(&mut doc, 10.0, 90.0, "After");
+        after.appearance = sky_over_type().into();
+        put(&mut doc, after);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        let text = program(&doc);
+        assert_eq!(text.matches("/AI11Text :").count(), 1, "{what}: only the type after the thread is type: {text}");
+        assert_eq!(text.matches("(Anon ").count(), 2, "{what}: one style, named once: {text}");
+        assert_eq!(text.matches("\n1 (Anon 1) XW\n").count(), 1, "{what}: {text}");
+        let mut alone = doc.clone();
+        for id in &ids {
+            alone.remove(*id).unwrap();
+        }
+        alone.text_threads.clear();
+        assert_eq!(text_document_bytes(&text), text_document_bytes(&program(&alone)), "{what}: no story is left behind");
+    }
+}
+
+/// A frame in a graph gets no art style, so a thread with one that has an effect of its own is
+/// written as its outlines.
+#[test]
+fn a_thread_with_a_shadowed_frame_in_a_graph_is_written_as_its_outlines() {
+    use crate::ai_graph::sample;
+    let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+    let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    let mut ids = vec![];
+    for (x, text) in [(10.0, "One story "), (110.0, "in two")] {
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, text, style(12.0, Color::BLACK));
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x, 10.0, x + 80.0, 40.0)) };
+        t.xf = Affine::IDENTITY;
+        let mut n = text_node(&mut doc, t);
+        n.appearance.effects = vec![drop_shadow()];
+        ids.push(n.id);
+        if ids.len() == 1 {
+            doc.insert(Some(axes), usize::MAX, n).unwrap();
+        } else {
+            put(&mut doc, n);
+        }
+    }
+    doc.text_threads.push(ids);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(!text.contains("(Anon "), "{text}");
+    assert_eq!(read_back(&doc).text_threads.len(), 0);
+}
+
+/// A thread with a frame in an opacity mask's art, where type is written as its outlines, isn't
+/// written as a story: the frames on the layers would hold the masked frame's text too.
+#[test]
+fn a_thread_with_a_shadowed_frame_in_a_mask_is_written_as_its_outlines() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+    for id in &ids {
+        doc.node_mut(*id).unwrap().appearance.effects = vec![drop_shadow()];
+    }
+    let masked = Arc::unwrap_or_clone(doc.remove(ids[1]).unwrap());
+    let under = square(&mut doc, Rect::new(100.0, 0.0, 200.0, 100.0), SKY);
+    put(&mut doc, with_mask(under, masked));
+    doc.text_threads = vec![ids];
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 0, "{text}");
+    assert_eq!(text_document_bytes(&text), Vec::<u8>::new(), "no story is left behind");
+}
+
+/// With room for only some of a thread's objects, the frames that don't fit with all of their look are
+/// left out with the warning, and the story is written, once, only when a frame names it.
+#[test]
+fn a_thread_with_appearances_past_the_object_limit_names_its_story() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    for id in &ids {
+        doc.node_mut(*id).unwrap().appearance = sky_over_type().into();
+    }
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "room for {max}: {:?}", out.warnings);
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        let frames = text.matches("/AI11Text :").count();
+        assert_eq!(text.contains("%AI11_BeginTextDocument"), frames > 0, "room for {max}: {text}");
+        assert_eq!(text.matches("0 /StoryIndex ,").count(), frames, "room for {max}: {text}");
+        crate::ai_alone(&out.program).unwrap();
+        seen.insert(frames);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2], "the limits leave out each number of frames");
+}
+
+/// Each frame of a thread has its style looked for once, and a thread of twice the frames doesn't
+/// lay its story out again for each of them.
+#[test]
+fn a_long_thread_with_appearances_is_looked_at_once_for_each_frame() {
+    let save = |count: usize| {
+        let slices: Vec<String> = (0..count).map(|i| format!("Slice {i} ")).collect();
+        let (mut doc, ids) = threaded_slices(&slices.iter().map(String::as_str).collect::<Vec<_>>());
+        for id in &ids {
+            doc.node_mut(*id).unwrap().appearance = sky_over_type().into();
+        }
+        writer::TYPE_STYLES_TRIED.set(0);
+        let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let layouts = vectorcraft_text::test_fonts::layouts_on_this_thread() - before;
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(writer::TYPE_STYLES_TRIED.get(), count);
+        layouts
+    };
+    let (some, twice) = (save(12), save(24));
+    assert!(some > 0 && twice < 3 * some, "{some} layouts for 12 frames, {twice} for 24");
 }
 
 /// A graph with a label that has an effect of its own is still written as a graph, its label as
@@ -12639,7 +13224,7 @@ fn symbols_are_written_in_their_forms() {
 }
 
 /// Instances that the data can't hold as instances are written as their art, with a warning: a
-/// stained one, one of a symbol with 9-slice guides, one scaled almost flat, every one on the
+/// stained one, one scaled almost flat, every one on the
 /// layers of a large canvas (whose symbols are still defined), one in a pattern's tile, one with a
 /// dynamic symbol's appearance changes and one in art cut to a clipping object that isn't a path.
 /// A symbol whose art holds an instance of itself is defined once, that instance as art.
@@ -12663,12 +13248,10 @@ fn instances_the_data_cant_hold_are_written_as_their_art() {
     doc.insert(Some(layer), usize::MAX, plain).unwrap();
     assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_ART]);
     assert_eq!(kinds(&read_back(&doc)), ["art", "instance"]);
-    // 9-slice guides.
+    // 9-slice guides don't change which ones the data holds.
     doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert_eq!(out.warnings, [writer::SYMBOL_ART, writer::SYMBOL_OPTIONS]);
-    let back = read_back(&doc);
-    assert_eq!((kinds(&back), back.symbols.len()), (vec!["art", "art"], 1));
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_ART]);
+    assert_eq!(kinds(&read_back(&doc)), ["art", "instance"]);
     // Scaled so flat that its matrix to ten decimals has no area.
     let mut doc = Document::new(200.0, 100.0);
     leaf(&mut doc);
@@ -13136,7 +13719,7 @@ fn scaled_instances_of_symbols_with_outlined_strokes_are_written_as_their_art() 
 
 /// Scaled instances of a symbol holding a rounded rectangle with live corners, of one clipped by
 /// it, of one holding type, of one holding a blend and of one holding an instance written as its
-/// art (of a symbol with 9-slice guides), and instances that scale their symbol more than 100
+/// art (an isolated one, of a symbol with 9-slice guides), and instances that scale their symbol more than 100
 /// times (tiny, thin and stroked tiny objects, and a 10 pt square), are written as their art;
 /// instances that scale a 10 pt square a thousandth, scale an ellipse unevenly or only move stay
 /// instances.
@@ -13173,13 +13756,14 @@ fn scaled_instances_of_symbols_drawn_only_at_their_own_size_are_written_as_their
     let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Distance(10.0), ..Default::default() };
     let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
     doc.symbols.push(Symbol { dynamic: false, name: "Steps".into(), art: Arc::new(blend) });
-    // A symbol holding an instance of one with 9-slice guides.
+    // A symbol holding an isolated instance of one with 9-slice guides.
     let frame = Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), LEAF));
     let corner = Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK));
     let sliced = Node::group(doc.alloc_id(), vec![frame, corner]);
     doc.symbols.push(Symbol { dynamic: false, name: "Sliced".into(), art: Arc::new(sliced) });
     doc.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
-    let inner = instance(&mut doc, "Sliced", Affine::IDENTITY);
+    let mut inner = instance(&mut doc, "Sliced", Affine::IDENTITY);
+    inner.isolate = true;
     let holder = group(&mut doc, vec![inner], false);
     doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(holder) });
     let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), "Hi", style(10.0, Color::BLACK));
@@ -13398,10 +13982,10 @@ fn a_symbol_found_while_its_holder_is_written_keeps_within_the_readers_count() {
     assert!(matches!(back.layers[0].children().unwrap().last().unwrap().kind, NodeKind::SymbolInstance { .. }));
 }
 
-/// A linked image in a symbol's art is embedded; a dynamic symbol and a symbol's export type are
-/// reported left out.
+/// A linked image in a symbol's art is embedded, with a warning; a dynamic symbol and a symbol's
+/// export type are kept without one.
 #[test]
-fn symbol_options_and_linked_images_in_symbols_are_reported() {
+fn linked_images_in_symbols_are_reported() {
     let mut doc = Document::new(200.0, 100.0);
     let pixels = png_of(image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255]))));
     let link = vectorcraft_doc::LinkInfo { path: "/tmp/blue.png".into(), ..Default::default() };
@@ -13419,7 +14003,8 @@ fn symbol_options_and_linked_images_in_symbols_are_reported() {
     assert!(im.link.is_none());
     doc.symbols[0].dynamic = false;
     doc.set_symbol_export_type("Picture", vectorcraft_doc::SymbolExportType::Graphic);
-    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_OPTIONS, writer::LINKS_EMBEDDED]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::LINKS_EMBEDDED]);
+    assert_eq!(read_back(&doc).symbol_export_type("Picture"), vectorcraft_doc::SymbolExportType::Graphic);
 }
 
 /// Each of the nine registration points is written 1 to 9 by its place on the grid, row by row
@@ -14634,8 +15219,9 @@ fn offset_path_of(n: &Node) -> Option<f64> {
 
 /// The opacity mask art of an image in a symbol's art keeps its live effects as an art style: a
 /// black path with Offset Path reads back with the effect live on the definition's mask art, when
-/// the mask's art root is hidden and when the symbol is used inside another symbol's art too, and
-/// both instances draw as they did.
+/// the mask's art root is hidden, when the symbol is used inside another symbol's art and when it
+/// has 9-slice guides and another natural size than its art's too, and both instances draw as they
+/// did.
 #[test]
 fn a_symbols_mask_art_keeps_live_offset_path() {
     let offset = fx("path.offsetPath", serde_json::json!({"offset": 6.0}));
@@ -14654,18 +15240,25 @@ fn a_symbols_mask_art_keeps_live_offset_path() {
             doc.symbols.push(Symbol { dynamic: false, name: "Frame".into(), art: Arc::new(frame) });
             used = "Frame";
         }
+        // Its definition holds the art half as large again.
+        if case == "sliced" {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Picture": [30.0, 30.0]}));
+            doc.set_symbol_nine_slice("Picture", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        }
         for x in [0.0, 100.0] {
-            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: used.into(), xf: Affine::translate((x, 20.0)) });
+            let xf = Affine::translate((x, 20.0)) * doc.symbol_natural_xf(used);
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: used.into(), xf });
             doc.insert(Some(layer), usize::MAX, instance).unwrap();
         }
         doc
     };
-    for case in ["shown", "hidden", "nested"] {
+    for case in ["shown", "hidden", "nested", "sliced"] {
         let doc = made(vec![offset.clone()], case);
         assert!(pixels_apart(&doc, &made(vec![], case)) > 0, "{case}: the effect draws nothing");
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{case}: {:?}", out.warnings);
         let back = read_back(&doc);
+        assert_eq!(slices(&back, "Picture"), slices(&doc, "Picture"), "{case}");
         let picture = back.symbols.iter().find(|s| s.name == "Picture").unwrap_or_else(|| panic!("{case}: {:?}", back.symbols));
         let art = mask_art_in(&picture.art).unwrap_or_else(|| panic!("{case}: no masked image in {:?}", picture.art.kind));
         assert_eq!(offset_path_of(&art), Some(6.0), "{case}: {:?}", art.appearance.effects);
@@ -17756,6 +18349,34 @@ fn a_shadowed_image_leaves_room_for_the_image_in_its_mask() {
     assert_eq!(n.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{n:?}");
 }
 
+/// An image with a shadow keeps it when a second one, above it, loses its own for a copy of the image
+/// in its opacity mask: written once, the second one has room for its mask, and no image is missing.
+#[test]
+fn a_shadowed_image_written_again_with_its_mask_leaves_the_others_their_shadows() {
+    let copy = SPECKLED_WHOLE - 2;
+    let shadowed = |d: &mut Document| {
+        let mut n = speckled_photo(d);
+        n.appearance.effects = vec![drop_shadow()];
+        n
+    };
+    let mut doc = photo_doc(shadowed);
+    let n = shadowed(&mut doc);
+    let art = speckled_photo(&mut doc);
+    put(&mut doc, with_mask(n, art));
+    for (limit, fits) in [(5 * copy, true), (5 * copy - 1, false)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        let warnings = out.unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), !fits, "{limit}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::IMAGE_DATA), "{limit}: {warnings:?}");
+        let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{limit}: {:#?}", lines(&back)) };
+        let effects = (below.appearance.effects.len(), above.appearance.effects.len());
+        assert_eq!(effects, (1, usize::from(fits)), "{limit}: {below:?} {above:?}");
+        assert_eq!(above.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{limit}: {above:?}");
+    }
+}
+
 /// A shadowed image whose second copy would leave no room for an image above it, another copy of it
 /// or a different image, is written without its shadow, and the image above it isn't left out.
 #[test]
@@ -18214,6 +18835,99 @@ fn transformed_images_past_the_readers_checks_are_written_as_their_drawn_look() 
     assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");
 }
 
+/// Paths above an image with a shadow are not left out for the two more objects the shadow takes: at
+/// an object limit that has no room for all of them, the image is written without its shadow.
+#[test]
+fn a_shadowed_image_leaves_room_for_the_paths_above_it() {
+    let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
+    for x in [10.0, 40.0] {
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 20.0, 30.0), SKY);
+        put(&mut doc, n);
+    }
+    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (fewer, styled) in [(0, true), (1, false), (2, false)] {
+        let out = export_within(&doc, &opts(), all - fewer).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{fewer} fewer: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !styled, "{fewer} fewer: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let [photo, a, b] = back.layers[0].children().unwrap().as_slice() else { panic!("{fewer} fewer: {:#?}", lines(&back)) };
+        assert!(matches!(photo.kind, NodeKind::Image(_)), "{fewer} fewer: {photo:?}");
+        assert_eq!(photo.appearance.effects.len(), usize::from(styled), "{fewer} fewer: {photo:?}");
+        assert!(matches!((&a.kind, &b.kind), (NodeKind::Path { .. }, NodeKind::Path { .. })), "{fewer} fewer: {a:?} {b:?}");
+    }
+}
+
+/// Nor are a symbol no instance uses, a pattern only the Swatches panel holds and a brush, which are
+/// written after the layers.
+#[test]
+fn a_shadowed_image_leaves_room_for_the_panels() {
+    let ribbon = brush_library().remove(2);
+    for kind in ["symbol", "pattern", "brush"] {
+        let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
+        let a = square(&mut doc, Rect::new(5.0, 5.0, 15.0, 15.0), SKY);
+        let b = square(&mut doc, Rect::new(20.0, 5.0, 30.0, 15.0), SKY);
+        match kind {
+            "symbol" => {
+                let art = group(&mut doc, vec![a, b], false);
+                doc.symbols.push(Symbol { dynamic: false, name: "Unused".into(), art: Arc::new(art) });
+            }
+            "pattern" => {
+                let tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+                let def = vectorcraft_doc::PatternDef::new("Unused", vec![Arc::new(a), Arc::new(b)]);
+                doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..def });
+                let paint = Paint::Pattern { pattern: "Unused".into(), xf: Affine::IDENTITY };
+                swatches_plus(&mut doc, vec![Swatch { name: "Unused".into(), paint, global: false, spot: false }]);
+            }
+            _ => vectorcraft_brush::store(&mut doc, std::slice::from_ref(&ribbon)),
+        }
+        let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        for (fewer, styled) in [(0, true), (1, false), (2, false)] {
+            let out = export_within(&doc, &opts(), all - fewer).unwrap();
+            let what = format!("{kind}, {fewer} fewer: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{what}");
+            assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !styled, "{what}");
+            let (back, _) = crate::ai_alone(&out.program).unwrap();
+            let kept = match kind {
+                "symbol" => back.symbols.iter().any(|s| s.name == "Unused"),
+                "pattern" => back.pattern("Unused").is_some(),
+                _ => vectorcraft_brush::library(&back).iter().any(|b| b.name == ribbon.name),
+            };
+            assert!(kept, "{what}");
+        }
+    }
+}
+
+/// An image with a shadow and an opacity mask keeps all of the mask, and loses the shadow, at an
+/// object limit that has room for the image and its mask but not for the shadow too. Nothing is left
+/// out then, so the image below it keeps its own shadow.
+#[test]
+fn a_shadowed_image_without_room_for_its_mask_keeps_the_mask() {
+    let masked = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut doc = photo_doc(|d| warped_photo(d, vec![drop_shadow()]));
+        let n = warped_photo(&mut doc, effects);
+        let at = |i: i32| 20.0 + 10.0 * f64::from(i);
+        let row = (0..6).map(|i| square(&mut doc, Rect::new(at(i), 20.0, at(i) + 5.0, 40.0), Color::WHITE)).collect();
+        let art = group(&mut doc, row, false);
+        put(&mut doc, with_mask(n, art));
+        doc
+    };
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let doc = masked(vec![drop_shadow()]);
+    let (bare, all) = (read(&masked(vec![])), read(&doc));
+    assert_eq!(all, bare + 2);
+    for max in bare..=all {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), max < all, "room for {max} of {all}: {:?}", out.warnings);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let [below, n] = back.layers[0].children().unwrap().as_slice() else { panic!("room for {max} of {all}: {:#?}", lines(&back)) };
+        assert!(matches!(n.kind, NodeKind::Image(_)), "room for {max} of {all}: {n:?}");
+        let effects = (below.appearance.effects.len(), n.appearance.effects.len());
+        assert_eq!(effects, (1, usize::from(max == all)), "room for {max} of {all}: {below:?} {n:?}");
+        let art = mask_art_in(&back.layers[0]).unwrap_or_else(|| panic!("room for {max} of {all}: no mask on {n:?}"));
+        assert_eq!(art.children().map(Vec::len), Some(6), "room for {max} of {all}");
+    }
+}
+
 /// An image whose alpha channel opens as an opacity mask, which would hide the shadow around the
 /// image, is written without its shadow and with the warning: a gray image with clear pixels
 /// colorized with a spot ink, or with levels of gray in a CMYK process color. An RGB image with clear
@@ -18245,11 +18959,12 @@ fn an_image_whose_clear_pixels_open_as_a_mask_loses_its_shadow() {
 }
 
 /// A Gaussian Blur keeps its radius whatever the document's raster effects resolution, on an image,
-/// on type and in the Graphic Styles panel: the data has it in pixels at that resolution.
+/// on type and in the Graphic Styles panel: the data has it in pixels at that resolution. So does the
+/// longest radius, which rounding doesn't make longer, and one at the lowest resolution.
 #[test]
 fn a_blur_keeps_its_radius_at_another_raster_effects_resolution() {
-    let blur = || Appearance { effects: vec![fx("blur.gaussian", serde_json::json!({"radius": 10.0}))], ..Appearance::default() };
-    for ppi in [36.0, 300.0, 72.5] {
+    for (ppi, wanted) in [(36.0, 10.0), (300.0, 10.0), (72.5, 10.0), (1.0, 10.0), (1.0, 1000.0), (96.0, 1000.0)] {
+        let blur = || Appearance { effects: vec![fx("blur.gaussian", serde_json::json!({"radius": wanted}))], ..Appearance::default() };
         let mut doc = photo_doc(|d| warped_photo(d, blur().effects));
         doc.raster_effects_ppi = ppi;
         let mut g = vectorcraft_doc::GraphicStyle::new("Soft", blur());
@@ -18267,7 +18982,7 @@ fn a_blur_keeps_its_radius_at_another_raster_effects_resolution() {
             let [read] = ap.effects.as_slice() else { panic!("{ppi} {what}: {ap:?}") };
             assert_eq!(read.id, "blur.gaussian", "{ppi} {what}");
             let radius = read.params["radius"].as_f64().unwrap();
-            assert!((radius - 10.0).abs() < 6e-3, "{ppi} {what}: {radius}");
+            assert!((radius - wanted).abs() < 1e-6 && radius <= 1000.0, "{ppi} {what}: {radius} for {wanted}");
         }
     }
 }
@@ -18536,6 +19251,189 @@ fn a_link_to_a_blurred_style_is_kept_with_the_blur() {
     assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
     let back = read_back(&doc);
     assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style, None);
+}
+
+/// A 200 × 100 document of `count` filled squares linked to a graphic style named `Repeated`, which
+/// fills with black, strokes in red and has a Transform that makes two copies 10 pt apart.
+fn repeated_squares(count: usize) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let copies = fx("distort.transform", serde_json::json!({"copies": 2, "moveH": 10.0}));
+    let ap = Appearance { effects: vec![copies], ..Appearance::basic(black_fill(), solid(Color::rgb(1.0, 0.0, 0.0)), 2.0) };
+    let mut g = vectorcraft_doc::GraphicStyle::new("Repeated", ap.clone());
+    g.id = 9;
+    doc.graphic_styles.push(g);
+    for _ in 0..count {
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap.clone());
+        n.extras_mut().graphic_style = Some(9);
+        put(&mut doc, n);
+    }
+    doc
+}
+
+/// A link to a graphic style whose Transform makes copies is kept on a filled and stroked path, and
+/// the path reads back with the live effect.
+#[test]
+fn a_link_to_a_style_that_makes_copies_is_kept() {
+    let doc = repeated_squares(1);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", back.layers[0]) };
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:?}");
+    assert_eq!(n.extras().graphic_style.and_then(|id| back.graphic_style_by_id(id)).map(|g| g.name.as_str()), Some("Repeated"));
+    let [e] = n.appearance.effects.as_slice() else { panic!("{:?}", n.appearance) };
+    assert_eq!((e.id.as_str(), e.params["copies"].as_i64(), e.params["moveH"].as_f64()), ("distort.transform", Some(2), Some(10.0)));
+}
+
+/// A group linked to a graphic style whose Transform makes copies reads back with the live effect
+/// when it is hidden and when one or both of its members are.
+#[test]
+fn a_hidden_group_with_copies_keeps_its_style() {
+    for (group_shown, left_shown, right_shown) in
+        [(true, true, true), (true, true, false), (true, false, false), (false, true, true), (false, true, false), (false, false, false)]
+    {
+        let mut doc = Document::new(200.0, 100.0);
+        let ap = Appearance { effects: vec![fx("distort.transform", serde_json::json!({"copies": 2, "moveH": 30.0}))], ..Appearance::default() };
+        let mut g = vectorcraft_doc::GraphicStyle::new("Repeated", ap.clone());
+        g.id = 9;
+        doc.graphic_styles.push(g);
+        let mut left = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+        let mut right = square(&mut doc, Rect::new(10.0, 50.0, 30.0, 70.0), Color::BLACK);
+        (left.visible, right.visible) = (left_shown, right_shown);
+        let mut n = group(&mut doc, vec![left, right], false);
+        n.appearance = ap.into();
+        n.visible = group_shown;
+        n.extras_mut().graphic_style = Some(9);
+        put(&mut doc, n);
+        let what = format!("group shown {group_shown}, members shown {left_shown} and {right_shown}");
+        let back = read_back(&doc);
+        let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+        let [e] = n.appearance.effects.as_slice() else { panic!("{what}: {n:#?}") };
+        assert_eq!((e.id.as_str(), e.params["copies"].as_i64()), ("distort.transform", Some(2)), "{what}");
+        assert_eq!(n.visible, group_shown, "{what}");
+    }
+}
+
+/// A hidden group whose copies would lie under a member hidden for itself is written with its style,
+/// as that member stays hidden when the reader compares the group with its drawn look. Without that
+/// member's own state, the copy lies under it and the link is left out.
+#[test]
+fn a_member_hidden_for_itself_covers_no_copy_of_a_hidden_group() {
+    for (cover_shown, left_out) in [(false, false), (true, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        // The copy, half as large, lies between the two squares and inside the cover.
+        let halved = fx("distort.transform", serde_json::json!({"copies": 1, "scaleH": 50.0, "scaleV": 50.0}));
+        let ap = Appearance { effects: vec![halved], ..Appearance::default() };
+        let mut g = vectorcraft_doc::GraphicStyle::new("Halved", ap.clone());
+        g.id = 9;
+        doc.graphic_styles.push(g);
+        let left = square(&mut doc, Rect::new(20.0, 40.0, 40.0, 60.0), Color::BLACK);
+        let right = square(&mut doc, Rect::new(160.0, 40.0, 180.0, 60.0), Color::BLACK);
+        let mut cover = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::BLACK);
+        cover.visible = cover_shown;
+        let mut n = group(&mut doc, vec![left, right, cover], false);
+        n.appearance = ap.into();
+        n.visible = false;
+        n.extras_mut().graphic_style = Some(9);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), left_out, "cover shown {cover_shown}: {:?}", out.warnings);
+        assert_eq!(shown(&out.program).matches("(Halved) XW").count(), usize::from(!left_out), "cover shown {cover_shown}");
+    }
+}
+
+/// Objects whose Transform makes copies are written with their style up to as many as the reader
+/// checks in one file ([`crate::import::MAX_COPY_CHECKS`]); the next is written as its drawn
+/// look, with the warning about links left out.
+#[test]
+fn objects_with_copies_past_the_readers_checks_are_written_without_their_link() {
+    let most = crate::import::MAX_COPY_CHECKS;
+    for (count, left_out) in [(most, false), (most + 1, true)] {
+        let out = export_ai_editing(&repeated_squares(count), &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), left_out, "{count}: {:?}", out.warnings);
+        assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), most, "{count}");
+    }
+}
+
+/// An object whose last copy lies under the rest of it opens as its drawn look, so it is written as
+/// that look, with the warning about links left out, and takes none of the reader's checks.
+#[test]
+fn an_object_whose_last_copy_does_not_show_is_written_without_its_link() {
+    let most = crate::import::MAX_COPY_CHECKS;
+    let mut doc = repeated_squares(most);
+    let layer = doc.layers[0].id;
+    // The second copy, half a turn on from the first, lies where the square does.
+    let turned = fx("distort.transform", serde_json::json!({"copies": 2, "rotate": 180.0, "reference": 0}));
+    let ap = Appearance { effects: vec![turned], ..Appearance::basic(black_fill(), Paint::None, 0.0) };
+    let mut g = vectorcraft_doc::GraphicStyle::new("Turned", ap.clone());
+    g.id = 10;
+    doc.graphic_styles.push(g);
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(60.0, 50.0, 90.0, 70.0)), ap);
+    n.extras_mut().graphic_style = Some(10);
+    doc.insert(Some(layer), 0, n).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    let program = shown(&out.program);
+    assert_eq!((program.matches("(Turned) XW").count(), program.matches("(Repeated) XW").count()), (0, most));
+}
+
+/// An object with copies that is left out at the object limit takes none of the reader's checks: as
+/// many of those after it as the reader checks keep their links. It is left out alone, and with the
+/// rest of an opacity mask's art.
+#[test]
+fn an_object_with_copies_left_out_takes_no_check() {
+    let most = crate::import::MAX_COPY_CHECKS;
+    let written = export_ai_editing(&repeated_squares(most), &opts()).unwrap();
+    // Room for the squares and a few more objects, less than the art under them needs.
+    let room = crate::import::objects_read(&written.program).unwrap() + 20;
+    for masked in [false, true] {
+        let mut doc = repeated_squares(most);
+        let layer = doc.layers[0].id;
+        let mut copied = (*doc.layers[0].children().unwrap()[0]).clone();
+        copied.id = doc.alloc_id();
+        let below = if masked {
+            let mut art = vec![copied];
+            art.extend((0..room).map(|_| square(&mut doc, Rect::new(0.0, 0.0, 5.0, 5.0), Color::BLACK)));
+            let art = group(&mut doc, art, false);
+            masked_square(&mut doc, art)
+        } else {
+            let NodeKind::Path { path, .. } = &mut copied.kind else { panic!("{copied:?}") };
+            let one = path.subpaths[0].clone();
+            path.subpaths = vec![one; room];
+            copied
+        };
+        doc.insert(Some(layer), 0, below).unwrap();
+        let out = export_within(&doc, &opts(), room).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "masked {masked}: {:?}", out.warnings);
+        assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), most, "masked {masked}");
+    }
+}
+
+/// An image with a Warp in an opacity mask's art that is left out at the object limit leaves its
+/// check to the envelopes after it.
+#[test]
+fn a_warped_image_in_a_mask_left_out_takes_no_check() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    for _ in 0..crate::import::ENVELOPE_CHECKS {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+    }
+    let written = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!written.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", written.warnings);
+    // Room for the envelopes and a few more objects, less than the mask's art needs.
+    let room = crate::import::objects_read(&written.program).unwrap() + 20;
+    let mut art = vec![warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))])];
+    art.extend((0..room).map(|_| square(&mut doc, Rect::new(0.0, 0.0, 5.0, 5.0), Color::BLACK)));
+    let art = group(&mut doc, art, false);
+    let below = masked_square(&mut doc, art);
+    doc.insert(Some(layer), 0, below).unwrap();
+    let out = export_within(&doc, &opts(), room).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
 }
 
 /// An object linked to a graphic style that doesn't fit within the object limit is left out with
@@ -27978,6 +28876,23 @@ fn a_replacement_at_a_rounded_place_survives_a_round_trip() {
     assert_eq!(read_back(&doc).symbol_variants(), doc.symbol_variants());
 }
 
+/// A replacement by a symbol with 9-slice guides, whose definition holds its art at its natural size,
+/// stays linked: its scale is the one between the instances as the file holds them.
+#[test]
+fn a_replacement_by_a_nine_slice_symbol_survives_a_round_trip() {
+    let mut doc = variant_doc(false);
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Star": [40.0, 20.0]}));
+    assert_eq!(doc.symbol_natural_xf("Star"), Affine::scale_non_uniform(2.0, 1.0));
+    doc.set_symbol_nine_slice("Star", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25));
+    let back = read_back(&doc);
+    assert_eq!(slices(&back, "Star"), Some([0.25; 4]));
+    let v = back.symbol_variant("Card variant").unwrap();
+    assert_eq!((v.of.as_str(), v.swaps[0].symbol.as_str(), v.swaps[0].scale), ("Card", "Star", [0.25, 0.5]));
+    let own = back.symbols.iter().find(|s| s.name == "Card variant").unwrap();
+    let NodeKind::SymbolInstance { symbol, xf } = &own.art.children().unwrap()[0].kind else { panic!("an instance") };
+    assert_eq!((symbol.as_str(), xf.as_coeffs().map(r3)), ("Star", [0.25, 0.0, 0.0, 0.5, -20.0, 0.0].map(r3)));
+}
+
 /// A record that would place the replacement elsewhere than the variant's art does leaves an
 /// ordinary symbol, which draws as the file does.
 #[test]
@@ -28073,6 +28988,252 @@ fn dynamic_instance_doc(art: impl FnOnce(&mut Document) -> Node, overrides: Vec<
     i.extras_mut().symbol_overrides = overrides;
     doc.insert(Some(layer), usize::MAX, i).unwrap();
     doc
+}
+
+/// A gradient that a dynamic symbol's instance gives a part lies on the art as the definition holds
+/// it: across all of a symbol with 9-slice guides whose definition is 4 times as wide as its art.
+#[test]
+fn a_nine_slice_instances_gradient_is_at_the_natural_size() {
+    let geom = vectorcraft_color::gradient::GradientGeom { start: (0.0, 0.0).into(), end: (20.0, 0.0).into(), aspect: 1.0, focal: None };
+    let fill = Some(gradient_paint(sunset(), Some(geom), None));
+    let change = vectorcraft_doc::SymbolOverride { path: vec![0], fill, ..Default::default() };
+    let art = |doc: &mut Document| {
+        let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+        let middle = square(doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+        group(doc, vec![frame, middle], false)
+    };
+    let mut doc = dynamic_instance_doc(art, vec![change]);
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [80.0, 40.0]}));
+    doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let back = read_back(&doc);
+    let one = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(one.kind, NodeKind::SymbolInstance { .. }), "{:?}", one.kind);
+    let Some(Paint::Gradient(g)) = one.extras().symbol_overrides.first().and_then(|o| o.fill.clone()) else { panic!("{one:?}") };
+    let geom = g.geom.unwrap();
+    assert_eq!([geom.start.x, geom.start.y, geom.end.x, geom.end.y].map(r3), [0.0, 0.0, 80.0, 0.0].map(r3));
+}
+
+/// Where the gradients of the fill and the stroke that a dynamic instance gives a 20 pt square with
+/// a 2 pt stroke are, once the symbol, with 9-slice guides and natural size `size`, is read back. The
+/// gradients run at 45 degrees and have no place of their own.
+fn unplaced_changes_read_back(size: [f64; 2]) -> [Option<vectorcraft_color::gradient::GradientGeom>; 2] {
+    let slanted = || Some(Paint::Gradient(Box::new(GradientPaint { angle: 45.0, ..GradientPaint::new(sunset()) })));
+    let change = vectorcraft_doc::SymbolOverride { path: vec![0], fill: slanted(), stroke: slanted(), ..Default::default() };
+    let art = |doc: &mut Document| {
+        let look = Appearance::basic(solid(LEAF), solid(Color::BLACK), 2.0);
+        let frame = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+        let middle = square(doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+        group(doc, vec![frame, middle], false)
+    };
+    let mut doc = dynamic_instance_doc(art, vec![change]);
+    doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": size}));
+    doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let back = read_back(&doc);
+    let one = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(one.kind, NodeKind::SymbolInstance { .. }), "{:?}", one.kind);
+    let [change] = &one.extras().symbol_overrides[..] else { panic!("{one:?}") };
+    [&change.fill, &change.stroke].map(|p| {
+        let Some(Paint::Gradient(g)) = p else { panic!("{p:?}") };
+        g.geom
+    })
+}
+
+/// A gradient without a place of its own that a dynamic symbol's instance gives a part is fitted to
+/// the part before the art takes its natural size, the fill's to the part's box and the stroke's to
+/// that box with the stroke. A natural size of the same shape as the art leaves it without a place.
+#[test]
+fn a_nine_slice_instances_unplaced_gradient_keeps_its_place_at_the_natural_size() {
+    use vectorcraft_color::gradient::GradientGeom;
+    let wide = Affine::scale_non_uniform(4.0, 2.0);
+    let want = [Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(-1.0, -1.0, 21.0, 21.0)].map(|fitted| {
+        let mut geom = GradientGeom::fit(GradientKind::Linear, fitted, 45.0);
+        geom.transform(wide, GradientKind::Linear);
+        geom
+    });
+    let points = |g: GradientGeom| [g.start.x, g.start.y, g.end.x, g.end.y].map(r3);
+    let got = unplaced_changes_read_back([80.0, 40.0]).map(|g| g.map(points));
+    assert_eq!(got, want.map(|g| Some(points(g))));
+    let refitted = GradientGeom::fit(GradientKind::Linear, Rect::new(0.0, 0.0, 80.0, 40.0), 45.0);
+    assert_ne!(points(want[0]), points(refitted), "fitting the gradient to the scaled part gives another place");
+
+    assert_eq!(unplaced_changes_read_back([40.0, 40.0]), [None, None]);
+}
+
+/// The limit on the bytes of an instance's changes counts them as they are written. Changes that hold
+/// just 1 MiB are kept in a symbol without 9-slice guides. In one with guides whose definition has
+/// another shape than its art, the place their gradient gets there takes them past the limit.
+#[test]
+fn a_nine_slice_instances_changes_are_within_the_limit_as_the_definition_holds_them() {
+    let changed = |name: usize| {
+        let fill = GradientPaint { angle: 45.0, swatch: Some("S".repeat(name)), ..GradientPaint::new(sunset()) };
+        vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(Paint::Gradient(Box::new(fill))), ..Default::default() }
+    };
+    let rest = serde_json::to_vec(&[changed(0)]).unwrap().len();
+    let art_warned = |guides: bool| {
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let middle = square(doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+            group(doc, vec![frame, middle], false)
+        };
+        let mut doc = dynamic_instance_doc(art, vec![changed((1 << 20) - rest)]);
+        if guides {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [80.0, 40.0]}));
+            doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        }
+        export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::SYMBOL_ART)
+    };
+    assert_eq!([false, true].map(art_warned), [false, true]);
+}
+
+/// Where the gradient fill that the one instance of `doc` gives a type object of its dynamic symbol
+/// starts and ends on the canvas.
+fn type_change_on_canvas(doc: &Document) -> [String; 4] {
+    let one = &doc.layers[0].children().unwrap()[0];
+    let NodeKind::SymbolInstance { xf, .. } = &one.kind else { panic!("the instance stays live: {:?}", one.kind) };
+    let [change] = &one.extras().symbol_overrides[..] else { panic!("{one:?}") };
+    let part = vectorcraft_doc::symbol_overrides::part(&doc.symbols[0].art, &change.path).unwrap();
+    // Outlines hold their paint in the symbol's space.
+    let own = if let NodeKind::Text(t) = &part.kind { t.xf } else { Affine::IDENTITY };
+    let Some(Paint::Gradient(g)) = &change.fill else { panic!("{change:?}") };
+    let geom = g.geom.unwrap();
+    let [start, end] = [geom.start, geom.end].map(|p| *xf * own * p);
+    [start.x, start.y, end.x, end.y].map(r3)
+}
+
+/// A gradient with a place of its own that a dynamic symbol's instance gives type runs where it ran
+/// once it is read back. It is held in the type's own space, which for point type comes back at the
+/// size the type is drawn at in the definition, and for area type where its frame lies: in a symbol
+/// without 9-slice guides, and at the natural sizes of one with them. Type whose characters have a
+/// gradient of their own comes back as its outlines, with the change's gradient where it ran too.
+#[test]
+fn a_dynamic_instances_gradient_on_type_keeps_its_place() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let point = || TextObject::point(craft_geom::Point::new(2.0, 14.0), "Tag", style(6.0, Color::BLACK));
+    let shrunk = || {
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Tag", style(24.0, Color::BLACK));
+        t.xf = Affine::translate((2.0, 14.0)) * Affine::scale(0.25);
+        t
+    };
+    let area = || {
+        let mut t = TextObject::point(craft_geom::Point::new(2.0, 2.0), "Tag", style(6.0, Color::BLACK));
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 16.0, 16.0)) };
+        t
+    };
+    let graded = || {
+        let mut t = point();
+        t.runs[0].style.fill = gradient_paint(sunset(), None, None);
+        t
+    };
+    for (what, text, natural) in [
+        ("outlined point type", graded(), None),
+        ("outlined point type at twice its size", graded(), Some([40.0, 40.0])),
+        ("point type", point(), None),
+        ("point type at twice its size", point(), Some([40.0, 40.0])),
+        ("stretched point type", point(), Some([80.0, 40.0])),
+        ("scaled point type", shrunk(), None),
+        ("scaled point type at its drawn size", shrunk(), Some([80.0, 80.0])),
+        ("area type", area(), None),
+        ("area type at twice its size", area(), Some([40.0, 40.0])),
+    ] {
+        let geom = vectorcraft_color::gradient::GradientGeom { start: (1.0, -3.0).into(), end: (10.0, 2.0).into(), aspect: 1.0, focal: None };
+        let fill = Some(gradient_paint(sunset(), Some(geom), None));
+        let change = vectorcraft_doc::SymbolOverride { path: vec![1], fill, ..Default::default() };
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let label = text_node(doc, text);
+            group(doc, vec![frame, label], false)
+        };
+        let mut doc = dynamic_instance_doc(art, vec![change]);
+        if let Some(size) = natural {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": size}));
+            doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            // An instance of a symbol that holds type stays live only at the natural size.
+            let xf = Affine::translate((10.0, 10.0)) * doc.symbol_natural_xf("Leaf");
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.node_mut(id).unwrap().kind = NodeKind::SymbolInstance { symbol: "Leaf".into(), xf };
+        }
+        let back = read_back(&doc);
+        let part = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &[1]).unwrap();
+        assert_eq!(matches!(part.kind, NodeKind::Text(_)), !what.starts_with("outlined"), "{what}: {:?}", part.kind);
+        assert_eq!(type_change_on_canvas(&back), type_change_on_canvas(&doc), "{what}");
+    }
+}
+
+/// A stroke that a dynamic symbol's instance gives type without one stays as wide as on the canvas. An
+/// instance stays live only where the characters read back, which have no stroke weight, get that
+/// width from the change: type drawn at its own size, in characters without a weight or with one of
+/// 1 pt. The others are written as their art, whose characters hold the width.
+#[test]
+fn a_stroke_given_to_type_keeps_its_width() {
+    let blue = solid(Color::rgb(0.0, 0.0, 1.0));
+    // The type's own scale, its characters' stroke weight without paint, whether the symbol has
+    // 9-slice guides at twice its size, and the width on the canvas.
+    for (scale, weight, guided, width) in
+        [(1.0, 0.0, false, 1.0), (1.0, 1.0, false, 1.0), (1.0, 3.0, false, 3.0), (2.0, 0.0, false, 2.0), (1.0, 0.0, true, 2.0), (0.5, 0.0, true, 1.0)]
+    {
+        let what = format!("scale {scale}, weight {weight}, guided {guided}");
+        let change = vectorcraft_doc::SymbolOverride { path: vec![1], stroke: Some(blue.clone()), ..Default::default() };
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Tag", style(6.0, Color::BLACK));
+            t.xf = Affine::translate((2.0, 14.0)) * Affine::scale(scale);
+            t.runs[0].style.stroke_width = weight;
+            let label = text_node(doc, t);
+            group(doc, vec![frame, label], false)
+        };
+        let mut doc = dynamic_instance_doc(art, vec![change]);
+        if guided {
+            doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [40.0, 40.0]}));
+            doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            let xf = Affine::translate((10.0, 10.0)) * doc.symbol_natural_xf("Leaf");
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.node_mut(id).unwrap().kind = NodeKind::SymbolInstance { symbol: "Leaf".into(), xf };
+        }
+        let back = read_back(&doc);
+        let one = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(one.kind, NodeKind::SymbolInstance { .. }), width == 1.0, "{what}");
+        let drawn = match &one.kind {
+            NodeKind::SymbolInstance { .. } => {
+                let changes = &one.extras().symbol_overrides;
+                vectorcraft_doc::symbol_overrides::changed_parts(&back.symbols[0].art, changes).next().unwrap()
+            }
+            _ => (**one).clone(),
+        };
+        let mut widths = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&drawn, &mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let [a, b, ..] = t.xf.as_coeffs();
+                widths.extend(t.runs.iter().filter(|r| r.style.stroke == blue).map(|r| r3(r.style.stroke_width * a.hypot(b))));
+            } else if let Some(s) = n.appearance.stroke().filter(|s| s.paint == blue) {
+                widths.push(r3(s.width));
+            }
+        });
+        assert!(!widths.is_empty() && widths.iter().all(|w| *w == r3(width)), "{what}: {widths:?}");
+    }
+}
+
+/// Type with a stroke of its object's own is a group of its outlines in the definition, which a new
+/// fill would paint over: an instance that gives it one is written as its art, with the fill under
+/// the stroke. One that changes its opacity stays live.
+#[test]
+fn a_fill_given_to_type_with_a_stroke_of_its_own_is_written_as_its_art() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let make = |change: vectorcraft_doc::SymbolOverride| {
+        let art = |doc: &mut Document| {
+            let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+            let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(2.0, 14.0), "Tag", style(6.0, Color::BLACK));
+            let mut label = text_node(doc, t);
+            let line = vectorcraft_doc::StrokeLayer::new(solid(Color::BLACK), 2.0);
+            label.appearance = Appearance { items: vec![AppearanceItem::Stroke(line)], ..Appearance::default() }.into();
+            group(doc, vec![frame, label], false)
+        };
+        dynamic_instance_doc(art, vec![vectorcraft_doc::SymbolOverride { path: vec![1], ..change }])
+    };
+    let (fills, _) = dynamic_instance_as_art(&make(vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }));
+    assert!(fills.contains(&red), "{fills:?}");
+    let faded = make(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+    let back = read_back(&faded);
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
 }
 
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and

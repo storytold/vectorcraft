@@ -42,7 +42,7 @@ use status_bar::{color_profile_name, date_time_label};
 pub(crate) use status_bar::{status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
-pub(crate) use tabs::{TabClose, TabCommand, document_window_title, show_document, window_tab};
+pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, show_document, window_tab};
 pub use tabs::{doc_tabs, isolation_bar, step_document};
 
 /// The application bar's height, in points (compact).
@@ -116,10 +116,11 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
     // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
     ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
-    // A second click returns to the active document; with no document open the Home screen stays.
+    // A second click returns to the active document, or to the desktop while the Application Frame is off; in a window
+    // with no document open the Home screen stays.
     if home && !before {
         app.run("app.home", json!({})).ok();
-    } else if !home && before && app.session.active().is_some() {
+    } else if !home && before && (app.session.active().is_some() || crate::application_frame::see_through(app)) {
         app.ui.home = None;
     }
     // With the macOS menu bar the menus are at the top of the screen instead. General › Alt Key Selects the Menu Bar
@@ -391,7 +392,7 @@ mod slot_tests {
         }
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        vectorcraft_text::FontDb::global().family_list();
+        let _steady = crate::testing::steady_inputs();
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.select_tool("circle");
         app.session.set_tool_option("roundSizes", &json!(false));
@@ -498,7 +499,7 @@ mod slot_tests {
 
         fn pictures(versioned: bool) -> Vec<Picture> {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            vectorcraft_text::FontDb::global().family_list();
+            let _steady = crate::testing::steady_inputs();
             app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
             app.select_tool("circle");
             app.session.set_tool_option("roundSizes", &json!(false));

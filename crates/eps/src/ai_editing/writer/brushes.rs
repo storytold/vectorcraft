@@ -58,6 +58,8 @@ pub(super) struct Brushes {
     sections: usize,
     /// A brush of the document was left out.
     left_out: bool,
+    /// The art of one of them held more objects than there was room for.
+    pub lacked_objects: bool,
     /// How many objects were written with a brush on their stroke.
     pub live_written: usize,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
@@ -518,6 +520,7 @@ impl Writer<'_> {
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {
             self.give_back(before, &text);
             self.replaced_since(before);
+            self.brush_set.lacked_objects |= self.left_out_objects() > before.left_out - before.left_out_anchors;
             if self.left_out_since(before) {
                 self.warn(super::OBJECT_LIMIT);
             }

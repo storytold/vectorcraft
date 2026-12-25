@@ -20,7 +20,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };
 
-use super::copies::long_text;
+use super::copies::{MAX_TRIES, long_text};
 use super::{ImageEffects, Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
@@ -69,9 +69,11 @@ pub(in crate::ai_editing) type StyledMap = HashMap<NodeId, Arc<Node>>;
 /// The objects of the opacity masks' art in each of `doc`'s symbols' art, by symbol name, and in
 /// each of its patterns' tile art, by pattern name, that may be written with an art style, as
 /// [`styled_objects`] finds them on the layers. A definition's own objects outside its masks' art
-/// are not among them, and definitions without such objects are left out.
+/// are not among them, and definitions without such objects are left out. A symbol's objects are as
+/// its definition holds them ([`crate::symbol_guides::definition_art`]).
 pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<String, StyledMap>, BTreeMap<String, StyledMap>) {
-    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(std::slice::from_ref(&s.art), false)));
+    let art = |s| crate::symbol_guides::definition_art(doc, s);
+    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(std::slice::from_ref(&*art(s)), false)));
     let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, false)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();
     (symbols.filter(kept).collect(), patterns.filter(kept).collect())
@@ -466,6 +468,9 @@ pub(in crate::ai_editing) struct Styles {
     /// The styles that only hold type's paints, its colors' swatch links and its patterns
     /// ([`Writer::type_paint_style`]): written only when the text document names them.
     type_paints: HashSet<String>,
+    /// The style each frame of a thread written as type has, until the frame is written
+    /// ([`Writer::plan_thread`]).
+    frames: HashMap<NodeId, String>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
 }
@@ -497,8 +502,8 @@ thread_local! {
     pub(in crate::ai_editing) static REPARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many outlines [`bezpath_closure`] has read on this thread.
     pub(in crate::ai_editing) static OUTLINES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many times [`Writer::with_style`] has written a story to look for a type object's art
-    /// style on this thread.
+    /// How many times [`Writer::with_style`] and [`Writer::plan_thread`] have looked for a type
+    /// object's art style on this thread.
     pub(in crate::ai_editing) static TYPE_STYLES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -548,6 +553,16 @@ impl Styles {
         self.by_text.insert(text.clone(), name.clone());
         self.known.push((name.clone(), text));
         name
+    }
+
+    /// Take out the object styles added since there were `known` styles and `next_anon` was the last
+    /// number given to one.
+    fn forget(&mut self, known: usize, next_anon: u64) {
+        for (name, text) in self.known.drain(known.min(self.known.len())..) {
+            self.names.remove(&name);
+            self.by_text.remove(&text);
+        }
+        self.next_anon = next_anon;
     }
 }
 
@@ -643,7 +658,12 @@ struct Entries(String);
 
 impl Entries {
     fn real(&mut self, key: &str, v: f64) {
-        ps::push_num(&mut self.0, v);
+        self.real_places(key, v, ps::PLACES);
+    }
+
+    /// `v` with at most `places` decimals.
+    fn real_places(&mut self, key: &str, v: f64, places: u32) {
+        ps::push_num_places(&mut self.0, v, places);
         let _ = writeln!(self.0, " /Real {} ,", ps::bytes(key.as_bytes()));
     }
 
@@ -654,6 +674,21 @@ impl Entries {
     fn bool(&mut self, key: &str, v: bool) {
         let _ = writeln!(self.0, "{} /Bool {} ,", u8::from(v), ps::bytes(key.as_bytes()));
     }
+}
+
+/// Decimals of a Gaussian Blur's standard deviation ([`blur_deviation`]). At 1 ppi the reader
+/// multiplies it by 144.
+const BLUR_PLACES: u32 = 9;
+
+/// A Gaussian Blur of `radius` points as the data gives it: its standard deviation (half the
+/// radius) in pixels at the raster effects resolution `ppi`, rounded to [`BLUR_PLACES`]. It is
+/// rounded down where the reader would otherwise read the longest radius it takes
+/// ([`vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS`]) as a longer one.
+fn blur_deviation(radius: f64, ppi: f64) -> f64 {
+    let longest = vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS;
+    let scale = 10f64.powi(BLUR_PLACES as i32);
+    let written = (radius / 2.0 * ppi / 72.0 * scale).round() / scale;
+    if radius <= longest && written * (2.0 * 72.0 / ppi) > longest { written - 1.0 / scale } else { written }
 }
 
 /// `p`'s entry `key` as a number.
@@ -911,9 +946,7 @@ impl Writer<'_> {
         let name = if id.starts_with("stylize.") {
             self.stylize_entries(id, &p, &mut d)?
         } else if id == "blur.gaussian" {
-            // The blur's standard deviation (half the radius) in pixels at the raster effects
-            // resolution the data gives.
-            d.real("blur", num(&p, "radius")? / 2.0 * self.styles.parsed.ppi / 72.0);
+            d.real_places("blur", blur_deviation(num(&p, "radius")?, self.styles.parsed.ppi), BLUR_PLACES);
             "Adobe PSL Gaussian Blur" // brand-ok: the filter's name in the files
         } else if id.starts_with("warp.") || id.starts_with("distort.") {
             Self::distort_entries(id, &p, &mut d)?
@@ -1283,15 +1316,20 @@ impl Writer<'_> {
     /// again (false), and the group is written as its pieces alone from here on, without its other
     /// effects: the reader would take a copy with pieces missing for the whole group. Its opacity mask
     /// is such a part, because the pieces alone may leave room for it. Groups in one another's masks
-    /// aren't each tried again.
+    /// aren't each tried again. A group whose Transform's copies the reader's checks have no room for
+    /// ([`Self::copies_after`]) is written as its pieces alone too.
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
         // The definitions that the group's masks ask for stay when it is taken out again, so they are
         // written before the marks: the stories of type in those masks go with the group.
         self.define_asked_symbols(n);
+        let Some(copies_left) = self.copies_after(applied) else {
+            self.applied_groups.remove(&n.id);
+            return false;
+        };
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
         let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
-        if self.styled_object(&pieces(n), applied, name, None) == Styling::Written {
+        if self.styled_object(&pieces(n), applied, name, None, copies_left) == Styling::Written {
             return true;
         }
         let lines = self.body.split_off(body);
@@ -1419,17 +1457,35 @@ impl Writer<'_> {
         false
     }
 
+    /// What is left of the reader's checks of Transform's copies ([`crate::import::CopyChecks`]) once
+    /// `orig`, which isn't type (the reader checks none of type's copies) and has a style the reader
+    /// reads, is written with it. `None` when its copies don't fit, or the reader would keep its
+    /// drawn look because its last copy doesn't show ([`crate::import::last_copy_shows`]; so too once
+    /// drawing objects to see that has taken [`Self::copy_draws`]): it is written as its drawn look,
+    /// and its link to a graphic style counts as left out ([`STYLE_LINKS`]). An image takes none of
+    /// them: the reader counts it with the envelopes ([`Self::shape_check_left`]), and its copies are
+    /// compared with its drawn look before ([`draws_as_look`]).
+    fn copies_after(&mut self, orig: &Node) -> Option<crate::import::CopyChecks> {
+        if matches!(orig.kind, NodeKind::Image(_)) || crate::import::transform_copies(&orig.appearance) == 0 {
+            return Some(self.copies_left);
+        }
+        let left = self.copies_left.after_written(orig)?;
+        self.copy_draws = self.copy_draws.after_written(orig)?;
+        crate::import::last_copy_shows(orig, self.doc).then_some(left)
+    }
+
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
-    /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
-    /// when there isn't, or the type's look or stub is cut short at the object limit
-    /// ([`Styling::Cut`]); another object cut short so is written here as its drawn look. The look of
-    /// a group with Pathfinder effects is its [`pieces`]. Type is
-    /// written with a style on the layers only, outside symbols' art, opacity masks and the art
-    /// of a graph written as a graph, and only when the text document holds its story
-    /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style. A style
-    /// is looked for once: the outlines the type is written as without one have its id. Type that
-    /// baking made into its outlines warns here when it is written as them. Other objects of a graph
-    /// written as a graph have no style either, outside its opacity masks' art.
+    /// one that the reader reads as its appearance ([`Self::object_style`]) with its copies
+    /// ([`Self::copies_after`]). False, writing nothing, when there isn't, or the type's look or stub is
+    /// cut short at the object limit ([`Styling::Cut`]); another object cut short so is written here
+    /// as its drawn look, and a frame of a thread is left out. The look of a group with Pathfinder
+    /// effects is its [`pieces`]. Type is written with a style on the layers only, outside symbols'
+    /// art, opacity masks and the art of a graph written as a graph, and only when the text document
+    /// holds its story ([`Self::styled_type`]), which is taken out again when it isn't written with a
+    /// style, or that of its thread ([`Self::styled_frame`]). A style is looked for once: the outlines
+    /// the type is written as without one have its id. Type that baking made into its outlines warns
+    /// here when it is written as them. Other objects of a graph written as a graph have no style
+    /// either, outside its opacity masks' art.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
             if self.in_graph && self.hidden == 0 {
@@ -1438,10 +1494,15 @@ impl Writer<'_> {
             let charges = self.charges();
             let Some(name) = self.object_style(n, orig) else { return false };
             // The definitions that its opacity masks and those in its brushes' art ask for stay when it
-            // is taken out again; the stories of type in those masks go with it.
+            // is taken out again; the stories of type in those masks go with it. They take their checks
+            // before the object does.
             self.define_mask_symbols(orig);
+            let Some(copies_left) = self.copies_after(orig) else {
+                self.compare_back(charges);
+                return false;
+            };
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
-            let styling = self.styled_object(&look, orig, &name, None);
+            let styling = self.styled_object(&look, orig, &name, None, copies_left);
             if styling != Styling::Written {
                 // Its style took comparisons for its own brush.
                 self.compare_back(charges);
@@ -1458,8 +1519,11 @@ impl Writer<'_> {
             }
             return true;
         };
-        self.styled.remove(&orig.id);
         let on_layers = self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph;
+        if on_layers && let Some(thread) = self.thread_of(orig.id) {
+            return self.styled_frame(n, orig, t, thread);
+        }
+        self.styled.remove(&orig.id);
         let mut name = None;
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
@@ -1470,7 +1534,7 @@ impl Writer<'_> {
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let styling = match (&name, &typed) {
-                (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed))),
+                (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed), self.copies_left)),
                 _ => None,
             };
             if styling != Some(Styling::Written) {
@@ -1487,23 +1551,136 @@ impl Writer<'_> {
         name.is_some()
     }
 
-    /// The story of type `t` of object `id`, added to the text document for the type to be written
-    /// with an art style: type that isn't in a thread, which the text document holds
-    /// ([`texts::holds_type`]) with all its characters' patterns ([`Self::link_type_paints`]) and all
+    /// [`Self::with_style`] for `orig`, type `t` on the layers and a frame of `thread`: written with
+    /// the style [`Self::plan_thread`] found for it, its text object naming its own frame of the
+    /// thread's one story. Room for its drawn look's group and its text object is kept before the
+    /// thread's story is written; without room, for them or for all of its look, the frame is left
+    /// out, and the story written for it is taken out again: the thread is looked at for the next
+    /// frame, [`MAX_TRIES`] times at most. False when the frame has no style: its thread is written
+    /// as its outlines, or the frame has nothing to draw but its characters and [`Self::text`]
+    /// writes it.
+    fn styled_frame(&mut self, n: &Node, orig: &Node, t: &TextObject, thread: &[NodeId]) -> bool {
+        // As for the objects of [`Self::with_style`].
+        self.define_mask_symbols(orig);
+        let own = 1 + texts::stub_objects(t);
+        if !self.take_objects(own) {
+            return true;
+        }
+        let first = self.texts.thread_held(thread).is_none();
+        let (before, definitions) = (self.texts.written(), self.typed_definitions);
+        let given_up = first && self.texts.times_cut(thread) >= MAX_TRIES;
+        let placed = if given_up { None } else { self.placed_in_thread(thread, orig.id) };
+        // [`Self::styled_object`] and [`Self::text`] count them again.
+        self.objects -= own;
+        self.painted -= own;
+        if given_up {
+            self.leave_out(false);
+            return true;
+        }
+        let entry = self.styled.remove(&orig.id);
+        let Some(((story, frame), lost)) = placed else {
+            if !holds_type(n) {
+                self.warn(super::TYPE);
+            }
+            return false;
+        };
+        if lost {
+            self.warn(texts::TYPE_ATTRIBUTES);
+        }
+        let Some(name) = self.styles.frames.remove(&orig.id) else { return false };
+        let typed = StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame };
+        let styling = self.styled_object(n, orig, &name, Some(&typed), self.copies_left);
+        if styling == Styling::Cut {
+            // Nothing is written in its place.
+            self.leave_out(false);
+        }
+        if styling != Styling::Written {
+            // The thread may be looked at again, as the frame was before baking.
+            self.styled.extend(entry.map(|e| (orig.id, e)));
+            if first && self.typed_definitions == definitions {
+                self.texts.thread_back(thread, before);
+            }
+        }
+        true
+    }
+
+    /// The story and frame that `id`, a frame of `thread`, is written as, and whether the thread has
+    /// attributes the text document leaves out (told once). `None` when the thread is written as
+    /// its outlines: what the first of its frames written finds ([`Self::plan_thread`]) holds for
+    /// all of them.
+    pub(super) fn placed_in_thread(&mut self, thread: &[NodeId], id: NodeId) -> Option<((usize, usize), bool)> {
+        let held = self.texts.thread_held(thread).unwrap_or_else(|| {
+            let held = self.plan_thread(thread);
+            self.texts.set_thread_held(thread, held);
+            held
+        });
+        let placed = self.texts.threaded(id).filter(|_| held)?;
+        Some((placed, self.texts.take_lost()))
+    }
+
+    /// Write the story of `thread` for all its frames ([`texts::TextDoc::thread`]), when every
+    /// frame with fills, strokes or effects of its own has an art style that the reader reads as its
+    /// appearance ([`Self::object_style`], kept in [`Styles::frames`]). As for type outside a thread
+    /// ([`Self::styled_type`]), such a frame's text has no attributes that the text document leaves
+    /// out. A frame in a graph gets no style: the graph may be written as a graph. False, with no
+    /// story and no style left behind, when the thread isn't one story of type: all its frames
+    /// are then written as their outlines.
+    fn plan_thread(&mut self, thread: &[NodeId]) -> bool {
+        let doc = self.doc;
+        // On the layers (objects of opacity masks' art are in `styled` too), outside graphs.
+        let on_layers = |id: NodeId| doc.ancestry(id).is_some_and(|ids| !ids.iter().filter_map(|a| doc.node(*a)).any(|a| a.extras().graph.is_some()));
+        // The frames that may have a style, as they are before baking.
+        let own: HashMap<NodeId, Arc<Node>> = thread
+            .iter()
+            .filter_map(|id| self.styled.get(id))
+            .filter(|n| type_style_reads(n) && on_layers(n.id))
+            .map(|n| (n.id, n.clone()))
+            .collect();
+        let member = |id: &NodeId| own.get(id).map(|n| &**n).or_else(|| doc.node(*id));
+        let texts: Vec<&TextObject> = thread.iter().filter_map(member).filter_map(type_of).collect();
+        if !self.paints_held(&texts) {
+            return false;
+        }
+        let (known, next_anon, warned) = (self.styles.known.len(), self.styles.next_anon, self.warnings.len());
+        let mut styled = HashMap::new();
+        for orig in thread.iter().filter_map(|id| own.get(id)) {
+            #[cfg(test)]
+            TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
+            if type_of(orig).is_some_and(|t| !self.texts.loses(t))
+                && let Some(name) = self.object_style(orig, orig)
+            {
+                styled.insert(orig.id, name);
+            }
+        }
+        // A frame without a style is written as baking left it.
+        let members = thread.iter().map(|id| if styled.contains_key(id) { member(id) } else { doc.node(*id) }).collect();
+        let writable = |id| !super::cut_to_clipping_object(doc, id);
+        if !self.texts.thread(thread, members, &styled, self.canvas, &writable, &self.wraps_held) {
+            self.styles.forget(known, next_anon);
+            self.warnings.truncate(warned);
+            return false;
+        }
+        self.styles.frames.extend(styled);
+        true
+    }
+
+    /// Have the characters of `texts` every pattern held by an art style
+    /// ([`Self::link_type_paints`], which looks at their swatch links too)?
+    pub(super) fn paints_held(&mut self, texts: &[&TextObject]) -> bool {
+        self.link_type_paints(texts);
+        self.texts.patterns_held(texts)
+    }
+
+    /// The story of type `t` of object `id`, which is in no thread, added to the text document for
+    /// the type to be written with an art style: type which the text document holds
+    /// ([`texts::holds_type`]) with all its characters' patterns ([`Self::paints_held`]) and all
     /// its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (an underline, a painted frame, tab
     /// stops the text document has no room for) show in the drawn look, which the reader replaces with
     /// the type. Dynamic Text is written as the sizes its layout draws the type at, and area type's as
     /// its word spacing too.
     fn styled_type<'t>(&mut self, id: NodeId, t: &'t TextObject) -> Option<StyledType<'t>> {
-        if self.doc.text_threads.iter().any(|th| th.contains(&id)) {
-            return None;
-        }
         let text = if t.dynamic_text { vectorcraft_text::drawn(t) } else { Cow::Borrowed(t) };
-        if !texts::holds_type(&text, self.wraps_held.contains(&id)) {
-            return None;
-        }
-        self.link_type_paints(&[&*text]);
-        if !self.texts.patterns_held(&[&*text]) {
+        if !texts::holds_type(&text, self.wraps_held.contains(&id)) || !self.paints_held(&[&*text]) {
             return None;
         }
         let before = self.texts.written();
@@ -1513,7 +1690,7 @@ impl Writer<'_> {
         }
         // A type object written later doesn't take them for its room either.
         self.texts.keep_options(story, before);
-        Some(StyledType { text, fitted: t.dynamic_text, story })
+        Some(StyledType { text, fitted: t.dynamic_text, story, frame: 0 })
     }
 
     /// Object `n` (as baking left it; `orig` before baking) with the style `name`: its lock and
@@ -1532,9 +1709,11 @@ impl Writer<'_> {
     /// nor as written with a brush on its stroke. So too when some of the look's art, of the object or
     /// of its opacity mask's art is left out for a limit after that ([`Styling::Cut`]): what was written
     /// is taken out again, with what it counted. An image with a Warp or Transforms written as an image
-    /// takes one of the reader's checks ([`Self::check_left`]). A linked image with other effects than a
-    /// Warp alone is itself bound to its image variables, as a placed file ([`Self::image`]).
-    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> Styling {
+    /// takes one of the reader's checks ([`Self::check_left`]), and an object written leaves
+    /// `copies_left` of those of Transform's copies ([`Self::copies_after`]). A linked image with other
+    /// effects than a Warp alone is itself bound to its image variables, as a placed file
+    /// ([`Self::image`]).
+    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>, copies_left: crate::import::CopyChecks) -> Styling {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1556,6 +1735,8 @@ impl Writer<'_> {
         self.image_effects_written |= raster_effects_image(orig);
         self.image_shapes_written |= shaped;
         let mut own_bytes = 0;
+        let (image_left_out, shortfalls) = (self.image_left_out, self.shortfalls);
+        self.copies_left = copies_left;
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
         let (bound_before, assets) = (self.bound.len(), self.asset_order.len());
@@ -1692,6 +1873,7 @@ impl Writer<'_> {
         if cut {
             // What has no room when it is written without its style is counted then.
             self.replaced_since(charges);
+            self.image_effects_back(orig, charges, image_left_out, shortfalls);
             return Styling::Cut;
         }
         self.forget_left_out(charges);
@@ -1699,6 +1881,22 @@ impl Writer<'_> {
         self.warn(super::images::IMAGE_DATA);
         self.image_left_out = true;
         Styling::NoRoom
+    }
+
+    /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
+    /// without its effects needs less room, so nothing is missing yet: art and images left out since
+    /// then no longer count, and the warning about images goes. Not when a definition was written since,
+    /// which stays, or fell short, which may not be tried again. At `c`, `image_left_out` was whether an
+    /// image was left out, and `shortfalls` how often definitions fell short.
+    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
+        if !raster_effects_image(orig) || self.definition_objects != c.kept_objects || self.shortfalls != shortfalls {
+            return;
+        }
+        self.forget_left_out(c);
+        if !image_left_out {
+            self.image_left_out = false;
+            self.warnings.retain(|w| w != super::images::IMAGE_DATA);
+        }
     }
 
     /// The text object of type written with an art style ([`texts::stub`]), and the warning
@@ -1711,7 +1909,7 @@ impl Writer<'_> {
             self.warn(super::DYNAMIC_TEXT);
         }
         self.set_object_xy(xy.object());
-        texts::stub(&mut self.body, typed.story, 0, &typed.text, self.to_art, self.version.holds(15));
+        texts::stub(&mut self.body, typed.story, typed.frame, &typed.text, self.to_art, self.version.holds(15));
     }
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
@@ -1741,8 +1939,9 @@ impl Writer<'_> {
     /// ([`Styling::Cut`]) leaves none behind, which may name a brush that isn't written.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
-        // A group written without its style leaves nothing counted ([`Self::with_applied_style`]).
-        let limited = self.left_out > 0 || self.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
+        // A group or an image with effects written without its style leaves nothing counted
+        // ([`Self::with_applied_style`], [`Self::styled_object`]).
+        let limited = self.left_out > 0 || self.image_effects_written || self.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
         let used: Option<HashSet<&str>> = limited.then(|| {
             let lines = s.lines().chain(self.body.lines()).map(|l| l.trim_start_matches("%_"));
             lines.filter(|l| l.starts_with("1 (") && l.ends_with(") XW")).collect()
@@ -1793,7 +1992,8 @@ enum Styling {
     /// ([`Writer::take_art`]), or for the pixels of all its copies ([`Writer::payload_bytes`]).
     NoRoom,
     /// Taken out again, as some of its look, of the object or of its opacity mask had no room: it is
-    /// written as its drawn look, without its style.
+    /// written as its drawn look, without its style; a frame of a thread is left out
+    /// ([`Writer::styled_frame`]).
     Cut,
 }
 
@@ -1810,14 +2010,23 @@ pub(super) fn pieces(n: &Node) -> Cow<'_, Node> {
     Cow::Owned(look)
 }
 
-/// Type to be written with an art style ([`Writer::styled_type`]).
+/// Type to be written with an art style ([`Writer::styled_type`], [`Writer::styled_frame`]).
 struct StyledType<'t> {
     /// The type as its story holds it.
     text: Cow<'t, TextObject>,
     /// Whether the story holds the sizes Dynamic Text draws the type at, without the setting.
     fitted: bool,
-    /// Its story in the text document.
+    /// Its story in the text document, and which of the story's frames it is.
     story: usize,
+    frame: usize,
+}
+
+/// The type of object `n`, when it is type.
+fn type_of(n: &Node) -> Option<&TextObject> {
+    match &n.kind {
+        NodeKind::Text(t) => Some(t),
+        _ => None,
+    }
 }
 
 /// The outline a path's or compound path's style places a gradient fill on.
@@ -2104,6 +2313,21 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At every raster effects resolution, the longest Gaussian Blur radius and a short one are written
+    /// so that the reader's radius is no longer than the longest it takes, and within `1e-6` pt.
+    #[test]
+    fn a_blur_reads_back_at_every_resolution() {
+        for ppi in (1..=2400).map(f64::from) {
+            for radius in [1000.0, 10.0, 0.1] {
+                let mut d = Entries::default();
+                d.real_places("blur", blur_deviation(radius, ppi), BLUR_PLACES);
+                let written: f64 = d.0.split(' ').next().unwrap().parse().unwrap();
+                let read = written * (2.0 * 72.0 / ppi);
+                assert!(read <= 1000.0 && (read - radius).abs() < 1e-6, "{radius} pt at {ppi} ppi: {read}");
+            }
+        }
+    }
 
     /// A style text after its name: a stroke `width` pt wide.
     fn stroke_style(width: usize) -> String {
