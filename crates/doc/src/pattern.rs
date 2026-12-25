@@ -496,6 +496,35 @@ pub fn placed_copy(a: &Node, m: Affine, scaling: impl Into<crate::node::Scaling>
     n
 }
 
+/// The work of placing one turned copy of `art` and measuring it, for
+/// [`SymbolBoxes::charge_placed_copy`]: its objects, path points and nested copies, the shapes that
+/// live clipping paths in it are evaluated to, and, for each Repeat in it, the objects in the art of
+/// every symbol it shows, which laying out the Repeat can measure again.
+fn placed_copy_work(art: &[Arc<Node>], symbols: &SymbolBoxes<'_>) -> u64 {
+    let own = art.iter().fold(0_u64, |work, n| work.saturating_add(crate::symbols::copy_measurement_cost(n, false)));
+    let (mut clips, mut repeats, mut objects) = (0_u64, 0_u64, 0_u64);
+    let mut seen = HashSet::new();
+    let mut left: Vec<&Arc<Node>> = art.iter().collect();
+    while let Some(n) = left.pop() {
+        objects += 1;
+        match &n.kind {
+            NodeKind::Repeat(_) => repeats += 1,
+            NodeKind::SymbolInstance { symbol, .. } if seen.insert(symbol.as_str()) => left.extend(symbols.symbol_art(symbol)),
+            _ => {}
+        }
+        if n.clips()
+            && let Some(mask) = n.children().and_then(|children| children.first())
+        {
+            for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
+                let size = c.evaluated_clip().map_or(crate::hit::LIVE_KEPT_SIZE, |shapes| shapes.size);
+                clips = clips.saturating_add(size as u64);
+            }
+        }
+        left.extend(n.children().into_iter().flatten());
+    }
+    own.saturating_add(clips).saturating_add(objects.saturating_mul(repeats))
+}
+
 /// The first color `n` shows and whether it overprints, for [`PatternDef::stand_in_paint`]; `other`
 /// is set where it shows art that has none to give.
 fn first_paint(n: &Node, plate: bool, other: &mut bool) -> Option<(Paint, bool)> {
@@ -2999,21 +3028,39 @@ impl RepeatSpec {
         self.placed_boxes(if clipped { Rect::ZERO } else { source()? }, &transforms)
     }
 
-    /// The bounds of all instances, each source measured once with `symbols` and its box placed by
-    /// each copy's transform. The copies are laid out with [`SymbolBoxes::layout_boxes`], so what
-    /// envelopes draw past their surfaces does not move them. A clipped Repeater measures as in
-    /// [`Self::copies_bounds`].
+    /// The bounds of all instances. For the copies that only move and evenly scale a source, the
+    /// source is measured once with `symbols` and its box placed by each copy's transform. A copy
+    /// that turns, flips or stretches the source is measured as it is placed, since a Grid in it lays
+    /// its tiles out again. Once the work for that runs out ([`SymbolBoxes::charge_placed_copy`]), such
+    /// a copy has the box of the placed source box, grown by how far the Grids can reach past it. The
+    /// copies are laid out as [`Self::unclipped_copy_reach`] does, so what envelopes draw past their
+    /// surfaces does not move them. A clipped Repeater measures as in [`Self::copies_bounds`].
     pub(crate) fn drawn_copies_bounds(&self, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
+        let layout = symbols.unmeasured();
         if matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped) {
-            let layout = symbols.layout_boxes().unwrap_or(symbols);
-            return if self.template_layout() { self.template_bounds(layout, Affine::IDENTITY, 0.0) } else { self.copies_bounds(|| None, layout) };
+            return if self.template_layout() { self.template_bounds(&layout, Affine::IDENTITY, 0.0) } else { self.copies_bounds(|| None, &layout) };
         }
-        let mut boxes = HashMap::new();
+        // The art is a part of the repeat's sources, so its place among them names it.
+        let (mut boxes, mut works) = (HashMap::new(), HashMap::new());
+        let mut estimate = None;
         self.unclipped_copy_reach(symbols, |art, m| {
-            // The art is a part of the repeat's sources, so its place among them names it.
+            let key = (art.as_ptr(), art.len());
+            let placing = Placing::of(m);
+            let relaid = !placing.keeps_layout();
+            if relaid && symbols.charge_placed_copy(*works.entry(key).or_insert_with(|| placed_copy_work(art, symbols))) {
+                return art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, placed_copy(n, m, false).geometric(Some(symbols))));
+            }
             let measure = || art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric(Some(symbols))));
-            let source: Option<Rect> = *boxes.entry((art.as_ptr(), art.len())).or_insert_with(measure);
-            source.map(|b| m.transform_rect_bbox(b))
+            let source: Option<Rect> = *boxes.entry(key).or_insert_with(measure);
+            let placed = m.transform_rect_bbox(source?);
+            if !relaid {
+                return Some(placed);
+            }
+            let count = estimate.get_or_insert_with(|| NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout)));
+            // The art is walked for one unit bound of each kind, however many copies there are.
+            let (unit, scale) = placing.unit();
+            let (x, y) = turned_grid_excess(art, unit, count.geometry());
+            finite_estimate(placed.inflate(x * scale, y * scale), placed).or(Some(placed))
         })
     }
 
@@ -3027,21 +3074,16 @@ impl RepeatSpec {
     }
 
     /// Reach of the actual placements without clipping the copies to the boundary.
-    /// Measure each source and linear transform once, then move its box to each cell.
+    /// Measure each source and linear transform once, then move its box to each cell. The copies are
+    /// laid out with boxes of their own, whose measuring work nothing measured before has used, as
+    /// [`Self::expand`] lays them out.
     pub(crate) fn unclipped_copy_reach(
         &self,
         symbols: &SymbolBoxes<'_>,
         mut reach: impl FnMut(&[Arc<Node>], Affine) -> Option<Rect>,
     ) -> Option<Rect> {
-        let own;
-        let layout = match symbols.layout_boxes() {
-            Some(layout) => layout,
-            None => {
-                own = symbols.document().symbol_boxes();
-                &own
-            }
-        };
-        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(layout));
+        let layout = symbols.unmeasured();
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout));
         let mut measured = HashMap::new();
         let mut bounds = None;
         let mut placed_any = false;
@@ -3058,7 +3100,7 @@ impl RepeatSpec {
             let (source, interrupted) = self.budget_source_bounds(count.geometry());
             let kept = self.kept(&count, count.nodes(self.repeated()));
             let placements = self.placed_in(source, interrupted, count.geometry(), kept)?;
-            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(layout));
+            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(&layout));
             for instance in &placements.kept {
                 let (m, source) = choices.as_ref().map_or((instance.transform, instance.source), |choices| choices.place(instance));
                 add(m, source);
@@ -6116,6 +6158,28 @@ mod tests {
                 assert!(drawn.inflate(1e-6, 1e-6).contains_rect(reach));
             }
         }
+    }
+
+    /// A turned copy of a Grid is measured as it is drawn. Without work left to place it, its box is an
+    /// estimate that holds the drawn copy.
+    #[test]
+    fn drawn_copies_are_measured_as_placed_within_a_limit() {
+        let doc = Document::new(200.0, 200.0);
+        let mut column = RepeatSpec::grid(vec![sq(100.0, 0.0, 20.0)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut column.kind else { panic!("a Grid") };
+        (*rows, *cols) = (5, 1);
+        let column = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(column)));
+        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 45.0, center: Point::ZERO }, source: vec![column] };
+        // The copy's first tile is at (0, 100), and the others are below it.
+        let drawn = Rect::new(0.0, 0.0, 120.0, 200.0);
+        let symbols = doc.symbol_boxes().quick().with_drawn_envelopes();
+        let exact = mirror.drawn_copies_bounds(&symbols).unwrap();
+        assert!(exact.inflate(1e-9, 1e-9).contains_rect(drawn) && drawn.inflate(1e-9, 1e-9).contains_rect(exact), "{exact:?}");
+
+        assert!(!symbols.charge_placed_copy(u64::MAX));
+        assert!(!symbols.charge_placed_copy(0), "the work stays used up");
+        let estimate = mirror.drawn_copies_bounds(&symbols).unwrap();
+        assert!(estimate.inflate(1e-9, 1e-9).contains_rect(drawn), "{estimate:?}");
     }
 
     #[test]

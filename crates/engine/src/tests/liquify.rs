@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::live::EnvelopeOptions;
-use vectorcraft_doc::{Appearance, EnvelopeKind, Node, NodeKind, RepeatSpec, Symbol};
+use vectorcraft_doc::{Appearance, EnvelopeKind, Node, NodeKind, RepeatKind, RepeatSpec, Symbol};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -443,6 +443,36 @@ fn envelopes_inside_objects_left_alone_are_measured_where_they_draw() {
         assert_eq!(art["warning"], format!("Bloat left 1 object under the brush as it was ({what}): it reshapes paths only"));
         let surface = dab(&mut s, 200.0, 150.0);
         assert_eq!((&surface["skipped"], surface.get("warning")), (&json!([]), None), "{holder}: over the surface");
+    }
+}
+
+/// A Mirror Repeat whose copy turns its source is reported where the turned copy draws. A Grid in the
+/// source lays its tiles out down or across again in the copy, and a line has the box of the turned
+/// line, not the box around its turned box.
+#[test]
+fn turned_copies_left_alone_are_reported_where_they_draw() {
+    // The mirror's axis goes through (200, 100). At 45° it swaps the offsets from there across and
+    // down: the tile at (300, 100)–(320, 120) goes to (200, 200)–(220, 220), and the copy draws the
+    // others below it or to its right. At 22.5° the line that falls to the right becomes level.
+    let cases = [("a column", 45.0, (210.0, 290.0), true), ("a row", 45.0, (210.0, 290.0), false)];
+    let lines = [("the level line", 22.5, (330.0, 100.0), true), ("past the level line", 22.5, (270.0, 60.0), false)];
+    for (case, angle, (x, y), drawn) in cases.into_iter().chain(lines) {
+        let mut s = session();
+        let id = Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id();
+        let source = if angle == 45.0 {
+            let tile = Node::path(id, shapes::rectangle(Rect::new(300.0, 100.0, 320.0, 120.0)), Appearance::default_art());
+            let mut grid = RepeatSpec::grid(vec![Arc::new(tile)], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a Grid") };
+            (*rows, *cols) = if case == "a column" { (5, 1) } else { (1, 5) };
+            object(&mut s, NodeKind::Repeat(grid))
+        } else {
+            Node::path(id, shapes::line(Point::new(200.0, 100.0), Point::new(300.0, 200.0)), Appearance::default_art())
+        };
+        let kind = RepeatKind::Mirror { angle, center: Point::new(200.0, 100.0) };
+        let mirror = object(&mut s, NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(source)] }));
+        let id = place(&mut s, mirror);
+        let skipped = if drawn { json!([id]) } else { json!([]) };
+        assert_eq!(dab(&mut s, x, y)["skipped"], skipped, "{case}");
     }
 }
 

@@ -58,14 +58,17 @@ impl<'a> EmptyInstances<'a> {
 
     /// The geometric box of `n` with each symbol instance in it measured by the box of its symbol's
     /// art, as [`Node::geometric_bounds_with`] measures it in quick boxes ([`SymbolBoxes::quick`]):
-    /// the art of a symbol is measured once for all calls, and a turned instance has the box around
-    /// that turned box, which can be larger than the box of the turned art. The box of a symbol that
-    /// draws something holds the guides and empty instances in its art too. An envelope of instances
+    /// the art of a symbol is measured once for all calls, and again only where it decides how a
+    /// repeat lays out its copies. A turned instance has the box around that turned box, which can be
+    /// larger than the box of the turned art. The box of a symbol that draws something holds the
+    /// guides and empty instances in its art too. An envelope of instances
     /// is measured where it draws their art, which can be past its surface, also inside `n` and in
-    /// symbol art ([`SymbolBoxes::with_drawn_envelopes`]). `None` for an empty instance, and for a
-    /// blend, envelope or repeat of those only.
+    /// symbol art ([`SymbolBoxes::with_drawn_envelopes`]). The copies of a repeat are laid out where
+    /// they are drawn, whatever was measured before, and those that turn or flip their source are
+    /// measured as they are placed, up to a limit past which their boxes can be larger. `None` for an
+    /// empty instance, and for a blend, envelope or repeat of those only.
     pub fn drawn_box(&mut self, n: &Node) -> Option<Rect> {
-        if self.is_empty(n) { None } else { n.geometric_bounds_with(&self.boxes) }
+        if self.is_empty(n) { None } else { self.boxes.with_all_copy_work(|| n.geometric_bounds_with(&self.boxes)) }
     }
 
     /// The symbols of the document as they are, and after them the symbols made for instances, with
@@ -397,5 +400,53 @@ mod tests {
         symbol(&mut d, "Mixed", art, false);
         let mixed = instance(&mut d, "Mixed");
         assert_eq!(members_shown(&d, &mixed), [false, false, true]);
+    }
+
+    /// A Repeater that draws its sources one at a time centers each on its cell by its turned art.
+    /// Four such Repeaters of a symbol that costs a third of the measuring work a layout may use have
+    /// the same boxes measured one after the other as each has on its own.
+    #[test]
+    fn a_repeats_box_does_not_depend_on_what_was_measured_before() {
+        use crate::repeater_sources::SourceSelection;
+        use crate::{OpacityMask, RepeatKind, RepeatSpec};
+        let mut d = Document::new(100.0, 100.0);
+        // The grids in the disabled mask count toward the work of placing the art and draw nothing.
+        let tile = square(&mut d, true);
+        let grids = (0..20)
+            .map(|_| {
+                let mut grid = RepeatSpec::grid(vec![tile.clone()], 0.0, 0.0);
+                let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a Grid") };
+                (*rows, *cols) = (500, 500);
+                Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(grid)))
+            })
+            .collect();
+        let mut mask = OpacityMask::new(Node::group(d.alloc_id(), grids), true);
+        mask.disabled = true;
+        // An L, whose turned art has another center than its turned box.
+        let mut bar = |width, height| {
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, width, height));
+            Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let (mut across, down) = (bar(20.0, 2.0), bar(2.0, 20.0));
+        across.extras_mut().mask = Some(Box::new(mask));
+        symbol(&mut d, "Heavy", vec![Arc::new(across), Arc::new(down)], false);
+
+        let repeats: Vec<Node> = [0.3, 0.5, 0.7, 0.9]
+            .into_iter()
+            .map(|turn| {
+                let xf = Affine::rotate(turn);
+                let source = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Heavy".into(), xf }));
+                let boundary = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+                let mut repeat = RepeatSpec::repeater(vec![source.clone(), source], Arc::new(boundary));
+                let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+                (grid.clipped, grid.source_selection) = (false, SourceSelection::Cycle);
+                Node::new(d.alloc_id(), NodeKind::Repeat(repeat))
+            })
+            .collect();
+        let mut one = EmptyInstances::new(&d, &[]);
+        for (i, n) in repeats.iter().enumerate() {
+            let alone = EmptyInstances::new(&d, &[]).drawn_box(n).unwrap();
+            assert_eq!(one.drawn_box(n), Some(alone), "repeat {i}");
+        }
     }
 }

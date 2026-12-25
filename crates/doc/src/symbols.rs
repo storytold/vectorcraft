@@ -64,6 +64,11 @@ impl ArtChange<'_> {
 /// Most transformed symbol measurements retained within one query.
 const MAX_MEASURED_PLACEMENTS: usize = 4096;
 
+/// The most objects, path points and copies of nested repeats that are placed to measure the turned
+/// and flipped copies of one object, or of one symbol's art, by what they draw
+/// ([`SymbolBoxes::charge_placed_copy`]).
+const MAX_PLACED_COPY_WORK: u64 = 1_000_000;
+
 /// Most objects of nested symbol art expanded to measure the art of one inline graphic
 /// ([`SymbolBoxes::inline_outset`]).
 const MAX_INLINE_ART_WORK: u64 = 100_000;
@@ -216,9 +221,11 @@ pub struct SymbolBoxes<'a> {
     /// Set while the frame of symbol art is measured ([`Self::measuring_frames`]): instances are
     /// then measured by their art's frame, hidden objects included.
     frames: Cell<bool>,
-    /// Set in boxes made by [`Self::with_drawn_envelopes`]: the boxes the copies of repeats are laid
-    /// out with, which measure envelopes by their surfaces.
-    layout: Option<Box<SymbolBoxes<'a>>>,
+    /// Set in boxes made by [`Self::with_drawn_envelopes`].
+    drawn_envelopes: bool,
+    /// How much work is left to place and measure copies of repeats that turn or flip their source,
+    /// `None` once it ran out ([`Self::charge_placed_copy`]).
+    copies_left: Cell<Option<u64>>,
     /// The art of each symbol as instances draw it, pruned so far ([`Self::drawn_art`]), by symbol
     /// name.
     drawn: RefCell<HashMap<String, Arc<Node>>>,
@@ -476,7 +483,8 @@ impl Document {
             brush_art: Cell::new(false),
             art_strokes: Cell::new(true),
             frames: Cell::new(false),
-            layout: None,
+            drawn_envelopes: false,
+            copies_left: Cell::new(Some(MAX_PLACED_COPY_WORK)),
             drawn: RefCell::default(),
             shown_groups: RefCell::default(),
             empty_clips: RefCell::default(),
@@ -741,7 +749,7 @@ impl<'a> SymbolBoxes<'a> {
     /// its surface: in symbol art, blends, repeats and other envelopes too. The frames of symbol art
     /// ([`Self::art_bounds`]) and the places of a repeat's copies stay as they are.
     pub(crate) fn with_drawn_envelopes(mut self) -> Self {
-        self.layout = Some(Box::new(self.doc.symbol_boxes()));
+        self.drawn_envelopes = true;
         self
     }
 
@@ -777,8 +785,8 @@ impl<'a> SymbolBoxes<'a> {
         let b = cached.unwrap_or_else(|| {
             #[cfg(any(test, feature = "symbol-read-count"))]
             ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
-            let b =
-                self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();
+            let measure = |art: &Arc<Node>| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)));
+            let b = self.with_all_copy_work(|| self.measure_art(name, measure)).flatten();
             self.measured.borrow_mut().insert(name.to_string(), b);
             b
         });
@@ -1165,7 +1173,7 @@ impl<'a> SymbolBoxes<'a> {
                     #[cfg(test)]
                     SHOWN_ART_MEASURED.with(|c| c.set(c.get() + 1));
                     let art = Arc::new(Node::group(crate::NodeId(0), groups.into_iter().map(Arc::new).collect()));
-                    self.in_art(|| self.with_frames(false, || art_box(&art, &art, self)))
+                    self.with_all_copy_work(|| self.in_art(|| self.with_frames(false, || art_box(&art, &art, self))))
                 };
                 let shown = match self.groups_shown(art, inst, name) {
                     Some(groups) if groups.is_empty() => None,
@@ -1277,7 +1285,7 @@ impl<'a> SymbolBoxes<'a> {
         if let Some(known) = self.whole_reaches.borrow().get(name) {
             return *known;
         }
-        let measured = self.in_art(|| {
+        let measure = || {
             let outset = crate::live::max_outset_turned(std::slice::from_ref(art), Some(self), true);
             // The paint of nested groups adds up in the visual box.
             let past = art.visual(Some(self)).map_or(0.0, |v| (frame.x0 - v.x0).max(frame.y0 - v.y0).max(v.x1 - frame.x1).max(v.y1 - frame.y1));
@@ -1289,7 +1297,8 @@ impl<'a> SymbolBoxes<'a> {
                 brush: widest_brush(art, self),
                 typed: crate::symbol_overrides::TypeReach::of(art),
             }
-        });
+        };
+        let measured = self.with_all_copy_work(|| self.in_art(measure));
         self.whole_reaches.borrow_mut().insert(name.to_string(), measured);
         measured
     }
@@ -1393,13 +1402,24 @@ impl<'a> SymbolBoxes<'a> {
     /// Whether geometric boxes hold what envelopes draw past their surfaces
     /// ([`Self::with_drawn_envelopes`]).
     pub(crate) fn measures_drawn_envelopes(&self) -> bool {
-        self.layout.is_some() && !self.frames.get()
+        self.drawn_envelopes && !self.frames.get()
     }
 
-    /// The boxes that lay out the copies of repeats measured with these boxes, shared by all of
-    /// them. `None` unless [`Self::with_drawn_envelopes`] made these boxes.
-    pub(crate) fn layout_boxes(&self) -> Option<&SymbolBoxes<'a>> {
-        self.layout.as_deref()
+    /// Takes `work` from the work left to place copies of repeats for [`Self::with_drawn_envelopes`].
+    /// Returns `false` when too little is left, and always after that.
+    pub(crate) fn charge_placed_copy(&self, work: u64) -> bool {
+        let left = self.copies_left.get().and_then(|left| left.checked_sub(work));
+        self.copies_left.set(left);
+        left.is_some()
+    }
+
+    /// Runs `measure` with all of [`MAX_PLACED_COPY_WORK`], whatever was used before, and leaves the
+    /// work left outside it as it was.
+    fn with_all_copy_work<R>(&self, measure: impl FnOnce() -> R) -> R {
+        let left = self.copies_left.replace(Some(MAX_PLACED_COPY_WORK));
+        let r = measure();
+        self.copies_left.set(left);
+        r
     }
 
     pub(crate) fn measures_exact_geometry(&self) -> bool {
