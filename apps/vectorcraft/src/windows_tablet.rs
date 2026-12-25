@@ -99,8 +99,6 @@ struct Lift {
     drawn: Option<Duration>,
     /// The last touch read since the release.
     touch: Option<PointerSample>,
-    /// The source holds the press's last reading with its pressure set to 0, for the next press.
-    lightened: bool,
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +118,9 @@ struct Router {
     touching: bool,
     /// The lift that a press which ended still waits for.
     lift: Option<Lift>,
+    /// The source holds the last reading of a press that ended with its pressure set to 0, for a next
+    /// press within the wait for the lift. The pen itself has reported nothing above the tablet since.
+    lightened: bool,
     /// The end of the pen (`true` for the eraser end) whose finger wheel has reported a value other
     /// than 0.
     wheel: Option<bool>,
@@ -151,7 +152,7 @@ impl Router {
             if !press.after_lift {
                 // A short tap can end before any of its touches has been read.
                 let unread = self.route == Route::Wintab && (self.touching || !press.contact);
-                self.lift = unread.then_some(Lift { since: now, drawn: None, touch: None, lightened: false });
+                self.lift = unread.then_some(Lift { since: now, drawn: None, touch: None });
             }
         }
     }
@@ -187,6 +188,7 @@ impl Router {
             pen.set(None);
             self.touching = false;
             self.lift = None;
+            self.lightened = false;
             self.wheel = None;
             self.route = Route::Unknown;
         }
@@ -247,6 +249,7 @@ impl Router {
             self.touching = sample.is_some_and(|sample| sample.pressure > 0.0);
             if !self.touching {
                 self.lift = None;
+                self.lightened = false;
             } else if let Some(lift) = &mut self.lift {
                 lift.touch = sample;
                 if lift.drawn.is_some() {
@@ -263,6 +266,7 @@ impl Router {
             contact |= self.touching && self.press.is_some();
             if contact || self.touching || (!waited && (self.moved || !at_rest(sample, pen.current()))) {
                 pen.set(sample);
+                self.lightened = false;
             }
         }
         if let Some(mut lift) = self.lift {
@@ -284,7 +288,7 @@ impl Router {
             {
                 light.pressure = 0.0;
                 pen.set(Some(light));
-                lift.lightened = true;
+                self.lightened = true;
             }
             if over {
                 // A driver can end a press at a pressure above 0, and then no lift comes between two
@@ -292,15 +296,23 @@ impl Router {
                 if lift.touch.is_some() && next.is_some() {
                     contact = true;
                     pen.set(lift.touch);
-                } else if lift.touch.is_none() && ((late && lift.lightened) || pen.current().is_some_and(|sample| sample.pressure > 0.0)) {
+                    self.lightened = false;
+                } else if lift.touch.is_none() && ((late && self.lightened) || pen.current().is_some_and(|sample| sample.pressure > 0.0)) {
                     // Neither a touch nor the lift came: the pen is gone, and the next press would
                     // start at the pressure this one ended with. A pen that comes back reports above
                     // the tablet before it touches.
                     pen.set(None);
+                    self.lightened = false;
                 }
                 self.touching = lift.touch.is_some();
             }
             self.lift = (!over).then_some(lift);
+        }
+        // The press that the lightened reading was for has ended, and so has its wait: the pen is gone,
+        // and a press that begins now draws as a mouse does.
+        if self.lightened && !self.touching && self.lift.is_none() && !self.press.is_some_and(|press| press.after_lift) {
+            pen.set(None);
+            self.lightened = false;
         }
         if let Some(press) = &mut self.press {
             press.contact = contact;
@@ -312,6 +324,7 @@ impl Router {
         }
         if waited && !contact {
             pen.set(None);
+            self.lightened = false;
         }
     }
 
@@ -780,6 +793,50 @@ mod tests {
         rig.now += TOUCH_WAIT / 2;
         assert_eq!(rig.frame(&[]), Some(0.0), "50 ms after the release, the press may still be the pen's");
         assert_eq!(rig.frame(&[0.3]), Some(0.3), "and it is");
+    }
+
+    #[test]
+    fn a_click_within_the_wait_for_a_pens_lift_leaves_no_reading_behind() {
+        // A stroke of the pen, and a press within the wait for its lift.
+        let pressed = || {
+            let mut rig = Rig::reading();
+            rig.down();
+            rig.frame(&[0.5]);
+            rig.up();
+            rig.frame(&[]);
+            rig.now += TOUCH_WAIT / 2;
+            rig.down();
+            assert_eq!(rig.frame(&[]), Some(0.0), "the press starts light");
+            rig
+        };
+        let mut rig = pressed();
+        rig.up();
+        assert_eq!(rig.frame(&[]), Some(0.0), "this frame draws the click's end");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None, "neither a touch nor the lift came");
+        rig.down();
+        assert_eq!(rig.frame(&[]), None, "the next press draws as a mouse does");
+
+        let mut rig = pressed();
+        rig.now += TOUCH_WAIT / 2;
+        rig.up();
+        assert_eq!(rig.frame(&[]), Some(0.0), "the click ends as the wait does");
+        rig.down();
+        assert_eq!(rig.frame(&[]), None);
+
+        let mut rig = pressed();
+        rig.now += TOUCH_WAIT / 2;
+        assert_eq!(rig.frame(&[]), Some(0.0), "the press outlasts the wait");
+        rig.up();
+        assert_eq!(rig.frame(&[]), Some(0.0));
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None);
+
+        let mut rig = pressed();
+        rig.up();
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "the pen's lift");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), Some(0.0), "the pen hovers, so its reading stays");
     }
 
     #[test]
