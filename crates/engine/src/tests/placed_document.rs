@@ -3130,6 +3130,85 @@ fn a_placed_documents_resources_stay_its_own() {
     assert!(near(centre_colour(&old), BLUE));
 }
 
+/// The art of a placed document saved for any older version keeps its symbol, pattern and image when
+/// that file is opened and saved again, for the current version and for an older one.
+#[test]
+fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, Symbol};
+
+    const GREEN: [u8; 3] = [0, 160, 0];
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let strip = |id: u64, x0: f64, x1: f64, look: Appearance| Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 50.0)), look);
+    // Three strips: a symbol, an image and a pattern.
+    let mut d = Document::new(100.0, 50.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Star".into(), art: Arc::new(strip(900, 0.0, 30.0, look(RED))) });
+    d.images.insert("photo".into(), ImageBlob::new("image/png", crate::tests_links::png(30, 50, GREEN)));
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(strip(901, 0.0, 10.0, look(BLUE)))]));
+    let star = Node::new(NodeId(500), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
+    let photo = ImageObject {
+        key: "photo".into(),
+        width: 30,
+        height: 50,
+        xf: craft_geom::Affine::translate((30.0, 0.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let photo = Node::new(NodeId(501), NodeKind::Image(Box::new(photo)));
+    let mut patterned = look(BLUE);
+    patterned.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    let layer = d.layers[0].id;
+    for (i, n) in [star, photo, strip(502, 60.0, 100.0, patterned)].into_iter().enumerate() {
+        d.insert(Some(layer), i, n).unwrap();
+    }
+    d.raise_next_id(1000);
+    let dir = Folder::new("placed-older-saved-again");
+    let src = dir.file("strips.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    // The saved art keeps its ids: keep the document's apart from the file's.
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
+    place(&mut s, &src);
+
+    // The names of the symbols, patterns and images that placed art brought.
+    let resources = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let brought = |names: Vec<&str>| -> Vec<String> {
+            let prefix = vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+            names.into_iter().filter(|name| name.starts_with(prefix)).map(str::to_owned).collect()
+        };
+        [
+            brought(doc.symbols.iter().map(|s| s.name.as_str()).collect()),
+            brought(doc.patterns.iter().map(|p| p.name.as_str()).collect()),
+            brought(doc.images.keys().map(String::as_str).collect()),
+        ]
+    };
+    for old in vectorcraft_format::MIN_VERSION..vectorcraft_format::PLACED_SINCE {
+        let older = dir.file(&format!("older-{old}.vectorcraft"));
+        s.execute("file.saveCopy", &json!({"path": older, "version": old})).unwrap();
+        let mut reopened = session();
+        open(&mut reopened, &older);
+        assert!(!reopened.doc().unwrap().doc.has_placed());
+        let names = resources(&reopened);
+        assert_eq!(names.each_ref().map(Vec::len), [1, 1, 1], "saved for version {old}: {names:?}");
+        let shown = picture(&reopened);
+        // The placement covers (150, 125) to (250, 175).
+        for (x, want) in [(165, RED), (195, GREEN), (235, BLUE)] {
+            let got = picture_at(&shown, x, 150);
+            assert!(near(got, want), "saved for version {old}, at {x}: {got:?}");
+        }
+        for version in [vectorcraft_format::version_for(&reopened.doc().unwrap().doc), old] {
+            let again = dir.file(&format!("again-{old}-{version}.vectorcraft"));
+            reopened.execute("file.saveCopy", &json!({"path": again, "version": version})).unwrap();
+            let mut later = session();
+            open(&mut later, &again);
+            assert_eq!(resources(&later), names, "saved for version {old}, then for {version}");
+            assert!(picture(&later) == shown, "saved for version {old}, then for {version}: the art shows as before");
+        }
+    }
+}
+
 #[test]
 fn saved_for_older_apps_with_a_precision_the_placed_art_is_rounded_too() {
     let dir = Folder::new("placed-precision");
@@ -3236,6 +3315,8 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
         assert!(matches!(b.art()[0].kind, NodeKind::Group { .. }), "{}: {}", b.name, b.art()[0].kind_label());
     }
     assert!(old.symbols.iter().any(|s| s.name.starts_with(prefix)), "the art's symbol is saved with it");
+    let again = vectorcraft_format::load(&vectorcraft_format::save_file(&old)).unwrap();
+    assert_eq!(again.symbols, old.symbols, "a later save of that file keeps it");
     let current = vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap())).unwrap();
     assert_eq!(placed_in_brushes(&current), 2, "the current version keeps them placed");
     assert!(current.symbols.iter().all(|s| !s.name.starts_with(prefix)));

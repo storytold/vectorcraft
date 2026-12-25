@@ -11,7 +11,7 @@ use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind};
 
-use super::{MAX_MEMBERS, Scope, geometry, is_container, members, profile, region, reshape_members, solid_paints};
+use super::{MAX_MEMBERS, Scope, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
 use crate::{GeomContext, is_geometry};
 
 /// The deepest nesting of symbol instances, blends and clipping groups resolved for one 3D effect.
@@ -76,10 +76,22 @@ pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> R
 /// fill, so each fill a clipping path cuts keeps its own place among the strokes. Otherwise the
 /// effect builds from the top fill, and the fills cut go together in the top fill's place.
 pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool) -> Result<Cow<'a, Node>, String> {
+    resolve_with(doc, n, label, every_fill, false)
+}
+
+/// [`resolve`] for the meshes of the solids, with the gradients of the art placed where it is
+/// painted without the 3D effect ([`mesh_paint::settled`]).
+pub(super) fn resolve_placed<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
+    let every_fill = super::solid(&n.appearance.effects).is_some_and(|(_, fx)| super::is_plane(&fx.id));
+    let resolved = resolve_with(doc, n, label, every_fill, true)?;
+    Ok(mesh_paint::settled(&resolved).map_or(resolved, Cow::Owned))
+}
+
+fn resolve_with<'a>(doc: Option<&Document>, n: &'a Node, label: &str, every_fill: bool, place: bool) -> Result<Cow<'a, Node>, String> {
     if !needs(n) {
         return Ok(Cow::Borrowed(n));
     }
-    let mut r = Resolver { doc, label, every_fill, leaves: 0, work: 0, cuts: 0, shown: None };
+    let mut r = Resolver { doc, label, every_fill, place, leaves: 0, work: 0, cuts: 0, shown: None };
     let children = r.content(n, 0);
     #[cfg(test)]
     WORK.with(|w| w.set(r.work));
@@ -99,6 +111,8 @@ struct Resolver<'a> {
     label: &'a str,
     /// Does each fill a clipping path cuts become a piece of its own ([`resolve_for`])?
     every_fill: bool,
+    /// Are the gradients of art a clipping path cuts placed before the cut ([`resolve_placed`])?
+    place: bool,
     /// The objects other than groups and layers kept so far, counted against [`MAX_MEMBERS`].
     leaves: usize,
     /// The objects visited or made so far, counted against [`MAX_WORK`].
@@ -235,7 +249,8 @@ impl Resolver<'_> {
                 let (inner, _) = listed?;
                 let mut out = vec![];
                 for c in &inner {
-                    if let Some(c) = self.clipped(c, &clip, depth + 1)? {
+                    let placed = self.place.then(|| mesh_paint::settled_member(c)).flatten();
+                    if let Some(c) = self.clipped(placed.as_ref().unwrap_or(c), &clip, depth + 1)? {
                         out.push(Arc::new(c));
                     }
                 }
@@ -352,7 +367,7 @@ impl Resolver<'_> {
             return Ok((!kids.is_empty()).then(|| wrap(n, kids)));
         }
         let Some((path, rule)) = profile(n) else { return Ok(Some(n.clone())) };
-        let items = solid_paints(n);
+        let mut items = solid_paints(n);
         // The fills' piece goes where the top fill is, the one Extrude & Bevel and Inflate build
         // their solid from, so the strokes above and below it keep their places. Rotate turns
         // every fill, so each fill is a piece in its own place.
@@ -367,6 +382,11 @@ impl Resolver<'_> {
             return Err(self.too_many());
         }
         let path = geometry(&path, &n.appearance.effects, &GeomContext::of(n));
+        if self.place
+            && let Some(b) = path.bounds()
+        {
+            mesh_paint::before_cut(&mut items, b);
+        }
         let cut = |area: &PathData, rule: FillRule| -> Result<Option<PathData>, String> {
             let inside =
                 po::try_boolean(area, rule, &clip.0, clip.1, po::BoolOp::Intersect, po::DEFAULT_PRECISION).map_err(|_| self.too_complex())?;
@@ -392,7 +412,7 @@ impl Resolver<'_> {
                 AppearanceItem::Stroke(s) => {
                     let (outline, outline_rule) = region(&path, rule, item);
                     if let Some(area) = cut(&outline, outline_rule)? {
-                        let mut fill = FillLayer::new(s.paint.clone());
+                        let mut fill = FillLayer::new(s.paint.stroke_as_fill());
                         fill.opacity = s.opacity;
                         fill.blend = s.blend;
                         pieces.push(Arc::new(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)])));
