@@ -133,6 +133,15 @@ pub(crate) fn type_of(id: &str) -> Option<&'static str> {
     THREE_D_TYPES.iter().find(|(_, effect)| *effect == id).map(|(kind, _)| *kind)
 }
 
+/// The object type of every selected object's 3D effect; `None` when the types differ or an object has no 3D effect of
+/// one of the four types.
+fn shared_type(app: &VectorcraftApp) -> Option<&'static str> {
+    let st = app.session.active()?;
+    let mut types = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).map(|n| find(n).and_then(|t| type_of(&t.effect)));
+    let first = types.next()??;
+    types.all(|kind| kind == Some(first)).then_some(first)
+}
+
 /// Picks object type `kind` for each selected object: changes its 3D effect into that type, or
 /// applies that type's effect to it when it has none, all as one undo step. An object whose 3D
 /// effect already has that type is left as it is (`effect.setParams` records nothing for it).
@@ -607,7 +616,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         strip = strip.shown(kind);
     }
     let out = strip.show_items(ui, &source, &mut |key, _| Tab::new(tabs.iter().find(|tab| tab.0 == *key).map_or("", |tab| tab.1)));
-    if let Some(kind) = picked_tab(out, current.as_ref())
+    // The strip shows the first object's type: a pick of it applies to the others while their types differ.
+    if let Some(kind) = picked_tab(out, shared_type(app).as_ref())
         && let Err(e) = set_type(app, kind)
     {
         app.ui.status = e;

@@ -163,6 +163,44 @@ fn an_object_type_reaches_every_selected_object_in_one_undo_step() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// The strip shows the first selected object's type. While the types differ, a pick of that type, on the strip or in the
+/// More tabs menu, applies it to every selected object as one undo step; once they agree, it records nothing.
+#[test]
+fn a_pick_of_the_type_shown_applies_it_to_a_mixed_selection() {
+    use craft::ui::contract::Role;
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null})).unwrap();
+    let c = app.run("shape.rectangle", json!({"x": 100, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b, c]})).unwrap();
+    let mixed = effect_ids(&app, &[a, b, c]);
+    let all = |id: &str| vec![vec![id.to_string()]; 3];
+    let history = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+
+    panel.click_role("Extrude", Role::TAB);
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "a click on the tab shown applies it");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.click_role("Extrude", Role::TAB);
+    assert_eq!(undo_len(&panel.app()), history + 1, "every object already has the type");
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    // Narrows the strip until it has a More tabs menu.
+    panel.pick_hidden_tab("Inflate");
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.inflate"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a, b, c]})).unwrap();
+    panel.frame();
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), mixed);
+    panel.click("More tabs");
+    panel.frame();
+    panel.click_menu_item("Extrude");
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "the menu's row of the tab shown applies it");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+}
+
 #[test]
 fn a_drag_ends_when_the_selection_goes_away() {
     let mut app = app();
