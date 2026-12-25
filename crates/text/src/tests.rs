@@ -742,7 +742,8 @@ fn a_strikethrough_leaves_letters_of_either_outline_format_filled() {
         let mut whole = l.to_bezpath();
         bars.iter().for_each(|(_, bar)| whole.extend(bar.iter()));
         for (g, (_, bar)) in l.glyphs.iter().zip(&bars) {
-            let crossing = Point::new(g.outline.bounding_box().center().x, bar.bounding_box().center().y);
+            // The bar is as long as the letter's advance, which can end before the middle of its outline.
+            let crossing = g.outline.bounding_box().intersect(bar.bounding_box()).center();
             assert!(g.outline.winding(crossing) != 0 && bar.winding(crossing) != 0, "{name}, run {}: the bar crosses the letter", g.run);
             let mut run = g.outline.clone();
             run.extend(bar.iter());

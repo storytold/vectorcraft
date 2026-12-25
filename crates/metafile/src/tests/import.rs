@@ -1208,6 +1208,37 @@ fn a_clip_whose_box_holds_the_picture_still_clips() {
     assert!(clipped(edges).is_empty());
 }
 
+/// SETMITERLIMIT sets the miter limit of the strokes after it, at most the Stroke panel's 500.
+#[test]
+fn a_miter_limit_is_kept_in_range() {
+    for (limit, want) in [(7, 7.0), (500, 500.0), (4_000_000, 500.0)] {
+        let back = import(&hand_emf(5000, 3000, &[(58, le(&[limit])), (43, le(&[1000, 1000, 3000, 2000]))])).unwrap();
+        let limits: Vec<f64> = paths(&back.document).iter().filter_map(|n| n.appearance.stroke().map(|s| s.miter_limit)).collect();
+        assert_eq!(limits, [want], "{limit}");
+    }
+}
+
+/// A dash past the range a document takes is cut to it, and stays as the picture has it for a
+/// caller that scales the art. The dashed pen is 20,000 units wide, one unit to the inch: its
+/// dashes are 3 times its width, 4,320,000 points.
+#[test]
+fn long_dashes_are_kept_in_range_unless_the_art_is_to_be_scaled() {
+    let records =
+        [(0x02FA, [le16(&[1, 20_000, 0]), 0u32.to_le_bytes().to_vec()].concat()), (0x012D, le16(&[0])), (0x041B, le16(&[900, 900, 100, 100]))];
+    let mut wmf = hand_wmf(1000, 1000, &records);
+    // The units per inch of the placeable header.
+    wmf[14..16].copy_from_slice(&1u16.to_le_bytes());
+    let dashes = |d: &Document| -> Vec<Vec<f64>> {
+        paths(d).iter().filter_map(|n| n.appearance.stroke().and_then(|s| s.dash.clone())).map(|d| d.pattern).collect()
+    };
+    let kept = dashes(&import(&wmf).unwrap().document);
+    let [kept] = &kept[..] else { panic!("one dashed stroke: {kept:?}") };
+    assert!(kept[0] == vectorcraft_doc::MAX_COORD && (kept[1] - 1_440_000.0).abs() < 1.0, "{kept:?}");
+    let raw = dashes(&crate::import_to_scale(&wmf).unwrap().document);
+    let [raw] = &raw[..] else { panic!("one dashed stroke: {raw:?}") };
+    assert!((raw[0] - 4_320_000.0).abs() < 1.0 && (raw[1] - 1_440_000.0).abs() < 1.0, "{raw:?}");
+}
+
 #[test]
 fn dual_emf_plus_files_draw_their_emf_plus_records() {
     // A dual file (header flag 1): a translucent red EMF+ fill, and a plain rectangle that is only

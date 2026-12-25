@@ -13,6 +13,7 @@ use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
     Build, Profile, Scope, is_container, members, object_profile, past_effect, profile, reshape_members, resolve_for, solid_paints, union_bounds,
+    without_instance_pathfinder,
 };
 use crate::util::{flag, num, text};
 use crate::{GeomContext, apply_geometry_with, is_geometry, merged_params};
@@ -1208,6 +1209,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
     if !has_revolve(n) {
         return None;
     }
+    let object = n;
     let n = &*match resolve_for(doc, n, "Revolve", false) {
         Ok(n) => n,
         Err(error) => {
@@ -1219,7 +1221,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         }
     };
     if is_container(n) {
-        return group_art(doc, n, expand, build, warning);
+        return group_art(doc, n, expand, build, warning).map(|art| without_instance_pathfinder(object, art));
     }
     let (path, rule) = profile(n)?;
     let ctx = GeomContext::of(n);

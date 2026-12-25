@@ -107,6 +107,7 @@ const INSIDE: &[(&str, &str)] = &[
         "activeDocument activeDocument= app Application Artboard Artboards BlendModes Brush Brushes ColorModel CompoundPathItem \
          CompoundPathItems CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
+         Gradient Gradients GradientStop GradientStops GradientType \
          GraphicStyle GraphicStyles GroupItem GroupItems KnockoutState Layer Layers PageItem PageItems PathItem PathItems PathPoint \
          PathPointSelection PathPoints PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
          PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots \
@@ -146,7 +147,7 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
-         fullName getPageItemFromUuid getPerspectiveActivePlane gradients gradients= graphicStyles groupItems height hidePerspectiveGrid \
+         fullName getPageItemFromUuid getPerspectiveActivePlane gradients graphicStyles groupItems height hidePerspectiveGrid \
          layers name pageItems paragraphStyles parent path pathItems patterns patterns= placedItems rasterItems \
          rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selectPerspectivePreset selection selection= \
          setActivePlane showPerspectiveGrid spots stories swatchGroups swatches symbolItems symbols tags textFrames \
@@ -264,6 +265,15 @@ const INSIDE: &[(&str, &str)] = &[
     ("Spots.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Spot.", "prototype"),
     ("Spot.prototype.", "color color= colorType colorType= constructor getInternalColor name name= parent remove spotKind typename"),
+    ("Gradients.", "prototype"),
+    ("Gradients.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Gradient.", "prototype"),
+    ("Gradient.prototype.", "constructor gradientStops name name= parent remove type type= typename"),
+    ("GradientStops.", "prototype"),
+    ("GradientStops.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("GradientStop.", "prototype"),
+    ("GradientStop.prototype.", "color color= constructor midPoint midPoint= opacity opacity= parent rampPoint rampPoint= remove typename"),
+    ("GradientType.", "LINEAR RADIAL"),
     ("SwatchGroups.", "prototype"),
     ("SwatchGroups.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("SwatchGroup.", "prototype"),

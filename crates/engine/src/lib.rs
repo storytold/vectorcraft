@@ -484,6 +484,8 @@ pub struct Session {
     /// While [`Session::import_image_read`] runs `clipboard.importImage`: the image read for it,
     /// which the command loads instead of reading `dataBase64`; `None` otherwise.
     pub(crate) image_hand_off: Option<cmd::clipboard::ImageRead>,
+    /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
+    pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
@@ -635,6 +637,9 @@ pub struct Session {
     /// applied before any other action of the tool, before a preview of another command, and when the
     /// samples end.
     pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
+    /// [`Session::pointer_samples`] is feeding a batch of samples to the tool: what their previews drew is
+    /// on show only once the batch ends ([`Interaction::copy_shown`]).
+    pub(crate) feeds_samples: bool,
     /// The [`crate::Interaction::id`] the tool's last `Action::Begin` began or joined, until the tool commits or
     /// cancels it. It stays set when something else ends the interaction, so the rest of the gesture does not act on
     /// an interaction opened since ([`Session::tool_drag_ended`]).

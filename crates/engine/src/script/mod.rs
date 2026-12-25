@@ -1673,7 +1673,8 @@ pub(crate) type StyleLists =
 /// ([`note_style_lists`]): each open document's lists as the last step left them, the styles a step
 /// removed or renamed (a document's uid, whether it is a paragraph style, and the name), and the
 /// documents a step reverted. It also holds each open document as the last step left it, and the
-/// swatches, symbols, graphic styles and brushes a step removed or renamed.
+/// swatches, symbols, graphic styles and brushes a step removed or renamed, and the gradient
+/// swatches whose stops it changed.
 #[derive(Clone, Default)]
 pub(crate) struct StyleTrail {
     lists: Vec<StyleLists>,
@@ -1682,7 +1683,11 @@ pub(crate) struct StyleTrail {
     /// Whether the run holds resource objects, so that the steps note what they remove.
     watch_resources: bool,
     docs: Vec<(u64, Arc<crate::Document>)>,
-    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
+    /// Whether the step now running is a `swatch.merge`, an undo or a redo, which can end the link of
+    /// a gradient stop in another way than by removing the swatch it names. Taken by
+    /// [`note_resources`].
+    pub(crate) relinked: bool,
+    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceGone, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
 }
@@ -1731,10 +1736,12 @@ pub(crate) fn note_style_lists(s: &mut Session) {
 }
 
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,
-/// symbols, styles and brushes the documents no longer have, when the run holds objects for them
-/// ([`dom::after_kept_command`]). A document the trail already compared is not compared again.
+/// symbols, styles and brushes the documents no longer have, and the gradient swatches whose stops
+/// changed, when the run holds objects for them ([`dom::after_kept_command`]). A document the trail
+/// already compared is not compared again.
 fn note_resources(s: &mut Session) {
     let trail = &mut s.script_style_trail;
+    let relinked = std::mem::take(&mut trail.relinked);
     if !trail.watch_resources {
         return;
     }
@@ -1745,10 +1752,10 @@ fn note_resources(s: &mut Session) {
             continue;
         };
         if !Arc::ptr_eq(&last.1, &st.doc) {
-            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc);
+            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc, relinked);
             trail.resources_scanned = trail.resources_scanned.saturating_add(scanned);
-            for (kind, name) in gone {
-                trail.resources_gone.insert((st.uid, kind, name));
+            for (what, name) in gone {
+                trail.resources_gone.insert((st.uid, what, name));
             }
             last.1 = st.doc.clone();
         }

@@ -45,7 +45,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips, nest};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, Justify, LayerColor, LineCap, LineJoin, Node, NodeId,
-    NodeKind, PatternDef, StrokeLayer, TextObject, TextRun,
+    NodeKind, PatternDef, StrokeLayer, TextObject, TextRun, miter_limit_in_range,
 };
 
 use super::cut::{cut_to, wide};
@@ -337,6 +337,9 @@ impl Mapper {
         }
     }
 
+    /// The stroke of a pen `width` wide in color `c` with `line`'s style. Its weight and dashes are
+    /// the picture's, also past the ranges a document takes: the crate's import functions keep them
+    /// in range, or the caller that scales the art does ([`crate::import_to_scale`]).
     fn stroke_layer(&self, c: [u8; 4], width: f32, line: &LineStyle) -> StrokeLayer {
         let w = f64::from(width) * self.k;
         let mut st = StrokeLayer::new(color(c), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });
@@ -353,7 +356,7 @@ impl Mapper {
         };
         let miter = f64::from(line.miter_limit);
         if miter.is_finite() && miter >= 1.0 {
-            st.miter_limit = miter;
+            st.miter_limit = miter_limit_in_range(miter);
         }
         let dash = Dash { pattern: line.dash.iter().map(|d| f64::from(*d) * self.k).collect(), offset: 0.0, align_corners: false };
         st.dash = dash.is_dashed().then_some(dash);

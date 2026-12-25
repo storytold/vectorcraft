@@ -18,7 +18,7 @@ mod fx;
 mod group;
 mod guard;
 mod images;
-pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
+pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted};
 mod ink;
 pub use ink::display_inks;
 pub use renderer::{RegionCoverage, RegionSample};
@@ -429,9 +429,9 @@ pub struct Renderer {
     /// being drawn ([`Self::shows_outline_images`]): the art inside them follows it, not the
     /// placed files' own setup.
     host_outline_images: Option<bool>,
-    /// Drawing the image a piece of a mesh-warped image clips in Outline mode
+    /// Drawing the image a piece of a mesh-warped image clips
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
-    /// ([`Self::cross_linked_image`]).
+    /// in Outline mode ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].

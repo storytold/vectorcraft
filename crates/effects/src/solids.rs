@@ -23,7 +23,7 @@ pub(crate) mod classic;
 pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLORS, classic_extrude_options, classic_shading};
 
 mod source;
-pub(crate) use source::{resolve, resolve_for};
+pub(crate) use source::{resolve, resolve_for, without_instance_pathfinder};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{
@@ -774,6 +774,7 @@ pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
     }
     fn walk(n: &Node, opacity: f32, scopes: &[Scope], w: &mut Walk) -> Result<(), String> {
         let label = w.label;
+        // The original shapes of a Shaper group are not drawn, so they make no solid.
         for c in n.editing_children() {
             if !c.visible || c.is_guide() {
                 continue;
@@ -2059,8 +2060,19 @@ pub(crate) fn reshape_members(n: &Node, before: &[Effect], shapes: &mut [Profile
         && let Some(b) = union_bounds(shapes)
     {
         let ctx = GeomContext::of(n);
+        // The first of them takes the bounds of all the members, so its reference point is on those.
+        let mut before = before.to_vec();
+        if let Some(at) = before.iter().position(|e| e.visible && is_geometry(&e.id))
+            && let Some(e) = before.get(at).filter(|e| crate::distort::reference_map(&e.params).is_some())
+        {
+            let mut params = crate::raster::geometry_params(&before, e, None, ctx.seed);
+            crate::distort::pin_reference(&e.id, &mut params, ctx.seed, |back| {
+                shapes.iter().filter_map(|s| s.path.transformed(back).bounds()).reduce(|a, c| a.union(c))
+            });
+            before[at].params = params;
+        }
         for s in shapes {
-            s.path = apply_geometry_with(before, &s.path, b, &ctx);
+            s.path = apply_geometry_with(&before, &s.path, b, &ctx);
         }
     }
 }
@@ -2979,9 +2991,10 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
     if !has_solid(n) {
         return None;
     }
+    let object = n;
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {
-        return group_solid_art(doc, n, build, warning);
+        return group_solid_art(doc, n, build, warning).map(|art| without_instance_pathfinder(object, art));
     }
     let (path, rule) = profile(n)?;
     let ctx = GeomContext::of(n);

@@ -263,6 +263,13 @@ impl<'a> SessionTool<'a> {
         ev
     }
 
+    /// `ev` with Alt held where art this gesture carried off the canvas keeps the copy it has shown
+    /// ([`crate::caches::CanvasCache::kept_copy`]): back on the canvas, its move goes on as a copy.
+    fn keeping_copy(&self, mut ev: PointerEvent) -> PointerEvent {
+        ev.mods.alt |= self.app().canvas.kept_copy;
+        ev
+    }
+
     /// Whether another window covers the canvas at `pointer`, so art moved there leaves the canvas: a floating
     /// document's or a floating panel's OS window.
     fn covered(&self, pointer: &ToolPointer) -> bool {
@@ -487,6 +494,7 @@ impl CanvasTool for SessionTool<'_> {
             run_clicks(&mut app, pointer.clicks);
             // Where the art was grabbed, should a move carry it off the canvas.
             app.canvas.grab = Some(ev.pos);
+            app.canvas.kept_copy = false;
             app.canvas.last_drag = None;
         }
         app.canvas.screen_press = if intercepted { None } else { ScreenPress::of(&mut app, pointer, ev, self.view) };
@@ -532,7 +540,7 @@ impl CanvasTool for SessionTool<'_> {
         let carried = super::drops::carry_out(&mut self.app(), cx, pointer, covered);
         if !carried {
             // The moves of the pass that releases the press came before its release, with the keys held then.
-            let ev = self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx));
+            let ev = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx)));
             self.send_sample(ev);
             self.app().canvas.last_drag = Some((pointer.pos, ev));
         }
@@ -551,7 +559,7 @@ impl CanvasTool for SessionTool<'_> {
         }
         drop(app);
         // The press ends where it went up, with the keys held at its release.
-        let up = self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx));
+        let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx)));
         let covered = self.covered(pointer);
         let screen_press = self.app().canvas.screen_press.take();
         if let Some(press) = screen_press {

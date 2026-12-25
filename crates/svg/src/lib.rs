@@ -463,6 +463,10 @@ pub enum SvgError {
     /// Its elements nest (references followed) deeper than the reader goes.
     #[error("the SVG's elements are nested more than {0} deep")]
     TooDeep(usize),
+    /// What it draws uses a pattern, mask, clip path or filter that uses itself through others, or
+    /// markers that use each other and nest too deep.
+    #[error("the SVG's patterns, masks, clip paths, filters or markers use each other in a circle")]
+    EndlessLinks,
     /// SVGZ data unpacks to more than the reader takes (a guard against decompression bombs).
     #[error("SVG parse error: {0}")]
     TooBig(String),
@@ -717,7 +721,40 @@ pub fn import_finding_with_sizing(
     ids: &std::collections::HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<(Document, Vec<String>, Found), SvgError> {
+    import_noting_placeholders(svg, opts, ids, sizing).map(|r| (r.document, r.warnings, r.found))
+}
+
+/// [`import_finding_with_sizing`], also returning the placeholders the document shows for linked
+/// images that weren't read, so a caller that reads their files itself can take their warnings back.
+pub fn import_noting_placeholders(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<Imported, SvgError> {
     vectorcraft_text::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
+}
+
+/// What [`import_noting_placeholders`] makes of an SVG.
+#[derive(Debug)]
+pub struct Imported {
+    /// The document the SVG holds.
+    pub document: Document,
+    /// Notes about unsupported or approximated features, those of `placeholders` included.
+    pub warnings: Vec<String>,
+    /// The objects made of the elements looked for.
+    pub found: Found,
+    /// The placeholders the document shows, one for each href that names an unread file.
+    pub placeholders: Vec<LinkPlaceholder>,
+}
+
+/// A placeholder an imported document shows for a linked image that wasn't read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPlaceholder {
+    /// The key of the placeholder in [`Document::images`]. Hrefs that name one file share it.
+    pub key: String,
+    /// Its warning, as [`Imported::warnings`] has it.
+    pub warning: String,
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.

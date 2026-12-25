@@ -35,9 +35,9 @@ pub use craft_objects::{Report, model::Feature};
 pub use flavours::OBJECTS;
 pub use flavours::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
-    names_a_picture,
+    names_a_picture, table_before_picture,
 };
-pub use flavours::{ImageRead, read_image, read_pixels};
+pub use flavours::{ImageRead, ImageWork, ImportedImage, read_image, read_pixels};
 pub use flavours::{MadeFlavour, put_metafile_after_picture};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
@@ -181,6 +181,8 @@ pub struct Clipboard {
     /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
     /// type.
     pub type_range: Option<Arc<TypeFragment>>,
+    /// The bitmap another app copied that [`Self::nodes`] show, as `clipboard.importImage` read it.
+    pub imported: Option<Arc<ImportedImage>>,
     /// When the copied type was measured, as [`Document::type_measured`] says it of a document's:
     /// type measured before the fonts last changed is measured again ([`Session::poll_fonts`]).
     pub type_measured: vectorcraft_doc::TypeMeasured,
@@ -700,6 +702,7 @@ impl Clipboard {
             units: self.units,
             dont_fill_open_paths: self.dont_fill_open_paths,
             type_range: self.type_range.clone(),
+            imported: self.imported.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
             import: self.import,

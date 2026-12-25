@@ -1093,10 +1093,11 @@ fn pixelate_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("pixelate.crystallize", json!({"cellSize": -4})), PixelFx::Crystallize { cell: 3.0 });
     assert_eq!(fx("pixelate.pointillize", json!({})), PixelFx::Pointillize { cell: 5.0 });
     assert_eq!(fx("pixelate.pointillize", json!({"cellSize": 1e300})), PixelFx::Pointillize { cell: 300.0 });
-    assert_eq!(fx("pixelate.mezzotint", json!({})), PixelFx::Mezzotint { kind: Mezzotint::FINE_DOTS });
-    assert_eq!(fx("pixelate.mezzotint", json!({"type": "LONGSTROKES"})), PixelFx::Mezzotint { kind: Mezzotint::Lines { length: 24, width: 2 } });
+    let mezzotint = |kind| PixelFx::Mezzotint { kind, basis: Affine::IDENTITY };
+    assert_eq!(fx("pixelate.mezzotint", json!({})), mezzotint(Mezzotint::FINE_DOTS));
+    assert_eq!(fx("pixelate.mezzotint", json!({"type": "LONGSTROKES"})), mezzotint(Mezzotint::Lines { length: 24, width: 2 }));
     for junk in [json!({"type": 7}), json!({"type": "nonsense"})] {
-        assert_eq!(fx("pixelate.mezzotint", junk), PixelFx::Mezzotint { kind: Mezzotint::FINE_DOTS });
+        assert_eq!(fx("pixelate.mezzotint", junk), mezzotint(Mezzotint::FINE_DOTS));
     }
     // Every Type is a pattern of its own, documented in the catalogue.
     let doc = crate::effect_info("pixelate.mezzotint").unwrap().params;
@@ -1365,6 +1366,10 @@ fn deinterlace_remakes_one_field_from_the_other() {
     assert_eq!(run(json!({}), &coarse), [120, 160, 120, 160, 120, 160]);
     // A damaged space changes nothing.
     assert_eq!(run(json!({}), &PixelSpace { line: f64::NAN, ..space(w, h) }), [40, 80, 120, 160, 200, 240]);
+    // A pixel depends on the lines beside its own, as tall as the document's raster resolution says.
+    for line in [72.0 / 300.0, 1.0, 72.0] {
+        assert_eq!(fx("video.deinterlace", json!({})).reach(line), Some(2.0 * line));
+    }
 }
 
 /// Video › NTSC Colors: saturated yellow and cyan lose saturation (their composite signal is too
@@ -1395,10 +1400,10 @@ fn texture_params_take_defaults_and_stay_in_range() {
         fx("texture.craquelure", json!({"crackSpacing": 1e9, "crackDepth": -1, "crackBrightness": "x"})),
         PixelFx::Craquelure { spacing: 100.0, depth: 0.0, brightness: 9.0 }
     );
-    assert_eq!(fx("texture.grain", json!({})), PixelFx::Grain { intensity: 40.0, contrast: 50.0, kind: Grain::Regular });
+    assert_eq!(fx("texture.grain", json!({})), PixelFx::Grain { intensity: 40.0, contrast: 50.0, kind: Grain::Regular, basis: Affine::IDENTITY });
     assert_eq!(
         fx("texture.grain", json!({"intensity": 1e300, "contrast": -5, "grainType": "SPECKLE"})),
-        PixelFx::Grain { intensity: 100.0, contrast: 0.0, kind: Grain::Speckle }
+        PixelFx::Grain { intensity: 100.0, contrast: 0.0, kind: Grain::Speckle, basis: Affine::IDENTITY }
     );
     assert_eq!(fx("texture.mosaicTiles", json!({})), PixelFx::MosaicTiles { tile: 12.0, grout: 3.0, lighten: 9.0 });
     assert_eq!(
@@ -1586,7 +1591,7 @@ fn texturizer_draws_a_loaded_texture_as_relief() {
 /// Malformed saved frames fall back to the same rendering as a missing frame.
 #[test]
 fn invalid_texture_basis_uses_default_axes() {
-    for id in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+    for id in TEXTURE_BASIS_EFFECTS {
         let original = fx(id, json!({}));
         for value in
             [json!(null), json!([1, 0, 1]), json!([1, 0, 0, 1, 0]), json!(["1", 0, 0, 1]), json!([1, 2, 2, 4]), json!([1e-320, 0, 0, 1e-320])]
@@ -1659,7 +1664,7 @@ fn texture_axis_normalizes_extreme_frames_and_falls_back_for_invalid_axes() {
 /// A hidden or collapsed Transform leaves the frame alone; successive turns compose.
 #[test]
 fn texture_basis_follows_only_visible_invertible_transforms() {
-    for id in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+    for id in TEXTURE_BASIS_EFFECTS {
         let paint = Effect { id: id.into(), params: json!({}), visible: true };
         let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
         let hidden = Effect { visible: false, ..turn };
@@ -1744,6 +1749,445 @@ fn a_transform_after_texturizer_turns_its_loaded_relief() {
     assert!(across > down * 2, "the filter after the rotation keeps vertical stripes: {across} vs {down}");
     let (across, down) = axis_variation(&directional_texture(&[paint, turn], w), w);
     assert!(down > across * 2, "the rotation after the filter makes horizontal stripes: {across} vs {down}");
+}
+
+/// On flat art, a filter's pattern before a Transform effect is the pattern it draws alone, turned
+/// a quarter counterclockwise or flipped left to right with the art. (The halftone's lines look the
+/// same flipped, so only their turn is compared.)
+#[test]
+fn a_transform_turns_and_reflects_the_patterns_before_it() {
+    let w = 64;
+    let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
+    let flip = Effect { id: "distort.transform".into(), params: json!({"reflectX": true}), visible: true };
+    // The largest difference in a channel.
+    let off = |p: [u8; 4], q: [u8; 4]| (0..4).fold(0, |most, c| p[c].abs_diff(q[c]).max(most));
+    for (id, params, reflects) in [
+        ("pixelate.mezzotint", json!({"type": "mediumLines"}), true),
+        ("pixelate.mezzotint", json!({"type": "longStrokes"}), true),
+        ("sketch.halftonePattern", json!({"patternType": "line", "size": 5}), false),
+        ("texture.grain", json!({"grainType": "horizontal"}), true),
+        ("texture.grain", json!({"grainType": "vertical"}), true),
+    ] {
+        let paint = Effect { id: id.into(), params: params.clone(), visible: true };
+        let plain = directional_texture(std::slice::from_ref(&paint), w);
+        let turned = directional_texture(&[paint.clone(), turn.clone()], w);
+        let flipped = directional_texture(&[paint.clone(), flip.clone()], w);
+        assert_ne!(turned, plain, "{id} {params}");
+        assert_eq!(directional_texture(&[turn.clone(), paint], w), plain, "{id} {params}: after the Transform effect");
+        // Halftone Pattern's tones are softened with the transparency beyond the raster's edges.
+        for y in 12..w - 12 {
+            for x in 12..w - 12 {
+                let (p, q) = (at(&plain, w, x, y), at(&turned, w, y, w - 1 - x));
+                assert!(off(p, q) <= 1, "{id} {params} turned at ({x}, {y}): {p:?} {q:?}");
+                if reflects {
+                    let q = at(&flipped, w, w - 1 - x, y);
+                    assert!(off(p, q) <= 1, "{id} {params} flipped at ({x}, {y}): {p:?} {q:?}");
+                }
+            }
+        }
+        if reflects {
+            assert_ne!(flipped, plain, "{id} {params}");
+        }
+    }
+}
+
+/// An uneven scale neither stretches nor skews a pattern, which follows only the turn or
+/// reflection, through several Transform effects too.
+#[test]
+fn an_uneven_scale_only_turns_or_reflects_a_pattern() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (wide, half_right) = (Affine::scale_non_uniform(4.0, 1.0), Affine::rotate(PI / 4.0));
+    for (maps, want) in [
+        (vec![wide], [1.0, 0.0, 0.0, 1.0]),
+        (vec![Affine::scale(49.0)], [1.0, 0.0, 0.0, 1.0]),
+        (vec![Affine::scale_non_uniform(-4.0, 1.0)], [-1.0, 0.0, 0.0, 1.0]),
+        (vec![Affine::rotate(PI / 2.0), Affine::scale_non_uniform(1.0, -4.0)], [0.0, -1.0, -1.0, 0.0]),
+        (vec![wide, half_right], [r, r, -r, r]),
+        // A turn around a scaled fill, as the fill's own frame takes it before that scale.
+        (vec![wide.inverse() * half_right * wide, wide], [r, r, -r, r]),
+    ] {
+        let mut p = json!({});
+        for a in &maps {
+            let (key, frame) = turned_texture_basis("texture.grain", &p, *a).unwrap();
+            p = json!({ key: frame });
+        }
+        for (got, want) in pattern_turn(&p).as_coeffs().into_iter().zip(want) {
+            assert!((got - want).abs() < 1e-12, "{maps:?}: {p} does not turn as {want:?}");
+        }
+    }
+    // A frame with large coefficients turns too.
+    assert_eq!(pattern_turn(&json!({"_textureBasis": [0, 1e150, -1e150, 0]})), Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+    // A frame keeps its reflection when one coefficient is too small beside another to divide by it.
+    assert_eq!(pattern_turn(&json!({"_textureBasis": [1e200, 0, 0, -1e-200]})), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+    let grain = Effect { id: "texture.grain".into(), params: json!({"grainType": "horizontal"}), visible: true };
+    let stretch = Effect { id: "distort.transform".into(), params: json!({"scaleH": 400, "scaleV": 100}), visible: true };
+    assert_eq!(directional_texture(&[grain.clone(), stretch], 64), directional_texture(&[grain], 64));
+}
+
+/// De-Interlace's lines before a quarter turn lie on the document's raster grid wherever the
+/// object's centre is, so neighbouring columns are never in the same field.
+#[test]
+fn turned_deinterlace_lines_stay_on_the_raster_grid() {
+    let w = 40;
+    let line = 72.0 / 300.0;
+    let src = image(w, w, |x, _| grey(if x % 2 == 0 { 40 } else { 200 }));
+    for center in [Point::new(12.0, 13.0), Point::new(4.0, 4.12), Point::new(5.0, 3.92), Point::new(4.8, 4.8)] {
+        let s = PixelSpace { to_doc: Affine::scale(line), px: line, center, line, ..space(w, w) };
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"_textureBasis": [0, -1, 1, 0]})).apply(&mut d, w, w, &s);
+        // One field is copied over the other, so a single grey is left away from the edge.
+        let kept = at(&d, w, 20, 20);
+        for y in 0..w {
+            for x in 2..w - 2 {
+                assert_eq!(at(&d, w, x, y), kept, "{center:?}: ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// The turned lines are the rows or columns of the raster grid nearest to where a turn about the
+/// object's centre takes them, wherever the centre is.
+#[test]
+fn turned_deinterlace_takes_the_field_nearest_the_turned_one() {
+    let w = 24;
+    // Pixel (x, y) lies in line `lines` - x (or - y) of the turned grid, from 0, and lines 0, 2, 4…
+    // are taken out.
+    for (basis, center, columns, lines) in [
+        // 21.25 - x and 21.5 - x (at a tie, the lower one).
+        (json!([0, 1, -1, 0]), Point::new(10.99, 10.26), true, 20),
+        (json!([0, 1, -1, 0]), Point::new(11.0, 10.5), true, 20),
+        // Half turns and reflections down the page depend on the centre's y alone.
+        (json!([-1, 0, 0, -1]), Point::new(11.0, 10.5), false, 20),
+        (json!([-1, 0, 0, -1]), Point::new(10.5, 11.0), false, 21),
+        (json!([1, 0, 0, -1]), Point::new(11.0, 10.5), false, 20),
+        // A reflection across a diagonal: x - 0.73, which is nearest to x - 1.
+        (json!([0, 1, 1, 0]), Point::new(10.99, 10.26), true, 1),
+    ] {
+        let src = image(w, w, |x, y| grey(10 * (if columns { x } else { y }) as u8));
+        let mut d = src.clone();
+        let s = PixelSpace { center, ..space(w, w) };
+        fx("video.deinterlace", json!({ "_textureBasis": basis })).apply(&mut d, w, w, &s);
+        for n in 2..w - 2 {
+            let (x, y) = if columns { (n, 12) } else { (12, n) };
+            let taken_out = (lines + n) % 2 == 0;
+            assert_eq!(at(&d, w, x, y) != at(&src, w, x, y), taken_out, "{basis} about {center:?}: line {n}");
+        }
+    }
+}
+
+/// Where a side of the picture cuts off the middle of a line, a line taken out beside it is made
+/// again from the line on its other side.
+#[test]
+fn turned_deinterlace_lines_at_the_sides_come_from_the_other_field() {
+    let w = 40;
+    let (sin, cos) = 65f64.to_radians().sin_cos();
+    let center = Point::new(20.25, 20.5);
+    // Odd lines (even `line`) are dark, even ones light.
+    let line = |x: usize, y: usize| ((y as f64 + 0.5 - center.y) * cos - (x as f64 + 0.5 - center.x) * sin + center.y).floor() as i64;
+    let mut d = image(w, w, |x, y| grey(if line(x, y).rem_euclid(2) == 0 { 40 } else { 200 }));
+    assert_eq!(at(&d, w, 21, 0), grey(40));
+    let s = PixelSpace { center, ..space(w, w) };
+    fx("video.deinterlace", json!({"_textureBasis": [cos, sin, -sin, cos]})).apply(&mut d, w, w, &s);
+    for y in 0..w {
+        for x in 0..w {
+            assert_eq!(at(&d, w, x, y), grey(200), "({x}, {y})");
+        }
+    }
+}
+
+/// A line taken out across a corner of the picture is made again from the lines beside it, although
+/// the points a line away from its pixels lie outside the picture.
+#[test]
+fn turned_deinterlace_lines_across_a_corner_come_from_the_other_field() {
+    let w = 40;
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let center = Point::new(20.25, 20.5);
+    // Odd lines (even `line`) are dark, even ones light.
+    let line = |x: usize, y: usize| ((y as f64 - x as f64 + center.x - center.y) * r + center.y).floor() as i64;
+    let mut d = image(w, w, |x, y| grey(if line(x, y).rem_euclid(2) == 0 { 40 } else { 200 }));
+    assert_eq!([at(&d, w, 0, 0), at(&d, w, w - 1, w - 1)], [grey(40); 2]);
+    let s = PixelSpace { center, ..space(w, w) };
+    fx("video.deinterlace", json!({"_textureBasis": [r, r, -r, r]})).apply(&mut d, w, w, &s);
+    for y in 0..w {
+        for x in 0..w {
+            assert_eq!(at(&d, w, x, y), grey(200), "({x}, {y})");
+        }
+    }
+}
+
+/// Where pixels are smaller than a line, a line taken out across a corner is made again from the
+/// lines beside it too, although they lie in the picture only some way along from its pixels, or
+/// with their middles outside it.
+#[test]
+fn finely_sampled_deinterlace_lines_across_a_corner_come_from_the_other_field() {
+    let w = 40;
+    // The size of a pixel, the turn and the object's centre.
+    for (px, degrees, center) in [
+        (0.25, 60f64, Point::new(5.0, 5.0)),
+        (0.25, 30.0, Point::new(3.77, 6.12)),
+        (0.1, 40.0, Point::new(5.0, 5.0)),
+        // The picture is 1.2 lines across.
+        (0.03, 44.0, Point::new(3.77, 6.12)),
+    ] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        // Odd lines (even `line`) are dark, even ones light.
+        let line =
+            |x: usize, y: usize| (((y as f64 + 0.5) * px - center.y) * cos - ((x as f64 + 0.5) * px - center.x) * sin + center.y).floor() as i64;
+        let src = image(w, w, |x, y| grey(if line(x, y).rem_euclid(2) == 0 { 40 } else { 200 }));
+        assert_eq!(at(&src, w, 0, 0), grey(40), "{px}, {degrees}");
+        let s = PixelSpace { to_doc: Affine::scale(px), px, center, line: 1.0, ..space(w, w) };
+        for create in ["duplication", "interpolation"] {
+            let mut d = src.clone();
+            fx("video.deinterlace", json!({"create": create, "_textureBasis": [cos, sin, -sin, cos]})).apply(&mut d, w, w, &s);
+            for y in 0..w {
+                for x in 0..w {
+                    assert_eq!(at(&d, w, x, y), grey(200), "{px}, {degrees}, {create}: ({x}, {y})");
+                }
+            }
+        }
+    }
+}
+
+/// At a corner between two kept lines, Duplication copies the one above and Interpolation takes
+/// their average. Empty pixels around the art are neither copied into it nor painted, and a soft
+/// pixel at its edge keeps its coverage.
+#[test]
+fn finely_sampled_deinterlace_corners_follow_create_and_keep_the_arts_edge() {
+    let w = 40;
+    let (px, center) = (0.1, Point::new(5.0, 5.0));
+    let (sin, cos) = 40f64.to_radians().sin_cos();
+    // The corner's line is taken out, the one above it is 200 and the one below it 100.
+    let shade = |x: usize, y: usize| {
+        let line = (((y as f64 + 0.5) * px - center.y) * cos - ((x as f64 + 0.5) * px - center.x) * sin + center.y).floor() as i64;
+        match line.rem_euclid(4) {
+            1 => grey(100),
+            3 => grey(200),
+            _ => grey(40),
+        }
+    };
+    let s = PixelSpace { to_doc: Affine::scale(px), px, center, line: 1.0, ..space(w, w) };
+    let run = |create: &str, src: &[u8]| {
+        let mut d = src.to_vec();
+        fx("video.deinterlace", json!({"create": create, "_textureBasis": [cos, sin, -sin, cos]})).apply(&mut d, w, w, &s);
+        d
+    };
+    let full = image(w, w, shade);
+    assert_eq!(at(&full, w, 0, 0), grey(40));
+    // The art inside a border of two empty pixels, with a soft pixel at its corner.
+    let inside = 2..w - 2;
+    let bordered = image(w, w, |x, y| match (x, y) {
+        (2, 2) => [10, 10, 10, 64],
+        _ if inside.contains(&x) && inside.contains(&y) => shade(x, y),
+        _ => [0; 4],
+    });
+    assert_eq!(at(&bordered, w, 3, 3), grey(40));
+    for (create, made, soft) in [("duplication", grey(200), [50, 50, 50, 64]), ("interpolation", grey(150), [38, 38, 38, 64])] {
+        assert_eq!(at(&run(create, &full), w, 0, 0), made, "{create}: art up to the edge");
+        let d = run(create, &bordered);
+        assert_eq!(at(&d, w, 3, 3), made, "{create}: near the corner of the art");
+        assert_eq!(at(&d, w, 2, 2), soft, "{create}: the soft corner");
+        assert_eq!(at(&d, w, 0, 0), [0; 4], "{create}: the empty corner");
+    }
+}
+
+/// The lines beside a corner are found however wide the empty border around the art is, and where the
+/// art's own corners are cut off. The empty pixels are not copied into the corners.
+#[test]
+fn finely_sampled_deinterlace_corners_reach_past_a_wide_empty_border() {
+    let w = 40;
+    // The size of a pixel, the turn, the picture's middle, the border and how much of the art's
+    // corners is cut off.
+    for (px, degrees, center, border, cut) in [(0.03, 10f64, 0.6, 4, 0), (0.03, 44.0, 0.6, 4, 6), (0.03, 10.0, 0.6, 7, 0), (0.03, 60.0, 0.6, 4, 6)] {
+        // The first of the art's pixels in its top row.
+        let corner = border + cut;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        // Odd lines (even `line`) are dark, even ones light.
+        let line = |x: usize, y: usize| (((y as f64 + 0.5) * px - center) * cos - ((x as f64 + 0.5) * px - center) * sin + center).floor() as i64;
+        let art = |x: usize, y: usize| {
+            let (x, y) = (x.min(w - 1 - x), y.min(w - 1 - y));
+            x >= border && y >= border && x + y >= 2 * border + cut
+        };
+        let src = image(w, w, |x, y| match (art(x, y), line(x, y).rem_euclid(2) == 0) {
+            (false, _) => [0; 4],
+            (true, dark) => grey(if dark { 40 } else { 200 }),
+        });
+        let case = format!("{px}, {degrees}, {border}, {cut}");
+        assert_eq!(at(&src, w, corner, border), grey(40), "{case}");
+        let s = PixelSpace { to_doc: Affine::scale(px), px, center: Point::new(center, center), line: 1.0, ..space(w, w) };
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"_textureBasis": [cos, sin, -sin, cos]})).apply(&mut d, w, w, &s);
+        assert_eq!(at(&d, w, corner, border), grey(200), "{case}: the corner of the art");
+        for y in 0..w {
+            for x in 0..w {
+                assert_ne!(at(&d, w, x, y), grey(40), "{case}: ({x}, {y}) is left as it was");
+            }
+        }
+    }
+}
+
+/// A pixel between lines that lie in the picture only to its side takes the nearest pixel that covers
+/// at least as much as it does, up to two lines away.
+#[test]
+fn deinterlace_corners_take_the_nearest_pixel_that_covers_enough() {
+    // The picture holds less than half of the line above the one taken out, and of the one below it.
+    let (w, h, px) = (60, 37, 0.05);
+    let s = PixelSpace { to_doc: Affine::translate((0.0, 0.55)) * Affine::scale(px), px, line: 1.0, ..space(w, h) };
+    // The pixel that is made again, 0.5 below the lowest row of the line above and 0.9 below the
+    // highest one.
+    let (row, low, high) = (18, 8, 0);
+    let (own, near, far) = ([40, 40, 40, 200], [180, 180, 180, 200], grey(90));
+    for (case, painted, want) in [
+        // The far pixel is 2.06 away, the near one 1.92.
+        ("beside a fuller pixel out of reach", vec![(37, low, near), (37, high, far)], near),
+        ("behind a pixel out of reach", vec![(37, high, far), (38, low, near)], near),
+        ("behind a pixel farther away", vec![(10, high, far), (11, low, near)], near),
+        ("behind a fainter pixel", vec![(10, low, [9, 9, 9, 64]), (12, low, near)], near),
+        ("out of reach", vec![(39, low, near)], own),
+    ] {
+        let mut d = image(w, h, |x, y| match painted.iter().find(|(px, py, _)| (*px, *py) == (x, y)) {
+            Some((_, _, color)) => *color,
+            None if (x, y) == (0, row) => own,
+            None => [0; 4],
+        });
+        fx("video.deinterlace", json!({"eliminate": "even"})).apply(&mut d, w, h, &s);
+        assert_eq!(at(&d, w, 0, row), want, "{case}");
+    }
+}
+
+/// A line hundreds of pixels tall, as at a low document raster resolution seen close up, keeps few of
+/// its pixels for the corners, and those that cover the most stay among them.
+#[test]
+fn a_tall_deinterlace_line_keeps_few_pixels() {
+    let mut line = video::KeptLine::new(1.0, 0.5);
+    for y in 0..=255u8 {
+        for x in 0..512 {
+            // Fainter toward the line below, which is the one made again.
+            let at = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+            line.add(video::Covered { across: -at.y, at, color: [0, 0, 0, 255 - y / 2] });
+        }
+    }
+    assert_eq!(line.steps.len(), 512);
+    assert!(line.steps.values().all(|s| s.len() == 128), "one for each opacity");
+    assert_eq!(line.nearest(Point::new(100.5, 260.5), 255, 512.0), Some([0, 0, 0, 255]), "the top rows cover the most");
+    assert_eq!(line.nearest(Point::new(100.5, 260.5), 255, 200.0), None, "out of reach");
+    // An opaque last row leaves nothing else to keep.
+    for x in 0..512 {
+        let at = Point::new(f64::from(x) + 0.5, 255.5);
+        line.add(video::Covered { across: -at.y, at, color: grey(7) });
+    }
+    assert!(line.steps.values().all(|s| s.len() == 1));
+    assert_eq!(line.nearest(Point::new(100.5, 260.5), 255, 512.0), Some(grey(7)));
+}
+
+/// Where the line below lies only partly in the picture, the rows without one beside them take the
+/// nearest row, each pixel its own column, also with pixel centers on whole points.
+#[test]
+fn deinterlace_corners_keep_the_detail_along_the_line() {
+    let (w, h) = (40, 13);
+    // Line 1 is rows 0 to 9, line 2 rows 10 to 12.
+    for shift in [0.0, 0.5] {
+        let s = PixelSpace { to_doc: Affine::translate((shift, 0.0)), line: 10.0, ..space(w, h) };
+        let src = image(w, h, |x, y| [6 * x as u8, 10 * y as u8, 0, 255]);
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({})).apply(&mut d, w, h, &s);
+        for y in 0..h {
+            for x in 0..w {
+                let from = if y < 3 { y + 10 } else { y.max(10) };
+                assert_eq!(at(&d, w, x, y), at(&src, w, x, from), "{shift}: ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// Pixel rows centred on the edges of lines each lie in one line, whatever their rounding errors, so
+/// every line taken out is a copy of the one above it.
+#[test]
+fn deinterlace_rows_on_the_edges_of_lines_take_turns() {
+    let (w, h) = (3, 40);
+    let line = 72.0 / 300.0;
+    // The top of the picture, 3 points down the page, is 12.5 lines down it.
+    let s = PixelSpace { to_doc: Affine::translate((0.0, 3.0)) * Affine::scale(line), px: line, line, ..space(w, h) };
+    let mut d = image(w, h, |_, y| grey(5 * y as u8));
+    fx("video.deinterlace", json!({})).apply(&mut d, w, h, &s);
+    for y in 0..h {
+        assert_eq!(at(&d, w, 1, y), grey(5 * (y - y % 2) as u8), "row {y}");
+    }
+}
+
+/// Lines at 45 degrees are made again from the lines beside them alone, although the pixel a line
+/// away can have its centre in the line taken out.
+#[test]
+fn diagonal_deinterlace_lines_leave_nothing_of_the_field_taken_out() {
+    let w = 40;
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let s = PixelSpace { center: Point::new(20.5, 20.5), ..space(w, w) };
+    // Odd lines (even `line`) are dark, even ones light.
+    let line = |x: usize, y: usize| ((y as f64 - x as f64) * r + 20.5).floor() as i64;
+    let mut d = image(w, w, |x, y| grey(if line(x, y).rem_euclid(2) == 0 { 40 } else { 200 }));
+    assert!((4..w - 4).any(|x| at(&d, w, x, 20) == grey(40)));
+    fx("video.deinterlace", json!({"_textureBasis": [r, r, -r, r]})).apply(&mut d, w, w, &s);
+    for y in 4..w - 4 {
+        for x in 4..w - 4 {
+            assert_eq!(at(&d, w, x, y), grey(200), "({x}, {y})");
+        }
+    }
+}
+
+/// Rounding errors in the object's centre don't change the field a turned De-Interlace takes out.
+#[test]
+fn turned_deinterlace_lines_do_not_depend_on_rounding() {
+    let w = 40;
+    let line = 72.0 / 300.0;
+    let src = image(w, w, |x, _| grey(if x % 2 == 0 { 40 } else { 200 }));
+    let run = |x: f64, y: f64| {
+        let s = PixelSpace { to_doc: Affine::scale(line), px: line, center: Point::new(x, y), line, ..space(w, w) };
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"_textureBasis": [0, -1, 1, 0]})).apply(&mut d, w, w, &s);
+        d
+    };
+    // 3 points between the coordinates are 12.5 lines.
+    for error in [1e-13, -1e-13, 1e-12, -1e-12] {
+        assert_eq!(run(5.0 + error, 2.0), run(5.0, 2.0), "x off by {error}");
+        assert_eq!(run(5.0, 2.0 + error), run(5.0, 2.0), "y off by {error}");
+    }
+}
+
+/// De-Interlace's lines before a quarter turn are the columns, taken out and made again from the
+/// ones beside them. A half turn or a reflection down the page takes the same field of the art as
+/// without it.
+#[test]
+fn a_transform_after_deinterlace_turns_its_lines() {
+    let w = 6;
+    let run = |params: &serde_json::Value, transform: &serde_json::Value, src: &[u8]| {
+        let paint = Effect { id: "video.deinterlace".into(), params: params.clone(), visible: true };
+        let transform = Effect { id: "distort.transform".into(), params: transform.clone(), visible: true };
+        let effects = raster_effects(&[paint, transform]);
+        let Some(RasterFx::Pixel(effect)) = effects.first() else { panic!("expected a pixel effect") };
+        let mut d = src.to_vec();
+        effect.apply(&mut d, w, w, &space(w, w));
+        d
+    };
+    // Column (row) n, from 1, is grey 40 n.
+    let columns = image(w, w, |x, _| grey(40 * (x as u8 + 1)));
+    let rows = image(w, w, |_, y| grey(40 * (y as u8 + 1)));
+    for (params, transform, want) in [
+        (json!({}), json!({"rotate": 90}), [80, 80, 80, 160, 160, 240]),
+        (json!({"eliminate": "even"}), json!({"rotate": 90}), [40, 40, 120, 120, 200, 200]),
+        (json!({"eliminate": "even", "create": "interpolation"}), json!({"rotate": 90}), [40, 80, 120, 160, 200, 200]),
+        // Lines counted from the right: 1, 3 and 5 are columns 6, 4 and 2.
+        (json!({}), json!({"rotate": -90}), [40, 120, 120, 200, 200, 200]),
+    ] {
+        let d = run(&params, &transform, &columns);
+        for y in 0..w {
+            assert_eq!((0..w).map(|x| at(&d, w, x, y)[0]).collect::<Vec<_>>(), want, "{params}, {transform}, row {y}");
+        }
+    }
+    for transform in [json!({"rotate": 180}), json!({"reflectY": true})] {
+        let d = run(&json!({}), &transform, &rows);
+        for x in 0..w {
+            assert_eq!((0..w).map(|y| at(&d, w, x, y)[0]).collect::<Vec<_>>(), [40, 120, 120, 200, 200, 200], "{transform}, column {x}");
+        }
+    }
 }
 
 /// Rough Pastels draws a loaded texture as its surface, and Scaling, Relief, Light Direction and
@@ -2054,12 +2498,10 @@ fn brush_strokes_params_take_defaults_and_stay_in_range() {
         fx("brushStrokes.angledStrokes", json!({"directionBalance": 1e308, "strokeLength": 0, "sharpness": 11})),
         PixelFx::AngledStrokes { balance: 100.0, length: 3.0, sharpness: 10.0, basis: Affine::IDENTITY }
     );
-    assert_eq!(fx("brushStrokes.crosshatch", json!({})), PixelFx::Crosshatch { length: 9.0, sharpness: 6.0, strength: 1 });
-    assert_eq!(
-        fx("brushStrokes.crosshatch", json!({"strokeLength": 51, "sharpness": -1, "strength": 2.6})),
-        PixelFx::Crosshatch { length: 50.0, sharpness: 0.0, strength: 3 }
-    );
-    assert_eq!(fx("brushStrokes.crosshatch", json!({"strength": -7})), PixelFx::Crosshatch { length: 9.0, sharpness: 6.0, strength: 1 });
+    let crosshatch = |length, sharpness, strength| PixelFx::Crosshatch { length, sharpness, strength, basis: Affine::IDENTITY };
+    assert_eq!(fx("brushStrokes.crosshatch", json!({})), crosshatch(9.0, 6.0, 1));
+    assert_eq!(fx("brushStrokes.crosshatch", json!({"strokeLength": 51, "sharpness": -1, "strength": 2.6})), crosshatch(50.0, 0.0, 3));
+    assert_eq!(fx("brushStrokes.crosshatch", json!({"strength": -7})), crosshatch(9.0, 6.0, 1));
     assert_eq!(fx("brushStrokes.darkStrokes", json!({})), PixelFx::DarkStrokes { balance: 5.0, black: 6.0, white: 2.0 });
     assert_eq!(
         fx("brushStrokes.darkStrokes", json!({"balance": 11, "blackIntensity": -1, "whiteIntensity": 1e9})),
@@ -2433,14 +2875,12 @@ fn graphic_pen_draws_ink_and_paper_on_grey() {
 
 #[test]
 fn halftone_pattern_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.halftonePattern", json!({})), PixelFx::HalftonePattern { size: 1.0, contrast: 5.0, kind: HalftonePattern::Dot });
-    assert_eq!(
-        fx("sketch.halftonePattern", json!({"size": 1e9, "contrast": -3, "patternType": "LINE"})),
-        PixelFx::HalftonePattern { size: 12.0, contrast: 0.0, kind: HalftonePattern::Line }
-    );
+    let halftone = |size, contrast, kind| PixelFx::HalftonePattern { size, contrast, kind, basis: Affine::IDENTITY };
+    assert_eq!(fx("sketch.halftonePattern", json!({})), halftone(1.0, 5.0, HalftonePattern::Dot));
+    assert_eq!(fx("sketch.halftonePattern", json!({"size": 1e9, "contrast": -3, "patternType": "LINE"})), halftone(12.0, 0.0, HalftonePattern::Line));
     assert_eq!(
         fx("sketch.halftonePattern", json!({"size": 0, "contrast": 1e9, "patternType": "circle"})),
-        PixelFx::HalftonePattern { size: 1.0, contrast: 50.0, kind: HalftonePattern::Circle }
+        halftone(1.0, 50.0, HalftonePattern::Circle)
     );
     for junk in [json!({"patternType": 2}), json!({"patternType": "nonsense"})] {
         assert_eq!(fx("sketch.halftonePattern", junk), fx("sketch.halftonePattern", json!({})));

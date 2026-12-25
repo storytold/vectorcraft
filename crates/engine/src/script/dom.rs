@@ -108,6 +108,7 @@ use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 mod clipboard;
 mod colors;
 mod defaults;
+mod gradients;
 mod images;
 mod item_settings;
 pub(super) mod layers;
@@ -138,12 +139,13 @@ pub(crate) use print::postscript_name;
 #[cfg(test)]
 pub(crate) use save_open::with_extension;
 
-pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
+pub(super) use resources::{Gone as ResourceGone, gone as resources_gone, held as holds_resources};
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
-/// Resources a command's steps removed or renamed (a document's uid, the kind and the name), and
-/// the names the steps compared.
-type GoneResources = (HashSet<(u64, ResourceKind, String)>, u64);
+/// Resources a command's steps removed or renamed and gradients whose stops they changed (a
+/// document's uid, which of these the step did, and the name), and the names and stops the steps
+/// compared.
+type GoneResources = (HashSet<(u64, ResourceGone, String)>, u64);
 
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]). The resources earlier commands removed stay noted until the
@@ -1356,6 +1358,11 @@ const MENU_COMMANDS: &[(&str, &str)] = &[
     ("Fit Artboard to artwork bounds", "artboard.fitToArt"),
 ];
 
+/// The command of the menu item that the menu command string `name` names ([`MENU_COMMANDS`]).
+pub fn menu_command(name: &str) -> Option<&'static str> {
+    MENU_COMMANDS.iter().find(|(n, _)| *n == name).map(|&(_, id)| id)
+}
+
 /// `app.executeMenuCommand(name)`: runs the command of the menu item `name` names
 /// ([`MENU_COMMANDS`]) on the active document, as
 /// <https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts> describes the method. A
@@ -1370,7 +1377,7 @@ fn app_menu_command(h: &Host, a: &[Data]) -> Answer {
     if name.len() > MAX_TEXT_BYTES {
         return Err(HostError::Range("the menu command is too long".into()));
     }
-    let Some(&(_, id)) = MENU_COMMANDS.iter().find(|(n, _)| n == name) else {
+    let Some(id) = menu_command(name) else {
         return Err(HostError::Error(format!("executeMenuCommand: unknown menu command \"{name}\"")));
     };
     let params = {

@@ -485,6 +485,7 @@ fn sheet(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_
 /// An image over `r`.
 fn photo(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_doc::Node {
     let xf = craft_geom::Affine::translate((r.x0, r.y0));
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1]));
     let im = vectorcraft_doc::ImageObject { key: "k".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
     vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
 }
@@ -507,24 +508,48 @@ fn a_join_takes_an_end_under_a_faded_locked_image() {
     assert!(!joins(1.0, Some(50)), "a dimmed image");
 }
 
-/// The art of a template layer covers an end while the view shows template layers. With them hidden, the
-/// end of a path under it is joined.
+/// An image whose pixels are missing covers no end, nor does a filled shape with an opacity mask, which
+/// shows the end where the mask is dark.
+#[test]
+fn a_join_takes_an_end_under_a_missing_image_or_masked_art() {
+    let missing = joins_an_end_under(|d, layer, r| {
+        let image = photo(d, r);
+        d.images.clear();
+        d.insert(Some(layer), 0, image).unwrap();
+    });
+    assert!(missing, "an image without pixels");
+    let masked = |disabled| {
+        joins_an_end_under(|d, layer, r| {
+            let (mut art, dark) = (sheet(d, r), sheet(d, r));
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..vectorcraft_doc::OpacityMask::new(dark, true) }));
+            d.insert(Some(layer), 0, art).unwrap();
+        })
+    };
+    assert!(masked(false), "an opacity mask");
+    assert!(!masked(true), "a disabled opacity mask");
+}
+
+/// The art of a template layer covers an end while the view shows template layers, also with the layer's
+/// Preview off, which draws another layer in outline. With them hidden, the end of a path under it is
+/// joined.
 #[test]
 fn a_join_leaves_an_end_under_a_shown_template_layer() {
-    let joins = |on, hide_templates| {
+    let joins = |on, shown, hide_templates| {
         joins_an_end_in_view(hide_templates, |d, layer, r| {
             let art = photo(d, r);
             d.insert(Some(layer), 0, art).unwrap();
             let n = d.node_mut(layer).unwrap();
             n.locked = true;
-            if let NodeKind::Layer { template, .. } = &mut n.kind {
-                *template = on;
+            if let NodeKind::Layer { template, preview, .. } = &mut n.kind {
+                (*template, *preview) = (on, shown);
             }
         })
     };
-    assert!(!joins(true, false), "a template layer");
-    assert!(joins(true, true), "a hidden template layer");
-    assert!(!joins(false, true), "a locked layer that is not a template");
+    assert!(!joins(true, true, false), "a template layer");
+    assert!(!joins(true, false, false), "a template layer with Preview off");
+    assert!(joins(true, true, true), "a hidden template layer");
+    assert!(!joins(false, true, true), "a locked layer that is not a template");
+    assert!(joins(false, false, false), "a layer in outline");
 }
 
 /// In a knockout group, a half-transparent shape erases what is below it in that group, so it covers an

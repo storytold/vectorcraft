@@ -1209,6 +1209,7 @@ dependencies = [
  "craft-font-cmap",
  "craft-font-instructions",
  "craft-font-manager",
+ "craft-font-marks",
  "craft-font-store",
  "craft-host",
  "craft-i18n",
@@ -1759,6 +1760,18 @@ dependencies = [
  "log",
  "serde",
  "skrifa 0.47.0",
+]
+
+[[package]]
+name = "craft-font-marks"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe#23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe"
+dependencies = [
+ "craft-font-catalog",
+ "craft-settings",
+ "serde",
+ "skrifa 0.47.0",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2402,6 +2415,15 @@ dependencies = [
  "image",
  "kurbo 0.13.1",
  "serde",
+]
+
+[[package]]
+name = "craft-rtf"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe#23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe"
+dependencies = [
+ "craft-codepage",
+ "encoding_rs",
 ]
 
 [[package]]
@@ -9134,6 +9156,7 @@ dependencies = [
  "craft-pbr",
  "craft-proof",
  "craft-psd",
+ "craft-rtf",
  "craft-stream-codecs",
  "craft-texture",
  "craft-xml",
@@ -9234,6 +9257,7 @@ dependencies = [
  "vectorcraft-render",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-trace",
 ]
 
 [[package]]
@@ -9539,6 +9563,7 @@ dependencies = [
  "skrifa 0.47.0",
  "subsetter",
  "thiserror 2.0.21",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-general-category",
  "unicode-normalization",
@@ -9611,6 +9636,7 @@ dependencies = [
  "chrono",
  "craft",
  "craft-dwg",
+ "craft-fonts-build",
  "craft-geom",
  "craft-image-codecs",
  "craft-pathops",
