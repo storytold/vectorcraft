@@ -2029,6 +2029,7 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
         let before_item = self.active_appearance_item.clone();
