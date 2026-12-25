@@ -13,41 +13,99 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 /// stays for the instances that show it, and so does a copy that shows such a copy: a blend in the art
 /// places its steps otherwise without a template layer it holds, for example. `copies`: the names of
 /// the symbols by the names of their copies. `source`: the document before it had copies. `styled`: the
-/// objects kept as they were before baking. Returns the names of the copies taken out.
+/// objects kept as they were before baking, each with the art it is in. Returns the names of the copies
+/// taken out.
 pub(super) fn join<'a>(
     doc: &mut Document,
     source: &Document,
     copies: &HashMap<String, String>,
-    styled: impl Iterator<Item = &'a mut Arc<Node>>,
+    styled: impl Iterator<Item = (Tree<'a>, &'a mut Arc<Node>)>,
 ) -> HashSet<String> {
-    let mut names = Names { of: copies.iter().map(|(copy, name)| (copy.as_str(), name.as_str())).collect(), unnamed: unnamed_sources(source) };
+    let mut names = Names { of: copies.iter().map(|(copy, name)| (copy.as_str(), name.as_str())).collect(), copies, sources: repeat_sources(source) };
     let differing = differing(doc, &names);
     names.of.retain(|copy, _| !differing.contains(*copy));
-    let mut styled: Vec<&mut Arc<Node>> = styled.collect();
-    for n in doc.art_roots_mut().chain(styled.iter_mut().map(|n| &mut **n)) {
-        if let Some(new) = names.put_back(n) {
-            *n = new;
+    let changed: Vec<Option<Arc<Node>>> = doc.art_roots().zip(trees(doc)).map(|(root, tree)| names.put_back(root, tree)).collect();
+    for (root, new) in doc.art_roots_mut().zip(changed) {
+        if let Some(new) = new {
+            *root = new;
         }
     }
-    let shown = shown_copies(doc, copies, styled.iter().map(|n| &***n));
+    let mut styled: Vec<(Tree, &mut Arc<Node>)> = styled.collect();
+    for (tree, n) in &mut styled {
+        if let Some(new) = names.put_back(n, *tree) {
+            **n = new;
+        }
+    }
+    let shown = shown_copies(doc, copies, styled.iter().map(|(tree, n)| (*tree, &***n)));
     let unused: HashSet<String> = copies.keys().filter(|copy| !shown.contains(*copy)).cloned().collect();
     doc.symbols.retain(|s| !unused.contains(&s.name));
     unused
 }
 
+/// The art of a document that an object is in. An object of one can have the id of an object of another.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Tree<'a> {
+    /// The layers.
+    Layers,
+    /// The art of the symbol of this name.
+    Symbol(&'a str),
+    /// The art of the graph design of this name.
+    Design(&'a str),
+    /// The tile art of the pattern of this name.
+    Pattern(&'a str),
+    /// The pattern being edited as it was, and mounted art.
+    Other,
+}
+
+/// The art that each of [`Document::art_roots`] is, in the same order.
+fn trees(doc: &Document) -> impl Iterator<Item = Tree<'_>> {
+    let layers = doc.layers.iter().map(|_| Tree::Layers);
+    let symbols = doc.symbols.iter().map(|s| Tree::Symbol(&s.name));
+    let designs = doc.graph_designs.iter().map(|g| Tree::Design(&g.name));
+    let patterns = doc.patterns.iter().flat_map(|p| p.art.iter().map(move |_| Tree::Pattern(&p.name)));
+    layers.chain(symbols).chain(designs).chain(patterns).chain(std::iter::repeat(Tree::Other))
+}
+
+/// The sources of repeats, each by its id and the name it has with a copy, and whether
+/// [`Document::read_symbols_apart`] gives it that name: false when it is the source's own.
+type Sources = HashMap<(NodeId, String), bool>;
+
 /// The symbols that instances show in place of copies.
 struct Names<'a> {
-    /// The names of the symbols by the names of their copies.
+    /// The names of the symbols by the names of their copies, without the copies that stay.
     of: HashMap<&'a str, &'a str>,
-    /// [`unnamed_sources`].
-    unnamed: HashSet<(NodeId, String)>,
+    /// The names of the symbols by the names of all their copies.
+    copies: &'a HashMap<String, String>,
+    /// [`repeat_sources`].
+    sources: HashMap<Tree<'a>, Sources>,
 }
 
 impl Names<'_> {
-    /// `n` with the symbols in place of their copies in every instance in it, or `None` when nothing
-    /// changes. A source of a repeat that had no name of its own loses the one that
-    /// [`Document::read_symbols_apart`] gave it.
-    fn put_back(&self, n: &Node) -> Option<Arc<Node>> {
+    /// `n`, which is in the art `tree`, with the symbols in place of their copies in every instance in
+    /// it, or `None` when nothing changes. A source of a repeat that had no name of its own loses the one
+    /// that [`Document::read_symbols_apart`] gave it.
+    fn put_back(&self, n: &Node, tree: Tree) -> Option<Arc<Node>> {
+        // The art of a copy has the sources of its symbol's.
+        let tree = match tree {
+            Tree::Symbol(name) => Tree::Symbol(self.copies.get(name).map_or(name, |symbol| symbol.as_str())),
+            tree => tree,
+        };
+        self.put_back_in(n, self.sources.get(&tree))
+    }
+
+    /// Whether a source of a repeat, in art that has `sources`, had no name before it got `name` with a
+    /// copy. Baking can put the art of a symbol where its instance was, with the ids that some of its
+    /// objects had, so a source that `sources` does not have is looked up in the other art.
+    fn was_unnamed(&self, sources: Option<&Sources>, id: NodeId, name: &str) -> bool {
+        let source = (id, name.to_owned());
+        match sources.and_then(|sources| sources.get(&source)) {
+            Some(given) => *given,
+            None => self.sources.values().any(|sources| sources.get(&source) == Some(&true)),
+        }
+    }
+
+    /// [`Self::put_back`] for `n` in art that has `sources`.
+    fn put_back_in(&self, n: &Node, sources: Option<&Sources>) -> Option<Arc<Node>> {
         let mut new: Option<Node> = None;
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && let Some(name) = self.of.get(symbol.as_str())
@@ -55,19 +113,19 @@ impl Names<'_> {
         {
             *symbol = (*name).into();
         }
-        if let Some(art) = n.extras().mask.as_deref().and_then(|m| self.put_back(&m.art))
+        if let Some(art) = n.extras().mask.as_deref().and_then(|m| self.put_back_in(&m.art, sources))
             && let Some(mask) = new.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|e| e.mask.as_mut())
         {
             mask.art = art;
         }
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            let Some(mut changed) = self.put_back(c) else { continue };
+            let Some(mut changed) = self.put_back_in(c, sources) else { continue };
             // A source that still shows a copy, with other art changed in its opacity mask, keeps the name.
             let shows_symbol_again = matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if self.of.contains_key(symbol.as_str()));
             if matches!(n.kind, NodeKind::Repeat(_))
                 && shows_symbol_again
                 && let Some(name) = &c.name
-                && self.unnamed.contains(&(c.id, name.clone()))
+                && self.was_unnamed(sources, c.id, name)
             {
                 Arc::make_mut(&mut changed).name = None;
             }
@@ -79,20 +137,24 @@ impl Names<'_> {
     }
 }
 
-/// The sources of the repeats of `doc` that have no name of their own, each with the name that
-/// [`Document::read_symbols_apart`] gives it with a copy. The objects of several symbols can share an id,
-/// so the id alone does not tell a source without a name from one that has another name.
-fn unnamed_sources(doc: &Document) -> HashSet<(NodeId, String)> {
-    let mut unnamed = HashSet::new();
-    for root in doc.art_roots() {
+/// The sources of the repeats of `doc`, by the art they are in.
+fn repeat_sources(doc: &Document) -> HashMap<Tree<'_>, Sources> {
+    let mut found: HashMap<Tree, Sources> = HashMap::new();
+    for (root, tree) in doc.art_roots().zip(trees(doc)) {
+        let sources = found.entry(tree).or_default();
         walk_with_masks(root, &mut |n| {
-            if matches!(n.kind, NodeKind::Repeat(_)) {
-                let sources = n.children().into_iter().flatten().filter(|c| c.name.as_deref().is_none_or(str::is_empty));
-                unnamed.extend(sources.filter_map(|c| Some((c.id, template_name_in(c, Some(doc))?.to_owned()))));
+            if !matches!(n.kind, NodeKind::Repeat(_)) {
+                return;
+            }
+            for c in n.children().into_iter().flatten() {
+                let Some(name) = template_name_in(c, Some(doc)) else { continue };
+                let given = c.name.as_deref().is_none_or(str::is_empty);
+                // Of two sources with the same id and name, one that has the name of its own keeps it.
+                sources.entry((c.id, name.to_owned())).and_modify(|both| *both &= given).or_insert(given);
             }
         });
     }
-    unnamed
+    found
 }
 
 /// Call `f` with the symbol of every instance in `n`, the art of opacity masks included.
@@ -119,7 +181,7 @@ fn differing(doc: &Document, names: &Names) -> HashSet<String> {
     let arts = arts_by_name(doc);
     let mut found: Vec<&str> = vec![];
     let mut holders: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (&copy, name) in &names.of {
+    for (&copy, &name) in &names.of {
         let (Some(art), Some(own)) = (arts.get(copy), arts.get(name)) else {
             found.push(copy);
             continue;
@@ -130,7 +192,7 @@ fn differing(doc: &Document, names: &Names) -> HashSet<String> {
             }
         });
         // The symbol's own art shows copies too, in the instances that an appearance in it reads.
-        let (joined, own_joined) = (names.put_back(art), names.put_back(own));
+        let (joined, own_joined) = (names.put_back(art, Tree::Symbol(copy)), names.put_back(own, Tree::Symbol(name)));
         if !same_art(joined.as_deref().unwrap_or(art), own_joined.as_deref().unwrap_or(own)) {
             found.push(copy);
         }
@@ -192,23 +254,34 @@ fn without_ids_in(n: &Node, places: &HashMap<NodeId, NodeId>) -> Node {
     new
 }
 
-/// The symbols among `copies` that `doc` and `styled` show, at any depth of symbols.
-fn shown_copies<'a>(doc: &'a Document, copies: &HashMap<String, String>, styled: impl Iterator<Item = &'a Node>) -> HashSet<String> {
+/// The symbols among `copies` that `doc` and `styled` show, at any depth of symbols. The art of a copy
+/// and the `styled` objects in it count only when the copy is shown itself.
+fn shown_copies<'a>(doc: &'a Document, copies: &HashMap<String, String>, styled: impl Iterator<Item = (Tree<'a>, &'a Node)>) -> HashSet<String> {
     let arts = arts_by_name(doc);
     let symbols = doc.layers.len()..doc.layers.len() + doc.symbols.len();
     let own_symbols = doc.symbols.iter().filter(|s| !copies.contains_key(&s.name)).map(|s| &*s.art);
     let others = doc.art_roots().enumerate().filter(|(i, _)| !symbols.contains(i)).map(|(_, root)| &**root);
     let mut found: Vec<&str> = vec![];
-    for root in others.chain(own_symbols).chain(styled) {
+    for root in others.chain(own_symbols) {
         each_symbol(root, &mut |symbol| found.push(symbol));
+    }
+    let mut styled_in: HashMap<&str, Vec<&Node>> = HashMap::new();
+    for (tree, n) in styled {
+        match tree {
+            Tree::Symbol(name) if copies.contains_key(name) => styled_in.entry(name).or_default().push(n),
+            _ => each_symbol(n, &mut |symbol| found.push(symbol)),
+        }
     }
     let mut shown = HashSet::new();
     while let Some(symbol) = found.pop() {
-        if copies.contains_key(symbol)
-            && shown.insert(symbol.to_owned())
-            && let Some(art) = arts.get(symbol)
-        {
+        if !copies.contains_key(symbol) || !shown.insert(symbol.to_owned()) {
+            continue;
+        }
+        if let Some(art) = arts.get(symbol) {
             each_symbol(art, &mut |symbol| found.push(symbol));
+        }
+        for n in styled_in.get(symbol).into_iter().flatten() {
+            each_symbol(n, &mut |symbol| found.push(symbol));
         }
     }
     shown

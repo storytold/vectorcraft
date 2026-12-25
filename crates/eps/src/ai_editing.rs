@@ -556,7 +556,11 @@ fn export_held_inner(
     // The document as it is before baking, with the symbols that are written.
     let mut unbaked = Cow::Borrowed(doc);
     if let Some((_, copies)) = &apart {
-        let kept = styled.values_mut().chain(symbol_styled.values_mut().chain(pattern_styled.values_mut()).flat_map(|m| m.values_mut()));
+        use read_symbols::Tree;
+        let on_layers = styled.values_mut().map(|n| (Tree::Layers, n));
+        let in_symbols = symbol_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Symbol(name), n)));
+        let in_patterns = pattern_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Pattern(name), n)));
+        let kept = on_layers.chain(in_symbols).chain(in_patterns);
         let left_out = read_symbols::join(baked.get_or_insert_with(|| doc.clone()), &drawn, copies, kept);
         symbol_styled.retain(|name, _| !left_out.contains(name));
         unbaked.to_mut().symbols.retain(|s| !left_out.contains(&s.name));

@@ -5,7 +5,7 @@ use vectorcraft_doc::live::EnvelopeOptions;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{BlendPairMatches, BlendSpec, ClipPaintBounds, Effect, RepeatSpec};
 
-use super::super::read_symbols::join;
+use super::super::read_symbols::{Tree, join};
 use super::*;
 
 /// A document with the symbol `S`, whose art has a template sublayer.
@@ -105,7 +105,7 @@ fn instances_show_the_symbol_again_in_place_of_its_copy() {
     let mut kept = Arc::new(apart.node(masked_id).unwrap().clone());
     assert_eq!(shown(&kept), [copy]);
 
-    let left_out = join(&mut apart, &doc, &copies, std::iter::once(&mut kept));
+    let left_out = join(&mut apart, &doc, &copies, std::iter::once((Tree::Layers, &mut kept)));
     assert_eq!(left_out, HashSet::from(["S read".to_owned()]));
     assert_eq!(apart.symbols, doc.symbols);
     assert_eq!(shown(&apart.layers[0]), shown(&doc.layers[0]));
@@ -164,25 +164,109 @@ fn a_source_that_still_shows_a_copy_keeps_its_name() {
 }
 
 /// The source of a repeat that has a name of its own keeps it when a source without a name, in the art of
-/// another symbol, has the same id.
+/// another symbol, has the same id. Its name can be the one that the other source has with a copy.
 #[test]
 fn a_named_source_keeps_its_name_beside_one_without_a_name_and_with_its_id() {
-    let mut doc = with_symbol();
-    let placing = repeat_of(&mut doc, "S");
-    put(&mut doc, placing);
-    let source = read_instance(&mut doc, "S");
-    for (symbol, name) in [("Plain", None), ("Named", Some("Tile"))] {
-        let mut source = source.clone();
-        source.name = name.map(String::from);
-        let art = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(source)], 3, Some(40.0))));
-        doc.symbols.push(Symbol { dynamic: false, name: symbol.into(), art: Arc::new(art) });
+    for own_name in ["Tile", "S"] {
+        let mut doc = with_symbol();
+        let placing = repeat_of(&mut doc, "S");
+        put(&mut doc, placing);
+        let source = read_instance(&mut doc, "S");
+        for (symbol, name) in [("Plain", None), ("Named", Some(own_name))] {
+            let mut source = source.clone();
+            source.name = name.map(String::from);
+            let art = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(source)], 3, Some(40.0))));
+            doc.symbols.push(Symbol { dynamic: false, name: symbol.into(), art: Arc::new(art) });
+        }
+
+        let (mut apart, copies) = doc.read_symbols_apart().unwrap();
+        assert_eq!(shown(&apart.symbols[1].art), [("S read".to_owned(), Some("S".to_owned()))]);
+        assert_eq!(shown(&apart.symbols[2].art), [("S read".to_owned(), Some(own_name.to_owned()))]);
+        join(&mut apart, &doc, &copies, std::iter::empty());
+        assert_eq!(apart.symbols, doc.symbols, "named {own_name}");
     }
+}
+
+/// The source of a repeat in the art of a copy that stays loses the name it got with another copy, which
+/// goes: it had no name in the art of the symbol.
+#[test]
+fn a_source_in_a_copy_that_stays_loses_the_name_another_copy_gave_it() {
+    let mut doc = with_symbol();
+    let repeat = repeat_of(&mut doc, "S");
+    let first = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let holder = Node::group(doc.alloc_id(), vec![Arc::new(first), Arc::new(repeat)]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(holder) });
+    let placing = repeat_of(&mut doc, "Holder");
+    put(&mut doc, placing);
+    let reading = read_instance(&mut doc, "Holder");
+    put(&mut doc, reading);
 
     let (mut apart, copies) = doc.read_symbols_apart().unwrap();
-    assert_eq!(shown(&apart.symbols[1].art), [("S read".to_owned(), Some("S".to_owned()))]);
-    assert_eq!(shown(&apart.symbols[2].art), [("S read".to_owned(), Some("Tile".to_owned()))]);
+    let holder = apart.symbols.iter_mut().find(|s| s.name == "Holder read").unwrap();
+    assert_eq!(shown(&holder.art), [("S read".to_owned(), Some("S".to_owned()))]);
+    Arc::make_mut(&mut holder.art).children_mut().unwrap().remove(0);
+
+    let left_out = join(&mut apart, &doc, &copies, std::iter::empty());
+    assert_eq!(left_out, HashSet::from(["S read".to_owned()]));
+    let holder = apart.symbols.iter().find(|s| s.name == "Holder read").unwrap();
+    assert_eq!(shown(&holder.art), [("S".to_owned(), None)]);
+}
+
+/// The source of a repeat loses the name it got with a copy when baking has put the art of its symbol on a
+/// layer, where the objects keep their ids. A source on the layer with the same id and a name of its own
+/// makes no difference.
+#[test]
+fn a_source_that_baking_moves_out_of_its_symbol_loses_the_name_the_copy_gave_it() {
+    let mut doc = with_symbol();
+    let mut art = repeat_of(&mut doc, "S");
+    art.appearance.effects = vec![transform()];
+    let mut placing = art.clone();
+    placing.id = doc.alloc_id();
+    placing.appearance = Default::default();
+    Arc::make_mut(&mut placing.children_mut().unwrap()[0]).name = Some("Tile".into());
+    put(&mut doc, placing);
+    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(art) });
+
+    let (mut apart, copies) = doc.read_symbols_apart().unwrap();
+    let moved = apart.symbols[1].art.clone();
+    assert_eq!(shown(&moved), [("S read".to_owned(), Some("S".to_owned()))]);
+    Arc::make_mut(&mut apart.layers[0]).children_mut().unwrap().push(moved);
+
     join(&mut apart, &doc, &copies, std::iter::empty());
-    assert_eq!(apart.symbols, doc.symbols);
+    let on_layer = apart.layers[0].children().unwrap().last().unwrap();
+    assert_eq!(shown(on_layer), [("S".to_owned(), None)]);
+}
+
+/// The objects kept from the art of a copy hold on to another copy only while the first one stays. The
+/// layers show no instance of the other copy here.
+#[test]
+fn a_copy_that_only_the_kept_objects_of_another_copy_show_goes_with_it() {
+    for stays in [true, false] {
+        let mut doc = with_symbol();
+        let mut other = doc.symbols[0].clone();
+        other.name = "Other".into();
+        doc.symbols.push(other);
+        for symbol in ["S", "Other"] {
+            let placing = repeat_of(&mut doc, symbol);
+            put(&mut doc, placing);
+            let reading = read_instance(&mut doc, symbol);
+            put(&mut doc, reading);
+        }
+
+        let (mut apart, copies) = doc.read_symbols_apart().unwrap();
+        for s in &mut apart.symbols {
+            if s.name == "S read" || (stays && s.name == "Other read") {
+                Arc::make_mut(&mut s.art).children_mut().unwrap().remove(0);
+            }
+        }
+        let on_layer = Arc::make_mut(&mut apart.layers[0]).children_mut().unwrap();
+        on_layer.retain(|n| shown(n).iter().all(|(symbol, _)| symbol != "S read"));
+        let mut kept = Arc::new(instance(&mut apart, "S read", Affine::IDENTITY));
+
+        let left_out = join(&mut apart, &doc, &copies, std::iter::once((Tree::Symbol("Other read"), &mut kept)));
+        let both = HashSet::from(["S read".to_owned(), "Other read".to_owned()]);
+        assert_eq!(left_out, if stays { HashSet::new() } else { both }, "the first copy stays: {stays}");
+    }
 }
 
 /// Baking gives the objects of a symbol and of its copy other ids, and the objects that name others by
