@@ -1655,7 +1655,13 @@ fn close_subpath_in_node(d: &mut Document, id: NodeId, si: usize, join_kind: Opt
 }
 
 /// Join subpaths `sa` and `sb` in the same path node `id`.
-fn join_subpaths_in_node(d: &mut Document, id: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: Option<bool>) -> Result<()> {
+pub(crate) fn join_subpaths_in_node(
+    d: &mut Document,
+    id: NodeId,
+    (sa, sb): (usize, usize),
+    (rx, ry): (bool, bool),
+    join_kind: Option<bool>,
+) -> Result<()> {
     if sa == sb {
         return close_subpath_in_node(d, id, sa, join_kind);
     }
@@ -2109,7 +2115,14 @@ pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn
 }
 
 /// Join path `b` into path `a` along the specified subpaths and orientations.
-fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: Option<bool>) -> Result<()> {
+pub(crate) fn join_two(
+    d: &mut Document,
+    a: NodeId,
+    b: NodeId,
+    (sa, sb): (usize, usize),
+    (rx, ry): (bool, bool),
+    join_kind: Option<bool>,
+) -> Result<()> {
     let pb = d.node(b).and_then(|n| n.path_data()).cloned().ok_or(EngineError::NoNode(b))?;
     let pa = path_mut(d, a)?;
     let mut x = pa.subpaths.get(sa).cloned().ok_or_else(|| EngineError::Other("join needs open paths".into()))?;
