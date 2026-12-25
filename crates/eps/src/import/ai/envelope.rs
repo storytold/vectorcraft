@@ -1515,9 +1515,8 @@ impl WarpedType {
     /// is left of the share of a page it is on, or of the comparisons with pages ([`Spent`],
     /// [`MAX_PAGE_COMPARISONS`]), with that look, in the order they were read. They are in the opacity
     /// masks of `doc`'s layers and of the art kept `aside` (each with how deep it would be), whose shown
-    /// art the comparisons with the page see. An object in a mask that doesn't show takes no share, nor does
-    /// a part of a compound path, whose own appearance paints it, and one that another of them holds is
-    /// compared as part of that one ([`held_by_others`]). One whose
+    /// art the comparisons with the page see. An object in a mask that doesn't show takes no share, and
+    /// one that another of them holds is compared as part of that one ([`held_by_others`]). One whose
     /// place takes no other object ([`can_go`]), as where it clips the group around it, stays with
     /// what it holds, and so does one whose look would nest past the depth limit; what they differ by
     /// counts all the same. Returns how many were replaced.
@@ -1534,7 +1533,7 @@ impl WarpedType {
         // No more objects are drawn than there can be comparisons, those on no page among them.
         let mut checks = MAX_PAGE_COMPARISONS;
         for (id, mut look) in masked {
-            let own = found.remove(&id).filter(|f| f.shown && !f.part && !held.contains(&id));
+            let own = found.remove(&id).filter(|f| f.shown && !held.contains(&id));
             let Some(InMask { node: whole, depth, can_go, .. }) = own else { continue };
             let (mut live, mut drawn) = (whole.clone(), look.clone());
             // The mask would be on either, so what it covers is compared too.
@@ -1755,7 +1754,6 @@ fn on_layer(doc: &Document, id: NodeId, shown: &BTreeSet<NodeId>) -> Option<InMa
         place: holder.map(|(p, at)| (p.id, at)),
         clips: holder.is_some_and(|(p, at)| at == 0 && p.clips()),
         can_go: holder.is_some_and(|(p, at)| can_go(p, at)),
-        part: holder.is_some_and(|(p, _)| matches!(p.kind, NodeKind::Compound { .. })),
     })
 }
 
@@ -2678,12 +2676,10 @@ mod tests {
 
     /// The look that takes an object's place in mask art that several objects share has the object's id,
     /// name, lock and transparency, and the art stays shared after one comparison. What clips the art stays,
-    /// as its look would clip otherwise. So does a part of a compound path, which isn't compared: the compound
-    /// path's appearance paints it.
+    /// as its look would clip otherwise.
     #[test]
     fn a_look_takes_the_place_of_an_object_in_a_shared_mask() {
-        for holder in ["group", "clipping group", "compound path"] {
-            let stays = holder != "group";
+        for stays in [false, true] {
             let mut doc = Document::new(100.0, 100.0);
             // 100 pixels more whose neighbors differ too.
             let (mut live, look) = square_and_look(&mut doc, 3.0);
@@ -2692,30 +2688,22 @@ mod tests {
             let mut warped = WarpedType { pages: vec![page], masked: BTreeMap::from([(id, look)]), ..Default::default() };
             let other = square_node(doc.alloc_id().0, Some(1.0));
             let children = vec![Arc::new(live), Arc::new(other)];
-            let kind = match holder {
-                "compound path" => NodeKind::Compound { children, rule: Default::default() },
-                _ => NodeKind::Group { children, clip: stays },
-            };
-            let art = Arc::new(Node::new(doc.alloc_id(), kind));
+            let art = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children, clip: stays }));
             for at in 0..2 {
                 let object = masked_square(&mut doc, &art);
                 doc.insert(Some(doc.layers[0].id), at, object).unwrap();
             }
-            assert_eq!(warped.settle_masked(&mut doc, &mut []), usize::from(!stays), "{holder}");
+            assert_eq!(warped.settle_masked(&mut doc, &mut []), usize::from(!stays), "clips: {stays}");
+            assert_eq!(warped.spent.compared, 1, "clips: {stays}");
             // What the clipping path differs by is spent, past what the page allows too.
-            let (compared, spent) = match holder {
-                "group" => (1, 0.0),
-                "clipping group" => (1, 100.0 / 160_000.0),
-                _ => (0, 0.0),
-            };
-            assert_eq!((warped.spent.compared, warped.spent.on(page).1), (compared, spent), "{holder}");
+            assert_eq!(warped.spent.on(page).1, if stays { 100.0 / 160_000.0 } else { 0.0 }, "clips: {stays}");
             let objects = doc.layers[0].children().unwrap();
             let changed = mask_of(&objects[0]);
-            assert!(Arc::ptr_eq(changed, mask_of(&objects[1])), "{holder}");
+            assert!(Arc::ptr_eq(changed, mask_of(&objects[1])), "clips: {stays}");
             let taken = &changed.children().unwrap()[0];
-            assert_eq!(taken.children().map(Vec::len), (!stays).then_some(2), "{holder}: {taken:#?}");
-            assert_eq!((taken.id, taken.name.as_deref(), taken.locked), (id, Some("Leaf"), true), "{holder}");
-            assert_eq!((taken.opacity, taken.blend), (0.5, BlendMode::Multiply), "{holder}");
+            assert_eq!(taken.children().map(Vec::len), (!stays).then_some(2), "clips: {stays}: {taken:#?}");
+            assert_eq!((taken.id, taken.name.as_deref(), taken.locked), (id, Some("Leaf"), true), "clips: {stays}");
+            assert_eq!((taken.opacity, taken.blend), (0.5, BlendMode::Multiply), "clips: {stays}");
         }
     }
 

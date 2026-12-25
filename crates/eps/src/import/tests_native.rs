@@ -12911,6 +12911,44 @@ fn an_object_in_an_opacity_mask_without_room_for_its_look_comes_in_as_the_look()
     }
 }
 
+/// An envelope is compared with its drawn art with the masks of what it bends in, so the objects in those
+/// take nothing more of the page's share: three envelopes stay live with a stroke with aligned dashes in the
+/// mask of what each bends, under a white square that hides what the stroke differs from its look by.
+#[test]
+fn objects_in_opacity_masks_in_an_envelope_are_compared_with_the_envelope() {
+    let hidden = |s: &str| -> String { s.lines().map(|l| format!("%_{l}\n")).collect() };
+    let rect = "20 5 m\n20 95 L\n80 95 L\n80 5 L\n20 5 L\n";
+    let corner = |x: f64, y: f64, nx: f64, ny: f64, px: f64, py: f64| format!("[0.8 1 {x} {y} {nx} {ny} 1 {px} {py} 1] /N X#\n");
+    let mesh = format!(
+        "/Mesh X!\n2 /Version X#\n/Cartesian /Type X#\n[1 1] /Size X#\n/Data X#\n/DeviceGray /CS X#\n[0 0] /P X#\n{}{}{}{}/E X#\n/End X!\n",
+        corner(20.0, 5.0, 20.0, 35.0, 40.0, 5.0),
+        corner(20.0, 95.0, 40.0, 95.0, 20.0, 65.0),
+        corner(80.0, 95.0, 80.0, 65.0, 60.0, 95.0),
+        corner(80.0, 5.0, 60.0, 5.0, 80.0, 35.0),
+    );
+    let red = "0 1 1 0 1 0 0 Xa\n";
+    let look = aligned_dash_look(true);
+    let dashed = format!("u\n{look}\nU\n9 () XW\n0 0 0 1 0 0 0 XA\n2 w\n20 80 m\n80 80 L\n80 30 L\nS\n1 (Dashed) XW\n");
+    let masked = masked_by(&format!("u\n{}1 g\n0 0 m\n0 100 L\n100 100 L\n100 0 L\n0 0 L\nf\nU\n", with_corner_box(&dashed, 1.0, 4.5)));
+    let mask = masked.strip_prefix(&square(20, 20)).unwrap().trim_start().replace("%_", "");
+    let envelope = format!(
+        "{}%_/ArtDictionary :\n%_131073 /Int (AIDeformOptionsKey) ,\n%_50 /Int (AIDeformFidelityKey) ,\n%_0 /Bool (AIDeformEditModeKey) ,\n%_X=\n{}%_X+\n%_ (AIDeformArtKey) ,\n%_2 /Int (AIDeformStyle) ,\n%_;\n%_\nu\n{red}{rect}f\nU\n(Adobe Deform Plugin) 1 0 0 XP\n",
+        hidden(&format!("u\n{mesh}U\n")),
+        hidden(&format!("u\n{red}{rect}f\n{mask}U\n")),
+    );
+    let (masks, notes) = object_masks(&aligned_dash_style(), &envelope.repeat(3));
+    let dashes = |art: &Arc<Node>| {
+        let mut count = 0;
+        art.walk(&mut |n| {
+            let aligned = |i: &vectorcraft_doc::AppearanceItem| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if s.dash.is_some());
+            count += n.appearance.items.iter().filter(|i| aligned(i)).count();
+        });
+        count
+    };
+    assert_eq!(masks.iter().map(dashes).collect::<Vec<_>>(), [1; 3], "{notes:?}: {masks:#?}");
+    assert_eq!(notes, masked_looks_noted(0));
+}
+
 /// The masks in a symbol's art aren't compared with the page, so an object in one needs no room for its drawn
 /// look and keeps its appearance.
 #[test]

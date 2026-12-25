@@ -500,7 +500,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The compound path of `kids`, painted and made transparent as its subpaths say. `hidden`: it
-    /// is itself on `%_` lines.
+    /// is itself on `%_` lines. It paints its subpaths, so none keeps a drawn look of its own
+    /// ([`Reader::masked_looks`]).
     fn compound(&mut self, mut kids: Vec<Node>, gs: &GState, hidden: bool) -> Option<Node> {
         // The compound path's paint is its last path's (a gradient's instance wraps only
         // that one); the last painted one, should the last have none. A copy on `%_` lines isn't
@@ -512,6 +513,7 @@ impl<'a> Reader<'a> {
         let (appearance, opacity, blend, shape, rule) =
             (shown.appearance.clone(), shown.opacity, shown.blend, shown.knockout_shape, path_rule(shown));
         for k in &mut kids {
+            self.masked_looks.remove(&k.id);
             k.opacity = 1.0;
             k.blend = BlendMode::Normal;
             k.knockout_shape = false;
@@ -890,6 +892,8 @@ impl<'a> Reader<'a> {
                 // compound path keeps the clipping paths' stroke, opacity and blend mode when they all have the same ones,
                 // and the knockout shape flag when they all have it: it has one appearance for all its paths.
                 for (_, n) in &mut clip {
+                    // The compound path paints its paths, so none keeps a drawn look of its own.
+                    self.masked_looks.remove(&n.id);
                     fills.extend(self.fill_apart(n)?);
                 }
                 let shape = clip.iter().all(|(_, n)| n.knockout_shape);
@@ -1992,6 +1996,9 @@ impl<'a> Reader<'a> {
             }
         }
         forget(&envelope, &mut self.hidden_ids);
+        for c in envelope.children().into_iter().flatten() {
+            self.drop_masked_looks(c);
+        }
         if let Some(f) = self.frames.last_mut()
             && let Some(slot) = f.children.get_mut(at)
         {
@@ -2044,6 +2051,16 @@ impl Reader<'_> {
         }
     }
 
+    /// Drops the drawn looks kept ([`Reader::masked_looks`]) for the objects in `content`, an object an envelope
+    /// bends, and in its opacity masks: the envelope is compared with its drawn art with all of it in.
+    fn drop_masked_looks(&mut self, content: &Node) {
+        if !self.masked_looks.is_empty() {
+            vectorcraft_doc::swatches::walk_with_masks(content, &mut |n| {
+                self.masked_looks.remove(&n.id);
+            });
+        }
+    }
+
     /// An envelope of type `p` whose drawn art was just read (the object at `at` in this container):
     /// it waits for its type to be laid out ([`crate::import::ai::envelope::TypedEnvelope`]), unless
     /// objects the reader couldn't read are in it, or too many already wait. Then it keeps its
@@ -2059,6 +2076,9 @@ impl Reader<'_> {
             return;
         }
         let (drawn, scale) = (drawn.id, self.space_scale());
+        for n in p.before.iter().chain(&p.inner) {
+            self.drop_masked_looks(n);
+        }
         self.typed_envelopes.push(crate::import::ai::envelope::TypedEnvelope { obj: p.obj, before: p.before, inner: p.inner, drawn, scale });
     }
 }
@@ -3249,11 +3269,11 @@ mod tests {
         assert_eq!(reader.slot_frames.len(), 2);
     }
 
-    /// A clipping path whose fill is made a path of its own has no drawn look kept for it any more, as the look draws the
-    /// fill too. One without a fill keeps its look, and so do the objects in the path's opacity mask, for the fill's
-    /// copy of the mask too.
+    /// The parts of a compound path, which paints them, have no drawn looks kept for them, whether their fill is made a
+    /// path of its own or they have none. The object in a part's opacity mask keeps its look, for the fill's copy of the
+    /// mask too. A clipping path on its own whose fill goes apart loses its look, as the look draws the fill too.
     #[test]
-    fn a_path_whose_fill_goes_apart_has_no_look_kept() {
+    fn parts_of_compound_paths_and_paths_whose_fill_goes_apart_have_no_look_kept() {
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
         let black = || Paint::solid(vectorcraft_color::Color::BLACK);
         for ends in [true, false] {
@@ -3270,10 +3290,12 @@ mod tests {
                 reader.masked_looks.insert(n.id, look);
                 n
             };
-            let (mut filled, stroked, leaf) = (path(true), path(false), path(false));
-            let (filled_id, kept) = (filled.id, [stroked.id, leaf.id]);
+            let (mut filled, stroked, leaf, mut alone) = (path(true), path(false), path(false), path(true));
+            let (parts, leaf_id) = ([filled.id, stroked.id], leaf.id);
             filled.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(leaf, true)));
-            assert!(reader.masked_looks.contains_key(&filled_id));
+            assert_eq!(reader.masked_looks.len(), 4);
+            assert!(reader.fill_apart(&mut alone).unwrap().is_some());
+            assert!(!reader.masked_looks.contains_key(&alone.id));
             if ends {
                 let (compound, fill) = reader.end_compound(vec![filled, stroked], &GState::default(), true, false).unwrap();
                 assert!(compound.is_some() && fill.is_some());
@@ -3281,10 +3303,10 @@ mod tests {
                 let (children, clips) = reader.clip_union(vec![filled, stroked], &[0, 1]).unwrap();
                 assert_eq!((children.len(), clips), (2, true));
             }
-            assert!(!reader.masked_looks.contains_key(&filled_id), "{ends}");
-            assert!(kept.iter().all(|id| reader.masked_looks.contains_key(id)), "{ends}");
-            // The third is for the object in the fill's copy of the mask.
-            assert_eq!(reader.masked_looks.len(), 3, "{ends}");
+            assert_eq!(parts.map(|id| reader.masked_looks.contains_key(&id)), [false; 2], "{ends}");
+            assert!(reader.masked_looks.contains_key(&leaf_id), "{ends}");
+            // The other is for the object in the fill's copy of the mask.
+            assert_eq!(reader.masked_looks.len(), 2, "{ends}");
         }
     }
 
