@@ -2977,6 +2977,9 @@ impl Session {
             st.recovery.clone_from(&b.recovery);
             if changed {
                 let before = st.saved_from(&b.doc);
+                if let Some(text) = self.script_user_text.as_mut().filter(|text| text.uid == st.uid) {
+                    text.run_step = Some(before.clone());
+                }
                 // When the run only entered symbol editing, the run's step is the entering step from now on.
                 let back = &mut st.history.symbol_edit_return;
                 if back.before.as_ref().is_some_and(|d| Arc::ptr_eq(d, &before)) {

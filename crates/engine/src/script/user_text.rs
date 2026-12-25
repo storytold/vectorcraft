@@ -3,13 +3,15 @@
 //! the selection here: the run starts with that text selected ([`super::dom::State::start_text`]),
 //! and the tool has it again when the run fails, or ends with the selection the person made.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextKind};
 use vectorcraft_text::edit;
 use vectorcraft_tools::DrawingSelection;
 
 use super::dom::ToolText;
-use crate::{NodeId, Session, cmd};
+use crate::{Document, NodeId, Session, cmd};
 
 /// What the tool held when the run started.
 pub(crate) struct UserText {
@@ -26,6 +28,9 @@ pub(crate) struct UserText {
     before: Option<DrawingSelection>,
     /// Whether the tool made the type, and ending the edit discards it when it is empty.
     new_type: bool,
+    /// The document from before the run, which the run's undo step holds once it is made: ending
+    /// the edit as the run ends is part of that step.
+    pub(super) run_step: Option<Arc<Document>>,
 }
 
 impl UserText {
@@ -60,7 +65,7 @@ impl Session {
             selection["story"] = story.clone();
         }
         let before = if discarded { None } else { self.tool.replace_text_reselection(None) };
-        Some(UserText { uid, frame, tool: self.tool_id(), selection, prev_tool: options["prevTool"].clone(), before, new_type })
+        Some(UserText { uid, frame, tool: self.tool_id(), selection, prev_tool: options["prevTool"].clone(), before, new_type, run_step: None })
     }
 
     /// Whether the active document is the one `text` is in and the type object, or a group it is
@@ -107,15 +112,29 @@ impl Session {
 
     /// Ends the edit of `text`, in its document, as choosing another tool does: new type that is
     /// empty is taken away, and the objects selected before new type are selected again when the
-    /// new type is still what is selected.
-    pub(super) fn end_user_text(&mut self, text: UserText) {
+    /// new type is still what is selected. Taking the type away joins the undo step the run made in
+    /// the document, so one Undo takes back both.
+    pub(super) fn end_user_text(&mut self, mut text: UserText) {
         let Some(index) = self.docs.iter().position(|st| st.uid == text.uid) else { return };
         let active = self.active.replace(index);
         let held = self.make_tool(text.tool);
         let tool = std::mem::replace(&mut self.tool, held);
         let selection = text.selection.clone();
+        // An undo group that is open already holds the run's step.
+        let grouped = self.explicit_undo_group.is_some() || self.docs.iter().any(|st| st.undo_group.is_some());
+        let run_step = text.run_step.take().filter(|_| !grouped);
         self.select_user_text(text, &selection);
+        let joins = run_step.is_some();
+        if joins {
+            self.begin_undo_group();
+            if let Some(group) = self.active_mut().and_then(|st| st.undo_group.as_mut()) {
+                group.first = run_step;
+            }
+        }
         let _ = self.deactivate_tool(self.last_view);
+        if joins {
+            self.end_undo_group(false);
+        }
         self.tool = tool;
         self.active = active;
     }

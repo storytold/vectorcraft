@@ -5826,7 +5826,8 @@ through `$`:
   the caret at the same end. After Select All in a threaded story, the frame with the caret is the selected object until
   the run ends, also when the script adds text to the story. When the selected text is then in another frame alone and is
   not all of the story, that frame is selected. When no text of the frame the person was editing is selected any more,
-  the text's edit ends as it does when the person chooses another tool. It also ends when the person has chosen a tool
+  the text's edit ends as it does when the person chooses another tool. New type that the script emptied is then
+  removed in the run's undo step. The edit also ends when the person has chosen a tool
   while the script ran, unless the script has selected text of that frame itself or left an insertion point there with
   `app.cut()` or `app.paste()`. A run that fails leaves the person's text selection as it was. In a document in the
   back, `selection` lists objects until the script selects text there. Commands run with `vc.run` act on the selected
