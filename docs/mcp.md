@@ -17286,7 +17286,8 @@ has already made an edit, such as Delete Anchor Point. Nothing opens for a finge
 Presentation Mode or under a dialog either.
 
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
-draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
+draws, and View › Snap to Grid snaps to its subdivisions. Setting either, also to the value it has,
+gives every open document the grid of both. Until then a VectorCraft document keeps the grid it was saved with.
 **Snap Keyboard Nudges to Grid** (`snapKeyboardNudgesToGrid`, off by default) makes plain arrow keys step to
 the next gridline when Snap to Grid is on. Whole artwork uses the Transform panel's reference point,
 and selected anchors use the center of their bounds. An arrow moves only along its indicated axis.

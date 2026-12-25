@@ -973,6 +973,17 @@ impl Session {
         std::mem::take(&mut self.prefs_resets)
     }
 
+    /// Give every open document the grid of the preferences, also one that opened with a grid of its own.
+    fn apply_grid_to_documents(&mut self) {
+        let grid = self.prefs.grid();
+        for st in &mut self.docs {
+            if st.doc.grid != grid {
+                std::sync::Arc::make_mut(&mut st.doc).grid = grid.clone();
+                st.revision += 1;
+            }
+        }
+    }
+
     /// Replace the preferences and push the ones with engine-side consumers into open documents
     /// and the renderer (grid, history depth, render threads).
     pub fn apply_prefs(&mut self, p: Prefs) {
@@ -1110,7 +1121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Preference",
             [],
             None,
-            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text; it also names each preference set that is stored but no longer read, because a gesture replaces it",
+            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; gridlineEvery or gridSubdivisions, also when given the value it has, gives every open document the grid of both, without an undo step; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text; it also names each preference set that is stored but no longer read, because a gesture replaces it",
             always,
             set
         ),
@@ -1352,6 +1363,10 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
     s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
+    // A grid set to the size the preferences already have still replaces the one a document was saved with.
+    if values.contains_key("gridlineEvery") || values.contains_key("gridSubdivisions") {
+        s.apply_grid_to_documents();
+    }
     // Units ▸ General is also the open document's units (as Document Setup sets them).
     if document_units && values.contains_key("unitsGeneral") && s.active().is_some() {
         s.set_document_units(s.default_units())?;

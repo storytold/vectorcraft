@@ -38,6 +38,8 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut changes: Vec<(&'static str, Value)> = Vec::new();
     let shown = &*app;
     let prefs = &shown.session.prefs;
+    // The grid on the canvas: a VectorCraft document keeps the one it was saved with until a size is set.
+    let grid = shown.session.active().map_or_else(|| prefs.grid(), |st| st.doc.grid.clone());
     let caption = |ui: &mut Ui, text: &'static str| {
         Text::new(text).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
     };
@@ -58,20 +60,24 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
             // The ranges of both numbers are the preferences' own (`prefscmds.rs`): a value outside them is an error.
             let every = Field::new(tl!("Gridline Every")).show(ui, |ui, _| {
                 let lengths = crate::canvas::rulers::general_lengths(shown);
-                let field = NumberField::length(tl!("Gridline Every"), Bind::given(Some(prefs.gridline_every)), lengths);
+                let field = NumberField::length(tl!("Gridline Every"), Bind::given(Some(grid.spacing)), lengths);
                 field.range(1.0..=16383.0).tooltip(says("gridlineEvery")).show(ui)
             });
-            if let Some(every) = every.inner.and_then(|out| out.edit.events.committed().copied().flatten()) {
-                changes.push(("prefs.set", json!({"key": "gridlineEvery", "value": every})));
-            }
+            let every = every.inner.and_then(|out| out.edit.events.committed().copied().flatten());
             let parts = Field::new(tl!("Subdivisions")).show(ui, |ui, _| {
-                let field = NumberField::new(tl!("Subdivisions"), Bind::given(Some(f64::from(prefs.grid_subdivisions))));
+                let field = NumberField::new(tl!("Subdivisions"), Bind::given(Some(f64::from(grid.subdivisions))));
                 field.range(1.0..=1000.0).step(1.0).whole_steps().commit_decimals(0).tooltip(says("gridSubdivisions")).show(ui)
             });
-            if let Some(parts) = parts.inner.and_then(|out| out.edit.events.committed().copied().flatten()) {
-                changes.push(("prefs.set", json!({"key": "gridSubdivisions", "value": parts})));
+            let parts = parts.inner.and_then(|out| out.edit.events.committed().copied().flatten());
+            if every.is_some() || parts.is_some() {
+                // Both numbers, so the one that was not changed stays as shown when the preferences hold another.
+                let values = json!({
+                    "gridlineEvery": every.unwrap_or(grid.spacing),
+                    "gridSubdivisions": parts.unwrap_or(f64::from(grid.subdivisions)),
+                });
+                changes.push(("prefs.set", json!({ "values": values })));
             }
-            caption(ui, tl!("The size applies to every open document and to new ones."));
+            caption(ui, tl!("A new size applies to every open document and to new ones."));
             let looks = [Entry::new(false, tl!("Lines")), Entry::new(true, tl!("Dots"))];
             let look = Field::new(tl!("Grid Style"))
                 .show(ui, |ui, _| Segmented::new(tl!("Grid Style"), Bind::given(options::DOTS.is_on(prefs)), &looks).show(ui));
@@ -130,6 +136,42 @@ mod tests {
         assert!(panel.shows("Gridline Every"), "the popover stays open while its settings change");
         panel.type_into("Subdivisions", "0");
         assert!(grid(&panel).1 >= 1, "a grid has at least one part");
+    }
+
+    /// A document that opened with a grid of its own shows that grid. Changing one number keeps the other as shown, and
+    /// a size the preferences already have replaces the document's.
+    #[test]
+    fn a_document_with_its_own_grid_shows_and_changes_it() {
+        let mut panel = opened();
+        let set = |panel: &Panel, every: f64, parts: u32| {
+            panel.app().run("prefs.set", json!({"values": {"gridlineEvery": every, "gridSubdivisions": parts}})).unwrap();
+        };
+        let grid = |panel: &Panel| {
+            let app = panel.app();
+            let grid = &app.session.active().unwrap().doc.grid;
+            (grid.spacing, grid.subdivisions)
+        };
+        let numbers = |panel: &Panel| (panel.value("Gridline Every"), panel.value("Subdivisions"));
+        let preferred = numbers(&panel);
+        set(&panel, 18.0, 3);
+        panel.frame();
+        let own = numbers(&panel);
+        assert!(own.0 != preferred.0 && own.1 != preferred.1, "{own:?} and {preferred:?}");
+        let native = vectorcraft_format::save(&panel.app().session.active().unwrap().doc, false);
+        set(&panel, 72.0, 8);
+        let file = json!({"name": "own.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&native)});
+        panel.app().run("document.open", file).unwrap();
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        if !panel.shows("Gridline Every") {
+            panel.click("Grid Options");
+        }
+        assert_eq!(grid(&panel), (18.0, 3));
+        assert_eq!(numbers(&panel), own, "the numbers are the document's");
+        panel.type_into("Gridline Every", "72 pt");
+        assert_eq!(grid(&panel), (72.0, 3), "the preferences' size replaces the document's, and its subdivisions stay");
+        let preferred = panel.app().session.prefs.grid();
+        assert_eq!((preferred.spacing, preferred.subdivisions), (72.0, 3), "new documents get the same grid");
     }
 
     /// Dots and Lines each set the look they name, and picking the look in use changes nothing.
