@@ -1287,6 +1287,28 @@ fn overprint_black_follows_a_symbol_instances_own_fill_on_separations() {
     assert!(!d.symbols.iter().any(|s| s.art.has_overprint()), "the document keeps its own settings");
 }
 
+/// The group a separation prints in place of an instance that repaints its art takes the instance's
+/// effects without its Pathfinder effect, which does nothing on an instance.
+#[test]
+fn a_repainted_instance_prints_without_its_pathfinder_effect() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let k = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let r = shapes::rectangle(Rect::new(10.0, 15.0, 30.0, 35.0));
+    let mut inst = Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Black".into(), xf: Default::default() });
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    inst.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill: Some(magenta), ..Default::default() }];
+    for id in ["pathfinder.add", "stylize.dropShadow"] {
+        inst.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true });
+    }
+    let mut d = over_cyan(vec![inst]);
+    let black = Arc::new(Node::path(vectorcraft_doc::NodeId(0), r, Appearance::basic(k, Paint::None, 0.0)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Black".into(), art: black });
+    let printed = printed_document(&d, &settings(json!({"output": {"mode": "separations", "overprintBlack": true}})));
+    let placed = printed.layers[0].children().unwrap().last().unwrap();
+    assert!(matches!(placed.kind, NodeKind::Group { .. }), "the instance is placed as the art it prints");
+    assert_eq!(placed.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+}
+
 #[test]
 fn overprint_black_follows_instance_paints_in_inline_graphics() {
     use vectorcraft_doc::symbol_overrides::SymbolOverride;
@@ -1328,6 +1350,74 @@ fn overprinting_type_in_an_opacity_mask_does_not_darken_on_separations() {
     let d = over_cyan(vec![square]);
     let bytes = job(&d, json!({"output": {"mode": "separations"}})).bytes;
     assert!(!String::from_utf8_lossy(&bytes).contains("/Darken"), "the mask's character is drawn as it is");
+}
+
+/// The missing-pattern warnings of a printed job: that it was left out of plates, and that it
+/// was drawn as gray.
+fn missing_pattern_warnings(r: &PrintReport) -> (bool, bool) {
+    let any = |s: &str| r.warnings.iter().any(|w| w.contains(s));
+    (any("missing pattern are left out of plates"), any("missing patterns are exported as mid-grey"))
+}
+
+/// A missing pattern is mid-gray on a composite page. On a plate, where gray is the plate's own
+/// ink, its fills, strokes and characters are left out.
+#[test]
+fn a_missing_pattern_puts_no_ink_on_separations() {
+    let missing = || Paint::Pattern { pattern: "gone".into(), xf: craft_geom::Affine::IDENTITY };
+    let square = |x: f64, fill: Paint, stroke: Paint| {
+        Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(x, 10.0, x + 50.0, 60.0)), Appearance::basic(fill, stroke, 4.0))
+    };
+    let style = vectorcraft_doc::CharStyle { fill: missing(), ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 90.0), "Hi", style);
+    let text = Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)));
+    let d = over_cyan(vec![square(10.0, missing(), Paint::None), square(110.0, Paint::None, missing()), text]);
+    // The mid-gray fills, strokes and characters that print.
+    let grays = |r: &PrintReport| {
+        let mut count = 0;
+        let mut look = |p: &Paint| count += usize::from(p.color().is_some_and(|c| (100..156).contains(&c.to_rgba8(1.0)[1])));
+        import(&r.bytes).unwrap().walk(|n| {
+            n.appearance.items.iter().for_each(|i| look(i.paint()));
+            if let NodeKind::Text(t) = &n.kind {
+                t.runs.iter().for_each(|run| look(&run.style.fill));
+            }
+        });
+        count
+    };
+    let composite = job(&d, json!({}));
+    assert!(grays(&composite) >= 3, "the fill, the stroke and the type: {}", grays(&composite));
+    assert_eq!(missing_pattern_warnings(&composite), (false, true), "{:?}", composite.warnings);
+    let plates = job(&d, json!({"output": {"mode": "separations"}}));
+    assert_eq!(grays(&plates), 0);
+    assert_eq!(missing_pattern_warnings(&plates), (true, false), "{:?}", plates.warnings);
+}
+
+/// A color glyph paints itself, so it prints on every plate when its characters' fill is a missing
+/// pattern.
+#[test]
+fn a_color_glyph_with_a_missing_pattern_fill_prints_on_separations() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
+
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(true).unwrap());
+    let fill = Paint::Pattern { pattern: "gone".into(), xf: craft_geom::Affine::IDENTITY };
+    let style = vectorcraft_doc::CharStyle { font_family: colour_bitmap_family(true).into(), size: 40.0, fill, ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), &COLOUR_CHAR.to_string(), style);
+    let d = over_cyan(vec![Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)))]);
+    let r = job(&d, json!({"output": {"mode": "separations"}}));
+    let mut images = 0;
+    import(&r.bytes).unwrap().walk(|n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    assert_eq!(images, r.pages, "the glyph's image on each plate");
+}
+
+/// Mask art has no inks, so a missing pattern in an opacity mask keeps its gray on every plate.
+#[test]
+fn a_missing_pattern_in_an_opacity_mask_stays_gray_on_separations() {
+    let square = |paint: Paint| {
+        Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let mask = square(Paint::Pattern { pattern: "gone".into(), xf: craft_geom::Affine::IDENTITY });
+    let masked = square(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    let r = job(&over_cyan(vec![masked]), json!({"output": {"mode": "separations"}}));
+    assert_eq!(missing_pattern_warnings(&r), (false, true), "{:?}", r.warnings);
 }
 
 #[test]

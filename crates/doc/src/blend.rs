@@ -1052,6 +1052,15 @@ fn lerp_stroke(
         o.profile = prepare_stroke_profile(x, y, closure).map(|p| p.at(t));
         o.profile_start = 0.0;
     }
+    // A brushed key without a width profile counts as an even one beside a key whose brush follows
+    // its profile, so the brush widens gradually over the steps. One with pen samples doesn't, as its
+    // brush can take its size from them.
+    let keys = [x, y];
+    let sampled = |s: &StrokeLayer| s.pressure.is_some() || s.tilt.is_some() || s.bearing.is_some() || s.rotation.is_some() || s.wheel.is_some();
+    let even = |s: &StrokeLayer| s.profile.is_none() && !sampled(s);
+    if keys.iter().all(|s| s.brush.is_some() && (s.brush_uses_width_profile || even(s))) {
+        o.brush_uses_width_profile = o.profile.is_some() && keys.iter().any(|s| s.brush_uses_width_profile);
+    }
     o.pressure = lerp_pressure(x.pressure.as_ref(), y.pressure.as_ref(), t, fractions);
     o.tilt = lerp_pressure(x.tilt.as_ref(), y.tilt.as_ref(), t, fractions);
     o.bearing = lerp_angle(x.bearing.as_ref(), y.bearing.as_ref(), t, fractions);
@@ -1474,8 +1483,10 @@ fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
     item.visible() && !source_paint(s).is_none() && item.opacity() > 0.0 && s.width > 0.0
 }
 
-/// Whether stroke `s` draws differently on a contour that starts elsewhere or runs the other way.
-fn depends_on_start(s: &StrokeLayer) -> bool {
+/// Whether stroke `s` draws differently on a contour that starts elsewhere or runs the other way:
+/// it is dashed, or has a width profile, a brush, a gradient laid on its path, an arrowhead, pen
+/// data or an effect.
+pub fn depends_on_start(s: &StrokeLayer) -> bool {
     s.dash.as_ref().is_some_and(Dash::is_dashed)
         || s.profile.is_some()
         || s.brush.is_some()
@@ -4271,8 +4282,9 @@ fn member_pairing(a: &Node, b: &Node) -> Option<(bool, MemberPairs)> {
     }
 }
 
-/// The member pairs of two keys as nodes, or `None` when they do not pair member by member.
-pub(crate) fn member_pairs_of<'a>(a: &'a Node, b: &'a Node) -> Option<Vec<(Option<&'a Node>, Option<&'a Node>)>> {
+/// The member pairs of two keys as nodes, or `None` when they do not pair member by member. Each
+/// step between the keys draws one member for each pair.
+pub fn member_pairs_of<'a>(a: &'a Node, b: &'a Node) -> Option<Vec<(Option<&'a Node>, Option<&'a Node>)>> {
     let (_, pairs) = member_pairing(a, b)?;
     Some(pairs.into_iter().map(|(i, j)| (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j)))).collect())
 }
@@ -10613,6 +10625,32 @@ mod tests {
         let key_turn = arc_fraction(&closed.path_data().unwrap().subpaths[0], segments);
         let step_turn = arc_fraction(&step.path_data().unwrap().subpaths[0], segments);
         assert!((rotation.unwrapped_at(step_turn) - degrees * key_turn).abs() < 1.2, "{rotation:?}");
+    }
+
+    /// Every step between a brushed stroke that follows its width profile and one without a profile
+    /// follows the profile it is given; beside a profile the brush leaves unused, or a stroke with pen
+    /// samples, each step does as the nearer key.
+    #[test]
+    fn a_brushs_width_profile_fades_over_the_steps() {
+        let mut wide = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        wide.brush = Some("3 pt. Round".into());
+        let even = wide.clone();
+        wide.set_width_profile(Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 3.0, 3.0), (1.0, 1.0, 1.0)] }));
+        let unused = StrokeLayer { brush_uses_width_profile: false, ..wide.clone() };
+        let pressed = StrokeLayer { pressure: Some(PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] }), ..even.clone() };
+        let step = |x: &StrokeLayer, y: &StrokeLayer, t: f64| {
+            let mut o = if t < 0.5 { x } else { y }.clone();
+            lerp_stroke(&mut o, x, y, t, (StrokeClosure::Open, StrokeClosure::Open), (None, None), None);
+            o
+        };
+        for (t, widest) in [(0.25, 2.5), (0.75, 1.5)] {
+            let o = step(&wide, &even, t);
+            assert!(o.brush_uses_width_profile, "the step at {t}");
+            assert!((o.profile.as_ref().unwrap().at(0.5).0 - widest).abs() < 1e-9, "{:?}", o.profile);
+            for (what, other) in [("an unused profile", &unused), ("pen samples", &pressed)] {
+                assert_eq!(step(&wide, other, t).brush_uses_width_profile, t < 0.5, "beside {what} at {t}");
+            }
+        }
     }
 
     /// A sample on a straight recording in the folded contour can be needed in the step.

@@ -314,6 +314,7 @@ impl Writer<'_> {
         if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
             self.warn(SYMBOL_CHANGES);
         }
+        self.rebound_instance(symbol);
         let m = self.instance_space * xf;
         let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
         for v in m.as_coeffs() {
@@ -365,9 +366,9 @@ impl Writer<'_> {
             self.warn(SYMBOL_OPTIONS);
         }
         // The art's effects are its own, not those of a drawn look that first places it, and its
-        // text wrap options are its own, not left out with the drawn art that first places it.
-        let in_look = std::mem::take(&mut self.in_look);
-        let drawn = std::mem::take(&mut self.drawn);
+        // text wrap options are its own, not left out with the drawn art that first places it. Nor is
+        // it art of the pattern's tile whose opacity mask first places it.
+        let placed_in = (std::mem::take(&mut self.in_look), std::mem::take(&mut self.drawn), std::mem::take(&mut self.pattern_mask_art));
         self.defining_symbols.push(name.to_string());
         // The objects of this definition and of those it defines first.
         let before = self.charges();
@@ -384,7 +385,7 @@ impl Writer<'_> {
             self.defining_symbols.pop();
             self.keep_since(before);
             self.warn(SYMBOL_COUNT);
-            (self.in_look, self.drawn) = (in_look, drawn);
+            (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
             return false;
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
@@ -394,7 +395,7 @@ impl Writer<'_> {
         if !self.take_objects(1) {
             self.defining_symbols.pop();
             self.keep_since(before);
-            (self.in_look, self.drawn) = (in_look, drawn);
+            (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
             return false;
         }
         // The art is written in the symbol's space, from the state `0 A` and `0 Xw` set, from the
@@ -439,6 +440,7 @@ impl Writer<'_> {
         // the reader takes for that group), are written in one.
         let wrap = !matches!(root.kind, NodeKind::Group { clip: false, .. }) || crate::import::symbol_art_member(root).is_some();
         let nest = std::mem::replace(&mut self.nest, 1);
+        let rebound = std::mem::take(&mut self.on_path.rebound);
         if wrap {
             self.line("u");
             self.node(root);
@@ -454,6 +456,7 @@ impl Writer<'_> {
             self.node(root);
         }
         self.nest = nest;
+        self.rebound_symbol(name, rebound);
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.
         vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| self.wrote_fixed |= redrawn(m));
@@ -481,7 +484,7 @@ impl Writer<'_> {
             (self.styled, self.mask_level),
         ) = saved;
         self.doc = page_doc;
-        (self.in_look, self.drawn) = (in_look, drawn);
+        (self.in_look, self.drawn, self.pattern_mask_art) = placed_in;
         let art = std::mem::replace(&mut self.body, art);
         self.defining_symbols.pop();
         if self.left_out_since(art_start) {

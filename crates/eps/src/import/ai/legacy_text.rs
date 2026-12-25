@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Burasagari, CharStyle, FillLayer, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun,
 };
@@ -52,6 +52,8 @@ const MAX_STORY_TABS: usize = 1 << 20;
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
 const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
+/// Characters are filled or stroked with a pattern that isn't read: that fill or stroke is black.
+const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
 /// Most values read before one operator in a re-encoding section.
 const MAX_ENCODING_VALUES: usize = 1024;
 /// Most text paths read in one text object (its linked areas); the frames of others are left out,
@@ -63,9 +65,13 @@ const MAX_TEXT_PATHS: usize = 4096;
 const MAX_THREAD_WORK: usize = MAX_CHARS;
 /// The warning when [`MAX_TEXT_PATHS`] or [`MAX_THREAD_WORK`] leaves frames of linked areas out.
 const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
-/// The warning when type set in a mask rendering mode can't be a clipping path: type in linked
-/// areas (several frames), in wraparound text or in a compound path doesn't clip.
-const MASK_NOT_CLIPPED: &str = "type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when type set in a mask rendering mode can't be a clipping path: type in wraparound
+/// text or in a compound path, and type in linked areas that can't clip with the letters in all of
+/// them, or not without losing something: the type or a frame is painted (a group used as a
+/// clipping path isn't), a limit left some areas out, the art is an opacity mask's, a symbol's or a
+/// pattern's (the story flows from area to area only in the document's layers), or the group of the
+/// frames would be deeper than a document can hold.
+pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
 /// The warning when `TV` changes after a text object's first character: the object keeps the
 /// direction of that character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
@@ -131,6 +137,8 @@ pub(super) struct LegacyText {
     past_limit: bool,
     /// The story: the characters after every text path, in file order.
     runs: Vec<TextRun>,
+    /// Characters of the story other than white space were painted with a pattern that isn't read.
+    unread_paint: bool,
     /// The paragraphs' attributes, as they were at the first character of each, by runs of
     /// paragraphs with the same attributes.
     paras: Vec<ParaRun>,
@@ -976,10 +984,21 @@ impl Reader<'_> {
             2 | 6 => (true, true),
             _ => (false, false),
         };
-        style.fill = if fill { gs.fill.clone() } else { Paint::None };
-        style.stroke = if stroke { gs.stroke.clone() } else { Paint::None };
+        // A pattern that isn't read leaves its fill or stroke black: the state still has the paint
+        // set before it. A gray black (`0 g`) is black ink alone in a CMYK file; which model the
+        // file has isn't settled until its end.
+        let (unread_fill, unread_stroke) = (fill && self.pending_unread_fill, stroke && self.pending_unread_stroke);
+        t.unread_paint |= (unread_fill || unread_stroke) && decoded.chars().any(|c| !c.is_whitespace());
+        let paint = |painted: bool, unread: bool, set: &Paint| match (painted, unread) {
+            (false, _) => Paint::None,
+            (true, true) => Paint::solid(Color::gray(1.0)),
+            (true, false) => set.clone(),
+        };
+        style.fill = paint(fill, unread_fill, &gs.fill);
+        style.stroke = paint(stroke, unread_stroke, &gs.stroke);
         style.stroke_width = if stroke { gs.line_width() } else { 0.0 };
         (style.stroke_cap, style.stroke_join, style.stroke_miter_limit, style.stroke_dash) = (gs.cap, gs.join, gs.miter, gs.dash.clone());
+        style.keep_stroke_in_range();
         (style.overprint_fill, style.overprint_stroke) = (gs.overprint_fill, gs.overprint_stroke);
         let mut text = String::new();
         if let Some(brk) = brk {
@@ -1019,13 +1038,31 @@ impl Reader<'_> {
         push_run(&mut t.runs, text, style);
     }
 
+    /// A text object just added has a fill or stroke whose pattern isn't read, on its frame or path
+    /// or on its characters: `warning` says how it opens where it shows. The type is kept rather than
+    /// replaced by page art, which would match only its frame or path and drop the characters.
+    /// `on_hidden_line`: it is on `%_` lines; `hidden_object`: its own state hides it, whatever an
+    /// `Xw` inside the text object set for the art after it.
+    fn unread_type_paint(&mut self, on_hidden_line: bool, hidden_object: bool, warning: &str) {
+        // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
+        if self.pattern.is_some() {
+            self.unsupported.insert("pattern fills".into());
+        } else if (on_hidden_line && !self.in_mask()) || hidden_object || !self.shown() {
+            self.hidden_unread.insert("pattern fills".into());
+        } else if !self.defer_to_mask("pattern fills") {
+            // A symbol's art without a pattern it has in the file is not a complete definition.
+            self.left_out_of_symbol();
+            self.warn(warning);
+        }
+    }
+
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each
     /// area, threaded in file order: the first frame holds the story, and the flow from area to
     /// area (final-form, §15.1) is laid out again. The frames are added last to first, so the
     /// object's dictionary that follows names the first one ([`Reader::each_linked_frame`]).
     /// Point type is read at its first text path; area type and type on a path at the first one
-    /// that has a frame or path (else at the first one, as point type). Unresolved frame paint
-    /// follows ordinary paths' handling for patterns, hidden art, masks, and unread objects.
+    /// that has a frame or path (else at the first one, as point type). Patterns that aren't read,
+    /// on a frame or path or on characters, are reported by [`Self::unread_type_paint`].
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
         if t.runs.is_empty() {
@@ -1035,8 +1072,6 @@ impl Reader<'_> {
         let chars: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
         let most = (MAX_THREAD_WORK / chars.max(1)).max(1);
         let all_areas = t.paths.iter().filter(|p| p.path.is_some()).count();
-        // Area type with linked areas, also when the limits leave one frame of it.
-        let linked = t.kind == 1 && (all_areas > 1 || t.past_limit);
         let areas: Vec<&TextPath> = t.paths.iter().filter(|p| p.path.is_some()).take(most).collect();
         let picked: Vec<(i64, Option<&TextPath>)> = match t.kind {
             1 if areas.len() > 1 => areas.into_iter().map(|p| (1, Some(p))).collect(),
@@ -1051,7 +1086,8 @@ impl Reader<'_> {
                 (m, kind, p.and_then(|p| p.paint.clone()), p.is_some_and(|p| p.unread_paint))
             })
             .collect();
-        if t.kind == 1 && (t.past_limit || all_areas > placed.len()) {
+        let areas_left_out = t.kind == 1 && (t.past_limit || all_areas > placed.len());
+        if areas_left_out {
             self.warn(LINKED_AREAS_LEFT_OUT);
         }
         if t.direction_changed {
@@ -1094,50 +1130,47 @@ impl Reader<'_> {
                 }
                 None => obj.set_all_paras(within_tabs(&last_para, &mut copied, &mut t.tabs_left_out)),
             }
+            // The story of linked areas is all in the first frame, which places its patterns.
+            super::ops::place_character_patterns(&mut obj.runs, obj.xf.inverse());
             nodes.push((self.new_node(NodeKind::Text(Box::new(obj)), &t.gs), unread));
         }
         if t.tabs_left_out {
             self.warn(TABS_LEFT_OUT);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
-        // Type used as a mask clips the objects of its clipping group, as a `W` path does. A
-        // clipping path is one object, and wraparound text and compound paths don't clip their
-        // objects with type, so the frames of linked areas and type in those don't clip, with a
-        // warning. The frames up to the clipping group or opacity mask's art are checked, a group in
-        // either included.
+        // Type used as a mask clips the objects of its clipping group, as a `W` path does. The frames
+        // of linked areas are one mask: they become one clipping path when the container around them
+        // closes ([`Reader::group_linked_type`]), whose paint would not be drawn, so painted ones
+        // don't clip. The art of opacity masks, symbols and patterns is outside the layers, where the
+        // story isn't laid out through its frames: they don't clip there. Wraparound text and compound
+        // paths don't clip their objects with type, so type in those doesn't clip either. The frames up
+        // to the clipping group or opacity mask's art are checked, a group in either included.
         let in_wrap_or_compound = self
             .frames
             .iter()
             .rev()
             .take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)))
             .any(|f| matches!(f.kind, Kind::Wrap | Kind::Compound));
-        let can_clip = !linked && nodes.len() == 1 && !in_wrap_or_compound;
-        if t.clips && !can_clip {
+        let one_clip = frames.len() == 1
+            || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || nodes.iter().any(|(n, unread)| *unread || is_painted(n)));
+        let clips = t.clips && one_clip && !areas_left_out && !in_wrap_or_compound;
+        if t.clips && !clips {
             self.warn(MASK_NOT_CLIPPED);
         }
+        if clips && let [first, _, ..] = frames.as_slice() {
+            self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
+        }
         for (node, unread) in nodes.into_iter().rev() {
-            if t.clips
-                && can_clip
-                && let Some(f) = self.frames.last_mut()
-            {
+            if clips && let Some(f) = self.frames.last_mut() {
                 f.clips.push(f.children.len());
             }
             self.add(node, t.hidden || hidden)?;
-            // A type path fill or stroke whose pattern isn't read is left out with a warning; the
-            // type is kept rather than replaced by page art, which would match only its frame or
-            // path and drop the characters.
-            // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
-            if unread && self.pattern.is_some() {
-                self.unsupported.insert("pattern fills".into());
-            } else if unread && (((t.hidden || hidden) && !self.in_mask()) || t.gs.hidden || !self.shown()) {
-                self.hidden_unread.insert("pattern fills".into());
-            } else if unread && self.in_mask() {
-                self.unreadable("pattern fills", false);
-            } else if unread {
-                // A symbol's art missing a fill or stroke is not a complete definition.
-                self.left_out_of_symbol();
-                self.warn(TYPE_PATH_PATTERN_LEFT_OUT);
+            if unread {
+                self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATH_PATTERN_LEFT_OUT);
             }
+        }
+        if t.unread_paint {
+            self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATTERN_BLACK);
         }
         if frames.len() > 1 {
             self.doc.text_threads.push(frames);
@@ -1160,6 +1193,12 @@ impl Reader<'_> {
             f(n);
         }
     }
+}
+
+/// Does type `n` paint its characters, or its frame?
+fn is_painted(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    t.type_path_paint.is_some() || t.runs.iter().any(|r| !(r.style.fill.is_none() && r.style.stroke.is_none()))
 }
 
 /// A text object of type `kind` on text path `p` (none: at the origin): the matrix from text space

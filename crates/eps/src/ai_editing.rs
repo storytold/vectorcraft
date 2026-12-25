@@ -27,9 +27,9 @@
 //!   (§3.4: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury`, the tile's art on `%_` lines, `E`,
 //!   `%AI3_EndPattern`); the swatches (`%AI5_BeginPalette`, `0 0 Pb`, the Registration swatch, each
 //!   swatch's color operator, gradient instance or pattern operator and `(name) Pc`, a color group as
-//!   `0 (name) count Pg` before its swatches, `PB`), then the artboards as the `ArtboardArray` of the
-//!   `/Document` dictionary's `/Recorded` part and the canvas size as its `AIDocumentCanvasSize`, on
-//!   `%_` lines.
+//!   `0 (name) count Pg` before its swatches, `PB`), then in the `/Document` dictionary's `/Recorded`
+//!   part, on `%_` lines, Document Raster Effects Settings (`AI Auto Rasterize`), the artboards as the
+//!   `ArtboardArray` and the canvas size as `AIDocumentCanvasSize`.
 //! - Variables (`writer::variables`): after the canvas size, the variable library as XML nodes
 //!   (`/XMLNode`: `xmlnode-nodename`, `xmlnode-nodevalue`, `xmlnode-nodetype`, `xmlnode-children`,
 //!   `xmlnode-attributes`) of an XML document `#document`: a `metadata` element holding
@@ -123,10 +123,11 @@
 //!   for area type and type on a path with its frame's path (`/Art :` … `; /ConfiningPath ,`), and
 //!   the text document after the document data (`%AI11_BeginTextDocument`, see
 //!   `writer::texts`), in the form the reader's `ate.rs` reads: the characters, the fonts, sizes,
-//!   leading, tracking, baseline shift, scales, solid and pattern fills and strokes and capitals of
-//!   each run (a pattern as black that names an art style of one paint, `/SimpleStyle :`, which
-//!   holds the pattern and its place in the document),
-//!   the alignment, indents, spacing, hyphenation and direction of each paragraph, and the frame:
+//!   leading, tracking, kerning, language, baseline shift, scales, solid and pattern fills and
+//!   strokes and capitals of each run (a pattern as black that names an art style of one paint,
+//!   `/SimpleStyle :`, which holds the pattern and its place in the document),
+//!   the alignment, indents, spacing, hyphenation, justification options, tab
+//!   stops and direction of each paragraph, and the frame:
 //!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
 //! - Symbols, as the reader reads them ([`crate::import`]'s `.ai` reader, `read.rs`): every symbol
@@ -161,7 +162,8 @@
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
 //!   lines. The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
-//!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
+//!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
+//!   effect's or a brush's filter names the plug-in that draws it, `/PluginFileName` and `/Title`), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
 //!   A fill filter fills by its object's rule (`UseEvenOdd`), which the object's own `XR` holds
 //!   too; the panel's styles fill by the non-zero rule, so an object filled by the even-odd rule
@@ -183,6 +185,11 @@
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;
 //!   any other graph, and a graph with art left out, as its art, with a warning.
+//! - Objects on Path groups, as the reader reads them (`read/on_path.rs`): the group as any other,
+//!   its members' `/ArtDictionary`s with their `Persistent ID` and their part in it (`KeyPath`, or
+//!   `ConstraintArtOrderId` and `BBAccumRotation`), and a record naming them, with Pivot and Rotate,
+//!   in the `/Document` dictionary's `Constraint Data` (`writer::on_path`). One the reader would
+//!   leave plain has no record, with a warning.
 //! - Gradient meshes, as the reader reads them (`mesh.rs`): `/Mesh X!`, `2 /Version`, the grid's type
 //!   and size, `/Data` (the reader passes over the version and `/Data`), and each patch's place, color
 //!   space and four corners (color, opacity, point and handles) as `X#` entries on `%_` lines,
@@ -190,8 +197,9 @@
 //!   (`writer::meshes`). A point in a Lab color is written in RGB. A mesh is written as a mesh only
 //!   when the reader reads it back so (a reflected mesh's columns are written in reverse order), when
 //!   it has no point in a Lab spot color or in a Lab swatch's color that RGB can't show and isn't
-//!   folded and mostly turned over, and outside pattern tiles, art cut to a clipping object and a
-//!   large canvas.
+//!   folded and mostly turned over, and outside pattern tiles. In art cut to a clipping object it is
+//!   written whole in a clipping group of the region it is cut to; on a large canvas, at the canvas's
+//!   scale.
 //! - Blends, as the reader reads them (`blend.rs`): the blend's key objects and spine as a group on
 //!   `%_` lines, each key's `/ArtDictionary` naming it a key and its id and the spine's naming it the
 //!   spine (written when the blend has a spine of its own); its steps drawn, a group;
@@ -213,13 +221,15 @@
 //! as their average color
 //! (gradients that dither are written without dither's noise, Perceptual gradients and gradients
 //! mixed around the hue wheel as the stops on their curve in process colors, at most 256, and
-//! gradient stops linked to global process colors as their colors), pattern fills whose tiles aren't a grid, whose art reaches past
-//! the tile or is painted with patterns, and pattern fills in large-canvas symbols, as their tiles cut
-//! to the shape, clipping groups and clipping layers whose clipping object isn't a path,
+//! gradient stops linked to global process colors as their colors), patterns whose tiles aren't a grid or
+//! whose art reaches past the tile as one period of their tiling, cut at its edge (a definition's
+//! tiles make a grid and its box cuts off its art), without the opaque copies another copy hides,
+//! pattern fills in another pattern's tile, in large-canvas symbols or of a period of more than
+//! 20,000 objects as their tiles cut to the shape, clipping groups and clipping layers whose clipping object isn't a path,
 //! and the clipping groups inside them, as their art cut to that object (its fill cut too, its
-//! stroke not; an image in a clipping group of the region it is cut to), images that can't be
+//! stroke not; an image or a gradient mesh in a clipping group of the region it is cut to), images that can't be
 //! decoded or have more than 33,554,432 pixels as their outlines filled mid gray, images of 16 bits
-//! a channel at 8 bits, linked images in opacity masks, pattern tiles and symbols as embedded images,
+//! a channel at 8 bits, copies of images past 512 MB of image data in all left out, linked images in opacity masks, pattern tiles and symbols as embedded images,
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
 //! own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a
 //! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding
@@ -231,8 +241,8 @@
 //! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice
 //! guides, export types left out, gradient meshes the reader wouldn't read back as
 //! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
-//! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
-//! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
+//! in a Lab swatch's color that RGB can't show, and meshes in pattern tiles as their drawn look,
+//! blends the reader wouldn't read back live as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
 //! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
@@ -314,6 +324,14 @@ const CANVAS_14: &str = "version 14 files hold at most 100 artboards, together w
 const MAX_ARTBOARDS_14: usize = 100;
 /// The warning for artboard names in version 14 data.
 const ARTBOARD_NAMES_14: &str = "artboard names are left out of the editing data for other apps: version 14 files don't hold them";
+/// The warning for the Bitmap color model of Document Raster Effects Settings ([`raster_colors`]).
+const RASTER_BITMAP: &str = "the Bitmap color model of Document Raster Effects Settings is left out of the editing data for other apps: the document's color model is written";
+/// The warning for Document Raster Effects Settings' white background with Grayscale
+/// ([`raster_colors`]).
+const RASTER_GRAY_WHITE: &str = "the white background of Document Raster Effects Settings is left out of the editing data for other apps: with Grayscale, a transparent one is written";
+/// The warning for a resolution of Document Raster Effects Settings that isn't whole.
+const RASTER_WHOLE_PPI: &str =
+    "the resolution of Document Raster Effects Settings is rounded to a whole number of pixels an inch in the editing data for other apps";
 /// `%%Canvassize`: the side of the canvas in points, as the files users sent have it.
 const CANVAS_SIZE: u32 = 16383;
 /// The scale of a large canvas: its sides are ten times the canvas's, as the format's large canvas
@@ -460,10 +478,11 @@ fn export_held_inner(
     let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     let links = writer::style_links(doc);
-    // Before baking, which leaves the wrap objects that may be written as they are unchanged.
-    let wraps_held = if keep_wraps { writer::wraps_held(doc, &styled) } else { HashSet::new() };
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
+    let unbaked_on_path = writer::unbaked_on_path(doc);
+    // The meshes the document holds, before baking copies them.
+    let own_meshes = writer::own_meshes(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let baked = baked(doc);
     let doc = baked.as_ref().unwrap_or(doc);
@@ -502,20 +521,35 @@ fn export_held_inner(
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
-    w.meshes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
+    w.unbaked_on_path = unbaked_on_path;
+    w.own_meshes = own_meshes;
     w.symbol_doc = symbol_doc;
-    w.texts.canvas_scale = scale;
+    w.texts.set_para_styles(doc, scale);
+    if w.texts.loses_para_styles() {
+        w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
+    }
     w.max_objects = max_objects;
-    w.wraps_held = wraps_held;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
-        w.styled = styled;
+        w.styled = styled.clone();
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
         w.panel_styles();
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
+    }
+    if keep_wraps {
+        // The document before baking, which leaves the wrap objects that may be written as they are
+        // unchanged. A wrap object's art style is made here as it is made when the object is written:
+        // solid fills and strokes have the same style both times.
+        let held = writer::wraps_held(source, &styled, &mut |n| scale == 1.0 && w.object_style(n, n).is_some());
+        w.wraps_held = held;
+    }
+    w.link_type_paints(&[&writer::in_styles(&doc.char_styles)]);
+    w.texts.set_char_styles(doc);
+    if w.texts.loses_char_styles() {
+        w.warnings.push(writer::CHARACTER_STYLES.to_string());
     }
     w.mask_canvas_scale = scale;
     for layer in &doc.layers {
@@ -536,7 +570,8 @@ fn export_held_inner(
     if scale == 1.0 {
         w.lost_links(links);
     }
-    let library = w.variable_library() + &w.asset_collection();
+    let library = w.variable_library() + &w.asset_collection() + &w.constraint_data();
+    w.lost_type_options();
     let first = to_art.transform_rect_bbox(board);
     let symbols = doc.symbol_boxes();
     let art = match eps_page {
@@ -575,6 +610,12 @@ fn export_held_inner(
         w.warnings.push(format!(
             "RGB images whose pixels aren't in the assigned color profile “{name}” keep their own numbers in the editing data for other apps, which may show their colors differently"
         ));
+    }
+    if let (_, Some(warning)) = raster_colors(doc) {
+        w.warnings.push(warning.into());
+    }
+    if doc.raster_ppi().fract() != 0.0 {
+        w.warnings.push(RASTER_WHOLE_PPI.into());
     }
     document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref());
     if !w.texts.is_empty() {
@@ -1172,14 +1213,50 @@ fn ruler_units(u: Unit) -> u8 {
     }
 }
 
-/// The `/Document` dictionary: the artboards ([`artboards`], or in version 14 data [`crop_areas`]),
-/// then the index of the active artboard (`CropAreaActive`: the one [`Document::opened_artboard`]
-/// names, else the first), the canvas's size and the `library` of variables. They are written in
-/// the `/Recorded` part of the dictionary, followed by the `/NotRecorded` part, which holds the
-/// document's ICC `profile`, if any ([`assigned_profile`]).
+/// The `colr` number of the color model and background of `doc`'s raster effects: the document's
+/// model on white (0 RGB, 1 CMYK) or transparent (4 RGB, 5 CMYK), 6 grayscale, transparent. The
+/// numbers of the others aren't known: Bitmap is written as the document's model on its background
+/// and Grayscale on white as transparent, each with the warning that says so.
+fn raster_colors(doc: &Document) -> (u8, Option<&'static str>) {
+    use vectorcraft_doc::{Background, ColorMode, RasterColorModel};
+    let model = u8::from(doc.color_mode == ColorMode::Cmyk);
+    let white = doc.raster_effects.background == Background::White;
+    let number = if white { model } else { 4 + model };
+    match doc.raster_effects.color_model {
+        RasterColorModel::Document => (number, None),
+        RasterColorModel::Bitmap => (number, Some(RASTER_BITMAP)),
+        RasterColorModel::Grayscale => (6, white.then_some(RASTER_GRAY_WHITE)),
+    }
+}
+
+/// Document Raster Effects Settings, which shadows, glows and feathers are drawn with, as the
+/// `/Document` dictionary's `AI Auto Rasterize`: the resolution in whole pixels an inch (`dpi.`),
+/// Preserve Spot Colors (`spot`), the color model and background (`colr`, [`raster_colors`]),
+/// anti-aliasing (`alis`), the clipping mask (`mask`) and the room added around the object in points
+/// (`padd`).
+fn raster_settings(s: &mut String, doc: &Document) {
+    let r = &doc.raster_effects;
+    s.push_str("%_/Dictionary :\n");
+    let _ = writeln!(s, "%_{} /Bool (spot) ,", u8::from(r.preserve_spot_colors));
+    let _ = writeln!(s, "%_{} /Int (dpi.) ,", doc.raster_ppi().round());
+    let _ = writeln!(s, "%_{} /Int (colr) ,", raster_colors(doc).0);
+    let _ = writeln!(s, "%_{} /Bool (alis) ,", u8::from(r.anti_alias));
+    let _ = writeln!(s, "%_{} /Bool (mask) ,", u8::from(r.clipping_mask));
+    let around = if r.add_around.is_finite() { r.add_around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND) } else { 0.0 };
+    let _ = writeln!(s, "%_{} /Real (padd) ,\n%_; (AI Auto Rasterize) ,", ps::num(around));
+}
+
+/// The `/Document` dictionary: Document Raster Effects Settings ([`raster_settings`]), the artboards
+/// ([`artboards`], or in version 14 data [`crop_areas`]), then the index of the active artboard
+/// (`CropAreaActive`: the one [`Document::opened_artboard`] names, else the first), the canvas's size
+/// and the `library` of variables, with the entries of the Asset Export collection and the Objects on
+/// Path groups after it. They are written in the `/Recorded` part of the dictionary, followed by the
+/// `/NotRecorded` part, which holds the document's ICC `profile`, if any ([`assigned_profile`]).
 fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
     let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
-    s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Array :\n");
+    s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n");
+    raster_settings(s, doc);
+    s.push_str("%_/Array :\n");
     match version {
         AiVersion::Current => artboards(s, doc, to_art, origin, active),
         AiVersion::V14 => crop_areas(s, doc, to_art),
