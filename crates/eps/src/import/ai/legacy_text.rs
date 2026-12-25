@@ -80,6 +80,9 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 /// (the story flows from area to area only in the document's layers), or the group of the frames
 /// would be deeper than a document can hold.
 pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when paths in a compound path with type that doesn't clip lose the opacity mask of a group they were in: they
+/// become one compound path, which has no mask for some of its paths.
+pub(super) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in a compound path with type were left out";
 /// Longest horizontal block, in half-width characters, that a text object with vertical characters
 /// opens as Tate-chu-yoko ([`settle_direction`]): the layout squeezes a block into one em of the
 /// column, which suits numbers, dates and short words. VectorCraft's own limit.
@@ -1724,9 +1727,10 @@ impl Reader<'_> {
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
         }
-        // Type alone in a clipping group in a compound path is one of its parts too ([`Reader::is_type_part`]).
+        // Type alone in a clipping group in a compound path is one of its parts too ([`Reader::is_type_part`]), and type that
+        // doesn't clip goes beside the paths ([`Reader::beside_type`]).
         let mut outer = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask | Kind::Layer(_)));
-        if clips && outer.any(|f| matches!(f.kind, Kind::Compound)) {
+        if outer.any(|f| matches!(f.kind, Kind::Compound)) {
             self.type_looks.extend(nodes.iter().map(|(n, _)| (n.id, look_of(n))));
         }
         for (node, unread) in nodes.into_iter().rev() {

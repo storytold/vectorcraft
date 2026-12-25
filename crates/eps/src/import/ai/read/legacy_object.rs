@@ -189,12 +189,12 @@ impl Reader<'_> {
         }
         // What follows is looked for by these ids ([`Self::transparency`], [`Self::art_dictionary`]).
         self.legacy_clip = match art.as_slice() {
-            // One with a transparency of its own keeps it, unless it is type that was alone in a compound path: another
-            // compound path takes the one written after it too. A path's knockout group setting draws nothing.
+            // One with a transparency of its own keeps it, unless it is type that is a whole compound path: another compound
+            // path takes the one written after it too. A path's knockout group setting draws nothing.
             [n] if !clips.is_empty() && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_)) => {
                 let look = (n.opacity, n.blend);
                 let inherited = current && look == (self.gs.opacity, self.gs.blend);
-                let takes_it = inherited || look == (1.0, BlendMode::Normal) || self.type_looks.contains_key(&n.id);
+                let takes_it = inherited || look == (1.0, BlendMode::Normal) || self.type_compounds.contains(&n.id);
                 takes_it.then_some(n.id)
             }
             _ => None,
