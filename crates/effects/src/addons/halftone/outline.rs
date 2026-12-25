@@ -9,7 +9,7 @@ use craft_geom::{BezPath, FillRule, ParamCurve, PathData, PathSeg, Point, Rect, 
 use vectorcraft_doc::live::with_placement_work;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer};
 
-use super::strokes::{DEEPEST, MOST_EVALUATED, drawn_art, is_plain_container, not_drawn, pieces};
+use super::strokes::{DEEPEST, MOST_EVALUATED, Piece, drawn_art, is_plain_container, not_drawn, pieces};
 
 /// The most strokes the outline takes in.
 const MOST_STROKES: usize = 4096;
@@ -161,20 +161,11 @@ impl Strokes<'_> {
 
     /// The strokes of `n`, a path or compound path.
     fn leaf(&mut self, n: &Node, deeper: usize) {
-        let pieces = pieces(n);
-        // For each fill, which of its subpaths enclose an area.
-        let fills: Vec<Vec<bool>> =
-            pieces.iter().filter(|p| p.item.is_fill()).map(|p| p.path.subpaths.iter().map(|sp| !is_flat(sp)).collect()).collect();
-        for piece in pieces {
+        for (piece, bare) in bare_strokes(n) {
             let AppearanceItem::Stroke(stroke) = &piece.item else { continue };
-            // The effects of the rows can bend one and the same subpath in one row and not in another.
-            let count = piece.path.subpaths.len();
-            let filled = |(i, sp): (usize, &SubPath)| {
-                fills.iter().any(|fill| if fill.len() == count { fill[i] } else { fill.contains(&true) && !is_flat(sp) })
-            };
-            let bare: Vec<bool> = piece.path.subpaths.iter().enumerate().map(|sp| !filled(sp)).collect();
-            if !bare.contains(&true) {
-                continue;
+            // The strokes of one path count like those of several.
+            if self.left_out >= MOST_OVERSIZED {
+                return;
             }
             let Some(left) = self.strokes_left.checked_sub(1) else {
                 self.left_out = MOST_OVERSIZED;
@@ -202,8 +193,7 @@ impl Strokes<'_> {
         // Making one more than is left tells a brush with too much art from one that fills the room.
         let mut left = self.elements_left.saturating_add(1);
         let Some(art) = (self.brush_pieces)(&path, stroke, &mut left) else {
-            let mut bare = bare.iter();
-            path.subpaths.retain(|_| bare.next() == Some(&true));
+            keep_bare(&mut path, bare);
             // The outline only clips the dots: an inner lobe it keeps is not a warning about the art.
             match crate::stroke::without_lobe_fallback(|| crate::stroke::try_outline_region(&path, rule, stroke)) {
                 Ok(region) if region.is_empty() => {}
@@ -233,6 +223,29 @@ impl Strokes<'_> {
             self.add(n, deeper);
         }
     }
+}
+
+/// The strokes of `n`, a path or compound path, that the outline takes in, bottom to top. Each comes
+/// with which subpaths of its path are bare: those in which no fill paints an area.
+pub(super) fn bare_strokes(n: &Node) -> Vec<(Piece, Vec<bool>)> {
+    let pieces = pieces(n);
+    // For each fill, which of its subpaths enclose an area.
+    let fills: Vec<Vec<bool>> = pieces.iter().filter(|p| p.item.is_fill()).map(|p| p.path.subpaths.iter().map(|sp| !is_flat(sp)).collect()).collect();
+    let bare = |piece: &Piece| -> Vec<bool> {
+        // The effects of the rows can bend one and the same subpath in one row and not in another.
+        let count = piece.path.subpaths.len();
+        let filled =
+            |(i, sp): (usize, &SubPath)| fills.iter().any(|fill| if fill.len() == count { fill[i] } else { fill.contains(&true) && !is_flat(sp) });
+        piece.path.subpaths.iter().enumerate().map(|sp| !filled(sp)).collect()
+    };
+    let strokes = pieces.into_iter().filter(|p| !p.item.is_fill());
+    strokes.map(|p| (bare(&p), p)).filter(|(bare, _)| bare.contains(&true)).map(|(bare, p)| (p, bare)).collect()
+}
+
+/// Takes the subpaths of `path` that are not `bare` ([`bare_strokes`]) out of it.
+pub(super) fn keep_bare(path: &mut PathData, bare: &[bool]) {
+    let mut bare = bare.iter();
+    path.subpaths.retain(|_| bare.next() == Some(&true));
 }
 
 /// Does any subpath of `path` enclose an area, once closed?
@@ -360,7 +373,7 @@ mod tests {
     use craft_geom::{Affine, Line, shapes};
     use serde_json::json;
     use vectorcraft_doc::color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, FillLayer};
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Dash, FillLayer};
 
     use super::*;
 
@@ -559,6 +572,17 @@ mod tests {
             let o = within(&nodes, (MOST_STROKES, one)).unwrap();
             assert!(holds(&o, 20.0, 20.0) && !holds(&o, 50.0, 100.0), "{count}: {:?}", o.0);
             assert_eq!(holds(&o, 50.0, 60.0), kept, "{count}: {:?}", o.0);
+        }
+
+        // So are the strokes of one path.
+        let mut dashed = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+        dashed.dash = Some(Dash { pattern: vec![5.0, 5.0], ..Default::default() });
+        for (count, kept) in [(1, true), (MOST_OVERSIZED - 1, true), (MOST_OVERSIZED, false)] {
+            let mut items = vec![AppearanceItem::Stroke(dashed.clone()); count];
+            items.push(stroke(4.0));
+            let o = within(&[mixed[0].clone(), line(4, 60.0, items)], (MOST_STROKES, one)).unwrap();
+            assert!(holds(&o, 20.0, 20.0), "{count} on one path: {:?}", o.0);
+            assert_eq!(holds(&o, 50.0, 60.0), kept, "{count} on one path: {:?}", o.0);
         }
     }
 
