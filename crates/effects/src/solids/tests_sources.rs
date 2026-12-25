@@ -533,6 +533,94 @@ fn a_placed_document_is_refused_by_name() {
     }
 }
 
+/// An envelope around a Repeat of more copies, a blend of more steps, or a gradient mesh of more
+/// patches, than a 3D effect takes is refused before any is made, however deep in the envelope it
+/// is. A hidden one doesn't count, nor do the copies of a hidden source.
+#[test]
+fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
+    let d = document();
+    let grid = |id: u64, source: Node, rows: u32, cols: u32| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 1.0, 1.0);
+        let RepeatKind::Grid { rows: r, cols: c, .. } = &mut spec.kind else { panic!("a grid") };
+        (*r, *c) = (rows, cols);
+        Node::new(NodeId(id), NodeKind::Repeat(spec))
+    };
+    let envelope = |id: u64, content: Vec<Node>| {
+        let kind = NodeKind::Envelope {
+            content: content.into_iter().map(Arc::new).collect(),
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        Node::new(NodeId(id), kind)
+    };
+    let square = || rect(21, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let many = || grid(22, square(), 70, 70);
+    let keys = (0..6).map(|i| Arc::new(rect(31 + i, 100.0 * i as f64, 0.0, 100.0 * i as f64 + 40.0, 40.0, 0.0))).collect();
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
+    let steps = Node::new(NodeId(30), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+    let cases = [
+        ("a Repeat", many()),
+        ("a Repeat in a group", Node::group(NodeId(23), vec![Arc::new(many())])),
+        ("a Repeat in an envelope", envelope(24, vec![many()])),
+        ("a Repeat in a Repeat", grid(25, grid(22, square(), 40, 40), 1, 3)),
+        ("a Repeat in an Intertwine", Node::new(NodeId(26), NodeKind::Intertwine { children: vec![Arc::new(many())] })),
+        ("a blend", steps),
+        ("a gradient mesh", mesh(27, 65, 64, |_| 0.5)),
+        ("a Repeat of a gradient mesh", grid(25, mesh(27, 40, 40, |_| 0.5), 1, 3)),
+    ];
+    for (what, content) in cases {
+        let n = with(envelope(20, vec![content]), EXTRUDE, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{what}: {err}");
+        assert_eq!(source::WORK.with(std::cell::Cell::get), 1, "{what}: only the envelope itself is visited");
+    }
+    let mut hidden = many();
+    hidden.visible = false;
+    let mut source = square();
+    source.visible = false;
+    for (what, content) in [("a hidden Repeat", hidden), ("a Repeat of a hidden object", grid(22, source, 70, 70))] {
+        let n = with(envelope(20, vec![square(), content]), EXTRUDE, json!({}));
+        assert_eq!(validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})), Ok(()), "{what}");
+    }
+}
+
+/// Counted before an envelope is evaluated, a Repeat's copies hold the steps of a blend in it that
+/// has a number of steps of its own. The steps of another blend depend on how a copy is turned and
+/// scaled, so only its keys count. A Repeater's copy counts once, and not at all when one of its
+/// sources is hidden.
+#[test]
+fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves() {
+    let d = document();
+    let counted = |n: Node| source::fewest_objects(Some(&d), &[Arc::new(n)], 0, false).0;
+    let fewest = |spec: &RepeatSpec| counted(repeat(spec.clone()));
+    let smooth = || {
+        let mut n = blend(30, 3);
+        let NodeKind::Blend { spec, .. } = &mut n.kind else { panic!("a blend") };
+        spec.spacing = BlendSpacing::SmoothColor;
+        n
+    };
+    assert!(counted(smooth()) > 2, "steps of its own outside a Repeat");
+    assert_eq!(fewest(&RepeatSpec::radial(vec![Arc::new(smooth())], 8, None)), 8 * 2);
+    assert_eq!(fewest(&RepeatSpec::radial(vec![Arc::new(blend(30, 3))], 8, None)), 8 * 5);
+    let repeater = |sources: Vec<Node>| {
+        let boundary = Arc::new(rect(40, 0.0, 0.0, 900.0, 900.0, 0.0));
+        RepeatSpec::repeater(sources.into_iter().map(Arc::new).collect(), boundary)
+    };
+    // Two keys and three steps.
+    let grid = RepeatSpec::grid(vec![Arc::new(blend(30, 3))], 0.0, 0.0);
+    assert_eq!(fewest(&grid), 5 * grid.instances(Some(&d)));
+    let one = repeater(vec![blend(30, 3)]);
+    let copies = one.instances(Some(&d));
+    assert!(copies > 1, "{copies}");
+    assert_eq!(fewest(&one), copies);
+    let mut hidden = rect(35, 0.0, 0.0, 40.0, 40.0, 0.0);
+    hidden.visible = false;
+    assert_eq!(fewest(&repeater(vec![blend(30, 3), hidden])), 0);
+}
+
 /// The solids of a live object or a symbol instance that an envelope with Distort Appearance bends
 /// show through each other, whatever the Knockout Group of the object; those of a group keep the
 /// group's setting.

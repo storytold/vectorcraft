@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 
 use super::{MAX_MEMBERS, Scope, geometry, is_container, members, profile, region, reshape_members, solid_paints};
 use crate::{GeomContext, is_geometry};
@@ -71,6 +71,54 @@ fn needs(n: &Node) -> bool {
         }
     }
     false
+}
+
+/// The fewest objects that [`Resolver::list`] counts of `members`, `depth` levels into the contents
+/// of an envelope, once the envelope is evaluated, and whether each member leaves at least one.
+/// Counting stops past [`MAX_MEMBERS`]. Members that may leave none are not counted: hidden ones,
+/// guides, those with effects of their own or that paint nothing, type, symbol instances and
+/// clipping paths, and those deeper than [`MAX_DEPTH`]. The limit on the work bounds what these
+/// make ([`MAX_WORK`]). `placed` is whether `members` are the source of a repeat or the keys of a
+/// blend, whose copies can be turned or scaled: only Specified Steps blends keep their steps then,
+/// and a Repeater, laid out again, isn't counted.
+pub(super) fn fewest_objects(doc: Option<&Document>, members: &[Arc<Node>], depth: usize, placed: bool) -> (usize, bool) {
+    let (mut fewest, mut every) = (0usize, true);
+    for n in members {
+        let here = if !n.visible || n.is_guide() || has_effects(n) || depth > MAX_DEPTH { 0 } else { fewest_of(doc, n, depth, placed) };
+        fewest = fewest.saturating_add(here);
+        every &= here > 0;
+        if fewest > MAX_MEMBERS {
+            break;
+        }
+    }
+    (fewest, every)
+}
+
+/// [`fewest_objects`] for the visible object `n` without effects.
+fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> usize {
+    let inside = |members: &[Arc<Node>], placed| fewest_objects(doc, members, depth + 1, placed);
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => usize::from(n.appearance.items.iter().any(crate::paints)),
+        NodeKind::Repeat(r) => match (&r.kind, inside(r.repeated(), true)) {
+            // A Repeater may place one source at a time.
+            (RepeatKind::Repeater(_), (_, true)) if !placed => r.instances(doc),
+            (RepeatKind::Repeater(_), _) | (_, (0, _)) => 0,
+            (_, (each, _)) => r.instances(doc).saturating_mul(each),
+        },
+        NodeKind::Blend { children, spec } => {
+            let (keys, every) = inside(children, true);
+            let keeps_steps = !placed || matches!(spec.spacing, BlendSpacing::Steps(_));
+            if !every || !keeps_steps || keys > MAX_MEMBERS {
+                return keys;
+            }
+            vectorcraft_doc::blend::blend_steps(children, spec).into_iter().fold(keys, usize::saturating_add)
+        }
+        // Each patch gives at least one piece.
+        NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
+        NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => inside(kids(n).get(usize::from(n.clips())..).unwrap_or_default(), placed).0,
+        _ => 0,
+    }
 }
 
 /// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
@@ -238,10 +286,14 @@ impl Resolver<'_> {
                 Ok(self.list(&pieces, depth + 1)?.0)
             }
             NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                // Counted before the copies are made, as a blend's steps are.
-                if let NodeKind::Repeat(r) = &n.kind
-                    && self.leaves.saturating_add(r.instances(self.doc)) > MAX_MEMBERS
-                {
+                // Counted before the copies are made, as a blend's steps are. An envelope makes those
+                // of the repeats and blends in it as it bends them.
+                let made = match &n.kind {
+                    NodeKind::Repeat(r) => r.instances(self.doc),
+                    NodeKind::Envelope { content, .. } => fewest_objects(self.doc, content, 0, false).0,
+                    _ => 0,
+                };
+                if self.leaves.saturating_add(made) > MAX_MEMBERS {
                     return Err(self.too_many());
                 }
                 // Evaluation reserves each object before it makes it, out of what the limit has left.
