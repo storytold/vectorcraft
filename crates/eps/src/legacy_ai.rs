@@ -75,7 +75,7 @@
 //! meaning in PostScript, so the file also prints and previews as a PostScript program (its
 //! gradients flat, without its type, which apps that read the format draw).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -84,7 +84,8 @@ use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, ColorMode, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob,
-    Justify, LeadingModel, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
+    Justify, LeadingModel, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, Symbol, SymbolBoxes, TextKind,
+    TextObject, TextRun,
 };
 use vectorcraft_effects::stroke;
 
@@ -222,36 +223,31 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Option<Document> {
     // A hidden layer is written with the hidden objects in it, whatever `hidden` says.
     let hidden_objects = hidden != HiddenObjects::Omit || doc.layers.iter().any(|l| !l.visible);
     let written = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, hidden_objects };
+    let mut prepared = doc.clone();
+    // The symbols whose hidden objects are written, and the symbol that each copy among them is of.
+    let (in_hidden, copies) = if hidden == HiddenObjects::Omit { split_symbols(doc, &mut prepared) } else { Default::default() };
     // The symbols with template layers in their art, or in that of the symbols they show.
     let mut sketched = HashSet::new();
-    while let Some(symbol) = doc.symbols.iter().find(|s| !sketched.contains(&s.name) && holds_template(&s.art, &sketched)) {
+    while let Some(symbol) = prepared.symbols.iter().find(|s| !sketched.contains(&s.name) && holds_template(&s.art, &sketched)) {
         sketched.insert(symbol.name.clone());
     }
-    let mut prepared = doc.clone();
-    // The symbols that hidden layers show, whose hidden objects are written there.
-    let mut in_hidden = HashSet::new();
-    let mut unseen: Vec<&Arc<Node>> = doc.layers.iter().filter(|l| !l.visible).collect();
-    while let Some(art) = unseen.pop() {
-        art.walk(&mut |n| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && in_hidden.insert(symbol.as_str())
-            {
-                unseen.extend(doc.symbols.iter().filter(|s| s.name == *symbol).map(|s| &s.art));
-            }
-        });
-    }
+    // The symbols whose boxes 9-slice guides cut: those with guides and those that they show.
+    let guided: Vec<&Symbol> = doc.symbols.iter().filter(|s| doc.symbol_nine_slice(&s.name).is_some()).collect();
+    let mut sliced = symbols_shown(doc, guided.iter().map(|s| &s.art).collect());
+    sliced.extend(guided.iter().map(|s| s.name.clone()));
+    let boxes = doc.symbol_boxes().quick();
     for symbol in &mut prepared.symbols {
         // An instance draws its symbol's art also when the root of that art is hidden.
         symbol.art = vectorcraft_doc::symbol_overrides::root_shown(&symbol.art);
-        if hidden == HiddenObjects::Omit && !in_hidden.contains(symbol.name.as_str()) {
-            empty_hidden(&mut symbol.art);
+        if hidden == HiddenObjects::Omit && !in_hidden.contains(&symbol.name) {
+            empty_hidden(&mut symbol.art, sliced.contains(&symbol.name).then_some(&boxes));
         }
         clear_templates(&mut symbol.art, &sketched, &mut HashSet::new());
     }
     let mut templates = HashSet::new();
     for layer in &mut prepared.layers {
         if hidden == HiddenObjects::Omit && layer.visible {
-            empty_hidden(layer);
+            empty_hidden(layer, None);
         }
         clear_templates(layer, &sketched, &mut templates);
     }
@@ -260,7 +256,9 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Option<Document> {
     for (symbol, was) in baked.symbols.iter_mut().zip(&doc.symbols) {
         symbol.art = was.art.clone();
     }
+    baked.symbols.retain(|s| !copies.contains_key(&s.name));
     for (layer, was) in baked.layers.iter_mut().zip(&doc.layers) {
+        show_symbols(layer, &copies, doc);
         // Some effects of a layer (Crop Marks) make a group of it, which stays in the layer.
         if was.is_layer() && !layer.is_layer() {
             let mut holder = Node::clone(was);
@@ -274,6 +272,76 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Option<Document> {
         restore_templates(layer, &templates);
     }
     Some(baked)
+}
+
+/// Give each symbol of `doc` that both hidden and visible layers show a copy in `prepared`, which is
+/// `doc` still, for the hidden layers: only there are the hidden objects in its art written. The names
+/// of the symbols that then only hidden layers show, and by the name of each copy that of its symbol.
+fn split_symbols(doc: &Document, prepared: &mut Document) -> (HashSet<String>, HashMap<String, String>) {
+    let mut in_hidden = symbols_shown(doc, doc.layers.iter().filter(|l| !l.visible).collect());
+    let in_visible = symbols_shown(doc, doc.layers.iter().filter(|l| l.visible).collect());
+    let mut copies = HashMap::new();
+    for symbol in &doc.symbols {
+        let name = &symbol.name;
+        if !in_visible.contains(name) || !in_hidden.remove(name) {
+            continue;
+        }
+        let copy = prepared.unique_symbol_name(&format!("{name} in hidden layers"));
+        prepared.set_symbol_nine_slice(&copy, doc.symbol_nine_slice(name));
+        prepared.copy_symbol_natural_size(doc, name, &copy);
+        prepared.symbols.push(Symbol { name: copy.clone(), ..symbol.clone() });
+        copies.insert(name.clone(), copy);
+    }
+    in_hidden.extend(copies.values().cloned());
+    for layer in prepared.layers.iter_mut().filter(|l| !l.visible) {
+        show_symbols(layer, &copies, doc);
+    }
+    for symbol in prepared.symbols.iter_mut().filter(|s| in_hidden.contains(&s.name)) {
+        show_symbols(&mut symbol.art, &copies, doc);
+    }
+    (in_hidden, copies.into_iter().map(|(name, copy)| (copy, name)).collect())
+}
+
+/// The names of the symbols of `doc` that the art `left` shows, also in the art of other symbols.
+fn symbols_shown<'a>(doc: &'a Document, mut left: Vec<&'a Arc<Node>>) -> HashSet<String> {
+    let mut shown = HashSet::new();
+    while let Some(art) = left.pop() {
+        art.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && !shown.contains(symbol)
+            {
+                shown.insert(symbol.clone());
+                left.extend(doc.symbols.iter().filter(|s| s.name == *symbol).map(|s| &s.art));
+            }
+        });
+    }
+    shown
+}
+
+/// Make the instances in `n` of the symbols that `names` has show the symbols it gives for them. The
+/// sources of a Template Repeater keep the names by which they find their areas in `doc`.
+fn show_symbols(n: &mut Arc<Node>, names: &HashMap<String, String>, doc: &Document) {
+    let mut found = false;
+    n.walk(&mut |c| found |= matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains_key(symbol)));
+    if !found {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
+        && let Some(name) = names.get(symbol.as_str())
+    {
+        symbol.clone_from(name);
+    }
+    let template = matches!(&n.kind, NodeKind::Repeat(r) if r.template_layout());
+    for c in n.children_mut().into_iter().flatten() {
+        if template
+            && let Some(name) = vectorcraft_doc::repeater_template::template_name_in(c, Some(doc)).map(str::to_owned)
+            && c.name.as_ref() != Some(&name)
+        {
+            Arc::make_mut(c).name = Some(name);
+        }
+        show_symbols(c, names, doc);
+    }
 }
 
 /// Is `n` or an object in it a template layer, or an instance of one of the symbols `sketched`?
@@ -334,9 +402,12 @@ fn restore_templates(n: &mut Arc<Node>, templates: &HashSet<NodeId>) {
 }
 
 /// Take the art out of the hidden objects in `n` that the file leaves out, so that it takes nothing
-/// from what distorted Repeaters may generate. They stay as empty hidden groups, which the writer
-/// still reports. Hidden objects that a clipping path, an effect or a live object can use stay.
-fn empty_hidden(n: &mut Arc<Node>) {
+/// from what distorted Repeaters may generate. They stay as hidden groups, which the writer still
+/// reports. Images generate nothing and stay, and so do hidden objects that a clipping path, an effect
+/// or a live object can use. `boxes`, for an `n` that is symbol art whose box 9-slice guides cut,
+/// measure the instances in it: each group then holds an unpainted rectangle as large as its object,
+/// because that box takes in the hidden objects.
+fn empty_hidden(n: &mut Arc<Node>, boxes: Option<&SymbolBoxes>) {
     let mut found = false;
     n.walk(&mut |c| found |= !c.visible);
     let container = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
@@ -348,9 +419,14 @@ fn empty_hidden(n: &mut Arc<Node>) {
     let Some(children) = Arc::make_mut(n).children_mut() else { return };
     for c in children.iter_mut().skip(clip) {
         if c.visible {
-            empty_hidden(c);
-        } else if !c.is_ruler_guide() && c.children().is_none_or(|ch| !ch.is_empty()) {
-            let mut emptied = Node::group(c.id, vec![]);
+            empty_hidden(c, boxes);
+        } else if !c.is_ruler_guide() && !matches!(c.kind, NodeKind::Image(_)) && c.children().is_none_or(|ch| !ch.is_empty()) {
+            let area = boxes.and_then(|boxes| {
+                let mut area = Node::path(c.id, craft_geom::shapes::rectangle(c.geometric_bounds_with(boxes)?), Appearance::default());
+                area.extras_mut().slicing_box = boxes.slicing_box(c);
+                Some(Arc::new(area))
+            });
+            let mut emptied = Node::group(c.id, area.into_iter().collect());
             emptied.visible = false;
             emptied.opacity = c.opacity;
             *c = Arc::new(emptied);

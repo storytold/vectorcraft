@@ -2061,7 +2061,7 @@ impl<'a> SymbolBoxes<'a> {
     /// The geometric box of object `n` of symbol art with the instances in it measured by the
     /// frames of their art, hidden objects included: the box that picks the cell of 9-slice guides
     /// `n` is placed by ([`NineSliceMap::place_with`]).
-    pub(crate) fn slicing_box(&self, n: &Node) -> Option<Rect> {
+    pub fn slicing_box(&self, n: &Node) -> Option<Rect> {
         self.measuring_frames(|| n.geometric(Some(self)))
     }
 

@@ -4325,6 +4325,74 @@ fn a_repeater_left_out_takes_nothing_from_the_allowance() {
     }
 }
 
+/// The hidden distorted Repeater of a symbol that a hidden layer shows too is written in that layer only.
+/// The instance in a visible layer leaves it out, so it takes nothing from what the others may generate.
+#[test]
+fn a_repeater_left_out_of_one_instance_takes_nothing_from_the_allowance() {
+    let file = |in_visible: bool, limit: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let off = doc.add_layer(Some("Off"));
+        doc.node_mut(off).unwrap().visible = false;
+        let mut below = repeater(&mut doc, true);
+        below.visible = false;
+        let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(below)]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Hidden copies".into(), art });
+        for holder in std::iter::once(off).chain(in_visible.then_some(layer)) {
+            let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Hidden copies".into(), xf: Affine::IDENTITY });
+            doc.insert(Some(holder), usize::MAX, shown).unwrap();
+        }
+        let shown = repeater(&mut doc, true);
+        doc.insert(Some(layer), usize::MAX, shown).unwrap();
+        let options = LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() };
+        vectorcraft_effects::with_repeater_allowance(limit, || export_legacy_ai(&doc, &options)).unwrap()
+    };
+    let kept = |in_visible: bool, limit: usize| !file(in_visible, limit).warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+    // The smallest allowance with room for the Repeater in the hidden layer and the shown one.
+    let (mut short, mut room) = (0, 1 << 15);
+    assert!(!kept(false, short) && kept(false, room));
+    while room - short > 1 {
+        let middle = usize::midpoint(short, room);
+        *(if kept(false, middle) { &mut room } else { &mut short }) = middle;
+    }
+    assert!(kept(true, room), "the visible instance takes nothing");
+    let paths = |in_visible: bool| {
+        let mut paths = 0;
+        crate::import(&file(in_visible, room).bytes).unwrap().document.walk(|n| paths += usize::from(n.path_data().is_some()));
+        paths
+    };
+    assert_eq!(paths(true), paths(false), "the hidden layer still holds the hidden Repeater, and the visible one does not");
+}
+
+/// A hidden object in the art of a symbol with 9-slice guides still sets where the guides cut that art
+/// when the file leaves the object out, also when it is an instance of a symbol with hidden art of its own.
+#[test]
+fn a_hidden_object_left_out_keeps_the_nine_slice_guides_in_place() {
+    for (hidden, nested) in [(HiddenObjects::Omit, false), (HiddenObjects::Omit, true), (HiddenObjects::Layer, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut mark = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 40.0, 20.0, 60.0)), red(), Paint::None);
+        mark.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10})));
+        let mut frame = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red(), Paint::None);
+        frame.visible = false;
+        if nested {
+            let dot = shape(&mut doc, shapes::rectangle(Rect::new(40.0, 40.0, 50.0, 50.0)), red(), Paint::None);
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(frame), Arc::new(dot)]));
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Framed".into(), art });
+            frame = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Framed".into(), xf: Affine::IDENTITY });
+            frame.visible = false;
+        }
+        let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(frame), Arc::new(mark)]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art });
+        doc.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        let shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+        // The mark is left of the guide at 25 points, where the art keeps its size.
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((15, 29)), "{hidden:?}, nested: {nested}");
+    }
+}
+
 /// A live effect in a symbol's art is written applied, as the instance shows it, also when the art's
 /// own root is hidden, which instances do not follow.
 #[test]
