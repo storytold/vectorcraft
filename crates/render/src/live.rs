@@ -588,7 +588,7 @@ impl Renderer {
     /// [`crate::proof::prepare`] keeps the colors of the same objects. What a walk of `a` found is
     /// kept with `cache`.
     pub(crate) fn separates_art(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
-        if self.stroke_colored || f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none()) {
+        if f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none()) {
             return false;
         }
         if has_three_d(a) {

@@ -50,7 +50,6 @@ impl Renderer {
             }
         }
         self.inline_depth += 1;
-        let stroke_colored = std::mem::take(&mut self.stroke_colored);
         for ig in &g.inlines {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let Some(sym) = f.symbols.symbol(&art.symbol) else { continue };
@@ -60,7 +59,6 @@ impl Renderer {
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
             self.draw_placed_art(ctx, &frame, &node, kept);
         }
-        self.stroke_colored = stroke_colored;
         self.inline_depth -= 1;
     }
 
@@ -84,11 +82,13 @@ impl Renderer {
             return (place(art, xf, stroke_scale, inst), false);
         }
         let stain = stain_bits(inst.and_then(vectorcraft_brush::stain));
+        let plate_stain = inst.and_then(|i| i.extras().plate_stain.as_deref());
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), stroke_scale.map(f64::to_bits), stain);
         if let Some(e) = self.placed_arts.get(&key, self.stamp)
             && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
             && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
             && e.slice.is_none()
+            && e.plate_stain.as_ref() == plate_stain
         {
             return match &e.placed {
                 Some(placed) => (placed.clone(), true),
@@ -96,7 +96,7 @@ impl Renderer {
             };
         }
         let placed = place(art, xf, stroke_scale, inst);
-        let inserted = self.keep_placed(key, art, &placed, None);
+        let inserted = self.keep_placed(key, art, &placed, None, plate_stain);
         (placed, inserted)
     }
 
@@ -121,6 +121,7 @@ impl Renderer {
     ) -> Option<(Arc<Node>, bool)> {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         let stain = stain_bits(vectorcraft_brush::stain(inst));
+        let plate_stain = inst.extras().plate_stain.as_deref();
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), None, stain);
         // As in `placed_art`, an instance with appearance changes of its own isn't kept.
         let overridden = !inst.extras().symbol_overrides.is_empty()
@@ -131,6 +132,7 @@ impl Renderer {
             && let Some(e) = self.placed_arts.get(&key, self.stamp)
             && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
             && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
+            && e.plate_stain.as_ref() == plate_stain
             && let (Some(PlacedSlice { map: was, most, patterns }), placed) = (e.slice.clone(), e.placed.clone())
             && was == *map
             && patterns.is_none_or(|p| p.same_patterns(&self.doc_inputs(doc)))
@@ -157,7 +159,7 @@ impl Renderer {
         self.note_symbols_admitted(most);
         let kept = keeps && {
             let patterns = fx::Reads::of(art).shows_definitions().then(|| self.doc_inputs(doc));
-            self.keep_placed(key, art, &placed, Some(PlacedSlice { map: *map, most, patterns }))
+            self.keep_placed(key, art, &placed, Some(PlacedSlice { map: *map, most, patterns }), plate_stain)
         };
         Some((placed, kept))
     }
@@ -165,15 +167,23 @@ impl Renderer {
     /// Keep `placed`, symbol art `art` as placed under `key` (through 9-slice guides when `slice`
     /// is given, see [`PlacedEntry::slice`]), unless `art` depends on the document
     /// ([`depends_on_document`]): then the entry records that it is placed again in every frame.
-    /// Whether `placed` is kept.
-    fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<PlacedSlice>) -> bool {
+    /// `plate_stain` is [`PlacedEntry::plate_stain`]. Whether `placed` is kept.
+    fn keep_placed(
+        &mut self,
+        key: PlacedKey,
+        art: &Arc<Node>,
+        placed: &Arc<Node>,
+        slice: Option<PlacedSlice>,
+        plate_stain: Option<&vectorcraft_color::Paint>,
+    ) -> bool {
         let kept = (!depends_on_document(art)).then(|| placed.clone());
         let keeps = kept.is_some();
         let fonts = (keeps && holds_type(art)).then(vectorcraft_text::layout_inputs);
         // The bytes count the key and the entry, the art's allocation that the weak reference
         // keeps, and the kept art.
         let bytes = size_of::<(PlacedKey, PlacedEntry, Node)>() + kept.as_deref().map_or(0, lru::node_bytes);
-        let inserted = self.placed_arts.insert(key, PlacedEntry { art: Arc::downgrade(art), placed: kept, fonts, slice }, bytes, self.stamp);
+        let entry = PlacedEntry { art: Arc::downgrade(art), placed: kept, fonts, slice, plate_stain: plate_stain.cloned() };
+        let inserted = self.placed_arts.insert(key, entry, bytes, self.stamp);
         keeps && inserted
     }
 
@@ -651,7 +661,8 @@ impl Renderer {
                 black(item.paint_mut());
                 match item {
                     AppearanceItem::Fill(fl) => fl.opacity = 1.0,
-                    AppearanceItem::Stroke(st) => st.opacity = 1.0,
+                    // A brush would take its color from the kept paint.
+                    AppearanceItem::Stroke(st) => (st.opacity, st.plate_source) = (1.0, None),
                 }
             }
             // The coverage leaves out the opacity folded in from the object the type is drawn in
@@ -953,19 +964,31 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
 }
 
 /// The foreground of a COLR glyph comes from the original run. Its ink is
-/// separated once along with the glyph's font palette.
+/// separated once along with the glyph's font palette. Type in art made while drawing is not in the
+/// document, so its runs keep the paints they had ([`proof::separate_generated`]).
 fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<RunItems<Arc<Node>>> {
-    if g.colours.is_empty() {
-        return None;
-    }
-    let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
-    if original.runs.len() != t.runs.len() {
+    if g.colours.is_empty() || f.unseparated.is_none() {
         return None;
     }
     let mut source = t.clone();
-    for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
-        run.style.fill.clone_from(&raw.style.fill);
-        run.style.stroke.clone_from(&raw.style.stroke);
+    let mut kept = false;
+    for style in source.runs.iter_mut().map(|r| &mut r.style) {
+        for (paint, own) in [(&mut style.fill, style.fill_plate_source.take()), (&mut style.stroke, style.stroke_plate_source.take())] {
+            if let Some(own) = own {
+                *paint = *own;
+                kept = true;
+            }
+        }
+    }
+    if !kept {
+        let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
+        if original.runs.len() != t.runs.len() {
+            return None;
+        }
+        for (run, raw) in source.runs.iter_mut().zip(&original.runs) {
+            run.style.fill.clone_from(&raw.style.fill);
+            run.style.stroke.clone_from(&raw.style.stroke);
+        }
     }
     let mut layout = vectorcraft_text::layout_for_proof(vectorcraft_text::FontDb::global(), &source);
     if let Some(xf) = f.text_snap(t) {

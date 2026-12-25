@@ -51,8 +51,9 @@ impl Reach {
 /// Recolour `n` and everything inside it through `v`: the paints of its fills and strokes and of
 /// its text runs (its type path too when [`ColorVisitor::type_paths`] says so), its gradient-mesh
 /// points and an embedded image's pixels (linked and colorized images keep their pixels), with its
-/// color mask. Members that change are replaced by copies; the others stay shared. Returns the
-/// number of paints, meshes and images that changed.
+/// color mask. The source paints kept on a separation plate follow. Members
+/// that change are replaced by copies; the others stay shared. Returns the number of paints, meshes
+/// and images that changed.
 pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usize {
     let mut changed = 0;
     let colorized = matches!(&n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some();
@@ -65,9 +66,17 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
     for it in &mut n.appearance.items {
         match it {
             AppearanceItem::Fill(l) if reach.fill => changed += v.paint(&mut l.paint) as usize,
-            AppearanceItem::Stroke(l) if reach.stroke => changed += v.paint(&mut l.paint) as usize,
+            AppearanceItem::Stroke(l) if reach.stroke => {
+                let source = l.plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
+                changed += (v.paint(&mut l.paint) || source) as usize;
+            }
             _ => {}
         }
+    }
+    if reach.fill
+        && let Some(stain) = n.extras_if_any().and_then(|e| e.plate_stain.as_deref_mut())
+    {
+        changed += v.paint(stain) as usize;
     }
     let embedded_profile = n.extras().embedded_profile;
     let masked = matches!((&n.kind, Document::color_mask_of(n)), (NodeKind::Image(im), Some(m)) if m.made_for(im) && m.key != im.key);
@@ -77,17 +86,22 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         NodeKind::Text(t) => {
             for r in &mut t.runs {
                 if reach.fill {
-                    changed += v.paint(&mut r.style.fill) as usize;
+                    let source = r.style.fill_plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
+                    changed += (v.paint(&mut r.style.fill) || source) as usize;
                 }
                 if reach.stroke {
-                    changed += v.paint(&mut r.style.stroke) as usize;
+                    let source = r.style.stroke_plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
+                    changed += (v.paint(&mut r.style.stroke) || source) as usize;
                 }
             }
             let path = t.type_path_paint.as_deref_mut().filter(|_| v.type_paths());
             for it in path.into_iter().flat_map(|a| &mut a.items) {
                 match it {
                     AppearanceItem::Fill(l) if reach.fill => changed += v.paint(&mut l.paint) as usize,
-                    AppearanceItem::Stroke(l) if reach.stroke => changed += v.paint(&mut l.paint) as usize,
+                    AppearanceItem::Stroke(l) if reach.stroke => {
+                        let source = l.plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
+                        changed += (v.paint(&mut l.paint) || source) as usize;
+                    }
                     _ => {}
                 }
             }

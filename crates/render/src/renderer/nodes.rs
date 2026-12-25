@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+
+use vectorcraft_doc::symbol_overrides::{instance_art, with_kept_paints};
+
 use super::{
     Affine, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink, MAX_GUIDE_DASHES,
     Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SymbolBoxes, TraceView, blend_mode, brush_fx, effects, fx, group,
@@ -894,12 +898,6 @@ impl Renderer {
             let _mode = mode.enter();
             return self.draw_arc_body(ctx, &Frame { opts: &opts, ..*f }, a);
         }
-        if self.leaves_stroke_color(a) {
-            self.stroke_colored = false;
-            self.draw_arc_body(ctx, f, a);
-            self.stroke_colored = true;
-            return;
-        }
         // Fast path for plain paths: cached geometry, opacity folded into the paint.
         // A blend mode on a single plain fill applies per draw (exact for one paint operation);
         // a blend layer would composite the whole viewport.
@@ -965,12 +963,6 @@ impl Renderer {
 
     pub(crate) fn draw_node(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, force: bool) {
         if !force && (!n.visible || f.opts.hidden.contains(&n.id)) {
-            return;
-        }
-        if self.leaves_stroke_color(n) {
-            self.stroke_colored = false;
-            self.draw_node(ctx, f, n, force);
-            self.stroke_colored = true;
             return;
         }
         // A cancelled export stops drawing; whoever asked for the picture drops it (see `cancel`).
@@ -1285,9 +1277,11 @@ impl Renderer {
                         (made.pop().unwrap_or(art), all)
                     });
                     if let Some((art, kept)) = placed {
-                        let original = f
-                            .source_symbol(symbol)
-                            .map(|sym| vectorcraft_doc::symbol_overrides::instance_art(&sym.art, f.unseparated_node(n.id).unwrap_or(n)));
+                        let original = f.source_symbol(symbol).map(|sym| {
+                            // The document does not hold an instance in brush art.
+                            let own = f.unseparated_node(n.id).map_or_else(|| Cow::Owned(with_kept_paints(n)), Cow::Borrowed);
+                            instance_art(&sym.art, &own)
+                        });
                         let source = original.as_ref().map(crate::frame::SourceArt::new);
                         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
                         self.draw_placed_art(ctx, &frame, &art, kept);
@@ -1311,22 +1305,12 @@ impl Renderer {
         }
     }
 
-    /// Whether `n` is a symbol instance in brush art in its stroke's color ([`Self::stroke_colored`])
-    /// that draws its symbol's art in the document's colors, or partly in them: it has no opaque
-    /// fill, which would stain that art with the stroke's color alone.
-    fn leaves_stroke_color(&self, n: &Node) -> bool {
-        self.stroke_colored
-            && matches!(n.kind, NodeKind::SymbolInstance { .. })
-            && vectorcraft_doc::symbol_overrides::stain(n).is_none_or(|(_, amount)| amount < 1.0)
-    }
-
     /// Whether frame `f` of Separations Preview draws 3D art of the symbol named `symbol` that the
     /// paints of its instance `n` change. The instance keeps its own colors then
     /// ([`Self::separates_art`]): they reach the art before its 3D effects, and the placed art is
     /// separated.
     fn repaints_three_d(&mut self, f: &Frame, n: &Node, symbol: &str) -> bool {
         !f.opts.outline
-            && !self.stroke_colored
             && f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
             && crate::node_checks::repaints_symbol(n)
             && self.doc_inputs(f.doc).three_d.symbol(symbol)

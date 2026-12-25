@@ -157,7 +157,6 @@ impl Renderer {
             effect_strokes: FrameCache::new(lru::EFFECT_STROKE_BUDGET, 0),
             cur: None,
             made_again: false,
-            stroke_colored: false,
             fx_owner: None,
             live_root: None,
             fx_geom: PtrMap::default(),

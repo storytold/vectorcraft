@@ -33,8 +33,8 @@ pub(crate) struct Entry {
     /// The definitions the pieces were made with, when they can show symbol or pattern art
     /// ([`shows_definitions`]).
     definitions: Option<Arc<Definitions>>,
-    /// The plates of Separations Preview the pieces were drawn on. Other plates take pieces of their
-    /// own: the art kept for the 3D effects in a piece is separated for these.
+    /// The plates of Separations Preview the pieces were separated for. Other plates take pieces of
+    /// their own.
     separation: Option<Separation>,
 }
 
@@ -496,7 +496,16 @@ impl Renderer {
         {
             self.brushes.made += 1;
         }
-        let pieces: Arc<Vec<Arc<Node>>> = Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
+        // Separations Preview has changed the stroke's paint to that of the visible plates, so the art is
+        // made from the paint it had before and separated then.
+        let own = st.plate_source.as_deref().filter(|_| separation.is_some()).map(|paint| StrokeLayer { paint: paint.clone(), ..st.clone() });
+        let made = vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, own.as_ref().unwrap_or(st));
+        let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
+        // A stroke whose paint is still its own is separated once an effect has used its whole color.
+        if own.is_some() {
+            crate::proof::separate_generated(f.doc, f.opts, &mut pieces);
+        }
+        let pieces = Arc::new(pieces);
         let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
         let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, separation };
@@ -525,14 +534,7 @@ impl Renderer {
             let Some((pieces, kept)) = self.brush_pieces(f, n, bp, st, source) else { return false };
             (pieces, kept, st.blend)
         };
-        // Only Separations Preview asks whose colors the art has.
-        let separates = f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some());
-        let stroke_colored = separates && self.stroke_brush(f, st).is_some_and(|(brush, st)| vectorcraft_brush::takes_stroke_color(&brush, &st));
-        let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
-            let outer = std::mem::replace(&mut r.stroke_colored, stroke_colored);
-            r.draw_brush_pieces(c, fr, &pieces, kept);
-            r.stroke_colored = outer;
-        };
+        let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
             let blends = f.brush_plate.is_some() && st.overprint && blend == vectorcraft_color::BlendMode::Normal;
             let editor_marks =

@@ -103,6 +103,35 @@ fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
     assert!(ink(&image, |[r, _, b, _]| r.saturating_sub(b) > 30).is_some(), "the symbol's foreground prints on Gold");
 }
 
+/// The foreground of a color glyph in brush art is separated once: solid black ink stays solid on the
+/// Black plate.
+#[test]
+fn separations_preview_keeps_the_black_foreground_of_a_color_glyph_in_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::Appearance;
+
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(160.0, 160.0);
+    let style =
+        CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    // An unpainted square gives the brush art its size.
+    let square = craft_geom::shapes::rectangle(Rect::new(20.0, 40.0, 100.0, 120.0));
+    let size = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(size), Arc::new(text)]);
+    vectorcraft_brush::store(&mut doc, &[Brush { name: "Glyphs".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let line = craft_geom::shapes::line((20.0, 80.0).into(), (110.0, 80.0).into());
+    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Glyphs".into());
+    doc.insert(doc.default_layer(), 0, line).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), background: Some([255; 4]), ..Default::default() };
+    let image = Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    assert!(ink(&image, |p| p[0] < 5).is_some(), "the foreground is solid black ink");
+}
+
 #[test]
 fn the_foreground_layer_takes_the_fill() {
     let img = render(false, COLOUR_CHAR, 0.0, RenderOptions::default());

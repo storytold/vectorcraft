@@ -5584,6 +5584,16 @@ impl Lerp {
         self.place_stroke_edges(&mut appearance, tc, &n);
         crate::open_fills::settle_step(&mut appearance, &n);
         n.appearance = appearance.into();
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            // A key without a fill does not mix, so the step has the other key's fill.
+            let stain = match (a.extras().plate_stain.as_deref(), b.extras().plate_stain.as_deref()) {
+                (Some(x), Some(y)) => Some(lerp_paint(x, y, tc as f32)),
+                (x, y) => x.or(y).cloned(),
+            };
+            if n.extras().plate_stain.as_deref() != stain.as_ref() {
+                n.extras_mut().plate_stain = stain.map(Box::new);
+            }
+        }
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
         n.visible = true;
@@ -17018,6 +17028,26 @@ mod tests {
         let outer = blend_of(inner(0.0), inner(500.0), BlendSpacing::Steps(200));
         let (keys, spec) = blend_parts(&outer).unwrap();
         assert_eq!(blend_steps(keys, spec), vec![99]);
+    }
+
+    /// A step between two stained instances keeps the stain between theirs for the brushed strokes of
+    /// its symbol, also when the plate shows one gray for both.
+    #[test]
+    fn a_step_between_stained_instances_mixes_the_stains_a_plate_replaced() {
+        let (cyan, magenta) = (Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+        let key = |stain: Option<&Paint>| {
+            let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
+            if let Some(stain) = stain {
+                n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+                n.extras_mut().plate_stain = Some(Box::new(stain.clone()));
+            }
+            n
+        };
+        let stain = |a: Option<&Paint>, b: Option<&Paint>, t: f64| lerp_node(&key(a), &key(b), t).extras().plate_stain.as_deref().cloned();
+        let between = Paint::solid(Color::cmyk(0.75, 0.25, 0.0, 0.0));
+        assert_eq!(stain(Some(&cyan), Some(&magenta), 0.25), Some(between));
+        assert_eq!(stain(None, Some(&magenta), 0.25), Some(magenta));
+        assert_eq!(stain(None, None, 0.25), None);
     }
 
     #[test]

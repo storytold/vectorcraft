@@ -28,7 +28,7 @@
 //! [`crate::RenderOptions`] with [`active_proof`] and [`overprint_preview_on`].
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +41,7 @@ pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, ma
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
-use vectorcraft_doc::symbol_overrides::changed_parts;
+use vectorcraft_doc::symbol_overrides::{changed_parts, keep_plate_paints};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
 use vello_cpu::color::PremulRgba8;
@@ -309,11 +309,20 @@ pub(crate) fn effect_color(doc: &Document, opts: &RenderOptions, color: Color) -
 
 /// Separate vector colors generated after the document was prepared, such as COLR glyph layers.
 pub(crate) fn generated_colors(doc: &Document, opts: &RenderOptions, art: &Arc<Node>) -> Arc<Node> {
-    let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return art.clone() };
+    let mut art = vec![art.clone()];
+    separate_generated(doc, opts, &mut art);
+    art.swap_remove(0)
+}
+
+/// [`generated_colors`] for each of `arts`, which are all made in the colors of `doc`.
+pub(crate) fn separate_generated(doc: &Document, opts: &RenderOptions, arts: &mut [Arc<Node>]) {
+    let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return };
     let c = cms::active();
     let discard_white = DiscardWhite::of(doc);
-    let how = How { doc, discard_white: &discard_white, plates: Some((&c, proof, visible)), three_d: OnceCell::new() };
-    prepare_node(art, None, &how)
+    let how = How { generated: true, ..How::separating(doc, &discard_white, (&c, proof, visible)) };
+    for art in arts {
+        *art = prepare_node(art, None, &how);
+    }
 }
 
 /// Separate `art`, made from an object in its own colors ([`How::separates_art`]). The objects in
@@ -324,7 +333,7 @@ pub(crate) fn generated_three_d(doc: &Document, opts: &RenderOptions, art: &Arc<
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return art.clone() };
     let c = cms::active();
     let discard_white = DiscardWhite::of(doc);
-    let how = How { doc, discard_white: &discard_white, plates: Some((&c, proof, visible)), three_d: OnceCell::new() };
+    let how = How::separating(doc, &discard_white, (&c, proof, visible));
     // A live object is evaluated, and a symbol instance places its art, when it is drawn, and the
     // art made then is separated.
     let evaluated = |n: &Node| vectorcraft_doc::live::is_drawn_live(n) || matches!(n.kind, NodeKind::SymbolInstance { .. });
@@ -844,6 +853,19 @@ struct How<'a> {
     plates: Option<(&'a Cms, &'a ProofSetup, &'a [String])>,
     /// The symbols and patterns whose art holds a 3D effect, found when first needed.
     three_d: OnceCell<ThreeDDefinitions>,
+    /// Whether the nodes being prepared are in a blend that can hold a brushed stroke
+    /// ([`blends_brushed_stroke`], [`Self::keep_brush_paints`]).
+    in_brushed_blend: Cell<bool>,
+    /// Whether the nodes are art made while drawing, whose type keeps its paints for its color
+    /// glyphs: the document does not hold them.
+    generated: bool,
+}
+
+impl<'a> How<'a> {
+    /// What separates art made in the colors of `doc` for the visible plates of `plates`.
+    fn separating(doc: &'a Document, discard_white: &'a DiscardWhite, plates: (&'a Cms, &'a ProofSetup, &'a [String])) -> Self {
+        Self { doc, discard_white, plates: Some(plates), three_d: OnceCell::new(), in_brushed_blend: Cell::new(false), generated: false }
+    }
 }
 
 impl How<'_> {
@@ -919,6 +941,7 @@ impl How<'_> {
         }
         if let Some((c, proof, visible)) = self.plates {
             let node = Arc::make_mut(a);
+            self.keep_brush_paints(node);
             // Opaque images apply sample darkness before the plate conversion, in image_tint.
             let colorize = node.colorize_opaque().then(|| node.extras_mut().colorize.take()).flatten();
             map_node_inks(node, &mut |col, sw, plates| plate_color(self.doc, c, proof, visible, col, sw, plates));
@@ -931,6 +954,52 @@ impl How<'_> {
             restore_type_path_source(node, type_path.as_deref());
         }
     }
+
+    /// Keep the paints of `node`'s brushed strokes beside those the visible plates give them, as the
+    /// plates that separations print do: a brush makes its art from the stroke's own color, and that
+    /// art is separated ([`separate_generated`]). In a blend that can hold a brushed stroke, the plain
+    /// strokes and the fills keep theirs too, since the steps mix the paints of both keys.
+    fn keep_brush_paints(&self, node: &mut Node) {
+        let frame = match &mut node.kind {
+            NodeKind::Text(t) => {
+                if self.generated {
+                    for style in t.runs.iter_mut().map(|r| &mut r.style) {
+                        style.fill_plate_source = Some(Box::new(style.fill.clone()));
+                        style.stroke_plate_source = Some(Box::new(style.stroke.clone()));
+                    }
+                }
+                t.type_path_paint.as_deref_mut()
+            }
+            _ => None,
+        };
+        for item in node.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|ap| &mut ap.items)) {
+            if let AppearanceItem::Stroke(st) = item
+                && (st.brush.is_some() || self.in_brushed_blend.get())
+                && !st.paint.is_none()
+            {
+                st.plate_source = Some(Box::new(st.paint.clone()));
+            }
+        }
+        keep_plate_paints(node, self.in_brushed_blend.get());
+    }
+}
+
+/// Whether `n` is a blend with a brushed stroke in its keys, or a symbol instance, whose art can hold
+/// one.
+fn blends_brushed_stroke(n: &Node) -> bool {
+    let mut brushed = false;
+    if matches!(n.kind, NodeKind::Blend { .. }) {
+        n.walk(&mut |c| {
+            let frame = match &c.kind {
+                NodeKind::Text(t) => t.type_path_paint.as_deref(),
+                _ => None,
+            };
+            let mut items = c.appearance.items.iter().chain(frame.into_iter().flat_map(|ap| &ap.items));
+            brushed |= matches!(c.kind, NodeKind::SymbolInstance { .. });
+            brushed |= items.any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some()));
+        });
+    }
+    brushed
 }
 
 /// The document as it should be drawn for these options (overprints, separations). `kept` holds
@@ -964,6 +1033,8 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         discard_white: &inputs.discard_white,
         plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())),
         three_d: OnceCell::from(three_d),
+        in_brushed_blend: Cell::new(false),
+        generated: false,
     };
     let none = (vec![], vec![]);
     let (layers, art) = earlier.as_ref().map_or((&none, &none), |k| (&k.layers, &k.art));
@@ -1060,9 +1131,15 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
 /// [`prepare_node`] for a node whose own colors are separated: `n` with its fills and strokes
 /// changed and its members prepared.
 fn prepare_own(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &How) -> Arc<Node> {
+    let brushed_blend = how.plates.is_some() && blends_brushed_stroke(n);
     let members = n.children().map(|ch| {
+        // The strokes of a blend that held no brushed stroke did not keep their paints.
+        let earlier = earlier.filter(|(was, _)| !brushed_blend || blends_brushed_stroke(was));
         let (was, made) = earlier.and_then(|(w, m)| Some((w.children()?.as_slice(), m.children()?.as_slice()))).unwrap_or_default();
-        prepare_list(ch, was, made, how)
+        let outer = how.in_brushed_blend.replace(how.in_brushed_blend.get() || brushed_blend);
+        let members = prepare_list(ch, was, made, how);
+        how.in_brushed_blend.set(outer);
+        members
     });
     let same_members = match (&members, n.children()) {
         (Some(m), Some(ch)) => m.iter().zip(ch).all(|(a, b)| Arc::ptr_eq(a, b)),

@@ -516,7 +516,10 @@ pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
     tint_node_paint(n, &Paint::solid(*color), &None, amount, None);
 }
 
-fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<Color>) {
+/// [`tint_node`] with the paint `stain`, whose inks are `stain_sources`. `plate_stain` is what the
+/// source paints that brushed strokes keep mix towards: they become that paint itself, with its
+/// swatch, under a full stain.
+fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<&Paint>) {
     let Some(color) = stain.color() else { return };
     let amount = amount.clamp(0.0, 1.0);
     let mix = |p: &mut Paint, sources: &mut crate::PaintSources| {
@@ -528,9 +531,9 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
     };
     let mix_plate = |p: &mut Paint| {
         if let Some(stain) = plate_stain
-            && let Some(color) = p.color()
+            && let (Some(to), Some(color)) = (stain.color(), p.color())
         {
-            *p = Paint::solid(color.lerp(&stain, amount));
+            *p = if amount >= 1.0 { stain.clone() } else { Paint::solid(color.lerp(&to, amount)) };
         }
     };
     for it in &mut n.appearance.items {
@@ -570,15 +573,59 @@ pub fn repaints(inst: &Node) -> bool {
         && (inst.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) || stain(inst).is_some())
 }
 
+/// Keep the paints that symbol instance `n` gives its symbol's art before a separation plate
+/// replaces them, for the brushed strokes in that art. In a blend (`blend_key`), other objects keep
+/// their fill, which a step between one and an instance mixes into the instance's stain.
+pub fn keep_plate_paints(n: &mut Node, blend_key: bool) {
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    // A fill that is too faint to stain mixes too.
+    let fill = n.appearance.fill_paint();
+    if (instance || blend_key) && fill.color().is_some() {
+        n.extras_mut().plate_stain = Some(Box::new(fill));
+    }
+    if !instance {
+        return;
+    }
+    let overrides = &n.extras().symbol_overrides;
+    if overrides.iter().any(|o| o.stroke.is_some()) {
+        let strokes = overrides.iter().map(|o| o.stroke.clone()).collect();
+        n.extras_mut().plate_override_strokes = Some(strokes);
+    }
+    // A sampled symbol left in place keeps its Repeater color for the brushed strokes of its art.
+    if let Some(color) = n.extras().repeater_color.clone() {
+        n.extras_mut().plate_repeater_color = Some(color);
+    }
+}
+
+/// Instance `n` with the paints it had before a separation plate replaced them, as far as
+/// [`keep_plate_paints`] kept them.
+pub fn with_kept_paints(n: &Node) -> Node {
+    let mut own = n.clone();
+    let extras = n.extras();
+    if let (Some(stain), Some(fill)) = (extras.plate_stain.as_deref(), own.appearance.fill_mut()) {
+        fill.paint = stain.clone();
+    }
+    if extras.plate_override_strokes.is_some() || extras.plate_repeater_color.is_some() {
+        let mut into = own.extras_mut();
+        for (change, stroke) in into.symbol_overrides.iter_mut().zip(extras.plate_override_strokes.iter().flat_map(|s| s.iter())) {
+            change.stroke.clone_from(stroke);
+        }
+        if let Some(color) = &extras.plate_repeater_color {
+            into.repeater_color = Some(color.clone());
+        }
+    }
+    own
+}
+
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
 /// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). Generated
 /// Repeater colors then replace visible paints, including gradients, as direct copies do.
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
-    if let Some((stain, amount)) = stain(inst)
+    if let Some((_, amount)) = stain(inst)
         && let Some(fill) = inst.appearance.fill()
     {
-        let source_stain = inst.extras().plate_stain.as_deref().and_then(Paint::color).unwrap_or(stain);
+        let source_stain = inst.extras().plate_stain.as_deref().filter(|p| p.color().is_some()).unwrap_or(&fill.paint);
         tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain));
     }
     if let Some(color) = inst.extras().repeater_color.as_deref() {

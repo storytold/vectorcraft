@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Document, Effect, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind};
 
 use crate::addons::duotone::{Duotone, SwatchKinds};
 use crate::merged_params;
@@ -460,6 +460,12 @@ pub fn adjust(
             && let Some(it) = m.get_or_insert_with(|| n.clone()).appearance.items.get_mut(i)
         {
             map_paint(it.paint_mut(), &map, swatches);
+            // A brush makes its art from the paint the stroke had before a separation plate changed it.
+            if let AppearanceItem::Stroke(st) = it
+                && let Some(source) = st.plate_source.as_deref_mut()
+            {
+                map_paint(source, &map, swatches);
+            }
             it.effects_mut().retain(|e| !is_adjustment(&e.id));
         }
     }
@@ -667,6 +673,25 @@ mod tests {
         assert_eq!(out.appearance.items[1].paint().color().unwrap().to_hex(), "#ffffff");
         assert_eq!(out.appearance.items[0].paint(), p.appearance.items[0].paint());
         assert!(out.appearance.items[1].effects().is_empty());
+    }
+
+    /// On a separation plate a brush makes its art from the paint its stroke had before, so an
+    /// adjustment recolors that paint also where the plate shows no ink of it.
+    #[test]
+    fn adjust_recolors_the_source_paint_of_a_brushed_stroke_on_a_plate() {
+        let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let turn = || Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true };
+        let mut line = Node::path(NodeId(1), shapes::line((0.0, 0.0).into(), (10.0, 0.0).into()), Appearance::basic(Paint::None, red(), 1.0));
+        let stroke = line.appearance.stroke_mut().unwrap();
+        (stroke.paint, stroke.plate_source) = (Paint::solid(Color::WHITE), Some(Box::new(red())));
+        let source = |n: &Node| n.appearance.stroke().unwrap().plate_source.as_deref().unwrap().color().unwrap().to_hex();
+        let adjusted = |n: &Node| adjust(n, None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+
+        let mut group = Node::group(NodeId(2), vec![Arc::new(line.clone())]);
+        group.appearance.effects.push(turn());
+        assert_eq!(source(&adjusted(&group).children().unwrap()[0]), "#00ff00");
+        line.appearance.stroke_mut().unwrap().effects.push(turn());
+        assert_eq!(source(&adjusted(&line)), "#00ff00");
     }
 
     #[test]

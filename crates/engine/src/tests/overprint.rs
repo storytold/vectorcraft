@@ -565,16 +565,165 @@ fn separations_preview_separates_3d_art_in_the_pattern_tiles_an_envelope_bends()
     }
 }
 
-/// A 3D object in the art of a brush separates: in the art itself when it keeps its own colors, and
-/// in a symbol that an instance or an inline graphic in the art shows, whose colors the stroke does
-/// not change.
+/// Stores a scatter brush of `art` named "Marks" in `d` and returns the line from (20, `y`) to
+/// (80, `y`) that is painted with it in `paint`.
+fn marked_line(d: &mut Document, art: Node, colorization: vectorcraft_brush::Colorization, y: f64, paint: Paint) -> Node {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let kind = BrushKind::Scatter(Scatter { art, colorization, ..Default::default() });
+    vectorcraft_brush::store(d, &[Brush { name: "Marks".into(), kind }]);
+    let line = craft_geom::shapes::line((20.0, y).into(), (80.0, y).into());
+    let mut n = Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, paint, 1.0));
+    n.appearance.stroke_mut().unwrap().brush = Some("Marks".into());
+    n
+}
+
+/// A process ink paint.
+fn process(c: f32, m: f32, y: f32, k: f32) -> Paint {
+    Paint::solid(Color::cmyk(c, m, y, k))
+}
+
+/// The line of [`marked_line`] at `y` with black squares around small ones in `paint`: under Tints
+/// and Shades black stays black and the middle gray takes the stroke's color.
+fn framed_line(d: &mut Document, y: f64, paint: Paint) -> Node {
+    let frame = square(d, process(0.0, 0.0, 0.0, 1.0), None);
+    let middle = craft_geom::shapes::rectangle(craft_geom::Rect::new(37.0, 42.0, 53.0, 58.0));
+    let middle = Node::path(d.alloc_id(), middle, Appearance::basic(process(0.0, 0.0, 0.0, 0.5), Paint::None, 0.0));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(frame), Arc::new(middle)]);
+    marked_line(d, art, vectorcraft_brush::Colorization::TintsAndShades, y, paint)
+}
+
+/// Brush art that keeps its own colors shows on the plates of its inks, whatever the stroke is
+/// painted with, and art in the stroke's color on the plates of that color.
+#[test]
+fn separations_preview_separates_the_art_of_a_brush() {
+    use vectorcraft_brush::Colorization;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    let tiles = || pattern_paint("Tiles");
+    for (what, colorization, paint, inks) in [
+        ("its own colors", Colorization::None, spot("Red Ink"), ["Blue Ink"]),
+        ("its own colors on a pattern stroke", Colorization::None, tiles(), ["Blue Ink"]),
+        ("tints of the stroke", Colorization::Tints, spot("Red Ink"), ["Red Ink"]),
+    ] {
+        let mut d = spot_page();
+        let tile = square(&mut d, spot("Red Ink"), None);
+        d.patterns.push(PatternDef::new("Tiles", vec![Arc::new(tile)]));
+        let art = square(&mut d, spot("Blue Ink"), None);
+        let n = marked_line(&mut d, art, colorization, 50.0, paint);
+        let d = page_with(d, n);
+        let inked = previews_as_printed(&d, what);
+        let used: Vec<&str> = inked.iter().filter(|(_, n)| **n > 0).map(|(name, _)| *name).collect();
+        assert_eq!(used, inks, "{what}: {inked:?}");
+        // The art kept for one plate is not shown on another.
+        let mut r = Renderer::new();
+        for name in ["Red Ink", "Blue Ink", "Cyan"] {
+            assert!(plate_with_renderer(&mut r, &d, name) == plate(&d, name), "{what}: the {name} plate after another");
+        }
+    }
+}
+
+/// A brushed stroke that other art repaints or blends makes its brush art in the color that art
+/// gives it: an instance with a stain or with a stroke of its own, and the steps of a blend.
+#[test]
+fn separations_preview_separates_brush_art_in_the_color_other_art_gives_it() {
+    let (cyan, magenta) = (process(1.0, 0.0, 0.0, 0.0), process(0.0, 1.0, 0.0, 0.0));
+    let instance = |d: &mut Document| {
+        let art = Arc::new(framed_line(d, 50.0, magenta.clone()));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Line".into(), art });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY })
+    };
+    let mut d = spot_page();
+    let mut n = instance(&mut d);
+    n.appearance = Appearance::basic(cyan.clone(), Paint::None, 0.0).into();
+    let inked = previews_as_printed(&page_with(d, n), "a stained instance");
+    assert!(inked["Cyan"] > 100 && inked["Magenta"] == 0 && inked["Yellow"] == 0, "a stained instance: {inked:?}");
+
+    let mut d = spot_page();
+    let mut n = instance(&mut d);
+    n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke: Some(cyan.clone()), ..Default::default() }];
+    let inked = previews_as_printed(&page_with(d, n), "an instance with a stroke");
+    assert!(inked["Cyan"] > 100 && inked["Magenta"] == 0 && inked["Yellow"] == 0, "an instance with a stroke: {inked:?}");
+
+    // A full stain in a spot ink stays on the plate of that ink.
+    let mut d = spot_page();
+    let mark = square(&mut d, process(0.0, 0.0, 0.0, 1.0), None);
+    let line = marked_line(&mut d, mark, vectorcraft_brush::Colorization::Tints, 50.0, cyan.clone());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Marks".into(), art: Arc::new(line) });
+    let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Marks".into(), xf: Affine::IDENTITY });
+    n.appearance = Appearance::basic(spot("Red Ink"), Paint::None, 0.0).into();
+    let inked = previews_as_printed(&page_with(d, n), "a stain in a spot ink");
+    assert!(inked.iter().all(|(name, n)| (*n > 0) == (*name == "Red Ink")), "a stain in a spot ink: {inked:?}");
+
+    let mut d = spot_page();
+    let blend = blend_beside_a_plain_line(&mut d, cyan, magenta);
+    let inked = previews_as_printed(&page_with(d, blend), "a blend");
+    assert!(inked["Cyan"] > 100 && inked["Magenta"] > 100 && inked["Yellow"] == 0, "a blend: {inked:?}");
+}
+
+/// A new stain that looks like the old one on the visible plate still recolors the brushed strokes in
+/// the symbol: Hue Shift turns blue art to other hues for magenta and for yellow, which are both
+/// blank on Cyan.
+#[test]
+fn separations_preview_follows_a_new_stain_with_the_same_plate_gray() {
+    let mut d = spot_page();
+    let mark = square(&mut d, process(1.0, 0.5, 0.0, 0.0), None);
+    let key = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let line = marked_line(&mut d, mark, vectorcraft_brush::Colorization::HueShift { key }, 50.0, spot("Red Ink"));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Line".into(), art: Arc::new(art) });
+    let mut r = Renderer::new();
+    let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
+    let [magenta, yellow] = [process(0.0, 1.0, 0.0, 0.0), process(0.0, 0.0, 1.0, 0.0)].map(|stain| {
+        let mut n = n.clone();
+        n.appearance = Appearance::basic(stain.clone(), Paint::None, 0.0).into();
+        let page = page_with(d.clone(), n);
+        let shown = plate_with_renderer(&mut r, &page, "Cyan");
+        assert!(shown == plate(&page, "Cyan"), "{stain:?}");
+        shown
+    });
+    assert!(magenta != yellow, "the stains give the art other amounts of cyan");
+}
+
+/// A blend with one step from the line of [`framed_line`] in `brushed` to a plain line in `plain`.
+fn blend_beside_a_plain_line(d: &mut Document, plain: Paint, brushed: Paint) -> Node {
+    let line = craft_geom::shapes::line((20.0, 70.0).into(), (80.0, 70.0).into());
+    let plain = Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, plain, 1.0));
+    let brushed = framed_line(d, 30.0, brushed);
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(plain), Arc::new(brushed)], spec: Box::new(spec) })
+}
+
+/// A blend whose other key gets a brush between two frames draws its steps as a new renderer does,
+/// although its plain key stays the same object.
+#[test]
+fn separations_preview_follows_a_brush_added_to_a_blend() {
+    let mut d = spot_page();
+    let brushed = blend_beside_a_plain_line(&mut d, process(1.0, 0.0, 0.0, 0.0), process(0.0, 1.0, 0.0, 0.0));
+    let mut plain = brushed.clone();
+    let key = &mut plain.children_mut().unwrap()[1];
+    Arc::make_mut(key).appearance.stroke_mut().unwrap().brush = None;
+    let (before, after) = (page_with(d.clone(), plain), page_with(d, brushed));
+    let mut r = Renderer::new();
+    let first = plate_with_renderer(&mut r, &before, "Cyan");
+    let second = plate_with_renderer(&mut r, &after, "Cyan");
+    assert!(first != second, "the brush changes the steps");
+    assert!(second == plate(&after, "Cyan"), "the steps take the paint of the plain key");
+}
+
+/// A 3D object in the art of a brush separates: in the art itself, in a symbol that an instance or
+/// an inline graphic in the art shows, whose colors the stroke does not change, and in a blend or a
+/// group with an effect of such instances.
 #[test]
 fn separations_preview_separates_3d_art_in_brush_art() {
-    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_brush::Colorization;
     use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
 
     for (what, colorization) in [
         ("the art", Colorization::None),
+        ("the art", Colorization::Tints),
+        ("a group with an effect", Colorization::Tints),
+        ("a blend", Colorization::Tints),
         ("an instance", Colorization::None),
         ("an instance", Colorization::Tints),
         ("a half stained instance", Colorization::Tints),
@@ -586,15 +735,25 @@ fn separations_preview_separates_3d_art_in_brush_art() {
             block
         } else {
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Block".into(), art: Arc::new(block) });
-            let kind = if what.ends_with("instance") {
-                NodeKind::SymbolInstance { symbol: "Block".into(), xf: Affine::IDENTITY }
-            } else {
-                let style = CharStyle { size: 30.0, ..Default::default() };
-                let mut t = TextObject::point(craft_geom::Point::new(30.0, 65.0), "", style.clone());
-                t.runs = vec![TextRun::inline(InlineArt::new("Block"), style)];
-                NodeKind::Text(Box::new(t))
+            let instance = || NodeKind::SymbolInstance { symbol: "Block".into(), xf: Affine::IDENTITY };
+            let kind = match what {
+                "an inline graphic" => {
+                    let style = CharStyle { size: 30.0, ..Default::default() };
+                    let mut t = TextObject::point(craft_geom::Point::new(30.0, 65.0), "", style.clone());
+                    t.runs = vec![TextRun::inline(InlineArt::new("Block"), style)];
+                    NodeKind::Text(Box::new(t))
+                }
+                "a blend" => {
+                    let children = vec![Arc::new(Node::new(d.alloc_id(), instance())), Arc::new(Node::new(d.alloc_id(), instance()))];
+                    NodeKind::Blend { children, spec: Default::default() }
+                }
+                "a group with an effect" => NodeKind::Group { children: vec![Arc::new(Node::new(d.alloc_id(), instance()))], clip: false },
+                _ => instance(),
             };
             let mut n = Node::new(d.alloc_id(), kind);
+            if what.starts_with("a group") {
+                n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+            }
             if what.starts_with("a half stained") {
                 n.appearance = Appearance::basic(spot("Blue Ink"), Paint::None, 0.0).into();
                 n.appearance.fill_mut().unwrap().opacity = 0.5;
@@ -604,11 +763,7 @@ fn separations_preview_separates_3d_art_in_brush_art() {
         // An unpainted square gives the brush art its size.
         let size = square(&mut d, Paint::None, None);
         let art = Node::group(d.alloc_id(), vec![Arc::new(size), Arc::new(member)]);
-        let kind = BrushKind::Scatter(Scatter { art, colorization, ..Default::default() });
-        vectorcraft_brush::store(&mut d, &[Brush { name: "Blocks".into(), kind }]);
-        let line = craft_geom::shapes::line((20.0, 50.0).into(), (80.0, 50.0).into());
-        let mut n = Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, spot("Blue Ink"), 1.0));
-        n.appearance.stroke_mut().unwrap().brush = Some("Blocks".into());
+        let n = marked_line(&mut d, art, colorization, 50.0, spot("Blue Ink"));
         leaves_red_ink_blank(&page_with(d, n), &format!("{what} with {colorization:?}"));
     }
 }
