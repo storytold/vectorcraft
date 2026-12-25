@@ -933,9 +933,10 @@ impl Files {
         // or not the image is shown.
         let (spent, cost) = self.measured(&xml, left)?;
         // The colors usvg can't read, as in the SVG holding it (`import`).
-        let (colored, unread) = colors::readable(text, &xml);
-        // What changing them adds counts as text read, whether or not it is used.
-        if !self.count_text(self.text_with(text, colored.as_ref().map_or(0, String::len))) {
+        let (colored, unread, dropped) = colors::readable_counting(text, &xml);
+        // What changing them adds counts as text read, whether or not it is used, and each time where an
+        // entity repeats an element, though the text holds it once.
+        if !self.count_text(self.text_with(text, colored.as_ref().map_or(text.len(), String::len).saturating_add(dropped))) {
             return leave_out(&self.too_much_svg_read, true);
         }
         let note = |after: &roxmltree::Document| {
@@ -963,8 +964,7 @@ impl Files {
             }
         };
         // Its text with the custom properties worked out, unless that can't be read or is past a limit.
-        // What that adds counts as text read, whether or not it is used, and each time where an entity
-        // repeats an element, though the text holds it once.
+        // What that adds counts as text read, as above.
         let most = self.room_for(text);
         let mut room = most;
         let resolved = variables::resolve(text, text, &xml, &mut room);
@@ -1011,8 +1011,7 @@ impl Files {
         let groups = Groups { mixing, clip_paths: clip_path_ids(&xml) };
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
-        let repeated = edits.repeated();
-        let keyed = edits.apply(text);
+        let (keyed, repeated) = edits.apply_counting(text);
         // What the edits add counts as text read, as above. They leave the elements measured above.
         if !self.count_text(self.text_with(text, keyed.len().saturating_add(repeated))) {
             return leave_out(&self.too_much_svg_read, true);
@@ -1984,6 +1983,38 @@ mod tests {
         let transforms = grown(&doc(&links));
         assert!(transforms > 200 * 20, "{transforms}");
         assert!(grown(&image("style='opacity:1'", &format!("{links}{mixing}"))) >= again + transforms);
+        // Colors: 19 copies of `fill:inherit`, and the first in place of `fill:unset`.
+        assert_eq!(grown(&image("style='fill:unset'", "<g>")), 19 * 12 + 2);
+    }
+
+    /// The transforms written for what an entity repeats, and the names they get in style sheets, count as
+    /// they do where the file holds each copy.
+    #[test]
+    fn transforms_written_for_repeated_entities_count_as_those_of_copies() {
+        let grown = |svg: &str| {
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))), "{:?}", files.left_out());
+            files.svg_text.load(Ordering::Relaxed) - svg.len() as u64
+        };
+        let server = "<linearGradient id='a' gradientTransform='scale(2)'/>";
+        let sheet = "<style>[gradientTransform]{opacity:1}</style>";
+        for (before, repeated) in [
+            (server.to_string(), "<linearGradient href='#a'/>"),
+            // One that is empty is written over.
+            (server.to_string(), "<linearGradient href='#a' gradientTransform=''/>"),
+            // One with its own gets a copy under another name.
+            (format!("{sheet}{server}<linearGradient href='#a'/>"), "<linearGradient gradientTransform='scale(3)'/>"),
+            (format!("{server}<linearGradient href='#a'/>"), sheet),
+        ] {
+            let svg = |doctype: &str, copies: &str| {
+                format!(r#"{doctype}<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">{before}{copies}<rect width="1" height="1"/></svg>"#)
+            };
+            let entity = svg(&format!(r#"<!DOCTYPE svg [<!ENTITY r "{repeated}">]>"#), &"&r;".repeat(20));
+            let copies = svg("", &repeated.repeat(20));
+            assert!(grown(&copies) > grown(&svg("", repeated)), "{repeated}");
+            assert_eq!(grown(&entity), grown(&copies), "{repeated}");
+        }
     }
 
     /// SVG import's pixels through craft-image-codecs (#778) are those the image crate decoded:

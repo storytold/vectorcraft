@@ -680,14 +680,22 @@ pub(super) fn content(svg: &str, n: XNode) -> Option<std::ops::Range<usize>> {
 /// `svg` (its XML `xml`) with `edits` made, which take the variables out of its style sheets, without
 /// those in its `style` attributes, and with what the sheets set in the attributes ([`without_sheets`]).
 /// `None` when it can't be read then, has other elements, or takes more than `room`. With it, the bytes
-/// the last step writes again for elements an entity repeats.
-fn inline(svg: &str, xml: &roxmltree::Document, mut edits: Edits, warnings: &mut Vec<String>, room: &mut usize) -> Option<(String, usize)> {
+/// the last step writes again for elements an entity repeats; those the first one does go in `again`.
+fn inline(
+    svg: &str,
+    xml: &roxmltree::Document,
+    mut edits: Edits,
+    warnings: &mut Vec<String>,
+    room: &mut usize,
+    again: &mut usize,
+) -> Option<(String, usize)> {
     for n in xml.descendants().filter(XNode::is_element) {
         if let Some(css) = css::style(n).and_then(without_variables) {
             edits.set(svg, n, "style", &crate::xml_escape(&css));
         }
     }
-    let plain = edits.apply(svg);
+    let (plain, first) = edits.apply_counting(svg);
+    *again = first;
     let (text, repeated) = without_sheets(&plain, &super::parse(&plain).ok()?, warnings, room)?;
     let count = |xml: &roxmltree::Document| xml.descendants().filter(XNode::is_element).count();
     (count(&super::parse(&text).ok()?) == count(xml)).then_some((text, repeated))
@@ -723,7 +731,7 @@ pub(super) struct Resolved {
     /// The colors that can't be read, where there is no other.
     pub(super) unread: Unread,
     /// The bytes written that `svg` doesn't hold: those for an element an entity repeats, past the first
-    /// time, and all of them when it stays as it is written.
+    /// time, those of its style sheets where they stay as they are, and all of them when `svg` does.
     pub(super) dropped: usize,
 }
 
@@ -758,14 +766,19 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
         }
     }
     // The text to write in, whose elements are those of `xml`.
-    let (mut inlined, mut dropped) = (None, 0);
+    let (mut inlined, mut dropped, mut again) = (None, 0, 0);
     if sheets.iter().any(|(_, css)| select_written(css)) {
-        match inline(svg, xml, edits.clone(), &mut warnings, room) {
+        match inline(svg, xml, edits.clone(), &mut warnings, room, &mut again) {
             Some((text, repeated)) => {
-                (inlined, dropped) = (Some(text), repeated);
+                (inlined, dropped) = (Some(text), again + repeated);
                 edits = Edits::default();
             }
-            None => warnings.push("CSS rules that select by an attribute with a variable may not apply".into()),
+            None => {
+                // The style sheets' declarations were written all the same. Those that take all the room
+                // stop there, which says that already.
+                dropped = again.saturating_add(if *room > 0 { given - *room } else { 0 });
+                warnings.push("CSS rules that select by an attribute with a variable may not apply".into());
+            }
         }
     }
     let read = inlined.as_deref().map(super::parse).transpose().ok()?;
@@ -795,15 +808,16 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
         warnings.push(format!("CSS variables set on or around a <use> don't change what it shows: {names}"));
     }
     if edits.conflict() {
-        // The values were written all the same.
-        let values = MAX_ADDED - walk.scope.room;
-        let dropped = given - *room + values;
+        // The values were written all the same, some with the rest of the `style` they are in.
+        let values = (MAX_ADDED - walk.scope.room).max(edits.bytes());
+        let dropped = again.saturating_add(given - *room).saturating_add(values);
         *room = room.saturating_sub(values);
         return Some(Resolved { svg: svg.to_string(), warnings: vec![UNRESOLVED.into()], unread: Unread::default(), dropped });
     }
-    dropped += edits.repeated();
     let unread = walk.colors.unread;
-    match edits.apply(into) {
+    let (text, again) = edits.apply_counting(into);
+    dropped = dropped.saturating_add(again);
+    match text {
         std::borrow::Cow::Owned(svg) => Some(Resolved { svg, warnings, unread, dropped }),
         std::borrow::Cow::Borrowed(_) => inlined.map(|svg| Resolved { svg, warnings, unread, dropped }),
     }
@@ -854,6 +868,11 @@ mod tests {
         let mut room = 5000;
         let out = resolve(&svg, &svg, &xml, &mut room).unwrap();
         assert_eq!((out.svg == svg, out.warnings, room, out.dropped), (true, vec![UNRESOLVED.to_string()], 3000, 2000));
+        // In a `style`, with the rest of it: `opacity:1;font-family:…`.
+        let svg = svg.replace("font-family='var(--f)'", "style='opacity:1;font-family:var(--f)'");
+        let mut room = 5000;
+        let out = resolve(&svg, &svg, &crate::import::parse(&svg).unwrap(), &mut room).unwrap();
+        assert_eq!((out.svg == svg, out.warnings, room, out.dropped), (true, vec![UNRESOLVED.to_string()], 5000 - 2044, 2044));
     }
 
     /// What is written for an element an entity repeats counts as dropped past the first time. Nothing
@@ -862,19 +881,28 @@ mod tests {
     #[test]
     fn what_is_written_again_for_repeated_entities_counts_as_dropped() {
         let long = "a".repeat(1000);
-        let dropped = |repeated: &str, sheet: &str, body: &str| {
+        let warned = |repeated: &str, sheet: &str, body: &str| {
             let svg = format!(
                 r#"<!DOCTYPE svg [<!ENTITY r "<path {repeated}/>">]><svg xmlns="http://www.w3.org/2000/svg" style="--f:{long};--c:red"><style>{sheet}</style>{body}</svg>"#
             );
             let mut room = 5000;
             let out = resolve(&svg, &svg, &crate::import::parse(&svg).unwrap(), &mut room).unwrap();
-            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-            out.dropped
+            (out.dropped, out.warnings.len())
+        };
+        let dropped = |repeated: &str, sheet: &str, body: &str| {
+            let (dropped, warnings) = warned(repeated, sheet, body);
+            assert_eq!(warnings, 0);
+            dropped
         };
         assert_eq!(dropped("font-family='var(--f)'", "", "&r;&r;&r;"), 2 * long.len());
         let sheet = format!("path[style]{{stroke:red}}path{{font-family:{long}}}");
         // `stroke:red;`, `font-family:…;` and `opacity:1;`.
         assert_eq!(dropped("style='opacity:1'", &sheet, "&r;&r;&r;"), 2 * (11 + 13 + long.len() + 10));
+        // `opacity:1` without the variable, before the style sheet's `stroke:red;` and `opacity:1;` go in.
+        let sheet = "path[style]{stroke:red}";
+        assert_eq!(dropped("style='--g:0;opacity:1'", sheet, "&r;&r;&r;"), 2 * (9 + 11 + 10));
+        // Each has its own `style` written in one place, which is no XML: the style sheet stays.
+        assert_eq!(warned("", "path[style]{stroke:red}path{opacity:1}", "&r;&r;&r;"), (3 * 10, 1));
         assert_eq!(dropped("", "g{--g:var(--f)}", r#"<g/><g/><g fill="var(--c)"/>"#), 0);
         let sheet = format!("path[style]{{stroke:red}}path{{font-family:{long};fill:var(--c)}}");
         assert_eq!(dropped("", &sheet, "<path/><path/>"), 0);

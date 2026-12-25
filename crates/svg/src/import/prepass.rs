@@ -64,6 +64,10 @@ pub(crate) struct Edits {
     /// Declarations added to elements' `style`s, by element: (where they go, whether the element
     /// has a `style` attribute, the declarations, XML-escaped).
     styles: HashMap<roxmltree::NodeId, (usize, bool, String)>,
+    /// Where [`Edits::once`] has put a text, and what for.
+    placed: HashSet<(usize, String)>,
+    /// The bytes of the texts [`Edits::once`] left out.
+    again: usize,
 }
 
 #[cfg(test)]
@@ -125,6 +129,17 @@ impl Edits {
         self.list.push((range, text));
     }
 
+    /// Put `text` (XML-escaped already) in place of `range`, for `what` of the element or text at `at`,
+    /// where an entity may repeat it: only the first of the texts for one `what` at one place is written.
+    /// [`Edits::apply_counting`] counts the others.
+    pub(super) fn once(&mut self, at: usize, what: &str, range: std::ops::Range<usize>, text: String) {
+        if self.placed.insert((at, what.to_string())) {
+            self.list.push((range, text));
+        } else {
+            self.again += text.len();
+        }
+    }
+
     /// Set the value of attribute `a` to `value` (XML-escaped already).
     pub(crate) fn set_value(&mut self, a: roxmltree::Attribute, value: &str) {
         self.list.push((a.range_value(), value.to_string()));
@@ -151,35 +166,42 @@ impl Edits {
         self.list.iter().filter(|(r, _)| !r.is_empty()).any(|(r, text)| made.insert(r.start, text).is_some_and(|other| other != text))
     }
 
-    /// The bytes of the texts [`Edits::apply`] doesn't write, as they replace what another already does
-    /// (where an entity repeats the element).
-    pub(super) fn repeated(&self) -> usize {
-        let mut made = HashSet::new();
-        self.list.iter().filter(|(r, _)| !r.is_empty() && !made.insert(r.start)).map(|(_, text)| text.len()).sum()
+    /// The bytes of the texts replaced and inserted, for edits that are given up.
+    pub(super) fn bytes(&self) -> usize {
+        self.list.iter().map(|(_, text)| text.len()).sum::<usize>() + self.again
     }
 
     /// `svg` with the edits made; overlapping ones and ranges off character boundaries are
     /// skipped.
-    pub(super) fn apply(mut self, svg: &str) -> Cow<'_, str> {
+    pub(super) fn apply(self, svg: &str) -> Cow<'_, str> {
+        self.apply_counting(svg).0
+    }
+
+    /// [`Edits::apply`], with the bytes of the texts it doesn't write: those for an element an entity
+    /// repeats, past the first time.
+    pub(super) fn apply_counting(mut self, svg: &str) -> (Cow<'_, str>, usize) {
         self.list.append(&mut self.id_edits);
         for (at, has_style, decls) in std::mem::take(&mut self.styles).into_values() {
             self.insert(at, if has_style { decls } else { format!(" style=\"{}\"", decls.strip_prefix(';').unwrap_or(&decls)) });
         }
         if self.list.is_empty() {
-            return svg.into();
+            return (svg.into(), self.again);
         }
         // Stable: inserts at one place keep their order.
         self.list.sort_by_key(|(r, _)| (r.start, r.end));
         let mut out = String::with_capacity(svg.len() + self.list.iter().map(|(_, t)| t.len()).sum::<usize>());
-        let mut last = 0;
+        let (mut last, mut again) = (0, self.again);
         for (r, text) in self.list {
-            let (Some(part), Some(_)) = (svg.get(last..r.start), svg.get(r.clone())) else { continue };
+            let (Some(part), Some(_)) = (svg.get(last..r.start), svg.get(r.clone())) else {
+                again += text.len();
+                continue;
+            };
             out.push_str(part);
             out.push_str(&text);
             last = r.end;
         }
         out.push_str(svg.get(last..).unwrap_or(""));
-        out.into()
+        (out.into(), again)
     }
 }
 
@@ -444,13 +466,13 @@ fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mu
 /// `svg` (its XML `xml`) with what its style sheets set in `style` attributes instead, so that attributes
 /// written later don't change what the selectors match. The text that takes comes out of `room`, in
 /// bytes; `None`, with none left, when it is more. With it, the bytes written again for elements an entity
-/// repeats ([`Edits::repeated`]).
+/// repeats ([`Edits::apply_counting`]).
 pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>, room: &mut usize) -> Option<(String, usize)> {
     let mut edits = Edits::default();
     not_rules(svg, xml, &css::Styles::new(xml), &mut edits, room)?;
     id_styles::preserve_within(svg, xml, &mut edits, warnings, room).ok()?;
-    let repeated = edits.repeated();
-    Some((edits.apply(svg).into_owned(), repeated))
+    let (text, repeated) = edits.apply_counting(svg);
+    Some((text.into_owned(), repeated))
 }
 
 /// The elements that are objects (what [`hidden_objects`] shows).
