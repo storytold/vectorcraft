@@ -560,15 +560,18 @@ fn prop_list(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Pairs { parent: 0, pairs })
 }
 
+/// The attributes of an object or a style, headed like [`prop_list`] in every version.
 fn elem_props(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    if x.version >= 9 {
-        x.c.skip(2)?;
-    }
+    let capacity = x.c.u16()?;
     let count = x.c.u16()?;
     x.c.skip(2)?;
     let parent = x.c.id()?;
     let _name = x.c.id()?;
     let pairs = read_pairs(x, count)?;
+    if x.version <= 8 {
+        let extra = u32::from(capacity.saturating_sub(count));
+        x.c.skip(mul_size(extra, 4, x.limits.max_decompressed)?)?;
+    }
     Ok(Rec::Pairs { parent, pairs })
 }
 
@@ -1546,6 +1549,40 @@ mod tests {
         let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
         assert!(matches!(custom(&mut ctx), Ok(Rec::Fill(FillRec::Custom { color: 0x1_0F00, width: None }))));
         assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
+
+    #[test]
+    fn an_attribute_list_leaves_the_next_record_aligned_in_every_version() {
+        // Two pairs in a list with room for two, two in a list with room for three, and none.
+        let full = [0, 2, 0, 2, 0, 2, 0, 5, 0, 6, 0, 1, 0, 7, 0, 2, 0, 9];
+        let spare = [0, 3, 0, 2, 0, 3, 0, 5, 0, 6, 0, 1, 0, 7, 0, 2, 0, 9];
+        let empty = [0, 0, 0, 0, 0, 0, 0, 5, 0, 6];
+        let two = [(1, 7), (2, 9)];
+        for name in ["ElemPropLst", "StylePropLst"] {
+            for version in 8..=11 {
+                for (record, unused, expected) in [(&full[..], 0, &two[..]), (&spare[..], 4, &two[..]), (&empty[..], 0, &[][..])] {
+                    let mut bytes = record.to_vec();
+                    if version == 8 {
+                        // Not zero, so a reader that takes it for a record is caught.
+                        bytes.extend(std::iter::repeat_n(0x5A, unused));
+                    }
+                    bytes.extend_from_slice(&[0, 0, 0, 7]);
+                    let mut cursor = Cur::new(&bytes);
+                    let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+                    let Ok(Rec::Pairs { parent: 5, pairs }) = read_one(&mut ctx, name) else { panic!("{name} v{version} {record:?}") };
+                    assert_eq!(pairs, expected, "{name} v{version}");
+                    assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{name} v{version} {record:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_8_attribute_list_with_more_room_than_the_file_is_refused() {
+        let mut cursor = Cur::new(&[0xff, 0xff, 0, 1, 0xff, 0xff, 0, 5, 0, 6, 0, 1, 0, 7]);
+        let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, items: 0 };
+        let error = read_one(&mut ctx, "ElemPropLst").unwrap_err().to_string();
+        assert_eq!(error, "the FreeHand file is cut off in a record");
     }
 
     #[test]
