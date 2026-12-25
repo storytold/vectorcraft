@@ -23,7 +23,7 @@ use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
-use craft::ui::shell::{AppShell, CanvasPanel, Slot};
+use craft::ui::shell::{AppShell, CanvasPanel, Slot, SlotSize};
 use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
 use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
@@ -35,9 +35,9 @@ use super::i18n::LangExt;
 use super::services::{Services, browsable_url};
 use super::state::SYSTEM_CLIPBOARD_POLL;
 use super::{
-    Arc, AutomationRoots, ControlRequest, Receiver, Session, UiState, VectorcraftApp, View, ViewInfo, background, canvas, chrome, credits, dialogs,
-    edits, export_progress, file_access, file_asks, fileio, font_menu, i18n, io, menus, opening, palette, panel_docking, panels, place, placing,
-    plugin_runs, prefs_dialog, recovery, retype_runs, screen_color, shortcuts, theme, trace_runs, unsaved, updates_ui,
+    Arc, AutomationRoots, ControlRequest, Receiver, Session, UiState, VectorcraftApp, View, ViewInfo, application_frame, background, canvas, chrome,
+    credits, dialogs, edits, export_progress, file_access, file_asks, fileio, font_menu, i18n, io, menus, opening, palette, panel_docking, panels,
+    place, placing, plugin_runs, prefs_dialog, recovery, retype_runs, screen_color, shortcuts, theme, trace_runs, unsaved, updates_ui,
 };
 
 mod commands;
@@ -153,6 +153,7 @@ impl VectorcraftApp {
                 worker: None,
                 worker_started: false,
                 slices: None,
+                slice_reach: None,
                 print_tiling: None,
                 print_tiling_failed: None,
                 print_ppd_watch: Default::default(),
@@ -194,11 +195,14 @@ impl VectorcraftApp {
                 grab: None,
                 kept_copy: false,
                 carry_target: None,
+                type_places: Default::default(),
                 carry_cursor: None,
                 last_drag: None,
                 brush_rest: None,
                 brush_press: false,
                 escaped_press: false,
+                screen_press: None,
+                screen_sample: None,
                 press_selection: None,
                 pressed_at: None,
                 pointer_presses_at: None,
@@ -285,6 +289,7 @@ impl VectorcraftApp {
             pending_url: None,
             titlebar_from_env: false,
             desktop_keeps_frame: false,
+            frame: Default::default(),
             graphics_adapter: None,
             beacon: &crate::hang_beacon::BEACON,
             place: Default::default(),
@@ -305,8 +310,11 @@ impl VectorcraftApp {
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
+            retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            artcraft_account: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             font_library: Default::default(),
@@ -515,7 +523,10 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
+        // Before the search done as well: a marquee's result is not for a scan mode that another tool ended.
+        crate::panels::retype::scan::sync(self);
         retype_runs::poll(self);
+        crate::panels::retype::scan::sync(self);
         crate::panels::retype::similar::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
         // pass does.
@@ -588,6 +599,7 @@ impl VectorcraftApp {
         }
         // Before any of its keys is taken out.
         menus::model::note_input(self, raw);
+        crate::doc_windows::note_input(self, ctx, raw);
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
         self.check_text_pastes(ctx, raw);
     }
@@ -791,6 +803,8 @@ impl VectorcraftApp {
         crate::menus::reveal_covered_changes(self);
         // A selection made on the canvas drops the rows picked in the Links panel, which may be closed.
         crate::panels::links::drop_stale_picks(self);
+        // So does a graphic deleted outside a command (a script), with the 3D and Materials panel closed.
+        crate::panels::three_d::drop_stale_pick(self);
         crate::scripts_menu::poll(self, ctx);
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An
@@ -877,6 +891,7 @@ impl VectorcraftApp {
         crate::language_packs::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
+        crate::artcraft_account::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -920,6 +935,11 @@ impl VectorcraftApp {
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
         self.clear_stale_home();
+        application_frame::float_documents(self, ui);
+        if application_frame::see_through(self) && !menus::home_showing(self) {
+            application_frame::empty_middle(self, ui);
+            return;
+        }
         let opening = !self.opening.pending.is_empty();
         let presenting = self.ui.presenting();
         let large_tabs = self.session.prefs.large_tabs;
@@ -973,16 +993,11 @@ impl VectorcraftApp {
         });
     }
 
-    /// The bars over the current document's canvas, inside the rulers, so the rulers and scroll bars stay uncovered.
-    /// `floats` is as in [`Self::canvas_body`].
+    /// The bars over the current document's canvas ([`chrome::canvas_bars`]) while the canvas panel shows it. `floats` is
+    /// as in [`Self::canvas_body`].
     fn canvas_bars(&mut self, ui: &mut egui::Ui, floats: bool) {
-        if !self.ui.presenting()
-            && !floats
-            && !menus::home_showing(self)
-            && let Some(view) = self.canvas_view()
-        {
-            chrome::isolation_bar(self, ui, view.rect);
-            crate::language_packs::bar(self, ui, view.rect);
+        if !self.ui.presenting() && !floats && !menus::home_showing(self) {
+            chrome::canvas_bars(self, ui);
         }
     }
 
@@ -1072,12 +1087,12 @@ impl VectorcraftApp {
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
         panels::plugin_panel::tidy(self);
-        let given = self.ui.screen_mode();
+        let given = application_frame::shell_mode(self);
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
-            .title_bar_if(true, |app| chrome::title_version(app, &ctx), chrome::app_bar)
+            .title_bar_if(application_frame::app_bar_shows(self), |app| chrome::title_version(app, &ctx), chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
                 |app| chrome::control_version(app, &ctx),
@@ -1098,6 +1113,13 @@ impl VectorcraftApp {
                 |app| chrome::hint_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::hint_bar(app, ui);
+                },
+            )
+            .bottom(
+                Slot::new(chrome::DOCUMENT_BAR_SLOT).size(SlotSize::Content).visible(chrome::document_bar_visible(self)),
+                |app| chrome::document_bar_version(app, &ctx),
+                |ui, _cx, app: &mut VectorcraftApp| {
+                    chrome::document_bar(app, ui);
                 },
             )
             .window_title(window_title)
@@ -1174,6 +1196,7 @@ impl VectorcraftApp {
         crate::cursors::trim_window_images(&ctx);
         // Last, over everything: the screen colour picker's loupe and capture windows.
         screen_color::show(self, ui);
+        application_frame::note_layers(self, &ctx);
         (t0, step_held)
     }
 
@@ -1301,7 +1324,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(MenuTitlePad::Control);
     // The title bar and the panel headers keep the arrow, over the menu titles too, as production's did.
     root.values.set(MoveBandCursor::Arrow);
-    // Standard-size tab titles use the condensed tab-title face where available. They use the label's semibold face
+    // Document tab titles use the condensed tab-title face where available. They use the label's semibold face
     // otherwise or with Regular-Width Tab Titles on. The `*` uses the title's face.
     root.values.set(DocumentTabLook::Semibold);
     root.values.set(if prefs.regular_width_tab_titles { TabTitleWidth::Regular } else { TabTitleWidth::Condensed });

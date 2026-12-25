@@ -499,6 +499,13 @@ impl Background {
         self.hide(Kind::Save)
     }
 
+    /// Hides document `uid`'s saves in progress from the progress window (they go on).
+    pub(crate) fn hide_saves_of(&mut self, uid: u64) {
+        for j in self.jobs.iter_mut().filter(|j| j.kind == Kind::Save && j.doc == Some(uid)) {
+            j.hidden = true;
+        }
+    }
+
     /// Has a [`look_up`] not reported yet?
     pub(crate) fn looking_up(&self) -> bool {
         self.awaits() || !self.lookups.is_empty()
@@ -571,6 +578,12 @@ pub fn run_saving(
     start(app, enabled, label, Some(doc), Some(progress), Kind::Save, work, then)
 }
 
+/// Whether an enabled job goes to the worker now: false on the web, in tests without a shared
+/// writer and in [`in_foreground`], where [`run`] does the work at once.
+pub(crate) fn has_worker(app: &VectorcraftApp) -> bool {
+    app.services.write_shared.is_some() && !app.background.foreground && app.services.download.is_none()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start(
     app: &mut VectorcraftApp,
@@ -583,7 +596,7 @@ fn start(
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let work: Work = Box::new(work);
-    let shared = app.services.write_shared.clone().filter(|_| enabled && !app.background.foreground && app.services.download.is_none());
+    let shared = app.services.write_shared.clone().filter(|_| enabled && has_worker(app));
     if let Some(write) = shared {
         let id = app.background.next_id;
         let jobs = app.jobs();
@@ -1205,7 +1218,13 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
                 (Some(share), None)
             } else if total > 1 {
                 // One step says nothing a spinner doesn't: the bar would sit at 0 % until the file is written.
-                let step = if progress.counts_files() { tl!("File {n} of {total}") } else { tl!("Artboard {n} of {total}") };
+                let step = if progress.counts_assets() {
+                    tl!("Asset {n} of {total}")
+                } else if progress.counts_files() {
+                    tl!("File {n} of {total}")
+                } else {
+                    tl!("Artboard {n} of {total}")
+                };
                 let counts = crate::i18n::fmt(step, &[("n", &(done + 1).min(total).to_string()), ("total", &total.to_string())]);
                 (Some(share), Some(counts.to_string()))
             } else {

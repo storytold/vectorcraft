@@ -183,6 +183,7 @@ impl Renderer {
             live: live::LiveCache::default(),
             knockout: false,
             shape_of: 0,
+            apart_of: 0,
             fx_arts: FrameCache::new(lru::FX_ART_BUDGET, 256),
             three_d_draft: false,
             measured: PtrMap::default(),
@@ -198,6 +199,7 @@ impl Renderer {
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
+            rasterize_bounds: PtrMap::default(),
             shown_bounds: PtrMap::default(),
             shown_kept: 0,
             #[cfg(test)]
@@ -684,6 +686,8 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.knockout_passes = 0;
+        // No knockout element is drawn yet: another object can be at the same address by now.
+        (self.shape_of, self.apart_of) = (0, 0);
         self.shared_masks = Default::default();
         self.mask_art_depth = 0;
         self.masks_retried = 0;

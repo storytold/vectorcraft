@@ -53,6 +53,8 @@ mod mac_apple_events;
 mod mac_color_space;
 #[cfg(target_os = "macos")]
 mod mac_fonts;
+#[cfg(all(target_os = "macos", feature = "wgpu"))]
+mod mac_frame;
 mod mac_tablet;
 #[cfg(target_os = "macos")]
 mod mac_window;
@@ -341,6 +343,9 @@ struct App {
     /// renderer of a start with no Metal adapter has none (#11042).
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
     metal_layers: bool,
+    /// The main window over the desktop while Window › Application Frame is off.
+    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+    mac_frame: mac_frame::MacFrame,
 }
 
 /// `vectorcraft --help`. Headless work (convert, run, MCP) is `vectorcraft-cli`'s.
@@ -1156,6 +1161,11 @@ fn main() -> std::process::ExitCode {
                 load_prefs(&mut app, &settings);
                 app.titlebar_from_env = titlebar_from_env;
                 app.desktop_keeps_frame = desktop_keeps_frame;
+                // The OpenGL renderer's window has no transparent background.
+                #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                if cc.wgpu_render_state.is_some() {
+                    app.support_frame_off();
+                }
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 #[cfg(windows)]
                 ctx.add_plugin(host_services::WindowsClipboardRouting::default());
@@ -1357,6 +1367,10 @@ fn main() -> std::process::ExitCode {
                 {
                     app = app.with_agents(agents);
                 }
+                // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
+                if !nightly && prefs_enabled() {
+                    app.services.artcraft = host_services::artcraft();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
@@ -1416,6 +1430,8 @@ fn main() -> std::process::ExitCode {
                     _caps_lock: caps_lock,
                     #[cfg(all(target_os = "macos", feature = "wgpu"))]
                     metal_layers: cc.wgpu_render_state.is_some(),
+                    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                    mac_frame: Default::default(),
                 }))
             }),
         )

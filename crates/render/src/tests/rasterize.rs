@@ -4,7 +4,7 @@
 use craft_geom::{Anchor, PathData, Point, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Effect, Node};
+use vectorcraft_doc::{Appearance, CharStyle, Effect, ImageBlob, ImageObject, Node};
 
 use crate::*;
 
@@ -421,6 +421,172 @@ fn rasterize_takes_in_brush_art_wider_than_the_stroke() {
     assert!(pixel(&r, 100, 52)[3] > 128, "{:?}", pixel(&r, 100, 52));
 }
 
+/// Give the 3 pt. Round brush of `d` a round nib of `size` pt.
+fn set_nib(d: &mut Document, size: f64) {
+    let mut lib = vectorcraft_brush::library(d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = size;
+    vectorcraft_brush::store(d, &lib);
+}
+
+/// An effect on a brushed stroke itself is made over all of the brush art, here a 40 pt nib on a
+/// 1 pt stroke: along the path, along the path a Transform effect of the object or of the stroke
+/// makes, and with an arrowhead on the stroke. Feather, Inner Glow and Create Clipping Mask cut the
+/// art to its own outline. The brush art is made and measured once for two frames, and measured
+/// once when the brush cache has no room for it.
+#[test]
+fn effects_of_a_brushed_stroke_hold_its_brush_art() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 90}), visible: true };
+    let glow = json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 4, "source": "center"});
+    let effects = [
+        ("rasterize", json!({})),
+        ("rasterize", json!({"clippingMask": true})),
+        ("blur.gaussian", json!({"radius": 2})),
+        ("stylize.feather", json!({"radius": 2})),
+        ("stylize.innerGlow", glow),
+    ];
+    for (id, params) in effects {
+        for what in ["plain", "moved object", "moved stroke", "arrowhead"] {
+            let mut d = Document::new(200.0, 100.0);
+            set_nib(&mut d, 40.0);
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let st = ap.stroke_mut().unwrap();
+            st.brush = Some("3 pt. Round".into());
+            match what {
+                "moved stroke" => st.effects.push(moved.clone()),
+                "arrowhead" => st.start_arrow = Some(vectorcraft_doc::Arrowhead::Triangle),
+                _ => {}
+            }
+            st.effects.push(Effect { id: id.into(), params: params.clone(), visible: true });
+            let mut n = Node::path(d.alloc_id(), shapes::line((40.0, 30.0).into(), (40.0, 70.0).into()), ap);
+            if what == "moved object" {
+                n.appearance.effects.push(moved.clone());
+            }
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+            let case = format!("{id} {params}, {what}");
+            // What two frames of a renderer draw, and how many times it had made and measured brush
+            // art after each. The cache of the art of the second renderer has no room.
+            let [kept, full] = super::widelayer::with_bounds_kept(|| {
+                [false, true].map(|full| {
+                    let mut r = Renderer::new();
+                    if full {
+                        r.brushes.entries = FrameCache::new(0, 0);
+                    }
+                    [1, 2].map(|_| {
+                        let drawn = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+                        (drawn, r.brushes.made, r.brushes.measured)
+                    })
+                })
+            });
+            let first = &kept[0].0;
+            // 15.5 pt right of the line, inside the nib's 20 pt.
+            let (nib, before) = if what.starts_with("moved") { (145, 55) } else { (55, 145) };
+            let drawn = pixel(first, nib, 50);
+            assert!(drawn[3] > 240, "{case}: {drawn:?}");
+            assert_eq!(drawn[0] > 200, id == "stylize.innerGlow", "{case}: the glow is red there: {drawn:?}");
+            assert_eq!(pixel(first, before, 50)[3], 0, "{case}");
+            for (what, frames) in [("room", &kept), ("no room", &full)] {
+                for (drawn, _, measured) in frames {
+                    assert!(drawn.pixels == first.pixels, "{case}, {what}: every frame draws the same");
+                    assert_eq!(*measured, 1, "{case}, {what}: the brush art is measured once");
+                }
+            }
+            assert_eq!([kept[0].1, kept[1].1], [1, 1], "{case}: the brush art measured is the art drawn");
+        }
+    }
+}
+
+/// Inner Glow and Feather in the effects of a stroke that scatters a clip group follow the round art
+/// in it, which leaves the corners of its square clipping path clear.
+#[test]
+fn effects_of_a_brushed_stroke_follow_the_clipped_art_it_scatters() {
+    let glow = json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 4, "source": "center"});
+    let [glowing, feathered] = [("stylize.innerGlow", glow), ("stylize.feather", json!({"radius": 4}))].map(|(id, params)| {
+        let mut d = Document::new(120.0, 100.0);
+        let disc = shapes::ellipse(Rect::new(-20.0, -20.0, 20.0, 20.0));
+        let disc = Node::path(d.alloc_id(), disc, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let square = shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 20.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::None, Paint::None, 0.0));
+        let art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(square), Arc::new(disc)], clip: true });
+        let mut lib = vectorcraft_brush::library(&d);
+        let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+        lib.push(vectorcraft_brush::Brush { name: "Discs".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let st = ap.stroke_mut().unwrap();
+        st.brush = Some("Discs".into());
+        // The glow covers half opaque art at its own full strength.
+        st.opacity = if id == "stylize.innerGlow" { 0.5 } else { 1.0 };
+        st.effects.push(Effect { id: id.into(), params, visible: true });
+        // As long as the disc is wide, so one copy lies at the middle of the line.
+        let n = Node::path(d.alloc_id(), shapes::line((40.0, 50.0).into(), (80.0, 50.0).into()), ap);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        Renderer::new().render(&d, 120, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() })
+    });
+    let center = pixel(&glowing, 60, 50);
+    assert!(center[0] > 200 && center[3] > 240, "the glow is red over the disc: {center:?}");
+    assert_eq!(pixel(&glowing, 43, 33)[3], 0, "and paints nothing in the corner of the square");
+    assert!(pixel(&feathered, 60, 50)[3] > 240, "{:?}", pixel(&feathered, 60, 50));
+    // 1 pt inside the disc and 6 pt inside the square.
+    let edge = pixel(&feathered, 73, 63)[3];
+    assert!((1..110).contains(&edge), "the disc fades to its edge: {edge}");
+}
+
+/// A stroke whose width profile is zero all along paints nothing plain. The image of a Rasterize on
+/// white of its brush art starts at the art, which takes no width from the profile.
+#[test]
+fn the_image_of_a_brushed_stroke_without_a_plain_line_holds_the_brush_art_alone() {
+    let mut d = Document::new(200.0, 100.0);
+    set_nib(&mut d, 40.0);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let st = ap.stroke_mut().unwrap();
+    st.brush = Some("3 pt. Round".into());
+    st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+    st.effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+    let n = Node::path(d.alloc_id(), shapes::line((140.0, 40.0).into(), (140.0, 60.0).into()), ap);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let r = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+    assert_eq!(pixel(&r, 155, 50), [0, 0, 0, 255], "inside the nib");
+    assert_eq!(pixel(&r, 122, 22), [255; 4], "the image is white in the corner of the nib's box");
+    assert_eq!(pixel(&r, 50, 10)[3], 0, "and ends at that box");
+}
+
+/// A renderer that drew the Rasterize image of a group or a symbol instance keeps its bounds, and
+/// measures it again when the brush of a path in it changes while the object stays the same.
+#[test]
+fn a_rasterize_image_grows_with_the_brush_of_the_paths_in_it() {
+    for what in ["a group", "a symbol instance"] {
+        let mut d = Document::new(200.0, 100.0);
+        set_nib(&mut d, 10.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let line = Node::path(d.alloc_id(), shapes::line((60.0, 50.0).into(), (140.0, 50.0).into()), ap);
+        let mut object = if what == "a group" {
+            Node::group(d.alloc_id(), vec![Arc::new(line)])
+        } else {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line) });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY })
+        };
+        object.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, object).unwrap();
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let mut r = Renderer::new();
+        // 12 pt below the line: outside a 10 pt nib and inside a 40 pt one.
+        assert_eq!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3], 0, "{what}");
+        assert_eq!(r.rasterize_bounds.len(), 1, "{what}");
+        set_nib(&mut d, 40.0);
+        assert!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3] > 250, "{what}");
+    }
+}
+
 #[test]
 fn rasterize_takes_in_type_that_its_own_fills_effects_move() {
     // "IIII" is set at 40 pt from x 5 pt with a red fill of its own under the characters, and a
@@ -747,7 +913,11 @@ fn rasterize_then_shadow_then_copying_transform_makes_the_image_once() {
 /// [`doc`] of the [`triangle`] with the effects `fx` in a group with the effects `around`, at
 /// 72 ppi.
 fn in_group(fx: &[(&str, Value)], around: &[(&str, Value)]) -> Document {
-    let mut d = doc(triangle(), fx, 72.0);
+    grouped(doc(triangle(), fx, 72.0), around)
+}
+
+/// `d` with its first object in a group with the effects `around`.
+fn grouped(mut d: Document, around: &[(&str, Value)]) -> Document {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     let member = d.children_mut(Some(l)).unwrap().remove(0);
@@ -861,6 +1031,261 @@ fn copies_of_an_image_of_copies_are_drawn_within_the_limit() {
     assert!((2..=6).contains(&images), "{images}");
     // The 20 pt triangle over 10..80 pt, moved 5 pt to the right.
     assert_eq!((pixel(&r, 80, 75)[3], pixel(&r, 80, 90)[3], pixel(&r, 5, 40)[3]), (255, 0, 0));
+}
+
+/// What [`art_doc`] makes: a red letter, or an image of 7 × 7 pixels over 10..30 pt, each of a color
+/// of its own.
+#[derive(Clone, Copy, Debug)]
+enum Art {
+    Type,
+    Image,
+}
+
+const ARTS: [Art; 2] = [Art::Type, Art::Image];
+
+/// [`stacked`] for type or an image: one object of `art` for each list of effects in `each`, the
+/// first lowest.
+fn art_doc(art: Art, each: &[Vec<(&str, Value)>]) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    d.raster_effects_ppi = 72.0;
+    let raw: Vec<u8> = (0..49u8).flat_map(|i| [i % 7 * 36, i / 7 * 36, 128, 255]).collect();
+    let pixels = craft_image_codecs::Image::from_raw(7, 7, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let mut png = vec![];
+    png.extend_from_slice(
+        &craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap(),
+    );
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+    let l = d.layers[0].id;
+    for (i, fx) in each.iter().enumerate() {
+        let kind = match art {
+            Art::Type => {
+                let style = CharStyle { size: 30.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..Default::default() };
+                NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 30.0), "R", style)))
+            }
+            Art::Image => NodeKind::Image(Box::new(ImageObject {
+                key: "pic".into(),
+                width: 7,
+                height: 7,
+                xf: Affine::translate((10.0, 10.0)) * Affine::scale(20.0 / 7.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        };
+        let mut n = Node::new(d.alloc_id(), kind);
+        n.appearance.effects = fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        d.insert(Some(l), i, n).unwrap();
+    }
+    d
+}
+
+/// The first object of `d`.
+fn first(d: &Document) -> Node {
+    (*d.layers[0].children().unwrap()[0]).clone()
+}
+
+/// Checks that `r` and `want` are the same picture, but for rounding, and that it shows color.
+fn assert_same_picture(r: &Rendered, want: &Rendered, what: &str) {
+    assert_eq!(r.pixels.len(), want.pixels.len(), "{what}");
+    assert!(r.pixels.chunks(4).any(|p| p[3] == 255 && p[0] != p[1]), "{what}: the art is drawn");
+    let off = r.pixels.iter().zip(&want.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+    assert_eq!(off, 0, "{what}");
+}
+
+/// A Rasterize effect on white, with a point of room around the art, before any others.
+fn white_raster() -> (&'static str, Value) {
+    ("rasterize", hard(json!({"background": "white", "addAround": 1})))
+}
+
+/// A Transform effect after a Rasterize effect of type or an image turns or stretches the image that
+/// effect makes, its pixel grid included: the canvas draws what the object without the Transform
+/// effect draws, moved by a map about the center of the art.
+#[test]
+fn a_transform_after_rasterize_moves_the_image_of_type_and_images() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let cases = [
+        (json!({"rotate": 90}), Affine::rotate(-90f64.to_radians())),
+        (json!({"rotate": 30}), Affine::rotate(-30f64.to_radians())),
+        (json!({"scaleH": 200, "scaleV": 100}), Affine::scale_non_uniform(2.0, 1.0)),
+    ];
+    for art in ARTS {
+        let before = art_doc(art, &[vec![white_raster()]]);
+        for (params, turn) in &cases {
+            let what = format!("{art:?} {params}");
+            // A quarter turn leaves the center of the art's box where it is.
+            let turned = art_doc(art, &[vec![("distort.transform", json!({"rotate": 90}))]]);
+            let c = crate::drawn_bounds(&turned, &first(&turned)).unwrap().center().to_vec2();
+            let map = Affine::translate(c) * *turn * Affine::translate(-c);
+            let d = art_doc(art, &[vec![white_raster(), ("distort.transform", params.clone())]]);
+            let want = Renderer::new().render(&before, 300, 300, Affine::scale(5.0) * map, &opts);
+            assert_same_picture(&draw(&d, 5.0, 300), &want, &what);
+            // It is measured where it is drawn.
+            let (b, image) = (crate::drawn_bounds(&d, &first(&d)).unwrap(), crate::drawn_bounds(&before, &first(&before)).unwrap());
+            let at = map.transform_rect_bbox(image);
+            let off = [b.x0 - at.x0, b.y0 - at.y0, b.x1 - at.x1, b.y1 - at.y1].iter().filter(|d| d.abs() > 1e-6).count();
+            assert_eq!(off, 0, "{what}: {b:?} {at:?}");
+        }
+    }
+}
+
+/// A Transform effect after a Rasterize effect of type or an image turns the image about the center of
+/// the letters or of the image's frame, also when a stroke's own effects move or copy the stroke away
+/// from them.
+#[test]
+fn a_moved_stroke_leaves_the_center_that_rasterized_type_and_images_turn_about() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let away = |params: Value| ("distort.transform", params);
+    let rows = [
+        vec![away(json!({"moveH": 40}))],
+        vec![away(json!({"moveH": 40, "strokes": true}))],
+        vec![away(json!({"moveH": 40, "patterns": true}))],
+        vec![hard_shadow(), away(json!({"moveH": 40, "copies": 1}))],
+    ];
+    for art in ARTS {
+        let plain = art_doc(art, &[vec![white_raster(), turn()]]);
+        let (_, maps) = crate::rasterize_stage(&plain, &first(&plain)).unwrap();
+        let [map] = maps[..] else { panic!("{art:?}: one place, {maps:?}") };
+        for row in &rows {
+            let what = format!("{art:?} {row:?}");
+            // The object with the effects `fx` and a stroke with the effects of `row`. A stroke of an
+            // image paints the shape that Outline Object gives it.
+            let stroked = |fx: Vec<(&str, Value)>| {
+                let mut d = art_doc(art, &[fx]);
+                let mut stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.0));
+                let shape = matches!(art, Art::Image).then(|| ("path.outlineObject", json!({})));
+                let own = shape.into_iter().chain(row.iter().cloned());
+                stroke.effects_mut().extend(own.map(|(id, params)| Effect { id: id.into(), params, visible: true }));
+                let l = d.layers[0].id;
+                Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.items = vec![stroke];
+                d
+            };
+            let before = stroked(vec![white_raster()]);
+            let b = crate::drawn_bounds(&before, &first(&before)).unwrap();
+            assert!(b.x0 < 15.0 && b.x1 > 60.0, "{what}: the stroke is drawn 40 pt away, {b:?}");
+
+            let d = stroked(vec![white_raster(), turn()]);
+            let (_, placed) = crate::rasterize_stage(&d, &first(&d)).unwrap();
+            assert_eq!(placed.len(), 1, "{what}");
+            let off = placed[0].as_coeffs().iter().zip(&map.as_coeffs()).filter(|(a, b)| (*a - *b).abs() > 1e-6).count();
+            assert_eq!(off, 0, "{what}: {placed:?} {map:?}");
+            let want = Renderer::new().render(&before, 300, 300, Affine::scale(3.0) * map, &opts);
+            assert_same_picture(&draw(&d, 3.0, 300), &want, &what);
+        }
+    }
+}
+
+/// A Rasterize effect after a Transform effect makes its image of the moved type or image, as one on
+/// a group around it does, and a hidden Transform effect after it leaves its image where it is.
+#[test]
+fn rasterize_after_a_transform_makes_its_image_of_the_moved_type_and_images() {
+    let turn = ("distort.transform", json!({"rotate": 30}));
+    for art in ARTS {
+        let d = art_doc(art, &[vec![turn.clone(), white_raster()]]);
+        assert!(crate::rasterize_stage(&d, &first(&d)).is_none(), "{art:?}");
+        let r = draw(&d, 5.0, 300);
+        let want = grouped(art_doc(art, &[vec![turn.clone()]]), &[white_raster()]);
+        assert_same_picture(&r, &draw(&want, 5.0, 300), &format!("{art:?}"));
+        let mut other = art_doc(art, &[vec![white_raster(), turn.clone()]]);
+        assert!(draw(&other, 5.0, 300).pixels != r.pixels, "{art:?}: the order counts");
+        let l = other.layers[0].id;
+        Arc::make_mut(&mut other.children_mut(Some(l)).unwrap()[0]).appearance.effects[1].visible = false;
+        let plain = art_doc(art, &[vec![white_raster()]]);
+        assert_same_picture(&draw(&other, 5.0, 300), &draw(&plain, 5.0, 300), &format!("{art:?}, hidden"));
+    }
+}
+
+/// Each copy that a Transform effect after Rasterize makes of type or an image carries the one image
+/// made before it, as one object moved once for each copy draws it.
+#[test]
+fn copies_of_rasterized_type_and_images_share_one_image() {
+    let moved = |params: Value| vec![white_raster(), ("distort.transform", params)];
+    let cases = [
+        (json!({"moveH": 25, "copies": 2}), [json!({"moveH": 50}), json!({"moveH": 25})]),
+        (json!({"rotate": 30, "copies": 2}), [json!({"rotate": 60}), json!({"rotate": 30})]),
+    ];
+    let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+    for art in ARTS {
+        for (params, [lowest, middle]) in cases.clone() {
+            let what = format!("{art:?} {params}");
+            let copied = art_doc(art, &[moved(params)]);
+            let want = art_doc(art, &[moved(lowest), moved(middle), vec![white_raster()]]);
+            let before = drawn();
+            let r = draw(&copied, 4.0, 400);
+            assert_eq!(drawn() - before, 1, "{what}: one image for the three places");
+            assert_same_picture(&r, &draw(&want, 4.0, 400), &what);
+        }
+    }
+}
+
+/// Raster effects after the Transform effects that place the image of type or an image paint around
+/// the placed images, as they do on a group of the object without them, and the bounds are the
+/// group's.
+#[test]
+fn raster_effects_paint_around_the_placed_images_of_type_and_images() {
+    let turn = || ("distort.transform", json!({"rotate": 30, "copies": 1}));
+    let cases =
+        [vec![hard_shadow()], vec![("blur.gaussian", json!({"radius": 1})), hard_shadow()], vec![("rasterize", hard(json!({"addAround": 2})))]];
+    for art in ARTS {
+        for around in &cases {
+            let what = format!("{art:?} {around:?}");
+            let placed = vec![white_raster(), turn()];
+            let listed = art_doc(art, &[placed.iter().chain(around).cloned().collect()]);
+            let want = grouped(art_doc(art, &[placed]), around);
+            assert_same_picture(&draw(&listed, 4.0, 300), &draw(&want, 4.0, 300), &what);
+            let (n, g) = (first(&listed), first(&want));
+            let boxes = [
+                (crate::drawn_bounds(&listed, &n), crate::drawn_bounds(&want, &g)),
+                (crate::painted_bounds(&listed, &n), crate::painted_bounds(&want, &g)),
+                (crate::effects::preview::bounds_of(&listed, &[n.id], true), crate::effects::preview::bounds_of(&want, &[g.id], true)),
+            ];
+            for (a, b) in boxes {
+                let (a, b) = (a.unwrap(), b.unwrap());
+                let off = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().filter(|d| d.abs() > 1e-6).count();
+                assert_eq!(off, 0, "{what}: {a:?} {b:?}");
+            }
+        }
+    }
+}
+
+/// The places of the image of type or an image share the art that the image is made of, in a layer
+/// and as the art of a symbol.
+#[test]
+fn the_places_of_rasterized_type_and_images_share_their_art() {
+    for art in ARTS {
+        for symbol in [false, true] {
+            let made = |copies: u32| {
+                let d = art_doc(art, &[vec![white_raster(), ("distort.transform", json!({"moveH": 2, "copies": copies}))]]);
+                measured(&if symbol { in_symbol(&d) } else { d }).1.arts
+            };
+            let few = made(1);
+            assert!(few > 0, "{art:?}, in a symbol: {symbol}");
+            assert_eq!(made(10), few, "{art:?}, in a symbol: {symbol}");
+        }
+    }
+}
+
+/// Area type whose frame has two fills keeps its image square to the page: a Transform effect after
+/// Rasterize turns the type and its frame, and the image is made of what it turned.
+#[test]
+fn type_with_a_frame_that_export_takes_apart_is_rasterized_after_its_transform() {
+    let mut d = art_doc(Art::Type, &[vec![white_raster(), ("distort.transform", json!({"rotate": 30}))]]);
+    let l = d.layers[0].id;
+    let style = CharStyle { size: 12.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..Default::default() };
+    let mut area = TextObject::point(Point::new(0.0, 0.0), "R", style);
+    area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 30.0)) };
+    let mut frame = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let set = |d: &mut Document, area: &TextObject| {
+        Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).kind = NodeKind::Text(Box::new(area.clone()));
+    };
+    area.type_path_paint = Some(Box::new(frame.clone()));
+    set(&mut d, &area);
+    assert!(crate::rasterize_stage(&d, &first(&d)).is_some(), "a frame with one fill");
+    frame.items.extend(Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).items);
+    assert!(!frame.is_basic());
+    area.type_path_paint = Some(Box::new(frame));
+    set(&mut d, &area);
+    assert!(crate::rasterize_stage(&d, &first(&d)).is_none(), "a frame with two fills");
 }
 
 /// The copies that a Transform effect makes of a placed image and the shadow around it share one

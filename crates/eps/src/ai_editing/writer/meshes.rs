@@ -99,7 +99,7 @@ impl Space {
 impl Writer<'_> {
     /// The warning for mesh `m`, written as its drawn look.
     pub(super) fn mesh_drawn_why(&self, m: &GradientMesh) -> &'static str {
-        if self.v14 && see_through(m) { MESH_OPACITY_14 } else { MESHES }
+        if !self.version.holds(15) && see_through(m) { MESH_OPACITY_14 } else { MESHES }
     }
 
     /// May a freeform gradient be written as a mesh here? Not in art cut to a clipping object, in
@@ -108,10 +108,11 @@ impl Writer<'_> {
         self.meshes_live && self.clip.is_none() && self.defining.is_empty()
     }
 
-    /// Would mesh `m`, which is not one of the document's own, be written here as a mesh, whole and
-    /// with room for it ([`Self::mesh_art`])?
-    pub(super) fn mesh_fits(&self, m: &GradientMesh) -> bool {
-        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some_and(|a| a.record.is_some())
+    /// May mesh `m`, which is not one of the document's own, be written here as a mesh
+    /// ([`Self::mesh_art`])? Past the object limit this holds for a mesh whose record was not
+    /// built: the caller checks the room for its patches.
+    pub(super) fn mesh_writable(&self, m: &GradientMesh) -> bool {
+        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some()
     }
 
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
@@ -131,7 +132,7 @@ impl Writer<'_> {
             || !m.is_valid()
             || m.rows as usize > MAX_MESH_SIDE
             || m.cols as usize > MAX_MESH_SIDE
-            || (self.v14 && see_through(m))
+            || (!self.version.holds(15) && see_through(m))
         {
             return None;
         }
@@ -149,7 +150,7 @@ impl Writer<'_> {
         // In a symbol's art, corners are written in the space an image's matrix is written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
         let first = self.drawn == 0 && self.own_meshes.get(&id).and_then(|l| l.get(self.mesh_place())).is_some_and(|left| *left > 0);
-        let own = if first { 1 } else { (m.rows as usize).saturating_mul(m.cols as usize).max(1) };
+        let own = if first { 1 } else { patch_objects(m) };
         // Without room for the mesh's own objects, or for one anchor of a region, it is left out
         // ([`Self::write_mesh`]) before its corners are measured and a region is cut for it. A mesh none
         // of whose region is near doesn't show, so it isn't art left out.
@@ -195,7 +196,8 @@ impl Writer<'_> {
         let (rows, cols) = (m.rows as usize, m.cols as usize);
         let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
         // Version 2: each corner has an opacity. Version 14 data has version 1, without them.
-        let version = if self.v14 { 1 } else { 2 };
+        let opacities = self.version.holds(15);
+        let version = if opacities { 2 } else { 1 };
         let mut s = String::from("/Mesh X!\n");
         let _ = writeln!(s, "%_{version} /Version X#\n%_/Cartesian /Type X#\n%_[{rows} {cols}] /Size X#\n%_/Data X#");
         let mut space = None;
@@ -207,7 +209,7 @@ impl Writer<'_> {
                 for (p, next, prev) in
                     [(at(r, c)?, H_DOWN, H_RIGHT), (at(r + 1, c)?, H_RIGHT, H_UP), (at(r + 1, c + 1)?, H_UP, H_LEFT), (at(r, c + 1)?, H_LEFT, H_DOWN)]
                 {
-                    corner(&mut s, &mut space, to_art, p, (next, prev), !self.v14)?;
+                    corner(&mut s, &mut space, to_art, p, (next, prev), opacities)?;
                 }
                 s.push_str("%_/E X#\n");
             }
@@ -268,6 +270,11 @@ impl Writer<'_> {
         self.block_end = usize::MAX;
         self.clip = clip;
     }
+}
+
+/// The objects a mesh that isn't the document's own counts as ([`Writer::write_mesh`]): its patches.
+pub(super) fn patch_objects(m: &GradientMesh) -> usize {
+    (m.rows as usize).saturating_mul(m.cols as usize).max(1)
 }
 
 /// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art

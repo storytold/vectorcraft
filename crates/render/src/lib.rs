@@ -83,6 +83,30 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
+/// An object with a Rasterize effect ([`Renderer::rasterize_bounds`]), held weakly, what the bounds
+/// of its image were measured with, and those bounds.
+type RasterizeBounds = (std::sync::Weak<Node>, RasterizeKey, Option<Rect>);
+
+/// What the bounds that [`Renderer::rasterize_bounds`] keeps depend on.
+struct RasterizeKey {
+    /// The view items left out when the bounds are of the brush art alone.
+    items: Option<view_items::ViewItems>,
+    mode: Option<placed_document::LayerMode>,
+    /// The inputs of the object's raster.
+    inputs: fx::Inputs,
+    /// The stroke trimming key with the placed documents' reads revision.
+    at: (u64, u64),
+    /// What the object's art reads from outside it, with the file reads that key is made from.
+    found: Option<live::Found>,
+}
+
+impl PartialEq for RasterizeKey {
+    fn eq(&self, other: &Self) -> bool {
+        let outside = |k: &Self| k.found.as_ref().map(|f| f.0);
+        (self.items, self.mode, self.at) == (other.items, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
+    }
+}
+
 /// An object that holds view items its frame leaves out ([`Renderer::shown_bounds`]), held weakly,
 /// what its box was measured with, and the box.
 type ShownBounds = (std::sync::Weak<Node>, ShownKey, Option<Rect>);
@@ -336,6 +360,9 @@ pub struct Renderer {
     /// Address of the knockout-group element being drawn as its knockout shape: at full object
     /// opacity and without its opacity mask (see [`Self::draw_knockout`]); 0 = none.
     shape_of: usize,
+    /// Address of the knockout-group element being drawn over transparency, where its own blend
+    /// mode has nothing to blend with (see [`Self::knockout_apart`]); 0 = none.
+    apart_of: usize,
     /// The art drawn for objects with effects that apply through it (see `fx::has_object_fx`).
     fx_arts: FrameCache<usize, FxArtEntry>,
     /// Whether the art in `fx_arts` and `measured` was made with [`RenderOptions::three_d_draft`]:
@@ -384,6 +411,10 @@ pub struct Renderer {
     /// How many times `three_d_bounds` was swept for art no longer held between frames.
     #[cfg(test)]
     three_d_sweeps: usize,
+    /// The bounds of the Rasterize images of objects drawn through their art, by the object's
+    /// address, or of the brush art in them for an object in `shown_bounds`. Entries whose object is
+    /// gone are swept when a frame ends (`let_go_of_measured`).
+    rasterize_bounds: PtrMap<usize, RasterizeBounds>,
     /// The boxes of the Rasterize images of objects that hold guides or template layers their frame
     /// leaves out, by the object's address ([`Self::shown_bounds`]). Entries whose object is gone are
     /// swept when a frame ends and when the map reaches twice the size it kept at the last sweep (at
@@ -586,8 +617,9 @@ mod threads;
 mod view_items;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, effect_source_bounds, painted_bounds, painted_bounds_with,
-    rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
+    drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
+    effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with,
+    rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{
