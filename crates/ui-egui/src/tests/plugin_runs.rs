@@ -37,9 +37,38 @@ fn app() -> VectorcraftApp {
 fn held_window() -> (Harness<'static, VectorcraftApp>, Arc<ManualJobs>) {
     let mut app = app();
     app.now_override = Some(0.0);
+    let jobs = hold_jobs(&mut app);
+    (window(app), jobs)
+}
+
+/// Makes the background work of `app` wait until the test runs it.
+fn hold_jobs(app: &mut VectorcraftApp) -> Arc<ManualJobs> {
     let jobs = Arc::new(ManualJobs::new());
     app.host = Arc::new(Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
-    (window(app), jobs)
+    jobs
+}
+
+/// Sends the active tool a pointer event at (`x`, 20), as the canvas does.
+fn point(app: &mut VectorcraftApp, kind: vectorcraft_tools::PointerKind, x: f64) {
+    crate::canvas::dispatch(app, &vectorcraft_tools::PointerEvent::new(kind, x, 20.0), vectorcraft_engine::ViewInfo::default());
+}
+
+/// Presses the Dimension tool at its second point and holds the button: an edit under way with no
+/// interaction open, which has changed nothing. [`release`] picks the point, and the tool then waits
+/// for its next click.
+fn press(app: &mut VectorcraftApp) {
+    use vectorcraft_tools::PointerKind::{Down, Up};
+    app.select_tool("dimension");
+    point(app, Down, 20.0);
+    point(app, Up, 20.0);
+    point(app, Down, 80.0);
+    assert!(app.session.tool_busy() && app.session.pointer_held() && !app.session.in_interaction(), "the press opens no interaction");
+}
+
+/// Releases the button [`press`] holds.
+fn release(app: &mut VectorcraftApp) {
+    point(app, vectorcraft_tools::PointerKind::Up, 80.0);
+    assert!(!crate::canvas::press_in_progress(app), "the press ended");
 }
 
 /// A heavy test filter `id` (named "Test `id`") with `params` that counts `steps` down, then adds
@@ -235,6 +264,114 @@ fn a_heavy_filter_s_result_needs_the_document_as_it_was() {
     wait(&mut app);
     assert_eq!(app.session.doc().unwrap().doc, doc, "nothing changed");
     assert_eq!(app.ui.status, format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again"));
+}
+
+/// A filter that finishes while a tool is pressed waits for the release, then applies as one undo step.
+#[test]
+fn a_finished_filter_waits_until_the_press_is_released() {
+    let mut app = app();
+    let jobs = hold_jobs(&mut app);
+    let id = "test.ui.heavy.press";
+    install(&mut app, id, 1, "{}");
+    let undo = app.session.doc().unwrap().history.undo.len();
+    app.run("plugin.dialog", json!({"id": id})).unwrap();
+    press(&mut app);
+    jobs.run_all();
+    // The second frame finds the output the first one kept.
+    for _ in 0..2 {
+        plugin_runs::poll(&mut app);
+        assert_eq!(app.plugin_runs.running.len(), 1, "it waits for the release: {}", app.ui.status);
+    }
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "nothing applied during the press");
+    assert!(app.session.tool_busy() && app.session.pointer_held(), "the press goes on");
+    release(&mut app);
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty());
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.history.undo.len(), undo + 1, "{}", app.ui.status);
+    assert_eq!(st.history.undo.last().unwrap().label, format!("Test {id}"));
+}
+
+/// A press that its tool does not count as a gesture yet holds a finished filter back too: the Dimension
+/// tool's first point, and a Rotate press that has not dragged.
+#[test]
+fn a_finished_filter_waits_for_a_press_before_its_tool_is_busy() {
+    use vectorcraft_tools::PointerKind::{Down, Up};
+    let id = "test.ui.heavy.firstpress";
+    for tool in ["dimension", "rotate"] {
+        let mut app = app();
+        let jobs = hold_jobs(&mut app);
+        install(&mut app, id, 1, "{}");
+        let undo = app.session.doc().unwrap().history.undo.len();
+        app.run("plugin.dialog", json!({"id": id})).unwrap();
+        app.select_tool(tool);
+        point(&mut app, Down, 20.0);
+        assert!(app.session.pointer_held() && !app.session.tool_busy(), "{tool}: held before the tool is busy");
+        jobs.run_all();
+        plugin_runs::poll(&mut app);
+        assert_eq!(app.plugin_runs.running.len(), 1, "{tool}: it waits for the release: {}", app.ui.status);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "{tool}: nothing applied during the press");
+        point(&mut app, Up, 20.0);
+        plugin_runs::poll(&mut app);
+        assert!(app.plugin_runs.running.is_empty(), "{tool}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{tool}: {}", app.ui.status);
+    }
+}
+
+/// A finished filter kept during a press ends at once when it is canceled or its document changes.
+#[test]
+fn a_filter_kept_during_a_press_ends_at_once_when_it_cannot_apply() {
+    let id = "test.ui.heavy.presscancel";
+    for cancel in [true, false] {
+        let mut app = app();
+        let jobs = hold_jobs(&mut app);
+        install(&mut app, id, 1, "{}");
+        app.run("plugin.dialog", json!({"id": id})).unwrap();
+        press(&mut app);
+        jobs.run_all();
+        plugin_runs::poll(&mut app);
+        assert_eq!(app.plugin_runs.running.len(), 1, "cancel {cancel}: kept during the press");
+        let status = if cancel {
+            app.run("plugin.cancelRuns", json!({})).unwrap();
+            vectorcraft_engine::EngineError::Cancelled.to_string()
+        } else {
+            app.session.select(|_, selection| selection.set(vec![])).unwrap();
+            format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again")
+        };
+        let doc = app.session.doc().unwrap().doc.clone();
+        plugin_runs::poll(&mut app);
+        assert!(app.plugin_runs.running.is_empty(), "cancel {cancel}");
+        assert_eq!(app.ui.status, status, "cancel {cancel}");
+        assert_eq!(app.session.doc().unwrap().doc, doc, "cancel {cancel}");
+    }
+}
+
+/// A filter started over typing whose text is in the document applies while the typing is still open,
+/// with no press held: waiting for the typing to end would drop its output.
+#[test]
+fn a_filter_started_over_applied_typing_applies_while_the_typing_is_open() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+    use vectorcraft_engine::ViewInfo;
+    let mut app = app();
+    let jobs = hold_jobs(&mut app);
+    let id = "test.ui.heavy.opentyping";
+    install(&mut app, id, 1, "{}");
+    let t = NodeId(app.run("text.create", json!({"x": 100, "y": 100, "text": "A", "size": 20})).unwrap()["id"].as_u64().unwrap());
+    let v = ViewInfo::default();
+    app.session.select_tool("type", v).unwrap();
+    let b = app.session.doc().unwrap().doc.bounds_of(&[t], false).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, b.x1 - 1.0, b.center().y), v).unwrap();
+    }
+    app.session.tool_text("B", v).unwrap();
+    plugin_runs::start(&mut app, json!({"id": id, "ids": []})).unwrap();
+    assert!(app.session.in_interaction() && !crate::canvas::press_in_progress(&app), "the typing is open");
+    jobs.run_all();
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty());
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.history.undo.last().unwrap().label, format!("Test {id}"), "{}", app.ui.status);
+    assert!(matches!(&st.doc.node(t).unwrap().kind, NodeKind::Text(x) if x.plain_text() == "AB"), "the typing is kept");
 }
 
 /// Draws and selects 40 overlapping squares and points the Shape Builder at an overlap, so that
@@ -838,6 +975,32 @@ fn on_the_web_a_filter_runs_in_a_worker_and_applies_as_one_undo_step() {
     assert!(fake.worker(0).terminated.get(), "the worker ends with the run");
 }
 
+/// On the web, a filter whose worker answers while a tool is pressed waits for the release, past its
+/// deadline too, then applies as one undo step.
+#[test]
+fn on_the_web_a_finished_filter_waits_until_the_press_is_released() {
+    let (mut app, fake) = web_app();
+    let id = "test.ui.web.press";
+    install_light(&mut app, id, false, "{}", "");
+    let undo = app.session.doc().unwrap().history.undo.len();
+    app.run("plugin.dialog", json!({"id": id})).unwrap();
+    press(&mut app);
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+    fake.clock.set(vectorcraft_plugins::Limits::default().wall_time_ms as f64 + plugin_runs::GRACE_MS);
+    plugin_runs::poll(&mut app);
+    assert_eq!(app.plugin_runs.running.len(), 1, "it waits for the release: {}", app.ui.status);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "nothing applied during the press");
+    release(&mut app);
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty());
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.history.undo.len(), undo + 1, "{}", app.ui.status);
+    assert_eq!(st.history.undo.last().unwrap().label, format!("Test {id}"));
+}
+
 /// On the web a filter's dialog has no Preview, which would run the plug-in on the page: OK runs it
 /// in a worker.
 #[test]
@@ -1219,6 +1382,44 @@ fn on_the_web_an_opened_module_that_fails_its_check_is_reported_in_a_dialog() {
     assert!(registry::get(bad_id).is_none());
     assert!(app.ui.status.contains("trapped"), "{}", app.ui.status);
     assert!(!none_open(&app), "the failure is shown in a dialog");
+}
+
+/// A module checked on the web while a tool is pressed installs once the press is released, and the
+/// dialog that reports an opened module's failed check opens only then. The failed check's worker
+/// ends at once.
+#[test]
+fn on_the_web_an_install_check_that_ends_during_a_press_waits_for_the_release() {
+    let (mut app, fake) = web_app();
+    let (id, bad_id) = ("test.ui.web.pressinstall", "test.ui.web.pressbadopen");
+    let good = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), TRIANGLE)).unwrap();
+    let traps = wat::parse_str(tpl::module(&tpl::manifest(bad_id, "filter", "{}"), tpl::ECHO, "(start $s) (func $s unreachable)", 1)).unwrap();
+    app.run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&good)})).unwrap();
+    crate::io::open_bytes_reporting(&mut app, "bad.wasm", &traps);
+    press(&mut app);
+    fake.ready(0);
+    fake.ready(1);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    fake.serve(1);
+    // The second frame finds the failure the first one kept.
+    for _ in 0..2 {
+        plugin_runs::poll(&mut app);
+        assert!(registry::get(id).is_none(), "the install waits for the release");
+        assert!(none_open(&app), "no dialog opens during the press");
+        assert!(fake.worker(1).terminated.get(), "the failed check's worker ends");
+    }
+    // The failed check's worker no longer counts: every other one can start.
+    for _ in 1..plugin_runs::MAX_WORKERS {
+        app.run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&good)})).unwrap();
+    }
+    assert_eq!(fake.started.borrow().len(), plugin_runs::MAX_WORKERS + 1);
+    release(&mut app);
+    plugin_runs::poll(&mut app);
+    assert!(registry::get(id).is_some(), "{}", app.ui.status);
+    assert!(registry::get(bad_id).is_none());
+    assert!(app.ui.status.contains("trapped"), "{}", app.ui.status);
+    assert!(!none_open(&app), "the failure is shown in a dialog");
+    registry::remove(id);
 }
 
 /// Two checked installs that both ask for approval ask one at a time: the second waits while the

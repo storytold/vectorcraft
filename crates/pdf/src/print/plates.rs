@@ -357,7 +357,7 @@ impl<'a> Separator<'a> {
             vectorcraft_doc::BrushPlate::postscript(
                 move |piece| {
                     let separator = Separator::with_colors(&swatches, colors.clone(), true);
-                    separator.clear_inkless_overprints(&plate, piece, &policy, &|_| false);
+                    separator.clear_inkless_overprints(&plate, piece, &policy, &|_| false, false);
                     separator.node(&plate, piece);
                 },
                 discard_white,
@@ -460,8 +460,18 @@ impl<'a> Separator<'a> {
     /// none of the ink down is hidden on the plate once none of its rows draws there; while a row
     /// draws, the PostScript writer leaves out the image's paper-white pixels and draws the row.
     /// A colorized image that does not overprint as a whole, or whose pixels don't take its color
-    /// ([`refuses_colorize`]) and so print as they are, knocks out on the plate.
-    fn clear_inkless_overprints(&self, plate: &str, n: &mut Node, discard_white: &DiscardWhite, defer_stroke: &impl Fn(&StrokeLayer) -> bool) {
+    /// ([`refuses_colorize`]) and so print as they are, knocks out on the plate. `tile`: `n` is art of
+    /// a pattern, where [`vectorcraft_doc::PatternDef::stand_in_paint`] takes an overprinting row
+    /// without a paint for one cleared here, so a row that has none of its own stops overprinting.
+    /// It keeps its setting elsewhere: a symbol instance or a blend can give it a paint.
+    fn clear_inkless_overprints(
+        &self,
+        plate: &str,
+        n: &mut Node,
+        discard_white: &DiscardWhite,
+        defer_stroke: &impl Fn(&StrokeLayer) -> bool,
+        tile: bool,
+    ) {
         let inkless = |overprint: bool, p: &Paint| overprint && !p.is_none() && !discard_white.discards(p) && self.no_ink(plate, p);
         let whole = image_overprints_whole(n, discard_white, &self.doc.images);
         if n.colorize_overprints() && !whole {
@@ -473,6 +483,9 @@ impl<'a> Separator<'a> {
             _ => None,
         };
         for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
+            if tile && it.paint().is_none() {
+                *it.overprint_mut() = false;
+            }
             // Symbol overrides and live blends can change the brush's source ink before it draws.
             if let AppearanceItem::Stroke(st) = it
                 && st.overprint
@@ -512,8 +525,9 @@ impl<'a> Separator<'a> {
                 }
             }
         }
+        let tile = tile && !matches!(n.kind, NodeKind::Blend { .. });
         for c in n.children_mut().into_iter().flatten() {
-            self.clear_inkless_overprints(plate, Arc::make_mut(c), discard_white, defer_stroke);
+            self.clear_inkless_overprints(plate, Arc::make_mut(c), discard_white, defer_stroke, tile);
         }
     }
 
@@ -546,10 +560,10 @@ impl<'a> Separator<'a> {
         let nodes = d
             .layers
             .iter_mut()
-            .map(|n| (None, n))
-            .chain(d.symbols.iter_mut().map(|s| (Some(s.name.as_str()), &mut s.art)))
-            .chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).map(|n| (None, n)));
-        for (symbol, n) in nodes {
+            .map(|n| (None, n, false))
+            .chain(d.symbols.iter_mut().map(|s| (Some(s.name.as_str()), &mut s.art, false)))
+            .chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).map(|n| (None, n, true)));
+        for (symbol, n, tile) in nodes {
             keep_mask_pixels(n, &mut masks);
             if keep_stamp_symbols && let Some(name) = symbol {
                 brush_symbols.entry(name.to_owned()).or_insert_with(|| {
@@ -559,7 +573,7 @@ impl<'a> Separator<'a> {
                 });
             }
             keep_brush_paints(Arc::make_mut(n), false);
-            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke);
+            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile);
             darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
             self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
@@ -1018,7 +1032,7 @@ impl<'a> MaskArt<'a> {
         loop {
             if let Some((source, mut symbol)) = self.pending.pop() {
                 keep_mask_art(&mut symbol.art, self);
-                d.copy_symbol_natural_size(self.doc, &source, &symbol.name);
+                d.copy_symbol_placement(self.doc, &source, &symbol.name);
                 for field in SYMBOL_METADATA {
                     if let Some(entries) = d.unknown.get_mut(field).and_then(Value::as_object_mut)
                         && let Some(value) = entries.get(&source).cloned()
@@ -1600,6 +1614,65 @@ mod mask_tests {
             });
         }
         assert_eq!(preserved, [blob]);
+    }
+
+    /// Every plate takes a dense pattern's color from the same row of its art: a row that overprints
+    /// without the plate's ink still counts there, and one that never had a paint doesn't.
+    #[test]
+    fn plates_take_the_stand_in_paint_of_a_pattern_from_one_row() {
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, paint: Paint, overprint: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            Arc::new(n)
+        };
+        let ink = |c: f32, m: f32| Paint::solid(Color::cmyk(c, m, 0.0, 0.0));
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        d.patterns
+            .push(PatternDef::new("Tile", vec![square(901, Paint::None, true), square(902, ink(1.0, 0.0), true), square(903, ink(0.0, 1.0), false)]));
+        let separator = Separator::new(&d, &PrintSettings::default(), false);
+        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true);
+        assert!(matches!(stand_in("Cyan"), Some((Paint::Solid { .. }, true))), "{:?}", stand_in("Cyan"));
+        assert_eq!(stand_in("Magenta"), Some((Paint::None, true)));
+    }
+
+    /// A symbol instance can give a paint to a fill, a stroke or a brushed stroke that has none in the
+    /// symbol, so each keeps its overprint on the plates. A row in a pattern's tile stops overprinting.
+    #[test]
+    fn a_row_without_a_paint_keeps_its_overprint_on_plates_outside_pattern_tiles() {
+        use vectorcraft_doc::{Appearance, NodeId, Symbol};
+
+        let art = |brush: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(901), shape, Appearance::basic(Paint::None, Paint::None, 2.0));
+            for i in &mut n.appearance.items {
+                *i.overprint_mut() = true;
+                if let AppearanceItem::Stroke(st) = i
+                    && brush
+                {
+                    st.brush = Some("Custom".into());
+                }
+            }
+            Arc::new(n)
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        let tip = vectorcraft_brush::ArtBrush { art: (*art(false)).clone(), ..Default::default() };
+        vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Custom".into(), kind: vectorcraft_brush::BrushKind::Art(tip) }]);
+        for (name, brush) in [("Plain", false), ("Brushed", true)] {
+            d.symbols.push(Symbol { name: name.into(), art: art(brush), dynamic: true });
+            d.patterns.push(PatternDef::new(name, vec![art(brush)]));
+        }
+        let plate = Separator::new(&d, &PrintSettings::default(), false).plate("Black");
+        let overprints = |n: &Node| n.appearance.items.iter().map(|i| (i.is_fill(), i.overprint())).collect::<Vec<_>>();
+        for name in ["Plain", "Brushed"] {
+            let symbol = plate.symbols.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(overprints(&symbol.art), [(true, true), (false, true)], "symbol {name}");
+            assert_eq!(overprints(&plate.pattern(name).unwrap().art[0]), [(true, false), (false, false)], "pattern {name}");
+        }
     }
 
     #[test]

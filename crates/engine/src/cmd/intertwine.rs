@@ -844,8 +844,7 @@ mod tests {
             if members == 1 {
                 settle_members(&mut d, &[], &[id]).unwrap();
             } else {
-                let mut left = vectorcraft_doc::live::MAX_GENERATED;
-                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &mut left).unwrap(), 1);
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &mut 100).unwrap(), 1);
             }
             let made = d.node(id).unwrap();
             assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{members}");

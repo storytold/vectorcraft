@@ -1031,6 +1031,30 @@ fn tiles_past_a_limit_are_left_out_and_shifted_ones_open_plain() {
     }
 }
 
+/// A line with an arrowhead at its start, at its end or at both opens as a stroked line without
+/// them, and the warnings say so. A line whose outline names none gives no warning.
+#[test]
+fn arrowheads_are_named_in_the_warnings() {
+    let triangle = [(0.0, 0.0, 0x0C), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)];
+    for version in [600, 1300] {
+        let v = V(version);
+        for ids in [[7, 0], [0, 7], [7, 7], [0, 0]] {
+            let pen = synth::Pen { line_type: 2, width: 2.0, cap: 0, join: 0 };
+            let outline = v.arrowed(v.outline(1, pen, &synth::color(5, [0, 0, 255, 0]), &[]), 0, ids);
+            let head = chunk(b"arrw", synth::arrow(7, false, 5.0, &triangle, 1));
+            let styles = list(b"doc ", vec![list(b"arrt", vec![head]), list(b"otlt", vec![chunk(b"outl", outline)])]);
+            let points = v.points(&[(0.0, 0.0, 0x00), (72.0, 0.0, 0x40)]);
+            let line = synth::object(v, 3, &[(10, 1u32.to_le_bytes().to_vec()), (30, points)], None);
+            let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![line])]);
+            let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![styles, page])).unwrap();
+            let [line] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{version} {ids:?}: {p:?}"));
+            assert_eq!(line.appearance.items.len(), 1, "{version} {ids:?}: {:?}", line.appearance);
+            let expected: &[&str] = if ids == [0, 0] { &[] } else { &["CDR outline arrowheads were left out"] };
+            assert_eq!(warnings, expected, "{version} {ids:?}");
+        }
+    }
+}
+
 /// A uniform transparency, a winding flag and hidden and locked flags of a drawing of version 16
 /// open as the object's opacity, blend mode and fill rule and as hidden and locked nodes, without
 /// a warning.
