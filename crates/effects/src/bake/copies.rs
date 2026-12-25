@@ -43,9 +43,10 @@ struct Held {
 
 struct Counting {
     limit: usize,
-    /// What each object's copies hold, or `None` when they are left out. An object that is baked again
-    /// counts once ([`bake_copies_again`]).
-    held: HashMap<Baked, Option<Held>>,
+    /// What the copies of each object hold whose copies fit. An object that is baked again
+    /// ([`bake_copies_again`]) counts once, as the most that its copies held in one bake: the art of
+    /// its template layers is kept from the bake that has it, with the copies in it.
+    held: HashMap<Baked, Held>,
     /// The sum of `held`.
     anchors: usize,
     in_instances: usize,
@@ -69,7 +70,7 @@ impl Counting {
     /// The anchors that the copies of `baked` may hold: what they held before is theirs again. Copies
     /// left out before are tried again, as the object can hold less art now.
     fn room(&self, baked: Baked) -> usize {
-        match self.held.get(&baked).copied().flatten() {
+        match self.held.get(&baked) {
             Some(before) => self.limit.saturating_sub(self.anchors - before.anchors),
             None if self.refused >= self.limit.saturating_mul(REFUSED_LIMITS) => 0,
             None => self.limit.saturating_sub(self.anchors),
@@ -77,11 +78,15 @@ impl Counting {
     }
 
     fn keep(&mut self, baked: Baked, copies: Option<Held>) {
-        self.left_out |= copies.is_none();
-        let before = self.held.insert(baked, copies).flatten().unwrap_or_default();
-        let now = copies.unwrap_or_default();
-        self.anchors = (self.anchors - before.anchors).saturating_add(now.anchors);
-        self.in_instances = (self.in_instances - before.in_instances).saturating_add(now.in_instances);
+        let Some(now) = copies else {
+            self.left_out = true;
+            return;
+        };
+        let before = self.held.get(&baked).copied().unwrap_or_default();
+        let most = if now.anchors > before.anchors { now } else { before };
+        self.held.insert(baked, most);
+        self.anchors = (self.anchors - before.anchors).saturating_add(most.anchors);
+        self.in_instances = (self.in_instances - before.in_instances).saturating_add(most.in_instances);
     }
 }
 
@@ -133,8 +138,8 @@ fn counting<T>(f: impl FnOnce(&mut Counting) -> T) -> Option<T> {
 }
 
 /// In [`with_copied_anchor_limit`], what is baked from here on is the same document again, with other
-/// art of its template layers: the copies of an object baked before count once, as they are now, and
-/// those left out before are tried again.
+/// art of its template layers: the copies of an object baked before count once, as the most they held
+/// in one bake, and those left out before are tried again.
 pub fn bake_copies_again() {
     counting(|c| {
         c.seen.retain(|id, _| *id == NodeId(0));

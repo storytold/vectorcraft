@@ -972,6 +972,27 @@ fn copies_of_a_layer_need_no_room_for_its_template_sublayer() {
     assert_eq!(held, [[6000, 4000, 8000, 6000]], "the template's art");
 }
 
+/// The copies in the art of a template sublayer, which is written as the first bake made it, still
+/// count when the layer is baked again without that art.
+#[test]
+fn copies_in_a_template_sublayer_leave_no_room_to_other_layers() {
+    let mut doc = Document::new(100.0, 80.0);
+    // 4 anchors of copies of the green square, and 12 of the blue one in the template sublayer.
+    let mut art = dressed(&mut doc, Some(serde_json::json!({"moveH": 5})), true);
+    let [green, notes] = art.children_mut().unwrap().as_mut_slice() else { panic!("not a square and a layer") };
+    let copies = |n: i32| fx("distort.transform", serde_json::json!({"moveV": 5, "copies": n}));
+    Arc::make_mut(green).appearance.effects.push(copies(1));
+    Arc::make_mut(&mut Arc::make_mut(notes).children_mut().unwrap()[0]).appearance.effects.push(copies(3));
+    // 8 anchors of copies of its green square.
+    let after = dressed(&mut doc, Some(serde_json::json!({"moveH": 5, "copies": 2})), false);
+    doc.layers = vec![Arc::new(art), Arc::new(after)];
+    let (whole, left_out) = drawn_within(&doc, 16 + 8);
+    assert_eq!((whole, left_out), (drawn_within(&doc, writer::MAX_COPIED_ANCHORS).0, false));
+    // GUARDS: the second bake counted 4 anchors for the first layer, so the copies of the other one
+    // were written past the limit.
+    assert_eq!(drawn_within(&doc, 16 + 7), (whole - 8, true));
+}
+
 /// The art of a symbol instance with an effect of its own counts once for each copy, whether its own
 /// effect makes the copies or that of the group it is in.
 #[test]

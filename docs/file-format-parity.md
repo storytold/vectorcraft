@@ -275,7 +275,7 @@ private editing data. VectorCraft:
   Each such object counts as the room it was tried with, and each path left out of a copy of the art of a symbol, a brush
   or a pattern as its own anchors, at most the limit. Once these add up to twice the limit, no more copies are tried.
   The copies of a layer or group whose template sublayers don't fit with them are tried again without these sublayers,
-  whose art then stays where it is without copies.
+  whose art then stays where it is without copies. Copies that fit with these sublayers count with them.
   The document's own paths and opacity masks don't count toward the limit.
   A mesh in art cut to a clipping object that isn't a path is written whole, in a clipping group of the region it is cut
   to. The group leaves out the parts of the region whose boxes don't meet the mesh's box grown by its own width and
