@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use serde_json::json;
-use vectorcraft_doc::{CharStyle, TextKind, TextRun};
+use vectorcraft_doc::{CharStyle, TextKind, TextObject, TextRun};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref};
 use vectorcraft_text::FontDb;
 
@@ -478,39 +478,71 @@ pub(super) fn story_spans(h: &Host, story: Item) -> std::result::Result<Vec<(Nod
     })
 }
 
-/// Whether the frame `id`, whose text ends with a paragraph break, shows some of `insert` when it is
-/// added after that break in `style`, as the paragraph the empty frame `next` holds. The run is
-/// charged for laying the text out.
-fn has_room(h: &Host, doc: Doc, [id, next]: [NodeId; 2], insert: &str, style: &CharStyle) -> std::result::Result<bool, HostError> {
+/// Whether the frame `id`, whose text ends with a paragraph break, shows some of the text that `add`
+/// puts at the byte it is given, after that break, as the paragraph the empty frame `next` holds.
+/// The run is charged for laying out the text and the `length` bytes added.
+fn has_room(
+    h: &Host,
+    doc: Doc,
+    [id, next]: [NodeId; 2],
+    length: usize,
+    add: impl FnOnce(&mut TextObject, usize),
+) -> std::result::Result<bool, HostError> {
     with_doc(h, doc, |_, st| {
         let (t, next) = text_of(st, id).zip(text_of(st, next)).ok_or_else(|| HostError::Error(STALE_STORY.into()))?;
         let len = vectorcraft_text::edit::runs_len(&t.runs);
-        h.charge_call(lists::LAYOUT_CHARGE * (len + insert.len()) as u64)?;
+        h.charge_call(lists::LAYOUT_CHARGE * (len + length) as u64)?;
         let mut probe = t.clone();
         let mut paras = probe.paragraph_styles();
         if let Some(last) = paras.last_mut() {
             *last = next.para_at(0).clone();
         }
         probe.set_paragraph_styles(paras);
-        let added = [TextRun { text: insert.into(), style: style.clone(), inline: None }];
-        vectorcraft_text::edit::replace_text(&mut probe, len, len, insert, Some(&added));
+        add(&mut probe, len);
         let _fonts = FontDb::global().lend_document_composite_fonts(&st.doc.composite_fonts);
         Ok(vectorcraft_text::thread::shown_bytes(FontDb::global(), &probe) > len)
     })
 }
 
+/// The place in `spans`, a story's frames in thread order, of the frame that new text at byte `at`
+/// of the story's text goes into: the one that holds the character before it, or, when a paragraph
+/// break ends that frame's text there, the one that holds the character after it. When that break
+/// ends the story's text, the next frame is empty, and it takes the text only when it is not
+/// protected itself and the first is protected and has no room for the text, so that the text does
+/// not flow back into a protected frame. `length` and `add` are those of [`has_room`]. `None` for a
+/// story without frames.
+pub(super) fn taking(
+    h: &Host,
+    doc: Doc,
+    spans: &[(NodeId, usize, usize)],
+    at: usize,
+    length: usize,
+    add: impl FnOnce(&mut TextObject, usize),
+) -> std::result::Result<Option<usize>, HostError> {
+    let Some(i) = spans.iter().position(|(_, x, y)| *x < at && at <= *y) else { return Ok((!spans.is_empty()).then_some(0)) };
+    let breaks = |t: &TextObject| t.runs.iter().rfind(|r| !r.text.is_empty()).is_some_and(|r| r.text.ends_with('\n'));
+    if spans[i].2 != at || i + 1 == spans.len() || !with_doc(h, doc, |_, st| text_of(st, spans[i].0).is_some_and(breaks)) {
+        return Ok(Some(i));
+    }
+    if let Some(next) = spans.iter().position(|(_, x, y)| *x == at && at < *y) {
+        return Ok(Some(next));
+    }
+    // With no text after the break, the frame after it is empty.
+    let pair = [spans[i].0, spans[i + 1].0];
+    let protected = |id: NodeId| refuse_protected(h, Item { doc, id }, "TextFrame").is_err();
+    let past = protected(pair[0]) && !protected(pair[1]) && !has_room(h, doc, pair, length, add)?;
+    Ok(Some(if past { i + 1 } else { i }))
+}
+
 /// Replaces bytes `a..b` of the story's text with `insert`, a frame at a time from the end, with
 /// `text.editRange`: the frames before the one an edit changes keep their text, so `a` stays in
-/// place while the frames after it flow again. New text at the place where one frame's text ends and
-/// the next one's starts goes into the first, or into the next when a paragraph break ends the
-/// first; it takes the character style of the character before it in both. When that break ends the
-/// story's text, the next frame is empty, and it takes the text only when it is not protected itself
-/// and the first is protected and has no room for the text, so that the text does not flow back into
-/// a protected frame. Throws `Cannot edit`, with nothing changed, when a frame that holds some of the
-/// text is protected as for an edit of its own text, unless `checked` says that the caller has made
-/// sure of the frames that held the text before its edit.
+/// place while the frames after it flow again. New text goes into the frame [`taking`] gives, in the
+/// character style of the character before it. Throws `Cannot edit`, with nothing changed, when a
+/// frame that holds some of the text or takes it in is protected as for an edit of its own text,
+/// unless `checked` says that the caller has made sure of the frames that held the text before its
+/// edit.
 pub(super) fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str, mut checked: bool) -> std::result::Result<(), HostError> {
-    let protected = |id: NodeId| refuse_protected(h, Item { doc: story.doc, id }, "TextFrame").is_err();
+    let added = |style: CharStyle| [TextRun { text: insert.into(), style, inline: None }];
     loop {
         let spans = story_spans(h, story)?;
         // The style of the character before new text that goes into the frame after it.
@@ -518,26 +550,22 @@ pub(super) fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &st
         let target = if b > a {
             spans.iter().find(|(_, x, y)| *x < b && b <= *y)
         } else {
-            let ending = spans.iter().position(|(_, x, y)| *x < a && a <= *y);
-            let mut next = None;
-            if let Some(i) = ending.filter(|&i| spans[i].2 == a && i + 1 < spans.len()) {
+            let i = taking(h, story.doc, &spans, a, insert.len(), |t, at| {
+                let runs = added(vectorcraft_text::edit::insertion_style(&t.runs, at, at));
+                vectorcraft_text::edit::replace_text(t, at, at, insert, Some(&runs));
+            })?;
+            let ending = spans.iter().find(|(_, x, y)| *x < a && a <= *y);
+            let target = i.and_then(|i| spans.get(i));
+            if let (Some(&(id, ..)), Some(&(f, ..))) = (ending, target)
+                && id != f
+            {
                 style = with_doc(h, story.doc, |_, st| {
-                    let t = text_of(st, spans[i].0)?;
-                    let last = t.runs.iter().rfind(|r| !r.text.is_empty())?;
+                    let t = text_of(st, id)?;
                     let len = vectorcraft_text::edit::runs_len(&t.runs);
-                    last.text.ends_with('\n').then(|| vectorcraft_text::edit::insertion_style(&t.runs, len, len))
+                    Some(vectorcraft_text::edit::insertion_style(&t.runs, len, len))
                 });
-                if let Some(style) = &style {
-                    next = spans.iter().find(|(_, x, y)| *x == a && a < *y);
-                    // With no text after the break, the frame after it is empty.
-                    let pair = [spans[i].0, spans[i + 1].0];
-                    if next.is_none() && protected(pair[0]) && !protected(pair[1]) && !has_room(h, story.doc, pair, insert, style)? {
-                        next = spans.get(i + 1);
-                    }
-                }
-                style = style.filter(|_| next.is_some());
             }
-            next.or(ending.map(|i| &spans[i])).or(spans.first())
+            target
         };
         let Some(&(f, x, _)) = target else { return Err(HostError::Error(STALE_RANGE.into())) };
         if !checked {

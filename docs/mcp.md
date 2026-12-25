@@ -6257,11 +6257,12 @@ through `$`:
   the run ends, also when the script adds text to the story. When the selected text is then in another frame alone and is
   not all of the story, that frame is selected. When no text of the frame the person was editing is selected any more,
   the text's edit ends as it does when the person chooses another tool. New type that the script emptied is then
-  removed in the run's undo step. The edit also ends when the person has chosen a tool
-  while the script ran, unless the script has selected text of that frame itself or left an insertion point there with
-  `app.cut()` or `app.paste()`. A run that fails leaves the person's text selection as it was. In a document in the
-  back, `selection` lists objects until the script selects text there. Commands run with `vc.run` act on the selected
-  objects.
+  removed in the run's undo step. The edit also ends when the person has chosen another tool
+  while the script ran, even if they chose the first one again, unless the script has selected text of that frame
+  itself or left an insertion point there with `app.cut()` or `app.paste()`. It goes on when the person went from a type
+  tool with characters selected to the Eyedropper Tool and back, or the other way around. A run that fails leaves the
+  person's text selection as it was. In a document in the back, `selection` lists objects until the script selects text
+  there. Commands run with `vc.run` act on the selected objects.
 - `app.copy()`, `app.cut()` and `app.paste()` while text of the active document is selected, by the script or by the
   person (https://ai-scripting.docsforadobe.dev/jsobjref/Application/), follow Copy, Cut and Paste in the Type Tool.
   VectorCraft's own rules: `copy` takes the selected characters with their character and paragraph attributes. `cut`
@@ -6345,7 +6346,8 @@ through `$`:
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
   that frame can be edited (it is not hidden or locked, in a hidden or locked layer or group, or on a locked artboard)
-  and the frame with the break has no room for the text, and otherwise throws `Cannot edit`. An edit of a
+  and the frame with the break has no room for the text, and otherwise throws `Cannot edit`; `duplicate` and `move` put
+  text there in the same way. An edit of a
   longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
   text and after `file.revert`.

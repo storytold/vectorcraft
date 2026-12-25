@@ -907,17 +907,81 @@ fn a_copy_before_a_paragraph_that_starts_a_frame_goes_into_that_frame() {
     for (locked, refused) in [(1, true), (0, false)] {
         let (mut s, a, b) = threaded("one\ntwo");
         assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), "two".into()));
+        area(&mut s, 300.0, 200.0, 200.0, "six");
         let out = log(
             &mut s,
             &format!(
-                "{HELPERS} var st = f.story; st.textFrames[{locked}].locked = true;\
-                 vc.log(thrown(function () {{ st.words[0].duplicate(st.paragraphs[1], ElementPlacement.PLACEBEFORE); }}));"
+                "{HELPERS} {STORY_BEHIND} st.textFrames[{locked}].locked = true;\
+                 vc.log(thrown(function () {{ f.words[0].duplicate(st.paragraphs[1], ElementPlacement.PLACEBEFORE); }}));"
             ),
         );
-        let want = format!("Cannot edit TextFrame {}", b.0);
-        assert_eq!(out[0].as_str().is_some_and(|m| m.contains(&want)), refused, "{locked}: {out:?}");
-        let text = if refused { "two" } else { "onetwo" };
+        if refused {
+            assert!(out[0].as_str().is_some_and(|m| m.contains(&format!("Cannot edit TextFrame {}", b.0))), "{out:?}");
+        } else {
+            assert_eq!(out[0], Value::Null);
+        }
+        let text = if refused { "two" } else { "sixtwo" };
         assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), text.into()), "{locked}");
+    }
+}
+
+/// After [`HELPERS`], with `f` a frame in front of the frames of a story: that story.
+const STORY_BEHIND: &str = "var st = app.activeDocument.textFrames[1].story;";
+
+/// A copy or a move to the end of a story that ends at a paragraph break goes past a full locked
+/// frame into the empty one that follows, as text added there does. A locked frame with room for
+/// it, or one after the break that is locked too, does not take it.
+#[test]
+fn text_put_after_a_break_that_ends_the_story_goes_past_a_full_locked_frame() {
+    for call in ["duplicate", "move"] {
+        for (height, locked, refused) in [(18.0, "[0]", false), (200.0, "[0]", true), (18.0, "[0, 1]", true)] {
+            let mut s = new_doc();
+            let ids = [("one\n", 10.0, height), ("", 150.0, 200.0)].map(|(text, x, height)| area(&mut s, x, 28.0, height, text));
+            s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+            s.execute("text.thread.create", &json!({})).unwrap();
+            let from = area(&mut s, 300.0, 200.0, 200.0, "x y");
+            let out = log(
+                &mut s,
+                &format!(
+                    "{HELPERS} {STORY_BEHIND} {locked}.forEach(function (i) {{ st.textFrames[i].locked = true; }});\
+                     vc.log(thrown(function () {{ var r = f.words[0].{call}(st.textRange, ElementPlacement.PLACEATEND);\
+                     vc.log([r.contents, r.start]); }}));"
+                ),
+            );
+            let case = format!("{call} {height} {locked}: {out:?}");
+            let (texts, left) = if refused {
+                assert!(out[0].as_str().is_some_and(|m| m.contains(&format!("Cannot edit TextFrame {}", ids[0].0))), "{case}");
+                (["one\n", ""], "x y")
+            } else {
+                assert_eq!(out, [json!(["x", 4]), Value::Null], "{case}");
+                (["one\n", "x"], if call == "move" { " y" } else { "x y" })
+            };
+            assert_eq!(ids.map(|id| plain(&s, id)), texts, "{case}");
+            assert_eq!(plain(&s, from), left, "{case}");
+        }
+    }
+}
+
+/// `duplicate` refuses text that a hidden or locked frame holds, as `move` does, when an editable
+/// frame would take the copy in: text of the frame itself and of a story it is in.
+#[test]
+fn a_copy_of_text_in_a_protected_frame_is_refused() {
+    for protect in ["locked", "hidden"] {
+        for (source, holds) in [("st.words[0]", 0), ("st.textFrames[0].words[0]", 0), ("st.textRange", 1)] {
+            let (mut s, a, b) = threaded("one two");
+            let to = area(&mut s, 300.0, 200.0, 200.0, "six");
+            let before = [a, b, to].map(|id| plain(&s, id));
+            let held = [a, b][holds];
+            let out = log(
+                &mut s,
+                &format!(
+                    "{HELPERS} {STORY_BEHIND} st.textFrames[{holds}].{protect} = true; vc.log(thrown(function () {{ {source}.duplicate(f); }}));"
+                ),
+            );
+            let want = format!("Cannot edit TextFrame {}", held.0);
+            assert!(out[0].as_str().is_some_and(|m| m.contains(&want)), "{protect} {source}: {out:?}");
+            assert_eq!([a, b, to].map(|id| plain(&s, id)), before, "{protect} {source}");
+        }
     }
 }
 

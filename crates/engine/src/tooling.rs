@@ -298,7 +298,14 @@ impl Session {
             *points = restored.clone();
         }
         self.keep_tool_settings();
+        let from = self.tool.id();
         self.tool = self.make_tool(id);
+        // A script's own command that switches the tool is not the person's choice.
+        if !self.script_in_run
+            && let Some(text) = &mut self.script_user_text
+        {
+            text.tool_switched(from, id);
+        }
         self.clear_lent_selection_override();
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).
         self.stop_pick = None;

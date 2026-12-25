@@ -103,29 +103,35 @@ fn units(s: &str) -> usize {
 }
 
 /// Throws `Cannot edit` when a frame that is hidden, locked or on a locked artboard holds some of
-/// bytes `a..b` of the text of `w`'s story, or when text put at `a`, when they are the same, goes
-/// into one.
+/// bytes `a..b` of the text of `w`'s story.
 fn check(h: &Host, w: &Whole, a: usize, b: usize) -> std::result::Result<(), HostError> {
     let reached: Vec<NodeId> = with_doc(h, w.item.doc, |_, st| {
         if !w.story {
             return vec![w.item.id];
         }
-        let spans = frame_spans(st, &w.frames);
-        if a == b {
-            return taking(&spans, &w.index.text, a).map(|(f, ..)| *f).into_iter().collect();
-        }
-        spans.into_iter().filter(|&(_, x, y)| x < y && x < b && a < y).map(|(f, ..)| f).collect()
+        frame_spans(st, &w.frames).into_iter().filter(|&(_, x, y)| x < y && x < b && a < y).map(|(f, ..)| f).collect()
     });
     reached.into_iter().try_for_each(|id| refuse_protected(h, Item { doc: w.item.doc, id }, "TextFrame"))
 }
 
-/// The frame of a story that text put at byte `at` of its `text` goes into: the one that holds the
-/// character before it, or the one that holds the character after it when a paragraph break ends
-/// the text of the first, as for a range's `contents` ([`threads::replace`]).
-fn taking<'a>(spans: &'a [(NodeId, usize, usize)], text: &str, at: usize) -> Option<&'a (NodeId, usize, usize)> {
-    let before = spans.iter().find(|(_, x, y)| *x < at && at <= *y);
-    let next = before.filter(|(.., y)| *y == at && text.as_bytes().get(at - 1) == Some(&b'\n'));
-    next.and_then(|_| spans.iter().find(|(_, x, y)| *x == at && at < *y)).or(before).or(spans.first())
+/// The frame that `f`, put at byte `at` of the text of `w`'s story, goes into: the frame `w` is the
+/// text of or, for a story, the one that takes a range's new `contents` there ([`threads::taking`]).
+/// Throws `Cannot edit` when it is hidden, locked or on a locked artboard.
+fn destination(h: &Host, w: &Whole, at: usize, f: &TypeFragment) -> std::result::Result<NodeId, HostError> {
+    let doc = w.item.doc;
+    let id = if w.story {
+        let spans = with_doc(h, doc, |_, st| frame_spans(st, &w.frames));
+        let length = edit::runs_len(&f.runs);
+        let i = threads::taking(h, doc, &spans, at, length, |t, at| {
+            let own = t.fragment_from_document_at(f.clone(), at.saturating_sub(1));
+            edit::paste_range(t, at, at, &own, false);
+        })?;
+        i.and_then(|i| spans.get(i)).map(|(f, ..)| *f).ok_or_else(|| HostError::Error(STALE_RANGE.into()))?
+    } else {
+        w.item.id
+    };
+    refuse_protected(h, Item { doc, id }, "TextFrame")?;
+    Ok(id)
 }
 
 /// Runs `f`, whose commands edit `item`'s document, as one change and one undo step.
@@ -270,15 +276,13 @@ pub(super) fn pasted(
     Some((json!({"id": frame.0, "start": a, "end": b, "runs": f.runs, "paras": paras, "ruby": after.ruby, "clear": clear}), changed))
 }
 
-/// Puts `f` at byte `at` of the story's text, in the frame `w` is the text of or, for a story, in
-/// the frame that takes it ([`taking`]), with `text.editRange` ([`pasted`]).
-fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
+/// Puts `f` at byte `at` of the text of `w`'s story, in its frame `into` ([`destination`]), with
+/// `text.editRange` ([`pasted`]).
+fn insert(h: &Host, w: &Whole, into: NodeId, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
-        let spans = frame_spans(st, &w.frames);
-        let target = if w.story { taking(&spans, &w.index.text, at) } else { spans.iter().find(|(id, ..)| *id == w.item.id) };
-        let &(id, x, _) = target?;
+        let (_, x, _) = frame_spans(st, &w.frames).into_iter().find(|(id, ..)| *id == into)?;
         let at = at.checked_sub(x)?;
-        pasted(st, &w.frames, id, (at, at), f, &[]).map(|(params, _)| params)
+        pasted(st, &w.frames, into, (at, at), f, &[]).map(|(params, _)| params)
     });
     command(h, "text.editRange", &params.ok_or_else(|| HostError::Error(STALE_RANGE.into()))?)?;
     Ok(())
@@ -350,16 +354,14 @@ fn transfer(h: &Host, a: &[Data], moves: bool) -> Answer {
     if length == 0 {
         return range_at(h, to_text, at, at);
     }
-    check(h, to_text, at, at)?;
-    if moves {
-        check(h, from_text, from.start, from.end)?;
-    }
+    check(h, from_text, from.start, from.end)?;
     h.charge_call((length + to_text.index.text.len()) as u64)?;
     let fragment = copied(h, &from);
+    let into = destination(h, to_text, at, &fragment)?;
     let inserted = fragment.text();
     one_step(h, from_text.item, |h| {
         let style = kept_style(h, to_text, at, at, |_, next| next != '\n' || inserted.ends_with('\n'));
-        insert(h, to_text, at, fragment)?;
+        insert(h, to_text, into, at, fragment)?;
         keep_style(h, to_text, at + inserted.len(), style)?;
         note(h, to_text, at, 0, &inserted, How::Placed)?;
         if moves {
