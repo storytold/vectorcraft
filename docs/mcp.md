@@ -224,8 +224,8 @@ filled area after rounding to font units.
    artboards take the margin and get no pairs. The run shows its
    progress and has a **Cancel** button. Pairs that you added, changed or deleted
    stay that way in the next run unless you turn off **Keep pairs set by hand**.
-   If you clear the whole list after a run made pairs, the next run starts over
-   and can make the deleted pairs again.
+   If a run left pairs, its own or those set by hand, and you then clear the
+   whole list, the next run starts over and can make the deleted pairs again.
    One undo step takes the result back.
    You can also enter kerning pairs such as `AV -60, To -30`.
    Enter sample text to see the compiled outlines and pair adjustments. The

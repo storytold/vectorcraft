@@ -38,8 +38,10 @@ const LEAST: i16 = 10;
 const MOST_CLEARANCE: u16 = 100;
 /// How many pairs the record of the last run holds: those it made, and those that a person set or deleted.
 const MAX_RECORD: usize = 4 * MAX_PAIRS;
-/// The adjustment that marks a pair in the record as set or deleted by a person.
-const BY_PERSON: i16 = i16::MIN;
+/// The adjustment that marks a pair in the record as deleted by a person.
+const DELETED: i16 = i16::MIN;
+/// The adjustment that marks a pair in the record as set by a person.
+const SET_BY_HAND: i16 = i16::MIN + 1;
 
 type Pair = (char, char);
 /// A pair with its adjustment.
@@ -76,7 +78,8 @@ pub fn auto_space_and_kern(doc: &Document, saved: &Value, margin: Option<u16>, r
     cancel::check()?;
     let font = font.map_err(|e| bad(COMMAND, e))?;
     crate::font_export::validate(&font.letters, &settings.family, &pairs_text(&kept.by_hand)).map_err(|e| bad(COMMAND, e))?;
-    let settled: BTreeSet<Pair> = kept.by_hand.iter().map(|&(a, b, _)| (a, b)).chain(kept.removed).collect();
+    let set_by_hand = kept.by_hand.iter().map(|&(a, b, _)| ((a, b), SET_BY_HAND));
+    let settled: BTreeMap<Pair, i16> = set_by_hand.chain(kept.removed.iter().map(|&pair| (pair, DELETED))).collect();
     let Some(recorded) = MAX_RECORD.checked_sub(settled.len()) else {
         let msg = "More than 43,680 pairs were set or deleted by hand. Turn off Keep pairs set by hand, or set replace to true.";
         return Err(bad(COMMAND, msg));
@@ -90,7 +93,7 @@ pub fn auto_space_and_kern(doc: &Document, saved: &Value, margin: Option<u16>, r
     settings.pairs = pairs_text(&pairs);
     // Pairs that a person set or deleted stay in the record, so a later run does not make them again.
     let mut automatic = found;
-    automatic.extend(settled.into_iter().map(|(a, b)| (a, b, BY_PERSON)));
+    automatic.extend(settled.into_iter().map(|((a, b), mark)| (a, b, mark)));
     automatic.sort_unstable();
     settings.auto_kerning = pairs_text(&automatic);
     let settings = serde_json::to_value(&settings).map_err(|e| bad(COMMAND, e.to_string()))?;
@@ -142,16 +145,24 @@ pub(crate) fn parse_record(automatic: &str) -> Result<Vec<Kern>, String> {
 }
 
 /// The record of the last run after an import replaced the pairs `before` with `after`. A pair that the import took away
-/// was not deleted by a person, so it leaves the record and the next run can make it again. When the pairs of a run were
-/// cleared from `before`, or it cannot be read, no missing pair counts as deleted.
+/// was not deleted by a person, so it leaves the record and the next run can make it again. When the pairs that a run
+/// left were cleared from `before`, or it cannot be read, no missing pair counts as deleted.
 pub fn record_after_import(before: &str, after: &str, automatic: &str) -> String {
     let present = |pairs: &str| parse_pairs(pairs).map(|pairs| pairs.into_iter().map(|(a, b, _)| (a, b)).collect::<BTreeSet<Pair>>());
     let (Ok(after), Ok(mut automatic)) = (present(after), parse_record(automatic)) else { return String::new() };
-    let made_pairs = automatic.iter().any(|(.., delta)| *delta != BY_PERSON);
-    let before = present(before).ok().filter(|before| !before.is_empty() || !made_pairs);
+    let before = present(before).ok().filter(|before| !before.is_empty() || !left_pairs(&automatic));
     let is_deleted = |pair: &Pair| before.as_ref().is_some_and(|before| !before.contains(pair));
     automatic.retain(|&(a, b, _)| after.contains(&(a, b)) || is_deleted(&(a, b)));
+    if after.is_empty() {
+        // The next run must not take a list that the import left empty for one that a person cleared.
+        automatic.iter_mut().for_each(|(.., delta)| *delta = DELETED);
+    }
     pairs_text(&automatic)
+}
+
+/// Whether the font had any pair after the run that wrote the record `automatic`.
+fn left_pairs(automatic: &[Kern]) -> bool {
+    automatic.iter().any(|(.., delta)| *delta != DELETED)
 }
 
 /// What a person changed in the kerning.
@@ -164,14 +175,14 @@ struct Kept {
 }
 
 impl Kept {
-    /// Compares the kerning `pairs` with the record of the last run. When a person deleted all pairs of that run and no
-    /// other pair is left, the next run starts over.
+    /// Compares the kerning `pairs` with the record of the last run. When that run left pairs, its own or those set by
+    /// hand, and a person then cleared the list, the next run starts over.
     fn read(pairs: &str, automatic: &str) -> Result<Self, String> {
         let (pairs, automatic) = (parse_pairs(pairs)?, parse_record(automatic)?);
-        let made: BTreeSet<Kern> = automatic.iter().copied().filter(|(.., delta)| *delta != BY_PERSON).collect();
-        if pairs.is_empty() && !made.is_empty() {
+        if pairs.is_empty() && left_pairs(&automatic) {
             return Ok(Self::default());
         }
+        let made: BTreeSet<Kern> = automatic.iter().copied().filter(|(.., delta)| !matches!(*delta, DELETED | SET_BY_HAND)).collect();
         let present: BTreeSet<Pair> = pairs.iter().map(|&(a, b, _)| (a, b)).collect();
         Ok(Self {
             by_hand: pairs.into_iter().filter(|pair| !made.contains(pair)).collect(),
@@ -191,14 +202,15 @@ impl Font {
     fn collect(doc: &Document, settings: &Settings) -> Result<Self, String> {
         let features = &settings.features;
         let mapped: String = crate::font_export::glyph_artboards(doc, &settings.sequence)?.into_iter().map(|(ch, _)| ch).collect();
-        // A font of glyphs that have only a name gets the margin and no pairs. Its artboards can still be empty, as in a preview.
-        let use_for = if mapped.is_empty() { OutlineUse::Preview } else { OutlineUse::Kerning(&mapped) };
-        let mut letters = crate::font_export::collect_outlines(doc, &settings.sequence, settings.baseline, true, settings.margin, use_for, features)?;
-        if mapped.is_empty() {
-            return Ok(Self { letters, kerned: Vec::new(), italic_angle: features.italic_angle });
-        }
         // The kerning reads no named glyph, but the margin is saved for them too.
         crate::font_export::check_named_margins(doc, settings.baseline, settings.margin)?;
+        if mapped.is_empty() {
+            // A font of glyphs that have only a name gets the margin and no pairs, so nothing reads its outlines.
+            let letters = crate::font_export::validated_draft_letters(doc, &settings.sequence, settings.baseline, true, features)?;
+            return Ok(Self { letters, kerned: Vec::new(), italic_angle: features.italic_angle });
+        }
+        let use_for = OutlineUse::Kerning(&mapped);
+        let mut letters = crate::font_export::collect_outlines(doc, &settings.sequence, settings.baseline, true, settings.margin, use_for, features)?;
         // An artboard without artwork has nothing to kern yet, and neither has a glyph composed of one.
         let recipes = crate::font_components::sources_by_target(&features.components)?;
         let drawn: String = mapped.chars().filter(|&ch| is_drawn(ch, &letters, &recipes)).collect();
@@ -393,7 +405,7 @@ fn add_to_group(groups: &mut Vec<Group>, ch: char, side: Side) {
 }
 
 /// The pairs of `font`, sorted, and how many more there were than the `room` for them. No pair of `settled` is made.
-fn kern(font: &Font, margin: u16, clearance: u16, settled: &BTreeSet<Pair>, room: usize) -> crate::Result<(Vec<Kern>, usize)> {
+fn kern(font: &Font, margin: u16, clearance: u16, settled: &BTreeMap<Pair, i16>, room: usize) -> crate::Result<(Vec<Kern>, usize)> {
     let count = font.kerned.len() as u64;
     let (mut lefts, mut rights) = (Vec::new(), Vec::new());
     for (done, &ch) in font.kerned.iter().enumerate() {
@@ -417,7 +429,7 @@ fn kern(font: &Font, margin: u16, clearance: u16, settled: &BTreeSet<Pair>, room
                 for &b in &left.members {
                     let widths = [advance(a), advance(b)];
                     // Digits of one width line up in columns.
-                    if settled.contains(&(a, b)) || (a.is_numeric() && b.is_numeric() && widths[0] == widths[1]) {
+                    if settled.contains_key(&(a, b)) || (a.is_numeric() && b.is_numeric() && widths[0] == widths[1]) {
                         continue;
                     }
                     let Some(rank) = rank(a, b) else { continue };
@@ -697,7 +709,17 @@ mod tests {
         let record = "AV -9, To -8, VA -9, WA -32768";
         assert_eq!(record_after_import("AV -9, To -8", "AV -9", record), "AV -9, VA -9, WA -32768");
         assert_eq!(record_after_import("AV -9, To -8", "AV -9, To -8", record), record);
+        // The file replaced all pairs of the run. When its own pairs are cleared later, the next run starts over.
+        let replaced = record_after_import("AV -9, To -8", "HH 5", record);
+        assert_eq!(replaced, "VA -9, WA -32768");
+        assert_eq!(Kept::read("HH 5", &replaced).unwrap().removed, [('V', 'A'), ('W', 'A')]);
+        assert!(Kept::read("", &replaced).unwrap().removed.is_empty());
+        // VA was deleted before the file emptied the list, so the next run does not start over.
+        let emptied = record_after_import("AV -9, To -8", "", record);
+        assert_eq!(emptied, "VA -32768, WA -32768");
+        assert_eq!(Kept::read("", &emptied).unwrap().removed, [('V', 'A'), ('W', 'A')]);
         assert_eq!(record_after_import("", "AV -5", record), "AV -9");
+        assert_eq!(record_after_import("", "AV -5", "AV -32767, VA -32768"), "AV -32767", "a list of pairs set by hand was cleared");
         assert_eq!(record_after_import("AV -9, To", "AV -9, To -8", record), "AV -9, To -8");
         // A run that made no pairs leaves an empty list and a record of the deleted ones.
         for after in ["", "To -8"] {
@@ -710,7 +732,7 @@ mod tests {
     fn too_many_deleted_pairs_name_the_way_out() {
         let session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
         let doc = session.active().unwrap().doc.clone();
-        let record: Vec<Kern> = ('\u{4e00}'..).take(MAX_RECORD).map(|ch| (ch, 'A', BY_PERSON)).collect();
+        let record: Vec<Kern> = ('\u{4e00}'..).take(MAX_RECORD).map(|ch| (ch, 'A', DELETED)).collect();
         let settings = json!({"family": "Proof", "pairs": "AV -9", "autoKerning": pairs_text(&record)});
         let error = auto_space_and_kern(&doc, &settings, None, false).unwrap_err().to_string();
         assert!(error.contains("Keep pairs set by hand"), "{error}");
@@ -800,6 +822,76 @@ mod tests {
         let record = |pairs, automatic| Kept::read(pairs, automatic).unwrap().removed;
         assert_eq!(record("", "VA -32768"), [('V', 'A')]);
         assert!(record("", "AV -9, VA -32768").is_empty());
+        assert!(record("", "AV -32767, VA -32768").is_empty());
+    }
+
+    #[test]
+    fn a_cleared_list_of_pairs_set_by_hand_starts_over() {
+        let mut session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
+        session.execute("document.setFontSettings", &json!({"family": "Proof", "pairs": "AV -7, VA -9"})).unwrap();
+        assert_eq!(run(&mut session, json!({}))["byHand"], 2);
+        assert_eq!((kern_of(&session, "AV"), kern_of(&session, "VA")), (Some(-7), Some(-9)));
+
+        let mut settings = saved(&session);
+        settings["pairs"] = "".into();
+        session.execute("document.setFontSettings", &settings).unwrap();
+        assert_eq!(run(&mut session, json!({}))["byHand"], 0);
+        for pair in ["AV", "VA"] {
+            assert!(kern_of(&session, pair).is_some_and(|delta| delta <= -80), "{pair}: {:?}", kern_of(&session, pair));
+        }
+
+        // One deleted pair is not a cleared list.
+        set_by_hand(&mut session, "AV", None);
+        run(&mut session, json!({}));
+        assert_eq!(kern_of(&session, "AV"), None);
+        assert!(kern_of(&session, "VA").is_some());
+    }
+
+    /// A drawing with A, V and the artboard `glyph:last`, which holds `last`. With `is_named`, A and V are named glyphs too.
+    fn with_named_last(is_named: bool, last: &BezPath) -> Session {
+        let glyphs = session(&[('A', TRIANGLE), ('V', WEDGE), ('B', &[])]);
+        let mut doc = (*glyphs.active().unwrap().doc).clone();
+        if is_named {
+            doc.artboards[0].name = "glyph:A.alt".into();
+            doc.artboards[1].name = "glyph:V.alt".into();
+        }
+        doc.artboards[2].name = "glyph:last".into();
+        let layer = doc.layers[0].id;
+        let node = Node::path(doc.alloc_id(), PathData::from_bezpath(last), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).unwrap();
+        let mut session = Session::new();
+        session.add_document(doc, None);
+        session
+    }
+
+    #[test]
+    fn named_artwork_that_is_not_ready_for_export_does_not_stop_the_run() {
+        // The artboard of the last glyph spans 1400 to 2000, and its middle is at (1700, 500).
+        let mut open = BezPath::new();
+        open.move_to((1500., 100.));
+        open.line_to((1900., 100.));
+        open.line_to((1700., 800.));
+        // Far taller than an outline can be, with its middle on the artboard.
+        let tall = Rect::new(1600., -17_000., 1800., 18_000.).to_path(0.1);
+        for (last, is_named) in [(&open, false), (&open, true), (&tall, false), (&tall, true)] {
+            let mut session = with_named_last(is_named, last);
+            run(&mut session, json!({"family": "Proof", "margin": 60}));
+            assert_eq!(saved(&session)["margin"], 60);
+            assert_eq!(kern_of(&session, "AV").is_some(), !is_named);
+        }
+    }
+
+    #[test]
+    fn a_named_glyph_too_wide_for_any_margin_stops_the_run() {
+        // The first one is also too tall.
+        for wide in [Rect::new(-7_300., -17_000., 10_700., 18_000.), Rect::new(-18_300., 100., 21_700., 800.)] {
+            for is_named in [false, true] {
+                let mut session = with_named_last(is_named, &wide.to_path(0.1));
+                let error = session.execute(COMMAND, &json!({"family": "Proof", "margin": 0})).unwrap_err().to_string();
+                assert!(error.contains("16,000-unit advance.\nlast"), "{error}");
+                assert_eq!(saved(&session), Value::Null);
+            }
+        }
     }
 
     #[test]

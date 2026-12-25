@@ -1605,7 +1605,14 @@ fn validate_draft_carets(letters: &Letters, features: &Features, auto_space: boo
     crate::font_opentype::validate_ligature_caret_bounds(letters, advance)
 }
 
-fn validated_draft_letters(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, features: &Features) -> Result<Letters, String> {
+/// The mapped and named glyphs of `doc` without their outlines, checked as Save Settings checks them.
+pub(crate) fn validated_draft_letters(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    features: &Features,
+) -> Result<Letters, String> {
     let ArtboardMapping { mut letters, .. } =
         map_artboards(&doc.without_edit_modes(), sequence, baseline, auto_space, OutlineUse::Output("ttf"), features)?;
     features.validate_draft(&mut letters, auto_space)?;
@@ -2859,8 +2866,8 @@ fn collect_named_and_nominal_shapes(
     Ok(nominal)
 }
 
-/// Reports a `glyph:` artboard whose outline does not fit with `margin` on each side. One that is empty or not ready for
-/// export passes, since it can be finished later.
+/// Reports a `glyph:` artboard whose outline is too wide for `margin` on each side. One that is empty or not ready for
+/// export, such as one with an open path or a too tall outline, passes, since it can be finished later.
 pub(crate) fn check_named_margins(doc: &Document, baseline: u16, margin: u16) -> Result<(), String> {
     if named_glyph_artboards(doc)?.is_empty() {
         return Ok(());
@@ -2871,7 +2878,7 @@ pub(crate) fn check_named_margins(doc: &Document, baseline: u16, margin: u16) ->
     for (name, paths) in collect_glyph_shapes(doc, &boards, |_| false, false)? {
         let Ok(outline) = resolved_fill(name, &paths) else { continue };
         if !outline.is_empty() && crate::font_design::has_fill(&outline).unwrap_or(false) {
-            crate::font_spacing::spacing_from_visible(&outline, &outline, margin).map_err(|error| format!("{error}\n{name}"))?;
+            crate::font_spacing::fitted_advance(&outline, margin).map_err(|error| format!("{error}\n{name}"))?;
         }
     }
     Ok(())
