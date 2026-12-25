@@ -154,6 +154,13 @@ pub fn exports_three_d(n: &Node) -> bool {
     }
 }
 
+/// Does `n` carry a 3D effect ([`exports_three_d`]) that takes the art `n` shows: no image or
+/// missing symbol in it, and no more objects than [`MAX_THREE_D_MEMBERS`], the pieces of its
+/// gradient meshes counted? `n` draws flat with the effect otherwise. The symbols come from `doc`.
+pub fn takes_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
+    exports_three_d(n) && resolve(doc, n, "").is_ok()
+}
+
 /// The Position presets: (id, [rotation X, Y, Z]). Front, Back, Left, Right, Top and Bottom face
 /// the art that way; Off-Axis tilts each 20° down and 25° aside (showing the top and right);
 /// Isometric lays the art on the left, right, top or bottom plane of an isometric view (the
