@@ -913,6 +913,7 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
+        let none = HashSet::new();
         let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
@@ -927,6 +928,7 @@ impl<'a> Reader<'a> {
                     kept: &self.brushes_kept.kept,
                     bending: &self.brushes_kept.bending,
                     arrowheads: &self.arrowheads,
+                    undrawn: if hidden { &none } else { &self.hidden_ids },
                     space,
                 },
             )
@@ -1270,6 +1272,9 @@ struct StylePaints<'a> {
     bending: &'a HashMap<String, f64>,
     /// The heads of the arrowhead symbols strokes name ([`Reader::arrowheads`]).
     arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
+    /// The objects read from `%_` lines, which a look that isn't on such lines doesn't draw (empty for
+    /// one that is).
+    undrawn: &'a HashSet<NodeId>,
     space: Affine,
 }
 
@@ -1291,8 +1296,16 @@ fn tick(vals: &[V]) -> Option<(Affine, Rect, String)> {
 /// (the first of each; a pattern's name after `PATTERN_KEY`). With `fill_patterns`, a pattern only
 /// where the look fills with it: a style's pattern is a fill, so a path's stack takes it from the
 /// look's fills alone (type keeps taking it from either). `moved` gets each of them that the look
-/// also places elsewhere than its first placement.
-fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut HashSet<String>, fill_patterns: bool, depth: usize) {
+/// also places elsewhere than its first placement, as the topmost of them has it. The objects in
+/// `left_out` are passed over.
+fn placed_paints(
+    look: &Node,
+    left_out: &HashSet<NodeId>,
+    out: &mut HashMap<String, Paint>,
+    moved: &mut HashMap<String, Paint>,
+    fill_patterns: bool,
+    depth: usize,
+) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -1309,8 +1322,8 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
                         (Paint::Gradient(a), Paint::Gradient(b)) => same_place(a, b),
                         (first, paint) => first == paint,
                     };
-                    if !same {
-                        moved.insert(key);
+                    if !same || moved.contains_key(&key) {
+                        moved.insert(key, item.paint().clone());
                     }
                 }
                 None => {
@@ -1319,8 +1332,8 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
             }
         }
     }
-    for c in look.children().into_iter().flatten() {
-        placed_paints(c, out, moved, fill_patterns, depth + 1);
+    for c in look.children().into_iter().flatten().filter(|c| !left_out.contains(&c.id)) {
+        placed_paints(c, left_out, out, moved, fill_patterns, depth + 1);
     }
 }
 
@@ -1615,13 +1628,23 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
     // A style's gradients are written in a space of the object's bounds that isn't documented; its
     // drawn look has each where the app placed it.
-    let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
-    placed_paints(look, &mut placed, &mut moved, stacked, 0);
+    let (mut placed, mut moved) = (HashMap::new(), HashMap::new());
+    placed_paints(look, paints.undrawn, &mut placed, &mut moved, stacked, 0);
+    // One that only the parts on `%_` lines paint with lies where they have it.
+    if !paints.undrawn.is_empty() {
+        let (mut every, mut every_moved) = (HashMap::new(), HashMap::new());
+        placed_paints(look, &HashSet::new(), &mut every, &mut every_moved, stacked, 0);
+        every_moved.retain(|key, _| !placed.contains_key(key));
+        moved.extend(every_moved);
+        every.extend(placed);
+        placed = every;
+    }
     // A stack's gradients are each its own swatch, placed where the drawn look has it: one fitted
     // to the object's bounds instead could lie elsewhere, so such a stack keeps its drawn look. So
     // are its patterns, each once, and each placed one way in the look: `placed_paints` keeps the
-    // first placement of each name, and which of several is the style's isn't known. The same
-    // placement again (a compound path's look fills each subpath) is still one.
+    // first placement of each name, and which of several is the style's isn't known (a gradient's is
+    // checked with its fill, below). The same placement again (a compound path's look fills each
+    // subpath) is still one.
     if stacked {
         let (mut seen, mut seen_patterns) = (HashSet::new(), HashSet::new());
         let placed_apart = st.items.iter().all(|i| match i {
@@ -1629,7 +1652,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
             StyleItem::Gradient { name: None, .. } => false,
             StyleItem::Pattern { name, .. } => {
                 let key = format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name));
-                seen_patterns.insert(key.clone()) && placed.contains_key(&key) && !moved.contains(&key)
+                seen_patterns.insert(key.clone()) && placed.contains_key(&key) && !moved.contains_key(&key)
             }
             _ => true,
         });
@@ -1654,17 +1677,29 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
         }
         Some(paint)
     };
+    // Does a Transform draw copies of what it is on? With Transform Objects off it draws none.
+    let repeats = |e: &vectorcraft_doc::Effect| {
+        e.visible && e.id == "distort.transform" && e.params["objects"].as_bool() != Some(false) && e.params["copies"].as_i64().is_some_and(|c| c > 0)
+    };
     let mut items = vec![];
     for (n, item) in st.items.iter().enumerate() {
         let mut layer = match item {
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
             StyleItem::Gradient { name, angle } => {
                 // The drawn look's gradients are keyed by the names they got in the document.
-                let paint = match (name.as_ref().and_then(|n| placed.get(paints.names.get(Global::Gradient, n))), gradients, own_gradient) {
+                let shown = name.as_ref().map(|s| paints.names.get(Global::Gradient, s));
+                let repeated = st.effects.iter().chain(st.looks.get(n).into_iter().flat_map(|l| &l.effects)).any(repeats);
+                let paint = match (shown.and_then(|s| placed.get(s)), gradients, own_gradient) {
                     // Other objects than type: the object's own, as they always were (a stack's
                     // where its drawn look places it).
                     (_, 1, Some(own)) if !slot && !stacked => own.paint.clone(),
-                    (Some(p), ..) => p.clone(),
+                    // At more than one place in the look, which one is the fill's isn't known, unless
+                    // an effect repeats the fill: the copies lie below the object, so the topmost.
+                    (Some(p), ..) => match shown.and_then(|s| moved.get(s)) {
+                        Some(top) if repeated => top.clone(),
+                        Some(_) => return None,
+                        None => p.clone(),
+                    },
                     (None, 1, Some(own)) => own.paint.clone(),
                     _ => fitted(name.as_ref()?, *angle)?,
                 };
@@ -1702,7 +1737,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                     let name = g.swatch.as_deref()?;
                     let shown = paints.names.get(Global::Gradient, name);
                     // At more than one place in the look, which one is the stroke's isn't known.
-                    if moved.contains(shown) {
+                    if moved.contains_key(shown) {
                         return None;
                     }
                     s.paint = match placed.get(shown) {
@@ -2499,6 +2534,7 @@ mod tests {
             kept: &[true],
             bending: &bending,
             arrowheads: &HashMap::new(),
+            undrawn: &HashSet::new(),
             space: Affine::IDENTITY,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
@@ -2546,6 +2582,7 @@ mod tests {
             kept: &[],
             bending: &bending,
             arrowheads: &HashMap::new(),
+            undrawn: &HashSet::new(),
             space: Affine::IDENTITY,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
