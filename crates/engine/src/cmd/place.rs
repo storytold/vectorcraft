@@ -28,9 +28,9 @@
 //! - A Word document (`.docx`) becomes area type with the character and paragraph formatting its
 //!   styles and direct formatting give ([`docx`]), its pictures as inline graphics in the text
 //!   ([`pictures`]).
-//! - A Word 97-2003 document (`.doc`) becomes area type the same way, its main text read from its
-//!   compound file with its inline pictures, and a warning for each kind of content left out
-//!   ([`doc`]).
+//! - A Word 97-2003 document (`.doc`) becomes area type the same way, its main text and then its
+//!   text boxes' text read from its compound file, with its inline pictures and a warning for each
+//!   kind of content left out ([`doc`]).
 //! - A VectorCraft document placed from a file with Link (the default) becomes a placed document:
 //!   one locked object showing the artboard `page`, linked to the file and read again when it
 //!   changes ([`document`]); without Link, an editable copy of its art.
@@ -520,6 +520,7 @@ fn load_into(
         // Linked images show their files, found from its folder.
         let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
         vectorcraft_doc::cancel::check()?;
+        l.clear_resolved_link_warnings();
         if matches!(format.id, "dxf" | "dwg") {
             l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
             super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
@@ -743,6 +744,7 @@ pub(crate) fn pdf_art(
         && let Some(_reading) = document::Reading::enter(bytes)
     {
         super::links::resolve(&mut doc, base, false, false);
+        fileio::clear_resolved_preview_notices(&doc, &mut warnings);
     }
     // A nested read Cancel cut short leaves a link unresolved; such art isn't returned to be cached.
     vectorcraft_doc::cancel::check()?;

@@ -662,8 +662,8 @@ impl IccProfile {
         let to_linear = transform(&self.profile, &linear, intent)?;
         let to_dest = transform(&linear, d, Intent::RelativeColorimetric)?;
         // The source black: black sent into the profile and read back, as lcms finds it for an
-        // output profile with Relative Colorimetric ([`Self::black_device`]), made neutral. Without a measurement, colors
-        // convert with `intent` all the same, uncompensated.
+        // output profile with Relative Colorimetric ([`Self::black_device`]), made neutral. Without a
+        // measurement, colors convert with `intent` all the same, uncompensated.
         let black = if bpc { self.source_black_luminance(&linear, &to_linear) } else { Some(0.0) };
         Some(Direct { to_linear, to_dest: Some(to_dest), black: black.unwrap_or(0.0), bpc_skipped: black.is_none() })
     }

@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
             has_doc,
             embed
         ),
@@ -2952,6 +2952,22 @@ pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
         }
     });
     (shows_placeholder, shows_preview)
+}
+
+/// The keys of the linked images of `d` that show a preview or a placeholder, their files not read,
+/// wherever they are stored.
+pub(crate) fn previewed_images(d: &Document) -> BTreeSet<String> {
+    let view = with_brush_art(d);
+    let mut keys = BTreeSet::new();
+    view.visit_stored(|n, _| {
+        if let Some((_, key, None)) = linked(n)
+            && previewing(&view, key)
+            && !keys.contains(key)
+        {
+            keys.insert(key.to_string());
+        }
+    });
+    keys
 }
 
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are

@@ -104,15 +104,17 @@ pub(crate) use ai::objects_read;
 pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN};
 pub(crate) use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
-    MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED,
-    MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright,
-    mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style,
-    read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
+    MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS,
+    MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, MAX_TYPED_BLENDS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept,
+    envelope_outline, envelope_upright, holds_type, mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern,
+    pathfinder_command, read_brush_object, read_parsed_style, read_style_list, symbol_art_member, texts_in, turn_brush_art_over, type_as_read,
+    warp_number, wrapped_around,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
-    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_TAB_POSITION, MAX_TABS,
-    MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN, dictionary_language_code, justification_percent, record_version, spacing_share, turn_under,
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER, MAX_STORY,
+    MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
+    dictionary_language_code, justification_percent, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
@@ -407,6 +409,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
     doc.layers.clear();
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
     it.illustrator = dsc.illustrator;
+    it.own_file = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
     let fault = it.fault.take();

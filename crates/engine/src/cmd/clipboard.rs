@@ -33,7 +33,7 @@ pub use craft_objects::{Report, model::Feature};
 pub use flavours::OBJECTS;
 pub use flavours::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
-    names_a_picture,
+    names_a_picture, table_before_picture,
 };
 pub use flavours::{ImageRead, ImageWork, ImportedImage, read_image, read_pixels};
 pub use flavours::{MadeFlavour, put_metafile_after_picture};
