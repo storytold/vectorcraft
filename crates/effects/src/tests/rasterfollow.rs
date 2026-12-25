@@ -3202,6 +3202,32 @@ fn a_groups_fill_shadow_turns_with_each_copy_beside_the_groups_other_effects() {
     }
 }
 
+/// Each copy that the Transform effect of a compound shape, of a group with a Pathfinder effect
+/// listed before or after it, or of a Shaper group makes has the object's own fill, which carries its
+/// shadow turned with that copy: on the united shape, or on each of a Shaper group's two original
+/// shapes and two faces.
+#[test]
+fn each_copy_of_combined_members_carries_its_own_fills_shadow() {
+    let add = || fx("pathfinder.add", json!({}));
+    let turn = || transform(json!({"rotate": 90, "copies": 1}));
+    let mut compound = group(200, overlapping(201), vec![turn()]);
+    compound.extras_mut().compound_shape = true;
+    let cases = [
+        ("compound shape", compound, 1),
+        ("group, Pathfinder first", group(200, overlapping(201), vec![add(), turn()]), 1),
+        ("group, Pathfinder last", group(200, overlapping(201), vec![turn(), add()]), 1),
+        ("Shaper group", shaper(200, vec![turn()]), 4),
+    ];
+    for (what, n, shapes) in cases {
+        let n = with_row(n, false, vec![shadow(10.0, 0.0, 0.0)]);
+        assert!(crate::copies_carry_raster(&n), "{what}");
+        let art = crate::evaluate_container(None, &n).unwrap();
+        assert_eq!(art.children().map_or(0, Vec::len), 2, "{what}: the copies");
+        let want = [vec![(0.0, -10.0); shapes], vec![(10.0, 0.0); shapes]].concat();
+        assert!(near(&shadows_in(&art), &want), "{what}: {:?}", shadows_in(&art));
+    }
+}
+
 /// Copies of a group that stop at the effect budget each keep the shadow of the group's own fill.
 #[test]
 fn a_painted_groups_copies_past_the_budget_each_keep_their_fills_shadow() {

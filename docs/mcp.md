@@ -8877,12 +8877,13 @@ already walks Image Trace. Short agent entry points:
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a visible raster effect such as Drop Shadow is listed before a
-  visible Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
+  visible Transform effect of the shape that makes copies, or is on such a shape's painted fill or painted stroke
+  without a brush, each copy carries that effect and the shape is not kept:
   the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
   without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
   budget, the command is refused: delete the hidden rows first. Copies carry no raster effect when
-  none is visible before the Transform effect, when a visible Rasterize or SVG filter is listed before it, or on a
+  none is visible before the Transform effect or on a painted row, when a visible Rasterize or SVG filter is listed before it, or on a
   shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a
   perspective, or a painted row with geometry effects of its own. A brushed stroke that draws brush art on such copies
   is refused before any edit: hide or delete the Transform effect first. When no brushed stroke draws brush art, for
