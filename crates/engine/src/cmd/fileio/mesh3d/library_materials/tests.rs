@@ -361,6 +361,22 @@ fn a_picture_past_the_pixel_limit_is_refused_before_it_is_drawn() {
     }
 }
 
+/// An opacity picture past the pixel limit is refused before it is made, which leaves the color
+/// picture with its alpha. An opaque picture needs none and is not counted.
+#[test]
+fn an_opacity_picture_past_the_pixel_limit_is_refused_before_it_is_made() {
+    let mut full = pictures::Drawn::default();
+    full.reserve(pictures::MAX_DRAWN_PIXELS).unwrap();
+    let see_through = RgbaImage::from_pixel(2, 1, Rgba([90, 90, 90, 128]));
+    let mut image = see_through.clone();
+    assert!(pictures::split_alpha(&mut image, &mut full).unwrap_err().contains("draw too many pixels"));
+    assert_eq!(image, see_through);
+    let mut full = pictures::Drawn::default();
+    full.reserve(pictures::MAX_DRAWN_PIXELS).unwrap();
+    let mut opaque = RgbaImage::from_pixel(2, 1, Rgba([90, 90, 90, 255]));
+    assert_eq!(pictures::split_alpha(&mut opaque, &mut full).unwrap(), None);
+}
+
 /// Materials that differ only in a factor share their maps, and the byte limit covers the maps held
 /// while the materials are made as well as the pictures written.
 #[test]

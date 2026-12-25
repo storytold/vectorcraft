@@ -624,7 +624,7 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
 /// the art or on a wrapper when the art already has a mask. The wrapper carries the instance's
-/// compositing, object effects and box angle.
+/// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle.
 fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
@@ -632,16 +632,17 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
     let mut art = d.reid_with_connectors(&art);
     let mask = &inst.extras().mask;
+    let effects = vectorcraft_doc::symbol_overrides::art_effects(inst);
     if inst.isolate
         || inst.knockout_shape
         || inst.opacity < 1.0
         || inst.blend != vectorcraft_color::BlendMode::Normal
-        || !inst.appearance.effects.is_empty()
+        || !effects.is_empty()
         || (mask.is_some() && art.extras().mask.is_some())
     {
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
         group.bbox_angle = inst.bbox_angle;
-        group.appearance.effects = inst.appearance.effects.clone();
+        group.appearance.effects = effects;
         group.opacity = inst.opacity;
         group.blend = inst.blend;
         group.isolate = inst.isolate;
@@ -792,12 +793,14 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
 /// The symbol instances under `roots` of `d` that Object › Expand turns into their art: those
 /// without effects (Expand Appearance bakes the others), with no effects on their fills and
 /// strokes, not in perspective, and whose symbol `d` holds. The instances in blends, repeats and
-/// Intertwine groups are left to Expand, which turns those into plain groups.
+/// Intertwine groups are left to Expand, which turns those into plain groups. The instances that
+/// add nothing to a clipping region ([`InstanceClip`]) are left out: their art would add to it.
 pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
-    fn collect(d: &Document, n: &Node, out: &mut Vec<NodeId>) {
+    fn collect(d: &Document, n: &Node, clip: InstanceClip, out: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                if n.appearance.effects.is_empty()
+                if !clip.adds_nothing
+                    && n.appearance.effects.is_empty()
                     && n.appearance.items.iter().all(|i| i.effects().is_empty())
                     && n.projection().is_none()
                     && d.symbols.iter().any(|s| &s.name == symbol)
@@ -807,17 +810,54 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
             }
             NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {}
             _ => {
-                for c in n.children().into_iter().flatten() {
-                    collect(d, c, out);
+                for (i, c) in n.children().into_iter().flatten().enumerate() {
+                    collect(d, c, clip.child(n, i), out);
                 }
             }
         }
     }
     let mut out = vec![];
     for n in roots.iter().filter_map(|r| d.node(*r)) {
-        collect(d, n, &mut out);
+        collect(d, n, InstanceClip::of(d, n.id), &mut out);
     }
     out
+}
+
+/// An instance that is a clipping path or in one adds nothing to the clipping region
+/// ([`Node::clip_shapes`]). The art that a clip group in a clipping path clips is not in the
+/// clipping path, except in an envelope, which bends everything in a clipping path as part of the
+/// region ([`vectorcraft_doc::live::Hooks::clipping`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InstanceClip {
+    pub(crate) adds_nothing: bool,
+    in_envelope: bool,
+}
+
+impl InstanceClip {
+    /// The place of object `id` of `d`.
+    pub(crate) fn of(d: &Document, id: NodeId) -> Self {
+        let mut clip = Self::default();
+        let Some(path) = d.index_path(id) else { return clip };
+        let Some((&layer, rest)) = path.split_first() else { return clip };
+        let Some(mut n) = d.layers.get(layer) else { return clip };
+        for &index in rest {
+            clip = clip.child(n, index);
+            let Some(child) = n.children().and_then(|children| children.get(index)) else { return Self::default() };
+            n = child;
+        }
+        clip
+    }
+
+    /// The place of child `index` of `n`, which is at this place.
+    pub(crate) fn child(self, n: &Node, index: usize) -> Self {
+        if matches!(n.kind, NodeKind::Envelope { .. }) {
+            Self { in_envelope: true, ..self }
+        } else if n.clips() {
+            Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
+        } else {
+            self
+        }
+    }
 }
 
 /// How many objects [`break_links`] and [`expand_instances_under`] may make at once.
