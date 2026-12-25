@@ -555,7 +555,7 @@ font-technology	Variable	Варіативні
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Колір CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	Кольори CMYK друкуються зі своїми значеннями; якщо вимкнено, вони також проходять через налаштування кольору.
+	CMYK colors print with their own values; off, they go through the color settings too.	Кольори CMYK друкуються зі своїми значеннями; якщо вимкнено, вони також проходять через налаштування кольору.
 	Collapse Panels to Icons	Згорнути панелі до піктограм
 	Collapse to Icons	Згорнути до піктограм
 	Collate	Розібрати за копіями
@@ -643,7 +643,7 @@ font-technology	Variable	Варіативні
 	Compatible Gradient and Gradient Mesh Printing	Сумісний друк градієнтів та градієнтних сіток
 	Complement	Додатковий
 	Complexity:	Складність:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Складові кольори перетворюються за цим профілем; кольороподіл також виконується за ним, якщо це профіль CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Складові кольори перетворюються за цим профілем; кольороподіл також виконується за ним, якщо це профіль CMYK.
 	Compound Path	Складений контур
 	Compound Shape	Складена фігура
 	Compress (RLE)	Стиснути (RLE)
@@ -1928,7 +1928,7 @@ file-filter	Templates	Шаблони
 	Horizontal Plane	Горизонтальна площина
 	Horizontal Scale %	Масштаб по горизонталі, %
 	Horizontal:	По горизонталі:
-	How colours outside the press's gamut are separated.	Як розділяються кольори поза кольорового охоплення друкарської машини.
+	How colors outside the press's gamut are separated.	Як розділяються кольори поза кольорового охоплення друкарської машини.
 	Hue	Відтінок
 	Hue/Saturation…	Відтінок/насиченість…
 	Hyphenate	Розставляти переноси

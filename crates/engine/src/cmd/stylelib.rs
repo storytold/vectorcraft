@@ -158,7 +158,9 @@ fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut
     let mut def = def.clone();
     brushes.bring_tile(&mut def.art);
     let new = unique_name(name, |n| d.pattern(n).is_some() || d.swatch_name_taken(n));
-    let art = copy_tile_art(d, &def.art);
+    let mut art = copy_tile_art(d, &def.art);
+    // A library read from a file holds type without its layout.
+    art.iter_mut().for_each(|n| super::typecmd::refresh_bounds_in(d, n));
     super::patterncmds::add_pattern(d, PatternDef { name: new.clone(), art, ..def });
     new
 }

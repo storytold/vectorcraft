@@ -3,8 +3,9 @@
 //!
 //! Each picture is one character of the text ([`TextRun::inline`]) that shows a symbol of the
 //! document, named "Picture", "Picture 2" and so on. The symbol holds the picture at the size the
-//! file gives it, cropped, flipped and turned as the file says. The same picture shown several
-//! times is one symbol, and pictures of the same file share its art.
+//! file gives it, cropped, flipped and turned as the file says, and has the file's opacity as its
+//! object opacity. The same picture shown several times is one symbol, and pictures of the same
+//! file share its art.
 //!
 //! These placement rules are VectorCraft's own:
 //!
@@ -12,6 +13,7 @@
 //! - A picture larger than the frame leaves room for (its width less the paragraph's indents, which
 //!   a line's height must stay under as well, and its height) is scaled down to fit, and so is one
 //!   taller than the largest leading makes room for.
+//! - One that is the marker of a list is scaled down to the marker's type size when it is taller.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -47,6 +49,8 @@ pub(super) struct Picture {
     pub(super) turn: f64,
     /// Mirrored left to right, and top to bottom.
     pub(super) flip: (bool, bool),
+    /// From 0, which shows nothing, to 1.
+    pub(super) opacity: f32,
 }
 
 /// A file that pictures show.
@@ -68,6 +72,8 @@ pub(super) struct Pictures {
     pub(super) pictures: Vec<Picture>,
     /// The number in `pictures` of the picture each inline graphic of the text shows, in order.
     pub(super) shown: Vec<usize>,
+    /// The places in `shown` of the ones that are the marker of a list.
+    pub(super) markers: HashSet<usize>,
 }
 
 impl Pictures {
@@ -103,20 +109,23 @@ impl Pictures {
         }
         let bounds = d.inline_art_bounds_for(names.iter().map(String::as_str));
         let descents = descents(runs, &d.setup);
-        let (mut shown, mut para) = (self.shown.into_iter(), 0);
+        let (mut shown, mut para) = (self.shown.into_iter().enumerate(), 0);
         for run in runs {
             let Some(inline) = &mut run.inline else {
                 para += run.text.matches('\n').count();
                 continue;
             };
-            let Some(i) = shown.next() else { break };
+            let Some((nth, i)) = shown.next() else { break };
             if let (Some(name), Some(&bounds), Some(&reduced)) = (names.get(i), bounds.get(i), scales.get(i)) {
                 inline.symbol.clone_from(name);
                 inline.bounds = bounds;
                 let indents = paras.get(para).map_or(0.0, indents);
                 let descent = |para: Option<usize>| para.and_then(|p| descents.get(p)).copied().unwrap_or_default();
                 let (own, before) = (descent(Some(para)), descent(para.checked_sub(1)));
-                let Some(size) = bounds.map(|b| b.size() / reduced) else { continue };
+                let Some(mut size) = bounds.map(|b| b.size() / reduced) else { continue };
+                if self.markers.contains(&nth) && size.height > run.style.size {
+                    size = size * (run.style.size / size.height);
+                }
                 stand_on_baseline(inline, size, &mut run.style, (frame.width() - indents, frame.height()), (own, own.max(before)));
             }
         }
@@ -221,6 +230,7 @@ impl Picture {
             node = placed(node, turn);
         }
         node.name = name;
+        node.opacity *= self.opacity;
         (node, k)
     }
 }

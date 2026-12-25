@@ -4,10 +4,12 @@ use super::entry::max_kept_length;
 use super::stretched::same_ctm;
 use super::{
     Affine, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
-    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
+    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine,
+    TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::{ImageScope, TextKnockout, hash128};
+use kurbo::{Point, Vec2};
 use vectorcraft_doc::miter_limit_in_range;
 use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, stretch};
 
@@ -43,11 +45,145 @@ pub(super) struct Frame {
     /// The group each child was drawn in, where the frame's art goes when the frame dissolves
     /// into its parent (a layer's form drawing its sublayers' forms).
     pub(super) child_groups: Vec<Option<usize>>,
+    /// Where the first `measured` of `children` paint ([`Builder::art_below`]).
+    pub(super) painted: Painted,
+    pub(super) measured: usize,
 }
 
 impl Frame {
     pub(super) fn new(kind: FrameKind) -> Self {
-        Self { kind, children: vec![], group: None, child_groups: vec![] }
+        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0 }
+    }
+}
+
+/// Boxes that hold all of some art.
+#[derive(Clone, Default)]
+pub(super) struct Painted(Vec<Rect>);
+
+impl Painted {
+    /// How many boxes there are at most. The last one then takes in the art after it.
+    const MAX: usize = 64;
+
+    pub(super) fn add(&mut self, r: Rect) {
+        match self.0.get_mut(Self::MAX - 1) {
+            Some(last) => *last = last.union(r),
+            None => self.0.push(r),
+        }
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        other.0.iter().for_each(|r| self.add(*r));
+    }
+
+    /// May some of the art be in `r`?
+    pub(super) fn meets(&self, r: Rect) -> bool {
+        self.0.iter().any(|a| a.x0 < r.x1 && r.x0 < a.x1 && a.y0 < r.y1 && r.y0 < a.y1)
+    }
+}
+
+/// A convex polygon in opaque colors, as its corners: nothing below shows through it.
+pub(super) struct Cover(Vec<Point>);
+
+impl Cover {
+    /// How many anchors a path that is looked at has at most: enough for a circle drawn as lines.
+    pub(super) const MAX_ANCHORS: usize = 64;
+
+    /// The convex polygon that `path` is. `None`: it is not one, or has too many anchors to be read.
+    pub(super) fn new(path: &PathData) -> Option<Self> {
+        let [outline] = path.subpaths.as_slice() else { return None };
+        if outline.anchors.is_empty() || outline.anchors.len() > Self::MAX_ANCHORS {
+            return None;
+        }
+        let mut corners: Vec<Point> = outline.anchors.iter().map(|a| a.p).collect();
+        let middle = (corners.iter().fold(Vec2::ZERO, |sum, p| sum + p.to_vec2()) / corners.len() as f64).to_point();
+        // Every convex polygon holds the middle of its corners.
+        if !craft_geom::hit::polygon_covers_rect(&path.to_bezpath(), Rect::from_points(middle, middle), 0.0) {
+            return None;
+        }
+        if sides(&corners).map(|(a, b)| (b - a).cross(middle - a)).sum::<f64>() < 0.0 {
+            corners.reverse();
+        }
+        Some(Self(corners))
+    }
+
+    /// How many corners a test ([`Self::hides`]) reads.
+    pub(super) fn corners(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Does the polygon cover all of `r`, but for a hundredth of a point?
+    pub(super) fn hides(&self, r: Rect) -> bool {
+        let r = r.inflate(-0.01, -0.01);
+        let all = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
+        sides(&self.0).all(|(a, b)| all.iter().all(|p| (b - a).cross(*p - a) >= 0.0))
+    }
+}
+
+/// The sides of the polygon of `corners`, each from a corner to the next.
+fn sides(corners: &[Point]) -> impl Iterator<Item = (Point, Point)> {
+    corners.iter().copied().zip(corners.iter().copied().cycle().skip(1))
+}
+
+/// The transparency groups open now, as far as knockout goes.
+#[derive(Default)]
+pub(super) struct OpenGroups {
+    /// For each group, outermost first: whether it is a knockout group, and whether it is in one.
+    groups: Vec<(bool, bool)>,
+    /// The interpreter asked about a group in a knockout group ([`Self::ask`]) and has not begun it.
+    asked: bool,
+    /// The groups drawn without a layer that have a frame of their own: how many clips were open round
+    /// each.
+    pub(super) layerless: Vec<usize>,
+}
+
+impl OpenGroups {
+    /// The groups for a reading of its own whose art goes in the innermost group: one that is no
+    /// knockout group, in a knockout group if these are.
+    pub(super) fn inside(&self) -> Self {
+        Self { groups: vec![(false, self.in_knockout())], ..Self::default() }
+    }
+
+    pub(super) fn push(&mut self) {
+        self.asked = false;
+        let inside = self.in_knockout();
+        self.groups.push((false, inside));
+    }
+
+    pub(super) fn pop(&mut self) {
+        self.groups.pop();
+    }
+
+    /// The innermost group is a knockout group.
+    pub(super) fn set_knockout(&mut self) {
+        if let Some((knockout, _)) = self.groups.last_mut() {
+            *knockout = true;
+        }
+    }
+
+    /// Is the innermost group a knockout group, so that what is drawn now is an element of it?
+    pub(super) fn draws_elements(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, _)| *knockout)
+    }
+
+    /// Is one of the groups a knockout group?
+    pub(super) fn in_knockout(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, inside)| *knockout || *inside)
+    }
+
+    /// Are these the groups of a reading whose art goes in a knockout group outside it ([`Self::inside`])?
+    pub(super) fn read_in_knockout(&self) -> bool {
+        self.groups.first().is_some_and(|(_, inside)| *inside)
+    }
+
+    /// The interpreter is about to draw a transparency group (`Device::knockout_erase_wanted`).
+    pub(super) fn ask(&mut self) {
+        self.asked = self.draws_elements();
+    }
+
+    /// Is the clip that begins now the box of the group asked about ([`Self::ask`])? The interpreter
+    /// then draws it straight onto its parent: it tells a group with a layer before its box.
+    pub(super) fn begins_layerless(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
     }
 }
 
@@ -310,6 +446,7 @@ pub(super) struct OpenType {
     parked: Vec<(TextLine, Vec<GlyphRun>)>,
     held: Vec<HeldStroke>,
     lost: Option<crate::import_text::LostFills>,
+    fill_pass: crate::import_text::FillPass,
     /// The glyphs of a span that wait for its end.
     waiting: Vec<SpanGlyph>,
     /// How many of the import's objects are set aside for all of it.
@@ -331,6 +468,7 @@ impl Builder<'_> {
             parked: std::mem::take(&mut self.parked),
             held: std::mem::take(&mut self.held),
             lost: self.lost.take(),
+            fill_pass: std::mem::take(&mut self.fill_pass),
         }
     }
 
@@ -349,7 +487,8 @@ impl Builder<'_> {
     pub(super) fn give_back_type(&mut self, t: OpenType) {
         self.objects_left += t.objects;
         self.actual.give_back_waiting(t.waiting);
-        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost) = (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost);
+        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost, self.fill_pass) =
+            (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost, t.fill_pass);
     }
 }
 
@@ -362,6 +501,7 @@ pub(super) struct Saved {
     pub(super) page: Rect,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) clip_pair: crate::unpainted::ClipPair,
+    pub(super) open_groups: OpenGroups,
 }
 
 pub(super) struct Builder<'p> {
@@ -488,6 +628,23 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
+    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
+    pub(super) clip_anchors_left: usize,
+    /// How many more corners of opaque polygons may be read ([`Builder::shows_below`]).
+    pub(super) cover_corners_left: usize,
+    /// How many more open frames may be looked through ([`Builder::art_below`]).
+    pub(super) below_frames_left: usize,
+    pub(super) open_groups: OpenGroups,
+    /// The groups with nothing of their own that are among the art of the open knockout groups because
+    /// their objects may show through each other, and the optional content group of each object
+    /// ([`Builder::knockout_elements`]).
+    pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
+    /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
+    /// not a soft mask of the graphics state.
+    pub(super) image_masks: HashSet<NodeId>,
+    /// Those of the masks of `image_masks` that are the image mask of an area filled with a pattern
+    /// ([`Builder::fill_stencil`]).
+    pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,

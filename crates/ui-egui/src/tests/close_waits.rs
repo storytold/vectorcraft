@@ -492,6 +492,77 @@ fn a_control_clients_quit_replies_once_the_file_is_written() {
     assert_eq!((app.ui.status.as_str(), written(&files)), ("quit", vec![A.to_string()]));
 }
 
+/// A control client's close of another document does not take the place of a Quit whose Save answer is written, but
+/// whose document's export asks about replacing files.
+#[test]
+fn a_control_clients_close_keeps_a_quit_that_a_replace_question_holds() {
+    use crate::dialogs::confirm::{REPLACE_FILES, ask_replace_files};
+    let (mut app, held, saving) = answered_save("app.quit");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    let other = app.session.active().unwrap().uid;
+    let export = move |app: &mut VectorcraftApp| {
+        ask_replace_files(app, saving, &["/docs/Box.usda".to_string()], &[], "edit.undo", json!({}));
+        Ok(json!({}))
+    };
+    background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting docs".into(), export).unwrap();
+    held.open();
+    app.ui.answering_control = true;
+    let r = app.run("file.close", json!({})).unwrap();
+    app.ui.answering_control = false;
+    assert_eq!(r, json!({"pending": REPLACE_FILES}));
+    super::picks::answer_replace(&mut app, false);
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(uids(&app), [other], "the Quit closed the saved document");
+    assert!(asks_to_save(&app), "and went on to the next one");
+}
+
+/// A control client that answers a replace question can close the document before the next frame.
+#[test]
+fn a_control_clients_close_follows_its_answer_to_a_replace_question() {
+    use crate::dialogs::confirm::{REPLACE_FILES, ReplaceFilesPrompt, ask_replace_files};
+    let (mut app, _) = app(Gate::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let doc = app.session.active().unwrap().uid;
+    ask_replace_files(&mut app, doc, &["/docs/Box.usda".to_string()], &[], "edit.undo", json!({}));
+    app.ui.answering_control = true;
+    assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": REPLACE_FILES}));
+    assert!(uids(&app).contains(&doc));
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.dialogs().unwrap().with(|h| h.cancel::<ReplaceFilesPrompt>(&ctx)));
+    app.run("file.close", json!({})).unwrap();
+    app.ui.answering_control = false;
+    assert!(!uids(&app).contains(&doc), "the question has its answer");
+}
+
+/// Quit does not go through before the message about an export that failed under its prompt has shown.
+#[test]
+fn a_message_behind_the_prompt_shows_before_the_app_quits() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    start_save(&mut app, A);
+    let export = |app: &mut VectorcraftApp| {
+        crate::dialogs::confirm::tell(app, "Can't export", "disk full");
+        Ok(json!({}))
+    };
+    background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting docs".into(), export).unwrap();
+    app.run("app.quit", json!({})).unwrap();
+    age(&mut app);
+    frame(&mut app);
+    assert!(prompt_open(&app));
+    // The save's result starts the queued export in the frame that dismisses the prompt.
+    gate.open();
+    background::wait_until(&mut app, |_| false);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.dialogs().unwrap().with(|h| h.is_open::<crate::dialogs::confirm::Message>()));
+    assert_ne!(app.ui.status, "quit");
+    close_dialogs(&mut app);
+    frame(&mut app);
+    assert_eq!(app.ui.status, "quit");
+}
+
 /// Work that takes long shows the prompt. Cancel gives up the close while the save goes on.
 #[test]
 fn the_prompt_of_a_waiting_close_can_cancel_it() {

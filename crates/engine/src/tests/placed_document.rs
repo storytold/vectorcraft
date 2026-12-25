@@ -1949,6 +1949,34 @@ fn with_link_a_pdf_page_places_linked() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
 }
 
+/// A Pathfinder effect on a placed document does nothing. Break Link and Expand leave it off the
+/// group of the art, which they make as they do without it, and keep a hidden one listed.
+#[test]
+fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
+    let dir = Folder::new("placed-pathfinder-effect");
+    let src = dir.file("src.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 1);
+    let effect = |visible| vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible };
+    let copy = |command: &str, effects: Vec<vectorcraft_doc::Effect>| {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.edit("test", |d, _| {
+            d.node_mut(id).unwrap().appearance.effects = effects;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &json!({})).unwrap();
+        s.doc().unwrap().doc.node(id).cloned().unwrap()
+    };
+    for command in ["links.embed", "object.expand"] {
+        let plain = copy(command, vec![]);
+        assert!(matches!(plain.kind, NodeKind::Group { .. }), "{command}");
+        assert!(copy(command, vec![effect(true)]) == plain, "{command}: the art it gives without the effect");
+    }
+    assert_eq!(copy("links.embed", vec![effect(true), effect(false)]).appearance.effects, [effect(false)]);
+}
+
 /// The colour at the centre of `r` in `doc`.
 fn colour_at(doc: &Document, r: Rect) -> [u8; 3] {
     let img = vectorcraft_render::Renderer::new().render_region(doc, r, 1.0, true);
@@ -3964,6 +3992,63 @@ fn live_art_placed_by(src: &str, xf: craft_geom::Affine) -> Node {
     let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
     p.xf = xf;
     vectorcraft_render::effects::expand_live_deep(Some(&doc), &n)
+}
+
+/// The live art of a placed document cuts its symbols at their 9-slice guides in the file, then
+/// places what that gives: the corner square keeps its size in the file and takes the scale of the
+/// placement. An instance at its natural size scales as a whole, also where it stays an instance.
+#[test]
+fn live_art_of_a_placed_document_keeps_its_9_slice_guides() {
+    use craft_geom::Affine;
+
+    /// The boxes of the filled paths `n` draws, the art of its symbol instances included.
+    fn boxes(doc: &Document, n: &Node, out: &mut Vec<Rect>) {
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } => boxes(doc, &vectorcraft_render::effects::outline_object(Some(doc), n).unwrap(), out),
+            NodeKind::Path { path, .. } if n.appearance.fill().is_some_and(|f| !matches!(f.paint, Paint::None)) => out.extend(path.bounds()),
+            _ => n.children().into_iter().flatten().for_each(|c| boxes(doc, c, out)),
+        }
+    }
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-nine-slice");
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let (corner, center) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(45.0, 45.0, 55.0, 55.0));
+    let resized = Affine::scale_non_uniform(2.0, 1.5);
+    // The guides are a quarter in from each edge: the 50 pt between them become 150 by 100 pt.
+    let sliced = [Rect::new(0.0, 0.0, 200.0, 150.0), corner, Rect::new(85.0, 65.0, 115.0, 85.0)];
+    let natural = [frame, corner, center];
+    for (kind, in_file, xf) in [("instance", sliced, resized), ("nested", sliced, resized), ("own stroke", natural, Affine::IDENTITY)] {
+        let mut d = Document::new(300.0, 200.0);
+        let squares = natural.map(|r| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), look(RED))));
+        let art = Node::group(d.alloc_id(), squares.to_vec());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let mut art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
+        if kind == "own stroke" {
+            art.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        }
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, if kind == "nested" { "symbol" } else { "path" });
+        for placement in [
+            Affine::IDENTITY,
+            Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]),
+            Affine::new([1.6, 0.0, 0.0, 1.6, 20.0, 10.0]),
+            Affine::scale_non_uniform(2.0, 1.0),
+        ] {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let doc = s.doc().unwrap().doc.with_placed_art();
+            let mut n = doc.node(id).unwrap().clone();
+            let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+            p.xf = placement;
+            let mut found = vec![];
+            boxes(&doc, &vectorcraft_render::effects::expand_live_deep(Some(&doc), &n), &mut found);
+            let want = in_file.map(|r| placement.transform_rect_bbox(r));
+            let same = |(a, b): (&Rect, &Rect)| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|gap| gap.abs() < 1e-6);
+            assert!(found.len() == want.len() && found.iter().zip(&want).all(same), "{kind}, {placement:?}: {found:?}, expected {want:?}");
+        }
+    }
 }
 
 /// A Transform effect that turns and stretches a placed document's art about its top left corner
