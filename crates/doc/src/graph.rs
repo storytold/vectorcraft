@@ -729,8 +729,7 @@ pub fn default_gray(level: f32, ink: f32, mode: ColorMode) -> Color {
 }
 
 /// The level and ink of each default series color ([`default_gray`]): black, then grays (graphs start in grayscale).
-pub const SERIES_GRAYS: [(f32, f32); 8] =
-    [(0.0, 1.0), (0.55, 0.45), (0.8, 0.2), (0.3, 0.7), (0.68, 0.32), (0.15, 0.85), (0.9, 0.1), (0.42, 0.58)];
+pub const SERIES_GRAYS: [(f32, f32); 8] = [(0.0, 1.0), (0.55, 0.45), (0.8, 0.2), (0.3, 0.7), (0.68, 0.32), (0.15, 0.85), (0.9, 0.1), (0.42, 0.58)];
 
 /// The color of series `i` when it keeps no paint of its own, in a document of color mode `mode`: [`SERIES_GRAYS`] in
 /// turn.
