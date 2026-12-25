@@ -8137,8 +8137,9 @@ across them. Export leaves the mark out, and import reads any masks as opacity m
 - a page knockout group holds layers, needs no masks, and no layer above the lowest blends, so that the layers come back
   as layers.
 
-SVG isolates every knockout group. The mark of a group keeps its Isolate Blending setting, which comes back with it. An
-unmarked group comes back with Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
+SVG export isolates a knockout group unless its elements blend with the art below it (see below). The mark of a group
+keeps its Isolate Blending setting, which comes back with it. An unmarked group that export isolates comes back with
+Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
 
 A page knockout group that is marked comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
@@ -8154,7 +8155,30 @@ opacity masks. Changed line endings and changes in `<metadata>` do not count, un
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
-then composite against the art below it). SVG has no non-isolated groups, so there such groups stay isolated.
+then composite against the art below it). SVG isolates a group with any of these. SVG export writes a knockout group as
+a plain group with masks, so that its elements blend with the art below it, when all of these are true:
+
+- the group is at full opacity in the Normal blend mode, and Isolate Blending is off;
+- it has no opacity mask, clipping path or raster effect;
+- it can have art below it to blend with: it isn't the only member of an isolated group, nor an element of a knockout
+  group that stays isolated;
+- the knockout shape of each element that blends over others is opaque, not counting the element's own opacity;
+- an element that blends and is partly under others has a blend mode that can be written on the group of its mask: its
+  own, or one that the rule for opacity masks below finds in it;
+- the masks stay within the limits above on elements, shapes and nesting, and none has to go around several elements of
+  which one blends.
+
+An object with an opacity mask has its blend mode written on the mask's group. When that is Normal and the object isn't
+isolated, the group gets the blend mode of the only fill or stroke that a path or compound path paints, if neither the
+object nor that fill or stroke has a visible effect. For a group, it gets the one of the only member that the group paints, or the one found
+in that member the same way, if the group has no fill, stroke or visible effect of its own and its clipping path is not
+painted. Hidden members, guides, and paths without a visible effect whose fills and strokes paint nothing (a stroke of
+zero width) don't count as members there. Other such groups stay isolated in SVG, and the export reports a warning for
+blend modes in knockout groups and in objects with an opacity mask. It reports none for hidden art, for guides, for
+fills and strokes that paint nothing, or for art with nothing below it to blend with, such as the only member of an
+isolated group or the art of an isolated symbol instance.
+A blend mode that was written on the group of a mask opens on the object with the opacity mask, or on the element of
+the knockout group, and no longer on the fill, stroke or member that had it.
 SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
 blend mode of its own) when something in it blends. SVG export marks the groups that the canvas doesn't isolate
 (`data-vc-blend-through`), and import opens those as they were.
@@ -12879,6 +12903,8 @@ final IDs after applying effects that make copies. When Object Expand also expan
 itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
 with an opacity above 0, becomes the editable art it draws there. Such a copy stays linked when neither the
 Repeater nor a group around it that Object Expand expands has a geometry effect, and in these cases also when one has: a copy with a visible 3D effect (Extrude & Bevel, Inflate, Rotate or Revolve); a copy
+whose geometry effects are on fills and strokes at 0% opacity (one whose effects are all on hidden fills and strokes
+becomes editable art without them in either case); a copy
 whose linked opacity mask, or that of an object in its art, holds an image, a symbol instance, a live object or type
 with inline graphics (a disabled mask counts too); a copy with an image in its art that has a linked opacity mask; a
 copy of a symbol inside that symbol's own art; and the copies past the 262,144 objects that the art of such copies, of
