@@ -3744,6 +3744,46 @@ fn document_raster_effects_settings_come_from_the_document() {
     }
 }
 
+#[test]
+fn simulate_colored_paper_and_the_grid_colors_come_from_the_document() {
+    use vectorcraft_doc::DocSetup;
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    // `entries` in the `/Document` dictionary, after `before` (an artboard array, as files have it).
+    let setup = |before: &str, entries: &str| {
+        let doc = read_ok(&format!("%_/Document :\n%_/Dictionary :\n{before}{entries}%_; /NotRecorded ,\n%_;\n{square}")).doc;
+        (doc.setup.simulate_paper, doc.setup.grid_colors)
+    };
+    let color = |n: u8, [r, g, b]: [u32; 3]| {
+        format!(
+            "%_{b} /Int (AI9 artboard color {n} blue) ,\n%_{r} /Int (AI9 artboard color {n} red) ,\n%_{g} /Int (AI9 artboard color {n} green) ,\n"
+        )
+    };
+    let on = "%_1 /Bool (AI9 paper simulation) ,\n";
+    let (green, orange) = ([0, 41120, 0], [65535, 32896, 0]);
+    let want = (true, [Color::rgb(0.0, 41120.0 / 65535.0, 0.0), Color::rgb(1.0, 32896.0 / 65535.0, 0.0)]);
+    let board = "%_/Array :\n%_/Dictionary :\n%_0 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_100 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n%_; (ArtboardArray) ,\n";
+    // Next to the artboards, and in a document without them.
+    for before in [board, ""] {
+        assert_eq!(setup(before, &format!("{}{on}{}", color(1, green), color(2, orange))), want, "{before}");
+    }
+    let defaults = (DocSetup::default().simulate_paper, DocSetup::default().grid_colors);
+    assert_ne!(want, defaults);
+    // Off, with one color: the other color stays.
+    let (simulated, colors) = setup(board, &format!("%_0 /Bool (AI9 paper simulation) ,\n{}", color(2, orange)));
+    assert_eq!((simulated, colors), (false, [defaults.1[0], want.1[1]]));
+    // Values of another type or out of range, and a color without all its channels, leave the defaults.
+    for bad in [
+        "%_1 /Int (AI9 paper simulation) ,\n".to_string(),
+        "%_2 /Bool (AI9 paper simulation) ,\n".to_string(),
+        color(1, [0, 65536, 0]),
+        color(1, green).replace("/Int", "/Real"),
+        color(2, green).replace("%_41120 /Int (AI9 artboard color 2 green) ,\n", ""),
+        color(1, green).replace("%_41120 ", "%_41120.5 "),
+    ] {
+        assert_eq!(setup(board, &bad), defaults, "{bad}");
+    }
+}
+
 /// Editing data whose header has the comments `header` before `%%EndComments`.
 fn stream_with_header(header: &str, body: &str) -> String {
     stream(body).replacen("%%EndComments", &format!("{header}%%EndComments"), 1)

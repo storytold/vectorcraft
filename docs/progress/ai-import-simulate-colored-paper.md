@@ -1,0 +1,1 @@
+A `.ai` or EPS opened from its editing data keeps Document Setup's Simulate Colored Paper and its two transparency grid colors, the first of which is the paper's: art drawn in white on a colored paper opened on white paper, where it could not be seen. The transparency grid size is not read yet, and files VectorCraft writes do not carry these settings.

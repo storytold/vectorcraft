@@ -164,6 +164,34 @@ pub(super) fn crops_are_artboards(creator: &[u8]) -> bool {
     last.and_then(|v| v.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major >= 14)
 }
 
+/// The entries of the `/Document` dictionary that hold Document Setup's Simulate Colored Paper and
+/// transparency grid colors, in a file a user sent: `AI9 paper simulation` (`/Bool`) and, for each
+/// of the two grid colors, `AI9 artboard color 1 red`, `… green` and `… blue` (then `2`), each an
+/// `/Int` from 0 to 65535. The first color is the paper's.
+const PAPER_SIMULATION: &str = "AI9 paper simulation";
+const GRID_COLOR_CHANNELS: [[&str; 3]; 2] = [
+    ["AI9 artboard color 1 red", "AI9 artboard color 1 green", "AI9 artboard color 1 blue"],
+    ["AI9 artboard color 2 red", "AI9 artboard color 2 green", "AI9 artboard color 2 blue"],
+];
+
+/// Simulate Colored Paper and the transparency grid colors of the `/Document` dictionary `o`, or of
+/// the first dictionary it holds that has one of their entries, into `setup`. A grid color comes
+/// in when all three of its channels are written and in range; a value of another type or out of
+/// range leaves the setting as it is.
+fn paper_settings(o: &Obj, setup: &mut vectorcraft_doc::DocSetup) {
+    let keys = || std::iter::once(PAPER_SIMULATION).chain(GRID_COLOR_CHANNELS.into_iter().flatten());
+    let Some(holder) = find_with_any(o, &keys().collect::<Vec<_>>(), 0) else { return };
+    if let Some(on) = boolean(holder, PAPER_SIMULATION) {
+        setup.simulate_paper = on;
+    }
+    for (color, channels) in setup.grid_colors.iter_mut().zip(GRID_COLOR_CHANNELS) {
+        let channel = |key: &str| typed(holder, key, "Int").filter(|v| (0.0..=65535.0).contains(v)).map(|v| (v / 65535.0) as f32);
+        if let [Some(r), Some(g), Some(b)] = channels.map(channel) {
+            *color = vectorcraft_color::Color::rgb(r, g, b);
+        }
+    }
+}
+
 /// The `AI Auto Rasterize` dictionary of the `/Document` (Document Raster Effects Settings) into
 /// `doc`: `dpi.` the resolution (`/Int`, 1 to 2400), `mask`, `alis` and `spot` the clipping mask,
 /// anti-aliasing and Preserve Spot Colors (`/Bool`), `padd` the room added around the object
@@ -1446,9 +1474,10 @@ impl<'a> Reader<'a> {
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
     /// (`CropAreaActive`, `/Int`: its index in the `ArtboardArray`, next to it), Document Raster
-    /// Effects Settings, its variable library (the first one read), its Objects on Path records, its
-    /// Asset Export collection and its perspective grid. The artboards of a version 14 file, which has
-    /// no `ArtboardArray`, are its `CropAreaArray` ([`crop_area`]).
+    /// Effects Settings, Simulate Colored Paper and the transparency grid colors, its variable
+    /// library (the first one read), its Objects on Path records, its Asset Export collection and
+    /// its perspective grid. The artboards of a version 14 file, which has no `ArtboardArray`, are
+    /// its `CropAreaArray` ([`crop_area`]).
     pub(super) fn document(&mut self, o: &Obj) {
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
@@ -1459,6 +1488,7 @@ impl<'a> Reader<'a> {
         if let Some(r) = find_entry(o, "AI Auto Rasterize", 0) {
             raster_settings(r, &mut self.doc);
         }
+        paper_settings(o, &mut self.doc.setup);
         let Some(holder) = find_holder(o, "ArtboardArray", 0) else {
             if self.crops_are_artboards {
                 self.crop_areas(o);
@@ -2306,6 +2336,18 @@ fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
         return Some(o);
     }
     o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_holder(c, key, depth + 1))
+}
+
+/// The first dictionary, `o` or one it holds, that has an entry of any of `keys`, whatever the
+/// entry's value.
+fn find_with_any<'o>(o: &'o Obj, keys: &[&str], depth: usize) -> Option<&'o Obj> {
+    if depth > 8 {
+        return None;
+    }
+    if keys.iter().any(|key| o.get(key).is_some()) {
+        return Some(o);
+    }
+    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_with_any(c, keys, depth + 1))
 }
 
 // ---- the variable library -----------------------------------------------------------------
