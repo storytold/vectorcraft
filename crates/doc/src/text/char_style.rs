@@ -259,6 +259,39 @@ pub struct CharStyle {
     /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
     #[serde(default, rename = "glyphForm", skip_serializing_if = "crate::skip::is_default")]
     pub glyph_form: GlyphForm,
+    /// The language and Character Alignment these characters were made with that neither a style nor
+    /// a person set. No part of their look. Saved only when there is one.
+    #[serde(default, rename = "newType", skip_serializing_if = "crate::skip::is_default")]
+    pub new_type: NewTypeDefaults,
+}
+
+/// What new type takes from the program where no style and no document setting gives it a value: the
+/// default language of Preferences › Hyphenation, and the em box center alignment of a Japanese
+/// interface. Characters that still have such a value follow their styles, and get it back where no
+/// style sets the attribute. Setting the attribute on the characters clears it here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct NewTypeDefaults {
+    /// As [`CharStyle::language`] holds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<&'static str>,
+    #[serde(rename = "charAlign", skip_serializing_if = "Option::is_none")]
+    pub char_align: Option<CharAlign>,
+}
+
+impl<'de> Deserialize<'de> for NewTypeDefaults {
+    /// A language that is not in [`crate::setup::LANGUAGES`] reads as none.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(default)]
+            language: Option<String>,
+            #[serde(default, rename = "charAlign")]
+            char_align: Option<CharAlign>,
+        }
+        let saved = Saved::deserialize(deserializer)?;
+        let language = saved.language.and_then(|l| crate::setup::char_language(&l).ok().flatten());
+        Ok(Self { language, char_align: saved.char_align })
+    }
 }
 
 /// The East Asian glyph form characters are drawn in ([`CharStyle::glyph_form`]): the font's
@@ -771,6 +804,7 @@ impl Default for CharStyle {
             language: None,
             glyph_alternate: None,
             glyph_form: GlyphForm::Default,
+            new_type: NewTypeDefaults { language: None, char_align: None },
         }
     }
 }

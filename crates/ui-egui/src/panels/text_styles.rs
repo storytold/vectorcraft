@@ -18,7 +18,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_doc::text::{CharStyle, TypeStyles, same_attr};
+use vectorcraft_doc::text::{CharStyle, TypeStyles, UNSTYLED, same_attr};
 use vectorcraft_engine::cmd::{fileio, textstyles};
 
 use super::character::{end_typing, shared_in_type, text_editing, text_style};
@@ -229,8 +229,16 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
         different
     };
     let layered = |cur: &CharStyle| kind == Kind::Para || cur.style_name.is_none();
-    let styles = app.session.active().map(|st| TypeStyles::of(&st.doc)).filter(TypeStyles::holds_chars);
-    if let Some(styles) = &styles {
+    let all = app.session.active().map(|st| TypeStyles::of(&st.doc));
+    let char_differs = |cur: &CharStyle| {
+        let m = textstyles::char_run_attrs(cur);
+        let different =
+            attrs.iter().any(|(k, v)| !same_attr(k, m.get(k), Some(v)) && !all.as_ref().is_some_and(|styles| unstyled(styles, None, cur, k)));
+        found.set(different);
+        different
+    };
+    let styles = all.as_ref().filter(|styles| styles.holds_chars());
+    if let Some(styles) = styles {
         // The looks, with the attributes of them to compare, by the paragraph style and the character
         // style. A paragraph style has those of the Normal one under its own, and the Normal character
         // style those the paragraph's style lays over it too.
@@ -252,18 +260,23 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
                 return;
             }
             let m = textstyles::char_run_attrs(cur);
-            found.set(keys.iter().any(|k| !same_attr(k, m.get(k), look.get(k)) && !styles.char_style_sets(cur, k)));
+            let differs = |k: &str| !same_attr(k, m.get(k), look.get(k)) && !styles.char_style_sets(cur, k);
+            found.set(keys.iter().any(|k| differs(k) && !unstyled(styles, para.style_name.as_deref(), cur, k)));
         });
     }
     // The shared readers still visit the selection. An empty definition has nothing to compare,
     // and one differing style is enough for the override indicator.
     let same = match kind {
-        Kind::Char => {
-            shared_in_type(app, |s| found.get() || (!attrs.is_empty() && !(styles.is_some() && layered(s)) && differs(textstyles::char_run_attrs(s))))
-        }
+        Kind::Char => shared_in_type(app, |s| found.get() || (!attrs.is_empty() && !(styles.is_some() && layered(s)) && char_differs(s))),
         Kind::Para => shared_para(app, |p| found.get() || (!attrs.is_empty() && differs(textstyles::para_attrs(p)))),
     };
     same != Some(false)
+}
+
+/// Does a character with the look `cur`, in a paragraph in style `para`, have the value of attribute
+/// `key` that it was made with, or the document's language, where no style sets one?
+fn unstyled(styles: &TypeStyles, para: Option<&str>, cur: &CharStyle, key: &str) -> bool {
+    UNSTYLED.contains(&key) && styles.unstyled(para, cur.style_name.as_deref(), key, &cur.new_type).is_some_and(|v| v == cur.unstyled_attr(key))
 }
 
 /// Parameters targeting the selection: the Type tool's selected characters (paragraph styles: the

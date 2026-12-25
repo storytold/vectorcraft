@@ -263,7 +263,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it, the defaults unless the document redefined them), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it, the defaults unless the document redefined them), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline), charAlignFromInterface?: bool = false (the charAlign given is the interface's default, not a choice: a style's charAlign replaces it, as with no charAlign given)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -1442,9 +1442,17 @@ pub(crate) fn interface_char_align(s: &Session) -> vectorcraft_doc::CharAlign {
 /// The language new type starts in where no Normal style sets one: the document's, else that of
 /// Preferences › Hyphenation › Default Language; none for the default.
 pub(crate) fn new_type_language(s: &Session) -> Option<String> {
-    let chosen = |name: &str| vectorcraft_doc::setup::char_language(name).ok().flatten();
-    let document = s.doc().ok().and_then(|d| chosen(&d.doc.setup.language));
-    document.or_else(|| chosen(&s.prefs.hyphenation_language)).map(str::to_string)
+    document_language(s).or_else(|| preferred_language(s)).map(str::to_string)
+}
+
+/// The document's language as a character stores it; none for the default.
+fn document_language(s: &Session) -> Option<&'static str> {
+    s.doc().ok().and_then(|d| vectorcraft_doc::setup::char_language(&d.doc.setup.language).ok().flatten())
+}
+
+/// Preferences › Hyphenation › Default Language as a character stores it; none for the default.
+fn preferred_language(s: &Session) -> Option<&'static str> {
+    vectorcraft_doc::setup::char_language(&s.prefs.hyphenation_language).ok().flatten()
 }
 
 /// The paragraph alignment, leading model and character alignment new type starts with (`t`'s
@@ -1452,7 +1460,8 @@ pub(crate) fn new_type_language(s: &Session) -> Option<String> {
 /// and `charAlign` from `p` (`charAlign` else from its `attrs` or a redefined Normal style that
 /// sets it), else em box top to top and em box centre while the interface is in Japanese (#432),
 /// else the Roman baseline for both. Noted in the journal, so a
-/// replay sets the same whatever the interface.
+/// replay sets the same whatever the interface; `charAlignFromInterface` of `p` marks a `charAlign`
+/// noted that way, which follows a style applied later ([`CharStyle::new_type`]).
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
     use vectorcraft_doc::LeadingModel;
     if let Some(j) = str_param(p, "justify") {
@@ -1474,17 +1483,24 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
     // `attrs`, or a redefined Normal style, that sets Character Alignment gives it to new type.
     let set = new_type_attrs(p, cmd)?.is_some_and(|a| a.contains_key("charAlign")) || normal_sets_char_align(s);
     let style_align = t.runs.first().map(|r| r.style.char_align).filter(|_| set);
-    let align = match super::textedit::char_align_param(p, cmd)?.or(style_align) {
-        Some(a) => a,
+    let given = super::textedit::char_align_param(p, cmd)?;
+    let from_interface = switch_or(p, "charAlignFromInterface", false, cmd)?;
+    let (align, from_interface) = match given.or(style_align) {
+        Some(a) => (a, from_interface && given.is_some()),
         None => {
             let a = interface_char_align(s);
             s.note_journal("charAlign", json!(a));
-            a
+            if japanese {
+                s.note_journal("charAlignFromInterface", json!(true));
+            }
+            (a, true)
         }
     };
     t.para.leading_model = leading;
     for r in &mut t.runs {
         r.style.char_align = align;
+        // The Roman baseline is the default, which needs no note.
+        r.style.new_type.char_align = Some(align).filter(|a| from_interface && *a != vectorcraft_doc::CharAlign::RomanBaseline);
     }
     Ok(())
 }
@@ -1560,10 +1576,11 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
     };
     // In the language `attrs` or a redefined Normal style gives, the default one (a null `language`)
     // too when it is that of `attrs` or the paragraph style, else in [`new_type_language`]. Type
-    // already in a document keeps its own.
+    // already in a document keeps its own. The preference's language follows a style applied later.
     let given = attrs.is_some_and(|a| a.contains_key("language")) || s.doc().is_ok_and(|d| super::textstyles::normal_para_sets(&d.doc, "language"));
     if style.language.is_none() && !given {
         style.language = new_type_language(s);
+        style.new_type.language = preferred_language(s).filter(|_| document_language(s).is_none());
     }
     Ok(style)
 }

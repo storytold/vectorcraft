@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign?, charAlignFromInterface? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -1069,7 +1069,7 @@ impl CharChange {
     /// [`Self::apply`].
     fn apply_cjk(&self, st: &mut CharStyle) {
         if let Some(v) = self.char_align {
-            st.char_align = v;
+            st.choose_char_align(v);
         }
         if let Some(v) = self.char_direction {
             st.char_direction = v;
@@ -1209,7 +1209,7 @@ impl CharChange {
             st.font_height_reference = v;
         }
         if let Some(v) = &self.language {
-            st.language.clone_from(v);
+            st.choose_language(v.clone());
         }
         if self.clear_glyph_alternate {
             st.glyph_alternate = None;

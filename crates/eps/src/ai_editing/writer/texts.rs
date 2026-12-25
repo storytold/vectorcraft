@@ -1046,6 +1046,8 @@ fn loses(
             kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
             optical_kerning: s.optical_kerning,
             language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
+            // Not part of the look, so losing it isn't reported.
+            new_type: s.new_type,
             ..held_char(&s, [unlinked(&s.fill), unlinked(&s.stroke)], style_name, scripts)
         };
         s != held || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)

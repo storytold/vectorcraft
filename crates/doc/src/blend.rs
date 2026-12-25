@@ -5702,19 +5702,13 @@ fn run_middles(runs: &[crate::text::TextRun]) -> Vec<f64> {
 /// Whether two point-type keys differ only in placement, layout caches, run sizes or paint.
 /// Their run boundaries and all other type attributes must match to interpolate measured boxes.
 fn same_point_type(x: &TextObject, y: &TextObject) -> bool {
-    if x.runs.len() != y.runs.len()
-        || x.vertical != y.vertical
-        || x.para != y.para
-        || x.paras != y.paras
-        || x.runs
-            .iter()
-            .zip(&y.runs)
-            .any(|(a, b)| a.text != b.text || a.style.font_family != b.style.font_family || a.style.font_style != b.style.font_style)
-    {
+    let bytes = |text: &TextObject| text.runs.iter().map(|r| r.text.len()).sum::<usize>();
+    let font = |text: &TextObject| text.runs.first().map(|r| (r.style.font_family.clone(), r.style.font_style.clone()));
+    if bytes(x) != bytes(y) || x.vertical != y.vertical || x.para != y.para || x.paras != y.paras || font(x) != font(y) {
         return false;
     }
     let normalized = |text: &TextObject| {
-        let mut text = text.clone();
+        let mut text = text.without_new_type();
         text.xf = Affine::IDENTITY;
         text.cached_bounds = None;
         text.cached_baselines.clear();
@@ -10066,6 +10060,21 @@ mod tests {
         assert_eq!((&late.fill, &late.stroke, late.stroke_width), (&red, &blue, 1.5));
         let swapped = style(&Lerp::new(&b, &a, (None, None)).at(0.25));
         assert_eq!((&swapped.fill, &swapped.stroke), (&red, &Paint::None));
+    }
+
+    /// Point type that looks the same but for its size matches also when only one still has the
+    /// language it was made with, in all or a part of it. Type in another language does not.
+    #[test]
+    fn point_type_matches_whoever_set_its_language() {
+        let style = |language: &str, new_type| crate::CharStyle { language: Some(language.into()), new_type, ..Default::default() };
+        let text = |language: &str, new_type| crate::TextObject::point(Point::ZERO, "Hi", style(language, new_type));
+        let made = crate::text::NewTypeDefaults { language: Some("de"), char_align: None };
+        let by_hand = text("de", Default::default());
+        assert!(same_point_type(&text("de", made), &by_hand));
+        assert!(!same_point_type(&text("fr", made), &by_hand));
+        let mut part = by_hand.clone();
+        part.runs = vec![crate::TextRun::new("H", style("de", made)), crate::TextRun::new("i", style("de", Default::default()))];
+        assert!(same_point_type(&part, &by_hand));
     }
 
     /// On a separation plate that clears overprinting runs, a step takes the plate source of each

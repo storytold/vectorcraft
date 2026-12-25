@@ -614,6 +614,24 @@ fn doubled_type_within_a_point_is_a_duplicate() {
     }
 }
 
+/// Type set twice is a duplicate also when a person set the language of one copy or of a part of it,
+/// to the default language that the other was made in. A copy in another language stays.
+#[test]
+fn doubled_type_is_a_duplicate_whoever_set_its_language() {
+    let mut s = session();
+    s.prefs.hyphenation_language = "German".into();
+    let text = json!({"x": 20, "y": 100, "text": "Total"});
+    let base = id_of(&s.execute("text.create", &text).unwrap());
+    let doubled = id_of(&s.execute("text.create", &text).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": doubled.0, "start": 0, "end": 2, "language": "de"})).unwrap();
+    assert_eq!(found(&mut s, "duplicateObjects", "document"), 1, "a part of it");
+    for (language, duplicates) in [("de", 1), ("fr", 0)] {
+        s.execute("text.setFormat", &json!({"ids": [doubled.0], "language": language})).unwrap();
+        assert_eq!(found(&mut s, "duplicateObjects", "document"), duplicates, "{language}");
+    }
+    assert!(node(&s, base).is_some());
+}
+
 #[test]
 fn fix_all_is_one_undo_step() {
     let mut s = session();

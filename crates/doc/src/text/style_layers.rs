@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
 
-use super::{CharStyle, TextStyleDef};
+use super::{CharAlign, CharStyle, NewTypeDefaults, TextObject, TextStyleDef};
 use crate::{Document, Shared};
 
 /// The name of the character style every character is in when it has no other.
@@ -21,10 +21,70 @@ pub const NORMAL_PARA: &str = "[Normal Paragraph Style]";
 
 /// Attributes of one character or of one file's type, which no style sets: a style that a file
 /// gives one is read without it.
-const NOT_STYLED: [&str; 3] = ["style_name", "glyphAlternate", "kerningBefore"];
+const NOT_STYLED: [&str; 4] = ["style_name", "glyphAlternate", "kerningBefore", "newType"];
 
 /// The attribute that new type takes from the document where no style sets it.
 const LANGUAGE: &str = "language";
+
+/// The attributes that new type can be given a value of by neither a style nor a person
+/// ([`CharStyle::new_type`], and the document's language).
+pub const UNSTYLED: [&str; 2] = [LANGUAGE, "charAlign"];
+
+impl NewTypeDefaults {
+    /// The value of attribute `key`, one of [`UNSTYLED`], as a style holds it.
+    fn get(&self, key: &str) -> Option<Value> {
+        if key == LANGUAGE { self.language.map(|l| json!(l)) } else { self.char_align.filter(|_| key == UNSTYLED[1]).map(|a| json!(a)) }
+    }
+}
+
+impl CharStyle {
+    /// The value of attribute `key`, one of [`UNSTYLED`], as a style holds it: null for the default
+    /// language.
+    pub fn unstyled_attr(&self, key: &str) -> Value {
+        if key == LANGUAGE { json!(self.language) } else { json!(self.char_align) }
+    }
+
+    /// Set attribute `key`, one of [`UNSTYLED`], to `v` as a style holds it. A value that does not
+    /// read changes nothing.
+    pub fn set_unstyled_attr(&mut self, key: &str, v: &Value) {
+        if key == LANGUAGE {
+            self.language = v.as_str().map(str::to_string);
+        } else if let Ok(a) = serde_json::from_value(v.clone()) {
+            self.char_align = a;
+        }
+    }
+
+    /// Set the language, as a person does: it no longer follows a style.
+    pub fn choose_language(&mut self, language: Option<String>) {
+        self.language = language;
+        self.new_type.language = None;
+    }
+
+    /// Set the Character Alignment, as a person does: it no longer follows a style.
+    pub fn choose_char_align(&mut self, align: CharAlign) {
+        self.char_align = align;
+        self.new_type.char_align = None;
+    }
+}
+
+impl TextObject {
+    /// This type without the record of what it was made with ([`CharStyle::new_type`]), which is no
+    /// part of its look, and with the runs joined that then look the same: what to compare to tell
+    /// whether two objects look alike.
+    pub fn without_new_type(&self) -> Self {
+        let mut text = self.clone();
+        for mut r in std::mem::take(&mut text.runs) {
+            r.style.new_type = NewTypeDefaults::default();
+            match text.runs.last_mut() {
+                Some(l) if l.style == r.style && l.inline.is_none() && r.inline.is_none() && r.style.glyph_alternate.is_none() => {
+                    l.text.push_str(&r.text);
+                }
+                _ => text.runs.push(r),
+            }
+        }
+        text
+    }
+}
 
 /// The attributes that name a font, and those that only mean something in the font they were set for.
 const FONT: [&str; 2] = ["font_family", "font_style"];
@@ -221,10 +281,25 @@ impl TypeStyles {
     /// character style `name` nor a paragraph style's attributes `para` set a language. The default
     /// language in `[Normal Character Style]` leaves new type in the document's.
     fn unstyled_language(&self, para: &Map<String, Value>, name: Option<&str>) -> Option<Value> {
-        let set = para.contains_key(LANGUAGE)
-            || self.char_def(None).and_then(|a| a.get(LANGUAGE)).is_some_and(|l| !l.is_null())
-            || name.and_then(|n| self.char_def(Some(n))).is_some_and(|a| a.contains_key(LANGUAGE));
-        self.language.filter(|_| !set).map(|l| json!(l))
+        self.language.filter(|_| self.leaves(para.contains_key(LANGUAGE), name, LANGUAGE)).map(|l| json!(l))
+    }
+
+    /// Do `[Normal Character Style]`, character style `name` and a paragraph's styles (`para_sets`:
+    /// whether they set it) all leave attribute `key` unset? The default language in
+    /// `[Normal Character Style]` counts as unset.
+    fn leaves(&self, para_sets: bool, name: Option<&str>, key: &str) -> bool {
+        let normal_sets = || self.char_def(None).and_then(|a| a.get(key)).is_some_and(|v| key != LANGUAGE || !v.is_null());
+        !(para_sets || normal_sets() || name.and_then(|n| self.char_def(Some(n))).is_some_and(|a| a.contains_key(key)))
+    }
+
+    /// The value of attribute `key`, one of [`UNSTYLED`], that a character made with `made` in
+    /// character style `name`, in a paragraph in style `para`, has while nobody sets it: the one it
+    /// was made with, else the document's language. `None` where a style sets the attribute, and
+    /// where only the default is left.
+    pub fn unstyled(&self, para: Option<&str>, name: Option<&str>, key: &str, made: &NewTypeDefaults) -> Option<Value> {
+        let value = made.get(key).or_else(|| self.language.filter(|_| key == LANGUAGE).map(|l| json!(l)))?;
+        let sets = |n: &str| self.paras.iter().any(|s| s.name == n && s.char_attrs.contains_key(key));
+        self.leaves(sets(NORMAL_PARA) || para.is_some_and(sets), name, key).then_some(value)
     }
 
     /// [`Self::base`] with character style `name` over it.
@@ -248,6 +323,10 @@ struct Layers {
     /// The document's language, when the old layers set none: a character in it follows them, as one
     /// in the default language does.
     old_language: Option<Value>,
+    /// The attributes of [`UNSTYLED`] that the old and that the new layers leave unset: a character
+    /// that has the value it was made with ([`CharStyle::new_type`]) follows the old ones, and gets
+    /// that value back under the new ones.
+    unset: [Vec<&'static str>; 2],
     /// The font ([`FONT`]) the old layers gave.
     old_font: [Option<Value>; 2],
     /// The font and the [`FONT_SETTINGS`] the new layers give.
@@ -316,8 +395,10 @@ impl TypeChanges {
         let mut take = |m: &mut Map<String, Value>, settings: bool| {
             for (k, was, now, own) in layers.values.iter().filter(|v| FONT_SETTINGS.contains(&v.0.as_str()) == settings) {
                 let has = m.get(k);
-                let unset = k == LANGUAGE && has.is_some() && has == layers.old_language.as_ref();
-                if same_attr(k, has, now.as_ref()) || !(clear || (!own && (same_attr(k, has, was.as_ref()) || unset))) {
+                let made = cur.new_type.get(k);
+                let now = if made.is_some() && layers.leave(true, k) { &made } else { now };
+                let follows = || !own && (same_attr(k, has, was.as_ref()) || layers.unstyled(k, has, made.as_ref()));
+                if same_attr(k, has, now.as_ref()) || !(clear || follows()) {
                     continue;
                 }
                 set(m, k, now);
@@ -359,8 +440,12 @@ impl Layers {
         let (was, now) = (old.para_attrs(from), new.para_attrs(to));
         let mut keys: BTreeSet<&str> = was.keys().chain(now.keys()).map(String::as_str).collect();
         if keys.is_empty() {
-            return Self { values: vec![], old_language: None, old_font: [None, None], font: [None, None], settings: [None, None, None] };
+            let unset = [vec![], vec![]];
+            return Self { values: vec![], old_language: None, unset, old_font: [None, None], font: [None, None], settings: [None, None, None] };
         }
+        let left =
+            |styles: &TypeStyles, para: &Map<String, Value>| UNSTYLED.into_iter().filter(|k| styles.leaves(para.contains_key(*k), name, k)).collect();
+        let unset = [left(old, &was), left(new, &now)];
         let (a, mut b) = (saved(&old.layered(from, name)), saved(&new.layered(to, name)));
         let old_language = old.unstyled_language(&was, name);
         if let Some(l) = new.unstyled_language(&now, name) {
@@ -372,6 +457,17 @@ impl Layers {
         let own = name.and_then(|n| new.char_def(Some(n)));
         let values =
             keys.into_iter().map(|k| (k.to_string(), a.get(k).cloned(), b.get(k).cloned(), own.is_some_and(|o| o.contains_key(k)))).collect();
-        Self { values, old_language, old_font: pick(&a, FONT), font: pick(&b, FONT), settings: pick(&b, FONT_SETTINGS) }
+        Self { values, old_language, unset, old_font: pick(&a, FONT), font: pick(&b, FONT), settings: pick(&b, FONT_SETTINGS) }
+    }
+
+    /// Do the old layers (`new`: the new ones) leave attribute `key`, one of [`UNSTYLED`], unset?
+    fn leave(&self, new: bool, key: &str) -> bool {
+        self.unset[usize::from(new)].contains(&key)
+    }
+
+    /// Is `has` the value of attribute `key` that a character made with the value `made` has while
+    /// the old layers leave it unset?
+    fn unstyled(&self, key: &str, has: Option<&Value>, made: Option<&Value>) -> bool {
+        has.is_some() && ((key == LANGUAGE && has == self.old_language.as_ref()) || (has == made && self.leave(false, key)))
     }
 }
