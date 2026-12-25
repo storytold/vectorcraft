@@ -4118,7 +4118,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   it asks when the document has no profile of its color mode (leave it, assign the working space, or assign a
   profile). For a raster image file the questions are about the profile its image embeds, in the image's own model, and
   a gray image asks nothing. A name longer than 120 characters is cut, and control characters are left out of it.
-  Each question starts on what the model's policy does, and Cancel leaves the file closed. Files opened
+  Each question starts on what the model's policy does, except that a missing profile starts on assigning the working
+  space when the policy is Convert to Working Space, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
   while it is open (another working space), OK asks the new question instead of opening. A document that had no
   question when it was read asks too when Color Settings change before it opens so that it has one and the policies

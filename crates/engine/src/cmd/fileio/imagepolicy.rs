@@ -82,7 +82,9 @@ impl ImageProfile {
         if cmyk.peek().is_some() {
             let embedded = cmyk.find_map(|blob| {
                 let icc = blob.cmyk_icc_profile()?;
-                let own = IccProfile::from_bytes(None, &icc).ok().filter(converts)?;
+                // A TIFF's image shows its inks through the profile, which takes a transform to its inks too.
+                let used = |own: &IccProfile| converts(own) && (format != "tiff" || own.usable());
+                let own = IccProfile::from_bytes(None, &icc).ok().filter(used)?;
                 Some(Self::Embedded { model: ColorMode::Cmyk, icc, own: Arc::new(own) })
             });
             return Some(embedded.unwrap_or(Self::Missing(ColorMode::Cmyk)));
