@@ -262,10 +262,9 @@ pub(crate) fn placed_symbols(d: &Document, also: Vec<String>) -> BTreeSet<String
     trees.chain(patterns.flat_map(|p| p.art.iter().map(|n| &**n))).chain(lib.iter().flat_map(|b| b.art())).for_each(|n| art_symbols(n, &mut todo));
     // A graphic in a graphic style draws its symbol's art wherever the style is applied.
     todo.extend(d.graphic_styles.iter().flat_map(|g| vectorcraft_render::effects::appearance_graphic_symbols(&g.appearance)));
+    // `also` can hold every symbol, so each one's art is looked up instead of searched for.
     let mut arts: HashMap<&str, Vec<&Node>> = HashMap::new();
-    for sym in &d.symbols {
-        arts.entry(&sym.name).or_default().push(&sym.art);
-    }
+    d.symbols.iter().for_each(|sym| arts.entry(&sym.name).or_default().push(&sym.art));
     let mut used = BTreeSet::new();
     while let Some(name) = todo.pop() {
         if !used.contains(&name) {
