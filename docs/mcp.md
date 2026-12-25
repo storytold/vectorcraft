@@ -22772,8 +22772,8 @@ Vertical Scales, has a Desired word spacing, letter spacing or glyph scaling tha
 advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, has a line that wraps, or a run that ends, between two
 letters of a word in Arabic or another right-to-left script other than Hebrew, has a line that ends with a hyphen the
 layout adds, or has lines that no single base direction puts in order. With `embedFonts`, this type is outlined too when
-it uses a font that is left out of the SVG (its license forbids embedding, or it can only be embedded whole and its file is
-outside the automation read roots), and when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
+it uses a font that is left out of the SVG (its license forbids embedding, or it is a font of the document's own, from its
+Fonts folder or its file, that can only be embedded whole and whose file is outside the automation read roots), and when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
 combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
 font is embedded without its layout features (a subset, or an instance of a variable font). A left-to-right line of one
 style run stays live, as left-to-right type does: a viewer draws it without the font's own kerning, so characters inside
