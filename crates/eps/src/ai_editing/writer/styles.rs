@@ -557,23 +557,31 @@ impl Writer<'_> {
 
     /// Look at the swatch links of the colors of type `texts` and at its patterns
     /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
-    /// with its swatch at its tint or its pattern as placed in the document, which key 5 of a run's
-    /// paint names ([`Self::type_paint_style`]), or by none.
+    /// with its swatch at its tint or its pattern as placed in the document (in a symbol's art, in the
+    /// symbol's space), which key 5 of a run's paint names ([`Self::type_paint_style`]), or by none.
     pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+        // A style's pattern is placed in art space, in a symbol's art in the one its instances'
+        // matrices are written in there: the reader takes it where it takes the type's own place.
+        let to_art = self.to_art;
+        if self.in_symbol {
+            self.to_art = self.instance_space;
+        }
         for p in self.texts.unlooked_links(texts) {
             let style = self.type_paint_style(&p);
             self.texts.set_link(&p, style);
         }
+        self.to_art = to_art;
     }
 
     /// The name of the art style that holds the swatch link of type colored `p`, or the pattern `p`
-    /// placed in the document: a style of one paint, its fill alone on (`0 1 Xd`), whose paint is `p`
-    /// as a path's fill writes it (a spot or global process color by its name and tint, Registration,
-    /// a pattern by its name and matrix). The reader gives type whose paint names that style the
-    /// style's color at its tint, linked to its swatch ([`crate::import::parsed_type_color`]), or its
-    /// pattern ([`crate::import::parsed_type_pattern`]); `None`, and no style, when it wouldn't give
-    /// the same swatch and tint (a swatch that is neither spot nor global, for one) or the same
-    /// pattern (one that can't be defined, [`Self::pattern_writable`]).
+    /// placed in the document or a symbol's space ([`Self::link_type_paints`]): a style of one paint,
+    /// its fill alone on (`0 1 Xd`), whose paint is `p` as a path's fill writes it (a spot or global
+    /// process color by its name and tint, Registration, a pattern by its name and matrix). The reader
+    /// gives type whose paint names that style the style's color at its tint, linked to its swatch
+    /// ([`crate::import::parsed_type_color`]), or its pattern ([`crate::import::parsed_type_pattern`]);
+    /// `None`, and no style, when it wouldn't give the same swatch and tint (a swatch that is neither
+    /// spot nor global, for one) or the same pattern (one that can't be defined,
+    /// [`Self::pattern_writable`]).
     fn type_paint_style(&mut self, p: &Paint) -> Option<String> {
         match p {
             Paint::Solid { swatch: Some(_), .. } => {}

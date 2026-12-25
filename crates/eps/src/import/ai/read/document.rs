@@ -1815,14 +1815,16 @@ impl<'a> Reader<'a> {
         }
         warnings.extend(self.names.notes());
         // The patterns of the styles that are one paint, which the text document's characters
-        // name for their fills and strokes: those that place in the document. With them, those
-        // styles' swatch colors.
+        // name for their fills and strokes, placed in art space: type on the layers takes them into
+        // the document and type in a symbol into the symbol's space, each as its own place goes.
+        // With them, those styles' swatch colors.
+        let art = Affine::IDENTITY;
         let text_paints = self
             .styles
             .iter()
             .filter_map(|(style, st)| {
                 let Some(crate::import::ai::style::StyleItem::Pattern { name, matrix, controls }) = &st.simple_pattern else { return None };
-                let paint = super::ops::style_pattern(name, *matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, to_doc)?;
+                let paint = super::ops::carried_pattern(name, *matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, art)?;
                 Some((style.clone(), paint))
             })
             .chain(type_colors)

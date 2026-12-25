@@ -8563,9 +8563,9 @@ fn patterned_type_with_an_effect_and_an_opacity_mask_keeps_its_pattern() {
 }
 
 /// Type painted with a pattern that can't be written as a pattern (its tiles in rows like bricks,
-/// one repeat of them past the object limit), with or without an effect of its own, and patterned
-/// type in an envelope's contents, is written as its outlines and leaves no style for its pattern
-/// behind.
+/// one repeat of them past the object limit) is written as its outlines and leaves no style for its
+/// pattern behind, on a layer, with or without an effect of its own, and in an envelope's contents,
+/// where the envelope is written as its art.
 #[test]
 fn patterned_type_the_data_cant_hold_is_written_as_its_outlines() {
     let filled = vectorcraft_doc::CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(24.0, Color::BLACK) };
@@ -8578,13 +8578,13 @@ fn patterned_type_the_data_cant_hold_is_written_as_its_outlines() {
         def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
     }
     let mut shadowed = bricks.clone();
+    let mut in_envelope = bricks.clone();
     let n = label(&mut bricks);
     put(&mut bricks, n);
     let mut n = label(&mut shadowed);
     n.appearance.effects = vec![drop_shadow()];
     put(&mut shadowed, n);
 
-    let mut in_envelope = named_patterns(&["Dots"], vec![]);
     let (_, kind) = live_envelope_kinds().remove(0);
     let mut envelope = envelope_node(&mut in_envelope, kind, 50.0, false, vectorcraft_doc::live::EnvelopeOptions::NEW);
     let t = label(&mut in_envelope);
@@ -8602,11 +8602,19 @@ fn patterned_type_the_data_cant_hold_is_written_as_its_outlines() {
     }
 }
 
-/// Patterned type in a symbol's art is written as its outlines in the symbol's definition, with a
-/// warning. An instance of a symbol with pattern paint is written as its art, and the type of that
-/// art is type with the pattern where the instance shows it.
+/// A document whose layers are `nodes`, to look through them as a document's.
+fn holding(nodes: Vec<Arc<Node>>) -> Document {
+    let mut doc = Document::new(10.0, 10.0);
+    doc.layers = nodes;
+    doc
+}
+
+/// Patterned type in a symbol's art is type in the symbol's definition, its pattern where the art
+/// has it, with no warning about type. An instance of a symbol with pattern paint is written as its
+/// art, and the type of that art is type with the pattern where the instance shows it: where the
+/// definition read back has it, moved as the instance is.
 #[test]
-fn patterned_type_in_a_symbols_art_is_outlined_in_its_definition() {
+fn patterned_type_in_a_symbols_art_reads_back_with_the_pattern_in_place() {
     let filled = vectorcraft_doc::CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(24.0, Color::BLACK) };
     let mut doc = named_patterns(&["Dots"], vec![]);
     let mut shown = doc.clone();
@@ -8622,14 +8630,84 @@ fn patterned_type_in_a_symbols_art_is_outlined_in_its_definition() {
     put(&mut shown, label);
 
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
     let back = read_back(&doc);
     assert_eq!(back.symbols.len(), 1);
-    let mut definition = vec![];
-    paths(&[back.symbols[0].art.clone()], &mut definition);
-    assert!(!definition.is_empty());
-    assert!(!definition.iter().any(|n| matches!(n.kind, NodeKind::Text(_))), "{definition:?}");
+    let definition = holding(vec![back.symbols[0].art.clone()]);
+    assert_eq!(patterned_letters(&definition).len(), "Dots".len(), "{:?}", back.symbols[0].art);
+    assert_same_patterns(&definition, &holding(vec![doc.symbols[0].art.clone()]));
     assert_same_patterns(&back, &shown);
+    let mut moved = back.symbols[0].art.kind.clone();
+    let NodeKind::Text(t) = &mut moved else { panic!("not type: {moved:?}") };
+    t.transform(place);
+    assert_same_patterns(&back, &holding(vec![Arc::new(Node::new(back.symbols[0].art.id, moved))]));
+}
+
+/// The same patterned type on the layers and in the art of two symbols keeps its patterns where each
+/// has them: the art styles place a pattern in art space, which a symbol's art has about axes of its
+/// own, so the layers and the symbols name different styles, and the two symbols the same ones.
+#[test]
+fn patterned_type_on_a_layer_and_in_symbols_each_keeps_its_placement() {
+    let mut doc = patterned_type();
+    // The point type, the turned and scaled point type and the area type.
+    let texts: Vec<vectorcraft_doc::TextObject> = doc.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some((**t).clone()) } else { None })
+        .take(3)
+        .collect();
+    assert_eq!(texts.len(), 3);
+    for name in ["One", "Two"] {
+        let members = texts.iter().map(|t| text_node(&mut doc, t.clone())).collect();
+        let art = group(&mut doc, members, false);
+        doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 4 + 2 * 3);
+    // Five on the layers, and four for the three objects in the symbols.
+    assert_eq!(text.matches("/SimpleStyle").count(), 5 + 4, "{text}");
+    let back = read_back(&doc);
+    assert_same_patterns(&back, &doc);
+    assert_eq!(back.symbols.len(), 2);
+    for (got, want) in back.symbols.iter().zip(&doc.symbols) {
+        let want = holding(vec![want.art.clone()]);
+        assert!(patterned_letters(&want).iter().any(|(_, [_, stroke])| stroke.is_some()));
+        assert_same_patterns(&holding(vec![got.art.clone()]), &want);
+    }
+}
+
+/// An envelope of patterned type opens live with the type in its contents, its pattern where it was,
+/// with Edit Contents off and on: the reader opens it only where it draws as its drawn art.
+#[test]
+fn an_envelope_of_patterned_type_is_read_back_live_with_the_pattern_in_place() {
+    let turned = Affine::translate((3.0, 7.0)) * Affine::rotate(30f64.to_radians()) * Affine::scale(0.5);
+    for (name, kind) in live_envelope_kinds() {
+        for editing in [false, true] {
+            let what = format!("{name}, editing {editing}");
+            let mut base = named_patterns(&["Dots"], vec![]);
+            let mut envelope = typed_envelope_node(&mut base, kind.clone(), editing);
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+            for n in content.iter_mut() {
+                if let NodeKind::Text(t) = &mut Arc::make_mut(n).kind {
+                    t.runs.iter_mut().for_each(|r| r.style.fill = patterned("Dots", turned));
+                }
+            }
+            let contents = content.clone();
+            let mut doc = alone(envelope);
+            doc.patterns = base.patterns;
+            let (top, warnings, notes) = read_with_page(&doc);
+            assert!(!warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::TYPE), "{what}: {warnings:?}");
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+            let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+            assert_eq!(type_in(content), [("Type".to_string(), true)], "{what}");
+            let want = holding(contents);
+            assert_eq!(patterned_letters(&want).iter().filter(|(_, [fill, _])| fill.is_some()).count(), "Type".len());
+            assert_same_patterns(&holding(content.clone()), &want);
+        }
+    }
 }
 
 /// The text document holds no type path paint: area type whose type path has a fill is written

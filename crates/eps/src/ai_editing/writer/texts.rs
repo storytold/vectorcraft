@@ -208,10 +208,10 @@ fn paint(c: &Color, style: Option<&str>) -> V {
 
 /// A paint of type that an art style holds ([`TextDoc::links`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum LinkKey {
+pub(super) enum LinkKey {
     /// A color linked to a swatch: the swatch's name and the tint's bits.
     Swatch(String, u32),
-    /// A pattern: its name and the bits of its placement in the document.
+    /// A pattern: its name and the bits of its placement in the document or a symbol's space.
     Pattern(String, [u64; 6]),
 }
 
@@ -266,7 +266,7 @@ fn run_paints(t: &TextObject) -> impl Iterator<Item = Cow<'_, Paint>> {
 }
 
 /// Has a character of type `t` a pattern fill or stroke?
-pub(in crate::ai_editing) fn patterned(t: &TextObject) -> bool {
+fn patterned(t: &TextObject) -> bool {
     let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
     t.runs.iter().any(|r| !r.text.is_empty() && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
 }
@@ -1373,7 +1373,9 @@ pub(in crate::ai_editing) struct TextDoc {
     /// placement in the document, looked at so far: the art style that holds each (a style of one
     /// paint, the color with its swatch or the pattern, which key 5 of a run's paint names), `None`
     /// for a color whose link the editing data can't hold ([`super::Writer::link_type_paints`]).
-    links: HashMap<LinkKey, Option<String>>,
+    /// Each symbol's art has its own while it is written, its patterns' placements in the symbol's
+    /// space ([`super::Writer::define_symbol`]).
+    pub(super) links: HashMap<LinkKey, Option<String>>,
     /// The Superscript, Subscript and Small Caps proportions the text settings hold (keys 3 to 7),
     /// which type is read back at.
     scripts: Scripts,

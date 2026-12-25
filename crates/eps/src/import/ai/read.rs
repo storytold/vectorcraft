@@ -263,7 +263,7 @@ pub struct Structure {
     pub styles_read: bool,
     /// The paints the text document's characters take in place of their own colors, by the name
     /// of the art style that gives each: the styles that are one paint, a pattern this read,
-    /// placed in the document, or a color linked to its swatch at its tint (see
+    /// placed in art space, or a color linked to its swatch at its tint (see
     /// `ate::Texts::with_paints`).
     pub text_paints: HashMap<String, Paint>,
     /// The widths a `.ai`'s PDF part gives the characters of its fonts, which tell installed copies

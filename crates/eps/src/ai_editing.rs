@@ -128,8 +128,8 @@
 //!   `writer::texts`), in the form the reader's `ate.rs` reads: the characters, the fonts, sizes,
 //!   leading, tracking, kerning, language, baseline shift, scales, solid and pattern fills and
 //!   strokes and capitals of each run (a pattern as black that names an art style of one paint,
-//!   `/SimpleStyle :`, which holds the pattern and its place in the document),
-//!   the alignment, indents, spacing, hyphenation, justification options, tab
+//!   `/SimpleStyle :`, which holds the pattern and its place in the document or in the symbol the
+//!   type is in), the alignment, indents, spacing, hyphenation, justification options, tab
 //!   stops and direction of each paragraph, and the frame:
 //!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
@@ -213,8 +213,7 @@
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
 //! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
-//! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
-//! can't be written as a pattern, an appearance of its own that no art style holds or
+//! gradient paint, paint of a pattern that can't be written as a pattern, an appearance of its own that no art style holds or
 //! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke

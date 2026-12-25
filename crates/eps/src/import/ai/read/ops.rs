@@ -1280,8 +1280,12 @@ pub(super) fn path_rule(n: &Node) -> FillRule {
 /// → the document (`space`). The tile's lower left is the pattern's origin wherever the
 /// definition drew it, as the file's PDF part tiles it. `None` when it can't be inverted.
 fn pattern_xf(space: Affine, matrix: Option<Affine>, tile: Rect) -> Option<Affine> {
-    let xf = space * matrix.unwrap_or(Affine::IDENTITY) * FLIP * Affine::translate((0.0, -tile.height()));
-    (xf.determinant().abs() >= 1e-12 && xf.as_coeffs().iter().all(|v| v.is_finite())).then_some(xf)
+    Some(tile_xf(space, matrix, tile)).filter(crate::import::ate::pattern_places)
+}
+
+/// [`pattern_xf`], whether or not it can be inverted.
+fn tile_xf(space: Affine, matrix: Option<Affine>, tile: Rect) -> Affine {
+    space * matrix.unwrap_or(Affine::IDENTITY) * FLIP * Affine::translate((0.0, -tile.height()))
 }
 
 /// A style's pattern (`StyleItem::Pattern`): the file's pattern `name` placed by `matrix` (its
@@ -1298,13 +1302,27 @@ pub(super) fn style_pattern(
     names: &ShownNames,
     space: Affine,
 ) -> Option<Paint> {
+    carried_pattern(name, matrix, controls, tiles, v7, names, space)
+        .filter(|p| matches!(p, Paint::Pattern { xf, .. } if crate::import::ate::pattern_places(xf)))
+}
+
+/// [`style_pattern`] carried into `space`, whether or not it places there: type's patterns are read
+/// into art space, and whether one places is known where the type is (`ate`'s `char_style`).
+pub(super) fn carried_pattern(
+    name: &str,
+    matrix: Option<[f64; 6]>,
+    controls: &[f64],
+    tiles: &HashMap<String, Rect>,
+    v7: &HashSet<String>,
+    names: &ShownNames,
+    space: Affine,
+) -> Option<Paint> {
     let tile = tiles.get(name).copied()?;
     let mut matrix = matrix.and_then(|m| paint::affine(&m));
     if v7.contains(name) {
         matrix = Some(matrix.unwrap_or(Affine::IDENTITY) * pattern_controls(controls)?);
     }
-    let xf = pattern_xf(space, matrix, tile)?;
-    Some(Paint::Pattern { pattern: names.get(Global::Pattern, name).to_string(), xf })
+    Some(Paint::Pattern { pattern: names.get(Global::Pattern, name).to_string(), xf: tile_xf(space, matrix, tile) })
 }
 
 /// Take the pattern fills and strokes of the characters `runs`, placed in the document as they were
@@ -2472,7 +2490,7 @@ pub(crate) fn parsed_type_color(parsed: &ParsedStyle) -> Option<&Paint> {
 pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
     let crate::import::ai::style::StyleItem::Pattern { name, matrix, .. } = parsed.style.simple_pattern.as_ref()? else { return None };
     let xf = paint::affine(matrix.as_ref()?)?;
-    (xf.determinant().abs() >= 1e-12).then_some(name.as_str())
+    crate::import::ate::pattern_places(&xf).then_some(name.as_str())
 }
 
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a
