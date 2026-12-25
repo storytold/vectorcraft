@@ -197,6 +197,13 @@ fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Nod
             MaskScope::GRAPH.turn_boxes(c, frame.box_turn);
         }
     }
+    if frame.shear != 0.0 {
+        // A Repeater in a design follows a slant only along its grid's axes and does not come back from it as it was. The
+        // next redraw measures the art taken back from the page, so the bounds kept are measured the same way.
+        let art = placed_by(&children, frame.to_frame);
+        spec.placed = children_bounds(&art);
+        spec.placed_art = art_bounds(&art);
+    }
     children
 }
 

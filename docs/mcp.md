@@ -2540,12 +2540,12 @@ the graph. A rotated graph stays rotated when it is drawn again: the graph saves
 along as `angle` (left out when it is 0), which turns when the graph is rotated, and not when only its bounding box is
 turned or reset. A sheared graph stays sheared too, and so does a rotated graph that was scaled unevenly along the page:
 the graph saves the slant of its y axis along its x axis as `shear` (points per point down, left out when it is 0). Its
-plot, `placed` and `placedArt` are measured along those axes, and a scale along them scales the plot along them. A graph
-opened from a `.ai` file, or saved without `angle` and `shear`, is drawn square to the page. A graph that an earlier
-version sheared and saved without `shear` is drawn again without its slant; shearing such a graph back to straight before
-it is drawn again gives it a slant at the next redraw. A graph opened from a `.ai` file
-saves `placedArt` too. A graph saved without `placedArt`, or with a `placedArt` that has no width or height, is
-measured on `placed`. `placed` includes the labels, so in such a graph moving an outermost label on its own can move or
+plot, `placed` and `placedArt` are measured along those axes, and a scale along them scales the plot along them. The type
+sizes a sheared graph keeps in `labelStyles` are measured along them too, so its labels show the size a command gave
+them. A graph opened from a `.ai` file, or saved without `angle` and `shear`, is drawn square to the page. A graph that an
+earlier version sheared and saved without `shear` is drawn again without its slant; shearing such a graph back to straight
+before it is drawn again gives it a slant at the next redraw. A graph opened from a `.ai` file saves `placedArt` too.
+A graph saved without `placedArt`, or with a `placedArt` that has no width or height, is measured on `placed`. `placed` includes the labels, so in such a graph moving an outermost label on its own can move or
 scale the plot at the next redraw.
 
 The `appearance.*` commands, `graphicStyle.apply` and `graphicStyle.redefine`, and the paint, stroke, gradient and

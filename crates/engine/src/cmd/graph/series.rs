@@ -427,12 +427,13 @@ fn same_paint_placed(a: &Paint, b: &Paint) -> bool {
 /// drawing of a rotated graph and the way back to its axes leave the vector, its aspect and the focal point within 1e-6 pt.
 /// On a slanted graph (`slanted`) a radial gradient comes back as the same ellipse with its vector along another direction,
 /// so it is the ellipse that is compared there.
-fn take_kept_placement(paint: &mut Paint, kept: &Paint, slanted: bool) {
-    let (Paint::Gradient(paint), Paint::Gradient(kept)) = (paint, kept) else { return };
+/// `fitted` is `kept` as the graph draws it ([`fitted_on`]): a gradient that `kept` fits to each mark's box stays so.
+fn take_kept_placement(paint: &mut Paint, kept: &Paint, fitted: &Paint, slanted: bool) {
+    let (Paint::Gradient(paint), Paint::Gradient(kept), Paint::Gradient(fitted)) = (paint, kept, fitted) else { return };
     if paint.gradient.kind != kept.gradient.kind {
         return;
     }
-    let (Some(geom), Some(kept_geom)) = (&mut paint.geom, &kept.geom) else { return };
+    let (Some(geom), Some(kept_geom)) = (&mut paint.geom, &fitted.geom) else { return };
     let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= 1e-6;
     let across = |g: &GradientGeom| (g.end - g.start) * g.aspect;
     let same_extent = if slanted && paint.gradient.kind == GradientKind::Radial {
@@ -444,7 +445,21 @@ fn take_kept_placement(paint: &mut Paint, kept: &Paint, slanted: bool) {
     };
     if same_extent && near(geom.start, kept_geom.start) && near(geom.focal_point(), kept_geom.focal_point()) {
         *geom = *kept_geom;
+        // A freeform gradient's points go with its placement.
+        if kept.geom.is_none() && kept.gradient.kind != GradientKind::Freeform {
+            paint.geom = None;
+        }
     }
+}
+
+/// `kept` as the graph draws it on box `on`: on a graph turned or slanted on the page (`framed`), a gradient fitted to the
+/// box is placed there before it is drawn on the page.
+fn fitted_on(kept: &Paint, on: Option<Rect>, framed: bool) -> Paint {
+    let mut paint = kept.clone();
+    if framed && let (Paint::Gradient(g), Some(on)) = (&mut paint, on) {
+        g.pin(on);
+    }
+    paint
 }
 
 /// Whether two radial gradients reach as far in every direction, to about 1e-6 pt, whatever axis of that ellipse their
@@ -550,6 +565,7 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
     for Capture { graph, index, fill, mut paint, overprint, width, style, from } in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
         let slanted = spec.shear != 0.0;
+        let framed = slanted || spec.angle != 0.0;
         let was = before.entry(graph).or_insert_with(|| spec.series_paints.clone());
         let was_none = was.get(index).is_some_and(|slot| keeps_none(slot, fill));
         // `index` is below the graph's series count (`series_members`).
@@ -560,8 +576,9 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
         // A mark that shows the kept gradient as it was drawn leaves the kept gradient as it is, and one whose gradient
         // changed only its colors leaves the kept placement as it is.
         let drawn = kept_on(slot, fill, from).is_some_and(|kept| {
-            take_kept_placement(&mut paint, &kept, slanted);
-            same_paint_placed(&kept, &paint)
+            let fitted = fitted_on(&kept, from, framed);
+            take_kept_placement(&mut paint, &kept, &fitted, slanted);
+            same_paint_placed(&kept, &paint) || same_paint_placed(&fitted, &paint)
         });
         let (paint, unit) = unit_box_paint(paint, from);
         // A fill or stroke set to None takes its overprint with it, and the mark that gives the series its paint again
@@ -1484,6 +1501,19 @@ pub(crate) fn capture_label_styles_given(doc: &mut Document, ids: &[NodeId], cha
     changed
 }
 
+/// The attributes of `style` in points along the height of its type, which a transform of the type scales alike. Auto
+/// leading has none.
+fn lengths(style: &mut CharStyle) -> [Option<&mut f64>; 6] {
+    [
+        Some(&mut style.size),
+        style.leading.as_mut(),
+        Some(&mut style.baseline_shift),
+        Some(&mut style.tcy_up_down),
+        Some(&mut style.tcy_left_right),
+        Some(&mut style.warichu_gap),
+    ]
+}
+
 /// Apply `change` to the style graph `graph` keeps for its labels of kind `role` (or the default one). A `change` that
 /// sets the fill of legend labels marks it as set on them, so a black one stays black on dark pie wedges. Returns whether
 /// the kept style or that mark changed. With `unless_default`, a kind that keeps no style and that `change` leaves at
@@ -1501,7 +1531,22 @@ fn store_label_style(doc: &mut Document, graph: NodeId, role: Role, change: &dyn
             change(&mut probe);
             probe.fill != fill
         });
+    // `change` gives sizes as the labels show them, and the graph keeps them along its own axes: its slant makes type
+    // taller along its y axis. A size `change` leaves alone stays exactly as it was.
+    let points = spec.shear.hypot(1.0);
+    lengths(&mut style).into_iter().flatten().for_each(|v| *v *= points);
+    style.h_scale /= points;
+    let mut shown = style.clone();
     change(&mut style);
+    let mut kept = was.clone();
+    for ((now, shown), kept) in lengths(&mut style).into_iter().zip(lengths(&mut shown)).zip(lengths(&mut kept)) {
+        let Some(now) = now else { continue };
+        *now = match (shown, kept) {
+            (Some(shown), Some(kept)) if *shown == *now => *kept,
+            _ => *now / points,
+        };
+    }
+    style.h_scale = if style.h_scale == shown.h_scale { was.h_scale } else { style.h_scale * points };
     let styles = &mut spec.label_styles;
     let slot = match role {
         Role::Value => &mut styles.values,

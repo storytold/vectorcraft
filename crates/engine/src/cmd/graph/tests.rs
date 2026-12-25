@@ -4764,6 +4764,39 @@ fn an_edit_on_a_sheared_graphs_mark_keeps_the_kept_gradients_place() {
     }
 }
 
+/// A gradient a series fits to each mark's box stays fitted to it when a mark of the rotated or sheared graph gets
+/// another stop color, and writing the mark's stroke weight as it is leaves the document as it is.
+#[test]
+fn a_gradient_fitted_to_each_mark_stays_fitted_after_an_edit_on_a_turned_graph() {
+    for (kind, command, params) in [
+        ("radial", "object.shear", json!({"angle": 20})),
+        ("linear", "object.shear", json!({"angle": 20})),
+        ("radial", "object.rotate", json!({"angle": 30})),
+    ] {
+        let (mut s, id, _, marks) = column_marks();
+        s.execute("paint.setStroke", &json!({"ids": [marks[1].0], "gradient": {"kind": kind}})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [marks[1].0], "weight": 4})).unwrap();
+        let kept = |s: &Session| {
+            let Some(Paint::Gradient(g)) = spec(s, id).series_paints[0].stroke.clone() else { panic!("{kind}, {command}: no gradient is kept") };
+            g
+        };
+        assert!(kept(&s).geom.is_none(), "{kind}, {command}");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute(command, &params).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1.3, 2], [3.7, 4], [6.1, 1]]})).unwrap();
+        let mark = series_parts(&s, id, 0)[0].clone();
+        let was = s.doc().unwrap().doc.clone();
+        let row = top_row(&s, mark.id, false);
+        s.execute("appearance.setItem", &json!({"ids": [mark.id.0], "index": row, "weight": mark.appearance.stroke_width()})).unwrap();
+        assert!(s.doc().unwrap().doc == was, "{kind}, {command}: writing the mark as it is changed the document");
+        let color = kept(&s).gradient.stops[0].color;
+        s.execute("paint.editGradient", &json!({"ids": [mark.id.0], "stroke": true, "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+        let now = kept(&s);
+        assert_ne!(now.gradient.stops[0].color, color, "{kind}, {command}");
+        assert!(now.geom.is_none(), "{kind}, {command}: placed at {:?}", now.geom);
+    }
+}
+
 /// Writing the fill of a series mark with no height (a column for a value of 0) as it is, after the graph drew the mark's
 /// fill from a gradient the series keeps relative to the unit box, leaves the kept gradient and its unit-box flag as they
 /// are.
@@ -9045,6 +9078,67 @@ fn a_graph_sheared_with_free_transform_keeps_its_shear_when_drawn_again() {
     assert_ne!(sheared, rotated);
     s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
     assert_same_shapes(&sheared, &shapes(&s), "after Graph Data");
+}
+
+/// The labels of a sheared graph show the size, leading and horizontal scale a command gave them, before and after the
+/// graph is drawn again, and a later change of another attribute leaves the kept size as it is.
+#[test]
+fn a_size_given_to_a_sheared_graphs_labels_stays_when_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 45})).unwrap();
+    let check = |s: &Session, when: &str| {
+        let mut labels = 0;
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let st = t.effective_char_style(&t.first_style()).unwrap();
+                let shown = [st.size, st.leading.unwrap(), st.h_scale];
+                assert!(shown.iter().zip([14.0, 20.0, 80.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{when}: a label shows {shown:?}");
+                labels += 1;
+            }
+        });
+        assert!(labels > 0, "{when}");
+    };
+    s.execute("text.setStyle", &json!({"size": 14, "leading": 20})).unwrap();
+    s.execute("text.setFormat", &json!({"hScale": 80})).unwrap();
+    check(&s, "given");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    check(&s, "drawn again");
+    let kept = spec(&s, id).label_styles.values.unwrap();
+    s.execute("text.setStyle", &json!({"tracking": 50})).unwrap();
+    let now = spec(&s, id).label_styles.values.unwrap();
+    assert_eq!((now.size, now.leading, now.h_scale), (kept.size, kept.leading, kept.h_scale));
+    assert_ne!(now.tracking, kept.tracking);
+}
+
+/// The plot of a sheared graph with a column design made of a Repeater that is not clipped stays where it is when the
+/// graph is drawn again.
+#[test]
+fn a_sheared_graph_with_a_repeater_design_stays_in_place_when_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let rect = |s: &mut Session, y: f64, w: f64, h: f64| {
+        s.execute("shape.rectangle", &json!({"x": 600, "y": y, "width": w, "height": h})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (boundary, art) = (rect(&mut s, 600.0, 10.0, 40.0), rect(&mut s, 605.0, 6.0, 30.0));
+    let repeater = s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "clipped": false})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [repeater]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Tiles"})).unwrap();
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tiles"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.shear", &json!({"angle": 45})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    let mut repeaters = 0;
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| repeaters += usize::from(matches!(n.kind, NodeKind::Repeat(_))));
+    assert!(repeaters > 0, "the columns draw the Repeater");
+    let drawn = spec(&s, id).rect;
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,5,4\nQ2,3,2"})).unwrap();
+    let again = spec(&s, id).rect;
+    let edges = |r: craft_geom::Rect| [r.x0, r.y0, r.x1, r.y1];
+    assert!(edges(drawn).iter().zip(edges(again)).all(|(a, b)| (a - b).abs() < 1e-6), "the plot {drawn:?} became {again:?}");
 }
 
 /// A rotated graph stays rotated when Graph Data or Graph Type draws it again: its series' shapes keep their places and
