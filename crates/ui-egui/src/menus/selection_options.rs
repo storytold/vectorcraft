@@ -121,15 +121,26 @@ pub(crate) fn option(id: &str) -> Option<&'static SelectionOption> {
 /// Runs the command of `option`: chooses its rule for the selection box, or turns its switch the other way. Returns the
 /// rule or whether the switch is on. The rule in use stays as it is.
 pub(super) fn run(app: &mut VectorcraftApp, option: &SelectionOption, params: &Value) -> Result<Value, String> {
-    if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
-        return Err(format!("{} takes no parameters", option.id));
-    }
+    takes_no_parameters(option.id, params)?;
     let on = option.is_on(&app.session.prefs);
     let (key, value) = match option.setting {
         Setting::Rule { value, .. } if on => return Ok(json!(value)),
         Setting::Rule { value, .. } => (BOX_RULE, json!(value)),
         Setting::Switch { key, .. } => (key, json!(!on)),
     };
+    save_preference(app, key, value)
+}
+
+/// An error when command `id`, which takes no parameters, is given some.
+pub(super) fn takes_no_parameters(id: &str, params: &Value) -> Result<(), String> {
+    if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
+        return Err(format!("{id} takes no parameters"));
+    }
+    Ok(())
+}
+
+/// Sets the preference `key` to `value`, keeps it with the saved preferences, and returns it.
+pub(super) fn save_preference(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<Value, String> {
     app.run("prefs.set", json!({ "key": key, "value": value }))?;
     crate::prefs_dialog::snapshot(app);
     Ok(value)

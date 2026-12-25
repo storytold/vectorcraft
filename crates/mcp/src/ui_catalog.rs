@@ -331,6 +331,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle General › Double-Click to Isolate: a double-click on a group, path or image with the Selection tool opens it in isolation mode → true when on",
     ),
     (
+        "newTypeOptions.placeholderText",
+        "Fill New Type Objects With Placeholder Text",
+        "",
+        "{} toggle Type › Fill New Type Objects With Placeholder Text: type made with a Type tool starts with placeholder text, selected → true when on",
+    ),
+    (
+        "newTypeOptions.autoSizeAreaType",
+        "Auto Size New Area Type",
+        "",
+        "{} toggle Type › Auto Size New Area Type: new area type starts with Auto Size on, so a rectangular frame of horizontal type fits its height to its text → true when on",
+    ),
+    (
+        "newTypeOptions.typedLists",
+        "Start Lists From Typed Markers",
+        "",
+        "{} toggle Type › Start Lists From Typed Markers: a list marker and a space typed at the start of a paragraph make it a list → true when on",
+    ),
+    (
+        "newTypeOptions.characterAlternates",
+        "Show Character Alternates",
+        "",
+        "{} toggle Type › Show Character Alternates: the canvas shows the alternate glyphs of the one character selected with a Type tool beside it → true when on",
+    ),
+    (
         "imageTrace.preview",
         "Image Trace Preview",
         "",

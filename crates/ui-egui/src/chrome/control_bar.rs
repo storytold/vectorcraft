@@ -24,7 +24,8 @@ use crate::panels::stroke as stroke_panel;
 pub(crate) mod rank {
     /// The Select Similar button and its menu: the first to leave.
     pub const SELECT_SIMILAR: u8 = 1;
-    /// The Snapping menu and the Selection tool's Selection Options menu: Selection Options leaves first.
+    /// The Snapping menu and the active tool's options menu (Selection Options, New Type Options): the tool's menu
+    /// leaves first.
     pub const SNAPPING: u8 = 2;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
     /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.

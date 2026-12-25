@@ -2569,6 +2569,37 @@ fn selection_options_commands_take_a_shortcut() {
     assert_eq!(row["shortcut"], json!(typed));
 }
 
+/// A New Type Options command turns its preference the other way, returns the new value and is checked by it. It makes no
+/// undo step and refuses parameters, which change nothing.
+#[test]
+fn new_type_options_commands_turn_the_preferences() {
+    const ID: &str = "newTypeOptions.autoSizeAreaType";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for on in [true, false] {
+        assert_eq!(app.run(ID, json!({})).unwrap(), json!(on));
+        assert_eq!(app.session.prefs.auto_size_area_type, on);
+        assert_eq!(app.ui.engine_prefs["autoSizeAreaType"], json!(on), "saved with the UI state");
+        assert_eq!(checked(&app, ID, &json!({})), Some(on));
+    }
+    for params in [json!({"on": true}), json!([true])] {
+        assert!(app.run(ID, params.clone()).is_err(), "{params}");
+    }
+    assert!(!app.session.prefs.auto_size_area_type, "a refused command changes nothing");
+    let st = app.session.active().unwrap();
+    assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
+}
+
+/// Edit › Keyboard Shortcuts lists the New Type Options commands under Window › Control, with no key of their own.
+#[test]
+fn new_type_options_commands_are_listed_for_a_shortcut() {
+    use crate::shortcut_editor as ed;
+    const ID: &str = "newTypeOptions.typedLists";
+    let entry = ed::entry(ID).expect("listed in the editor");
+    assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Start Lists From Typed Markers", "Window › Control"));
+    assert_eq!(ed::default_of(ID), None, "no default key");
+}
+
 /// Selection & Anchor Display › Zoom to Selection (#394): Zoom In and Zoom Out bring the
 /// selection to the middle; off, they keep the view's centre.
 #[test]
