@@ -242,9 +242,13 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     // would never move it.
     while row <= 2001 {
         let y = y0 + step / 2.0 + row as f64 * step;
-        // Every edge is looked at on each row, and again for each chain a span may join below.
-        if y.partial_cmp(&y1) != Some(std::cmp::Ordering::Less) || !spend_geometry_work(edges) {
+        if y.partial_cmp(&y1) != Some(std::cmp::Ordering::Less) {
             break;
+        }
+        // Every edge is looked at on each row, and again for each chain a span may join below.
+        // Nothing is drawn once that takes more steps than are left for 3D geometry.
+        if !spend_geometry_work(edges) {
+            return PathData::default();
         }
         xs.clear();
         for pl in &polys {
@@ -270,10 +274,21 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
             // The nearest chain of the previous row that this span can join without leaving
             // the shape.
             let prev = row.checked_sub(1);
-            spend_geometry_work(open);
+            if !spend_geometry_work(open) {
+                return PathData::default();
+            }
+            let mut fits = true;
             let pick = (0..open)
-                .filter(|&k| Some(chains[k].row) == prev && spend_geometry_work(edges) && !crosses_outline(chains[k].end, start, &polys))
+                .filter(|&k| Some(chains[k].row) == prev)
+                .take_while(|_| {
+                    fits = spend_geometry_work(edges);
+                    fits
+                })
+                .filter(|&k| !crosses_outline(chains[k].end, start, &polys))
                 .min_by(|&i, &j| (chains[i].end - start).hypot().total_cmp(&(chains[j].end - start).hypot()));
+            if !fits {
+                return PathData::default();
+            }
             match pick {
                 Some(k) => {
                     let c = &mut chains[k];

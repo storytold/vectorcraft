@@ -2530,6 +2530,34 @@ fn scribble_does_not_cross_holes() {
     assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
 }
 
+/// Scribble stops at the count that passes the steps left for 3D geometry, in the middle of a row
+/// too: the spans after it look for no line to join.
+#[test]
+fn scribble_stops_at_the_steps_left() {
+    const COLUMNS: u32 = 40;
+    let column = |i: u32| {
+        let x = f64::from(i) * 10.0;
+        SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 5.0, 0.0), Point::new(x + 5.0, 100.0), Point::new(x, 100.0)], true)
+    };
+    let columns = PathData::new((0..COLUMNS).map(column).collect());
+    let bounds = columns.bounds().unwrap();
+    let params = json!({"angle": 0, "curviness": 0, "strokeWidth": 1, "spacing": 5});
+    let within = |limit: u64| {
+        let before = vectorcraft_three_d::geometry_work();
+        let out = vectorcraft_three_d::within_geometry_work(limit, || crate::stylize::scribble(&columns, bounds, &params));
+        (out.is_empty(), vectorcraft_three_d::geometry_work() - before)
+    };
+    assert!(!within(u64::MAX).0, "drawn without a limit");
+    // The first row looks at every edge once, and its spans join nothing.
+    let (nothing, row) = within(0);
+    assert!(nothing && row >= u64::from(COLUMNS) * 4, "{row}");
+    // The first span of the second row looks at the lines of the first row, then at every edge for
+    // each of them. Refused at either count, it is the last span that counts.
+    let lines = u64::from(COLUMNS);
+    assert_eq!(within(2 * row + lines - 1), (true, 2 * row + lines));
+    assert_eq!(within(2 * row + lines), (true, 3 * row + lines));
+}
+
 #[test]
 fn scribble_join_coverage_survives_either_fill_rule() {
     let params = json!({

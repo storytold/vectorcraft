@@ -222,6 +222,30 @@ fn the_edge_index_at_its_entry_limit_is_built_and_one_past_it_is_refused() {
     assert_eq!(Edges::new(&rings).err(), Some(SURFACE.to_string()));
 }
 
+/// The part of a shape in a cell with holes counts each pair of sides whose bounds overlap, before
+/// the boolean: long diagonal holes side by side have far more of those than sides.
+#[test]
+fn a_mixed_cell_counts_the_pairs_of_its_outlines_before_they_are_cut() {
+    const HOLES: usize = 20;
+    let ring = |points: [(f64, f64); 4]| {
+        let ring = SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true);
+        (PathData::single(ring.clone()).bounds().unwrap(), ring)
+    };
+    // Each hole runs the other way than the square around them, and crosses the whole cell.
+    let hole = |i: usize| {
+        let d = i as f64 * 0.5 - 5.0;
+        ring([(20.0, 20.25 + d), (80.0, 80.25 + d), (80.0, 80.0 + d), (20.0, 20.0 + d)])
+    };
+    let mut outline = vec![ring([(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)])];
+    outline.extend((0..HOLES).map(hole));
+    let part = || membrane::material(&outline, Rect::new(45.0, 45.0, 55.0, 55.0));
+    assert_eq!(part().map(|rings| rings.len()), Some(HOLES + 1), "the strips between the holes");
+    // The two long sides of every hole overlap each other and those of every other hole.
+    let long = 2 * HOLES;
+    let pairs = (long * (long - 1) / 2 * crate::work::PAIR) as u64;
+    assert_eq!(crate::within_geometry_work(pairs - 1, part), None);
+}
+
 #[test]
 fn a_comb_that_crosses_every_cell_is_refused_once_its_grid_work_is_spent() {
     // Two thousand curves take a small share of the budget.

@@ -7,10 +7,12 @@
 //! object shows. Images build no solid: they are traced first.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
@@ -333,7 +335,7 @@ impl Resolver<'_> {
                 if self.work.saturating_add(sym.art.count_with_masks()) > MAX_WORK {
                     return Err(self.too_much_work());
                 }
-                self.spend_anchors(anchors_of(std::slice::from_ref(&sym.art)))?;
+                self.spend_anchors(anchors_to_place(&sym.art))?;
                 let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
                 let most = doc.symbol_slice_map(symbol, *xf).map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
                 if (self.work as u64).saturating_add(most) > MAX_WORK as u64 {
@@ -586,11 +588,34 @@ impl Resolver<'_> {
     }
 }
 
-/// The anchors of every path in `art`.
-fn anchors_of(art: &[Arc<Node>]) -> usize {
-    let mut anchors = 0usize;
-    for n in art {
-        n.walk(&mut |c| anchors = anchors.saturating_add(c.path_data().map_or(0, PathData::anchor_count)));
+/// The anchors of every path in the symbol art `art`, with those in the art of the opacity masks that
+/// placing it moves ([`MaskScope::moves`]). An unlinked mask stays where it is, and every instance
+/// shares its art.
+fn anchors_to_place(art: &Node) -> usize {
+    anchors_within(art, MaskScope::default(), &mut |_| false)
+}
+
+/// The anchors of every path in `made`, the copies that a live object made, with those in the art of
+/// their opacity masks. The copies of a repeat each hold the art of an unlinked mask, which counts for
+/// each; art that copies share counts once.
+fn anchors_of(made: &[Arc<Node>]) -> usize {
+    let mut seen = HashSet::new();
+    let mut first = |art: &Arc<Node>| seen.insert(Arc::as_ptr(art));
+    made.iter().fold(0, |sum, n| sum.saturating_add(anchors_within(n, MaskScope::default(), &mut first)))
+}
+
+/// The anchors of every path in `n`, which is in the scope `outer`, with those in the art of its
+/// opacity masks: the masks that move with it, and the others whose art `unlinked` takes.
+fn anchors_within(n: &Node, outer: MaskScope, unlinked: &mut dyn FnMut(&Arc<Node>) -> bool) -> usize {
+    let scope = outer.at(n);
+    let mut anchors = n.path_data().map_or(0, PathData::anchor_count);
+    if let Some(m) = &n.extras().mask
+        && (scope.moves(m) || unlinked(&m.art))
+    {
+        anchors = anchors.saturating_add(anchors_within(&m.art, scope.mask_art(), unlinked));
+    }
+    for c in n.children().into_iter().flatten() {
+        anchors = anchors.saturating_add(anchors_within(c, scope, unlinked));
     }
     anchors
 }

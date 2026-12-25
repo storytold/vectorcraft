@@ -3,7 +3,7 @@ use std::cell::Cell;
 use super::build::segment_distance;
 use super::rings::{MAX_PLANE_POINTS, TOO_COMPLEX_SURFACE, left, rings, signed_area};
 use super::{FillRule, PathData, Point, Rect, Vec2};
-use crate::work::{charge, spend_geometry_work};
+use crate::work::{charge, spend_boolean_work, spend_geometry_work};
 
 /// Most entries the edge index of one inflated shape holds: one for each bucket an edge's bounds
 /// cover (64 MiB).
@@ -499,7 +499,8 @@ pub(super) fn cell_triangles(pieces: &[Vec<Point>]) -> Option<Vec<[Point; 3]>> {
 pub(super) const MAX_MATERIAL_SEGMENTS: usize = 4_000_000;
 
 /// The part of `outline` (its rings, each with its bounds) inside `cell`, as rings (holes running
-/// the other way). Only the rings whose bounds meet the cell's go into the boolean.
+/// the other way). Only the rings whose bounds meet the cell's go into the boolean, which counts its
+/// steps before it is done ([`spend_boolean_work`]): `None` when they do not fit those left.
 pub(super) fn material(outline: &[(Rect, craft_geom::SubPath)], cell: Rect) -> Option<Vec<Vec<Point>>> {
     let r = PathData::single(craft_geom::SubPath::polyline(
         &[Point::new(cell.x0, cell.y0), Point::new(cell.x1, cell.y0), Point::new(cell.x1, cell.y1), Point::new(cell.x0, cell.y1)],
@@ -508,6 +509,9 @@ pub(super) fn material(outline: &[(Rect, craft_geom::SubPath)], cell: Rect) -> O
     let near = PathData::new(
         outline.iter().filter(|(b, _)| b.x0 <= cell.x1 && cell.x0 <= b.x1 && b.y0 <= cell.y1 && cell.y0 <= b.y1).map(|(_, s)| s.clone()).collect(),
     );
+    if !spend_boolean_work([&r, &near]) {
+        return None;
+    }
     let rule = FillRule::NonZero;
     let part = craft_pathops::try_boolean(&r, rule, &near, rule, craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION).ok()?;
     rings(&part, rule, cell.width(), MAX_PLANE_POINTS).ok()

@@ -7,7 +7,7 @@ use super::outline::{self, Along, Budget, CURVE_TOLERANCE, EdgeCurve};
 use super::rings::{MAX_SOLID_POINTS, Ring, Span, TOO_COMPLEX_SURFACE, curve_pieces, signed_area, solid_rings_traced};
 use super::{Facet, FillRule, Inflate, MAX_FACES, MAX_SOLID_FACES, ParamCurve, PathData, PlanarFace, Point, Rect, V3, Vec2, View};
 use crate::mesh::MeshPart;
-use crate::work::{FACE, PAIR, POINT, charge, spend_geometry_work};
+use crate::work::{FACE, POINT, charge, spend_geometry_work};
 
 /// The slices the sides are cut into: more to follow a twist or taper.
 fn slices(o: &Inflate) -> usize {
@@ -424,11 +424,11 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
         let near: usize =
             outline.iter().filter(|(b, _)| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1).map(|(_, sp)| sp.anchors.len()).sum();
         match material_left.get().checked_sub(near) {
-            Some(left) if spend_geometry_work(near.saturating_mul(PAIR)) => {
+            Some(left) => {
                 material_left.set(left);
                 material(&outline, r).unwrap_or(pieces)
             }
-            _ => pieces,
+            None => pieces,
         }
     };
     // How many times each cell is halved each way (0, 1 or 2), from how steeply it rises.

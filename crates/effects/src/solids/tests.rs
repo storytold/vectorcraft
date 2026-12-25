@@ -3177,7 +3177,7 @@ fn a_stroke_counts_its_outline_before_it_is_built() {
     let path = PathData::new((0..40).map(line).collect());
     let stroke = |width: f64, pattern: Vec<f64>| {
         let mut s = StrokeLayer::new(Paint::solid(RED), width);
-        s.dash = (!pattern.is_empty()).then(|| vectorcraft_doc::Dash { pattern, offset: 0.0, align_corners: false });
+        s.dash = (!pattern.is_empty()).then_some(vectorcraft_doc::Dash { pattern, offset: 0.0, align_corners: false });
         AppearanceItem::Stroke(s)
     };
     let steps = |item: &AppearanceItem| {

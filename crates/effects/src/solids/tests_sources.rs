@@ -325,13 +325,31 @@ fn a_clipping_path_counts_the_union_of_its_shapes_and_the_cut_of_an_image() {
     assert!(more >= fewer + 2 * 32 + 7 * 8 + 7 * 64, "{more} {fewer}");
 }
 
-/// The copies of a repeat, and the art of a symbol instance, count their anchors.
+/// The copies of a repeat, and the art of a symbol instance with its opacity masks, count their
+/// anchors.
 #[test]
 fn copies_of_art_count_their_anchors() {
     let mut d = document();
     d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(bars(0, true)) });
     let (placed, steps) = counted(|| resolve(Some(&d), &instance(30, "Bars", Affine::IDENTITY), "Extrude").is_ok());
     assert!(placed && steps >= 80 * 16, "{steps}");
+    // The art of a linked opacity mask, and of a linked mask on that art, is placed with the symbol's.
+    // An unlinked mask's art is shared and counts nothing.
+    let mut masked = |name: &str, linked: bool| {
+        let mask = |art: Node| {
+            let mut m = vectorcraft_doc::OpacityMask::new(art, true);
+            m.linked = linked;
+            Some(Box::new(m))
+        };
+        let (mut art, mut inner) = (bars(0, true), bars(0, false));
+        inner.extras_mut().mask = mask(bars(0, true));
+        art.extras_mut().mask = mask(inner);
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        counted(|| resolve(Some(&d), &instance(31, name, Affine::IDENTITY), "Extrude").is_ok())
+    };
+    let (placed, linked) = masked("Linked", true);
+    assert!(placed && linked >= steps + 2 * 80 * 16, "{linked} {steps}");
+    assert_eq!(masked("Unlinked", false), (true, steps));
     let n = repeat(RepeatSpec::grid(vec![Arc::new(bars(21, true))], 10.0, 10.0));
     let (resolved, steps) = counted(|| resolve(Some(&d), &n, "Extrude").map(Cow::into_owned));
     let mut copies = 0u64;
@@ -339,6 +357,14 @@ fn copies_of_art_count_their_anchors() {
     assert!(copies >= 2, "{copies}");
     // Eighty anchors each, of 16 steps.
     assert!(steps >= copies * 80 * 16, "{steps} for {copies} copies");
+    // Each copy of a repeat holds the art of an unlinked mask too.
+    let mut source = bars(21, true);
+    let mut mask = vectorcraft_doc::OpacityMask::new(bars(22, false), true);
+    mask.linked = false;
+    source.extras_mut().mask = Some(Box::new(mask));
+    let n = repeat(RepeatSpec::grid(vec![Arc::new(source)], 10.0, 10.0));
+    let (resolved, masked) = counted(|| resolve(Some(&d), &n, "Extrude").is_ok());
+    assert!(resolved && masked >= 2 * copies * 80 * 16, "{masked} for {copies} masked copies, {steps} without masks");
 }
 
 /// A gradient mesh counts the quads its patches are cut into before they are cut, however few pieces
