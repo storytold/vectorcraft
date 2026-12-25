@@ -18044,8 +18044,8 @@ help page describes rearranging only the artboards picked with the Artboard tool
 spacing and move-artwork choices as for all artboards, and a click on the canvas that puts the arrangement in place.
 `artboard.rearrange {indices: [n…]}` lays out only those artboards (zero-based, sorted, an index given twice counts once),
 in document order, and leaves every other artboard, its art and its guides where they are; `at: [x, y]` puts the
-grid's top-left there, else at the first listed artboard's top-left. A listed locked artboard stays where it is and
-keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
+grid's top-left there, else at the first listed artboard's top-left (with `order` `bottomToTop` and no `at`, the column
+goes up from that artboard, which stays where it is). A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
 If neither finds an owner, Rearrange uses the first artboard that contains the object within its rectangle or bleed.
 An object moves only if its owner moves. `indices` that is not a list, an empty list, an entry that is not a whole number and an
 `at` that is not [x, y] are refused before anything moves, and an index past the last artboard is `no such artboard`.
@@ -18057,13 +18057,29 @@ panel's menu (Rearrange…), open the Rearrange dialog (key `artboard.rearrange`
 artboards the tool has selected, showing their count. With another tool Rearrange… is off. The panel's Rearrange
 button stays Rearrange All Artboards. Its OK changes nothing yet: the grid's outline follows the pointer, and the
 next press on the canvas runs `artboard.rearrange` with `indices` and `at` at the press, as one undo step. Enter, when
-no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left).
+no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left, or a column from bottom to top going up from that artboard).
 A press with Space held pans or zooms as usual and places nothing. Esc, another tool or another document cancels it
 without an edit. The status bar reads "Click on the canvas to place the
 artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the fallback to the first artboard's
 corner and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
+
+`artboard.rearrange {layout: "column"}` takes two more values of `order`: `topToBottom` puts the first artboard at the
+top, as `leftToRight` and `rightToLeft` do with one column, and `bottomToTop` puts it at the bottom. With `at`, the last
+artboard's cell is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up
+from it. A locked artboard stays where it is and keeps its cell. From one artboard to the next, `topToBottom` goes down by
+`spacing` plus the height of the artboard it leaves, and `bottomToTop` goes up by `spacing` plus the height of the next
+artboard. The command first limits `spacing` to −100000 to 100000 pt, and the step uses the limited value: with
+`spacing: -200000` and artboards 100 pt high, a step is −99900 pt.
+A negative `spacing` is accepted, and a step whose sum is below zero goes the other way. With `spacing: -200`
+and artboards 100 pt high, `topToBottom` goes up from the first artboard and `bottomToTop` goes down from it. With
+`spacing: -200`, a first artboard 100 pt high and a second one 300 pt high, `topToBottom` and `bottomToTop` both put the
+second one 100 pt above the first. `at` is the top-left of the same cell at any `spacing` (the first artboard's with
+`topToBottom`, the last one's with `bottomToTop`), and with a reversed step other cells can be above it.
+Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to Top while
+Layout is Arrange by Column (field `order`), and the other layouts keep their own Left-to-Right or Right-to-Left choice.
+The vertical order is VectorCraft's own.
 
 The Rearrange All Artboards dialog (key `artboard.rearrange` without `indices`) has a Preview checkbox, field `preview`,
 off when the dialog opens. While it is on, the artboards, and their art with `moveArtwork`, follow the fields on the
