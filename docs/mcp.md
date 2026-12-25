@@ -15386,6 +15386,9 @@ In a CMYK destination, a CMYK image that carries a CMYK profile other than the d
 profile to the destination with the same intent and written without it, while an untagged CMYK image and one in the
 destination's profile keep their numbers. A malformed profile or one that cannot be used with the selected rendering
 intent leaves the values unchanged and produces a warning.
+Where all CMYK images are converted (to an RGB destination, or with `destination` to another CMYK profile), their inks are
+read through the document's CMYK profile. An image that an RGB document shows through the profile it embeds is converted
+from that profile, so it has the colors the canvas shows.
 In both modes, any other image whose colors are converted (a CMYK image, an RGB image going to a CMYK destination, or
 with `destination` an RGB image going to an RGB one other than sRGB) but whose pixels are more than VectorCraft decodes
 or can't be written that way is left out with the warning "an image couldn't be converted to the Output destination and

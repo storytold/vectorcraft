@@ -2,8 +2,10 @@ use super::exporter::{OWN_COLORS, UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Standard, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
+use vectorcraft_doc::NodeExtras;
 
 use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
+use crate::output::InkReading;
 
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
@@ -21,9 +23,8 @@ pub(super) struct ImageKey {
     size: Option<String>,
     /// Viewers are asked not to smooth it, in a file whose other images they may smooth.
     pixelated: bool,
-    /// It is written for opacity mask art, whose CMYK images keep their inks
-    /// ([`Exporter::keeps_mask_inks`]).
-    mask_art: bool,
+    /// How its inks are read, for a CMYK image ([`Exporter::ink_reading`]).
+    inks: InkReading,
 }
 
 /// The pixels of an [`ImageKey`].
@@ -42,7 +43,7 @@ enum ImageSource {
 impl ImageKey {
     /// The key of a font's bitmap glyph whose image file has the hash `content`.
     pub(super) fn glyph(content: String) -> Self {
-        Self { source: ImageSource::Glyph(content), size: None, pixelated: false, mask_art: false }
+        Self { source: ImageSource::Glyph(content), size: None, pixelated: false, inks: InkReading::default() }
     }
 
     /// The key of the image among the document's images, `None` for a font's glyph.
@@ -273,23 +274,24 @@ impl Exporter<'_> {
     }
     /// Image `im` placed `size` points wide and high, resampled and compressed as the Compression
     /// settings say ([`crate::images::recode`], [`crate::images::recode_cmyk`] for CMYK images);
-    /// cached by key (and size when images are resampled). With `interpolate` (and the export's
-    /// own setting), viewers may smooth it. `None`, with [`UNDECODED`] among the warnings, for an
-    /// image that is missing, can't be decoded or is in [`Self::left_out`]; `None`, with
-    /// [`UNCONVERTED`], for one whose colors the Output settings convert but that can only be
-    /// written in its own ([`crate::images::Recoded::unconverted`]); a print job in sRGB
-    /// ([`Self::plain_rgb`]) writes that one as it is, with [`OWN_COLORS`]. An image of more pixels than
-    /// are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
+    /// cached by key (and size when images are resampled). The image object's `extras` say how its
+    /// pixels show: unless [`vectorcraft_doc::NodeExtras::pixelated`] (and with the export's own
+    /// setting), viewers may smooth it, and a CMYK image's inks are read as [`Self::ink_reading`]
+    /// says. `None`, with [`UNDECODED`] among the warnings, for an image that is missing, can't be
+    /// decoded or is in [`Self::left_out`]; `None`, with [`UNCONVERTED`], for one whose colors the
+    /// Output settings convert but that can only be written in its own
+    /// ([`crate::images::Recoded::unconverted`]); a print job in sRGB ([`Self::plain_rgb`]) writes
+    /// that one as it is, with [`OWN_COLORS`]. An image of more pixels than are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
     /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be. An
     /// image the memory budget refuses is `None`, with [`over_budget`], whether it was being
     /// recoded or decoded to be written as it is ([`embed_or_refusal`]); neither a too large nor a
     /// refused image is written as it is instead.
-    fn load_image(&mut self, im: &vectorcraft_doc::ImageObject, size: (f64, f64), interpolate: bool) -> Option<Image> {
+    fn load_image(&mut self, im: &vectorcraft_doc::ImageObject, size: (f64, f64), extras: &NodeExtras) -> Option<Image> {
         let key = im.key.as_str();
         let c = self.compression;
-        let interpolate = interpolate && self.interpolate;
-        let keep_inks = self.keeps_mask_inks();
-        let cache = ImageKey { mask_art: keep_inks, ..self.image_key(ImageSource::Placed(key.to_string()), size, interpolate) };
+        let interpolate = !extras.pixelated && self.interpolate;
+        let inks = self.ink_reading(extras);
+        let cache = ImageKey { inks, ..self.image_key(ImageSource::Placed(key.to_string()), size, interpolate) };
         if let Some(i) = self.images.get(&cache) {
             return i.clone();
         }
@@ -310,7 +312,7 @@ impl Exporter<'_> {
                 !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
             let r = if cmyk_image {
-                out.recode_cmyk_image(blob, size, c, interpolate, None, keep_inks)
+                out.recode_cmyk_image(blob, size, c, interpolate, None, inks)
             } else {
                 crate::images::recode(
                     &blob.bytes,
@@ -376,10 +378,17 @@ impl Exporter<'_> {
         img
     }
 
-    /// Whether opacity mask art is being written whose CMYK images are not separated again as those
-    /// of the page are ([`crate::output::ColorOut::separate_images`]): masks keep their source colors.
-    fn keeps_mask_inks(&self) -> bool {
-        self.image_left_out.is_some() && self.out.separates_cmyk_images()
+    /// How the inks of a CMYK image are read whose object has `extras`. While opacity mask art is
+    /// written, they are not separated again as those of the page are
+    /// ([`crate::output::ColorOut::separate_images`]): masks keep their source colors. Where the
+    /// Output settings convert CMYK images, an RGB document's image with
+    /// [`vectorcraft_doc::NodeExtras::embedded_profile`] is read through the profile it embeds, as
+    /// the canvas shows it; a CMYK document shows every image through its own profile.
+    fn ink_reading(&self, extras: &NodeExtras) -> InkReading {
+        InkReading {
+            keep_inks: self.image_left_out.is_some() && self.out.separates_cmyk_images(),
+            own_profile: extras.embedded_profile && self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk && self.out.converts_cmyk_images(),
+        }
     }
 
     /// CMYK image `im` with the alpha of its opacity mask `m`, when the mask is a greyscale image
@@ -391,14 +400,14 @@ impl Exporter<'_> {
     /// with the mask's alpha multiplied by the shown pixels' alpha, so the hidden colors stay
     /// hidden; shown pixels that are CMYK are written themselves. `None` for other images and
     /// masks, and for shown pixels of another size; cached like [`Self::load_image`],
-    /// `interpolate` as there. With `retain_alpha`, the result includes the written soft mask
-    /// when it has a sample below 255.
+    /// with the `extras` of `im`'s object as there. With `retain_alpha`, the result includes the
+    /// written soft mask when it has a sample below 255.
     pub(super) fn masked_image(
         &mut self,
         im: &vectorcraft_doc::ImageObject,
         shown: &vectorcraft_doc::ImageObject,
         m: &vectorcraft_doc::OpacityMask,
-        interpolate: bool,
+        extras: &NodeExtras,
         retain_alpha: bool,
     ) -> Option<(Image, WrittenAlpha)> {
         let art = &m.art;
@@ -412,10 +421,10 @@ impl Exporter<'_> {
             return None;
         }
         let size = self.image_size(shown);
-        let interpolate = interpolate && self.interpolate;
+        let interpolate = !extras.pixelated && self.interpolate;
         let source = ImageSource::Masked { key: im.key.clone(), shown: shown.key.clone(), mask: mi.key.clone(), clip: m.clip };
-        let keep_inks = self.keeps_mask_inks();
-        let cache = ImageKey { mask_art: keep_inks, ..self.image_key(source, size, interpolate) };
+        let inks = self.ink_reading(extras);
+        let cache = ImageKey { inks, ..self.image_key(source, size, interpolate) };
         if let Some(i) = self.images.get(&cache) {
             if i.is_none() || !retain_alpha {
                 return i.clone().map(|i| (i, None));
@@ -440,7 +449,7 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
-            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha), keep_inks);
+            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha), inks);
             for w in [r.warning, r.note].into_iter().flatten().filter(|_| r.image.is_some()) {
                 self.warn(w);
             }
@@ -464,27 +473,26 @@ impl Exporter<'_> {
         m: &vectorcraft_doc::OpacityMask,
         expanded: &mut Option<Node>,
     ) -> Option<(Image, WrittenAlpha)> {
-        let interpolate = !n.extras().pixelated;
         // A color-masked image keeps the colors it hides hidden.
         let shown = self.doc.shown_image(n, im);
         if !n.is_distorted_image() {
-            return self.masked_image(im, &shown, m, interpolate, false);
+            return self.masked_image(im, &shown, m, n.extras(), false);
         }
         let g = expanded.insert(vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.tile_placement));
         let pieces = g.children().and_then(|c| c.first()).map_or(&[][..], |art| vectorcraft_doc::image_quad::distorted_pieces(art));
         let shared =
             self.warp_image_size(pieces).map(|s| SharedSize { key: shown.key.clone(), width: shown.width, height: shown.height, size: s.size });
         let outer = shared.map(|w| self.warp_size.replace(w));
-        let img = self.masked_image(im, &shown, m, interpolate, true);
+        let img = self.masked_image(im, &shown, m, n.extras(), true);
         if let Some(outer) = outer {
             self.warp_size = outer;
         }
         img
     }
 
-    /// Draw image `im`: `img` when given (its pixels already written), else as it is loaded; with
-    /// `pixelated` ([`vectorcraft_doc::NodeExtras::pixelated`]) viewers are asked not to smooth it.
-    pub(super) fn image(&mut self, s: &mut Surface, im: &vectorcraft_doc::ImageObject, img: Option<Image>, pixelated: bool) {
+    /// Draw image `im`, whose object has `extras`: `img` when given (its pixels already written),
+    /// else as it is loaded ([`Self::load_image`]).
+    pub(super) fn image(&mut self, s: &mut Surface, im: &vectorcraft_doc::ImageObject, img: Option<Image>, extras: &NodeExtras) {
         // An image placed or sized beyond [`MAX_COORD`] is left out.
         if !writable(s, im.xf, Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into())) {
             if self.image_left_out.is_some() {
@@ -493,7 +501,7 @@ impl Exporter<'_> {
             }
             return;
         }
-        let Some(img) = img.or_else(|| self.load_image(im, self.image_size(im), !pixelated)) else {
+        let Some(img) = img.or_else(|| self.load_image(im, self.image_size(im), extras)) else {
             self.image_left_out = self.image_left_out.map(|_| true);
             return;
         };
@@ -513,7 +521,7 @@ impl Exporter<'_> {
     /// smooth it, the export's own setting included.
     fn image_key(&self, source: ImageSource, size: (f64, f64), interpolate: bool) -> ImageKey {
         let size = self.downsampled().then(|| format!("{:.3}x{:.3}", size.0, size.1));
-        ImageKey { source, size, pixelated: !interpolate && self.interpolate, mask_art: false }
+        ImageKey { source, size, pixelated: !interpolate && self.interpolate, inks: InkReading::default() }
     }
 
     /// Whether the Compression settings resample any kind of image.
@@ -673,7 +681,7 @@ mod tests {
     use super::{Exporter, ImageSource, tinted_color_len};
     use craft_geom::Affine;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Document, ImageBlob, ImageObject};
+    use vectorcraft_doc::{Document, ImageBlob, ImageObject, NodeExtras};
 
     #[test]
     fn an_image_whose_header_declares_far_more_pixels_than_the_app_reads_is_left_out() {
@@ -818,7 +826,7 @@ mod tests {
             let art = vectorcraft_doc::Node::new(doc.layers[0].id, vectorcraft_doc::NodeKind::Image(Box::new(image("alpha", scale))));
             let mask = vectorcraft_doc::OpacityMask::new(art, true);
             let inks = image("inks", scale);
-            assert!(exporter.masked_image(&inks, &inks, &mask, true, false).is_some_and(|(_, a)| a.is_none()), "masked at {scale}");
+            assert!(exporter.masked_image(&inks, &inks, &mask, &NodeExtras::default(), false).is_some_and(|(_, a)| a.is_none()), "masked at {scale}");
         }
         assert_eq!(exporter.images.len(), 2, "{:?}", exporter.images.keys().collect::<Vec<_>>());
         assert!(exporter.mask_alphas.is_empty());
@@ -860,13 +868,14 @@ mod tests {
 
         let (pic, inks) = (image("pic", 2, 2), image("inks", 2, 2));
         let size = |i: Option<super::Image>| i.map(|i| i.size());
-        assert_eq!(size(exporter.load_image(&pic, (20.0, 20.0), false)), Some((2, 2)));
+        let (smooth, hard) = (NodeExtras::default(), NodeExtras { pixelated: true, ..NodeExtras::default() });
+        assert_eq!(size(exporter.load_image(&pic, (20.0, 20.0), &hard)), Some((2, 2)));
         assert_eq!(size(exporter.colorized_image(&pic, &paint, true, false, false, false)), Some((2, 2)));
         let art = vectorcraft_doc::Node::new(doc.layers[0].id, vectorcraft_doc::NodeKind::Image(Box::new(pic)));
         let mask = vectorcraft_doc::OpacityMask::new(art, true);
-        assert_eq!(size(exporter.masked_image(&inks, &inks, &mask, true, false).map(|(i, _)| i)), Some((2, 2)));
+        assert_eq!(size(exporter.masked_image(&inks, &inks, &mask, &smooth, false).map(|(i, _)| i)), Some((2, 2)));
         for key in [&pixelated, &colorized, &masked] {
-            assert_eq!(size(exporter.load_image(&image(key, 3, 1), (30.0, 10.0), true)), Some((3, 1)), "{key:?}");
+            assert_eq!(size(exporter.load_image(&image(key, 3, 1), (30.0, 10.0), &smooth)), Some((3, 1)), "{key:?}");
             // The writer leaves an image it can't write out by this key.
             assert!(exporter.images.keys().any(|k| k.document_key() == Some(key.as_str())), "{key:?}");
         }

@@ -882,7 +882,7 @@ impl Exporter<'_> {
                     .and_then(|i| i.image)
                     .map(|(image, _)| image)
                     .or_else(|| self.piece_image.as_ref().filter(|p| p.key == im.key).map(|p| p.image.clone()));
-                self.image(s, &im, alpha, n.extras().pixelated)
+                self.image(s, &im, alpha, n.extras())
             }
         }
     }
@@ -1084,8 +1084,7 @@ impl Exporter<'_> {
                 if lost {
                     self.warn("images in an overprinting color knock out the art below them in PDF/A files");
                 }
-                let pixelated = n.extras().pixelated;
-                self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));
+                self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), n.extras()));
             }
             None => {
                 self.image_left_out = self.image_left_out.map(|_| true);

@@ -10,7 +10,9 @@
 //!   colours of the other model (and Lab ones), keeping the numbers of those already in it.
 //!   Grey stays grey. Images (and freeform gradients' images) are converted the same way, pixel
 //!   by pixel. When CMYK numbers are kept, an image with a different CMYK profile is converted
-//!   to the destination ([`ColorOut::recode_cmyk_image`]). Printer's marks retain their values.
+//!   to the destination ([`ColorOut::recode_cmyk_image`]). When they are converted, an image that
+//!   an RGB document shows through its own CMYK profile is converted from that one
+//!   ([`InkReading::own_profile`]). Printer's marks retain their values.
 //!   With `destination` and an sRGB destination, a gray or RGB image that carries an ICC profile
 //!   is converted from it to sRGB with the same intent and written
 //!   without it ([`ColorOut::image_srgb_intent`]); with `destination` and a destination its
@@ -71,6 +73,17 @@ enum OwnCmyk {
     Converted(Arc<CmykPixels>),
     /// The color engine can't convert from it.
     Failed,
+}
+
+/// How an export reads the inks of a CMYK image ([`ColorOut::recode_cmyk_image`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct InkReading {
+    /// They are not separated again ([`ColorOut::separate_images`]): the image is written for
+    /// opacity mask art, which keeps its source colors.
+    pub keep_inks: bool,
+    /// They are in the CMYK profile the image embeds instead of the document's, as the canvas shows
+    /// them ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
+    pub own_profile: bool,
 }
 
 /// Results by the SHA-256 of the image profile they are for, the least recently used first.
@@ -167,7 +180,8 @@ pub(crate) struct ColorOut {
     /// The transform of those images ([`Self::separated_cmyk_pixels`]).
     separated_cmyk_pixels: OnceLock<Option<CmykPixels>>,
     /// What the CMYK profiles that images carry make of their inks, for a CMYK destination whose
-    /// numbers are kept ([`Self::recode_cmyk_image`]). Each result is made on demand.
+    /// numbers are kept and for images shown through their own profile
+    /// ([`Self::recode_cmyk_image`]). Each result is made on demand.
     own_cmyk_pixels: ByProfile<OwnCmyk>,
     /// Whether an image's CMYK profile is that of `device_icc`.
     intent_press: ByProfile<bool>,
@@ -588,9 +602,12 @@ impl ColorOut {
     /// Recode both plain and masked CMYK images. When the destination keeps CMYK numbers, convert
     /// images with a different embedded profile using the selected intent, and separate the others
     /// again after [`Self::separate_images`] asked for it, except those that hold the plates of
-    /// their file and, with `keep_inks`, those of opacity mask art. A failed transform or invalid
-    /// profile keeps the samples and adds a warning if the image is written. An image to convert
-    /// whose inks can't be read is left out ([`crate::images::Recoded::unconverted`]).
+    /// their file and, with [`InkReading::keep_inks`], those of opacity mask art. A failed transform
+    /// or invalid profile keeps the samples and adds a warning if the image is written. A
+    /// destination that converts every CMYK image converts one with [`InkReading::own_profile`]
+    /// from its own profile ([`Self::own_shown_pixels`]) and the others, one whose own profile
+    /// can't be used included, from the document's. An image to convert whose inks can't be read is
+    /// left out ([`crate::images::Recoded::unconverted`]).
     pub(crate) fn recode_cmyk_image(
         &self,
         blob: &vectorcraft_doc::ImageBlob,
@@ -598,24 +615,38 @@ impl ColorOut {
         compression: &crate::CompressionSettings,
         interpolate: bool,
         alpha: Option<Vec<u8>>,
-        keep_inks: bool,
+        reading: InkReading,
     ) -> crate::images::Recoded {
         use crate::images::{CmykTag, SourceProfiles};
         let preserve = self.dest.as_ref().filter(|d| d.keep && d.model == Model::Cmyk);
-        let shared = self.cmyk_pixels();
-        let icc = (preserve.is_some() || self.image_icc && shared.is_none()).then(|| crate::images::cmyk_icc(blob)).flatten();
+        let converting = self.converting_dest();
+        let shown = converting.filter(|_| reading.own_profile).and_then(|d| {
+            // The canvas also reads a profile whose header or tag table keeps it out of a file.
+            let icc = blob.cmyk_icc_profile()?;
+            Some((self.own_shown_pixels(d, &icc)?, icc))
+        });
+        let shared = if shown.is_none() { self.cmyk_pixels() } else { None };
+        let (shown, icc) = match shown {
+            Some((pixels, icc)) => (pixels, Some(icc).filter(|icc| vectorcraft_doc::cmyk::valid_icc(icc, *b"CMYK"))),
+            None => (None, (preserve.is_some() || self.image_icc && converting.is_none()).then(|| crate::images::cmyk_icc(blob)).flatten()),
+        };
         let malformed = preserve.is_some() && icc.is_none() && crate::images::declares_icc(blob);
         let own = match (preserve, icc.as_deref()) {
             (Some(d), Some(icc)) => self.profile_cmyk_pixels(d, icc),
-            _ => Ok(None),
+            _ => Ok(shown),
         };
-        let separate = self.separates_cmyk_images && !keep_inks && own.is_ok() && !malformed && !blob.is_separated();
+        let separate = self.separates_cmyk_images && !reading.keep_inks && own.is_ok() && !malformed && !blob.is_separated();
         let separated = if separate { self.separated_cmyk_pixels() } else { None };
         let cmyk = shared.or(own.as_ref().ok().and_then(Option::as_deref)).or(separated);
         let tag = self.cmyk_tag(icc.as_deref());
         let profile_lost = own.is_err() && matches!(tag, CmykTag::Profile(icc) if !supports_image_icc(self.compatibility, icc));
         let tag = if malformed || profile_lost { CmykTag::Removed } else { tag };
         let mut recoded = crate::images::recode_cmyk(blob, size, compression, interpolate, cmyk, alpha, tag);
+        // Inks in the destination's own profile need no conversion, but a TIFF whose inks can't be
+        // read would be written in RGB. A JPEG is written with its inks as they are.
+        if converting.is_some() && recoded.image.is_none() && vectorcraft_doc::cmyk::jpeg_components(&blob.bytes).is_none() {
+            recoded.unconverted = true;
+        }
         recoded.fallback_profiles = Some(match tag {
             CmykTag::Profile(_) => SourceProfiles::Keep,
             CmykTag::Untagged => SourceProfiles::Untag,
@@ -660,28 +691,78 @@ impl ColorOut {
         }
     }
 
+    /// The destination, when it converts every CMYK image: not a CMYK one that keeps their numbers.
+    fn converting_dest(&self) -> Option<&Dest> {
+        self.dest.as_ref().filter(|d| !(d.keep && d.model == Model::Cmyk))
+    }
+
+    /// Whether the destination converts every CMYK image, so that the profile its inks are read in
+    /// ([`InkReading::own_profile`]) matters.
+    pub(crate) fn converts_cmyk_images(&self) -> bool {
+        self.converting_dest().is_some()
+    }
+
     /// How CMYK images' ink amounts are converted; `None` when they keep their numbers (no
     /// conversion, or to a CMYK destination that keeps them).
     pub(crate) fn cmyk_pixels(&self) -> Option<&CmykPixels> {
         self.cmyk_pixels
             .get_or_init(|| {
-                let d = self.dest.as_ref().filter(|d| !(d.keep && d.model == Model::Cmyk))?;
-                let cmyk = d.model == Model::Cmyk;
+                let d = self.converting_dest()?;
+                if d.model != Model::Cmyk {
+                    return Some(self.rgb_of_inks(&d.cms));
+                }
                 // Each ink combination as a CMYK colour is written.
                 let lut = CmykLut::build(|[c, m, y, k]| {
                     let out = self.color(&Color::Cmyk { c, m, y, k }, self.intent, false, true);
-                    if cmyk {
-                        return d.cms.to_cmyk(&out, self.intent);
-                    }
-                    let [r, g, b] = match out {
-                        Color::Rgb { r, g, b } => [r, g, b],
-                        other => d.cms.srgb_to_rgb(d.cms.display_rgb(&other)),
-                    };
-                    [r, g, b, 0.0]
+                    d.cms.to_cmyk(&out, self.intent)
                 });
-                Some(CmykPixels { lut, cmyk })
+                Some(CmykPixels { lut, cmyk: true })
             })
             .as_ref()
+    }
+
+    /// Ink amounts in the CMYK space of `cms`, converted to its RGB space, the destination's, as
+    /// [`Self::color`] writes CMYK colors there: as their sRGB equivalents when RGB is tagged as
+    /// sRGB.
+    fn rgb_of_inks(&self, cms: &Cms) -> CmykPixels {
+        let lut = CmykLut::build(|inks| {
+            let rgb = cms.cmyk_to_rgb(inks, self.intent);
+            let [r, g, b] = if self.srgb_note.is_some() { cms.rgb_to_srgb(rgb) } else { rgb };
+            [r, g, b, 0.0]
+        });
+        CmykPixels { lut, cmyk: false }
+    }
+
+    /// How the inks of an image shown through the CMYK profile `icc` it embeds are converted to
+    /// `d`: from that profile, or not at all (the inner `None`) when they are in `d`'s own CMYK
+    /// profile already. `None` when the color engine can't read the profile, as the canvas then
+    /// shows the inks through the document's.
+    fn own_shown_pixels(&self, d: &Dest, icc: &[u8]) -> Option<Option<Arc<CmykPixels>>> {
+        let own = by_profile(&self.own_cmyk_pixels, icc, || {
+            let pixels = if d.model == Model::Cmyk {
+                let dest_icc = d.cms.cmyk_icc_bytes().ok();
+                if dest_icc.as_deref().is_some_and(|dest| cms::same_cmyk_profile(icc, dest)) {
+                    return OwnCmyk::SamePress;
+                }
+                self.source.with_cmyk_icc(icc).map(|own| {
+                    let to = dest_icc.and_then(|dest| self.source.with_cmyk_icc(&dest).ok());
+                    // A profile without a table for the intent converts from the colors it shows,
+                    // as the document's CMYK colors do.
+                    let lut = to
+                        .and_then(|to| own.cmyk_icc_lut(&to, self.intent))
+                        .unwrap_or_else(|| CmykLut::build(|inks| d.cms.lab_to_cmyk(own.cmyk_display_lab(inks), self.intent)));
+                    CmykPixels { lut, cmyk: true }
+                })
+            } else {
+                d.cms.with_cmyk_icc(icc).map(|own| self.rgb_of_inks(&own))
+            };
+            pixels.map_or(OwnCmyk::Failed, |pixels| OwnCmyk::Converted(Arc::new(pixels)))
+        });
+        match own {
+            OwnCmyk::Converted(pixels) => Some(Some(pixels)),
+            OwnCmyk::SamePress => Some(None),
+            OwnCmyk::Failed => None,
+        }
     }
 
     /// How ink amounts are separated again for the CMYK destination, from their appearance in its
