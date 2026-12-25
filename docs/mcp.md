@@ -8058,9 +8058,13 @@ An object with an opacity mask has its blend mode written on the mask's group. W
 isolated, the group gets the blend mode of the only fill or stroke that a path or compound path paints, if neither the
 object nor that fill or stroke has a visible effect. For a group, it gets the one of the only member that the group paints, or the one found
 in that member the same way, if the group has no fill, stroke or visible effect of its own and its clipping path is not
-painted. Other such groups stay isolated in SVG, and the export reports a warning for blend modes in knockout groups and
-in objects with an opacity mask. It reports none for hidden art and guides, or for art with nothing below it to blend
-with, such as the only member of an isolated group or the art of an isolated symbol instance.
+painted. Hidden members, guides, and paths without a visible effect whose fills and strokes paint nothing (a stroke of
+zero width) don't count as members there. Other such groups stay isolated in SVG, and the export reports a warning for
+blend modes in knockout groups and in objects with an opacity mask. It reports none for hidden art, for guides, for
+fills and strokes that paint nothing, or for art with nothing below it to blend with, such as the only member of an
+isolated group or the art of an isolated symbol instance.
+A blend mode that was written on the group of a mask opens on the object with the opacity mask, or on the element of
+the knockout group, and no longer on the fill, stroke or member that had it.
 SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
 blend mode of its own) when something in it blends. SVG export marks the groups that the canvas doesn't isolate
 (`data-vc-blend-through`), and import opens those as they were.

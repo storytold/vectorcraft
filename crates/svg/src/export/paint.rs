@@ -1,4 +1,4 @@
-use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
+use super::nodes::{MASK, UNDECODED, doc_path, paints_nothing, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
     Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
@@ -437,7 +437,7 @@ impl Writer<'_> {
         self.shared_art(&id, true, |w| {
             let offsets = def.offsets_covering(Rect::new(0.0, 0.0, pw, ph));
             // Another object or copy in the tile can be below the art.
-            w.lowest = offsets.len() == 1 && def.art.iter().filter(|a| a.visible && !a.is_guide()).count() == 1;
+            w.lowest = offsets.len() == 1 && def.art.iter().filter(|a| !paints_nothing(a)).count() == 1;
             for o in offsets {
                 w.xf = def.instance_xf(o);
                 for a in &def.art {

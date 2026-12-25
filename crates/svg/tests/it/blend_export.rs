@@ -1370,7 +1370,7 @@ fn art_of_an_isolated_instance_reports_no_lost_blend_mode() {
     let r = Rect::new(0.0, 0.0, 20.0, 20.0);
     let art = |d: &mut Document, over_art: bool, stroke: Paint| {
         let (mut red, mut top) = (rect(d, r, [200, 0, 0]), rect(d, r, [0, 255, 255]));
-        red.appearance = Appearance::basic(Paint::solid(Color::rgb8(200, 0, 0)), stroke, 1.0);
+        red.appearance = Appearance::basic(Paint::solid(Color::rgb8(200, 0, 0)), stroke, 1.0).into();
         top.blend = BlendMode::Multiply;
         let mut group = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
         let white = rect(d, r, [255; 3]);
@@ -1457,6 +1457,84 @@ fn guides_report_no_lost_blend_modes() {
             }
         }
     }
+}
+
+/// What paints nothing doesn't blend, and doesn't keep the blend mode of the one member that a group
+/// with an opacity mask paints from the art below: a path or type with only a stroke of zero width, and
+/// a clipping path that is a guide. With a width, or with a clipping path that paints, a blend mode is
+/// lost.
+#[test]
+fn what_paints_nothing_reports_no_lost_blend_mode() {
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let multiply_stroke = |width: f64| {
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 200)), width);
+        stroke.blend = BlendMode::Multiply;
+        Appearance { items: vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)], ..Appearance::default() }
+    };
+    for case in ["type", "path above", "path below", "clipping path"] {
+        for paints in [false, true] {
+            let mut d = Document::new(20.0, 20.0);
+            let yellow = rect(&mut d, r, YELLOW);
+            add(&mut d, yellow);
+            let width = if paints { 2.0 } else { 0.0 };
+            let mut object = match case {
+                "type" => {
+                    let text = TextObject::point(Point::new(2.0, 15.0), "HH", CharStyle::default());
+                    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+                    n.appearance = multiply_stroke(width).into();
+                    n
+                }
+                "clipping path" => {
+                    let mut clip = rect(&mut d, r, [0, 255, 255]);
+                    clip.blend = BlendMode::Multiply;
+                    if let NodeKind::Path { guide, .. } = &mut clip.kind {
+                        *guide = !paints;
+                    }
+                    let (red, blue) = (rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 0, 200]));
+                    let mut group = Node::group(d.alloc_id(), vec![clip.into(), red.into(), blue.into()]);
+                    group.set_clips(true);
+                    group
+                }
+                _ => {
+                    let mut cyan = rect(&mut d, r, [0, 255, 255]);
+                    cyan.blend = BlendMode::Multiply;
+                    let other = Node::path(d.alloc_id(), shapes::rectangle(r), multiply_stroke(width));
+                    let mut members = vec![cyan.into(), other.into()];
+                    if case == "path below" {
+                        members.reverse();
+                    }
+                    Node::group(d.alloc_id(), members)
+                }
+            };
+            let art = rect(&mut d, r, [255; 3]);
+            object.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            add(&mut d, object);
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if paints { &[masked] } else { &[] };
+            assert_eq!(warnings, want, "{case}, paints {paints}: {svg}");
+            if case.starts_with("path") && !paints {
+                // Cyan multiplied by the yellow below the group.
+                let got = resvg_render(&svg, 20, 20).over_white(10, 10);
+                assert!(within(got, [0, 255, 0], 3), "{case}: {got:?}\n{svg}");
+            }
+        }
+    }
+    // The steps of a blend paint between a key with a stroke of zero width and one with a width.
+    let mut d = Document::new(20.0, 20.0);
+    let yellow = rect(&mut d, r, YELLOW);
+    add(&mut d, yellow);
+    let keys = [0.0, 10.0].map(|width| {
+        let mut key = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 200)), width));
+        key.blend = if width > 0.0 { BlendMode::Normal } else { BlendMode::Multiply };
+        std::sync::Arc::new(Node::group(d.alloc_id(), vec![key.into()]))
+    });
+    let mut object = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+    let art = rect(&mut d, r, [255; 3]);
+    object.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    add(&mut d, object);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, [masked], "{svg}");
 }
 
 fn drop_shadow() -> vectorcraft_doc::Effect {

@@ -613,6 +613,44 @@ fn a_masked_or_shadowed_knockout_group_keeps_its_isolation_setting() {
     }
 }
 
+/// A path that paints nothing keeps its blend mode in the file, where import looks for blend modes: a
+/// translucent or masked group with one comes back with its own setting to isolate blending, and a
+/// knockout group with one is isolated in the file only when it has that setting.
+#[test]
+fn a_group_with_an_unpainted_blending_path_keeps_its_isolation_setting() {
+    fn isolates(n: &Node) -> bool {
+        n.isolate || n.children().into_iter().flatten().any(|c| isolates(c))
+    }
+    for case in ["masked", "translucent", "knockout"] {
+        for isolate in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut unpainted = glass(&mut d, 20.0, [0; 3]);
+            (unpainted.opacity, unpainted.blend) = (1.0, BlendMode::Multiply);
+            // A stroke of zero width.
+            unpainted.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 0.0).into();
+            let (mut below, mut above) = (glass(&mut d, 0.0, [200, 0, 0]), glass(&mut d, 10.0, [0, 0, 200]));
+            (below.opacity, above.opacity) = (1.0, 1.0);
+            let mut group = Node::group(d.alloc_id(), vec![unpainted.into(), below.into(), above.into()]);
+            group.isolate = isolate;
+            match case {
+                "masked" => {
+                    let art = glass(&mut d, 5.0, [255, 255, 255]);
+                    group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                }
+                "translucent" => group.opacity = 0.5,
+                _ => group.knockout = Knockout::On,
+            }
+            let (svg, warnings) = export_with_report(&page(d, group), &ExportOptions::default());
+            assert!(svg.contains("mix-blend-mode:multiply"), "{case}, isolate {isolate}: {svg}");
+            assert_eq!(svg.contains("isolation:isolate"), isolate, "{case}, isolate {isolate}: {svg}");
+            assert!(!warnings.iter().any(|w| w.contains("do not blend")), "{case}, isolate {isolate}: {warnings:?}");
+            let (back, _) = import_with_report(&svg).unwrap();
+            let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+            assert_eq!(isolates(group), isolate, "{case}, isolate {isolate}: {svg}");
+        }
+    }
+}
+
 /// The same for a clip group whose clipping path has a stroke, which is written in two groups, and
 /// for the art of a symbol.
 #[test]

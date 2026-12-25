@@ -520,6 +520,9 @@ const MASK_BLENDS: &str = "blend modes inside some objects with an opacity mask 
 pub(super) struct BlendsInside {
     /// Whether there are any ([`Node::blends_through`]).
     any: bool,
+    /// Whether the file has any, those on paths that paint nothing too: import looks for blend modes
+    /// in the file, painted or not. `any` is never set without it.
+    written: bool,
     /// The one that all the paint in the object blends with: drawing the object with it, and
     /// without it inside, looks the same.
     sole: Option<BlendMode>,
@@ -536,6 +539,9 @@ struct Lifted {
     blend: BlendMode,
     /// Whether a blend mode left inside `node` reaches the art below it on the canvas.
     lost: bool,
+    /// Whether the group gets the [`MIXES`] attribute: the file has a blend mode inside `node`, and
+    /// `node` isn't set to isolate it.
+    mixes: bool,
 }
 
 /// Whether `n` is written as a knockout group, inside a knockout group when `enclosing`: it is one,
@@ -550,6 +556,21 @@ fn svg_isolates(n: &Node) -> bool {
     clips || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects)
 }
 
+/// Whether `n` paints nothing in the file whatever is around it: it is hidden, a guide or a template
+/// layer, or a path or compound path without a visible effect whose fills and strokes paint nothing,
+/// such as a stroke of zero width.
+pub(super) fn paints_nothing(n: &Node) -> bool {
+    !n.visible
+        || n.is_guide()
+        || match n.kind {
+            NodeKind::Layer { template, .. } => template,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                !n.appearance.items.iter().any(item_paints) && !n.appearance.effects.iter().any(|e| e.visible)
+            }
+            _ => false,
+        }
+}
+
 /// The one member that group or layer `n` paints, when it paints nothing else.
 fn sole_member(n: &Node) -> Option<usize> {
     let (children, clip) = match &n.kind {
@@ -559,7 +580,7 @@ fn sole_member(n: &Node) -> Option<usize> {
     if n.appearance.items.iter().any(item_paints) || n.appearance.effects.iter().any(|e| e.visible) {
         return None;
     }
-    let mut shown = children.iter().enumerate().skip(usize::from(clip)).filter(|(_, c)| c.visible && !c.is_guide());
+    let mut shown = children.iter().enumerate().skip(usize::from(clip)).filter(|(_, c)| !paints_nothing(c));
     let (sole, _) = shown.next()?;
     if shown.next().is_some() {
         return None;
@@ -1174,7 +1195,7 @@ impl Writer<'_> {
         }
         // A `<g mask>` isolates what is in it from the art below: the blend mode of the object, or the
         // one that all its paint has, goes on it.
-        let Lifted { node: mut bare, blend, lost } = self.lifted(n);
+        let Lifted { node: mut bare, blend, lost, mixes } = self.lifted(n);
         if lost && !isolated && !self.over_nothing() {
             self.warn_blends(MASK_BLENDS);
         }
@@ -1187,7 +1208,7 @@ impl Writer<'_> {
         let of = Masked::Opacity { art: m.art.id, clip: m.clip, invert: m.invert, region: region.clone() };
         let masks = MaskLog::masks(self, of, |w| vec![Some(if is_shared { w.shared_mask_def(m, &region) } else { w.mask_def(m, &region) })]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
-        let blend = self.lifted_attrs(blend, lost);
+        let blend = self.lifted_attrs(blend, mixes);
         self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
@@ -1211,14 +1232,15 @@ impl Writer<'_> {
             take_sole_blend(&mut node);
             blend = sole;
         }
-        let lost = !n.isolate && self.blends_in(&node).any;
-        Lifted { node, blend, lost }
+        let inside = self.blends_in(&node);
+        let (lost, mixes) = (!n.isolate && inside.any, !n.isolate && inside.written);
+        Lifted { node, blend, lost, mixes }
     }
 
     /// The [`MIXES`] attribute and the blend mode of the group that isolates an object, with the
-    /// `blend` and `lost` of its [`Lifted`].
-    fn lifted_attrs(&mut self, blend: BlendMode, lost: bool) -> String {
-        let mixes = if lost { MIXES_ATTR } else { "" };
+    /// `blend` and `mixes` of its [`Lifted`].
+    fn lifted_attrs(&mut self, blend: BlendMode, mixes: bool) -> String {
+        let mixes = if mixes { MIXES_ATTR } else { "" };
         let blend = (blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(blend).to_string()));
         format!("{mixes}{}", self.attrs(&blend.into_iter().collect::<Props>()))
     }
@@ -1228,27 +1250,47 @@ impl Writer<'_> {
     fn blends_in(&self, n: &Node) -> BlendsInside {
         #[cfg(test)]
         BLEND_VISITS.with(|count| count.set(count.get() + 1));
-        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-            let any = n.appearance.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal);
-            return BlendsInside { any, sole: if any { self.sole_blend(n) } else { None }, knockout: false, masked: false };
+        let children = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. }));
+        let Some(children) = children else {
+            // Its own paint and that of a type path.
+            let any = node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal));
+            return BlendsInside { any, written: any, sole: if any { self.sole_blend(n) } else { None }, knockout: false, masked: false };
+        };
+        let (clips, live) = (n.clips(), !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
+        // The guides in it are not written. A clipping path can be one, and stays the first member.
+        let in_file: Vec<Arc<Node>> =
+            children.iter().enumerate().filter(|(i, c)| !c.is_guide() || (clips && *i == 0)).map(|(_, c)| c.clone()).collect();
+        let written = Node::children_blend(&in_file, &mut |c| self.blends_of(c).written);
+        let mut found = BlendsInside { any: false, written, sole: None, knockout: false, masked: false };
+        if !written {
+            return found;
         }
-        // The guides in it are not written. A clipping path can be one, and can paint.
-        let clips = n.clips();
-        let written = |(i, c): &(usize, &Arc<Node>)| !c.is_guide() || (clips && *i == 0);
-        let members: Vec<Arc<Node>> = n.children().into_iter().flatten().enumerate().filter(written).map(|(_, c)| c.clone()).collect();
-        let mut inside = |c: &Arc<Node>| self.blends_of(c).any;
-        let any = if n.children().is_some() { Node::children_blend(&members, &mut inside) } else { n.blends_through_with(&mut inside) };
-        let mut found = BlendsInside { any, sole: None, knockout: false, masked: false };
-        if !any {
+        // Those that paint in the file, as the clipping path does with what it paints of its own
+        // ([`Node::clip_paint`]). What is in a live object counts for the art made of it: a step of a
+        // blend can paint where its keys don't.
+        let mut blends = |c: &Arc<Node>| {
+            let inner = self.blends_of(c);
+            if live { inner.written } else { inner.any }
+        };
+        let paints = |(i, c): &(usize, &Arc<Node>)| {
+            if clips && *i == 0 {
+                let paint = c.clip_paint();
+                return paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
+            }
+            live || !paints_nothing(c)
+        };
+        let members: Vec<Arc<Node>> = in_file.iter().enumerate().filter(paints).map(|(_, c)| c.clone()).collect();
+        found.any = Node::children_blend(&members, &mut blends);
+        if !found.any {
             return found;
         }
         found.sole = self.sole_blend(n);
         for c in members.iter().filter(|c| c.visible && !c.isolate) {
             let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
             if masked || c.is_container() {
-                let inner = self.blends_of(c);
-                found.knockout |= inner.knockout || (inner.any && written_as_knockout(c, false));
-                found.masked |= inner.masked || (inner.any && masked);
+                let (inner, blends) = (self.blends_of(c), blends(c));
+                found.knockout |= inner.knockout || (blends && written_as_knockout(c, false));
+                found.masked |= inner.masked || (blends && masked);
             }
         }
         found
@@ -1739,7 +1781,7 @@ impl Writer<'_> {
         let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
         let is_isolated = masked || svg_isolates(n);
         // SVG Tiny has no blend modes.
-        if is_isolated && !n.isolate && !self.tiny() && self.blends_in(n).any { MIXES_ATTR } else { "" }
+        if is_isolated && !n.isolate && !self.tiny() && self.blends_in(n).written { MIXES_ATTR } else { "" }
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
@@ -1781,7 +1823,7 @@ impl Writer<'_> {
     /// shares a mask with others.
     fn blending_knockout(&mut self, n: &Node, children: &[Arc<Node>], wrapped: bool) -> Option<BlendingKnockout> {
         let isolated = wrapped || n.isolate || n.opacity < 1.0 || n.blend != BlendMode::Normal || self.over_nothing();
-        if isolated || !n.knocks_out(self.knockout) || self.tiny() || !self.blends_in(n).any {
+        if isolated || !n.knocks_out(self.knockout) || self.tiny() || !self.blends_in(n).written {
             return None;
         }
         let elements = Node::knockout_elements(children);
@@ -1790,7 +1832,9 @@ impl Writer<'_> {
         }
         // What `blends_of` finds needs no other search, and an element without any holds no other
         // group that blends: the art of each is searched for symbols, brushes and inline art once.
-        let inside = |c: &Arc<Node>| !c.isolate && (self.blends_of(c).any || self.holds_blend(&[c]));
+        // Blend modes on art that paints nothing count: import would find them in a mask's group
+        // around several elements, which has no mark.
+        let inside = |c: &Arc<Node>| !c.isolate && (self.blends_of(c).written || self.holds_blend(&[c]));
         let blends: Vec<bool> = elements.iter().map(|c| !c.is_guide() && (c.blend != BlendMode::Normal || inside(c))).collect();
         let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let plan = self.knockout_plan(&all, &blends)?;
@@ -1959,7 +2003,7 @@ impl Writer<'_> {
                 self.body.push_str(&body);
                 continue;
             };
-            let blend = lifted(i).map(|l| self.lifted_attrs(l.blend, l.lost)).unwrap_or_default();
+            let blend = lifted(i).map(|l| self.lifted_attrs(l.blend, l.mixes)).unwrap_or_default();
             self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
             // An element that paints past its shapes starts its mask group with a spanning
             // rectangle (`Self::spanning_rect`).
@@ -2344,9 +2388,9 @@ impl Writer<'_> {
         if n.is_ruler_guide() {
             return;
         }
-        // Hidden art and guides beside the one member a group paints leave `wrapped` to that one
+        // What paints nothing beside the one member a group paints leaves `wrapped` to that one
         // ([`sole_member`]).
-        let kept = (!n.visible || n.is_guide()).then_some(self.wrapped);
+        let kept = paints_nothing(n).then_some(self.wrapped);
         let (hidden, lowest) = (self.hidden, self.lowest);
         self.hidden |= !n.visible || n.is_guide();
         let layer = usize::from(n.is_layer());
@@ -2462,7 +2506,7 @@ impl Writer<'_> {
                         }
                     }
                     // The group around it is what isolates: the art still blends with the paint in there.
-                    let mixes = if self.blends_in(n).any && !self.tiny() { MIXES_ATTR } else { "" };
+                    let mixes = if self.blends_in(n).written && !self.tiny() { MIXES_ATTR } else { "" };
                     self.line(&format!("<g clip-path=\"url(#{cid})\"{mixes}>"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
