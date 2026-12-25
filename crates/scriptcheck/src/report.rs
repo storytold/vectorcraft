@@ -54,7 +54,8 @@ macro_rules! outside {
 
         /// Every id in [`Report::outside`], in the order the report lists them: files written, moved or
         /// deleted; files opened in other apps; network connections; native code; messages to other apps;
-        /// environment variables; code the checker can't read; the reference app's preferences changed.
+        /// environment variables; code the checker can't read; the reference app's preferences changed, which
+        /// hold its saved perspective grid presets.
         pub const OUTSIDE: &[&str] = &[$($id),*];
     };
 }

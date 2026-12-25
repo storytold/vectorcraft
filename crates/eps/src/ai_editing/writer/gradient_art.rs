@@ -17,6 +17,7 @@ use vectorcraft_doc::stroke_geometry::{Slice, gradient_slices};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
 
 use super::copies::anchor_count;
+use super::meshes::patch_objects;
 use super::paints::{SPREAD, curve_as_stops, writable_gradient};
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
@@ -69,10 +70,10 @@ impl Writer<'_> {
     /// gradient mesh, of transparency `xy`. False, writing nothing, when the mesh would not read
     /// back as it is or there is no room for it ([`Self::fitted_art`]).
     pub(super) fn freeform_art(&mut self, path: &PathData, rule: FillRule, g: &GradientPaint, xy: Xy) -> bool {
-        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_fits(m)) else {
+        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_writable(m)) else {
             return false;
         };
-        let Some(left) = self.freeform_patches.checked_sub(mesh.rows as usize * mesh.cols as usize) else { return false };
+        let Some(left) = self.freeform_patches.checked_sub(patch_objects(&mesh)) else { return false };
         let Some(art) = self.fitted_art(path, rule, vec![Node::new(NodeId(0), NodeKind::Mesh(mesh))]) else { return false };
         self.freeform_patches = left;
         (self.wrote_gradient_art, self.wrote_freeform) = (true, true);
@@ -180,9 +181,12 @@ impl Writer<'_> {
             }
             std::iter::once(clip).chain(art).map(Arc::new).collect()
         };
-        // The group is an object too.
+        // The group is an object too, and a mesh counts as its patches.
         let count = members.iter().fold(1_usize, |n, m| {
-            n.saturating_add(m.path_data().map_or(1, |p| super::object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())))
+            n.saturating_add(match &m.kind {
+                NodeKind::Mesh(mesh) => patch_objects(mesh),
+                _ => m.path_data().map_or(1, |p| super::object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())),
+            })
         });
         let anchors = members.iter().filter_map(|m| m.path_data()).fold(0_usize, |n, p| n.saturating_add(anchor_count(&p.subpaths)));
         if !self.has_art_room(count, anchors) {

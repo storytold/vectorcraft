@@ -105,12 +105,12 @@ mod tests {
         panel.app().dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().unwrap().fields().clone())
     }
 
-    /// The Eraser's first shared row is Angle; the Blob Brush has only the shared Size row.
-    /// Both offered mode lists and both numbers take real keyboard input through their tool dialog.
+    /// Angle is the first of the Eraser's and the Blob Brush's three shared rows. Its mode list and both
+    /// of its numbers take real keyboard input through each tool's dialog.
     #[test]
     fn cancelled_variation_controls_do_not_reach_the_eraser_or_blob_brush_options() {
         for (tool, key, initial, spread, typed, variation, accepted_mode) in
-            [("eraser", "angle", 17.0, 9.0, "37", "15", "random"), ("blobBrush", "size", 10.5, 2.5, "20.5", "4.5", "fixed")]
+            [("eraser", "angle", 17.0, 9.0, "37", "15", "random"), ("blobBrush", "angle", 25.0, 12.0, "-40", "30", "random")]
         {
             for (commit, save) in [(false, true), (true, true), (true, false)] {
                 let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));

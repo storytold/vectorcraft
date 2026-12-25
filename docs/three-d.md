@@ -223,7 +223,8 @@ glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with ma
 of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
 point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
-that shows graphics has one color under them instead of the gradient or pattern. On the canvas, a gradient that was not placed
+that shows graphics has one color under them instead of the gradient or pattern. Some paints are exported in one color
+wherever they lie, such as a contour gradient or a gradient along or across a stroke; mcp.md lists them all. On the canvas, a gradient that was not placed
 by hand is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
@@ -943,15 +944,19 @@ is VectorCraft's own.
 - Export 3D Object writes each mapped surface as a mesh (in glTF, a primitive of the object's one mesh) with a texture of
   the surface laid out flat, without lighting, so Shade Artwork does not change the file.
   With Invisible Geometry it writes the mapped surfaces alone, clear around the
-  art ([3D assets in mcp.md](mcp.md#3d-assets)).
-- The canvas, exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
+  art ([3D assets in mcp.md](mcp.md#3d-assets)). The file holds every surface, so the art on surfaces that the view hides
+  counts toward the export's limits below too. The file can then leave out art that the canvas draws, with a warning. With Invisible
+  Geometry it does not write the faces in place of that art, and an object with nothing left to write is refused.
+- The canvas, picture and page exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
   renames it in the maps, copying the object to another document brings the symbols its maps use, and Select All
   Unused counts a symbol a map uses as used.
 - A map's art follows the rules and limits of a graphic's art ([Graphics](#graphics)). An object takes up to 64 maps,
   and its maps share the 400,000 path elements of one 3D effect's graphics; past that limit the object draws without
   its mapped art. The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
-  into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. The limits and the shading of the mapped art are
-  VectorCraft's own.
+  into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. Export 3D Object
+  counts them apart: 400,000 path elements for the maps on the caps together, 400,000 points for the maps on walls,
+  bevels and Revolve's side together, and 400,000 path elements for each map there. The limits and the shading of the
+  mapped art are VectorCraft's own.
 
 ## Parameters (`effect.apply`, `effect.setParams`)
 

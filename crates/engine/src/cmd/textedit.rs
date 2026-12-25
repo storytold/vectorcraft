@@ -5,6 +5,7 @@ use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, FontFace, edit};
 
@@ -327,20 +328,9 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
             t.ruby_after_replace(0, len, 0);
             refresh_bounds(t);
         }
+        let type_styles = TypeStyles::of(d);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
-        // Paragraph styles follow the edit: a split paragraph's new one continues its style, a
-        // merge keeps the first paragraph's. Ruby over the edited text moves with it (its ranges
-        // are plain-text bytes).
-        let caret = edit::replace_text(t, a, b, &insert, styled.as_deref());
-        if let Some(paras) = paras {
-            let first = t.paragraphs_in(a, a).start;
-            let mut styles = t.paragraph_styles();
-            for (own, mut given) in styles.iter_mut().skip(first).zip(paras) {
-                given.keep_spacing_in_range();
-                *own = given;
-            }
-            t.set_paragraph_styles(styles);
-        }
+        let caret = edit::replace_runs(t, a, b, &insert, styled.as_deref(), paras, &type_styles);
         if let Some(ruby) = ruby {
             t.ruby = ruby;
             t.normalize_ruby();
