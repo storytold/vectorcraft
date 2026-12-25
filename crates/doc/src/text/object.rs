@@ -156,8 +156,8 @@ impl TextObject {
         }
         let across = scale.points * scale.horizontal;
         let (along, between) = if self.vertical { (scale.points, across) } else { (across, scale.points) };
-        if let Some(width) = self.whole_widths().map(|unit| unit * along).filter(|w| w.is_finite() && *w > 0.0) {
-            self.whole_width = width;
+        if let Some(width) = self.whole_widths().map(|unit| unit * along).filter(|w| *w > 0.0) {
+            self.whole_width = width.min(crate::MAX_COORD);
         }
         // A paragraph that only implicit tab stops would change keeps the standard grid when no tab
         // goes to one, as new type of its size has it.
@@ -856,7 +856,8 @@ impl TextObject {
     }
     /// Keeps every run's size, leading, baseline shift and scales in range
     /// ([`CharStyle::keep_dimensions_in_range`]) and every paragraph's indents, spacing and tab
-    /// stops ([`ParaStyle::keep_spacing_in_range`]).
+    /// stops ([`ParaStyle::keep_spacing_in_range`]). The width of whole-point advances
+    /// ([`Self::whole_width`]) is kept to [`crate::MAX_COORD`], and one that isn't positive becomes 1.
     pub fn keep_type_values_in_range(&mut self) {
         for r in &mut self.runs {
             r.style.keep_dimensions_in_range();
@@ -864,6 +865,7 @@ impl TextObject {
         for p in self.para_styles_mut() {
             p.keep_spacing_in_range();
         }
+        self.whole_width = if self.whole_width > 0.0 { self.whole_width.min(crate::MAX_COORD) } else { 1.0 };
     }
 }
 
