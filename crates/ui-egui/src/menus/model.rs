@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::keymap::{Binding, CommandDef, CommandRef, Keymap, ModalRule, Mods, Scope, TypingRule};
+use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Keymap, ModalRule, Mods, Scope, TypingRule};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -944,6 +944,13 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
             }
         }))
         .collect();
+    // A menu item with a row of its own in Keyboard Shortcuts is a toggle when the menu shows a check mark for it.
+    let checked: HashSet<String> = inputs.refs.iter().filter(|(c, _, on)| *on && c.key_text() != c.id.as_str()).map(|(c, ..)| c.key()).collect();
+    for def in &mut defs {
+        if checked.contains(def.command.key_text().as_ref()) {
+            def.kind = CommandKind::Toggle;
+        }
+    }
     let mut known: HashSet<String> = defs.iter().map(|d| d.command.key()).collect();
     for (command, label, checkable) in inputs.refs.iter() {
         if known.contains(&command.key()) || known.contains(&command.id) {

@@ -141,6 +141,88 @@ pub(crate) enum TypeEditorCommand {
     TitleCase,
     #[command(label = "Sentence case")]
     SentenceCase,
+    #[command(label = "6 pt")]
+    Size6,
+    #[command(label = "8 pt")]
+    Size8,
+    #[command(label = "9 pt")]
+    Size9,
+    #[command(label = "10 pt")]
+    Size10,
+    #[command(label = "11 pt")]
+    Size11,
+    #[command(label = "12 pt")]
+    Size12,
+    #[command(label = "14 pt")]
+    Size14,
+    #[command(label = "18 pt")]
+    Size18,
+    #[command(label = "24 pt")]
+    Size24,
+    #[command(label = "30 pt")]
+    Size30,
+    #[command(label = "36 pt")]
+    Size36,
+    #[command(label = "48 pt")]
+    Size48,
+    #[command(label = "60 pt")]
+    Size60,
+    #[command(label = "72 pt")]
+    Size72,
+    #[command(label = "Bullet")]
+    InsertBullet,
+    #[command(label = "Copyright Symbol")]
+    InsertCopyright,
+    #[command(label = "Ellipsis")]
+    InsertEllipsis,
+    #[command(label = "Paragraph Symbol")]
+    InsertParagraph,
+    #[command(label = "Registered Trademark Symbol")]
+    InsertRegistered,
+    #[command(label = "Section Symbol")]
+    InsertSection,
+    #[command(label = "Trademark Symbol")]
+    InsertTrademark,
+    #[command(label = "Em Dash")]
+    InsertEmDash,
+    #[command(label = "En Dash")]
+    InsertEnDash,
+    #[command(label = "Discretionary Hyphen")]
+    InsertDiscretionaryHyphen,
+    #[command(label = "Nonbreaking Hyphen")]
+    InsertNonBreakingHyphen,
+    #[command(label = "Double Left Quotation Marks")]
+    InsertDoubleLeftQuote,
+    #[command(label = "Double Right Quotation Marks")]
+    InsertDoubleRightQuote,
+    #[command(label = "Single Left Quotation Mark")]
+    InsertSingleLeftQuote,
+    #[command(label = "Single Right Quotation Mark")]
+    InsertSingleRightQuote,
+    #[command(label = "Em Space")]
+    InsertEmSpace,
+    #[command(label = "En Space")]
+    InsertEnSpace,
+    #[command(label = "Hair Space")]
+    InsertHairSpace,
+    #[command(label = "Sixth Space")]
+    InsertSixthSpace,
+    #[command(label = "Thin Space")]
+    InsertThinSpace,
+    #[command(label = "Nonbreaking Space")]
+    InsertNonBreakingSpace,
+    #[command(label = "Figure Space")]
+    InsertFigureSpace,
+    #[command(label = "Punctuation Space")]
+    InsertPunctuationSpace,
+    #[command(label = "Third Space")]
+    InsertThirdSpace,
+    #[command(label = "Quarter Space")]
+    InsertQuarterSpace,
+    #[command(label = "Forced Line Break")]
+    InsertForcedLineBreak,
+    #[command(label = "Tab")]
+    InsertTab,
     /// Step the type with the Left arrow: the editor's key table reads Option+Left and Option+Right as word moves on
     /// macOS and gives Alt+Up and Alt+Down no move, so the Alt+arrow chords are commands and reach the tool with Alt.
     #[command(
@@ -174,10 +256,10 @@ pub(crate) enum TypeEditorCommand {
 /// The entry key (`crate::keymap::command_of`) of the app command each of the Type tool's commands in
 /// [`TypeEditorCommand`] runs: production ran their chords while the tool typed, where a text field runs no shortcut
 /// (`TypingRule::AllWait`).
-// shortcut: only the Type tool's commands with a default chord and Type › Change Case's items, which change the selected
-// characters, are here; a chord the user gives another type command runs only outside typing, add it here if that is
-// asked for.
-const APP_COMMANDS: [(TypeEditorCommand, &str); 24] = [
+// shortcut: only the Type tool's commands with a default chord and the items of Type › Change Case, Size and the Insert
+// submenus, which act on the selected characters or at the caret, are here; a chord the user gives another type command
+// runs only outside typing, add it here if that is asked for.
+const APP_COMMANDS: [(TypeEditorCommand, &str); 65] = [
     (TypeEditorCommand::HiddenCharacters, "type.hiddenCharacters"),
     (TypeEditorCommand::AlignLeft, "type.alignLeft"),
     (TypeEditorCommand::AlignCenter, "type.alignCenter"),
@@ -202,6 +284,47 @@ const APP_COMMANDS: [(TypeEditorCommand, &str); 24] = [
     (TypeEditorCommand::LowerCase, r#"type.changeCase {"case":"lower"}"#),
     (TypeEditorCommand::TitleCase, r#"type.changeCase {"case":"title"}"#),
     (TypeEditorCommand::SentenceCase, r#"type.changeCase {"case":"sentence"}"#),
+    (TypeEditorCommand::Size6, r#"text.setStyle {"size":6}"#),
+    (TypeEditorCommand::Size8, r#"text.setStyle {"size":8}"#),
+    (TypeEditorCommand::Size9, r#"text.setStyle {"size":9}"#),
+    (TypeEditorCommand::Size10, r#"text.setStyle {"size":10}"#),
+    (TypeEditorCommand::Size11, r#"text.setStyle {"size":11}"#),
+    (TypeEditorCommand::Size12, r#"text.setStyle {"size":12}"#),
+    (TypeEditorCommand::Size14, r#"text.setStyle {"size":14}"#),
+    (TypeEditorCommand::Size18, r#"text.setStyle {"size":18}"#),
+    (TypeEditorCommand::Size24, r#"text.setStyle {"size":24}"#),
+    (TypeEditorCommand::Size30, r#"text.setStyle {"size":30}"#),
+    (TypeEditorCommand::Size36, r#"text.setStyle {"size":36}"#),
+    (TypeEditorCommand::Size48, r#"text.setStyle {"size":48}"#),
+    (TypeEditorCommand::Size60, r#"text.setStyle {"size":60}"#),
+    (TypeEditorCommand::Size72, r#"text.setStyle {"size":72}"#),
+    (TypeEditorCommand::InsertBullet, r#"type.insert {"char":"bullet"}"#),
+    (TypeEditorCommand::InsertCopyright, r#"type.insert {"char":"copyright"}"#),
+    (TypeEditorCommand::InsertEllipsis, r#"type.insert {"char":"ellipsis"}"#),
+    (TypeEditorCommand::InsertParagraph, r#"type.insert {"char":"paragraph"}"#),
+    (TypeEditorCommand::InsertRegistered, r#"type.insert {"char":"registered"}"#),
+    (TypeEditorCommand::InsertSection, r#"type.insert {"char":"section"}"#),
+    (TypeEditorCommand::InsertTrademark, r#"type.insert {"char":"trademark"}"#),
+    (TypeEditorCommand::InsertEmDash, r#"type.insert {"char":"emDash"}"#),
+    (TypeEditorCommand::InsertEnDash, r#"type.insert {"char":"enDash"}"#),
+    (TypeEditorCommand::InsertDiscretionaryHyphen, r#"type.insert {"char":"discretionaryHyphen"}"#),
+    (TypeEditorCommand::InsertNonBreakingHyphen, r#"type.insert {"char":"nonBreakingHyphen"}"#),
+    (TypeEditorCommand::InsertDoubleLeftQuote, r#"type.insert {"char":"doubleLeftQuote"}"#),
+    (TypeEditorCommand::InsertDoubleRightQuote, r#"type.insert {"char":"doubleRightQuote"}"#),
+    (TypeEditorCommand::InsertSingleLeftQuote, r#"type.insert {"char":"singleLeftQuote"}"#),
+    (TypeEditorCommand::InsertSingleRightQuote, r#"type.insert {"char":"singleRightQuote"}"#),
+    (TypeEditorCommand::InsertEmSpace, r#"type.insert {"char":"emSpace"}"#),
+    (TypeEditorCommand::InsertEnSpace, r#"type.insert {"char":"enSpace"}"#),
+    (TypeEditorCommand::InsertHairSpace, r#"type.insert {"char":"hairSpace"}"#),
+    (TypeEditorCommand::InsertSixthSpace, r#"type.insert {"char":"sixthSpace"}"#),
+    (TypeEditorCommand::InsertThinSpace, r#"type.insert {"char":"thinSpace"}"#),
+    (TypeEditorCommand::InsertNonBreakingSpace, r#"type.insert {"char":"nonBreakingSpace"}"#),
+    (TypeEditorCommand::InsertFigureSpace, r#"type.insert {"char":"figureSpace"}"#),
+    (TypeEditorCommand::InsertPunctuationSpace, r#"type.insert {"char":"punctuationSpace"}"#),
+    (TypeEditorCommand::InsertThirdSpace, r#"type.insert {"char":"thirdSpace"}"#),
+    (TypeEditorCommand::InsertQuarterSpace, r#"type.insert {"char":"quarterSpace"}"#),
+    (TypeEditorCommand::InsertForcedLineBreak, r#"type.insert {"char":"forcedLineBreak"}"#),
+    (TypeEditorCommand::InsertTab, r#"type.insert {"char":"tab"}"#),
 ];
 
 /// Each of the Type tool's commands with the chords of its app command among `defs`, the user's own (`overrides`)

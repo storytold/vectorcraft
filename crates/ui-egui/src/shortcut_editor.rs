@@ -15,6 +15,7 @@ use craft::keymap::{
     AssignError, Binding, CommandDef, CommandKind, CommandRef, ConflictKind, ForeignSet, ImportOptions, Keymap, Overrides, Policy, Profiles, Trigger,
 };
 use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutWords, ShortcutsDialog, summary};
+use craft::menu::{Item, Platforms, Target};
 use craft::ui::contract::CommandSet as _;
 use craft::ui::runtime::commands;
 use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
@@ -300,11 +301,12 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
             shows_key: false,
             english: None,
         }));
-        // Each item of Type › Change Case is an entry: they differ only in the `case` they give (#14628).
-        v.extend(crate::keymap::CHANGE_CASES.iter().map(|(label, case)| Entry {
-            key: crate::keymap::change_case(case).key(),
-            label: label.to_string(),
-            group: "Type › Change Case".into(),
+        // Each item of a menu that runs a command with params of its own is an entry, as the items of Type › Change
+        // Case are (#14628).
+        v.extend(item_rows().rows.iter().map(|row| Entry {
+            key: row.command.key(),
+            label: row.label.clone(),
+            group: row.group.clone(),
             is_tool: false,
             shows_key: false,
             english: None,
@@ -355,6 +357,106 @@ fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
         tail.retain(keep);
         (v, tail)
     })
+}
+
+/// A menu item that runs a command with params of its own (View › Rotate View › 15°) and has a row in Keyboard
+/// Shortcuts: what it runs, its label and its menu path.
+struct ItemRow {
+    command: craft::keymap::CommandRef,
+    label: String,
+    group: String,
+}
+
+/// The [`ItemRow`]s in menu order, each command once, and the params of each by command id.
+#[derive(Default)]
+struct ItemRows {
+    rows: Vec<ItemRow>,
+    params: HashMap<String, Vec<Value>>,
+}
+
+impl ItemRows {
+    /// Adds the items of `nodes`, which are at the menu path `path`, that the menus of the platform `on` show.
+    fn add(&mut self, nodes: &[Node], path: &mut Vec<String>, on: Platforms) {
+        for node in nodes {
+            match node {
+                Node::Item(Item { platforms, .. }) | Node::Submenu { platforms, .. } if !platforms.contains(on) => {}
+                Node::Item(it) if has_params_of_its_own(it) && !self.has(&it.command.id, &it.command.params) => {
+                    self.params.entry(it.command.id.clone()).or_default().push(it.command.params.clone());
+                    self.rows.push(ItemRow { command: it.command.clone(), label: it.label.clone(), group: path.join(" › ") });
+                }
+                Node::Submenu { label, children, .. } => {
+                    path.push(label.clone());
+                    self.add(children, path, on);
+                    path.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn has(&self, id: &str, params: &Value) -> bool {
+        self.params.get(id).is_some_and(|list| list.contains(params))
+    }
+}
+
+/// The rows of the menus' items with params of their own.
+fn item_rows() -> &'static ItemRows {
+    static ROWS: OnceLock<ItemRows> = OnceLock::new();
+    ROWS.get_or_init(|| item_rows_on(Target::current()))
+}
+
+/// [`item_rows`] with the menus of the platform `target`: the application menu, with the Settings pages, Language and
+/// Appearance, is on macOS alone.
+fn item_rows_on(target: Target) -> ItemRows {
+    let mut rows = ItemRows::default();
+    for (name, items) in menus::menu_tree() {
+        rows.add(&items, &mut vec![name.to_string()], target.platforms());
+    }
+    rows
+}
+
+/// Has the menu item that runs command `id` with `params` a row of its own ([`item_rows`])?
+pub(crate) fn has_item_row(id: &str, params: &Value) -> bool {
+    !is_bare(params) && item_rows().has(id, params)
+}
+
+/// What a key given to the row of the menu item that runs `id` with `params` runs: what a click on that item runs
+/// ([`menus::click_target`]). `None` for a command without such a row.
+pub(crate) fn item_row_target(id: &str, params: &Value) -> Option<(String, Value)> {
+    if !has_item_row(id, params) {
+        return None;
+    }
+    let row = item_rows().rows.iter().find(|row| row.command.id == id && row.command.params == *params)?;
+    Some(menus::click_target(&row.label, id, params))
+}
+
+/// Does the menu item `it` need a row for its params? It does unless it lists user data or a plug-in ([`on_the_bar`]),
+/// runs nothing, has an entry of its own already (a panel, an effect, a tool, an Object › Align item, the first
+/// Settings page), or gives the one set of params its command's plain row runs with ([`menu_target`]).
+fn has_params_of_its_own(it: &Item) -> bool {
+    let (id, params) = (it.command.id.as_str(), &it.command.params);
+    if is_bare(params) || menus::unbound(id) || menus::snapping_presets::is_status(id, params) {
+        return false;
+    }
+    // Type › Size, and not Type › Font.
+    if !on_the_bar(id, &it.label, params) && !(id == "text.setStyle" && params.get("size").is_some()) {
+        return false;
+    }
+    let has_an_entry = match id {
+        "object.align" | "tool.select" => true,
+        "edit.preferences" => params.get("category").and_then(Value::as_str) == vectorcraft_engine::cmd::prefscmds::PREF_CATEGORIES.first().copied(),
+        _ => false,
+    };
+    let plain_row_runs_it = || {
+        menu_target(id).is_some()
+            && (command_doc(id).is_some_and(|(_, doc)| a_menu_bar_item_runs(id, doc)) || crate::palette::PICK_RUNS.contains(&id))
+    };
+    let key = it.command.key();
+    !has_an_entry
+        && !plain_row_runs_it()
+        && entry_key(&it.command) == key
+        // A key too long for a saved set could not be read back.
+        && craft::keymap::CommandRef::parse_key(&key).is_some_and(|command| command == it.command)
 }
 
 /// One Effect menu item a shortcut can be given (#3296): the effect's id, the command its item runs
@@ -456,8 +558,18 @@ fn build_filter_items() -> Vec<FilterItem> {
     out
 }
 
+/// The label in the UI language of entry `key` when it is put together from translated parts: an opacity preset
+/// ([`opacity_preset_label`]) or a Settings page, whose menu item reads `Page…`.
+pub(crate) fn composed_label(key: &str) -> Option<String> {
+    if key.starts_with("edit.preferences ") {
+        let command = craft::keymap::CommandRef::parse_key(key)?;
+        return Some(format!("{}…", crate::i18n::t(command.params.get("category")?.as_str()?)));
+    }
+    opacity_preset_label(key)
+}
+
 /// Display a fixed opacity preset using one translatable pattern for all percentages.
-pub(crate) fn opacity_preset_label(key: &str) -> Option<String> {
+fn opacity_preset_label(key: &str) -> Option<String> {
     key.strip_prefix("transparency.set ")?;
     let command = craft::keymap::CommandRef::parse_key(key)?;
     let percent = command.params.get("opacity")?.as_u64()?;
@@ -478,7 +590,7 @@ fn opacity_preset_pattern() -> &'static str {
 /// plug-in's own name and its commands' labels, already in the UI language from the plug-in's
 /// translations, are not translated again.
 fn shown_label(e: &Entry) -> Cow<'_, str> {
-    if let Some(label) = opacity_preset_label(&e.key) {
+    if let Some(label) = composed_label(&e.key) {
         return Cow::Owned(label);
     }
     let plugin = e.key.starts_with("plugin:")
@@ -752,9 +864,49 @@ fn runs_without_params(params: &str) -> bool {
 
 /// Do `shortcuts.list` and [`export_sections`] list `e` under `keymap`? An entry that
 /// [`needs_a_value`] is listed only while the user has given it a shortcut that the keymap uses, in
-/// any context (a hold alone is none). The dialog's table lists it without one too.
+/// any context (a hold alone is none). The dialog's table lists more of them ([`in_table`]).
 fn listed(keymap: &Keymap, e: &Entry) -> bool {
     !needs_a_value(&e.key) || keymap.bindings(&command_of(&e.key)).iter().any(|b| !b.trigger.is_hold())
+}
+
+/// Does a shortcut for the entry `key` run nothing useful: the command [`needs_a_value`], no other command asks for it
+/// ([`stand_in`]), and it does not run without one ([`crate::palette::PICK_RUNS`])?
+fn runs_nothing(key: &str) -> bool {
+    needs_a_value(key) && stand_in(key).is_none() && !crate::palette::PICK_RUNS.contains(&key)
+}
+
+thread_local! {
+    /// The commands that [`runs_nothing`] marks and that have a shortcut or a hold in the keymap of the dialog [`show`]
+    /// draws, for [`in_table`], which the dialog takes as a plain function.
+    static KEYED_VALUE_COMMANDS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::default();
+}
+
+/// Does the dialog's table list `def`? A command whose shortcut [`runs_nothing`] is listed only while it has a shortcut
+/// or a hold, where they can be cleared.
+fn in_table(def: &CommandDef) -> bool {
+    let key = def.command.key_text();
+    !runs_nothing(&key) || KEYED_VALUE_COMMANDS.with_borrow(|keyed| keyed.contains(key.as_ref()))
+}
+
+/// Reads [`KEYED_VALUE_COMMANDS`] from `keymap`. Returns whether they changed. A hold counts while Hold Shortcuts is off
+/// too, when [`Keymap::bindings`] leaves it out: the set keeps it, and it acts again when the setting is on.
+fn read_keyed_value_commands(keymap: &Keymap) -> bool {
+    // Copied only for an entry that has texts and no shortcut, which are holds or texts the keymap drops.
+    let with_holds = std::cell::LazyCell::new(|| {
+        let mut copy = keymap.clone();
+        copy.set_holds(true);
+        copy
+    });
+    let has_a_key = |command: &CommandRef, texts: &[String]| {
+        !keymap.bindings(command).is_empty() || !keymap.holds() && !texts.is_empty() && !with_holds.bindings(command).is_empty()
+    };
+    let commands = read_entries(keymap.overrides()).filter(|(command, _)| runs_nothing(&command.key_text()));
+    let keyed: HashSet<String> = commands.filter(|(command, texts)| has_a_key(command, texts)).map(|(command, _)| command.key()).collect();
+    KEYED_VALUE_COMMANDS.with_borrow_mut(|was| {
+        let changed = *was != keyed;
+        *was = keyed;
+        changed
+    })
 }
 
 /// Commands with only optional params that do nothing, fail, or have only an unwanted effect when
@@ -1409,6 +1561,7 @@ fn options() -> Options {
             // VectorCraft has no painting-tool opacity commands. Leave their saved bindings in the set.
             Area::new("menu", MENU_COMMANDS, |def| !is_tool(def) && !def.command.id.starts_with("toolOpacity.opacity_")),
         ];
+        o.visible = Some(in_table);
         // Keep room for the set actions and the three editable binding rows when the dialog first opens.
         o.size = Some(egui::vec2(880.0, 680.0));
         o.summary = false;
@@ -1492,7 +1645,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             "Tap a key to run its usual shortcut. Hold it past the delay to run its Hold assignment once. For example, assign Hold V to Direct Selection and tap V for Selection. Hold assignments take priority over temporary tool shortcuts in Preferences › General."
         )))
     });
+    read_keyed_value_commands(keymap);
     let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
+    // A shortcut taken away or a set chosen in this pass changes the table's rows in the next.
+    if read_keyed_value_commands(keymap) {
+        ui.ctx().request_repaint();
+    }
     // An edit, and the OK after it, hand the dialog's keymap to the key stage.
     let edited = matches!(outcome, Some(Outcome::Ok | Outcome::Changed)).then(|| Arc::new(keymap.overrides().clone()));
     let setting = hold.clone();
@@ -2869,6 +3027,129 @@ mod tests {
         let weird = r#"type.changeCase {"case":"weird"}"#;
         let refused = app.run("shortcuts.set", json!({"id": weird, "shortcut": "Cmd+Alt+Shift+F11"}));
         assert_eq!(refused, Err(format!("unknown tool or command `{weird}`")));
+    }
+
+    /// A menu item with params of its own is a row with its menu path and label and no default shortcut, whether its
+    /// params are a number, a word or several, and its shortcut survives an export and import of the set.
+    #[test]
+    fn a_menu_item_with_params_of_its_own_has_a_row() {
+        let (mut app, _ctx) = app();
+        let written = writer(&mut app);
+        for (key, group, label) in [
+            (r#"type.pathOptions {"effect":"skew"}"#, "Type › Type on a Path", "Skew"),
+            (r#"ui.recolorDialog {"colors":1,"preset":true}"#, "Edit › Edit Colors › Recolor with Preset", "1 Color Job…"),
+        ] {
+            let listed = row(&mut app, key).unwrap_or_else(|| panic!("{key} has a row"));
+            assert_eq!((&listed["group"], &listed["label"]), (&json!(group), &json!(label)));
+            assert_eq!((&listed["shortcut"], &listed["default"]), (&Value::Null, &Value::Null), "{key}");
+        }
+
+        let (angle, chord) = (r#"view.rotate {"angle":15.0}"#, "Cmd+Alt+Shift+F10");
+        app.run("shortcuts.set", json!({"id": angle, "shortcut": chord})).unwrap();
+        app.run("shortcuts.export", json!({"path": "/sets/Rotate.json"})).unwrap();
+        let file: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+        app.run("shortcuts.reset", json!({})).unwrap();
+        assert_eq!(row(&mut app, angle).unwrap()["shortcut"], Value::Null);
+        app.run("shortcuts.import", json!({ "data": file })).unwrap();
+        assert_eq!(row(&mut app, angle).unwrap()["shortcut"], spelled(chord));
+
+        let no_item = r#"view.rotate {"angle":17.0}"#;
+        let refused = app.run("shortcuts.set", json!({"id": no_item, "shortcut": "Cmd+Alt+Shift+F11"}));
+        assert_eq!(refused, Err(format!("unknown tool or command `{no_item}`")));
+    }
+
+    /// An item that another entry covers, that only shows a state or that lists the user's own data has no row of its own.
+    #[test]
+    fn a_menu_item_another_entry_covers_has_no_row_of_its_own() {
+        for (id, params, why) in [
+            ("object.align", json!({"horizontal": "left"}), "an Align command does the same"),
+            ("window.panel", json!({"panel": "layers", "toggle": true}), "the panel has an entry"),
+            (menus::snapping_presets::COMMAND, json!({"preset": "custom"}), "the item only shows a state"),
+            ("text.setStyle", json!({"font": "Source Sans 3"}), "the item lists a font"),
+        ] {
+            assert!(!has_item_row(id, &params), "{id} {params}: {why}");
+        }
+    }
+
+    /// The items of the application menu, which macOS alone shows, have a row there and on no other platform.
+    #[test]
+    fn an_item_of_the_application_menu_has_a_row_on_macos_alone() {
+        let language = json!({"lang": "auto"});
+        assert!(item_rows_on(Target::Mac).has("app.language", &language));
+        let windows = item_rows_on(Target::Windows);
+        assert!(!windows.has("app.language", &language));
+        assert!(windows.has("view.rotate", &json!({"angle": 15.0})), "the View menu is on both");
+    }
+
+    /// The dialog's table lists a command that needs a value only while it has a shortcut: the Remove button of its last
+    /// one takes the row away.
+    #[test]
+    fn the_dialog_lists_a_command_that_needs_a_value_only_with_a_shortcut() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let labels = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let nodes = crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+            nodes.iter().filter_map(|(_, n)| Some((n.label()?.to_owned(), n.bounds()))).collect::<Vec<_>>()
+        };
+        // The table's row names each shortcut of its command, or that it has none.
+        let listed = |labels: &[(String, _)]| labels.iter().any(|(label, _)| label.starts_with("Units: "));
+        for _ in 0..3 {
+            labels(&mut app, vec![]);
+        }
+        let units = command_of("document.setUnits");
+        let frames = |app: &mut VectorcraftApp| {
+            open(app);
+            app.shortcuts_dialog.as_mut().unwrap().state.select(&units);
+            for _ in 0..3 {
+                labels(app, vec![]);
+            }
+            labels(app, vec![])
+        };
+        assert!(!listed(&frames(&mut app)), "without a shortcut");
+
+        app.shortcuts_dialog = None;
+        app.run("shortcuts.set", json!({"id": "document.setUnits", "shortcut": "Cmd+Alt+Shift+F12", "force": true})).unwrap();
+        let shown = frames(&mut app);
+        assert!(listed(&shown), "with a shortcut");
+        let remove = shown.iter().find(|(label, _)| label.starts_with("Remove ") && label.ends_with(" from Units"));
+        let bounds = remove.and_then(|(_, bounds)| *bounds).expect("the button that removes the shortcut");
+        let pos = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+            labels(&mut app, events);
+        }
+        let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+        assert!(keymap.bindings(&units).is_empty(), "the button took the shortcut");
+        assert!(!listed(&labels(&mut app, vec![])), "after its shortcut is removed");
+    }
+
+    /// The dialog's table keeps a command that needs a value while it has only a hold, and one whose key runs: another
+    /// command asks for the value, or the command does without it.
+    #[test]
+    fn the_table_keeps_a_command_with_a_hold_or_a_command_that_asks_for_its_value() {
+        let mut keymap = keymap_with(Overrides::new());
+        keymap.set_holds(true);
+        let lists = |keymap: &Keymap, id: &str| {
+            read_keyed_value_commands(keymap);
+            in_table(keymap.bindable(&command_of(id)).expect("the command is in the keymap"))
+        };
+        assert!(!lists(&keymap, "document.setUnits"));
+        assert!(lists(&keymap, "eyedropper.setOptions"), "its key opens the Eyedropper tool's options");
+        assert!(lists(&keymap, "symbol.new"), "its key makes a symbol with a name of its own");
+        let mut held = Overrides::new();
+        assert!(held.insert("document.setUnits", vec!["Hold P".to_string()]));
+        keymap.set_overrides(held);
+        assert!(lists(&keymap, "document.setUnits"), "with a hold alone");
+        keymap.set_holds(false);
+        assert!(lists(&keymap, "document.setUnits"), "while Hold Shortcuts is off");
+        for text in ["No Such Panel: Hold P", "Hold Cmd+P"] {
+            let mut dropped = Overrides::new();
+            assert!(dropped.insert("document.setUnits", vec![text.to_string()]));
+            keymap.set_overrides(dropped);
+            assert!(!lists(&keymap, "document.setUnits"), "{text}, which the keymap drops");
+        }
     }
 
     /// `shortcuts.exportText` writes the set in use with its name, and a path that can't be
