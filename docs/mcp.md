@@ -16577,7 +16577,9 @@ straight open path does, the image is empty and later shadows, glows, blurs and 
 filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
 room on every side for the effects before it, also after a Create Clipping Mask cut the paint. An object's own
 effects are measured around what it paints, without its unpainted members, its fills and strokes at 0% opacity and
-the art outside its clipping path, and its editing box is added to that. A later Transform effect that moves the
+the art outside its clipping path, and its editing box is added to that. When a 3D effect draws a group, layer or
+Intertwine group as solids, its raster effects are measured around the solids, listed before or after the 3D effect,
+and the raster effects of its members, which the solids do not draw, are left out. A later Transform effect that moves the
 image also moves that outline. Each Transform copy is measured with the effects it carries. A clipping group or
 layer clips the effects of its own fills and strokes as well as those of its members. Objects at 0% opacity retain
 their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
