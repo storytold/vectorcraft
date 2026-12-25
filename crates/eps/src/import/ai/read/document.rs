@@ -1834,6 +1834,24 @@ impl<'a> Reader<'a> {
         (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
     }
 
+    /// Link the objects of `links` in `doc`'s layers, symbols and patterns to their graphic styles
+    /// ([`link_styles`]). So are those that are not in the document: in the drawn art of the live
+    /// envelopes, which may take their place again, and in the contents of the envelopes of type.
+    fn link_art_to_styles(&mut self, doc: &mut Document, links: &HashMap<NodeId, u32>, styles: &[GraphicStyle]) {
+        link_styles(&mut doc.layers, links, styles, 0);
+        for symbol in &mut doc.symbols {
+            link_styles(std::slice::from_mut(&mut symbol.art), links, styles, 0);
+        }
+        for pattern in &mut doc.patterns {
+            link_styles(&mut pattern.art, links, styles, 0);
+        }
+        let drawn = self.envelopes_drawn.iter_mut().map(|(_, art)| art);
+        let contents = self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(e.inner.iter_mut()));
+        for n in drawn.chain(contents) {
+            link_styles_of(n, links, styles);
+        }
+    }
+
     /// An error that names everything in the data that isn't read, when there is any.
     fn check_supported(&mut self) -> Result<(), String> {
         if !self.unknown.is_empty() {
@@ -2003,20 +2021,7 @@ impl<'a> Reader<'a> {
         if styles_read {
             let links: HashMap<NodeId, u32> = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
             if !links.is_empty() {
-                link_styles(&mut doc.layers, &links, &styles, 0);
-                for symbol in &mut doc.symbols {
-                    link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
-                }
-                for pattern in &mut doc.patterns {
-                    link_styles(&mut pattern.art, &links, &styles, 0);
-                }
-                // The drawn art of the live envelopes, which may take their place again, and the
-                // contents of the envelopes of type are not on the layers.
-                let drawn = self.envelopes_drawn.iter_mut().map(|(_, art)| art);
-                let contents = self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(e.inner.iter_mut()));
-                for n in drawn.chain(contents) {
-                    link_styles_of(n, &links, &styles);
-                }
+                self.link_art_to_styles(&mut doc, &links, &styles);
             }
             self.dashed_type.iter_mut().for_each(|d| {
                 let links = ids.get(&d.style).map(|id| (d.slot, *id)).into_iter().collect();

@@ -1609,22 +1609,10 @@ impl Writer<'_> {
         // with the object's effects, and keeps the object itself: neither is cut to those groups.
         let shown_by = std::mem::take(&mut self.shown);
         self.line("u");
-        let pathfinder = group && (self.applied_groups.contains(&n.id) || vectorcraft_effects::has_pathfinder(orig));
-        let mut look = if pathfinder { pieces(n).into_owned() } else { n.clone() };
-        (look.name, look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) =
-            (None, 1.0, BlendMode::Normal, false, Knockout::Neutral, false);
-        if look.extras().mask.is_some() {
-            look.extras_mut().mask = None;
-        }
-        match (&look.kind, live) {
-            (_, Some(LiveArt::Mesh(mesh))) => self.mesh_look(mesh),
-            (_, Some(LiveArt::Blend(plain, _) | LiveArt::Envelope(plain, _))) => self.live_look(plain, Xy::PLAIN),
-            (NodeKind::Group { children, clip: false }, _) => {
-                for c in children.clone() {
-                    self.node(&c);
-                }
-            }
-            _ => self.node(&look),
+        if group && (self.applied_groups.contains(&n.id) || vectorcraft_effects::has_pathfinder(orig)) {
+            self.look_art(&pieces(n), live);
+        } else {
+            self.look_art(n, live);
         }
         self.line("U");
         self.write_xy(xy);
@@ -1729,6 +1717,27 @@ impl Writer<'_> {
             return false;
         }
         true
+    }
+
+    /// The art of the drawn look of object `n`, as baking left it, or of live art `live`: without the
+    /// object's name, transparency and opacity mask, a group's members without their group.
+    fn look_art(&mut self, n: &Node, live: Option<&LiveArt>) {
+        let mut look = n.clone();
+        (look.name, look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) =
+            (None, 1.0, BlendMode::Normal, false, Knockout::Neutral, false);
+        if look.extras().mask.is_some() {
+            look.extras_mut().mask = None;
+        }
+        match (&look.kind, live) {
+            (_, Some(LiveArt::Mesh(mesh))) => self.mesh_look(mesh),
+            (_, Some(LiveArt::Blend(plain, _) | LiveArt::Envelope(plain, _))) => self.live_look(plain, Xy::PLAIN),
+            (NodeKind::Group { children, clip: false }, _) => {
+                for c in children {
+                    self.node(c);
+                }
+            }
+            _ => self.node(&look),
+        }
     }
 
     /// Live art `live` of transparency `xy` with an art style, on `%_` lines after its drawn look: as it
