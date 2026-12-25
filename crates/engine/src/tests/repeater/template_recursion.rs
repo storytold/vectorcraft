@@ -562,7 +562,8 @@ fn releasing_an_image_trace_that_is_a_templates_only_source_is_refused() {
 #[test]
 fn releasing_type_from_its_path_keeps_a_templates_source() {
     let mut s = session();
-    let path = s.execute("path.create", &json!({"d": "M200 50 L300 50"})).unwrap()["id"].clone();
+    // Type on a path is measured by its path: a slanted one has the height that a source needs.
+    let path = s.execute("path.create", &json!({"d": "M200 50 L300 80"})).unwrap()["id"].clone();
     let params = json!({"path": path, "mode": "onPath", "text": "Tile", "size": 12, "at": [200, 50]});
     let text = id_of(&s.execute("text.createInPath", &params).unwrap());
     name(&mut s, text, "Tile");
