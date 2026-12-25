@@ -2369,7 +2369,8 @@ commands store it too when they are given a series group, the graph or a group t
 leaves as it was keeps what the graph stores. When one command changes several paths of a series, the frontmost of
 them sets what the graph stores. While Global Edit is on, a path directly in a series that takes an edit from another
 match (a graph's paths are matches only while the graph is isolated) has what changed on it stored for its series: the
-paint, weight, opacity and blend mode of the topmost visible fill and stroke, and the object's opacity and blend mode.
+paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke, and the object's opacity and
+blend mode.
 `addon.arrange.randomizeOpacity` and `addon.arrange.sort` with `apply: "opacity"` store the object opacity, with the
 blend mode, of the frontmost path of a series whose opacity they change. A gradient is stored with its placement relative
 to the box of the path it was stored from (a stroke's box is the path's bounds grown by half the weight), and every path
@@ -2380,16 +2381,25 @@ stored. So is a gradient a graph stored without these flags. Every command here 
 stores its caps, joins, miter limit and dashes too, and `stroke.set` and Global Edit store them when only they change.
 The graph saves those that differ from a new stroke's as `strokeStyle` in its series paints, and every path of the
 series takes them when the graph is drawn again, except the outlines Draw Filled Lines draws around its bands. The graph
-does not store dashes of more than 64 lengths, a stroke's alignment, arrowheads, width profile or brush, or the
-overprint of a fill or stroke. A stroke
+does not store dashes of more than 64 lengths, or a stroke's alignment, arrowheads, width profile or brush. It stores
+the overprint of the topmost visible fill and stroke of a path directly in a series when `object.setOverprint`,
+`attributes.set`, `edit.colors.overprintBlack`, `addon.color.printFixes` or one of the commands above that store the
+row's opacity changes it, saves it as `fillOverprint` and `strokeOverprint` in its series paints when it is on, and
+draws every path of the series with it again, the legend swatch and the bands' outlines included. A command that gives
+the series its first paint for a kind of row, or paint again after none, stores the row's overprint too, and one that
+sets the paint to none clears the stored overprint. In a series that stores no stroke, `graph.setType` clears the
+stroke overprint when it changes the series to or from a type with white separators (stacked columns or bars, area,
+pie). Any other type change keeps it, and so does one that gives the series its stroke of none again (`noOutline`, below):
+a line changed to columns, which have no stroke, keeps the overprint for a stroke painted on the columns later. The
+shadows of `dropShadow` are drawn without overprint. A stroke
 stored as none stays none until `graph.setType` changes the series from a type without lines to a line, scatter or radar
 graph: the series then has the line a new graph of that type draws, and its stored paint has `noOutline`. A change
 back to a type without lines gives it the stroke of none again, unless a stroke was set on it in between. A line stored
 with a stroke of none stays without one through a type without lines (`noLine`). On a graph label, given the label or
 something that holds it,
 these commands, `paint.swap` and `paint.default` store what they change for every label of its kind: the label's object
-rows, as the `appearance.*` commands store them, and the fill, stroke, stroke weight, caps, joins, miter limit, dashes
-and stroke alignment of its characters when all of its characters show them alike. A gradient on the characters is
+rows, as the `appearance.*` commands store them, and the fill, stroke, stroke weight, caps, joins, miter limit, dashes,
+stroke alignment and overprint of its characters when all of its characters show them alike. A gradient on the characters is
 stored without its placement (its vector, aspect ratio, focal point and freeform points), and each label fits it to its
 own box when the graph is drawn again, so `paint.setGradientGeom` and the `paint.freeform.*` edits do not store the
 placement they set there. A stroke weight and dashes are stored as the label shows them, also on a label that was
@@ -2426,7 +2436,7 @@ scale the plot at the next redraw.
 
 The `appearance.*` commands, `graphicStyle.apply` and `graphicStyle.redefine`, and the paint, stroke, gradient and
 transparency commands given an `item` (or the Appearance panel's active row) store a graph label's object rows for its
-kind of label: the paint, weight, opacity and blend mode of its topmost visible fill and stroke row, their order and
+kind of label: the paint, weight, opacity, blend mode and overprint of its topmost visible fill and stroke row, their order and
 their place relative to the Characters row, and the label's object opacity and blend mode. They store them even when the
 label already showed them, but an edit of a hidden row that leaves the topmost visible rows as they were, and an
 `appearance.moveItem` of the Contents row that leaves them in place, store nothing. `transparency.set` without an `item`, `object.setProps` with an opacity or blend mode, and
@@ -2447,7 +2457,7 @@ On a graph's axis lines and tick marks, and separately on a radar graph's rings,
 `addon.color.fillToStroke`, `addon.color.strokeToFill`, the stroke, gradient and recolor commands above, `paint.swap`,
 `paint.default`, the `appearance.*` commands (`appearance.copyFrom`, the Eyedropper, included), `graphicStyle.apply`,
 `graphicStyle.redefine`, `transparency.set` and `object.setProps` store what a line shows for every line of its kind:
-the paint, weight, opacity and blend mode of its topmost visible fill and stroke row, their order, and the line's object
+the paint, weight, opacity, blend mode and overprint of its topmost visible fill and stroke row, their order, and the line's object
 opacity and blend mode. `paint.setFill`, `paint.setStroke` and the recolor commands also store them when given the
 graph, its Axes group or a group that holds the graph, so the lines keep the paint those commands give a whole graph.
 The other commands store them when given the line itself, and the `appearance.*` and graphic style commands and
@@ -2462,8 +2472,8 @@ of some attributes included, store only what they change on a line's rows; the k
 when the line still shows different ones until the graph is drawn again. `paint.setFill`, `paint.setStroke`,
 `addon.color.fillToStroke` and `addon.color.strokeToFill` also store the paint they write on a line's topmost visible
 fill or stroke row when the line already showed it. `appearance.setItem` and an `appearance.copyFrom` of some
-attributes store the paint, stroke weight, and row opacity and blend mode they write to that row in the same way, and
-`stroke.set` stores the weight it writes there. When a kind keeps no stroke paint and a zero weight (a line's stroke was
+attributes store the paint, stroke weight, and row opacity and blend mode they write to that row in the same way, the
+`appearance.copyFrom` its overprint too, and `stroke.set` stores the weight it writes there. When a kind keeps no stroke paint and a zero weight (a line's stroke was
 set to None), a stroke painted on another line of that kind stores that line's weight for the kind; a zero weight set
 together with a stroke color, or kept with a painted stroke, stays as set. An `appearance.copyFrom` that does not apply
 the object's transparency, and `graphicStyle.apply` with `add`, leave the object opacity and blend mode a kind keeps as
@@ -10230,7 +10240,15 @@ or Outline Object) and does not overprint, the whole image knocks out in the pre
 printed plates an image whose pixels do not take its color (a preview of its file) knocks out and prints as those
 pixels. While either preview is on and the artboards show, the canvas around the artboards is white instead of the
 pasteboard color and the artboards draw no shadows; turning it off brings both back. Older files that listed Overprint
-Black objects in the document get the flags on load.
+Black objects in the document get the flags on load. On a graph, `object.setOverprint`, `attributes.set`,
+`edit.colors.overprintBlack` and `addon.color.printFixes` also store the overprint for every mark of a series, for
+every axis line and tick mark or every radar ring, and for the characters and rows of every label of a kind, so it is
+there when the graph is drawn again; this rule is VectorCraft's own. With `item` on a hidden row, or on a row under the
+topmost visible one of its kind, the graph stores nothing, and neither does it for a row without paint, such as the fill
+of a line. `edit.colors.overprintBlack` and `addon.color.printFixes` store the overprint they change on a mark's,
+line's or label's fill or stroke, and only when that fill or stroke shows the paint the graph stores for it or draws by
+default, whatever the other one shows. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
+have a fill that knocks out.
 PDF export writes them with `advanced.overprint: "preserve"` (the default): each overprinting fill and stroke sets a
 graphics state with `/OP true /op true /OPM 1` (`/OPM 0` in PDF/A). With `discardWhiteOverprint` (`document.setup`, on by
 default) paper white ones knock out instead; `"discard"` writes none. Paper white is solid white that is not a spot
