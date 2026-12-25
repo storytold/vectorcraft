@@ -1667,7 +1667,7 @@ fn an_ai_file_opens_its_variable_library() {
     assert!(r["warnings"].to_string().contains("PDF part"), "{r}");
     assert_eq!(notes(&r), [skipped(3)], "{r}");
     check(&mut s, 0);
-    // A graph value isn't read: the note says how many entries were left out.
+    // A graph value that is text isn't read: the note says how many entries were left out.
     let graph = ai::xml_element("v_graph", &[], &[ai::xml_text(ai::XmlValue::Str("a,b"))]);
     let partly = ai::variable_library_data(&ai::sample_variable_sets("none", &[graph]));
     let layered = ai::editing_data(200.0, 100.0, &format!("{partly}{}", ai::layer("Art", &square)));
@@ -1682,6 +1682,53 @@ fn an_ai_file_opens_its_variable_library() {
     let r = open(&mut s, "plain.ai", &ai::ai(&compressed(plain.as_bytes()), "1 0 0 rg 10 50 30 40 re f"), json!({})).unwrap();
     assert!(notes(&r).is_empty(), "{r}");
     assert_eq!(s.execute("variable.list", &json!({})).unwrap()["variables"], json!([]));
+}
+
+/// The data sets captured from a bound graph come back from a `.ai` save's editing copy with their
+/// graph values: each redraws the graph with its data and then shows as holding what the graph does.
+/// A variable library saved from the document holds the same graph data.
+#[test]
+fn an_ai_save_keeps_the_graph_values_of_its_data_sets() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let first = ",Sales,\"Costs, all\"\n\"North \"\"A\"\"\",1,2.5\nSouth,,-3\n";
+    let second = ",Sales,\"Costs, all\"\n2024 é,10,20\n\"2025\",30,40\nTotal,40,60\n";
+    let r = s.execute("graph.create", &json!({"type": "column", "x": 40, "y": 40, "width": 200, "height": 150, "csv": first})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    s.execute("variable.define", &json!({"name": "Chart", "kind": "graph"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Chart", "ids": [id]})).unwrap();
+    s.execute("dataset.capture", &json!({"name": "First"})).unwrap();
+    s.execute("graph.setData", &json!({"id": id, "csv": second})).unwrap();
+    s.execute("dataset.capture", &json!({"name": "Second"})).unwrap();
+    let datasets = s.doc().unwrap().doc.variables.datasets.clone();
+    let value = |csv: &str| Some(vectorcraft_doc::DataValue::Graph(csv.into()));
+    assert_eq!([datasets[0].values.get("Chart").cloned(), datasets[1].values.get("Chart").cloned()], [value(first), value(second)]);
+
+    let saved = s.execute("file.saveCopy", &json!({"format": "ai"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let l = load_with("graph.ai", &bytes, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(l.editing_data && !l.restored, "{:?}", l.warnings);
+    assert_eq!(l.doc.variables.datasets, datasets);
+
+    let mut t = Session::new();
+    t.add_document(l.doc, None);
+    let [graph] = t.doc().unwrap().doc.variables.objects_of("Chart")[..] else { panic!("one graph is bound to Chart") };
+    let drawn = |t: &Session| t.doc().unwrap().doc.node(graph).unwrap().extras().graph.as_ref().map(|g| g.to_csv());
+    for (row, (name, csv)) in [("First", first), ("Second", second)].into_iter().enumerate() {
+        t.execute("dataset.select", &json!({"name": name})).unwrap();
+        assert_eq!(drawn(&t).as_deref(), Some(csv));
+        let listed = t.execute("dataset.list", &json!({})).unwrap();
+        assert_eq!((&listed["active"], &listed["datasets"][row]["matches"]), (&json!(name), &json!(true)), "{listed}");
+        assert_eq!(listed["datasets"][1 - row]["matches"], json!(false), "{listed}");
+    }
+
+    // The library reader leaves the line break at the end out.
+    let library = s.execute("variable.saveLibrary", &json!({})).unwrap();
+    s.execute("variable.loadLibrary", &json!({"xml": library["xml"]})).unwrap();
+    for (set, csv) in s.doc().unwrap().doc.variables.datasets.iter().zip([first, second]) {
+        assert_eq!(set.values.get("Chart").cloned(), value(csv.trim_end()), "{}", set.name);
+    }
+    assert_eq!(s.doc().unwrap().doc.variables.datasets.len(), 2);
 }
 
 /// An Objects on Path group in a `.ai` file opens as one: its record names the group's children by

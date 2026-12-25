@@ -5131,6 +5131,44 @@ fn a_pattern_with_a_brushed_stroke_is_defined_by_its_tile_only_when_the_brushs_a
     }
 }
 
+/// A pattern whose tile holds a brushed stroke of as many pieces as may be placed to check it is
+/// written as a definition; one of one more piece is written as its tiles, with the warning.
+#[test]
+fn a_pattern_with_more_brush_pieces_than_are_checked_is_written_as_its_tiles() {
+    let mut doc = Document::new(200.0, 100.0);
+    let art = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), LEAF);
+    let scatter = vectorcraft_brush::Scatter {
+        art,
+        size: (100.0, 100.0),
+        spacing: (100.0, 100.0),
+        scatter: (0.0, 0.0),
+        rotation: (0.0, 0.0),
+        colorization: vectorcraft_brush::Colorization::None,
+        ..Default::default()
+    };
+    let brush = vectorcraft_brush::Brush { name: "Scattered".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) };
+    vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+    let line = shapes::line((10.0, 20.0).into(), (30.0, 20.0).into());
+    let mut drawn = Node::path(doc.alloc_id(), line.clone(), Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+    drawn.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+    let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &line.to_bezpath(), drawn.appearance.stroke().unwrap()).len() as u64;
+    assert!(pieces > 2, "{pieces} pieces");
+    let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(drawn)]);
+    tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    doc.patterns.push(tile);
+    let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+    put(&mut doc, n);
+    for (limit, defined) in [(pieces, true), (pieces - 1, false)] {
+        writer::TILE_CHECK_LIMIT.with(|c| c.set(limit));
+        let (written, out) = (program(&doc), export_ai_editing(&doc, &opts()).unwrap());
+        writer::TILE_CHECK_LIMIT.with(|c| c.set(writer::MAX_TILE_CHECKS));
+        assert_eq!(written.contains("%AI3_BeginPattern"), defined, "limit {limit}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PATTERNS), !defined, "limit {limit}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "limit {limit}: {:?}", out.warnings);
+    }
+}
+
 /// An image in a pattern's tile reads back where it was: the tile's images are written about the
 /// canvas point of art space's origin, and the header marks them so the reader takes them that way.
 #[test]
@@ -19837,6 +19875,135 @@ fn a_graph_bound_to_variables_is_read_back() {
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 }
 
+/// `doc` with a data set for each of `values`, named `Row 0` and up, holding the value for `chart` and
+/// its own name as the text for `name`.
+fn with_graph_values(mut doc: Document, values: &[String]) -> Document {
+    use vectorcraft_doc::{DataSet, DataValue};
+    let row = |(i, csv): (usize, &String)| {
+        let name = format!("Row {i}");
+        DataSet { values: [("name".into(), DataValue::Text(name.clone())), ("chart".into(), DataValue::Graph(csv.clone()))].into(), name }
+    };
+    doc.variables.datasets = values.iter().enumerate().map(row).collect();
+    doc.variables.active_dataset = None;
+    doc
+}
+
+/// The rows of `doc`'s data sets that have a value for `name`, by their place.
+fn rows_with(doc: &Document, name: &str) -> Vec<usize> {
+    doc.variables.datasets.iter().enumerate().filter(|(_, d)| d.values.contains_key(name)).map(|(i, _)| i).collect()
+}
+
+/// The data sets' graph values come back as they were, for a graph variable bound to a graph and one
+/// that isn't bound: labels with separators, quotes, line breaks, markup and accents, labels that are
+/// blank or read as numbers, blanks, no categories, no rows, more columns in one data set than in
+/// another, and the largest and smallest numbers. The document read back is written the same way.
+#[test]
+fn graph_values_are_read_back() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::{DataValue, Variable, VariableKind};
+    let values = [
+        ",Sales,Costs\nNorth,1,2.5\nSouth,,-3\n".to_string(),
+        ",\"A \"\"b\"\", c\",\"x\ty\"\n\"line\nbreak\r\n(one) \\\",1,2\n<&> é 日本,3,4\n".to_string(),
+        ",2024,2025,2026,2027\n\"1\",1,2,3,4\n\"\",5,,,\n\" two \",,,,8\n".to_string(),
+        ",\n\"\",1\n\"\",2\n".to_string(),
+        ",,\n1,2\n3,4\n".to_string(),
+        ",\n5\n-6\n".to_string(),
+        ",Sales,Costs\n".to_string(),
+        format!(",Limits\nMost,{}\nLeast,{}\n", f64::MAX, f64::MIN_POSITIVE),
+    ];
+    let mut bound = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Column)));
+    bound.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+    for doc in [variables_doc(), bound] {
+        let mut doc = with_graph_values(doc, &values);
+        // A data set without a value for the graph keeps none.
+        doc.variables.datasets[4].values.remove("name");
+        doc.variables.datasets.push(vectorcraft_doc::DataSet { name: "Without".into(), values: Default::default() });
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::VALUES || w == writer::LIMITS), "{:?}", out.warnings);
+        assert_eq!(library_notes(&doc), Vec::<String>::new());
+        let back = read_back(&doc);
+        assert_eq!(back.variables.datasets, doc.variables.datasets);
+        assert_eq!(rows_with(&back, "chart"), (0..values.len()).collect::<Vec<_>>());
+        // From the data sets' element to the end of the library.
+        let data_sets = |p: String| p[p.find("(v:sampleDataSets)").unwrap()..p.rfind("(#document)").unwrap()].to_string();
+        let written = data_sets(program_shown(&doc));
+        assert!(written.contains("(data) /String (xmlnode-nodename)"), "{written}");
+        assert_eq!(data_sets(program_shown(&back)), written);
+    }
+    // A value typed another way comes back as the CSV a graph with that data gives, without the blank
+    // series names at the end and the blank rows, which a graph doesn't keep.
+    let doc = with_graph_values(variables_doc(), &["a;,b\r\n1,2".to_string(), ",A,,\nX,1\n\"\",\nY,\n".to_string()]);
+    let back = read_back(&doc);
+    for (row, csv) in back.variables.datasets.iter().zip([",b,\n1,2\n", ",A\nX,1\nY,\n"]) {
+        assert_eq!(row.values.get("chart"), Some(&DataValue::Graph(csv.into())), "{}", row.name);
+    }
+    assert_eq!(back.variables.datasets.len(), 2);
+}
+
+/// A graph value is the `data` element of a saved variable library, as nodes: its number of columns,
+/// a `propertyRow` with a blank corner cell and the series names, and a `row` with its name and its
+/// numbers. Labels that aren't numbers are marked as text.
+#[test]
+fn a_graph_value_is_written_as_the_librarys_data_element() {
+    let mut doc = with_graph_values(variables_doc(), &[",Sales,2025\nNorth,1,\n".to_string()]);
+    doc.variables.datasets[0].values.remove("name");
+    let program = program_shown(&doc);
+    let (_, written) = program.split_once("(chart) /String (xmlnode-nodename)").unwrap();
+    let written = written.split("(#document)").next().unwrap();
+    let names = |name: &str| written.matches(&format!("%_({name}) /String (xmlnode-nodename)")).count();
+    assert_eq!([names("data"), names("propertyRow"), names("values"), names("row"), names("value")], [1, 1, 1, 1, 6]);
+    let attribute = |value: &str| written.matches(&format!("%_({value}) /String (xmlnode-nodevalue)")).count();
+    // Three columns of labels and numbers; the names of the header row and of the row; two labels.
+    assert_eq!([attribute("3"), attribute("name"), attribute("string")], [1, 2, 2]);
+    let label = |value: &str| written.matches(&format!("%_({value}) /UnicodeString (xmlnode-nodevalue)")).count();
+    assert_eq!([label("Sales"), label("2025"), label("North"), label("1")], [1; 4]);
+}
+
+/// A graph value with more rows, series or bytes than a graph value holds is left out with the
+/// warning, and one with as many of each is read back. What is read has no note.
+#[test]
+fn graph_values_past_what_a_graph_holds_are_left_out() {
+    let label = |len: usize| format!(",\n{},1\n", "x".repeat(len));
+    let row = |cells: usize| format!("{}\n{}\n", ",".repeat(cells), vec!["1"; cells].join(","));
+    let values = [
+        format!(",\n{}", "1\n".repeat(10_000)),
+        format!(",\n{}", "1\n".repeat(10_001)),
+        row(256),
+        row(257),
+        // 262,144 bytes, and one more.
+        label(262_139),
+        label(262_140),
+        // A few bytes a number, and more than that when they are written out.
+        format!(",\n{}", "1e308\n".repeat(900)),
+    ];
+    let doc = with_graph_values(variables_doc(), &values);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::LIMITS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::VALUES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(rows_with(&back, "chart"), [0, 2, 4]);
+    assert_eq!(rows_with(&back, "name").len(), values.len());
+    for i in [0, 2, 4] {
+        assert_eq!(back.variables.datasets[i], doc.variables.datasets[i], "{i}");
+    }
+    assert_eq!(library_notes(&doc), Vec::<String>::new());
+}
+
+/// The graph values of all data sets have a byte cap of their own: the one past it is left out with
+/// the warning, and every text value stays.
+#[test]
+fn graph_values_take_no_room_from_the_other_values() {
+    // 32 values of 262,144 bytes are 8,388,608.
+    let values = vec![format!(",\n{},1\n", "x".repeat(262_139)); 33];
+    let doc = with_graph_values(variables_doc(), &values);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::LIMITS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(rows_with(&back, "chart"), (0..32).collect::<Vec<_>>());
+    assert_eq!(rows_with(&back, "name").len(), 33);
+    assert_eq!(library_notes(&doc), Vec::<String>::new());
+}
+
 /// Type, with and without an effect, a linked image and a graph at the top level, hidden and locked,
 /// are each written in a layer of their own: the layer keeps the visibility variable, the hidden
 /// state and the lock, and the object in it the text, image or graph variable.
@@ -20024,7 +20191,7 @@ fn bindings_and_values_the_reader_cant_take_are_left_out() {
     doc.variables.bind(text_id, "name");
     doc.variables.variables.push(vectorcraft_doc::Variable { name: "a:b".into(), kind: VariableKind::Text });
     let first = &mut doc.variables.datasets[0].values;
-    first.insert("chart".into(), DataValue::Graph("a,b\n1,2".into()));
+    first.insert("chart".into(), DataValue::Graph(",\n".into()));
     first.insert("a:b".into(), DataValue::Text("lost".into()));
     first.insert("picture".into(), DataValue::Image("/a:b/pic.png".into()));
     let second = &mut doc.variables.datasets[1].values;
@@ -24980,6 +25147,136 @@ fn written_as_steps(what: &str, make: &dyn Fn(&mut Document) -> Node) {
 fn with_own(mut n: Node, change: impl FnOnce(&mut Node)) -> Node {
     change(&mut n);
     n
+}
+
+/// Three steps between a clipping group on the left, with fills and strokes `own` of its own, and a
+/// square with paint `look`, each in a group of its own when `grouped`. The first step is the
+/// clipping group with the square's paint as its own. What the clipping group clips has a fill and
+/// no stroke row.
+fn blend_with_a_painted_step(doc: &mut Document, own: &[AppearanceItem], look: &Appearance, grouped: bool) -> Node {
+    let mut clip = clipping(doc, shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)));
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let red = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(Color::rgb(1.0, 0.0, 0.0))))], ..Appearance::default() };
+    let inside = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(15.0, 15.0, 45.0, 45.0)), red);
+    let mut window = group(doc, vec![clip, inside], true);
+    window.appearance = Appearance { items: own.to_vec(), ..Appearance::default() }.into();
+    let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(120.0, 20.0, 140.0, 40.0)), look.clone());
+    let mut keys = vec![Arc::new(window), Arc::new(square)];
+    if grouped {
+        keys = keys.into_iter().map(|k| Arc::new(Node::group(doc.alloc_id(), vec![k]))).collect();
+    }
+    blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() })
+}
+
+/// The fill and stroke that a step of a blend between a clipping group and a path has of its own are
+/// written as art in the clipping group, so the steps draw as on the canvas: a fill, a stroke, both,
+/// and two fills of which one is at half opacity in Multiply (the step has both when the clipping
+/// group has two fills of no paint, else the top one). That holds on a layer, in a symbol and in an
+/// opacity mask, and on a layer with each key in a group. On a layer, the blend comes back live when
+/// its step has a stroke alone.
+#[test]
+fn a_step_that_is_a_clipping_group_keeps_the_fill_and_stroke_of_its_own() {
+    let yellow = || Color::rgb(1.0, 1.0, 0.0);
+    let stroke = |c: Color| AppearanceItem::Stroke(StrokeLayer::new(solid(c), 12.0));
+    let half = FillLayer { opacity: 0.5, blend: BlendMode::Multiply, ..FillLayer::new(solid(Color::rgb(0.0, 1.0, 1.0))) };
+    let rows = |items: Vec<AppearanceItem>| Appearance { items, ..Appearance::default() };
+    let two = rows(vec![AppearanceItem::Fill(FillLayer::new(solid(yellow()))), AppearanceItem::Fill(half)]);
+    let unpainted = || AppearanceItem::Fill(FillLayer::new(Paint::None));
+    // The rows of the clipping group, the paint of the square, the rows of the step that paint, and
+    // whether the blend comes back live.
+    let looks = [
+        ("fill", vec![], Appearance::basic(solid(yellow()), Paint::None, 0.0), 1, false),
+        ("stroke", vec![], rows(vec![stroke(yellow())]), 1, true),
+        ("fill and stroke", vec![], Appearance::basic(solid(yellow()), solid(Color::rgb(0.0, 0.0, 1.0)), 12.0), 2, false),
+        ("the top one of two fills", vec![], two.clone(), 1, false),
+        ("two fills", vec![unpainted(), unpainted()], two, 2, false),
+    ];
+    for (what, own, look, painted, live) in &looks {
+        for (context, grouped) in [("layer", false), ("layer", true), ("symbol", false), ("opacity mask", false)] {
+            let what = format!("{what} on a {context}, grouped {grouped}");
+            let mut doc = Document::new(400.0, 200.0);
+            let blend = blend_with_a_painted_step(&mut doc, own, look, grouped);
+            let steps = vectorcraft_effects::expand_live_deep(Some(&doc), &blend);
+            let first = &steps.children().unwrap()[1];
+            let step = if grouped { &first.children().unwrap()[0] } else { first };
+            assert_eq!(step.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i)).count(), *painted, "{what}");
+            let n = match context {
+                "symbol" => {
+                    doc.symbols.push(Symbol { dynamic: false, name: "Fade".into(), art: Arc::new(blend) });
+                    instance(&mut doc, "Fade", Affine::translate((20.0, 20.0)))
+                }
+                "opacity mask" => {
+                    let mut n = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), Color::BLACK);
+                    n.extras_mut().mask = Some(Box::new(OpacityMask::new(blend, false)));
+                    n
+                }
+                _ => blend,
+            };
+            put(&mut doc, n);
+            let back = read_back(&doc);
+            assert_eq!(drawn_apart(&doc, &back), 0, "{what}");
+            if context == "layer" {
+                let first = &back.layers[0].children().unwrap()[0];
+                assert_eq!(matches!(first.kind, NodeKind::Blend { .. }), *live, "{what}: {:?}", first.kind);
+            }
+        }
+    }
+}
+
+/// On a curved spine, a blend whose first step holds a clipping group with a fill of its own, drawn
+/// as art in it, is written as its steps with a warning: the reader can't tell from them which way
+/// they are turned. One whose step has a stroke alone comes back live, turned as it was. Both draw as
+/// on the canvas.
+#[test]
+fn a_blend_with_a_painted_step_on_a_curved_spine_opens_turned_as_drawn() {
+    let yellow = || solid(Color::rgb(1.0, 1.0, 0.0));
+    let stroke = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(yellow(), 6.0))], ..Appearance::default() };
+    let curve = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+        kurbo::PathEl::MoveTo((30.0, 30.0).into()),
+        kurbo::PathEl::CurveTo((60.0, 110.0).into(), (100.0, 110.0).into(), (130.0, 30.0).into()),
+    ]));
+    for (what, look, live) in [("fill", Appearance::basic(yellow(), Paint::None, 0.0), false), ("stroke", stroke, true)] {
+        for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
+            let what = format!("{what}, {orientation:?}");
+            let mut doc = Document::new(400.0, 200.0);
+            let mut n = blend_with_a_painted_step(&mut doc, &[], &look, true);
+            let NodeKind::Blend { spec, .. } = &mut n.kind else { panic!("a blend") };
+            (spec.spacing, spec.spine, spec.orientation) = (BlendSpacing::Steps(2), Some(curve.clone()), orientation);
+            put(&mut doc, n);
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), !live, "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let blends = blends_in(&back);
+            let read: Vec<BlendOrientation> =
+                blends.iter().filter_map(|b| if let NodeKind::Blend { spec, .. } = &b.kind { Some(spec.orientation) } else { None }).collect();
+            assert_eq!(read, if live { vec![orientation] } else { vec![] }, "{what}");
+            assert_eq!(drawn_apart(&doc, &back), 0, "{what}");
+        }
+    }
+}
+
+/// The art of a step's own fill counts toward the object limit: with room for as many objects as the
+/// reader reads, the file is written whole and draws as the canvas; with less, art is left out with
+/// a warning, and no more objects are written than there is room for.
+#[test]
+fn the_paint_of_a_blends_steps_counts_toward_the_object_limit() {
+    let mut doc = Document::new(400.0, 200.0);
+    let look = Appearance::basic(solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+    let n = blend_with_a_painted_step(&mut doc, &[], &look, false);
+    put(&mut doc, n);
+    let limited = |out: &AiEditingOutput| out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT);
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    let read = crate::import::objects_read(&all.program).unwrap();
+    let room = export_within(&doc, &opts(), read).unwrap();
+    assert!(!limited(&room), "{:?}", room.warnings);
+    assert_eq!(room.program, all.program);
+    assert_eq!(drawn_apart(&doc, &crate::ai_alone(&room.program).unwrap().0), 0);
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(limited(&out), "room for {max} of {read}: {:?}", out.warnings);
+        let objects = crate::import::objects_read(&out.program).unwrap();
+        assert!(objects <= max, "{objects} objects read with room for {max}");
+    }
 }
 
 /// Two keys, red and blue squares, the red one changed by `change`.
