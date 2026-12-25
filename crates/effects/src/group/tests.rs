@@ -3206,7 +3206,7 @@ fn an_instance_in_perspective_in_a_symbol_takes_part_projected() {
         ]);
         let mut drawn = vec![];
         crate::reshape::reshape(Some(&doc), &nested, Some(&square())).unwrap().walk(&mut |c| {
-            if matches!(c.kind, NodeKind::Path { .. }) {
+            if matches!(c.kind, NodeKind::Path { .. }) && c.appearance.has_drawn_fill() {
                 drawn.extend(c.geometric_bounds());
             }
         });
