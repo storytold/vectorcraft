@@ -1270,6 +1270,29 @@ fn offset_open_path_whose_ends_meet_grows_the_shape() {
     assert_eq!(path_of(&s, r[0]).0.subpaths.len(), 1);
 }
 
+/// Offset Path offsets the area a path fills on the page: the empty middle of a star by the even-odd
+/// rule stays empty, and an inset of two squares that wind alike, one inside the other, is one square.
+#[test]
+fn offset_path_follows_the_fill_rule_of_a_path() {
+    let mut s = session();
+    let mut path = |d: &str| NodeId(s.execute("path.create", &json!({ "d": d })).unwrap()["id"].as_u64().unwrap());
+    let star = path("M50 10L73.51 82.36L11.96 37.64L88.04 37.64L26.49 82.36Z");
+    let nested = path("M110 10h80v80h-80zM130 30h40v40h-40z");
+    let middle = Point::new(50.0, 50.0);
+    for (rule, empty) in [("evenOdd", true), ("nonZero", false)] {
+        for offset in [3, -3] {
+            s.execute("path.setFillRule", &json!({"ids": [star.0], "rule": rule})).unwrap();
+            s.execute("select.set", &json!({"ids": [star.0]})).unwrap();
+            let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": offset})).unwrap());
+            let (p, rule_after) = path_of(&s, r[0]);
+            assert_eq!(!craft_geom::hit::fill_contains(&p.to_bezpath(), rule_after, middle), empty, "{rule} {offset}");
+        }
+    }
+    s.execute("select.set", &json!({"ids": [nested.0]})).unwrap();
+    let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": -3})).unwrap());
+    assert!((area_of(&s, r[0]) - 74.0 * 74.0).abs() < 0.1, "{}", area_of(&s, r[0]));
+}
+
 /// The ids of the objects in the first layer, back to front.
 fn first_layer(s: &Session) -> Vec<NodeId> {
     s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()

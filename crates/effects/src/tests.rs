@@ -9,6 +9,7 @@ mod envelopefx;
 mod imageoutline;
 mod loneanchor;
 mod maskart;
+mod offsetfx;
 mod painted;
 mod placedfx;
 mod rasterfollow;

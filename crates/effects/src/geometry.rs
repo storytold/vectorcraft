@@ -450,6 +450,7 @@ struct Step {
     /// The list the effect is in (the object's, or the index of the fill or stroke whose effects
     /// it is in, [`GeomContext::item`]) and its place among those the chain runs.
     at: (Option<usize>, usize),
+    rule: FillRule,
     bounds: Rect,
     limit: Budget,
     input: PathData,
@@ -463,20 +464,20 @@ impl Steps {
         self.0.is_empty()
     }
 
-    /// What the effect at `at` made of `input` with reference box `bounds` within `limit`, when it
-    /// was given just that last time; else it runs `make` and keeps what it makes.
+    /// What the effect at `at` made of `input`, filled by `rule`, with reference box `bounds` within
+    /// `limit`, when it was given just that last time; else it runs `make` and keeps what it makes.
     fn made(
         &mut self,
         at: (Option<usize>, usize),
-        (input, bounds, limit): (&PathData, Rect, Budget),
+        (input, rule, bounds, limit): (&PathData, FillRule, Rect, Budget),
         make: impl FnOnce() -> Option<PathData>,
     ) -> Option<PathData> {
         let i = self.0.iter().position(|s| s.at == at);
-        if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.bounds == bounds && s.limit == limit && s.input == *input) {
+        if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.rule == rule && s.bounds == bounds && s.limit == limit && s.input == *input) {
             return s.made.clone();
         }
         let made = make();
-        let step = Step { at, bounds, limit, input: input.clone(), made: made.clone() };
+        let step = Step { at, rule, bounds, limit, input: input.clone(), made: made.clone() };
         match i.and_then(|i| self.0.get_mut(i)) {
             Some(s) => *s = step,
             None => self.0.push(step),
@@ -522,6 +523,16 @@ pub(crate) fn chain(
     // `effects` with the Transform effects left out so far hidden: a later one's reference point
     // counts the raster effects as they are then drawn.
     let mut ran = Cow::Borrowed(effects);
+    // Whether a clip, a compound shape or a Pathfinder operation takes the object's path: then its own
+    // effects make that path, whatever effects its fills and strokes have.
+    let region = crate::reshape::PathShapes::on();
+    // Whether an Offset Path comes after all of these: on a fill or stroke, when they are the object's
+    // effects, or on a group around the object.
+    let on_item = |a: &Appearance| a.items.iter().any(|i| crate::paints(i) && crate::offset::offsets(crate::bake::item_effects(i)));
+    let offset_later = crate::raster::LaterGroups::offsets() || (ctx.item.is_none() && !region && ctx.appearance.is_some_and(on_item));
+    // Its copies are then not put together, and the non-zero rule covers them all.
+    let copies = region && ctx.item.and(ctx.appearance).is_some_and(|a| crate::geometry_makes_copies(&a.effects));
+    let last_offset = fx.iter().rposition(|e| crate::offset::offsets([*e]));
     for (at, e) in fx.into_iter().enumerate() {
         if !first {
             b = cur.bounds().unwrap_or(b);
@@ -534,9 +545,16 @@ pub(crate) fn chain(
         let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
         distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
+        // Whether this effect makes copies that an Offset Path takes.
+        let copied = ((offset_later || last_offset.is_some_and(|offset| at < offset)) && e.id == "distort.transform")
+            .then(|| distort::transform_map(b, &p, ctx.seed))
+            .filter(|(_, copies)| *copies > 0);
+        let outline = copied.map(|_| crate::offset::to_copy(cur.clone(), ctx.rule));
+        let source = outline.as_ref().unwrap_or(&cur);
+        let ctx = GeomContext { rule: if copies && e.id == "path.offsetPath" { FillRule::NonZero } else { ctx.rule }, ..*ctx };
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
-                let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
+                let ran = vectorcraft_plugins::effect::cached(plugin, &p, source, b, ctx.rule, ctx.paints())?;
                 // Kept as `apply_one` keeps a plug-in's geometry: only when it fits. The overlay goes
                 // with it, so that the canvas shows nothing for geometry drawing left out.
                 if limit.fits(Budget::of(&ran.path)) {
@@ -547,11 +565,15 @@ pub(crate) fn chain(
                 }
             }
             (Some((_, steps)), None) => {
-                steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
+                steps.made((ctx.item, at), (source, ctx.rule, b, limit), || apply_one(&e.id, &p, source, b, &ctx.at(effects, e), limit, false))
             }
-            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
+            (None, _) => apply_one(&e.id, &p, source, b, &ctx.at(effects, e), limit, false),
         };
         if let Some(next) = next {
+            let next = match copied {
+                Some((m, _)) => crate::offset::united(next, ctx.rule, (m, source.subpaths.len())),
+                None => next,
+            };
             if let Some(c) = carry.as_deref_mut() {
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
@@ -810,7 +832,12 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             }
             #[cfg(test)]
             OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
-            craft_pathops::offset_path(path, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0))
+            match crate::offset_filled(path, ctx.rule, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0)) {
+                Ok(offset) => offset,
+                Err(craft_pathops::PathOpsError::NonFinite) => PathData::default(),
+                // A path too complex to offset stays as it is (#4145).
+                Err(_) => path.clone(),
+            }
         }
         // Outline Object returns the geometry unchanged. Type reaches every geometry effect as its
         // glyph outlines (`reshape::reshape`), so type that carries it is drawn as those outlines.
