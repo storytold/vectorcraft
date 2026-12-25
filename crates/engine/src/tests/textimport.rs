@@ -2258,28 +2258,35 @@ fn a_doc_whose_notes_are_damaged_places_its_other_text() {
 #[test]
 fn doc_notes_count_toward_the_limits_of_the_main_text() {
     let mut s = session();
-    // The main text's 6 characters and a footnote of `len`, whose piece lies outside the stream.
-    let long = |len: u32| {
-        let cps = [0, 6, 6 + len + 1].map(u32::to_le_bytes).concat();
+    // The main text's 6 characters, a footnote of `len` and an endnote of `end` unless that is 0. The
+    // notes' piece lies outside the stream.
+    let long_with = |len: u32, end: u32| {
+        let endnote = (end > 0).then_some(end);
+        let cps = [0, 6, 6 + len + 1 + endnote.map_or(0, |n| n + 1)].map(u32::to_le_bytes).concat();
         let pcd = |fc: u32| [&[0, 0][..], &fc.to_le_bytes(), &[0, 0]].concat();
         // The builder stores the first piece at 900, compressed.
         let plc = [cps, pcd((900 * 2) | 0x4000_0000), pcd(0x00FF_0000)].concat();
         Word97 {
             pieces: vec![("Main\u{2}\r", true)],
             ccp_text: Some(6),
-            stories: [len + 1, 0, 0, 0, 0, 0],
-            note_refs: [vec![(4, 1)], vec![]],
-            note_cps: [vec![0, len, len + 1], vec![]],
+            stories: [len + 1, 0, 0, endnote.map_or(0, |n| n + 1), 0, 0],
+            note_refs: [vec![(4, 1)], endnote.map(|_| (0, 0)).into_iter().collect()],
+            note_cps: [vec![0, len, len + 1], endnote.map_or(vec![], |n| vec![0, n, n + 1])],
             clx: Some([&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat()),
             ..Word97::default()
         }
     };
+    let long = |len: u32| long_with(len, 0);
     let most = 4 << 20;
     let e = place_doc(&mut s, &long(most - 5)).unwrap_err();
     assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
     let left_out = json!(["the Word document's footnotes were left out"]);
     let within = place_doc(&mut s, &long(most - 6));
     assert_eq!(within, Ok(("Main".into(), left_out.clone())), "one character less is within the limit, and this footnote can't be read");
+    // Its characters count all the same when the endnotes are read.
+    let e = place_doc(&mut s, &long_with(most - 8, 3)).unwrap_err();
+    assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
+    assert_eq!(place_doc(&mut s, &long_with(most - 8, 2)).map(|r| r.0), Ok("Main".into()));
     // Two footnotes that start at the same character are damaged, so they are not counted.
     let len = most - 5;
     let damaged = Word97 { note_refs: [vec![(0, 0), (4, 1)], vec![]], note_cps: [vec![0, 0, len, len + 1], vec![]], ..long(len) };

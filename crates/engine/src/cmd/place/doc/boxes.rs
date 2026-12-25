@@ -55,15 +55,23 @@ pub(super) fn show(boxes: &mut [Start], at: usize) -> bool {
 
 /// Adds the text of each text box to `text`, the main text of the WordDocument stream `wd`, whose
 /// tables are in the stream `table`; where each one is. None, and `text` as it was, when the text
-/// boxes are damaged. The main text and the text boxes together may hold [`text::MAX_TEXT`]
-/// characters.
-pub(super) fn append(text: &mut Vec<Char>, wd: &[u8], table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) -> Result<Option<Vec<Start>>> {
+/// boxes are damaged. The characters of the text boxes are added to `stored`, which may be
+/// [`text::MAX_TEXT`].
+pub(super) fn append(
+    text: &mut Vec<Char>,
+    wd: &[u8],
+    table: &[u8],
+    pieces: &[Piece],
+    fib: &Fib,
+    stored: &mut usize,
+    cmd: &str,
+) -> Result<Option<Vec<Start>>> {
     let Some(boxes) = listed(table, pieces, fib, cmd) else { return Ok(None) };
     if boxes.is_empty() {
         return Ok(Some(vec![]));
     }
-    let total = boxes.iter().fold(u64::from(fib.ccp_text), |n, b| n + u64::from(b.cps.end - b.cps.start));
-    if total > text::MAX_TEXT as u64 {
+    *stored = boxes.iter().fold(*stored, |n, b| n.saturating_add((b.cps.end - b.cps.start) as usize));
+    if *stored > text::MAX_TEXT {
         return Err(too_long(cmd));
     }
     let anchors = anchors(text, &boxes, table, fib, cmd);

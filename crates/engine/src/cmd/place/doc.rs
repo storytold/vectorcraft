@@ -163,8 +163,10 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
-    let boxes = boxes::append(&mut text, &wd, &table, &pieces, &fib, cmd)?;
-    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, cmd)?;
+    // The characters the document stores in the texts counted so far, also of ones that can't be read.
+    let mut stored = fib.ccp_text as usize;
+    let boxes = boxes::append(&mut text, &wd, &table, &pieces, &fib, &mut stored, cmd)?;
+    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {
         Some(plc) => runs(&wd, plc, Fkp::Chpx, &mut prl_left, cmd)?,
         None => vec![],
