@@ -147,7 +147,7 @@ fn lister_hides_unlisted(service: bool) -> bool {
 /// [`FontDb::global`]'s catalog, so of two changes the last one stays.
 #[cfg(not(target_arch = "wasm32"))]
 static USER_FONT_DIRS: std::sync::RwLock<UserFontDirs> =
-    std::sync::RwLock::new(UserFontDirs { dirs: Vec::new(), confined: false, real: Vec::new(), place: Vec::new() });
+    std::sync::RwLock::new(UserFontDirs { dirs: Vec::new(), confined: false, real: Vec::new(), place: Vec::new(), write: 0 });
 
 /// The user's font folders ([`set_user_font_dirs`]).
 #[cfg(not(target_arch = "wasm32"))]
@@ -163,6 +163,8 @@ struct UserFontDirs {
     /// real path of its parent ([`own_place`]), which differs from its real path when it was given
     /// as a link.
     place: Vec<PathBuf>,
+    /// The number of the [`set_user_font_dirs_confined`] that set them (0 when none did).
+    write: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,7 +177,7 @@ impl UserFontDirs {
         } else {
             (vec![], vec![])
         };
-        Self { dirs, confined, real, place }
+        Self { dirs, confined, real, place, write: 0 }
     }
 
     /// The folders, each with its real path when it was set when it is confined: the Type 1 search
@@ -201,7 +203,7 @@ impl UserFontDirs {
         if !self.confined {
             return self;
         }
-        let mut kept = Self { dirs: vec![], confined: true, real: vec![], place: vec![] };
+        let mut kept = Self { dirs: vec![], confined: true, real: vec![], place: vec![], write: self.write };
         for ((dir, real), place) in self.dirs.into_iter().zip(self.real).zip(self.place) {
             if real_place(&dir) == real && own_place(&dir) == place {
                 kept.dirs.push(dir);
@@ -261,9 +263,12 @@ pub fn set_user_font_dirs_confined(dirs: Vec<PathBuf>, confined: bool) -> u64 {
         // a database being made on another thread takes these folders too. Making it scans nothing.
         let db = super::FontDb::global();
         // Found on disk before the lock is taken.
-        let dirs = UserFontDirs::new(dirs, confined);
+        let mut dirs = UserFontDirs::new(dirs, confined);
         let mut user = USER_FONT_DIRS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        write_user_font_dirs(&mut user, dirs, &db.catalog)
+        let write = USER_FONT_DIRS_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        dirs.write = write;
+        write_user_font_dirs(&mut user, dirs, &db.catalog);
+        write
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -272,22 +277,21 @@ pub fn set_user_font_dirs_confined(dirs: Vec<PathBuf>, confined: bool) -> u64 {
     }
 }
 
-/// How many times the user's font folders were set. Changed only while [`USER_FONT_DIRS`] is locked
-/// for writing.
+/// The number of the last [`set_user_font_dirs_confined`].
 #[cfg(not(target_arch = "wasm32"))]
 static USER_FONT_DIRS_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Replaces the locked folders `user` with `dirs` and hands them to `catalog` → the number of this write.
+/// Replaces the locked folders `user` with `dirs` and hands them to `catalog`.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_user_font_dirs(user: &mut UserFontDirs, dirs: UserFontDirs, catalog: &Catalog) -> u64 {
+fn write_user_font_dirs(user: &mut UserFontDirs, dirs: UserFontDirs, catalog: &Catalog) {
     *user = dirs;
     FONT_DIRS_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Its next check for installed fonts ([`FontDb::installed_fonts_changed`]) reports the change.
     user.apply(catalog);
-    USER_FONT_DIRS_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
-/// The user's font folders at one time, with their confinement ([`saved_user_font_dirs`]).
+/// The user's font folders at one time, with their confinement and the write that set them
+/// ([`saved_user_font_dirs`]).
 pub struct SavedFontDirs {
     #[cfg(not(target_arch = "wasm32"))]
     user: UserFontDirs,
@@ -301,24 +305,26 @@ pub fn saved_user_font_dirs() -> SavedFontDirs {
     }
 }
 
-/// Puts the folders `saved` back with the confinement they had, only while the write numbered `write`
-/// ([`set_user_font_dirs_confined`]) is the last one → the number of this write, or `None` when the
-/// folders were set since and stay. A confined folder that is elsewhere now is left out. `None` on
-/// wasm.
-pub fn put_back_user_font_dirs(saved: SavedFontDirs, write: u64) -> Option<u64> {
+/// Puts the folders `saved` back with the confinement they had, as the write they were, only while the
+/// write numbered `write` ([`set_user_font_dirs_confined`]) is the one in force → whether it was;
+/// otherwise the folders stay. A confined folder that is elsewhere now is left out. `false` on wasm.
+pub fn put_back_user_font_dirs(saved: SavedFontDirs, write: u64) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let db = super::FontDb::global();
         // Looked up on disk before the lock is taken.
         let dirs = saved.user.still_there();
         let mut user = USER_FONT_DIRS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let last = USER_FONT_DIRS_WRITES.load(std::sync::atomic::Ordering::Relaxed) == write;
-        last.then(|| write_user_font_dirs(&mut user, dirs, &db.catalog))
+        let ours = user.write == write;
+        if ours {
+            write_user_font_dirs(&mut user, dirs, &db.catalog);
+        }
+        ours
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (saved, write);
-        None
+        false
     }
 }
 

@@ -3909,6 +3909,45 @@ fn preferences_taken_back_leave_the_type_settings_another_session_set_since() {
     assert_eq!(vectorcraft_text::user_font_dirs(), std::slice::from_ref(&theirs.0));
 }
 
+/// Process-wide settings that one session's rollback put back are again those of the session that set them, whose own
+/// rollback then takes them back.
+#[test]
+fn settings_put_back_can_be_taken_back_by_the_session_that_set_them() {
+    // All are the whole process's: other tests lay out type, outline strokes and render through them.
+    if !crate::tests::in_own_process("tests::prefs::settings_put_back_can_be_taken_back_by_the_session_that_set_them") {
+        return;
+    }
+    let (first, second) = (crate::tests_links::Folder::new("nested-fonts-first"), crate::tests_links::Folder::new("nested-fonts-second"));
+    let set = |s: &mut Session, exceptions: &str, folder: &std::path::Path, trims: bool, threads: u32| {
+        let values = json!({
+            "hyphenationExceptions": exceptions,
+            "fontsFolder": folder.display().to_string(),
+            "trimInnerStrokeLobes": trims,
+            "renderThreads": threads,
+        });
+        s.execute("prefs.set", &json!({ "values": values })).unwrap();
+    };
+    let now = || {
+        (
+            vectorcraft_text::hyphenation_exceptions(),
+            vectorcraft_text::user_font_dirs(),
+            vectorcraft_render::effects::stroke::trims_inner_lobes_globally(),
+            vectorcraft_render::default_threads_override(),
+        )
+    };
+    let (mut outer, mut inner) = (new_doc(), new_doc());
+    let before = now();
+    let saved_outer = SavedPrefs::of(&outer);
+    set(&mut outer, "ty-pog", &first.0, true, 1);
+    let of_outer = now();
+    let saved_inner = SavedPrefs::of(&inner);
+    set(&mut inner, "hap-pen", &second.0, false, 2);
+    saved_inner.restore(&mut inner);
+    assert_eq!(now(), of_outer);
+    saved_outer.restore(&mut outer);
+    assert_eq!(now(), before);
+}
+
 /// A failed batch leaves the render thread count that another session set, whether its steps changed no
 /// preference that is applied, applied another one, which publishes this session's own count, or set the count.
 #[test]

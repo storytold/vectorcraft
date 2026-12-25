@@ -9,8 +9,11 @@ pub(crate) fn single_threaded_context(w: u16, h: u16) -> RenderContext {
 }
 
 /// Preferred rasterizer thread count set by the app (Preferences → Performance; `None` = automatic),
-/// and how many times it was set.
+/// and the number of the write that made it.
 static THREADS_OVERRIDE: Mutex<(Option<u16>, u64)> = Mutex::new((None, 0));
+
+/// The number of the last [`set_default_threads`].
+static THREADS_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The cores the process may run on, as the app read them from the system; 0 = not known.
 static USABLE_CORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -19,19 +22,25 @@ static USABLE_CORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// the number of this write, which [`put_back_default_threads`] takes.
 pub fn set_default_threads(n: Option<u16>) -> u64 {
     let mut threads = THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner);
-    *threads = (n, threads.1 + 1);
-    threads.1
+    let write = THREADS_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    *threads = (n, write);
+    write
 }
 
-/// [`set_default_threads`], only while the write numbered `write` is the last one → the number of
-/// this write, or `None` when the count was written since and stays.
-pub fn put_back_default_threads(n: Option<u16>, write: u64) -> Option<u64> {
+/// The count in force and the number of the write that made it, for [`put_back_default_threads`].
+pub fn saved_default_threads() -> (Option<u16>, u64) {
+    *THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Puts the count `saved` back as the write it was ([`saved_default_threads`]), only while the write
+/// numbered `write` is the one in force → whether it was; otherwise the count stays.
+pub fn put_back_default_threads(saved: (Option<u16>, u64), write: u64) -> bool {
     let mut threads = THREADS_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner);
-    if threads.1 != write {
-        return None;
+    let ours = threads.1 == write;
+    if ours {
+        *threads = saved;
     }
-    *threads = (n, write + 1);
-    Some(threads.1)
+    ours
 }
 
 /// The count [`set_default_threads`] set last (`None` = automatic).

@@ -1126,7 +1126,7 @@ impl Session {
 struct SavedType {
     fonts_folder: vectorcraft_text::SavedFontDirs,
     fonts_folder_write: Option<u64>,
-    hyphenation_exceptions: String,
+    hyphenation_exceptions: (String, u64),
     hyphenation_write: Option<u64>,
 }
 
@@ -1135,25 +1135,26 @@ impl SavedType {
         Self {
             fonts_folder: vectorcraft_text::saved_user_font_dirs(),
             fonts_folder_write: s.fonts_folder_write,
-            hyphenation_exceptions: vectorcraft_text::hyphenation_exceptions(),
+            hyphenation_exceptions: vectorcraft_text::saved_hyphenation_exceptions(),
             hyphenation_write: s.hyphenation_write,
         }
     }
 
-    /// Each goes back only when `s` set it meanwhile, and one that another session set after that stays.
+    /// Each goes back only when `s` set it meanwhile, and one that another session set after that stays. What goes back
+    /// is again the write of the session that made it, which can take it back itself.
     fn put_back(self, s: &mut Session) {
         if s.fonts_folder_write != self.fonts_folder_write
             && let Some(write) = s.fonts_folder_write
-            && let Some(back) = vectorcraft_text::put_back_user_font_dirs(self.fonts_folder, write)
+            && vectorcraft_text::put_back_user_font_dirs(self.fonts_folder, write)
         {
-            s.fonts_folder_write = Some(back);
+            s.fonts_folder_write = self.fonts_folder_write;
             s.fonts_folder_changed();
         }
         if s.hyphenation_write != self.hyphenation_write
             && let Some(write) = s.hyphenation_write
-            && let Some(back) = vectorcraft_text::put_back_hyphenation_exceptions(&self.hyphenation_exceptions, write)
+            && vectorcraft_text::put_back_hyphenation_exceptions(&self.hyphenation_exceptions, write)
         {
-            s.hyphenation_write = Some(back);
+            s.hyphenation_write = self.hyphenation_write;
             s.hyphenation_changed();
         }
     }
@@ -1180,10 +1181,10 @@ pub(crate) struct SavedPrefs {
     guide_locks_by_default: u64,
     /// The process-wide stroke trimming, which another session can have changed since this one read
     /// its own copy.
-    trims_inner_lobes: bool,
+    trims_inner_lobes: (bool, u64),
     stroke_trimming_write: Option<u64>,
     /// The process-wide render thread count, as the trimming.
-    render_threads: Option<u16>,
+    render_threads: (Option<u16>, u64),
     render_threads_write: Option<u64>,
     type_settings: SavedType,
     /// The plug-in folder last loaded.
@@ -1201,9 +1202,9 @@ impl SavedPrefs {
             deleted_export_presets: s.deleted_export_presets.clone(),
             guides_locked: s.menu.guides_locked,
             guide_locks_by_default: s.guide_locks_by_default,
-            trims_inner_lobes: vectorcraft_render::effects::stroke::trims_inner_lobes_globally(),
+            trims_inner_lobes: vectorcraft_render::effects::stroke::saved_trim_inner_lobes(),
             stroke_trimming_write: s.stroke_trimming_write,
-            render_threads: vectorcraft_render::default_threads_override(),
+            render_threads: vectorcraft_render::saved_default_threads(),
             render_threads_write: s.render_threads_write,
             type_settings: SavedType::now(s),
             plugin_folder: super::plugin::SavedFolder::now(s),
@@ -1229,18 +1230,19 @@ impl SavedPrefs {
             s.menu.guides_locked = self.guides_locked;
         }
         // The process's trimming and render threads, not the session's copies: the two can differ. Each goes back only
-        // when this session set it meanwhile, and one that another session set after that stays.
+        // when this session set it meanwhile, and one that another session set after that stays. What goes back is again
+        // the write of the session that made it, which can take it back itself.
         if s.stroke_trimming_write != self.stroke_trimming_write
             && let Some(write) = s.stroke_trimming_write
-            && let Some(back) = vectorcraft_render::effects::stroke::put_back_trim_inner_lobes(self.trims_inner_lobes, write)
+            && vectorcraft_render::effects::stroke::put_back_trim_inner_lobes(self.trims_inner_lobes, write)
         {
-            s.stroke_trimming_write = Some(back);
+            s.stroke_trimming_write = self.stroke_trimming_write;
         }
         if s.render_threads_write != self.render_threads_write
             && let Some(write) = s.render_threads_write
-            && let Some(back) = vectorcraft_render::put_back_default_threads(self.render_threads, write)
+            && vectorcraft_render::put_back_default_threads(self.render_threads, write)
         {
-            s.render_threads_write = Some(back);
+            s.render_threads_write = self.render_threads_write;
         }
         // A press that is still under way is dropped to the options it began with. One that ended meanwhile has none.
         if s.press_options.is_some() {
@@ -1248,7 +1250,7 @@ impl SavedPrefs {
         }
         if s.prefs == self.prefs {
             self.type_settings.put_back(s);
-            self.plugin_folder.put_back(s);
+            self.plugin_folder.put_back(s, false);
             return None;
         }
         s.note_export_presets(&self.prefs);
@@ -1266,7 +1268,8 @@ impl SavedPrefs {
         }
         s.follow_prefs(&was);
         self.type_settings.put_back(s);
-        self.plugin_folder.put_back(s);
+        let folder_changed = s.prefs.plugins_folder != was.plugins_folder;
+        self.plugin_folder.put_back(s, folder_changed);
         Some(ReplacedPrefs { prefs: was, tool_options: self.tool_options })
     }
 }

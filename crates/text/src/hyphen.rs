@@ -86,6 +86,8 @@ impl Exception {
 struct Exceptions {
     source: String,
     map: HashMap<String, Exception>,
+    /// The number of the [`set_hyphenation_exceptions`] that made the list (0 when none did).
+    write: u64,
 }
 
 fn store() -> MutexGuard<'static, Exceptions> {
@@ -106,7 +108,7 @@ fn parse_list(source: &str) -> Exceptions {
         }
         map.insert(word, ex);
     }
-    Exceptions { source: source.to_string(), map }
+    Exceptions { source: source.to_string(), map, write: 0 }
 }
 
 /// Preferences › Hyphenation › Exceptions: comma-separated words. A word with no hyphens is never
@@ -119,29 +121,39 @@ pub fn set_hyphenation_exceptions(source: &str) -> u64 {
     let list = parse_list(source);
     #[cfg(any(test, feature = "test-fonts"))]
     let _change = crate::test_fonts::font_change();
-    write_exceptions(&mut store(), list)
+    let mut held = store();
+    let write = EXCEPTIONS_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    *held = Exceptions { write, ..list };
+    write
 }
 
-/// [`set_hyphenation_exceptions`], only while the write numbered `write` is the last one → the
-/// number of this write, or `None` when the exceptions were set since and stay.
-pub fn put_back_hyphenation_exceptions(source: &str, write: u64) -> Option<u64> {
-    let list = parse_list(source);
+/// The last string passed to [`set_hyphenation_exceptions`] (empty when none) and the number of that
+/// write, for [`put_back_hyphenation_exceptions`].
+pub fn saved_hyphenation_exceptions() -> (String, u64) {
+    let held = store();
+    (held.source.clone(), held.write)
+}
+
+/// Puts the exceptions `saved` back as the write they were ([`saved_hyphenation_exceptions`]), only
+/// while the write numbered `write` is the one in force → whether it was; otherwise the exceptions
+/// stay.
+pub fn put_back_hyphenation_exceptions(saved: &(String, u64), write: u64) -> bool {
+    let list = Exceptions { write: saved.1, ..parse_list(&saved.0) };
     #[cfg(any(test, feature = "test-fonts"))]
     let _change = crate::test_fonts::font_change();
     let mut held = store();
-    (exceptions_generation() == write).then(|| write_exceptions(&mut held, list))
+    let ours = held.write == write;
+    if ours {
+        *held = list;
+        EXCEPTIONS_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ours
 }
 
-/// Replaces the locked exceptions `held` → the number of this write.
-fn write_exceptions(held: &mut Exceptions, list: Exceptions) -> u64 {
-    *held = list;
-    EXCEPTIONS_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
-}
-
-/// How many times the exceptions were set. Changed only while [`store`] is locked.
+/// How many times the exceptions were set or put back. Changed only while [`store`] is locked.
 static EXCEPTIONS_SET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A number that changes whenever the exceptions are set ([`set_hyphenation_exceptions`]).
+/// A number that changes whenever the exceptions are set or put back.
 pub(crate) fn exceptions_generation() -> u64 {
     EXCEPTIONS_SET.load(std::sync::atomic::Ordering::Relaxed)
 }

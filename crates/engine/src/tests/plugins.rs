@@ -3407,6 +3407,28 @@ fn a_folder_load_that_ended_meanwhile_is_not_put_back_as_loading() {
     assert_eq!(listed["folder"]["loading"], Value::Null, "{listed}");
 }
 
+/// The report of a `plugin.reload` in a batch that fails stays: its plug-ins stay installed.
+#[test]
+fn a_failed_batch_leaves_the_report_of_its_plugin_reload() {
+    // Other tests' `prefs.set` replaces the folder last loaded, which the process keeps.
+    if !in_own_process("a_failed_batch_leaves_the_report_of_its_plugin_reload") {
+        return;
+    }
+    let (set, reloaded) = ("test.engine.batchreload.set", "test.engine.batchreload.reloaded");
+    let (set_folder, _) = store_with("plugin-batch-reload-set", set);
+    let (reloaded_folder, _) = store_with("plugin-batch-reload-reloaded", reloaded);
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"values": {"pluginsFolder": set_folder.0.display().to_string()}}));
+    let steps = json!([
+        {"command": "plugin.reload", "params": {"path": reloaded_folder.0.display().to_string()}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(set) && vectorcraft_plugins::registry::remove(reloaded));
+    assert_eq!(listed["folder"]["loaded"], json!([reloaded]), "{listed}");
+}
+
 /// A folder that another session starts loading after a batch's step set one stays reported when the
 /// batch's preferences are taken back, and its report is kept once it ends.
 #[test]
