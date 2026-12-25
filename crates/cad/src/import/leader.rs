@@ -18,6 +18,8 @@ use super::refs::{Attribute, NO_ARROW, Refs, stored_width};
 
 const SHORT_LEADERS: &str = "leaders without two different points are left out";
 const NO_TEXT_WIDTH: &str = "leaders whose text gives no width come in without the line along it";
+const LEADER_BOXES: &str = "boxes around the text of leaders are left out";
+const ARROW_BLOCKS: &str = "leaders whose arrowhead block is missing come in with a filled arrow";
 const LEADER_BREAKS: &str = "breaks in multileader lines are drawn through";
 const LINE_LOOKS: &str = "multileader lines with a look of their own take their multileader's";
 const LEADER_BLOCKS: &str = "multileaders whose block is missing come in without it";
@@ -40,8 +42,10 @@ const LINE_TO_TIP: [&str; 5] = ["_ARCHTICK", "_OBLIQUE", "_DOTSMALL", "_SMALL", 
 /// What a leader's lines end in.
 enum Head {
     None,
-    /// The closed filled arrow.
-    Filled,
+    /// The closed filled arrow, drawn for a block that the drawing does not define when `missing`.
+    Filled {
+        missing: bool,
+    },
     /// A block (upper case) with its tip at the origin, pointing along x, one unit long.
     Block(String),
 }
@@ -50,10 +54,10 @@ impl Head {
     /// The arrowhead of block record `handle`: the filled arrow when none is named, or the
     /// drawing does not define it.
     fn new(refs: &Refs, handle: Option<u64>) -> Self {
-        match handle.and_then(|h| refs.blocks.get(&h)) {
-            Some(name) if name == NO_ARROW => Self::None,
-            Some(name) => Self::Block(name.clone()),
-            None => Self::Filled,
+        match handle.map(|h| refs.blocks.get(&h)) {
+            Some(Some(name)) if name == NO_ARROW => Self::None,
+            Some(Some(name)) => Self::Block(name.clone()),
+            missing => Self::Filled { missing: missing.is_some() },
         }
     }
 
@@ -61,7 +65,7 @@ impl Head {
     fn covers_line(&self) -> bool {
         match self {
             Self::None => false,
-            Self::Filled => true,
+            Self::Filled { .. } => true,
             Self::Block(name) => !LINE_TO_TIP.contains(&name.as_str()),
         }
     }
@@ -95,7 +99,7 @@ impl Lead {
             let place = Affine::translate(tip.to_vec2()) * Affine::rotate((-back).atan2()) * Affine::scale(self.size);
             match self.head {
                 Head::None => {}
-                Head::Filled => {
+                Head::Filled { .. } => {
                     let corners = [(0.0, 0.0), (-1.0, ARROW_WIDTH / 2.0), (-1.0, -ARROW_WIDTH / 2.0)];
                     self.filled.extend(polygon(&corners.map(|c| place * Point::from(c))));
                 }
@@ -119,6 +123,11 @@ impl Lead {
             line(&mut self.lines, &pts, false);
         }
         true
+    }
+
+    /// Is a filled arrow drawn for a block that the drawing does not define?
+    fn misses_block(&self) -> bool {
+        matches!(self.head, Head::Filled { missing: true }) && !self.filled.elements().is_empty()
     }
 
     /// The lines, in `linetype` when that names one, then the arrowheads.
@@ -163,6 +172,10 @@ impl Converter {
             dim.set(name, tag);
         }
         let pts: Vec<Point> = l.vertices.iter().map(|p| point(*p)).collect();
+        // A gap below 0 asks for a box around the text, wherever that sits.
+        if l.annotation_type == 0 && dim.gap.is_some_and(|gap| gap < 0.0) && l.annotation.is_some_and(|h| refs.is_leader_text(h)) {
+            self.warn(LEADER_BOXES);
+        }
         let mut hook = None;
         // The hook line under (or over) the text, which the file does not store.
         let g = e.groups();
@@ -186,6 +199,9 @@ impl Converter {
         let mut lead = Lead::new(head, dim.scaled(dim.arrow), l.spline);
         if !lead.add(pts, hook) {
             self.warn(SHORT_LEADERS);
+        }
+        if lead.misses_block() {
+            self.warn(ARROW_BLOCKS);
         }
         lead.items(&line_props(own, dim.color, dim.lineweight), dim.linetype.and_then(|h| refs.linetypes.get(&h)))
     }
@@ -213,6 +229,9 @@ impl Converter {
                         self.warn(SHORT_LEADERS);
                     }
                 }
+            }
+            if lead.misses_block() {
+                self.warn(ARROW_BLOCKS);
             }
             out = lead.items(&line_props(own, more.line_color, more.lineweight), more.linetype.and_then(|h| refs.linetypes.get(&h)));
         }

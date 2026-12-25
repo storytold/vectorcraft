@@ -51,6 +51,8 @@ pub(crate) struct Refs {
     mline_names: HashMap<String, usize>,
     /// The widths of the multiline texts of leaders that don't store them, by the text's handle.
     text_widths: HashMap<u64, TextWidth>,
+    /// The multiline texts that leaders point to and that show something, by handle.
+    leader_texts: HashSet<u64>,
 }
 
 /// The width of a multiline text, in drawing units.
@@ -113,6 +115,17 @@ fn text_widths(doc: &model::Document<'_>, styles: &HashMap<String, String>) -> H
             Some((handle, TextWidth::read(e, styles, &mut bytes)?))
         })
         .collect()
+}
+
+/// The multiline texts that the leaders of `doc` point to and that show something, by handle.
+fn leader_texts(doc: &model::Document<'_>) -> HashSet<u64> {
+    let entities = || doc.entities.iter().chain(doc.blocks.iter().flat_map(|b| &b.entities));
+    let wanted: HashSet<u64> = entities().filter(|e| e.kind == "LEADER").filter_map(|e| e.groups().handle(340)).collect();
+    if wanted.is_empty() {
+        return wanted;
+    }
+    let shows = |e: &EntityRecord<'_>| model::Common::read(e.tags).visible && mtext(&model::MText::read(e.tags), e.tags).is_some();
+    entities().filter(|e| e.kind == "MTEXT").filter_map(|e| e.record().handle().filter(|h| wanted.contains(h) && shows(e))).collect()
 }
 
 /// How the drawing shows its points.
@@ -236,8 +249,13 @@ fn upper(name: &str) -> Option<String> {
 impl Refs {
     /// The lookups of `doc`, whose text styles have the font families `styles` (by upper-case name).
     pub fn read(doc: &model::Document<'_>, styles: &HashMap<String, String>) -> Self {
-        let mut refs =
-            Refs { regions: craft_dxf::acis::binary_data(doc), points: points(doc), text_widths: text_widths(doc, styles), ..Refs::default() };
+        let mut refs = Refs {
+            regions: craft_dxf::acis::binary_data(doc),
+            points: points(doc),
+            text_widths: text_widths(doc, styles),
+            leader_texts: leader_texts(doc),
+            ..Refs::default()
+        };
         let defined: HashSet<String> = doc.blocks.iter().filter(|b| !b.name.is_empty()).filter_map(|b| upper(b.name)).collect();
         for (handle, name) in doc.block_names() {
             // The block of the arrowhead "none" is empty: a file may name it without defining it.
@@ -312,6 +330,11 @@ impl Refs {
     /// `None` when the drawing has no such text.
     pub fn text_width(&self, handle: u64) -> Option<f64> {
         self.text_widths.get(&handle).map(TextWidth::get).filter(|w| is_width(*w))
+    }
+
+    /// Is `handle` a multiline text that a leader points to and that shows something?
+    pub fn is_leader_text(&self, handle: u64) -> bool {
+        self.leader_texts.contains(&handle)
     }
 
     /// The style of a multiline: the one its handle names, else the one of its name.

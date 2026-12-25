@@ -491,6 +491,64 @@ fn a_leaders_arrowhead_can_be_a_block() {
 }
 
 #[test]
+fn an_arrowhead_whose_block_is_missing_is_a_filled_arrow_with_a_warning() {
+    // The arrowheads are 10 long on leaders and 5 long on multileaders.
+    let leader = |block: &'static str| {
+        let mut e = LEADER.to_vec();
+        e.extend(overrides(&[("41", (1040, "10")), ("341", (1005, block))]));
+        Parts::entities(&e)
+    };
+    let multileader = |block: &'static str| note(&[(170, "1"), (172, "0"), (342, block)]);
+    // `A3` is a block record without a block, `A9` is nothing, and `0` stands for the filled arrow.
+    for (block, missing) in [("A3", true), ("A9", true), ("0", false)] {
+        for mut p in [leader(block), multileader(block)] {
+            arrow_blocks(&mut p);
+            p.tables.extend([(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "A3"), (2, "_Open30"), (0, "ENDTAB")]);
+            let r = p.open();
+            let parts = parts(&r.document);
+            let [_, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+            assert_eq!(fill(arrow), RED, "{block}");
+            assert_eq!(warned(&r, "arrowhead block is missing"), missing, "{block}: {:?}", r.warnings);
+        }
+    }
+    // One too long for the line is not drawn, so there is nothing to report.
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend(overrides(&[("41", (1040, "51")), ("341", (1005, "A9"))]));
+    let r = p.open();
+    assert_extent(&r.document, &art_only(&r.document), (0.0, 120.0), (0.0, 20.0));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_box_around_a_leaders_text_is_reported() {
+    // The gap asks for the box when it is below 0, above the line or beside it (position 0), but
+    // only a leader (type 0) to a text the drawing has shows one.
+    for (kind, to, gap, position, boxed) in [
+        ("0", "B7", "-2", "1", true),
+        ("0", "B7", "-2", "0", true),
+        ("0", "B7", "2", "1", false),
+        ("0", "B7", "0", "1", false),
+        ("0", "B8", "-2", "1", false),
+        ("3", "B7", "-2", "1", false),
+    ] {
+        let mut p = leader_to_text(to, "30", &[]);
+        p.entities.iter_mut().filter(|t| t.0 == 73).for_each(|t| t.1 = kind);
+        let text = p.entities.iter().position(|t| *t == (0, "MTEXT")).unwrap();
+        p.entities.splice(text..text, overrides(&[("147", (1040, gap)), ("77", (1070, position))]));
+        let r = p.open();
+        assert_eq!(warned(&r, "boxes around"), boxed, "type {kind} to {to}, gap {gap}, position {position}: {:?}", r.warnings);
+    }
+    // Text that is invisible (group 60) or blank has no box; the gap can be the style's own.
+    for (more, text, boxed) in [(vec![], "Drill", true), (vec![(60, "1")], "Drill", false), (vec![], " ", false)] {
+        let mut p = leader_to_text("B7", "30", &more);
+        p.entities.iter_mut().filter(|t| t.0 == 1).for_each(|t| t.1 = text);
+        p.tables.iter_mut().filter(|t| t.0 == 147).for_each(|t| t.1 = "-2");
+        let r = p.open();
+        assert_eq!(warned(&r, "boxes around"), boxed, "{text:?} with {more:?}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn leader_lines_take_the_linetype_their_look_names() {
     let mut leader = LEADER.to_vec();
     leader.extend(overrides(&[("41", (1040, "12")), ("345", (1005, "E1"))]));
