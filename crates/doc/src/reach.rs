@@ -545,7 +545,31 @@ impl StrokeLayer {
                 return true;
             }
         }
-        false
+        self.hits_across_the_edge(bp, rule, p, tol)
+    }
+
+    /// Does this stroke paint an open subpath kept on one side of `bp` ([`Self::open_side`]) within `tol`
+    /// of `p`, which is on the other side of an edge of the fill? What it paints there can end at a corner
+    /// that is nearer to `p` than its distance past the edge and past the stroke together, so the sides of
+    /// a polygon around `p`, cut to the stroke's side, are tested. Its corners are `tol` from `p` and the
+    /// middles of its sides 0.98 times that.
+    fn hits_across_the_edge(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
+        const SIDES: u32 = 16;
+        let Some(inside) = self.open_side(bp).filter(|_| tol > 0.0) else { return false };
+        let (els, reach) = (bp.elements(), self.reach() + tol);
+        let near = |r: &Range<usize>| {
+            let bounds = segments(&els[r.clone()]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b));
+            bounds.is_none_or(|b| b.inflate(reach, reach).contains(p))
+        };
+        let open: Vec<_> = subpaths(bp).into_iter().filter(|(r, closed)| !closed && near(r)).collect();
+        let at_edge = |edge: PathSeg| Shape::bounding_box(&edge).inflate(tol, tol).contains(p) && nearest_point(&edge, p).distance_sq.sqrt() <= tol;
+        if open.is_empty() || !crate::stroke_geometry::fill_edges(bp).any(at_edge) || fill_contains(bp, rule, p) == inside {
+            return false;
+        }
+        let corner = |k: u32| p + Vec2::from_angle(std::f64::consts::TAU * f64::from(k) / f64::from(SIDES)) * tol;
+        let parts = (0..SIDES).flat_map(|k| crate::stroke_geometry::probe_on_side(Line::new(corner(k), corner(k + 1)), bp, rule, inside));
+        let probes = parts.flat_map(|part| open.iter().map(move |(r, closed)| (r.clone(), *closed, part)));
+        self.probes_hit(bp, rule, probes, None)
     }
 
     /// The side of the whole path `bp` that this stroke paints its open subpaths on, `None` for both. The
@@ -624,15 +648,22 @@ impl StrokeLayer {
         if head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_hits_segment(at, out, end, a, b, &probe)) {
             return true;
         }
-        let normal = Vec2::new(-(b.y - a.y), b.x - a.x);
+        self.probes_hit(bp, rule, self.probes(bp, rule, probe), Some(probe))
+    }
+
+    /// Does this stroke along `bp` (filled with `rule`) paint any of the subpaths in `probes` anywhere along
+    /// the line given with it ([`Self::probes`])? The ends of `tested` were tested before.
+    fn probes_hit(&self, bp: &BezPath, rule: FillRule, probes: impl Iterator<Item = (Range<usize>, bool, Line)>, tested: Option<Line>) -> bool {
+        let els = bp.elements();
         let dash_caps = match self.cap {
             LineCap::Butt => None,
             _ if !self.dash.as_ref().is_some_and(Dash::is_dashed) => None,
             LineCap::Round => Some(1.0),
             LineCap::Square => Some(std::f64::consts::SQRT_2),
         };
-        for (r, closed, line) in self.probes(bp, rule, probe) {
+        for (r, closed, line) in probes {
             let (a, b) = (line.p0, line.p1);
+            let normal = Vec2::new(-(b.y - a.y), b.x - a.x);
             let proj = |p: Point| line.eval(line.nearest(p, 1e-9).t);
             let segs = drawn(&els[r.clone()]);
             if segs.is_empty() {
@@ -659,8 +690,8 @@ impl StrokeLayer {
                     continue;
                 }
                 reachable.push(i);
-                // The ends of the whole probe were tested first. Those where the fill cuts it were not.
-                if line != probe && (sub.hits_seg(self, i, a, &mut arclen) || sub.hits_seg(self, i, b, &mut arclen)) {
+                // The ends of a whole probe can have been tested first. Those where the fill cuts it were not.
+                if tested != Some(line) && (sub.hits_seg(self, i, a, &mut arclen) || sub.hits_seg(self, i, b, &mut arclen)) {
                     return true;
                 }
                 for x in seg.intersect_line(line) {
@@ -3617,6 +3648,34 @@ mod tests {
             assert!(hits(0.05, -15.0), "{align:?}: within the tolerance");
             assert!(!hits(0.2, -15.0), "{align:?}: past the tolerance");
             assert!(!hits(0.05, 5.0), "{align:?}: beside the cap");
+        }
+    }
+
+    /// Where the edge of the fill cuts a stroke off, a click past a corner of what is left hits by its
+    /// distance to that corner: (0.06, 0.06) is 0.085 pt away, within a tolerance of 0.1 pt, and (0.08, 0.08)
+    /// is 0.113 pt away. The body covers y from -20 to 20 up to x = 210, or up to 209.99 where its butt end
+    /// stops just before the edge.
+    #[test]
+    fn clicks_past_a_corner_the_fill_cuts_follow_their_distance_to_it() {
+        let flat = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        for profile in [None, Some(flat)] {
+            let what = if profile.is_some() { "with a width profile" } else { "without a width profile" };
+            let st = |align| stroke(40.0, |s| (s.cap, s.align, s.profile) = (LineCap::Butt, align, profile.clone()));
+            for (align, outward) in [(StrokeAlign::Inside, 1.0), (StrokeAlign::Outside, -1.0)] {
+                let bp = line_across_a_closing_edge(400.0);
+                let hits = |past: f64, beside: f64| {
+                    let y = 20.0 + beside;
+                    [y, -y].map(|y| st(align).hits(&bp, FillRule::NonZero, Point::new(210.0 + outward * past, y), 0.1))
+                };
+                assert_eq!(hits(0.06, 0.06), [true; 2], "{align:?} {what}: within the tolerance of the corner");
+                assert_eq!(hits(0.08, 0.08), [false; 2], "{align:?} {what}: past the tolerance of the corner");
+                assert_eq!(hits(0.06, -5.0), [true; 2], "{align:?} {what}: beside the body");
+                assert_eq!(hits(0.12, -5.0), [false; 2], "{align:?} {what}: past the edge");
+            }
+            let short = line_across_a_closing_edge(209.99);
+            let hits = |x: f64, y: f64| st(StrokeAlign::Inside).hits(&short, FillRule::NonZero, Point::new(x, y), 0.1);
+            assert!(hits(210.05, 20.06), "{what}: past the edge and a butt end before it");
+            assert!(!hits(210.08, 20.08), "{what}: past the tolerance of a butt end before the edge");
         }
     }
 
