@@ -317,8 +317,9 @@ impl Libraries {
 
     /// Reads the library again when its file, changed by another program, holds item `at` with other
     /// contents than here or no longer has it: a save would write over that change → the items opened
-    /// for editing that differ in the file, `at` among them; none when `at` is the same there. A file
-    /// that is missing or can't be read is left to the write.
+    /// for editing that differ in the file, `at` among them, once for each document opened for them,
+    /// closed ones included; none when `at` is the same there. A file that is missing or can't be
+    /// read is left to the write.
     fn changed_in_file(&mut self, at: &EditedItem) -> Vec<EditedItem> {
         let Some(file) = self.path(&at.library).and_then(|path| read_library(&path)) else { return vec![] };
         let differs = |at: &EditedItem| file.stored(&at.item).map(|(_, data)| data) != self.stored(at).map(|(_, data)| data);
@@ -1618,10 +1619,14 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
         };
         let differ = s.libraries.changed_in_file(at);
         if !differ.is_empty() {
+            let others = if differ.iter().any(|item| item != at && open_to_edit(s, item)) {
+                ". Other items open for editing were changed or deleted there too"
+            } else {
+                ""
+            };
             for item in &differ {
                 end_edits(s, &item.library, Some(&item.item));
             }
-            let others = if differ.len() > 1 { ". Other items open for editing were changed there too" } else { "" };
             let why = "the item was changed or deleted in the library's file: save the document to a file of its own to keep it";
             return Err(bad(C, format!("{why}{others}")));
         }
@@ -1677,6 +1682,12 @@ fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
         notes.push(format!("the art of the layer “{}”, which does not print, prints in the graphic", layer.display_name()));
     }
     children.iter().for_each(|c| layer_notes(c, notes));
+}
+
+/// Whether a document without a file of its own is open to edit `item`, whether or not the library
+/// still has the item.
+fn open_to_edit(s: &Session, item: &EditedItem) -> bool {
+    s.docs.iter().any(|st| st.path.is_none() && s.libraries.edits.get(&st.uid).and_then(Option::as_ref) == Some(item))
 }
 
 /// Documents open to edit item `item` of library `library` (`None`: any of its items), which was

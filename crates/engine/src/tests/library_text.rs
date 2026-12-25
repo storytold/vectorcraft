@@ -928,6 +928,53 @@ fn a_text_item_changed_in_the_librarys_file_is_not_overwritten() {
     }
 }
 
+/// When another program changed the item, the error of Save adds that other items open for editing
+/// were changed too only when a document is open for one: not for the item itself opened a second
+/// time, and not for an item whose document was closed or has a file of its own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_names_other_changed_items_only_while_they_are_open() {
+    for (how, named) in [("reopened", false), ("closed", false), ("saved to a file", false), ("open", true)] {
+        let dir = vectorcraft_testkit::TempDir::new("library-edit-text-others");
+        let folder = dir.join("libraries");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut s, _) = sale_on_disk(&folder);
+        let second = text(&mut s, "Second");
+        run(&mut s, "library.add", json!({"kind": "text", "ids": [second.0]}));
+        opened(&mut s, if how == "reopened" { "Sale now" } else { "Second" });
+        match how {
+            "open" => {}
+            "saved to a file" => {
+                let own = dir.join("Second.vectorcraft").to_string_lossy().to_string();
+                run(&mut s, "document.save", json!({"path": own}));
+            }
+            _ => {
+                run(&mut s, "file.close", json!({}));
+            }
+        }
+        let id = opened(&mut s, "Sale now");
+        retype(&mut s, id, 0, 4, "Deal");
+
+        let mut other = session();
+        other.libraries.set_dir(Some(folder.to_string_lossy().to_string()));
+        run(&mut other, "library.setCurrent", json!({"library": "Copy"}));
+        for item in ["Sale now", "Second"] {
+            let id = opened(&mut other, item);
+            retype(&mut other, id, 0, 4, "Look");
+            run(&mut other, "document.save", json!({}));
+        }
+
+        let e = refused(&mut s);
+        assert!(e.contains("changed or deleted in the library's file"), "{how}: {e}");
+        assert_eq!(e.contains("Other items open for editing"), named, "{how}: {e}");
+        if how == "open" {
+            s.set_active(1);
+            assert_eq!(s.doc().unwrap().title(), "Second");
+            assert!(s.doc().unwrap().is_dirty(), "its document holds the only copy of the old text");
+        }
+    }
+}
+
 /// A graphic that another program changed in the library's file is not overwritten either.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
