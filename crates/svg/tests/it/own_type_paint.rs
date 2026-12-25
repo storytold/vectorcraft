@@ -230,15 +230,15 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         t.xf = Affine::IDENTITY;
         t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(60.0, 60.0, 240.0, 160.0)), start, end: None };
     };
-    let short = |t: &mut TextObject| {
+    let open = |t: &mut TextObject, length: f64, start: f64| {
         let mut line = BezPath::new();
         line.move_to((20.0, 100.0));
-        line.line_to((60.0, 100.0));
+        line.line_to((20.0 + length, 100.0));
         t.xf = Affine::IDENTITY;
-        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start, end: None };
     };
     type Change<'a> = &'a dyn Fn(&mut TextObject);
-    let cases: [(&str, bool, bool, Change); 10] = [
+    let cases: [(&str, bool, bool, Change); 11] = [
         ("as it is", false, true, &|_| {}),
         ("fewer tspans", true, true, &|_| {}),
         ("fewer tspans, justified", true, false, &|t| t.para.justify = Justify::JustifyLeft),
@@ -251,7 +251,9 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
             circle(t, 0.1);
             t.runs[0].style.underline = true;
         }),
-        ("too long for its path", false, false, &short),
+        // Readers hide the characters before an open path, as the layout does.
+        ("from before an open path", false, true, &|t| open(t, 200.0, -0.1)),
+        ("too long for its path", false, false, &|t| open(t, 40.0, 0.0)),
     ];
     for (name, fewer_tspans, live, change) in cases {
         let mut t = unpainted("Own", 0.0);
@@ -290,6 +292,10 @@ fn own_paint_that_text_cannot_show_stays_on_outlines() {
         ("a blend mode", one(FillLayer { blend: BlendMode::Multiply, ..fill(1.0) })),
         ("an effect", one(FillLayer { effects: vec![blurred], ..fill(1.0) })),
         ("a see-through fill under a stroke", vec![AppearanceItem::Fill(fill(0.5)), AppearanceItem::Stroke(stroke(2.0))]),
+        (
+            "a fill under a see-through stroke",
+            vec![AppearanceItem::Fill(fill(1.0)), AppearanceItem::Stroke(StrokeLayer { opacity: 0.5, ..stroke(2.0) })],
+        ),
         ("a dashed stroke", line(StrokeLayer { dash, ..stroke(2.0) })),
         ("an outside stroke", line(StrokeLayer { align: StrokeAlign::Outside, ..stroke(2.0) })),
     ] {
