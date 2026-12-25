@@ -77,10 +77,13 @@ pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Opti
 }
 
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
-/// its paints and clipping geometry.
+/// its paints and clipping geometry. An image or gradient mesh with geometry effects becomes one path
+/// of its reshaped region; an image with a fill or stroke of its own that paints a shape
+/// ([`crate::has_item_geometry`]) stays an image, as that path would not paint it.
 pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
     match n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
+        NodeKind::Image(_) | NodeKind::Mesh(_) if !crate::has_item_geometry(n) => crate::clip::with_clip_effects_applied(n),
         _ => None,
     }
 }
@@ -232,6 +235,10 @@ pub fn expanded_clipping_live_group(doc: &Document, n: &Node, frame_placed: bool
     let free = (0..=used.len()).find(|i| !used.contains(i)).unwrap_or_default();
     let prefix = format!("{KEPT}{free}:");
     let appearance = |n: &Node| {
+        // The shapes an image's own fills and strokes paint would add to the region its frame gives.
+        if matches!(n.kind, NodeKind::Image(_)) && crate::has_item_geometry(n) {
+            return None;
+        }
         let mut instances = false;
         // Only 3D effects draw the art of the instances in their object.
         if crate::has_solid(n) || crate::has_revolve(n) {
