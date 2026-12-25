@@ -3392,6 +3392,19 @@ fn a_paste_waiting_on_a_press_whose_release_was_lost_is_pasted() {
     assert!(app.ui.status.is_empty(), "{}", app.ui.status);
 }
 
+/// The Home screen shown during a press the canvas gave the tool draws no canvas for its release to reach: the press is
+/// dropped there once no button is down, so nothing waits for it.
+#[test]
+fn the_home_screen_drops_a_press_whose_release_was_lost() {
+    let mut app = paste_during_a_press();
+    app.canvas.grab = Some(craft_geom::Point::new(350.0, 250.0));
+    app.ui.home = Some(crate::menus::home_key(&app));
+    canvas_frame(&mut app, vec![]);
+    assert!(crate::menus::home_showing(&app), "the Home screen shows");
+    assert!(app.canvas.grab.is_none() && !app.session.pointer_held() && !app.session.tool_busy(), "the lost press is dropped");
+    assert!(!crate::canvas::edit_in_progress(&app), "nothing waits for it");
+}
+
 /// A paste still waits for a drag the user holds on the canvas, frame after frame, and goes in once it is released.
 #[test]
 fn a_paste_waits_for_a_drag_held_on_the_canvas() {
