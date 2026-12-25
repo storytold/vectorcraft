@@ -637,7 +637,7 @@ fn recover_placed(
     let mut recoverable = BTreeSet::new();
     with_brush_art(out).visit_stored_where(
         |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-        |n| {
+        |n, _| {
             if let NodeKind::PlacedDocument(p) = &n.kind
                 && let Some(blob) = out.images.get(&p.key)
             {
@@ -679,7 +679,7 @@ fn recover_placed(
             }
             with_brush_art(source).visit_stored_where(
                 |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root),
-                |n| {
+                |n, _| {
                     let NodeKind::PlacedDocument(p) = &n.kind else { return };
                     if !recoverable.contains(&p.key)
                         || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone()))
@@ -821,7 +821,7 @@ fn load_placed_file(
         let mut nested = false;
         super::super::links::with_brush_art(&opened.doc).visit_stored_where(
             |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-            |n| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
+            |n, _| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
         );
         if !nested {
             return None;
@@ -1017,7 +1017,8 @@ pub(in crate::cmd) fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 
 
 /// Placed document `id` in the object tree of `d` replaced by an editable copy of its art, as
 /// [`expand`] gives, from its file as `read` already. Its own fills and strokes are dropped: a
-/// placed document draws only its file's art, and a group would paint them. With `boxed`, art whose
+/// placed document draws only its file's art, and a group would paint them. So are its visible
+/// Pathfinder effects ([`Node::effects_as_group`]). With `boxed`, art whose
 /// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of
 /// that box, so that an envelope around it and type wrapped around it measure what they measured
 /// before. → whether the art has a size to be placed by.
@@ -1045,6 +1046,7 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
     out.appearance.items.clear();
     out.appearance.contents_index = None;
     out.kind = art.kind;
+    out.appearance.effects = n.effects_as_group();
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     Ok(true)
 }

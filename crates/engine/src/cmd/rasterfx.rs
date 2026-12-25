@@ -681,11 +681,12 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 /// art of the object's own Rasterize effect when that is its only one ([`rasterize_effect_image`]);
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
-    if !below && let Some((art, r, _)) = rasterize_effect_art(d, n) {
+    if !below && let Some((mut art, r, _)) = rasterize_effect_art(d, n) {
+        // Measured as Object › Rasterize measures it, hidden art as if shown.
+        art.visible = true;
         if draws_view_items_alone(d, &art) {
             return 0;
         }
-        // Measured as Object › Rasterize measures it.
         let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
         let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
@@ -840,14 +841,12 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
             // color.
             e.image_quad = None;
             (e.colorize, e.colorize_overprint) = (None, false);
-            if matches!(image.kind, NodeKind::Group { .. }) {
-                // A group of images is none of the kinds of group `v` may have been.
-                (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
-                (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
-                (e.compound_shape, e.type_outlines) = (false, false);
-                // Nor does it clip by its members' overlap or come apart on Release.
-                (e.clip_intersect, e.clip_wrapper) = (false, false);
-            }
+            // An image or a group of images is none of the kinds of group `v` may have been.
+            (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
+            (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
+            (e.compound_shape, e.type_outlines) = (false, false);
+            // Nor does it clip by its members' overlap or come apart on Release.
+            (e.clip_intersect, e.clip_wrapper) = (false, false);
         }
         if matches!(image.kind, NodeKind::Group { .. }) {
             // Its images don't knock each other out.
@@ -1181,7 +1180,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         return Some(prepared);
     }
     if n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
@@ -1273,7 +1272,7 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     }
     if n.visible
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.

@@ -1153,8 +1153,12 @@ impl Writer<'_> {
     /// is such a part, because the pieces alone may leave room for it. Groups in one another's masks
     /// aren't each tried again.
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
+        // The definitions that the group's masks ask for stay when it is taken out again, so they are
+        // written before the marks: the stories of type in those masks go with the group.
+        self.define_asked_symbols(n);
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
-        let (bound, assets, defined, texts) = (self.bound.len(), self.asset_order.len(), self.defined_symbols.len(), self.texts.written());
+        let (bound, assets) = (self.bound.len(), self.asset_order.len());
+        let (texts, typed) = (self.texts.written(), self.typed_definitions);
         if self.styled_object(&pieces(n), applied, name, None) == Styling::Written {
             return true;
         }
@@ -1163,10 +1167,7 @@ impl Writer<'_> {
         self.forget_left_out(charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
-        // A definition written since may name some of the stories.
-        if self.defined_symbols.len() == defined {
-            self.texts.take_back(texts);
-        }
+        self.texts_back(texts, typed);
         (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
         self.applied_groups.remove(&n.id);
         false
@@ -1254,6 +1255,9 @@ impl Writer<'_> {
             }
             let charges = self.charges();
             let Some(name) = self.object_style(n, orig) else { return false };
+            // The definitions that its opacity masks and those in its brushes' art ask for stay when it
+            // is taken out again; the stories of type in those masks go with it.
+            self.define_mask_symbols(orig);
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
             let styling = self.styled_object(&look, orig, &name, None);
             if styling != Styling::Written {
@@ -1278,7 +1282,9 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            let (before, typed_definitions) = (self.texts.written(), self.typed_definitions);
+            // As for the objects above.
+            self.define_mask_symbols(orig);
+            let (before, definitions) = (self.texts.written(), self.typed_definitions);
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let styling = match (&name, &typed) {
@@ -1286,7 +1292,7 @@ impl Writer<'_> {
                 _ => None,
             };
             if styling != Some(Styling::Written) {
-                self.texts_back(before, typed_definitions);
+                self.texts_back(before, definitions);
             }
             if styling == Some(Styling::Cut) {
                 name = None;
@@ -1366,6 +1372,7 @@ impl Writer<'_> {
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
         let (bound_before, assets) = (self.bound.len(), self.asset_order.len());
+        let (texts, definitions) = (self.texts.written(), self.typed_definitions);
         let (placed, was_typed, wrap_moved, deform) = (self.placed, self.typed, self.wrap_moved, self.deform);
         let (wrote_fixed, wrote_pattern, inner_scale) = (self.wrote_fixed, self.wrote_pattern, self.inner_scale);
         let entries = (self.root_entries.clone(), self.instance_entries.clone(), self.blend_role.clone());
@@ -1480,6 +1487,8 @@ impl Writer<'_> {
         self.give_back(charges, &lines);
         self.bound.truncate(bound_before);
         self.assets_back(assets);
+        // Type in the masks of its members, or in its own.
+        self.texts_back(texts, definitions);
         (self.state, self.gs, self.block_start, self.block_end) = (state, gs, block_start, block_end);
         (self.placed, self.typed, self.wrap_moved, self.deform) = (placed, was_typed, wrap_moved, deform);
         (self.wrote_fixed, self.wrote_pattern, self.inner_scale) = (wrote_fixed, wrote_pattern, inner_scale);

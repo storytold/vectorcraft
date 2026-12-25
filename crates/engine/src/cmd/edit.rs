@@ -2130,10 +2130,11 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 d.carry_set_densities(n, &c, &clip.set_densities);
                 imported.apply(&mut c, d);
                 let marks = board_ids.iter().any(|(from, to)| super::addons::retag_screen_marks(&mut c, *from, *to));
-                let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag, ..Default::default() };
+                let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag || clip.foreign, ..Default::default() };
                 if xf != Affine::IDENTITY {
                     // A cross-document drag carries the graphic's appearance with it,
                     // including the pattern phase, independently of transform-tool settings.
+                    // So does art read from another app's data.
                     c.transform(xf, sc);
                 }
                 let layer = match remembered.get(k) {

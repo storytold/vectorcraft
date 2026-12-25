@@ -23,7 +23,7 @@ use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
-use craft::ui::shell::{AppShell, CanvasPanel, Slot};
+use craft::ui::shell::{AppShell, CanvasPanel, Slot, SlotSize};
 use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
 use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
@@ -153,6 +153,7 @@ impl VectorcraftApp {
                 worker: None,
                 worker_started: false,
                 slices: None,
+                slice_reach: None,
                 print_tiling: None,
                 print_tiling_failed: None,
                 print_ppd_watch: Default::default(),
@@ -199,6 +200,8 @@ impl VectorcraftApp {
                 brush_rest: None,
                 brush_press: false,
                 escaped_press: false,
+                screen_press: None,
+                screen_sample: None,
                 press_selection: None,
                 pressed_at: None,
                 pointer_presses_at: None,
@@ -305,8 +308,11 @@ impl VectorcraftApp {
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
+            retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            artcraft_account: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             font_library: Default::default(),
@@ -515,7 +521,10 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
+        // Before the search done as well: a marquee's result is not for a scan mode that another tool ended.
+        crate::panels::retype::scan::sync(self);
         retype_runs::poll(self);
+        crate::panels::retype::scan::sync(self);
         crate::panels::retype::similar::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
         // pass does.
@@ -791,6 +800,8 @@ impl VectorcraftApp {
         crate::menus::reveal_covered_changes(self);
         // A selection made on the canvas drops the rows picked in the Links panel, which may be closed.
         crate::panels::links::drop_stale_picks(self);
+        // So does a graphic deleted outside a command (a script), with the 3D and Materials panel closed.
+        crate::panels::three_d::drop_stale_pick(self);
         crate::scripts_menu::poll(self, ctx);
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An
@@ -877,6 +888,7 @@ impl VectorcraftApp {
         crate::language_packs::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
+        crate::artcraft_account::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1098,6 +1110,13 @@ impl VectorcraftApp {
                 |app| chrome::hint_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::hint_bar(app, ui);
+                },
+            )
+            .bottom(
+                Slot::new(chrome::DOCUMENT_BAR_SLOT).size(SlotSize::Content).visible(chrome::document_bar_visible(self)),
+                |app| chrome::document_bar_version(app, &ctx),
+                |ui, _cx, app: &mut VectorcraftApp| {
+                    chrome::document_bar(app, ui);
                 },
             )
             .window_title(window_title)

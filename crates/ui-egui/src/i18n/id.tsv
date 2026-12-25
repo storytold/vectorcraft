@@ -3623,9 +3623,9 @@ digits	Malayalam	Malayalam
 	Auto-Rotate (turn the paper to each artboard)	Rotasi otomatis (putar kertas ke setiap artboard)
 	Automatic flatness	Flatness otomatis
 	Can't print these settings: see the Summary	Tidak dapat mencetak dengan pengaturan ini: lihat Ringkasan
-	CMYK colours print with their own values; off, they go through the colour settings too.	Warna CMYK dicetak dengan nilainya sendiri; bila nonaktif, warna tetap melalui pengaturan warna.
+	CMYK colors print with their own values; off, they go through the color settings too.	Warna CMYK dicetak dengan nilainya sendiri; bila nonaktif, warna tetap melalui pengaturan warna.
 	Collate	Susun
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Warna komposit dikonversi ke profil ini; separasi memisah dengannya bila merupakan profil CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Warna komposit dikonversi ke profil ini; separasi memisah dengannya bila merupakan profil CMYK.
 	Convert All Spot Colors to Process	Konversi semua warna spot menjadi proses
 	Convert {name} to process	Konversi {name} menjadi proses
 	Keep {name} as spot	Pertahankan {name} sebagai spot
@@ -3640,7 +3640,7 @@ digits	Malayalam	Malayalam
 	Flatness:	Flatness:
 	Frequencies and angles are the output device's to apply.	Frekuensi dan sudut diterapkan oleh perangkat keluaran.
 	General › Placement › X	Umum › Penempatan › X
-	How colours outside the press's gamut are separated.	Cara warna di luar gamut mesin cetak dipisahkan.
+	How colors outside the press's gamut are separated.	Cara warna di luar gamut mesin cetak dipisahkan.
 	Ignore Artboards (all the art as one page)	Abaikan artboard (semua karya seni sebagai satu halaman)
 	Image:	Gambar:
 	Marks and Bleed	Marka dan bleed
@@ -5033,6 +5033,176 @@ effect	Points	Titik
 	Difference	Difference
 	Flatten Transparency	Ratakan transparansi
 	Fonts	Font
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Terapkan {style}
+	Available to all apps	Tersedia untuk semua aplikasi
+	Cancel the download	Batalkan unduhan
+	Cancel the download of {style}	Batalkan unduhan {style}
+	Couldn't save where this family should be available: {error}	Tidak dapat menyimpan tempat keluarga font ini seharusnya tersedia: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Dibiarkan di folder font sistem karena salinannya telah berubah: {files}
+	Couldn't copy to your system's fonts folder: {error}	Tidak dapat menyalin ke folder font sistem: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Tidak disalin ke folder font sistem karena sudah ada file dengan nama yang sama: {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Tidak disalin ke folder font sistem: {file} sudah memakai nama font {name}
+	Couldn't download	Tidak dapat mengunduh
+	Couldn't install	Tidak dapat memasang
+	Couldn't remove	Tidak dapat menghapus
+	Couldn't update system fonts	Tidak dapat memperbarui font sistem
+	Designed by {designer}	Dirancang oleh {designer}
+	Downloading	Mengunduh
+	Install All	Pasang Semua
+	Install for All Apps	Pasang untuk Semua Aplikasi
+	More Install All options	Opsi Pasang Semua lainnya
+	Install for Craft Apps Only	Pasang Hanya untuk Aplikasi Craft
+	Install {style}	Pasang {style}
+	Installed on this system	Terpasang di sistem ini
+	Installing	Memasang
+	Keep in Craft apps only	Simpan hanya di aplikasi Craft
+	Kept in Craft apps only	Hanya tersimpan di aplikasi Craft
+	Languages · {n}	Bahasa · {n}
+	{list} and {n} more	{list} dan {n} lainnya
+	License	Lisensi
+	License text	Teks lisensi
+	Loading…	Memuat…
+	Make available to all apps	Sediakan untuk semua aplikasi
+	No styles	Tidak ada gaya
+	Not curated	Belum ditinjau
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Keluarga font ini berasal dari sumber yang Anda tambahkan ({url}). Craft tidak meninjau font dari sumber itu maupun lisensinya.
+	Select a font to see its styles.	Pilih font untuk melihat gayanya.
+	Notice	Pemberitahuan hukum
+	Only in Craft apps: {reason}	Hanya di aplikasi Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Pratinjau mengunduh font ini ({size}) untuk sesi ini tanpa memasangnya.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Hapus Semua
+	Remove {style}	Hapus {style}
+	Removing	Menghapus
+	Retry	Coba lagi
+	Show License Text	Tampilkan Teks Lisensi
+	Show Notice	Tampilkan Pemberitahuan Hukum
+@plural	{n} style|{n} styles	{n} gaya
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} gaya terpasang
+	Some styles haven't been copied to your system's fonts folder yet	Beberapa gaya belum disalin ke folder font sistem
+	System fonts are removed with your system's own font tools.	Font sistem dihapus dengan alat font milik sistem Anda sendiri.
+	Remove it with your system's font tools	Hapus dengan alat font sistem Anda
+	Updating system fonts	Memperbarui font sistem
+	Upstream: {url}	Proyek asal: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Tidak dapat menghapus salinan dari folder font sistem: {error}
+	Preview of {family} unavailable	Pratinjau {family} tidak tersedia
+	Unavailable	Tidak tersedia
+	Add a source	Tambahkan sumber
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Sumber yang Anda tambahkan tidak ditinjau: tambahkan hanya indeks yang Anda percayai. Setiap font tetap diperiksa terhadap indeksnya sebelum digunakan.
+	Added. It downloads once downloads are allowed.	Ditambahkan. Sumber ini akan diunduh setelah unduhan diizinkan.
+	Allow downloads to update	Izinkan unduhan untuk memperbarui
+	Changed since added	Berubah sejak ditambahkan
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Indeks di alamat ini bukan indeks yang pertama kali diunduh dari sana. Periksa sumber ini sebelum memasang font darinya.
+	The source couldn't be added: {error}	Sumber tidak dapat ditambahkan: {error}
+	The source couldn't be removed: {error}	Sumber tidak dapat dihapus: {error}
+	Downloading the sources…	Mengunduh sumber…
+@plural	{n} family|{n} families	{n} keluarga font
+	Index address	Alamat indeks
+	Font list from {date}	Daftar font tanggal {date}
+	Remove {source}	Hapus {source}
+	Font sources	Sumber font
+	Update sources	Perbarui sumber
+	All categories	Semua kategori
+	All sources	Semua sumber
+	Allow Downloads	Izinkan Unduhan
+	Allow font downloads	Izinkan unduhan font
+	Alphabet	Alfabet
+	Answer the question about downloads first.	Jawab dulu pertanyaan tentang unduhan.
+	Any language	Bahasa apa pun
+	Any script	Aksara apa pun
+	Apply {family}	Terapkan {family}
+	Cancel the download of {family}	Batalkan unduhan {family}
+	Families	Keluarga font
+	Clear Filters	Bersihkan Filter
+	Clear Search	Bersihkan Pencarian
+	Keep fonts in Craft apps only	Simpan font hanya di aplikasi Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Jika nonaktif, Pasang juga menyalin font ke folder font sistem untuk semua aplikasi. Font yang sudah terpasang mempertahankan pengaturannya sendiri.
+	From each font's source, only when you install or preview a font.	Dari sumber setiap font, hanya saat Anda memasang atau melihat pratinjau font.
+	Downloads are off	Unduhan nonaktif
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Font yang belum terpasang menampilkan contoh setelah Anda melihat pratinjaunya. Tidak ada yang diunduh sampai Anda mengizinkannya.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Filter sedang mempersempit daftar. Bersihkan filter untuk mencari di semua font.
+@plural	Filters: {n} on|Filters: {n} on	Filter: {n} aktif
+	Hide installed fonts	Sembunyikan font terpasang
+	The font indexes can't be read: {error}	Indeks font tidak dapat dibaca: {error}
+	Install {family}	Pasang {family}
+	Fonts you install from Browse go here, for every Craft app.	Font yang Anda pasang dari Telusuri muncul di sini, untuk semua aplikasi Craft.
+	Installed from {source}	Terpasang dari {source}
+	The {source} family of this name is installed. Install offers to replace it.	Keluarga font dengan nama ini sudah terpasang dari {source}. Pasang akan menawarkan untuk menggantinya.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Semua aplikasi Craft menggunakan font di penyimpanan font. Font sistem ditambahkan dan dihapus dengan alat font milik sistem Anda sendiri.
+	Nothing is installed until you allow downloads.	Tidak ada yang dipasang sampai Anda mengizinkan unduhan.
+	Can't open the font list	Tidak dapat membuka daftar font
+	The list on this computer is damaged. Your installed fonts still work.	Daftar di komputer ini rusak. Font yang terpasang tetap berfungsi.
+	A newer font list couldn't be used in full, so the list in use stays.	Daftar font yang lebih baru tidak dapat digunakan sepenuhnya, jadi daftar yang sedang dipakai dipertahankan.
+	A newer font list needs an app update.	Daftar font yang lebih baru memerlukan pembaruan aplikasi.
+	A newer font list failed its check, so it wasn't used.	Daftar font yang lebih baru tidak lolos pemeriksaan, jadi tidak digunakan.
+	The font list offered is older than the one in use, so it wasn't used.	Daftar font yang ditawarkan lebih lama daripada yang sedang dipakai, jadi tidak digunakan.
+	Couldn't check for a newer font list. Showing the built-in list.	Tidak dapat memeriksa daftar font yang lebih baru. Menampilkan daftar bawaan.
+	Couldn't check for a newer font list. Showing the list from {date}.	Tidak dapat memeriksa daftar font yang lebih baru. Menampilkan daftar tanggal {date}.
+	Loading fonts…	Memuat font…
+	Looking for installed fonts…	Mencari font terpasang…
+	More options for {family}	Opsi lainnya untuk {family}
+	{shown} of {total} families	{shown} dari {total} keluarga font
+	No installed fonts match	Tidak ada font terpasang yang cocok
+	No fonts match	Tidak ada font yang cocok
+	No fonts match “{text}”	Tidak ada font yang cocok dengan “{text}”
+	This family comes from a source you added. Craft doesn't review it.	Keluarga font ini berasal dari sumber yang Anda tambahkan. Craft tidak meninjaunya.
+	You're offline	Anda sedang offline
+	Samples load when you reconnect.	Contoh akan dimuat saat Anda tersambung kembali.
+	Font previews are unavailable	Pratinjau font tidak tersedia
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Tidak dapat menjangkau server pratinjau {server}: {error}. Periksa alamatnya di Pengaturan → Lanjutan.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {percent}% dari {size}
+	Remove…	Hapus…
+	Try {family} again	Coba lagi untuk {family}
+	Same name installed	Nama yang sama sudah terpasang
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Font yang dipasang di luar penyimpanan font sudah memakai nama ini. Hapus font tersebut dengan alat font sistem Anda untuk memasang yang ini.
+	Sample Text	Teks Contoh
+@id	fontsBrowse.script	Aksara
+	Search fonts	Cari font
+	Search installed fonts	Cari font terpasang
+	Selected text	Teks terpilih
+	Sentence	Kalimat
+	Show Details	Tampilkan Detail
+	Show Installed	Tampilkan yang Terpasang
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} sumber font tidak dapat dimuat
+	Try Again	Coba Lagi
+	Try another name.	Coba nama lain.
+	Your text	Teks Anda
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} berukuran {size} dari {source}. Jawaban Anda berlaku untuk semua aplikasi ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} berukuran {size} dari {host}, server milik {source}, sumber yang Anda tambahkan. Jawaban Anda berlaku untuk semua aplikasi ArtCraft.
+	Allow font downloads?	Izinkan unduhan font?
+	Downloads stay allowed until you turn them off.	Unduhan tetap diizinkan sampai Anda menonaktifkannya.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager mengunduh {family} ({size}) dari {source} dan memeriksa setiap file sebelum menggunakannya.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager mengunduh {family} ({size}) dari {host}, server milik {source}, sumber yang Anda tambahkan, dan memeriksa setiap file sebelum menggunakannya.
+	Download from {source}?	Unduh dari {source}?
+	The Craft apps only setting couldn't be applied: {error}	Pengaturan hanya untuk aplikasi Craft tidak dapat diterapkan: {error}
+	Download canceled.	Unduhan dibatalkan.
+	{family} is installed.	{family} telah terpasang.
+	Font store	Penyimpanan font
+	Handwriting	Tulisan tangan
+	Monospace	Monospasi
+	There are no font files to remove.	Tidak ada file font untuk dihapus.
+	Not Now	Jangan Sekarang
+	Only you can make this change, with your own click or key press. An automation client can't.	Hanya Anda yang dapat membuat perubahan ini, dengan klik atau penekanan tombol Anda sendiri. Klien otomatisasi tidak dapat melakukannya.
+	{family} couldn't be removed: {error}	{family} tidak dapat dihapus: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Aplikasi Craft berhenti menggunakan font ini. Dokumen yang menggunakannya akan menampilkan font lain sebagai gantinya.
+	Remove {family}?	Hapus {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} sudah terpasang dari {installed}. Ganti dengan versi {source}?
+	Replace {family}?	Ganti {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{family} dari {installed} sedang dipasang. Setelah selesai, Anda dapat menggantinya dengan versi {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Font dari {installed} sedang dihapus. Coba lagi setelah selesai.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Font yang dipasang di luar penyimpanan font sudah memakai nama {family} atau salah satu gayanya, dan penyimpanan font tidak dapat menggantinya. Untuk memasang versi {source}, hapus dulu font tersebut dengan alat font sistem Anda.
+	{family} can't be installed	{family} tidak dapat dipasang
+	Sans serif	Sans serif
+	Serif	Serif
+	The download setting couldn't be saved: {error}	Pengaturan unduhan tidak dapat disimpan: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Font untuk {families} tidak dapat diperbarui di folder font sistem. Buka keluarga font untuk melihat penyebabnya.
+	Your system's fonts folder couldn't be updated: {error}	Folder font sistem tidak dapat diperbarui: {error}
 	Off	Nonaktif
 	above	di atas
 	Square	Persegi

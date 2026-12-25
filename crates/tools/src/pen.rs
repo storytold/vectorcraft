@@ -489,6 +489,14 @@ impl Tool for PenTool {
             PointerKind::Down => self.snap.press(cx, ev.pos, drawn.as_slice(), from.as_ref()),
             _ => ev.pos,
         };
+        // A press on an anchor takes it, not the whole pixel beside it.
+        if matches!(ev.kind, PointerKind::Move | PointerKind::Down)
+            && cx.smart_guides
+            && cx.snaps_to_pixel(PixelOp::Drawing)
+            && let Some(at) = anchor_under(cx, active, (ev.pos, p), ev.mods, tol)
+        {
+            self.snap.label(at, "anchor");
+        }
         match ev.kind {
             PointerKind::Move => {
                 self.hover = Some(p);
@@ -993,6 +1001,67 @@ fn click_end(cx: &ToolContext, (id, si, first, last): (NodeId, usize, Point, Poi
         Some(joined) => Some(joined),
         None => Some((h, h)),
     }
+}
+
+/// Where the first (`at_first`) or last anchor of subpath `si` of path `id` is, as [`open_end_at`] gives
+/// an end.
+pub(crate) fn end_point(cx: &ToolContext, (id, si, at_first): (NodeId, usize, bool)) -> Option<Point> {
+    let sp = crate::drawn::subpath(cx.doc, id, si)?;
+    let end = if at_first { sp.anchors.first() } else { sp.anchors.last() };
+    end.map(|a| a.p)
+}
+
+/// Where the anchor that a press at `raw`, which the snap puts at `snapped`, takes is, within `tol`, in
+/// the order the press looks: the first anchor of the path being drawn (`active`), which closes it;
+/// with Alt an anchor the Anchor Point tool converts, or none when it takes a handle end or a segment
+/// ([`alt_converts`]); a path end ([`end_under`]); or while no path is drawn a point of a selected
+/// blend's spine ([`spine_click`]) or an anchor Auto Add/Delete deletes ([`auto_add_delete`]).
+fn anchor_under(
+    cx: &ToolContext,
+    active: Option<(NodeId, usize, Point, Point, Point)>,
+    (raw, snapped): (Point, Point),
+    m: Mods,
+    tol: f64,
+) -> Option<Point> {
+    let at = |(id, si, ai)| crate::drawn::anchor(cx.doc, id, si, ai).map(|a| a.p);
+    if let Some((id, si, first, last, _)) = active {
+        let closing_end = last_anchor(cx, id, Some(si)).filter(|(_, ai)| *ai > 0).map(|_| first);
+        if pick_endpoint(closing_end, last, raw, tol, Endpoint::First) == Some(Endpoint::First) {
+            return Some(first);
+        }
+    }
+    if alt_converts(cx, raw, m) {
+        let point = cx.point_tol();
+        let anchor = || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), raw, point).and_then(at);
+        return if hit_handle_over(cx, raw, point, || shown_anchor_owners(cx)).is_some() { None } else { anchor() };
+    }
+    if let Some(end) = [raw, snapped].into_iter().find_map(|at| end_under(cx, active, at, tol)) {
+        return Some(end);
+    }
+    if active.is_some() {
+        return None;
+    }
+    for (_, spine) in crate::direct::selected_spines(cx) {
+        if let Some((_, _, a)) = spine.anchors().find(|(_, _, a)| a.p.distance(snapped) <= tol) {
+            return Some(a.p);
+        }
+    }
+    let deletes = cx.auto_add_delete && !m.shift;
+    deletes.then(|| crate::draw2::anchor_in(cx, editable_anchor_owners(cx), raw, tol)).flatten().and_then(at)
+}
+
+/// Where the path end that a click at `p` takes is, within `tol`: an end of the path being drawn
+/// (`active`), or while none is drawn of the selected path, else an end of another open path
+/// ([`open_end_at`]). Of two ends as near, the click closes the path being drawn at its first one and
+/// continues a selected path from its last one.
+fn end_under(cx: &ToolContext, active: Option<(NodeId, usize, Point, Point, Point)>, p: Point, tol: f64) -> Option<Point> {
+    let tie = if active.is_some() { Endpoint::First } else { Endpoint::Last };
+    if let Some((_, _, first, last, _)) = active.or_else(|| active_path(cx))
+        && let Some(end) = pick_endpoint(Some(first), last, p, tol, tie)
+    {
+        return Some(if end == Endpoint::First { first } else { last });
+    }
+    end_point(cx, open_end_at(cx, p, tol, active.map(|a| (a.0, a.1)))?)
 }
 
 /// The first anchor of subpath `si` of path `id`, where the canvas draws it.
