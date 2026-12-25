@@ -1663,20 +1663,22 @@ fn typing_with(set: &[(&str, &str)]) -> (VectorcraftApp, egui::Context, u64) {
 
 /// A shortcut that a set gives to one of the Type tool's own commands in the application's scope never runs that command:
 /// outside typing the command is off, and while the tool types no shortcut of that scope runs. So the same chord, saved
-/// for the tool's copy of Highlight Kerning, goes to Highlight Kerning and runs it in both places.
+/// for the tool's copy of Underline, goes to Underline and runs it in both places.
 #[test]
 fn an_application_shortcut_of_a_type_tool_command_leaves_the_chord_to_the_type_command() {
     let chord = "Cmd+Shift+F13";
     let app_wide = format!("Application: {chord}");
     for typing in [false, true] {
-        let (mut app, ctx, id) = typing_with(&[("typeEditor.step_right", &app_wide), ("typeEditor.highlight_kerning", chord)]);
+        let (mut app, ctx, id) = typing_with(&[("typeEditor.step_right", &app_wide), ("typeEditor.underline", chord)]);
         if !typing {
             app.select_tool("selection");
+            app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+            focus_canvas(&mut app, &ctx);
         }
         assert_eq!(app.session.tool_wants_text(), typing);
         key_frame(&mut app, &ctx, vec![]);
         key_frame(&mut app, &ctx, tap(Key::F13, cmd() | Modifiers::SHIFT));
-        assert_eq!(app.character_focus, Some(crate::panels::character::Field::Kerning), "typing {typing}: {}", app.ui.status);
+        assert_eq!(last_style(&mut app, id, "underline"), json!(true), "typing {typing}: {}", app.ui.status);
         assert_eq!(last_style(&mut app, id, "tracking"), json!(0.0), "typing {typing}");
     }
 }
