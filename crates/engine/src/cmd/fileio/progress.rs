@@ -60,7 +60,7 @@ impl Progress {
     /// The share of the export done, 0 to 1; `None` while the export can't say.
     pub fn fraction(&self) -> Option<f64> {
         let (done, total) = self.counts();
-        (total > 0).then(|| done as f64 / total as f64)
+        (total > 0).then_some(done as f64 / total as f64)
     }
 
     /// Ask the export to stop: it writes nothing more, and a render under way stops drawing.

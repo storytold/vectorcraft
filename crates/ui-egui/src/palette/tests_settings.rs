@@ -109,6 +109,46 @@ fn a_dialog_setting_opens_its_dialog() {
     assert!(open.iter().any(|dialog| dialog.key.as_deref() == Some("object.move")), "{}", app.ui.status);
 }
 
+/// The name of a setting in a tool's options finds the tool while settings have no results of their own.
+#[test]
+fn a_tools_option_finds_the_tool_with_settings_unlisted() {
+    let mut app = listing();
+    app.run("prefs.set", json!({"key": "searchFindsSettings", "value": false})).unwrap();
+    let found = ranked(&built_for(&app), "curve normal divisions");
+    assert_eq!(found.first().map(String::as_str), Some("tool:measureInspect"), "{found:?}");
+}
+
+/// A setting of a tool's options opens them; the tool's own result chooses the tool. Both show the tool's toolbar,
+/// which follows a change of the toolbars.
+#[test]
+fn a_tools_option_opens_the_tools_options() {
+    let mut app = listing();
+    let built = built_for(&app);
+    let id = "tool:measureInspect#Curve Normal Divisions";
+    assert_eq!(label(&built, id), "Curve Normal Divisions, in Measure & Inspect Tool Options");
+    assert!(ranked(&built, "curve normal divisions").iter().any(|found| found == id));
+    pick(&mut app, &built, id);
+    let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the tool's options opened");
+    assert_eq!(dialog.fields.unwrap()["measureCurveNormalDivisions"], json!(20));
+    assert_ne!(app.session.tool_id(), "measureInspect", "the tool in use stays");
+
+    let ctx = crate::testing::ui_context();
+    let homes = |app: &mut VectorcraftApp| {
+        let mut built = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| built = Some(kept_build(app, ui)));
+        out.textures_delta.clear();
+        let built = built.expect("the pass ran");
+        ["tool:measureInspect", id].map(|id| entry(&built.entries, id).home().map(|home| home.as_str().to_string()))
+    };
+    let before = homes(&mut app);
+    assert_eq!(before[0], before[1]);
+    crate::toolbar::set_shown(&mut app, false);
+    crate::custom_toolbars::create(&mut app, "Checks").unwrap();
+    crate::custom_toolbars::find_mut(&mut app.ui, "Checks").unwrap().slots = vec![vec!["measureInspect".into()]];
+    let after = homes(&mut app);
+    assert_eq!(after, [Some("Checks".to_string()), Some("Checks".to_string())]);
+}
+
 /// A dialog whose menu item says only "Options…" is named by its heading, and the generic parameter dialog's settings
 /// are the parameters its menu item gives.
 #[test]
@@ -465,8 +505,9 @@ fn the_tables_name_only_windows_and_labels_that_exist() {
     let grouped = DIALOGS.iter().flat_map(|dialog| dialog.groups.iter().map(|(heading, labels)| (dialog.command, *heading, *labels)));
     let shared = SHARED.iter().map(|(target, _)| (target.to_string(), &[][..]));
     let parameters = PARAMETERS.iter().map(|(command, ..)| (command.to_string(), &[][..]));
+    let tools = TOOL_OPTIONS.iter().map(|(tool, labels)| (format!("tool:{tool}"), *labels));
     let mut stale = Vec::new();
-    for (target, labels) in panels.chain(dialogs).chain(shared).chain(parameters) {
+    for (target, labels) in panels.chain(dialogs).chain(shared).chain(parameters).chain(tools) {
         if !entries.iter().any(|e| id_of(e) == target) {
             stale.push(target.clone());
         }
