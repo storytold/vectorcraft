@@ -1238,7 +1238,11 @@ the suite) keep the agent to the folders you give it:
   objects' document) when that document names a file outside the read roots: a linked image or placed file, the
   relative path kept of one (taken from the document's folder), or a data set's image, in every symbol,
   pattern, graph design and brush, used or not. A stored brush entry that does not read as a brush is refused
-  too, since its links cannot be checked. Files that carry no native document are written as before, and the
+  too, since its links cannot be checked. A file that also holds the art of placed documents is refused when a
+  linked image in that art, in the art of their brushes, symbols and patterns included, is outside the read
+  roots: a `.ai` or `.ait` file unless `editingData` is `false` or `aiVersion` is 14, an EPS file with
+  `editableEps`, a PDF with Preserve Editing whose art reaches past the artboards, and a native file or template
+  in a `version` before 4. Files that carry no native document are written as before, and the
   document keeps every link and data set.
 - The document these outputs carry (an SVG or SVGZ with `preserveEditing`, a native file or template, an EPS
   file, a `.ai` or `.ait` file, a PDF with Preserve Editing, and the document `file.package` writes and the
@@ -2734,8 +2738,9 @@ with a warning. A font used from a document's own Fonts folder that can only be 
 warning when its file is outside the automation read roots. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
-type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
-`tiny12`; the warning then names the reason. Type that is written as outlines anyway (vertical type, small caps,
+font can only be embedded whole and its file is outside the automation read roots, the type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
+`tiny12`; the warning then names the reason. Some right-to-left and mixed-direction type is written as outlines with
+`embedFonts: true` only (Character Direction, below, lists it). Type that is written as outlines anyway (vertical type, small caps,
 `outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
 Light, `bold` for 700), embedded or not. When another face of the family fits the weight, slant and width as well or
 better (Skinny beside Bulky), `font-family` lists the face's legacy family name and its PostScript name before the
@@ -3523,7 +3528,7 @@ paints under its layers, which isn't art). `layers: false` gives one layer per p
 Preserve Editing (`preserveEditing`, on in the `VectorCraft Default` preset) embeds the native document in the PDF as
 an embedded file (`vectorcraft-editing.vectorcraft`; files named `drawcraft-editing.drawcraft` are read too) with a
 hash of the pages it was written with. `open_file` / `document.open` of such a PDF, `.ai` or `.ait` (no `pages` picked) restores the
-document exactly (`restored: true`); when another app changed the pages, or the data can't be read, the artwork is
+document exactly (`restored: true`), its type as type also with `textAs: "outlines"`; when another app changed the pages, or the data can't be read, the artwork is
 imported instead and the first warning says why. The native document, in an embedded file stream compressed with Flate, LZW or
 run-length and no decode parameters (as the PDF export writes it), may decode to more than the 256 MB that streams other than images are held to: up to the size the embedded file declares (or 256 MB, if more), at most 2 GB (1 GB on the web), and up
 to that most when it declares none (stored without compression, it is read whole); past that the artwork is
@@ -9010,12 +9015,13 @@ already walks Image Trace. Short agent entry points:
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a visible raster effect such as Drop Shadow is listed before a
-  visible Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
+  visible Transform effect of the shape that makes copies, or is on such a shape's painted fill or painted stroke
+  without a brush, each copy carries that effect and the shape is not kept:
   the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
   without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
   budget, the command is refused: delete the hidden rows first. Copies carry no raster effect when
-  none is visible before the Transform effect, when a visible Rasterize or SVG filter is listed before it, or on a
+  none is visible before the Transform effect or on a painted row, when a visible Rasterize or SVG filter is listed before it, or on a
   shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a
   perspective, or a painted row with geometry effects of its own. The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
@@ -9191,10 +9197,10 @@ already walks Image Trace. Short agent entry points:
   way. Brush Options offers Stylus Wheel for a Calligraphic or Scatter brush's Size and an Art brush's Width. The
   desktop app reads the wheel from XInput2 (`Abs Wheel`) under X11, from AppKit (`tangentialPressure`) on macOS, and
   on Windows from the tablet driver's Wintab interface (`pkTangentPressure`) of an airbrush pen, when `Wintab32.dll`
-  is installed; without it a Windows pen reads no wheel. Windows opens the Wintab context only while the active tool
-  uses the wheel (the Paintbrush with a brush on Stylus Wheel whose range the wheel can change, or the Blob Brush or
-  the Eraser with a value on it and a variation above 0), so there a Paintbrush stroke drawn with another brush keeps
-  no wheel. The web build does not read it. `.ai` brush definitions read and write the wheel as variation code 3.
+  is installed; without it a Windows pen reads no wheel. With Windows Ink, Windows opens the Wintab context only while
+  the active tool uses the wheel (the Paintbrush with a brush on Stylus Wheel whose range the wheel can change, or the
+  Blob Brush or the Eraser with a value on it and a variation above 0), so there a Paintbrush stroke drawn with another
+  brush keeps no wheel. The web build does not read it. `.ai` brush definitions read and write the wheel as variation code 3.
 - Pattern brush scale from the pen: a pattern brush's `scale_mode` (`brush.new`, `brush.options`,
   `brush.objectOptions`; `null` for Fixed) takes `pressure`, `tilt`, `bearing`, `rotation` and
   `stylusWheel`, and `scale_max` (1..10000%) is the second scale. `brush.new` without a `scale_mode` makes a
@@ -12564,6 +12570,17 @@ group they are in. These are VectorCraft's own rules.
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
 
+`pathfinder.trim`, `pathfinder.merge` and `pathfinder.crop` draw the shapes of a group's or layer's members without
+their strokes, as the panel's operations leave them, and Merge joins the shapes that then have the same fills, opacity
+and blend mode. `pathfinder.crop` crops to the topmost shape of the front member. When that shape is from type, it crops
+to the whole type object, every run of its characters included, or to its stroked frame when it has no characters. When
+the front member is a group or a symbol instance, the shapes behind its topmost one are cropped with the rest of the
+art. The members keep their strokes for when the effect is hidden or removed. Strokes of the group, layer or compound
+shape itself still draw: over the result when they are above its Contents row in the Appearance panel, and below the
+result when they are under that row. After `pathfinder.outline` on the same object these three draw nothing,
+because only strokes paint the edges that Outline leaves. After `pathfinder.divide` the areas that it gave to a shape
+for strokes (the outlined strokes of stretched type, or a type object's own stroke) stay empty.
+
 Each Effect › Pathfinder effect (`pathfinder.add` … `pathfinder.softMix`, not Trap) keeps Pathfinder Options of its own
 in its params: `precision` (a number, 0.001–10 pt), `removeRedundantPoints` and `removeUnpainted` (true or false), which
 mean what they mean for the panel's operations; the other operations ignore `removeUnpainted`. With `removeUnpainted`
@@ -13894,8 +13911,9 @@ pen pressed less than fully anywhere; otherwise they keep the size.
 In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure and a Variation above 0, or a
 Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every
 point (a mouse, or a pen whose driver sends no pressure), the status bar says that no pen pressure arrived, so the
-stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings. The next such stroke that reads
-pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
+stroke did not follow the pen's pressure. For Windows it says to install the tablet maker's driver or to turn on
+Windows Ink in the tablet settings: the app reads the pen through Windows Ink, or, except in the Windows 7 build,
+through the driver's Wintab interface when Windows Ink is off. The next such stroke that reads pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
 of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
 
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
@@ -18396,8 +18414,8 @@ its rendered alpha is at least 50%. Object › Rasterize bakes the selected art'
 fully covered black pixel at 40% opacity becomes transparent.
 Expand Appearance uses the Rasterize effect's own options when the effect is applied to the object itself, is the
 only visible raster effect still on that object, and makes an image of at most 64 million pixels and at most
-32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects onto
-those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
+32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects, and
+those of its own fills and strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
 so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
@@ -22381,8 +22399,9 @@ is set, and vertical type follows the same rules down the column. Punctuation th
 tate-chu-yoko and warichu keep their width. Documents from before the setting and imported text without a set keep
 `none`, which isn't saved; paragraph styles carry the set, and Reset Panel sets Line-end Punctuation Half Width. Any
 other value is refused and the type is left as it was. One undo step. Type in an `.ai` file whose editing data names one
-of the predefined sets opens with that set. An `.ai` save writes no Mojikumi set, so every paragraph reads back with
-None. The save reports the sets it leaves out, except Line-end Punctuation Half Width.
+of the predefined sets opens with that set. An `.ai` save keeps every set in the native document
+it carries, which VectorCraft opens again. The editing copy for other apps (`editingData`) has no Mojikumi set, and the
+save reports the sets missing there, except Line-end Punctuation Half Width.
 
 With East Asian options shown, **Before Latin Text** and **After Latin Text** independently set the gap at a
 Japanese–Latin boundary. The values are percentages of the adjacent Japanese character's em, from 0 to 100.
@@ -23237,10 +23256,25 @@ or RLE stood before it and a PDF after it: `leftToRight` keeps a date written wi
 order inside a right-to-left paragraph, and `rightToLeft` sets a Hebrew or Arabic word and the punctuation after it right
 to left inside a left-to-right paragraph. Characters keep their own strong direction inside an embedding: Latin letters
 set Right to Left still read left to right. `default` leaves the characters to the bidi algorithm. The paragraph's own
-direction is unchanged. SVG export writes type with a character drawn right to left, or with a run set Right to Left,
-as outlines; live SVG text writes `direction="ltr"` and `unicode-bidi="embed"` on each run set Left to Right. Character
-Direction is Default until set and is saved only when set, and character styles captured from type carry it. Each
-command is one undo step.
+direction is unchanged. Live SVG text writes `direction` (`ltr` or `rtl`) and `unicode-bidi="embed"` on each run with a
+direction, and `direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
+with a warning, when it is on a path, justified, holds a tab, an inline graphic, a list marker, a repeat mark drawn as the
+character it repeats, or Japanese letters or punctuation, has letter spacing or manual kerning on right-to-left characters,
+has Character Rotation, Tsume, Insert Aki or a run with `kerningBefore`, has different Horizontal and
+Vertical Scales, has a Desired word spacing, letter spacing or glyph scaling that is not the default, is kerned optically,
+advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, has a line that wraps, or a run that ends, between two
+letters of a word in Arabic or another right-to-left script other than Hebrew, has a line that ends with a hyphen the
+layout adds, or has lines that no single base direction puts in order. With `embedFonts`, this type is outlined too when
+it uses a font that is left out of the SVG (its license forbids embedding, or it is a font of the document's own, from its
+Fonts folder or its file, that can only be embedded whole and whose file is outside the automation read roots), and when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
+combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
+font is embedded without its layout features (a subset, or an instance of a variable font). A left-to-right line of one
+style run stays live, as left-to-right type does: a viewer draws it without the font's own kerning, so characters inside
+that line can move by the kerning. A static font embedded whole
+keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
+with, not the viewer: without `embedFonts`, a viewer that lacks a font draws the live text in another one. Area type opens
+again from the SVG as point type, a line for each of its lines. Character Direction is Default until set and is saved only
+when set, and character styles captured from type carry it. Each command is one undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":9,"end":19,"charDirection":"leftToRight"}}}

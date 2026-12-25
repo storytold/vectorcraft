@@ -432,6 +432,58 @@ fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// Each copy of the Transform effect of a group, a symbol instance or an image draws the shadow of
+/// the object's own fill under itself, moved and scaled with it, and Expand Appearance keeps those
+/// shadows. The square (20..40) has its shadow 20 pt to its right. Its copy scaled 200 % and moved
+/// 80 pt down (10..50 across, 90..130 down) has its own 40 pt to its right, and its copy moved 30 pt
+/// to its right (50..70) has the square's shadow on it. Symbol art with a shadow of its own keeps
+/// that one too, turned with the copy. The image's fill has the shape of its frame on each copy.
+#[test]
+fn each_copys_fill_shadow_on_a_group_an_instance_or_an_image_expands_as_the_canvas_draws_it() {
+    let green = |x: f64, y: f64| json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let below = (json!({"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1}), Some((80, 110)));
+    let over = (json!({"moveH": 30, "copies": 1}), Some((55, 30)));
+    let turned = (json!({"rotate": 90, "moveV": 80, "copies": 1}), None);
+    for make in ["object.group", "symbol.new", "own shadow", "object.rasterize"] {
+        for (copies, pixel) in [&below, &over, &turned] {
+            let what = format!("{make} {copies}");
+            let mut s = session();
+            run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20}));
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            let made = match make {
+                "object.group" => run(&mut s, make, json!({})),
+                "object.rasterize" => run(&mut s, make, json!({"ppi": 72, "padding": 0})),
+                _ => {
+                    if make == "own shadow" {
+                        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": green(0.0, 15.0)}));
+                    }
+                    run(&mut s, "symbol.new", json!({"name": "Box"}))
+                }
+            };
+            let id = made["id"].as_u64().unwrap();
+            run(&mut s, "select.set", json!({"ids": [id]}));
+            run(&mut s, "appearance.addFill", json!({"ids": [id]}));
+            run(&mut s, "paint.setFill", json!({"ids": [id], "item": 0, "color": "#ff0000"}));
+            if make == "object.rasterize" {
+                let frame = json!({"relative": true, "extraW": 0, "extraH": 0});
+                run(&mut s, "effect.apply", json!({"effect": "convertToShape.rectangle", "params": frame, "ids": [id], "item": 0}));
+            }
+            run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": green(20.0, 0.0), "ids": [id], "item": 0}));
+            run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [id], "item": null}));
+            let before = render(&s);
+            // The image is drawn above its fill, so its copies cover the shadows of the ones above.
+            if let Some((x, y)) = pixel.filter(|p| make != "object.rasterize" || *p == (80, 110)) {
+                assert_eq!(before.pixel(x, y), [0, 255, 0, 255], "{what}: a copy's shadow");
+            }
+            run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+            let after = render(&s);
+            let diff = differing(&before, &after, 64);
+            assert_eq!(diff, 0, "{what}: {diff} pixels differ");
+        }
+    }
+}
+
 /// Expand Appearance of a compound shape, and of a group with a Pathfinder effect, keeps the shadow
 /// that each copy of its Transform effect carries: red squares 20..40 and 30..50 across intersect in
 /// 30..40, and the copy scaled 200 % and moved 80 pt down (25..45 across, 90..130 down) has its own

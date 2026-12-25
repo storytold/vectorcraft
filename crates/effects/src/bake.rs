@@ -1814,6 +1814,11 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     if !matches!(n.kind, NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. }) {
         return Ok(None);
     }
+    // Outlined strokes are all that a path without a fill draws, unless it is itself a shape of an
+    // object or a live-effect plug-in paints its pieces.
+    let filled = crate::reshape::paints_a_fill(&n.appearance.items);
+    let only_strokes = outline.is_some() && !filled && n.extras().shape_source.is_none() && !crate::reshape::has_painted_effects(n);
+    let object = only_strokes.then(crate::reshape::ShapeSources::next_object).flatten();
     // A path whose Transform effect copies it with a gradient, or scales its strokes or moves its
     // patterns: the art Expand Appearance makes of it (each copy an object with its own strokes,
     // patterns and gradients), each piece baked in turn.
@@ -1822,6 +1827,9 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     {
         if !reserve_placement_work(|| 0) {
             return Ok(None);
+        }
+        if object.is_some() {
+            crate::reshape::mark_source(&mut m, object, false);
         }
         bake_appearance_pieces(doc, &mut m, outline, weightless)?;
         return Ok(reserve_placement_work(|| 0).then_some(m));
@@ -1843,14 +1851,23 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         }
         Arc::new(p)
     };
+    // A piece marked with what it is from; `stroke`: it draws only a stroke that is a shape.
+    let marked = |mut made: Arc<Node>, stroke: bool| {
+        crate::reshape::keep_source(Arc::make_mut(&mut made), Some(n), stroke);
+        if object.is_some() {
+            crate::reshape::mark_source(Arc::make_mut(&mut made), object, false);
+        }
+        made
+    };
     let mut pieces = vec![];
     for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| kept(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it, ctx.seed);
-        pieces.push(match (&it, outline) {
+        let made = match (&it, outline) {
             (AppearanceItem::Stroke(st), Some(outline)) if st.brush.is_none() => {
                 let Some(outline) = outline(&ig, rule, st)? else {
-                    pieces.push(piece(ig, rule, it));
+                    // It stays a stroke, so it is a shape apart only next to a fill.
+                    pieces.push(marked(piece(ig, rule, it), filled));
                     continue;
                 };
                 match st.path_gradient() {
@@ -1878,7 +1895,9 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                 }
             }
             _ => piece(ig, rule, it),
-        });
+        };
+        // A stroke outlined as a filled path draws only that stroke, also when the path has no fill.
+        pieces.push(marked(made, outlined(item) || (filled && !item.is_fill())));
     }
     m.appearance.items.clear();
     m.appearance.contents_index = None;
