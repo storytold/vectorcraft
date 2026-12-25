@@ -1356,9 +1356,12 @@ pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<S
     open_read(s, read_for_open(name, bytes, path, &p, update_links, s.prefs.low_res_proxy_eps)?)
 }
 
-/// A file read for `document.open` but not opened yet ([`read_for_open`], [`open_read`]).
+/// A file read for `document.open` or `file.newFromTemplate` but not opened yet ([`read_for_open`],
+/// [`read_for_template`], [`open_read`]).
 pub struct ReadFile {
     loaded: Loaded,
+    /// It opens as a new untitled document ([`read_for_template`]).
+    as_template: bool,
     editable_alternative: Option<EditingSnapshot>,
     opts: LoadOptions,
     /// Where the file was read from.
@@ -1366,7 +1369,7 @@ pub struct ReadFile {
     /// What became of its linked files.
     links: Resolved,
     /// Whether the color management policies changed the document or its images
-    /// ([`apply_policies`]).
+    /// ([`ReadFile::finish_read`]).
     policy_changed: bool,
     /// The answer to the document's profile question (`profileChoice`, or the app's prompt).
     choice: Option<crate::cmd::colormgmt::ProfileChoice>,
@@ -1389,19 +1392,78 @@ pub struct ReadFile {
     document_fonts: Option<crate::cmd::documentfonts::Loaded>,
     /// The images of a raster image file as they were before the policies took them in.
     taken: Option<TakenImages>,
+    /// A document tagged with a profile as it was before the policies, unless an answer decided.
+    tagged: Option<TaggedDocument>,
+    /// A raster image file as it was before the policies, unless it has an answer.
+    decoded: Option<DecodedImages>,
+}
+
+/// A document tagged with an RGB or CMYK profile as it was read, to apply Color Settings' policies
+/// to it again when they changed before it opens ([`ReadFile::apply_policies_again`]).
+struct TaggedDocument {
+    /// The working spaces the policies were applied with.
+    working: std::sync::Arc<vectorcraft_color::cms::Cms>,
+    /// The policies, with the document's own profiles.
+    policies: ImagePolicies,
+    /// The document before they were applied, its warnings and what was left to do.
+    doc: Document,
+    warnings: Vec<String>,
+    rest: Rest,
+}
+
+impl TaggedDocument {
+    /// `doc` before the policies of `working`. `None` when it has no profile, which they leave alone.
+    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Self> {
+        if crate::cmd::colormgmt::doc_profiles(doc) == (None, None) {
+            return None;
+        }
+        let policies = ImagePolicies::of_settings(doc, working.settings());
+        Some(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest })
+    }
+
+    /// Can the policies in force now do otherwise with the document's profiles?
+    fn changed(&self) -> bool {
+        use vectorcraft_color::cms::ProfileKind;
+        let working = vectorcraft_color::cms::working();
+        let now = ImagePolicies::of_settings(&self.doc, working.settings());
+        if now.keep_all() && self.policies.keep_all() {
+            return false;
+        }
+        let (new, old) = (working.settings(), self.working.settings());
+        now.differ_from(&self.policies)
+            || (&new.rgb, &new.cmyk, new.intent, new.bpc) != (&old.rgb, &old.cmyk, old.intent, old.bpc)
+            || [ProfileKind::Rgb, ProfileKind::Cmyk].into_iter().any(|kind| !working.same_source_profile(&self.working, kind))
+    }
 }
 
 /// A raster image file's document as it was read, to take its images in again when Color Settings
 /// changed before it opens ([`ReadFile::take_images_again`]).
 struct TakenImages {
-    /// The policies its images were taken in with.
+    /// The policies its images were last taken in with.
     policies: ImagePolicies,
-    /// The document before that.
+    /// The document before they were taken in.
     doc: Document,
-    /// What was said of its images: of the profiles they show through, and by the policies.
+    /// What was last said of its images: of the profiles they show through, and by the policies.
     notes: Vec<String>,
-    /// [`ReadFile::policy_changed`] before that.
+    /// [`ReadFile::policy_changed`] before they were taken in.
     policy_changed: bool,
+}
+
+/// A raster image file's document as it was decoded, before the policies and the color mode, its
+/// warnings and what was left to do ([`ReadFile::wait_with_images`]).
+struct DecodedImages {
+    doc: Document,
+    warnings: Vec<String>,
+    rest: Rest,
+}
+
+impl TakenImages {
+    /// The policies the working settings `working` have for the images, with the answer to the
+    /// profile question they were taken in with, when they take them in otherwise than they were
+    /// last taken in.
+    fn changed(&self, working: &vectorcraft_color::cms::ColorSettings) -> Option<ImagePolicies> {
+        Some(ImagePolicies::of_settings(&self.doc, working).answered(self.policies.answer())).filter(|now| now.differ_from(&self.policies))
+    }
 }
 
 /// The part of [`read_for_open`] left once the profile answer is applied: the colors of a raster
@@ -1422,6 +1484,7 @@ struct EditingSnapshot {
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
+#[derive(Clone, Copy)]
 struct Rest {
     update_links: bool,
     low_res_proxy_eps: bool,
@@ -1469,22 +1532,6 @@ impl Loaded {
             _ => true,
         });
     }
-}
-
-/// Edit › Color Settings: the color management policies keep, take off or convert from the
-/// profiles the document `loaded` holds is tagged with, and those the images of a raster image file
-/// embed ([`image_policies`]), and their notes go to its warnings → whether they changed the
-/// document. An error when the work is canceled.
-fn apply_policies(loaded: &mut Loaded) -> Result<bool> {
-    let (notes, changed) = crate::cmd::colormgmt::apply_open_policies(&mut loaded.doc);
-    loaded.warnings.extend(notes);
-    let working = vectorcraft_color::cms::working_settings();
-    let notes = show_embedded_cmyk_profiles(loaded.format.id, working.cmyk_policy, false, &mut loaded.doc);
-    loaded.warnings.extend(notes);
-    let Some(policies) = image_policies(loaded, &working) else { return Ok(changed) };
-    let (notes, images_changed) = policies.open(&mut loaded.doc, loaded.icc_left_out)?;
-    loaded.warnings.extend(notes);
-    Ok(changed || images_changed)
 }
 
 /// The policies of the working settings `working` for the images of `loaded`, a raster image file,
@@ -1581,6 +1628,7 @@ pub fn read_for_open_asking(
     };
     let mut file = ReadFile {
         loaded,
+        as_template: false,
         editable_alternative,
         opts,
         path,
@@ -1594,6 +1642,8 @@ pub fn read_for_open_asking(
         type_left: false,
         document_fonts: None,
         taken: None,
+        tagged: None,
+        decoded: None,
     };
     if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
         return Ok(file);
@@ -1602,7 +1652,73 @@ pub fn read_for_open_asking(
     Ok(file)
 }
 
+/// The preferences [`read_for_template`] reads a file with.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TemplatePrefs {
+    /// File Handling's SVG sizing is Standard.
+    standard_svg_sizing: bool,
+    /// File Handling's Update Links is Automatically.
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    /// Type's "Load fonts from the document's Fonts folder".
+    load_document_fonts: bool,
+}
+
+impl TemplatePrefs {
+    /// Those of `prefs`.
+    pub fn of(prefs: &Prefs) -> Self {
+        Self {
+            standard_svg_sizing: prefs.svg_import_standard_sizing,
+            update_links: prefs.update_links == "automatically",
+            low_res_proxy_eps: prefs.low_res_proxy_eps,
+            load_document_fonts: prefs.load_document_fonts,
+        }
+    }
+}
+
+/// The first half of [`open_template`], which needs no session (an app may do it on another thread):
+/// read and decode the file named `name` (at `path`, if it is one), apply Color Settings' policies,
+/// read its linked files, load the fonts next to it and lay out its type, as `prefs` say → what
+/// [`open_read`] opens as a new untitled document.
+pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &TemplatePrefs) -> Result<ReadFile> {
+    let TemplatePrefs { standard_svg_sizing, update_links, low_res_proxy_eps, load_document_fonts } = *prefs;
+    let svg_sizing = if standard_svg_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy };
+    let opts = LoadOptions { svg_sizing, load_document_fonts, ..Default::default() };
+    let loaded = load_with(name, bytes, &opts)?;
+    if loaded.preview_only {
+        return Err(err(
+            "only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first",
+        ));
+    }
+    let mut file = ReadFile {
+        loaded,
+        as_template: true,
+        editable_alternative: None,
+        opts,
+        path: path.map(str::to_string),
+        links: Resolved::default(),
+        policy_changed: false,
+        choice: None,
+        rest: Some(Rest { update_links, low_res_proxy_eps, color_mode: None }),
+        answered: None,
+        asked: None,
+        left: None,
+        type_left: false,
+        document_fonts: None,
+        taken: None,
+        tagged: None,
+        decoded: None,
+    };
+    file.finish_read()?;
+    Ok(file)
+}
+
 impl ReadFile {
+    /// Does the file open as a new untitled document ([`read_for_template`])?
+    pub fn is_template(&self) -> bool {
+        self.as_template
+    }
+
     /// Whether this open can offer editable layers alongside its PDF fallback.
     pub fn has_editable_alternative(&self) -> bool {
         self.editable_alternative.is_some()
@@ -1652,8 +1768,21 @@ impl ReadFile {
     }
 
     /// [`Self::question`], kept as the question asked: [`Self::answer`] takes an answer only while
-    /// the question is still the same. The app calls it when it shows the question.
+    /// the question is still the same. The app calls it when it shows the question. A document read
+    /// through without a question is asked about too, as it was decoded, once Color Settings changed
+    /// so that they ask one and its policies can do otherwise with the document, and a raster image
+    /// file once they ask one. A template asks none.
     pub fn ask(&mut self) -> Option<crate::cmd::colormgmt::ProfileQuestion> {
+        let asks = |tagged: &TaggedDocument| {
+            let st = vectorcraft_color::cms::working_settings();
+            crate::cmd::colormgmt::ProfileQuestion::of(&tagged.doc, &st).is_some_and(|q| q.asked(&st))
+        };
+        if !self.as_template && self.choice.is_none() {
+            if self.tagged.as_ref().is_some_and(asks) {
+                self.apply_policies_again();
+            }
+            self.wait_with_images();
+        }
         self.asked = self.question();
         self.asked.clone()
     }
@@ -1684,18 +1813,28 @@ impl ReadFile {
 
     /// Is part of the read still to do ([`Self::finish_read`]): the policies and the color mode of a
     /// file that stopped for its profile question, or the raster images' colors, the linked files and
-    /// the type of an answered one?
+    /// the type of an answered one? Once Color Settings changed so that they take in the images of a
+    /// raster image file, or treat the profiles a document is tagged with, otherwise than they did,
+    /// that is left to do again. A document whose profile question was answered stays as chosen.
     pub fn read_left(&self) -> bool {
-        self.rest.is_some() || self.left.is_some() || self.type_left
+        self.rest.is_some()
+            || self.left.is_some()
+            || self.type_left
+            || self.tagged.as_ref().is_some_and(TaggedDocument::changed)
+            || self.taken.as_ref().is_some_and(|taken| taken.changed(&vectorcraft_color::cms::working_settings()).is_some())
     }
 
     /// The rest of [`read_for_open_asking`], once: the color management policies with the profile
     /// answer (or as the policy says without one), the color mode `colorMode` asks for, the colors
-    /// of a raster image file, the linked files and the type. The app runs it off the UI thread once
-    /// the question is answered.
+    /// of a raster image file, the linked files and the type. When all that is done, only what Color
+    /// Settings changed since is done again: the images of a raster image file from its pixels, or
+    /// all of it for a document tagged with a profile, from the document as it was decoded. The app
+    /// runs it off the UI thread while [`Self::read_left`] says so.
     pub fn finish_read(&mut self) -> Result<()> {
+        self.apply_policies_again();
         self.apply_answer()?;
         self.finish_left()?;
+        self.take_images_again()?;
         self.finish_type()?;
         vectorcraft_doc::cancel::check()?;
         Ok(())
@@ -1746,36 +1885,54 @@ impl ReadFile {
     }
 
     /// Take in the images of a raster image file from the pixels it was read with once more, when
-    /// Color Settings changed since [`Self::finish_left`] did so that they come in otherwise.
+    /// Color Settings changed since they were last taken in so that they come in otherwise. When the
+    /// work is canceled, an error, the file stays as it is.
     fn take_images_again(&mut self) -> Result<()> {
-        let Some(TakenImages { policies, mut doc, notes: before, policy_changed }) = self.taken.take() else { return Ok(()) };
+        let Some(taken) = &mut self.taken else { return Ok(()) };
         let working = vectorcraft_color::cms::working_settings();
-        // The profile answer still stands.
-        let now = ImagePolicies::of_settings(&doc, &working).answered(policies.answer());
-        if !now.differ_from(&policies) {
-            return Ok(());
-        }
+        let Some(now) = taken.changed(&working) else { return Ok(()) };
+        let mut doc = taken.doc.clone();
         // The kept document shows its images as the CMYK policy it was read with says.
         doc.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
         let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, now.cmyk_policy(), now.chosen(true), &mut doc);
         let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out)?;
         notes.extend(images);
         self.loaded.doc = doc;
-        self.loaded.warnings.retain(|w| !before.contains(w) && !notes.contains(w));
-        self.loaded.warnings.extend(notes);
-        self.policy_changed = policy_changed || changed;
+        self.loaded.warnings.retain(|w| !taken.notes.contains(w) && !notes.contains(w));
+        self.loaded.warnings.extend(notes.iter().cloned());
+        self.policy_changed = taken.policy_changed || changed;
+        (taken.policies, taken.notes) = (now, notes);
+        // The kept document's type is not laid out.
+        self.type_left = true;
         Ok(())
+    }
+
+    /// Put a document tagged with a profile back as it was decoded, for [`Self::apply_answer`] to do
+    /// the rest, when Color Settings changed since so that its policies can do otherwise with it.
+    fn apply_policies_again(&mut self) {
+        if let Some(TaggedDocument { doc, warnings, rest, .. }) = self.tagged.take_if(|tagged| tagged.changed()) {
+            (self.loaded.doc, self.loaded.warnings, self.rest) = (doc, warnings, Some(rest));
+        }
+    }
+
+    /// Put a raster image file back as it was decoded, waiting for its profile answer, when Color
+    /// Settings changed since so that they ask about its image.
+    fn wait_with_images(&mut self) {
+        let working = vectorcraft_color::cms::working();
+        let asks = self.profile_question(&working).is_some_and(|q| q.asked(working.settings()));
+        if let Some(DecodedImages { doc, warnings, rest }) = self.decoded.take_if(|_| asks) {
+            (self.loaded.doc, self.loaded.warnings, self.rest) = (doc, warnings, Some(rest));
+            self.taken = None;
+        }
     }
 
     /// The policies with the profile answer and the color mode `colorMode` asks for, once; the
     /// colors of a raster image file, the linked files and the type are left for
     /// [`Self::finish_read`].
     fn apply_answer(&mut self) -> Result<()> {
-        if self.rest.is_none() {
-            return Ok(());
-        }
+        let Some(rest) = self.rest else { return Ok(()) };
         // One snapshot of the working settings serves the reply and the policies, those of the
-        // images included.
+        // images included, and tells later whether they changed.
         let context = vectorcraft_color::cms::working();
         let working = context.settings().clone();
         // The question the answer was given to, for the reply's `profileChoice`.
@@ -1784,10 +1941,18 @@ impl ReadFile {
             (Some(c), Some(q)) if c.issue() == q.issue => Some(json!({ "issue": q.issue.id(), "model": q.to_json()["model"], "choice": c.id() })),
             _ => None,
         };
+        let tagged = if answered.is_none() { TaggedDocument::of(&self.loaded.doc, &self.loaded.warnings, rest, context) } else { None };
+        // A template asks nothing.
+        let decoded = (self.loaded.format.raster && self.choice.is_none() && !self.as_template).then(|| DecodedImages {
+            doc: self.loaded.doc.clone(),
+            warnings: self.loaded.warnings.clone(),
+            rest,
+        });
         // A failure leaves the file waiting, unchanged.
         let (notes, changed) =
             crate::cmd::colormgmt::apply_open_policies_choosing(&mut self.loaded.doc, question.as_ref(), self.choice.as_ref(), &working)?;
-        let Some(rest) = self.rest.take() else { return Ok(()) };
+        self.rest = None;
+        self.decoded = decoded;
         self.answered = answered;
         self.loaded.warnings.extend(notes);
         self.policy_changed = changed;
@@ -1804,6 +1969,8 @@ impl ReadFile {
                 super::super::colormgmt::set_color_mode(doc, mode, true, None, grays);
             });
         }
+        // A raster image file has its images taken in again instead ([`TakenImages`]).
+        self.tagged = tagged.filter(|_| images.is_none());
         self.left = Some(Left { update_links: rest.update_links, low_res_proxy_eps: rest.low_res_proxy_eps, images, shown_notes });
         Ok(())
     }
@@ -1874,18 +2041,23 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
     })
 }
 
-/// The second half of [`open_bytes_with`]: open a file [`read_for_open`] read as the new active
-/// document → `document.open`'s result.
+/// The second half of [`open_bytes_with`] and [`open_template`]: open a file [`read_for_open`] or
+/// [`read_for_template`] read as the new active document → `document.open`'s result. New art starts
+/// with a template's default look.
 /// A file still waiting for its profile answer ([`ReadFile::question`]) opens as its policy says.
-/// The images of a raster image file follow the Color Settings in force now.
+/// The images of a raster image file, and a document tagged with a profile, follow the Color Settings
+/// in force now: the policies are applied here when [`ReadFile::read_left`] says that this is still to
+/// do.
 pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
-    file.take_images_again()?;
     let answered = file.answered.take();
-    let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, false, file.policy_changed)?;
+    let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     attach_document_fonts(s, &mut r, file.document_fonts)?;
     if let Some(a) = answered {
         r["profileChoice"] = a;
+    }
+    if file.as_template {
+        crate::cmd::newart::reset(s);
     }
     Ok(r)
 }
@@ -1933,27 +2105,8 @@ fn attach_document_fonts(s: &mut Session, reply: &mut Value, fonts: Option<crate
 /// from there) as a new untitled document. New art starts with that document's default look, as in
 /// a document File › New makes. SVG sizing follows the File Handling preference.
 pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value> {
-    let opts = LoadOptions {
-        svg_sizing: if s.prefs.svg_import_standard_sizing { vectorcraft_svg::ImportSizing::Standard } else { vectorcraft_svg::ImportSizing::Legacy },
-        ..Default::default()
-    };
-    let mut loaded = load_with(name, bytes, &opts)?;
-    if loaded.preview_only {
-        return Err(err(
-            "only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first",
-        ));
-    }
-    let policy_changed = apply_policies(&mut loaded)?;
-    let base = crate::cmd::links::LinkBase::file(path);
-    let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
-    vectorcraft_doc::cancel::check()?;
-    loaded.clear_resolved_link_warnings();
-    let fonts = if s.prefs.load_document_fonts { finish_type(&mut loaded, path, true)? } else { None };
-    vectorcraft_doc::cancel::check()?;
-    let mut reply = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
-    attach_document_fonts(s, &mut reply, fonts)?;
-    crate::cmd::newart::reset(s);
-    Ok(reply)
+    let file = read_for_template(name, bytes, path, &TemplatePrefs::of(&s.prefs))?;
+    open_read(s, file)
 }
 
 /// The native document `bytes`, which something other than a file holds (a library), as a new

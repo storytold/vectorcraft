@@ -4037,7 +4037,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   file has them, the document is not assigned the profile, and the choice is saved with the image. An embedded
   profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
   the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
-  policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file. The document is
+  policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
+  an RGB one that carry the file's profile. The document is
   not tagged with the image's profile. `profileChoice` is about the image of such a file: `useEmbedded`, `convert` and
   `discard` take the place of its model's policy for an image whose profile is not the working space
   (`useEmbedded` keeps the profile of a CMYK image that is not a TIFF, and a warning says that its inks show through
@@ -4049,20 +4050,25 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   file stores (JPEG 2000, HEIC, AVIF and JPEG XL without a stored profile, CMYK with transparency), and for one read
   without the profile its file has (`.pcraft`, BMP). `warnings` say whether the image's RGB
   or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
-  changes when its image changed. The policies also apply when a document takes in an RGB or CMYK
-  image as an embedded one (`file.place` without a link, `clipboard.importImage`, `links.replaceEmbedded` and
-  `links.embed`) and its file embeds a profile other than the
+  changes when its image changed. When Color Settings change while
+  the desktop app reads such a file, or a document tagged with a profile, for the user, the policies are applied again
+  off the UI thread with the new settings before the document opens, and `file.cancelOpen` drops it. A document whose
+  profile question was answered stays as chosen, an image file whose question was answered keeps the answer (`convert`
+  goes into the new working space), and an image whose inks were converted to RGB when it was read (below)
+  keeps those colors. The policies also apply
+  when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
+  `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
   `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
   profile. An image whose profile is unusable (see `convert`) keeps its color numbers under both, without a warning.
   It keeps the profile too, unless reading the file left it out, as it does for an RGB TIFF, for an image that its
-  EXIF orientation turns and for a CMYK PSD or PSB file.
+  EXIF orientation turns and for a PSD or PSB file.
   `convert` converts the pixels into the document's profile with the intent and black point compensation, at the 8 or
   16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
   profile. `convert` keeps the colors of an image whose profile is unusable (damaged, or of other colors than the
   image's), which show as those of an image without a profile. Each policy leaves an image that is too large to
-  change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a CMYK
+  change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a
   PSD or PSB file is left out without a warning. `links.embed` has none for a linked image whose unusable profile was
   left out when the document took in its pixels, as it is for an RGB TIFF and for an image that its EXIF orientation
   turns. They also say when inks converted without the black point compensation asked for, because a profile's black
@@ -4073,11 +4079,11 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
   `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
-  file's profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
+  file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
+  of a shape that comes in as a path, and the images stored without the profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
   it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
   colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
-  description names the Display P3 primaries with the sRGB curve, and its numbers are read as sRGB with any other
-  description. A JPEG 2000 file whose ICC profile
+  description names the Display P3 primaries with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
   can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
   numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
   is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
@@ -4106,9 +4112,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   a gray image asks nothing. A name longer than 120 characters is cut, and control characters are left out of it.
   Each question starts on what the model's policy does, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
-  while it is open (another working space), OK asks the new question instead of opening. `document.open` never
-  asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`, `assignWorking`, `assign` with
-  `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
+  while it is open (another working space), OK asks the new question instead of opening. A document that had no
+  question when it was read asks too when Color Settings change before it opens so that it has one and the policies
+  would change it, and an image file asks when it then has one. `document.open` never asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`,
+  `assignWorking`, `assign` with `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
   for the file's question, not what it did: `convert` from a profile that is not available keeps the profile,
   and a warning says the colors were not converted. Copy remembers the profiles the colors showed through (a
   document's assigned profile that was removed since counts as the working space it draws through); pasting them
@@ -9287,9 +9294,10 @@ already walks Image Trace. Short agent entry points:
 ```
 - The Symbols panel menu's Select All Unused: `symbol.unused` (a query) lists the symbols nothing places, in panel
   order, and the panel shows them selected; its Delete Symbol then deletes them all, asked once, in one undo step.
-  Instances in the art (opacity masks included), inline graphics of type, graphics on 3D objects and type paths, graph
-  designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and the art of the document's brushes count, and so do the instances in the art of a symbol that
-  is used; a symbol placed only inside an unused symbol is unused too.
+  Instances, inline graphics in type (`text.insertInline`), and graphics and Map Art maps on 3D effects (a type path's
+  included) count, in the art (opacity masks included), graph designs, pattern tiles (with the tiles that pattern
+  editing's Cancel puts back), the art of the document's brushes and the art of a symbol that is used. The graphics in
+  a graphic style's 3D effects count too. A symbol placed only inside an unused symbol is unused.
 - The Symbols panel menu's Sort by Name: `symbol.sortByName` (`{}`) puts the document's symbols in name order,
   ignoring case, as one undo step; symbols whose names differ only in case keep their order. `symbol.list` and the
   panel list the symbols in the new order, the current symbol stays current, and instances are
@@ -11030,8 +11038,12 @@ checked as that effect's. It is one undo step. Any other `threeDType` value, or 
 
 ## 3D graphics
 
-`threeD.addGraphic {name?, ids?|id?}` keeps the selected art as a new document symbol (default name `Graphic`, made
-unique) and leaves the art as it is: the 3D and Materials panel's Add as Single Graphic. It returns `{name}`. Several
+`threeD.addGraphic {name?, ids?|id?}` keeps the selected art as a new document symbol and leaves the art as it is: the
+3D and Materials panel's Add as Single Graphic. A given `name` is made unique among the symbols. Without one the name is
+`Graphic`, or the first `Graphic N` (`N` from 2) that no symbol has and nothing in the document still names after its
+symbol was deleted: 3D effects (a type path's included), instances and inline graphics in the art, in the art of
+symbols, patterns, graph designs, brushes and opacity masks, and graphic styles.
+It returns `{name}`; `symbol.delete` with that name deletes the graphic, as the panel's Delete Graphic does. Several
 objects are taken as `symbol.new` takes them, in stacking order and each once. An id that names no object, a
 `name` that is not a string or is empty, or any other key, is refused.
 
@@ -19388,13 +19400,24 @@ out. A package with more than 10,000 files, an XML part that unpacks to more tha
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
 100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
 included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
-damaged is placed without its lists, with a warning, and one whose notes, headers or footers can't be read is placed
-without them, as below. One whose settings part can't be read is placed too, with a warning when a section has a header
-or footer for even pages, which then have none of their own, and one when the document has a page background other than
-plain white, which its pages may show. A document that names a numbering,
+damaged is placed without its lists, with a warning, one whose notes, headers or footers can't be read is placed
+without them, and one whose font table can't be read has its symbols placed without it, as below. One whose settings
+part can't be read is placed too, with a warning when a section has a header or footer for even pages, which then have
+none of their own, and one when the document has a page background other than plain white, which its pages may show. A
+document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
+
+A symbol character of a Word document (`w:sym`), the mark of a note included, places as its character in the font it
+names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingdings 3, Webdings and any font the file's
+font table marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to U+F0FF. The type keeps that font and
+character when the font isn't installed or doesn't have the character (`text.missingFonts` lists fonts that aren't
+available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
+Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
+four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
+also says when a symbol that needs the font table was placed without it, because it can't be read. A symbol in alternate
+content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
@@ -19422,8 +19445,7 @@ The footnotes, then the endnotes, of a Word document are placed after its text a
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
 it comes right after it. The automatic marks are text, at the reference and in the note: 1, 2, 3 for footnotes and i, ii,
 iii for endnotes, counted through the document. A reference with a custom mark (`w:customMarkFollows`) keeps that mark
-and is not counted; a mark that is a symbol character (`w:sym`) is left out, as such characters are everywhere in the
-document. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
+and is not counted. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
 document sets for its notes are not read. A note is placed once, and another reference to it repeats its number. A note
 that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
 says that notes were placed after the text. It also says when a reference to a note the document doesn't hold, or one in
@@ -19433,8 +19455,9 @@ unpacked, in that order, each notes part with its relationships: a notes part th
 it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
 of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
-count here; one in content that the file holds for programs that can't show a picture (`mc:AlternateContent`) does, even
-when the picture is placed.
+count here, nor does one in a form of a drawing (`mc:AlternateContent`) that isn't placed because an earlier form is. In a
+document with picture bullets, or whose theme has pictures, one in a form that a picture in an earlier form takes the
+place of does count.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd

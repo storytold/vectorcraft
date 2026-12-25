@@ -1537,6 +1537,80 @@ fn a_read_waits_for_the_profile_answer() {
     assert_eq!(doc_profiles(&opened.doc().unwrap().doc).0, Some(cms::DISPLAY_P3.into()));
 }
 
+/// A document tagged with a profile, read to open or to make a new document from, opens as the
+/// policies and working spaces in force when it opens say, with their notes alone. The work of
+/// Color Settings changed since it was read is left to do again, and a canceled one still is. A
+/// document whose question was answered stays as chosen, and one that has a question only since the
+/// change is asked about first.
+#[test]
+fn a_read_document_follows_policies_changed_before_it_opens() {
+    use vectorcraft_engine::cancel::{CancelToken, scope};
+    use vectorcraft_engine::cmd::fileio::{TemplatePrefs, open_read, open_template, read_for_open_asking, read_for_template};
+    let _g = settings();
+    let ProfileFiles { tagged, blue, .. } = &profile_files("profile-reread");
+    let bytes = std::fs::read(tagged).unwrap();
+    let name = tagged.to_str().unwrap();
+    for template in [false, true] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded"}));
+        let mut read = if template {
+            read_for_template(name, &bytes, Some(name), &TemplatePrefs::default()).unwrap()
+        } else {
+            read_for_open_asking(name, &bytes, Some(name.into()), &json!({}), false, false, true).unwrap()
+        };
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::DISPLAY_P3}));
+        assert!(!read.read_left(), "template: {template}: a kept profile does not depend on the working space");
+        for change in [json!({"rgbPolicy": "convert"}), json!({"rgb": cms::SRGB})] {
+            exec(&mut s, "edit.colorSettings", change.clone());
+            assert!(read.read_left(), "template: {template}, {change}");
+            let token = CancelToken::new();
+            token.cancel();
+            assert!(scope(&token, None, || read.finish_read()).is_err());
+            assert!(read.read_left(), "template: {template}, {change}: canceled, so left to do");
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "template: {template}, {change}: done");
+        }
+        let opened = open_read(&mut s, read).unwrap();
+        let mut at_once = session();
+        let want = if template {
+            open_template(&mut at_once, name, &bytes, Some(name)).unwrap()
+        } else {
+            exec(&mut at_once, "document.open", json!({"path": name}))
+        };
+        assert_eq!(opened["warnings"], want["warnings"], "template: {template}");
+        assert_eq!(opened["warnings"].as_array().unwrap().len(), 1, "{opened}");
+        assert_eq!(doc_profiles(&s.doc().unwrap().doc).0, None, "template: {template}: converted");
+        assert_eq!(fill_of(&s, *blue), fill_of(&at_once, *blue), "template: {template}: from the file's colors");
+        assert!(s.doc().unwrap().is_dirty());
+    }
+
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"askMismatchOpen": true}));
+    let mut waiting = read_for_open_asking(name, &bytes, Some(name.into()), &json!({}), false, false, true).unwrap();
+    waiting.answer(ProfileChoice::UseEmbedded).unwrap();
+    waiting.finish_read().unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "off"}));
+    assert!(!waiting.read_left(), "the answer stands");
+    open_read(&mut s, waiting).unwrap();
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc).0.as_deref(), Some(cms::WIDE_GAMUT_RGB));
+
+    // Read without a question, in the file's own working space: another one asks before the policy
+    // converts anything, and the answer is followed. A template asks nothing.
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::WIDE_GAMUT_RGB, "rgbPolicy": "convert"}));
+    let mut asked = read_for_open_asking(name, &bytes, Some(name.into()), &json!({}), false, false, true).unwrap();
+    let mut template = read_for_template(name, &bytes, Some(name), &TemplatePrefs::default()).unwrap();
+    assert!(asked.ask().is_none() && !asked.read_left(), "read through");
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB}));
+    assert_eq!(asked.ask().unwrap().working, cms::canonical_name(cms::SRGB));
+    asked.answer(ProfileChoice::UseEmbedded).unwrap();
+    asked.finish_read().unwrap();
+    open_read(&mut s, asked).unwrap();
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc).0.as_deref(), Some(cms::WIDE_GAMUT_RGB));
+    assert!(template.ask().is_none() && template.read_left());
+    open_read(&mut s, template).unwrap();
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc).0, None, "converted");
+}
+
 /// An answer is taken only while the question it answers stands: once Color Settings change the
 /// working space so that the question goes away or names another working space, the answer is
 /// refused and the file keeps waiting. Asked again, it takes the answer to the question it asks now.
@@ -2681,7 +2755,8 @@ fn images_converted_ahead_embed_as_at_once() {
         let now = || vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
         assert_eq!(read.follows(&now()), assigned.is_none());
         if assigned.is_some() {
-            read = read.with_policies(now()).unwrap();
+            let shown = read.shown_in(s.doc().unwrap());
+            read = read.with_shown(now(), shown).unwrap();
             assert!(read.follows(&now()));
         }
         s.hand_in_embed(Some(read));
@@ -2726,6 +2801,200 @@ fn a_file_read_ahead_is_not_read_again_when_its_image_is_embedded() {
     for px in end_pixels(&pixels) {
         assert!(near_rgb(px, own), "{px:?}, not {own:?}");
     }
+}
+
+/// Two linked files with the same pixels, one without a profile and one with a damaged profile that
+/// reading it leaves out, are stored as the same image. Embed Image says that the damaged profile
+/// can't be used, whichever file it reads first, and as many times when they were read ahead.
+#[test]
+fn embedding_files_of_the_same_pixels_reports_the_unusable_profile_of_one() {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-same-pixels");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let document = dir.join("linked.vectorcraft");
+    // Larger than a preview, so that the document saves one.
+    let data = GREEN.repeat(300 * 20);
+    let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
+    let plain = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
+    let damaged = green_tiff_of((300, 20), 72.0, &[7; 200]);
+    let paths = [dir.join("a.tif"), dir.join("b.tif")];
+    for files in [[&plain, &damaged], [&damaged, &plain]] {
+        let write_files = || paths.iter().zip(files).for_each(|(path, bytes)| std::fs::write(path, bytes).unwrap());
+        write_files();
+        let mut s = session();
+        for path in &paths {
+            exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+        }
+        assert_eq!(s.doc().unwrap().doc.images.len(), 1, "both files are stored as one image");
+        exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+        for ahead in [false, true] {
+            paths.iter().for_each(|path| std::fs::remove_file(path).unwrap());
+            let mut s = session();
+            exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+            exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+            write_files();
+            let of = json!({"ids": image_nodes(&s).iter().map(|n| n.id.0).collect::<Vec<_>>()});
+            if ahead {
+                let read = s.prepare_embed(&of).unwrap().read().unwrap();
+                s.hand_in_embed(Some(read));
+            }
+            let r = exec(&mut s, "links.embed", of);
+            assert_eq!(r["embedded"].as_array().unwrap().len(), 2, "ahead: {ahead}");
+            let warnings = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+            assert_eq!(warnings.len(), 1, "ahead: {ahead}: {warnings:?}");
+            assert!(warnings[0].as_str().unwrap().contains("isn't a profile of RGB colors"), "ahead: {ahead}: {warnings:?}");
+        }
+    }
+}
+
+/// An image read of its file for an embed while its preview shows is converted ahead again once Update
+/// Links stores it: the PNG stored holds whole pixels a meter, so its resolution isn't the file's. What
+/// the document no longer shows is dropped each time.
+#[test]
+fn a_previewed_image_updated_before_its_embed_is_converted_ahead_as_stored() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-updated");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (path, document) = (dir.join("green.tif"), dir.join("linked.vectorcraft"));
+    // Larger than a preview, so that the document saves one.
+    let tiff = green_tiff_of((300, 20), 99.5, &cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    std::fs::write(&path, &tiff).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut s = session();
+    exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    assert!(only_image(&s).0.is_proxy(), "the file is missing");
+    let id = image_nodes(&s)[0].id.0;
+    std::fs::write(&path, &tiff).unwrap();
+    let read = s.prepare_embed(&json!({"ids": [id]})).unwrap().read().unwrap();
+    let preview = read.shown_in(s.doc().unwrap());
+    assert!(read.covers(&preview), "the preview still shows");
+    exec(&mut s, "links.update", json!({"ids": [id]}));
+    let as_shown = |read: vectorcraft_engine::cmd::links::EmbedRead, s: &Session| {
+        let st = s.doc().unwrap();
+        let shown = read.shown_in(st);
+        assert!(!read.covers(&shown), "the image as the document stores it is not read yet");
+        read.with_shown(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&st.doc), shown).unwrap()
+    };
+    let read = as_shown(read, &s);
+    let first = read.shown_in(s.doc().unwrap());
+    assert!(read.covers(&first), "converted once");
+    assert!(!read.covers(&preview), "the file read for the preview is dropped");
+
+    let other = green_tiff_of((300, 24), 99.5, &cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    std::fs::write(&path, &other).unwrap();
+    exec(&mut s, "links.update", json!({"ids": [id]}));
+    let read = as_shown(read, &s);
+    assert!(read.covers(&read.shown_in(s.doc().unwrap())), "the changed file's image is converted");
+    assert!(!read.covers(&first), "the image it replaced is dropped");
+}
+
+/// An image that shows its preview again, since Update Links was undone while an embed of it waited, has
+/// its file read ahead then: the file is gone when the image is embedded. A file that can't be read does
+/// not make the images wait for it, and is tried again when they are made again. The embed doesn't read
+/// it, even when it can be read by then.
+#[test]
+fn an_image_whose_preview_shows_again_before_its_embed_is_read_ahead() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-undone");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let (path, document) = (dir.join("green.tif"), dir.join("linked.vectorcraft"));
+    // Larger than a preview, so that the document saves one.
+    let tiff = green_tiff_of((300, 20), 99.5, &icc);
+    std::fs::write(&path, &tiff).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+    std::fs::remove_file(&path).unwrap();
+
+    for (readable, returns) in [(true, false), (false, false), (false, true)] {
+        let mut s = session();
+        exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+        let id = image_nodes(&s)[0].id.0;
+        std::fs::write(&path, &tiff).unwrap();
+        exec(&mut s, "links.update", json!({"ids": [id]}));
+        assert!(!only_image(&s).0.is_proxy(), "the file's pixels");
+        let read = s.prepare_embed(&json!({"ids": [id]})).unwrap().read().unwrap();
+        exec(&mut s, "edit.undo", json!({}));
+        assert!(only_image(&s).0.is_proxy(), "the preview shows again");
+        let shown = read.shown_in(s.doc().unwrap());
+        assert!(!read.covers(&shown), "its file is not read yet");
+        if !readable {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let now = || vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
+        let mut read = read.with_shown(now(), shown).unwrap();
+        assert!(read.covers(&read.shown_in(s.doc().unwrap())), "readable: {readable}: looked for once");
+        if returns {
+            std::fs::write(&path, &tiff).unwrap();
+            let shown = read.shown_in(s.doc().unwrap());
+            read = read.with_shown(now(), shown).unwrap();
+        }
+        let ahead = readable || returns;
+        if ahead {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, &tiff).unwrap();
+        }
+        s.hand_in_embed(Some(read));
+        let r = exec(&mut s, "links.embed", json!({"ids": [id]}));
+        let (embedded, missing) = if ahead { (json!([id]), json!([])) } else { (json!([]), json!([id])) };
+        assert_eq!((&r["embedded"], &r["missing"]), (&embedded, &missing), "readable: {readable}, returns: {returns}");
+        if !ahead {
+            assert!(only_image(&s).0.is_proxy(), "the preview still shows");
+            // Nothing is read ahead of an embed given now.
+            assert_eq!(exec(&mut s, "links.embed", json!({"ids": [id]}))["embedded"], json!([id]));
+            // The next document opens with its preview.
+            std::fs::remove_file(&path).unwrap();
+        }
+        let (_, pixels, kept) = only_image(&s);
+        assert_eq!((pixels.width(), kept), (300, None), "the file's pixels, converted");
+    }
+}
+
+/// A file that couldn't be read for an embed is looked for again ahead of it once the document is saved
+/// in another folder, where a file of its name is.
+#[test]
+fn a_file_beside_the_document_saved_elsewhere_is_read_ahead_of_its_embed() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-saved-elsewhere");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (path, document) = (dir.join("green.tif"), dir.join("linked.vectorcraft"));
+    // Larger than a preview, so that the document saves one.
+    let tiff = green_tiff_of((300, 20), 99.5, &cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    std::fs::write(&path, &tiff).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut s = session();
+    exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    assert!(only_image(&s).0.is_proxy(), "the file is missing");
+    let id = image_nodes(&s)[0].id.0;
+    let read = s.prepare_embed(&json!({"ids": [id]})).unwrap().read().unwrap();
+    assert!(read.covers(&read.shown_in(s.doc().unwrap())), "looked for once");
+
+    std::fs::write(other.join("green.tif"), &tiff).unwrap();
+    exec(&mut s, "file.saveAs", json!({"path": other.join("linked.vectorcraft").to_str().unwrap()}));
+    let shown = read.shown_in(s.doc().unwrap());
+    assert!(!read.covers(&shown), "looked for beside the document again");
+    let read = read.with_shown(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc), shown).unwrap();
+    assert!(read.covers(&read.shown_in(s.doc().unwrap())), "read once");
+    std::fs::remove_file(other.join("green.tif")).unwrap();
+    s.hand_in_embed(Some(read));
+    let r = exec(&mut s, "links.embed", json!({"ids": [id]}));
+    assert_eq!((&r["embedded"], &r["missing"]), (&json!([id]), &json!([])));
 }
 
 /// An image waiting to be embedded is no longer linked to its file once it is relinked: to a file of
@@ -3008,7 +3277,7 @@ fn images_of_different_files_under_one_id_have_different_links() {
 }
 
 /// The images that Update Link gives other content after they were converted ahead are left to make,
-/// until they are made too.
+/// until they are made too, and so is the first content once Update Link is undone.
 #[test]
 fn an_image_updated_after_it_was_converted_ahead_is_left_to_make() {
     let _g = settings();
@@ -3022,16 +3291,25 @@ fn an_image_updated_after_it_was_converted_ahead_is_left_to_make() {
     exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
     let of = json!({"ids": [image_nodes(&s)[0].id.0]});
     let read = s.prepare_embed(&of).unwrap().read().unwrap();
-    assert!(read.left_to_make(s.doc().unwrap()).is_none());
+    let made = |read: &vectorcraft_engine::cmd::links::EmbedRead, s: &Session| read.covers(&read.shown_in(s.doc().unwrap()));
+    let as_shown = |read: vectorcraft_engine::cmd::links::EmbedRead, s: &Session| {
+        let st = s.doc().unwrap();
+        let shown = read.shown_in(st);
+        read.with_shown(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&st.doc), shown).unwrap()
+    };
+    assert!(made(&read, &s));
 
     std::fs::write(&path, tagged_png(&image::RgbImage::from_pixel(9, 9, image::Rgb(GREEN)).into(), &icc)).unwrap();
     exec(&mut s, "links.update", of.clone());
-    let more = read.left_to_make(s.doc().unwrap()).unwrap().read().unwrap();
-    let read = read.with(more);
-    assert!(read.left_to_make(s.doc().unwrap()).is_none(), "made too");
+    assert!(!made(&read, &s), "the new content is left to make");
+    let read = as_shown(read, &s);
+    assert!(made(&read, &s), "made too");
     exec(&mut s, "edit.undo", json!({}));
-    assert!(read.left_to_make(s.doc().unwrap()).is_none(), "the first content is still made");
+    assert!(!made(&read, &s), "the first content was dropped, so it is left to make");
+    let read = as_shown(read, &s);
+    assert!(made(&read, &s), "the first content is made again");
     exec(&mut s, "edit.redo", json!({}));
+    let read = as_shown(read, &s);
     s.hand_in_embed(Some(read));
     exec(&mut s, "links.embed", of);
     let (_, pixels, kept) = only_image(&s);
@@ -3216,7 +3494,8 @@ fn an_image_whose_policy_changes_later_is_converted_ahead_too() {
     assert_eq!((job.name(), job.ids()), ("2 images", ids.clone()));
     let read = job.read().unwrap();
     exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "convert"}));
-    let read = read.with_policies(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc)).unwrap();
+    let shown = read.shown_in(s.doc().unwrap());
+    let read = read.with_shown(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc), shown).unwrap();
     s.hand_in_embed(Some(read));
     assert_eq!(exec(&mut s, "links.embed", json!({"ids": ids}))["embedded"], json!(ids));
     let doc = &s.doc().unwrap().doc;
@@ -3255,12 +3534,17 @@ fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
 }
 
 /// An RGB TIFF of [`GREEN`] with the ICC profile `icc`.
-#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
 fn green_tiff(icc: &[u8]) -> Vec<u8> {
+    green_tiff_of((GREEN_SIDE, GREEN_SIDE), 72.0, icc)
+}
+
+/// [`green_tiff`] of `width` × `height` pixels at `ppi`.
+#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
+fn green_tiff_of((width, height): (u32, u32), ppi: f64, icc: &[u8]) -> Vec<u8> {
     use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
-    let data = GREEN.repeat(GREEN_SIDE as usize * GREEN_SIDE as usize);
-    let image = Image { width: GREEN_SIDE, height: GREEN_SIDE, data: &data, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
-    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: Some(icc), xmp: None }).unwrap()
+    let data = GREEN.repeat(width as usize * height as usize);
+    let image = Image { width, height, data: &data, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
+    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi, icc: Some(icc), xmp: None }).unwrap()
 }
 
 /// A JPEG of [`GREEN`] with the ICC profile `icc`.
@@ -4042,6 +4326,112 @@ fn an_image_file_read_before_the_color_settings_change_follows_the_new_ones() {
     }
 }
 
+/// An image file read to open, or to make a new document from, has its image left to take in again
+/// after each change of Color Settings that takes it in otherwise, and after work canceled part way;
+/// not after settings stay or come back. It then opens as it does read with the last settings.
+#[test]
+fn a_read_image_file_is_left_to_do_again_after_each_color_settings_change() {
+    use vectorcraft_engine::cancel::{CancelToken, scope};
+    use vectorcraft_engine::cmd::fileio::{TemplatePrefs, open_read, open_template, read_for_open_asking, read_for_template};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let png = green_png(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    for template in [false, true] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "convert"}));
+        let mut read = if template {
+            read_for_template("green.png", &png, None, &TemplatePrefs::default()).unwrap()
+        } else {
+            read_for_open_asking("green.png", &png, None, &json!({}), false, false, false).unwrap()
+        };
+        assert_eq!(read.is_template(), template);
+        assert!(!read.read_left(), "read through");
+
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::DISPLAY_P3}));
+        assert!(read.read_left(), "template: {template}: the working space changed");
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB}));
+        assert!(!read.read_left(), "template: {template}: the settings came back");
+
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::DISPLAY_P3}));
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(scope(&token, None, || read.finish_read()).is_err());
+        assert!(read.read_left(), "template: {template}: canceled, so left to do");
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "template: {template}: done");
+
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB}));
+        assert!(read.read_left(), "template: {template}: changed a second time");
+        read.finish_read().unwrap();
+        assert!(!read.read_left());
+        let opened = open_read(&mut s, read).unwrap();
+
+        let mut at_once = session();
+        let want = if template {
+            open_template(&mut at_once, "green.png", &png, None).unwrap()
+        } else {
+            exec(&mut at_once, "document.open", json!({"name": "green.png", "dataBase64": vectorcraft_format::base64_encode(&png)}))
+        };
+        assert_eq!(opened["warnings"], want["warnings"], "template: {template}");
+        assert_eq!(opened["warnings"].as_array().unwrap().len(), 1, "one note, of the last conversion");
+        assert!(only_image(&s).0.bytes == only_image(&at_once).0.bytes, "template: {template}: converted once, from the file's pixels");
+        let (made, direct) = (s.doc().unwrap(), at_once.doc().unwrap());
+        assert_eq!((made.title(), made.is_dirty()), (direct.title(), direct.is_dirty()), "template: {template}");
+        assert_eq!((made.path.as_deref(), made.history.undo.len()), (None, 0), "template: {template}");
+    }
+}
+
+/// An image file read through without a question is asked about once Color Settings change so that
+/// they ask one, also when the policies would leave its image as it is. The answer is applied to the
+/// pixels the file has, and nothing is left of what was said and changed before. A template asks
+/// nothing.
+#[test]
+fn an_image_file_is_asked_about_when_color_settings_ask_since_it_was_read() {
+    use vectorcraft_engine::cmd::fileio::{TemplatePrefs, open_read, read_for_open_asking, read_for_template};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let png = green_png(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    for before in [
+        // The file's own working space: nothing to ask, nothing to convert.
+        json!({"rgb": cms::WIDE_GAMUT_RGB, "rgbPolicy": "convert", "askMismatchOpen": true}),
+        // Converted without asking.
+        json!({"rgb": cms::SRGB, "rgbPolicy": "convert", "askMismatchOpen": false}),
+    ] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", before.clone());
+        let mut read = read_for_open_asking("green.png", &png, None, &json!({}), false, false, true).unwrap();
+        let mut template = read_for_template("green.png", &png, None, &TemplatePrefs::default()).unwrap();
+        assert!(read.ask().is_none() && !read.read_left(), "{before}: read through");
+
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::DISPLAY_P3, "askMismatchOpen": true}));
+        let asked = read.ask().unwrap();
+        assert_eq!((asked.issue, asked.working.as_str()), (ProfileIssue::Mismatch, cms::canonical_name(cms::DISPLAY_P3)), "{before}");
+        assert!(read.read_left(), "{before}: waits for the answer");
+        read.answer(ProfileChoice::UseEmbedded).unwrap();
+        read.finish_read().unwrap();
+        assert!(read.ask().is_none() && !read.read_left(), "{before}: answered");
+        let r = open_read(&mut s, read).unwrap();
+        assert_eq!(r["profileChoice"], json!({"issue": "mismatch", "model": "rgb", "choice": "useEmbedded"}), "{before}");
+        assert_eq!(r["warnings"].as_array().unwrap().len(), 0, "{before}: {r}");
+        assert!(only_image(&s).0.bytes.as_slice() == png.as_slice(), "{before}: the file's bytes");
+        assert!(!s.doc().unwrap().is_dirty(), "{before}");
+
+        assert!(template.ask().is_none() && template.read_left(), "{before}: a template follows the policy");
+        open_read(&mut s, template).unwrap();
+        assert!(only_image(&s).0.bytes.as_slice() != png.as_slice(), "{before}: converted");
+    }
+
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "askMismatchOpen": false}));
+    let mut read = read_for_open_asking("green.png", &png, None, &json!({}), false, false, true).unwrap();
+    assert!(read.ask().is_none(), "the Ask box is off");
+    exec(&mut s, "edit.colorSettings", json!({"askMismatchOpen": true}));
+    assert_eq!(read.ask().unwrap().issue, ProfileIssue::Mismatch);
+    read.answer(ProfileChoice::Discard).unwrap();
+    open_read(&mut s, read).unwrap();
+    assert_eq!(only_image(&s).2, None, "the profile is discarded");
+}
+
 /// A CMYK TIFF read while the CMYK policy is Preserve Embedded Profiles, and opened after Color
 /// Settings change, shows its inks through its own profile only while that policy stays. Its reply
 /// has only what the settings in force say of its profile, also of one that can't convert.
@@ -4237,6 +4627,39 @@ fn pasted_and_replaced_images_follow_the_rgb_policy() {
     converted(&s, "clipped");
     let (blob, ..) = only_image(&s);
     assert!(blob.bytes.windows(path.len()).any(|w| w == path.as_bytes()), "the PNG keeps its clipping path");
+}
+
+/// The pixels of an image that a paste, or an embed read ahead of its command, converts again are in
+/// the renderers' image store before a frame draws them.
+#[test]
+fn converted_images_are_kept_before_they_are_drawn() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    // Colors no other test has, since every test shares the store.
+    let png = |color: [u8; 3]| tagged_png(&image::RgbImage::from_pixel(41, 23, image::Rgb(color)).into(), &icc);
+
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "clipboard.importImage", json!({"dataBase64": b64(&png([37, 141, 113]))}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    exec(&mut s, "edit.paste", json!({}));
+    let (blob, _, kept) = only_image(&s);
+    assert_eq!(kept.as_deref(), Some(&*cms::icc_bytes(cms::DISPLAY_P3).unwrap()), "converted for this document");
+    assert!(vectorcraft_render::image_cached(&blob), "pasted");
+
+    let dir = fresh_dir("policy-embed-kept");
+    let path = dir.join("wide.png");
+    std::fs::write(&path, png([113, 141, 37])).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    let read = s.prepare_embed(&json!({})).unwrap().read().unwrap();
+    s.hand_in_embed(Some(read));
+    exec(&mut s, "links.embed", json!({}));
+    let (blob, _, kept) = only_image(&s);
+    assert_eq!(kept, None, "converted into the working space");
+    assert!(vectorcraft_render::image_cached(&blob), "embedded");
 }
 
 /// The dimension options a test draws with: red lines, blue extension lines and a green label.

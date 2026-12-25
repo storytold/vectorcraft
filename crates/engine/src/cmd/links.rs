@@ -1777,6 +1777,16 @@ pub(crate) fn readable_and_kept(blob: ImageBlob, unread: bool, linked: bool) -> 
     Ok(blob)
 }
 
+/// Keeps the pixels of `blob`, an image Color Settings' policies wrote again, in the renderers'
+/// image store as [`readable_and_kept`] does. The store takes no CMYK image, so one is not decoded.
+pub(crate) fn keep_pixels(blob: &ImageBlob) {
+    if !blob.is_cmyk()
+        && let Some((_, Some(pixels))) = blob.clone().checked_with_pixels(false)
+    {
+        vectorcraft_render::keep_decoded_image(blob, pixels);
+    }
+}
+
 /// The linked image file `bytes` (read from `path`, when there is one), read with its preview: a
 /// DCS file's plates, else its image ([`super::place::dcs::raster`]); an error when its pixels
 /// can't be read ([`readable`]). A PNG or TIFF that Unembed wrote from a PSD or PSB file's image
@@ -4436,15 +4446,38 @@ pub struct EmbedJob {
     /// The linked ones, with the files they link to.
     links: EmbedLinks,
     name: String,
+    shown: EmbedShown,
+    policies: fileio::ImagePolicies,
+}
+
+/// What the linked images of an embed show in their document ([`EmbedRead::shown_in`]).
+pub struct EmbedShown {
     /// The images the document shows with their own pixels, also those the policies leave as they
     /// are: they can change before the images are embedded.
-    shown: Vec<RasterImage>,
+    images: Vec<RasterImage>,
     /// The links of the images that show their preview.
     files: Vec<Group>,
     /// The files of the document its links are looked for from ([`LinkBase::of_files`]).
     path: Option<String>,
     links_from: Option<String>,
-    policies: fileio::ImagePolicies,
+}
+
+impl EmbedShown {
+    /// What the objects of `groups` show in the document of `st`, whose art is `doc`
+    /// ([`with_brush_art`]).
+    fn of(st: &crate::DocState, doc: &Document, groups: Vec<Group>) -> Self {
+        let (mut images, mut files) = (BTreeMap::new(), vec![]);
+        for g in groups {
+            if previewing(&st.doc, &g.key) {
+                files.push(g);
+            } else if !images.contains_key(&g.key)
+                && let Some(img) = shown_image(&st.doc, doc, &g)
+            {
+                images.insert(g.key, img);
+            }
+        }
+        Self { images: images.into_values().collect(), files, path: st.path.clone(), links_from: st.links_from.clone() }
+    }
 }
 
 /// The file that `n` links to and what it shows of it.
@@ -4559,17 +4592,24 @@ impl EmbedLinks {
 
 /// What an [`EmbedJob`] read, for the `links.embed` that follows ([`Session::hand_in_embed`]).
 pub struct EmbedRead {
+    /// [`EmbedJob::links`].
     links: EmbedLinks,
     policies: fileio::ImagePolicies,
     files: FileReads,
-    /// The files looked for, also those that could not be read.
-    tried: BTreeSet<(String, String)>,
-    /// Each image, by its key, and as the policies take it into the document.
-    made: BTreeMap<String, (RasterImage, EmbeddedImage)>,
+    /// The files the links were looked for from ([`EmbedShown::path`] and [`EmbedShown::links_from`]).
+    looked_from: (Option<String>, Option<String>),
+    /// Each image, by its key, and as the policies take it into the document. An image read from its
+    /// file and the same one stored in the document can differ in resolution or clipping path, and only
+    /// one of two files with the same pixels can have had a profile left out.
+    made: MadeImages,
 }
 
-/// The files read for images that show their preview, by the path and the content key of their link.
-type FileReads = BTreeMap<(String, String), FileRead>;
+/// [`EmbedRead::made`].
+type MadeImages = BTreeMap<String, Vec<(RasterImage, EmbeddedImage)>>;
+
+/// The files read for images that show their preview, by the path and the content key of their link;
+/// for one that can't be read, the relative path of the link it was looked for by.
+type FileReads = BTreeMap<(String, String), std::result::Result<FileRead, Option<String>>>;
 
 /// An image as Color Settings' policies take it into a document, with what they warn of
 /// ([`fileio::ImagePolicies::embedded`]).
@@ -4594,74 +4634,73 @@ impl EmbedJob {
     /// Read the files and convert the images. A file that can't be read is left for the command to
     /// report.
     pub fn read(self) -> Result<EmbedRead> {
-        let (mut files, mut tried, mut reads) = (FileReads::new(), BTreeSet::new(), ImageReads::new());
-        let mut images = self.shown;
-        let base = LinkBase::of_files(self.path.as_deref(), self.links_from.as_deref());
-        for g in self.files {
-            crate::cancel::check()?;
-            tried.insert((g.link.path.clone(), g.key.clone()));
-            if let (Status::Ok | Status::Modified, Some(mut f)) = probe(&g, base)
-                && let Ok(read) = read_image(&mut f, &g.link, &mut reads)
-            {
-                if !read.1.blob.is_separated() {
-                    images.push(read.1.clone());
-                }
-                files.insert((g.link.path, g.key), read);
-            }
-        }
-        Ok(EmbedRead { made: made_by(&self.policies, images)?, links: self.links, policies: self.policies, files, tried })
+        EmbedRead::make(self.links, self.policies, self.shown, FileReads::new(), MadeImages::new())
     }
-}
-
-/// Each of `images`, by its key, and as `policies` take it into a document.
-fn made_by(
-    policies: &fileio::ImagePolicies,
-    images: impl IntoIterator<Item = RasterImage>,
-) -> Result<BTreeMap<String, (RasterImage, EmbeddedImage)>> {
-    let mut made = BTreeMap::new();
-    for img in images {
-        if !made.contains_key(&img.key) {
-            let embedded = policies.embedded(img.clone())?;
-            made.insert(img.key.clone(), (img, embedded));
-        }
-    }
-    Ok(made)
 }
 
 impl EmbedRead {
-    /// What reads and converts, on any thread, the images that the objects still linked show in the
-    /// document of `st` now and that this has not made: those of files that Update Link or a data set
-    /// read again. `None` when there are none. The policies are those this was made for
-    /// ([`Self::follows`]).
-    pub fn left_to_make(&self, st: &crate::DocState) -> Option<EmbedJob> {
-        let doc = with_brush_art(&st.doc);
-        let ids = self.links.left(&doc);
-        let (mut shown, mut files) = (BTreeMap::new(), vec![]);
-        for g in groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()) {
-            if previewing(&st.doc, &g.key) {
-                if !self.tried.contains(&(g.link.path.clone(), g.key.clone())) {
-                    files.push(g);
-                }
-            } else if st.doc.images.get(&g.key).is_some_and(|blob| self.policies.rewrites(blob))
-                && let Some(img) = shown_image(&st.doc, &doc, &g).filter(|img| self.made(img).is_none())
-            {
-                shown.insert(g.key, img);
+    /// Reads and converts what `shown` holds, each image as `policies` take it into a document, with
+    /// the converted pixels kept for the first frame that draws them ([`keep_pixels`]). A file read among `earlier_files` is not read again, and an image among `earlier`, made for the same
+    /// policies, is not converted again. Whatever else those two hold is dropped.
+    fn make(
+        links: EmbedLinks,
+        policies: fileio::ImagePolicies,
+        shown: EmbedShown,
+        mut earlier_files: FileReads,
+        earlier: MadeImages,
+    ) -> Result<Self> {
+        let (mut files, mut reads) = (FileReads::new(), ImageReads::new());
+        let mut images = shown.images;
+        let base = LinkBase::of_files(shown.path.as_deref(), shown.links_from.as_deref());
+        for g in shown.files {
+            crate::cancel::check()?;
+            let of = (g.link.path.clone(), g.key.clone());
+            let read = earlier_files.remove(&of).and_then(|read| read.ok()).or_else(|| match probe(&g, base) {
+                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut reads).ok(),
+                _ => None,
+            });
+            images.extend(read.iter().filter(|(_, img)| !img.blob.is_separated()).map(|(_, img)| img.clone()));
+            files.insert(of, read.ok_or(g.link.relative));
+        }
+        let mut made = MadeImages::new();
+        for img in images {
+            if made_of(&made, &img).is_none() {
+                let embedded = match made_of(&earlier, &img) {
+                    Some(embedded) => embedded,
+                    None => {
+                        let (converted, note) = policies.embedded(img.clone())?;
+                        if converted.key != img.key {
+                            keep_pixels(&converted.blob);
+                        }
+                        (converted, note)
+                    }
+                };
+                made.entry(img.key.clone()).or_default().push((img, embedded));
             }
         }
-        if shown.is_empty() && files.is_empty() {
-            return None;
-        }
-        let (path, links_from) = (st.path.clone(), st.links_from.clone());
-        let (links, policies) = (self.links.clone(), fileio::ImagePolicies::of(&st.doc));
-        Some(EmbedJob { ids, links, name: String::new(), shown: shown.into_values().collect(), files, path, links_from, policies })
+        Ok(Self { links, policies, files, looked_from: (shown.path, shown.links_from), made })
     }
 
-    /// This with what a job [`Self::left_to_make`] gave read as well.
-    pub fn with(mut self, more: Self) -> Self {
-        self.files.extend(more.files);
-        self.tried.extend(more.tried);
-        self.made.extend(more.made);
-        self
+    /// What the objects show in the document of `st` as it is now: Update Links reads a changed file
+    /// again, and undoing it can show a preview again. An object that was given another link since is
+    /// left out ([`Session::still_linked`]).
+    pub fn shown_in(&self, st: &crate::DocState) -> EmbedShown {
+        let doc = with_brush_art(&st.doc);
+        let ids = self.links.left(&doc);
+        EmbedShown::of(st, &doc, groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect())
+    }
+
+    /// Whether every image and file `shown` holds was read. A file that couldn't be read counts while
+    /// it would be looked for in the same places, not once the document is saved elsewhere: the command
+    /// reports it.
+    pub fn covers(&self, shown: &EmbedShown) -> bool {
+        let same_base = self.looked_from.0 == shown.path && self.looked_from.1 == shown.links_from;
+        let read = |g: &Group| match self.files.get(&(g.link.path.clone(), g.key.clone())) {
+            Some(Ok(_)) => true,
+            Some(Err(relative)) => same_base && *relative == g.link.relative,
+            None => false,
+        };
+        shown.images.iter().all(|img| self.made(img).is_some()) && shown.files.iter().all(read)
     }
 
     /// Whether the images are as `policies` take them into a document.
@@ -4669,15 +4708,28 @@ impl EmbedRead {
         !self.policies.differ_from(policies)
     }
 
-    /// The same images as `policies` take them into a document, on any thread.
-    pub fn with_policies(self, policies: fileio::ImagePolicies) -> Result<Self> {
-        Ok(Self { made: made_by(&policies, self.made.into_values().map(|(img, _)| img))?, policies, ..self })
+    /// The images and files `shown` holds and no others, as `policies` take them into a document, on
+    /// any thread. Those read earlier are not read again; a file that couldn't be read is tried again.
+    pub fn with_shown(self, policies: fileio::ImagePolicies, shown: EmbedShown) -> Result<Self> {
+        let follows = self.follows(&policies);
+        let mut earlier = self.made;
+        if !follows {
+            earlier.clear();
+        }
+        Self::make(self.links, policies, shown, self.files, earlier)
     }
 
     /// `img` as it was made, when it is one of the images.
     fn made(&self, img: &RasterImage) -> Option<EmbeddedImage> {
-        self.made.get(&img.key).filter(|(own, _)| own.ppi == img.ppi && own.clip == img.clip).map(|(_, made)| made.clone())
+        made_of(&self.made, img)
     }
+}
+
+/// `img` as it is among `made`.
+fn made_of(made: &MadeImages, img: &RasterImage) -> Option<EmbeddedImage> {
+    let same = |own: &RasterImage| own.ppi == img.ppi && own.clip == img.clip && own.icc_left_out == img.icc_left_out;
+    let own = made.get(&img.key)?.iter().find(|(own, _)| same(own));
+    own.map(|(_, made)| made.clone())
 }
 
 /// The objects `links.embed` with `p` embeds in the document of `st`, whose art is `doc`
@@ -4768,11 +4820,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             done.extend(g.ids);
             continue;
         }
-        // What was read ahead of the command is not read again.
-        let read = files.remove(&(g.link.path.clone(), g.key.clone())).or_else(|| match probe(&g, LinkBase::of(st)) {
-            (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
-            _ => None,
-        });
+        // What was read ahead of the command is not read again, nor is a file that couldn't be read
+        // then: it is reported missing even when it can be read by now.
+        let read = match files.remove(&(g.link.path.clone(), g.key.clone())) {
+            Some(read) => read.ok(),
+            None => match probe(&g, LinkBase::of(st)) {
+                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
+                _ => None,
+            },
+        };
         let Some((link, img)) = read else {
             missing.extend(g.ids);
             continue;
@@ -5232,25 +5288,15 @@ impl Session {
             return None;
         }
         // `names`: the names of the files, by path.
-        let (mut shown, mut files, mut names) = (BTreeMap::new(), vec![], BTreeMap::new());
-        for g in images {
-            let (path, name) = (g.link.path.clone(), g.link.name().to_owned());
-            if previewing(&st.doc, &g.key) {
-                files.push(g);
-            } else {
-                let Some(img) = shown_image(&st.doc, &doc, &g) else { continue };
-                shown.insert(g.key, img);
-            }
-            names.insert(path, name);
-        }
+        let mut names: BTreeMap<String, String> = images.iter().map(|g| (g.link.path.clone(), g.link.name().to_owned())).collect();
         let name = match names.len() {
             0 => return None,
             1 => names.pop_first()?.1,
             n => format!("{n} images"),
         };
         let links = EmbedLinks(ids.iter().filter_map(|id| Some((*id, link_given(&doc, *id)?))).collect());
-        let (path, links_from) = (st.path.clone(), st.links_from.clone());
-        Some(EmbedJob { ids, links, name, shown: shown.into_values().collect(), files, path, links_from, policies })
+        let shown = EmbedShown::of(st, &doc, images);
+        Some(EmbedJob { ids, links, name, shown, policies })
     }
 
     /// The objects `links.embed` with `p` embeds in the active document as it is now. `None` when the
@@ -5270,8 +5316,9 @@ impl Session {
     }
 
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor
-    /// converts again while the color settings are those they were made for. `None` drops what was
-    /// given and not used.
+    /// converts again while the color settings are those they were made for. It reports the files the
+    /// job couldn't read missing, without looking for them again. `None` drops what was given and not
+    /// used.
     pub fn hand_in_embed(&mut self, read: Option<EmbedRead>) {
         self.embed_hand_off = read;
     }
