@@ -372,6 +372,84 @@ fn a_version_1_documents_twist_turns_as_it_was_saved() {
     assert!(older.to_string().contains(r#""angle":45.0"#), "{older}");
 }
 
+/// A session with a document at 300 ppi whose square has `effect` and which has a graphic style with
+/// it too.
+fn with_effect(effect: vectorcraft_doc::Effect) -> Session {
+    use vectorcraft_doc::{Appearance, Document, GraphicStyle, Node};
+    let mut d = Document::new(100.0, 100.0);
+    d.raster_effects_ppi = 300.0;
+    let mut look = Appearance::default_art();
+    look.effects.push(effect);
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 60.0, 60.0));
+    d.insert(Some(l), 0, Node::path(id, square, look.clone())).unwrap();
+    d.graphic_styles.push(GraphicStyle::new("G", look));
+    let mut s = Session::new();
+    open(&mut s, "effect.vectorcraft", &vectorcraft_format::save_file(&d));
+    s
+}
+
+/// The warnings in reply `r` that name `effect`.
+fn warnings_of(r: &Value, effect: &str) -> usize {
+    r["warnings"].as_array().expect("warnings").iter().filter(|w| w.as_str().is_some_and(|w| w.contains(effect))).count()
+}
+
+/// An app that reads only versions below 5 takes Pucker & Bloat amounts up to 100% as they are
+/// here: a file for it with a larger one says so once, and the open document keeps its amount.
+#[test]
+fn a_save_for_an_older_version_warns_of_pucker_bloat_amounts_it_cannot_hold() {
+    const NAME: &str = "Pucker & Bloat";
+    let session = |amount: f64, visible: bool| {
+        let params = json!({"amount": amount});
+        with_effect(vectorcraft_doc::Effect { id: "distort.puckerBloat".into(), params, visible })
+    };
+    let amount = |s: &Session| {
+        let square = s.doc().unwrap().doc.layers[0].children().and_then(|c| c.first()).cloned().unwrap();
+        square.appearance.effects[0].params["amount"].as_f64()
+    };
+    for (percent, visible, capped) in [(150.0, true, true), (-150.0, true, true), (150.0, false, true), (100.0, true, false), (-100.0, true, false)] {
+        for version in 1..=vectorcraft_format::VERSION {
+            let mut s = session(percent, visible);
+            let r = s.execute("file.saveCopy", &json!({"version": version})).unwrap();
+            let warned = usize::from(capped && version < 5);
+            assert_eq!(warnings_of(&r, NAME), warned, "{percent}%, visible: {visible}, version {version}: {}", r["warnings"]);
+            assert_eq!(amount(&s), Some(percent), "version {version}: the open document keeps its amount");
+        }
+    }
+    // The other ways to a native file: one written to a path as it is encoded, a template and an export.
+    let dir = tmp_dir("pucker-bloat");
+    for (command, params) in [
+        ("file.saveCopy", json!({"path": dir.join("copy.vectorcraft")})),
+        ("document.save", json!({"path": dir.join("saved.vectorcraft")})),
+        ("file.saveAsTemplate", json!({"path": dir.join("template.vctemplate")})),
+        ("file.saveAsTemplate", json!({})),
+        ("document.serialize", json!({"format": "vectorcraft"})),
+    ] {
+        for (version, warned) in [(4, 1), (5, 0)] {
+            let mut p = params.clone();
+            p["version"] = json!(version);
+            let r = session(150.0, true).execute(command, &p).unwrap();
+            assert_eq!(warnings_of(&r, NAME), warned, "{command} {p}: {}", r["warnings"]);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An app that reads only versions below 4 takes Color Halftone radii of 4 to 127 pt: 8 px at 300 ppi
+/// is under that and is reported, 20 px is within it.
+#[test]
+fn a_save_for_an_older_version_warns_of_halftone_radii_it_cannot_hold() {
+    for (radius, limited) in [(8.0, true), (20.0, false)] {
+        for version in 1..=vectorcraft_format::VERSION {
+            let params = json!({"maxRadius": radius});
+            let mut s = with_effect(vectorcraft_doc::Effect { id: "pixelate.colorHalftone".into(), params, visible: true });
+            let r = s.execute("file.saveCopy", &json!({"version": version, "preview": false, "pdfCompatible": false})).unwrap();
+            let warned = usize::from(limited && version < 4);
+            assert_eq!(warnings_of(&r, "Color Halftone"), warned, "{radius} px, version {version}: {}", r["warnings"]);
+        }
+    }
+}
+
 /// A save records the date the document was made in, so the same commands twice gave different
 /// bytes (#2880). A pinned date makes them identical — `file.new {created}` here, and
 /// `SOURCE_DATE_EPOCH` for an export that takes no date param. The PDF a native file carries by

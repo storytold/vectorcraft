@@ -2181,8 +2181,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         .flyout_pointer_keeps_focus(true);
     // Beside block tabs an icon column marks its open panel with the tab's faint fill. Contrast: High marks it as it
     // does every other icon button that is on.
-    if theme::high_contrast(&app.session.prefs) {
-        config = config.rail_active_look(theme::active_look(&app.session.prefs));
+    if theme::high_contrast(&app.session.prefs, Some(&ctx)) {
+        config = config.rail_active_look(theme::active_look(&app.session.prefs, Some(&ctx)));
     }
     let output = {
         let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };
