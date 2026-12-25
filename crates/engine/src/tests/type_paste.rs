@@ -582,6 +582,7 @@ fn undo_of_a_paste_that_changes_only_formatting_moves_the_edit_back() {
     for both in [false, true] {
         let (before, after) = if both { (vec![a, b], vec![a, b]) } else { (vec![a], vec![b]) };
         run(&mut s, "select.set", json!({"ids": before.iter().map(|id| id.0).collect::<Vec<_>>()}));
+        s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": 0, "caret": 0}));
         s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": a.0}));
         let mut copy = json!(**s.clipboard.type_range.as_ref().unwrap());
         copy["clipboard"] = json!(true);
