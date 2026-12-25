@@ -230,6 +230,80 @@ fn transparency_is_flattened_with_the_flattener_preset() {
     assert!(e.contains("preset"), "{e}");
 }
 
+/// A red rectangle under a blue one that is alone in a layer at the top of the document, in a
+/// sublayer or in a group (`owner`). → the session and the id of what holds the blue rectangle.
+fn blue_over_red(owner: &str) -> (Session, vectorcraft_doc::NodeId) {
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node};
+    let mut s = session(400.0, 200.0, 1);
+    filled_rect(&mut s, [20.0, 20.0, 120.0, 120.0], "#ff0000");
+    filled_rect(&mut s, [80.0, 60.0, 120.0, 100.0], "#0000ff");
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let id = doc.alloc_id();
+    let members = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let blue = members.pop().unwrap();
+    let mut over = if owner == "group" { Node::group(id, vec![]) } else { Node::layer(id, "Over", LayerColor::Preset(1)) };
+    over.children_mut().unwrap().push(blue);
+    if owner == "layer" {
+        doc.layers.push(Arc::new(over));
+    } else {
+        members.push(Arc::new(over));
+    }
+    (s, id)
+}
+
+/// The opacity of a layer at the top of the document is flattened as that of a sublayer or a group
+/// with the same art is, and nothing is written opaque.
+#[test]
+fn the_opacity_of_a_top_layer_is_flattened_as_that_of_a_sublayer_or_group() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for owner in ["layer", "sublayer", "group"] {
+        let (mut s, over) = blue_over_red(owner);
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(over).unwrap().opacity = 0.5;
+        let (bytes, code, w) = flat_eps(&mut s, "medium");
+        assert!(image_notes(&w).0 && !w.iter().any(|w| w.contains("written opaque")), "{owner}: {w:?}");
+        let mut colors: Vec<&str> = code.lines().filter(|l| l.ends_with(" rg")).collect();
+        colors.sort_unstable();
+        assert_eq!(colors, ["0.5 0 0.5 rg", "0.5 0.5 1 rg", "1 0 0 rg"], "{owner}: {code}");
+        // The document in the file keeps the opacity.
+        let native = vectorcraft_format::load(&vectorcraft_eps::native(&bytes).unwrap()).unwrap();
+        assert!(native.any_node(|n| n.opacity == 0.5), "{owner}");
+    }
+}
+
+/// The blend mode and the opacity mask of a layer at the top of the document print over the art of
+/// the layer below as the document shows them.
+#[test]
+fn a_top_layer_prints_its_blend_mode_and_opacity_mask() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for kind in ["blend", "mask"] {
+        let (mut s, over) = blue_over_red("layer");
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let window = vectorcraft_doc::Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 80.0, 180.0, 150.0)),
+            vectorcraft_doc::Appearance::basic(
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 255, 255)),
+                vectorcraft_color::Paint::None,
+                0.0,
+            ),
+        );
+        let layer = doc.node_mut(over).unwrap();
+        if kind == "mask" {
+            layer.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(window, true)));
+        } else {
+            layer.blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        let (bytes, _, w) = flat_eps(&mut s, "high");
+        assert!(image_notes(&w).0 && !w.iter().any(|w| w.contains("written opaque")), "{kind}: {w:?}");
+        // The edges of the two rectangles and of the mask are resampled.
+        let near = |v: f64, edges: &[f64]| edges.iter().any(|e| (v - e).abs() < 2.0);
+        let edge = |x: f64, y: f64| near(x, &[20.0, 80.0, 100.0, 140.0, 180.0, 200.0]) || near(y, &[20.0, 60.0, 80.0, 140.0, 150.0, 160.0]);
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(10.0, 10.0, 210.0, 170.0), edge);
+        assert!(off <= 6, "{kind}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
 /// A 300 × 160 pt rectangle at (20, 20) filled with a red-to-blue linear gradient (`end`: the
 /// blue stop's opacity in percent).
 fn gradient_rect(s: &mut Session, end: u32) -> u64 {

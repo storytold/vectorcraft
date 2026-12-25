@@ -137,6 +137,32 @@ fn transparency_is_flattened_for_postscript() {
     assert_eq!(dsc(&ps, "Pages"), ["1"]);
 }
 
+/// The opacity, blend mode and opacity mask of a layer at the top of the document are flattened with
+/// its art, and nothing is written opaque.
+#[test]
+fn the_transparency_of_a_top_layer_is_flattened_for_postscript() {
+    use vectorcraft_doc::{LayerColor, Node, OpacityMask};
+    let warned = |v: &Value, text: &str| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
+    for (kind, flattened) in [("opacity", true), ("blend", true), ("mask", true), ("none", false)] {
+        let mut s = session(1);
+        s.execute("shape.rectangle", &json!({"x": 40, "y": 30, "width": 100, "height": 50})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut above = Node::layer(doc.alloc_id(), "Above", LayerColor::Preset(1));
+        let art = std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().pop().unwrap();
+        match kind {
+            "opacity" => above.opacity = 0.5,
+            "blend" => above.blend = vectorcraft_color::BlendMode::Multiply,
+            "mask" => above.extras_mut().mask = Some(Box::new(OpacityMask::new(doc.reid(&art), true))),
+            _ => {}
+        }
+        above.children_mut().unwrap().push(art);
+        doc.layers.push(std::sync::Arc::new(above));
+        let (_, v) = print_ps(&mut s, json!({}));
+        assert_eq!(warned(&v, "flattened"), flattened, "{kind}: {v}");
+        assert!(!warned(&v, "opaque: EPS"), "{kind}: {v}");
+    }
+}
+
 /// A rectangle with an opacity mask made of a smaller gray rectangle, on the first artboard.
 fn masked_rectangle(s: &mut Session) -> Vec<u64> {
     let id = |v: Value| v["id"].as_u64().unwrap();

@@ -591,9 +591,9 @@ pub(super) fn with_band_warning_over<R>(
 
 /// `regions` followed by one box per region, grown until the art reaching that region and its
 /// box draws nothing outside the box. Measures whole objects with a 1 pt antialiasing margin;
-/// groups and layers with their own appearance count whole. Each area reaches one flattener pixel
-/// further at `ppi`, as the flattener's images do. An empty list means the whole document when
-/// any region does not settle after 16 rounds, or when `regions` is empty.
+/// groups, and layers with their own appearance or transparency, count whole. Each area reaches one
+/// flattener pixel further at `ppi`, as the flattener's images do. An empty list means the whole
+/// document when any region does not settle after 16 rounds, or when `regions` is empty.
 fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64) -> Vec<craft_geom::Rect> {
     // Matches the flattener's antialiasing margin.
     const ANTIALIASING_MARGIN: f64 = 1.0;
@@ -608,7 +608,8 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64) 
         if !node.visible {
             continue;
         }
-        if matches!(node.kind, NodeKind::Layer { .. }) && !vectorcraft_render::effects::has_container_appearance(node) {
+        let whole = vectorcraft_render::effects::has_container_appearance(node) || node.shows_own_transparency();
+        if matches!(node.kind, NodeKind::Layer { .. }) && !whole {
             objects.extend(node.children().into_iter().flatten().map(AsRef::as_ref));
         } else if let Some(bounds) = vectorcraft_render::drawn_bounds_with(&symbols, node) {
             boxes.push(bounds.inflate(ANTIALIASING_MARGIN, ANTIALIASING_MARGIN));
@@ -671,6 +672,18 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
     // does not overlap (its antialiasing box starts at 10.75 pt).
     let areas = with_overlapping_art(&doc, &[region], 144.0);
     assert_eq!(areas, vec![region, region.inflate(0.5, 0.5)]);
+
+    // The flattener draws the art of a layer with its own opacity as one object too.
+    let far_layer = Node::layer(doc.alloc_id(), "Unrelated", vectorcraft_doc::LayerColor::Preset(1));
+    doc.layers.push(Arc::new(far_layer));
+    let dimmed = Arc::make_mut(&mut doc.layers[0]);
+    let mut members = std::mem::take(dimmed.children_mut().unwrap());
+    let unrelated = members.pop().unwrap();
+    *dimmed.children_mut().unwrap() = members[0].children().unwrap().clone();
+    dimmed.opacity = 0.5;
+    Arc::make_mut(&mut doc.layers[1]).children_mut().unwrap().push(unrelated);
+    let areas = with_overlapping_art(&doc, &[region], 72.0);
+    assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, 44.0, 10.0)]);
 }
 
 /// The source for a cropped export's preparation. When trimming can report a fallback, avoid

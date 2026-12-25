@@ -3505,7 +3505,8 @@ fn flatten_expanded_with(
     let mut d = doc.clone();
     let changed = normalize_layer_transparency(&mut d, o);
     let mut roots = vec![];
-    for l in d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
+    // The art of a layer at 0% opacity does not draw, so it covers nothing.
+    for l in d.layers.iter().filter(|l| l.visible && l.opacity > 0.0 && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
         let children = l.children().map_or(&[][..], Vec::as_slice);
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
@@ -3517,11 +3518,9 @@ fn flatten_expanded_with(
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
-        if changed {
-            if o.no_transparency.is_some() {
-                for l in &mut d.layers {
-                    sanitize_container_transparency(Arc::make_mut(l));
-                }
+        if changed && o.no_transparency.is_some() {
+            for l in &mut d.layers {
+                sanitize_container_transparency(Arc::make_mut(l));
             }
             return Ok(Some(d));
         }
@@ -3544,10 +3543,52 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     let mut changed = false;
     let mut layers = std::mem::take(&mut d.layers);
     for l in &mut layers {
-        changed |= normalize_node_transparency(d, Arc::make_mut(l), o, &brushes);
+        changed |= normalize_node_transparency(d, Arc::make_mut(l), o, &brushes, true);
     }
     d.layers = layers;
     changed
+}
+
+/// Whether the look of layer `n` moves into a group that is flattened as one object. In a file
+/// without transparency ([`FlattenOptions::no_transparency`]) it does for any look that isn't the
+/// default. Otherwise it does for a layer at the top of the document (`top`) that draws and shows
+/// transparency of its own, has effects, or whose Isolate Blending or Knockout Group can change
+/// how its art looks ([`setting_changes_art`]): the objects flattened are those directly in such
+/// layers, so a sublayer is flattened with its own look already.
+fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool {
+    if o.no_transparency.is_some() {
+        return !n.has_default_transparency() || n.shows_own_transparency();
+    }
+    let draws = n.visible && n.opacity > 0.0 && !n.is_template();
+    top && draws && (n.shows_own_transparency() || setting_changes_art(n))
+}
+
+/// Whether Isolate Blending or Knockout Group of layer `n` can change how its art looks: something in
+/// the layer blends with the art below, or shows transparency. Art drawn from a symbol, a placed
+/// file, a pattern or a brush, and for a knockout group an image's pixels, can do so unseen.
+fn setting_changes_art(n: &Node) -> bool {
+    let members = || n.children().into_iter().flatten();
+    let holds = |images: bool| {
+        let mut found = false;
+        members().for_each(|c| c.walk(&mut |m| found = found || draws_other_art(m) || (images && matches!(m.kind, NodeKind::Image(_)))));
+        found
+    };
+    (n.isolate && (members().any(|c| reads_backdrop(c)) || holds(false)))
+        || (n.knockout == Knockout::On && (members().any(|c| c.shows_transparency()) || holds(true)))
+}
+
+/// Whether object `n` draws art kept elsewhere: that of a symbol, a placed file, a pattern or a brush.
+fn draws_other_art(n: &Node) -> bool {
+    let elsewhere = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) if s.brush.is_some() => true,
+        _ => matches!(i.paint(), Paint::Pattern { .. }),
+    };
+    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) || n.appearance.items.iter().any(elsewhere)
+}
+
+/// Whether `n` is an object or holds one: an empty layer or group draws nothing.
+fn holds_objects(n: &Node) -> bool {
+    n.children().is_none_or(|members| members.iter().any(|c| holds_objects(c)))
 }
 
 pub(super) fn clear_transparency(n: &mut Node) {
@@ -3616,10 +3657,13 @@ fn baked_art_shows_transparency(d: &Document, n: &Node, o: &FlattenOptions) -> b
 /// by one with the same look: objects that they paint over each other are in one set, each set in
 /// paint order. A see-through object then flattens only its own set. All of `art` in one set when
 /// `n` clips or has transparency or effects, paints more than flat colors, or holds a visible object
-/// whose reach is not known.
-fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Node>>> {
+/// whose reach is not known. Isolated blending and a knockout group act where members overlap, so
+/// they allow several sets, but not in a file without transparency
+/// ([`FlattenOptions::no_transparency`]).
+fn painted_apart(d: &Document, n: &Node, o: &FlattenOptions, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Node>>> {
     let flat = |i: &AppearanceItem| !effects::paints(i) || matches!(i.paint(), Paint::Solid { .. });
-    if art.len() < 2 || n.clips() || !n.has_default_transparency() || n.shows_own_transparency() || !n.appearance.items.iter().all(flat) {
+    let whole = n.shows_own_transparency() || (o.no_transparency.is_some() && !n.has_default_transparency());
+    if art.len() < 2 || n.clips() || whole || !n.appearance.items.iter().all(flat) {
         return vec![art];
     }
     let symbols = d.symbol_boxes();
@@ -3628,7 +3672,7 @@ fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Nod
         let mut painted = Node::group(n.id, vec![c.clone()]);
         painted.appearance = n.appearance.clone();
         let b = vectorcraft_render::painted_bounds_with(&symbols, &painted).filter(finite).map(|b| b.inflate(1.0, 1.0));
-        if b.is_none() && c.visible && !c.is_guide() {
+        if b.is_none() && c.visible && !c.is_guide() && holds_objects(c) {
             return vec![art];
         }
         boxes.push(b);
@@ -3638,7 +3682,9 @@ fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Nod
     sets.iter().map(|set| set.iter().map(|&i| art[i].clone()).collect()).collect()
 }
 
-fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
+/// [`normalize_layer_transparency`] of `n` and the layers in it; `top`: `n` is a layer at the top of
+/// the document.
+fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup, top: bool) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
     let clips = n.clips();
@@ -3646,7 +3692,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             if c.is_layer() {
-                changed |= normalize_node_transparency(d, Arc::make_mut(c), o, brushes);
+                changed |= normalize_node_transparency(d, Arc::make_mut(c), o, brushes, false);
             }
         }
     }
@@ -3657,7 +3703,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
         && n.visible
         && !n.is_template()
         && n.children().and_then(|children| children.first()).is_some_and(|clip| clip.visible && clip_paint_may_flatten(d, clip, o, brushes));
-    let has_transparency = o.no_transparency.is_some() && (!n.has_default_transparency() || n.shows_own_transparency());
+    let has_transparency = flattens_own_look(n, o, top);
 
     // So do the fills and strokes of a layer: art that only they paint can lie under a see-through
     // object of the layer or of one above it, and flat regions hold only what is flattened.
@@ -3677,7 +3723,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
             n.set_clips(false);
             changed |= has_transparency;
         } else {
-            let sets = painted_apart(d, n, art);
+            let sets = painted_apart(d, n, o, art);
             let mask = n.extras_mut().mask.take();
             // A random effect takes its seed from the id of what it is on. Art with effects is one set.
             let seeded = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(effects::is_id_seeded);
