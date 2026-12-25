@@ -1776,8 +1776,13 @@ fn elements_beside_a_group_in_the_box_of_a_knockout_group_replace_each_other() {
     }
 }
 
+/// Does the import say that it took a group of a knockout group apart?
+fn notes_group_taken_apart(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("was taken apart"))
+}
+
 /// The objects of a group over other art of its knockout group are elements of that group: none of the
-/// art below shows through them, whether the box of the form cuts the art or not.
+/// art below shows through them, whether the box of the form cuts the art or not. The import says so.
 #[test]
 fn a_see_through_group_over_other_art_of_a_knockout_group_replaces_it() {
     let x = first_extra(1);
@@ -1789,7 +1794,9 @@ fn a_see_through_group_over_other_art_of_a_knockout_group_replaces_it() {
             ),
             "0 0.5 0 rg 0 0 100 100 re f /X1 Do",
         );
-        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, isolated, 0.5)]));
+        let r = open_with(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, isolated, 0.5)]), |_| {});
+        assert!(notes_group_taken_apart(&r), "{width}, {isolated}: {:?}", r.warnings);
+        let d = r.document;
         assert_eq!(knockout_groups(&d), [3], "{width}, {isolated}");
         let drawn = vectorcraft_testkit::raster::render_artboard(&d);
         // Red alone, and blue in place of it, on white with no green.
@@ -1811,7 +1818,9 @@ fn art_beside_a_see_through_group_in_a_knockout_group_leaves_it_whole() {
             ),
             &format!("{beside} /X1 Do"),
         );
-        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, false, 0.5)]));
+        let r = open_with(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &two_in_a_group(100, false, 0.5)]), |_| {});
+        assert!(!notes_group_taken_apart(&r), "{beside}: {:?}", r.warnings);
+        let d = r.document;
         assert_eq!(knockout_groups(&d), [elements], "{beside}");
         let drawn = vectorcraft_testkit::raster::render_artboard(&d);
         for (at, want) in [(20, [255, 128, 128]), (40, [128, 64, 191])] {
@@ -3771,8 +3780,9 @@ fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
             let page = all(&d).iter().find_map(|n| n.appearance.fill().map(|f| f.paint.clone())).expect("the rectangle");
             let t = texts(&d);
             assert_eq!(t.iter().any(|t| t.file_fonts.is_some()), font == "/F2");
-            // A tiling pattern leaves each glyph's fill and its stroke text objects of their own.
-            let on_path = place.matches("Tm").count() > 1 && paint != "/Tiles";
+            // The cell of a tiling pattern is read again for each glyph, and the line stays open
+            // over that: letters each at an angle of their own are type on a path in any paint.
+            let on_path = place.matches("Tm").count() > 1;
             assert_eq!(t.iter().any(|t| matches!(t.kind, TextKind::OnPath { .. })), on_path, "{paint} in {place}");
             for (what, of) in [("fill", (|s| &s.fill) as fn(&CharStyle) -> &Paint), ("stroke", |s| &s.stroke)] {
                 let painted: Vec<_> = t

@@ -1,8 +1,9 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE,
-    RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE,
+    PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED,
+    max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -506,6 +507,15 @@ impl<'p> Builder<'p> {
         self.stack.last().map_or(0, |f| f.children.len())
     }
 
+    /// Does it show whether a group of `children` is isolated: is there blending or overprinting inside?
+    fn isolation_shows(&self, children: &[Arc<Node>]) -> bool {
+        // This app writes the opacity of an object as an isolated group round it.
+        let own_opacity = self.written_here && matches!(children, [only] if !only.is_container());
+        Node::children_blend(children, &mut |c| c.blends_through())
+            || (!own_opacity && holds_blending_cell(children, &self.cell_blends))
+            || children_overprint(children)
+    }
+
     pub(super) fn pop_frame(&mut self) {
         if self.stack.len() <= 1 {
             return;
@@ -569,14 +579,8 @@ impl<'p> Builder<'p> {
                 let (_, art) = clip_chain(&children);
                 let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art, &self.stencil_masks);
                 let knockout = knockout && !outer;
-                // This app writes the opacity of an object as an isolated group round it.
-                let own_opacity = self.written_here && matches!(children.as_slice(), [only] if !only.is_container());
-                // Isolation only shows with blending or overprinting inside; knockout with several
-                // objects.
-                let isolate = isolate
-                    && (Node::children_blend(&children, &mut |c| c.blends_through())
-                        || (!own_opacity && holds_blending_cell(&children, &self.cell_blends))
-                        || children_overprint(&children));
+                // Knockout only shows with several objects.
+                let isolate = isolate && self.isolation_shows(&children);
                 // In a knockout group, a form with a transparency of its own round nothing but another
                 // group is that group with both: an opacity or a mask left on the group in it would lessen
                 // what the element knocks out.
@@ -838,7 +842,7 @@ impl<'p> Builder<'p> {
     /// group takes the blend mode.
     ///
     /// The objects of a group of [`Self::plain_groups`] take its place, so that they replace the art
-    /// below them, and each other too.
+    /// below them, and each other too, which the import says ([`GROUP_TAKEN_APART`]).
     fn knockout_elements(&mut self, children: Vec<Arc<Node>>, depth: usize) -> Vec<Arc<Node>> {
         let mut out = Vec::with_capacity(children.len());
         for n in children {
@@ -848,6 +852,7 @@ impl<'p> Builder<'p> {
                 continue;
             }
             if self.plain_groups.remove(&n.id).is_some() {
+                self.warn(GROUP_TAKEN_APART);
                 let art = Arc::make_mut(&mut n).children_mut().map(std::mem::take).unwrap_or_default();
                 out.extend(self.knockout_elements(art, depth));
                 continue;
@@ -1546,6 +1551,12 @@ impl<'p> Builder<'p> {
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
+                // Told by its glyphs: art drawn since then has moved the walk on.
+                facts.knockout_object = glyphs
+                    .first()
+                    .and_then(|g| g.text.object)
+                    .filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object) && g.text.knockout != TextKnockout::Off));
+                facts.fill_stroke = !glyphs.is_empty() && glyphs.iter().all(|g| g.text.fill_stroke);
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
                 n.opacity = opacity;
                 self.lines.insert(n.id, facts);

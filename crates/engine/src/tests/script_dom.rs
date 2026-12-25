@@ -1889,16 +1889,14 @@ fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
 #[test]
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
-    for source in [
-        "app.activeDocument.pageItems[0].isIsolated;",
-        "app.activeDocument.pageItems[0].uuid = 'x';",
-        "app.activeDocument.pageItems[0].bringInPerspective(0, 0);",
-    ] {
-        assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
+    for source in ["app.activeDocument.pageItems[0].polarity;", "app.activeDocument.pageItems[0].polarity = PolarityValues.POSITIVE;"] {
+        assert!(failure(&mut s, source).contains("PathItem.polarity is not available yet"), "{source}");
     }
     assert!(failure(&mut s, "app.activeDocument.patterns = 1;").contains("Document.patterns is not available yet"));
     // A deleted item or an earlier run's document is stale first.
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.polarity;");
+    assert!(e.contains("Stale page item"), "{e}");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.sliced;");
     assert!(e.contains("Stale page item"), "{e}");
     run(&mut s, "#targetengine keep\nvar d = app.activeDocument;").unwrap();
     let e = failure(&mut s, "#targetengine keep\nd.layers;");
@@ -5874,16 +5872,17 @@ fn every_page_item_has_its_layer_and_members_check_this() {
 }
 
 /// A script that names each visible selected object after its place in `app.selection`, testing
-/// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. A member that is not
-/// available yet, such as `isIsolated`, is read only when `hasOwnProperty` reports it, so it is
-/// never read.
+/// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. The members of
+/// `later`, which a path, a group and type do not have available yet, are read only when
+/// `hasOwnProperty` reports them, so they are never read.
 const NAME_PICKED: &str = "\
-    var picked = app.selection, k = picked.length, named = 0;\
+    var picked = app.selection, k = picked.length, named = 0, later = ['polarity', 'symbolItems', 'textPath'];\
     if (!k) alert('Select something first.');\
     while (k--) {\
         var obj = picked[k];\
         var usable = obj.propertyIsEnumerable('name') && obj.hasOwnProperty('hidden') && !obj.hidden;\
-        if (obj.hasOwnProperty('isIsolated') && obj.isIsolated) usable = false;\
+        if (obj.hasOwnProperty('sliced') && obj.sliced) usable = false;\
+        for (var m = 0; m < later.length; m++) if (obj.hasOwnProperty(later[m]) && obj[later[m]]) usable = false;\
         if (usable) { obj.name = 'picked ' + k; named += 1; }\
     }\
     if (picked.length && named < picked.length) alert('Some objects were skipped.');";
@@ -5962,9 +5961,9 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('patterns'),\
+         vc.log([p.hasOwnProperty('polarity'), p.propertyIsEnumerable('polarity'), d.hasOwnProperty('patterns'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
-         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
+         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('polarity')]);",
     );
     assert_eq!(out[0], json!([true, true, true, true, true, true, true]));
     // Members that are not available yet, unknown names and inherited ones are not the object's own.

@@ -1,0 +1,1 @@
+On the desktop, File → Print composes the job for a printer in the background, so the window stays responsive while a heavy document prints. The job has the document as it was when Print was chosen, and the status bar shows its warnings or the error that stopped it (#11378, #12259).

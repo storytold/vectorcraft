@@ -150,6 +150,7 @@ fn svg_trace(svg: &str) -> TraceResult {
             color: [0; 3],
             pixels: 0,
             stroke: None,
+            widths: vec![],
             shape: None,
             gradient: None,
             square_caps: false,

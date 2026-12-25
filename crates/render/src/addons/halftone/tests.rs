@@ -126,6 +126,26 @@ fn halftones_of_another_thread_do_not_push_out_the_art_kept_on_this_one() {
     assert_eq!(sampled(), before + 1, "the art used longest ago is let go");
 }
 
+/// Dots made while bounds are measured without brush art are kept for drawing, so they cover the
+/// brush art too.
+#[test]
+fn dots_made_while_measuring_without_brush_art_cover_the_brush_art() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    nib.size = 100.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18}), visible: true });
+    let line = shapes::line(craft_geom::Point::new(100.0, 90.0), craft_geom::Point::new(100.0, 110.0));
+    let n = Node::path(d.alloc_id(), line, look);
+    let dots = crate::brush_fx::without_brush_art(|| art(&d, &n)).unwrap().visual_bounds().unwrap();
+    assert!(dots.width() > 80.0, "the 100 pt nib's dots, not those of the 1 pt stroke: {dots:?}");
+}
+
 /// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
 #[test]
 fn art_kept_with_the_fill_of_an_open_path_is_not_used_without_it() {
@@ -545,6 +565,27 @@ fn live_halftone_rerenders_after_a_brush_colorization_edit() {
     let after = pixels(&mut r, &d);
     assert!(after != before, "the brush edit changes the rendered halftone");
     assert!(after == pixels(&mut Renderer::new(), &d), "the reused renderer draws the updated halftone");
+}
+
+/// The dots are made from the art as an export draws it, on screen too: a clipping layer whose Preview
+/// is off, with a clip at x 0 to 50 and a square at x 500 to 550, gets no dots past the clip. Inverted,
+/// the white paper there would take full dots.
+#[test]
+fn a_layer_whose_preview_is_off_gets_no_dots_past_its_clip_on_screen() {
+    let square = |id, x: f64, fill| {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut layer = Node::layer(NodeId(910), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    let vectorcraft_doc::NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    *children = vec![square(911, 0.0, Paint::None), square(912, 500.0, Paint::solid(Color::BLACK))];
+    (*clip, *preview) = (true, false);
+    let mut group = Node::group(NodeId(913), vec![Arc::new(layer)]);
+    group.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 6, "invert": true, "clip": false}), visible: true });
+    let d = Document::new(600.0, 100.0);
+    let ht = Halftone::of(&group).unwrap();
+    let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+    let dots = super::make(&d, &group, &ht, false).and_then(|art| art.visual_bounds()).unwrap();
+    assert!(dots.x1 < 100.0, "{dots:?} stays at the clip");
 }
 
 #[test]

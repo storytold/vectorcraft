@@ -10,8 +10,8 @@ use super::{
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::{ImageScope, TextKnockout, hash128};
 use kurbo::{Point, Vec2};
+use vectorcraft_doc::miter_limit_in_range;
 use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, stretch};
-use vectorcraft_doc::{MAX_COORD, miter_limit_in_range};
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
 pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
@@ -455,6 +455,7 @@ pub(super) struct OpenType {
     parked: Vec<(TextLine, Vec<GlyphRun>)>,
     held: Vec<HeldStroke>,
     lost: Option<crate::import_text::LostFills>,
+    fill_pass: crate::import_text::FillPass,
     /// The glyphs of a span that wait for its end.
     waiting: Vec<SpanGlyph>,
     /// How many of the import's objects are set aside for all of it.
@@ -476,6 +477,7 @@ impl Builder<'_> {
             parked: std::mem::take(&mut self.parked),
             held: std::mem::take(&mut self.held),
             lost: self.lost.take(),
+            fill_pass: std::mem::take(&mut self.fill_pass),
         }
     }
 
@@ -494,7 +496,8 @@ impl Builder<'_> {
     pub(super) fn give_back_type(&mut self, t: OpenType) {
         self.objects_left += t.objects;
         self.actual.give_back_waiting(t.waiting);
-        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost) = (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost);
+        (self.glyphs, self.text, self.text_glyphs, self.parked, self.held, self.lost, self.fill_pass) =
+            (t.glyphs, t.text, t.text_glyphs, t.parked, t.held, t.lost, t.fill_pass);
     }
 }
 

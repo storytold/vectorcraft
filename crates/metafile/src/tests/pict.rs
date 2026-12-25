@@ -220,7 +220,7 @@ fn polygons_and_regions_fill_and_clip() {
 }
 
 #[test]
-fn patterns_fill_with_their_average_color() {
+fn two_color_patterns_fill_with_a_pattern() {
     let gray = vec![0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55];
     let bytes = v2(
         [0, 0, 10, 10],
@@ -228,10 +228,22 @@ fn patterns_fill_with_their_average_color() {
     );
     let p = import_pict(&bytes).unwrap();
     let v = paths(&p.document);
-    assert_eq!(fill_rgb(&v[0]), Some([128, 128, 128]));
+    let AppearanceItem::Fill(f) = &v[0].appearance.items[0] else { panic!("a fill") };
+    let vectorcraft_color::Paint::Pattern { pattern, .. } = &f.paint else { panic!("a pattern fill: {:?}", f.paint) };
+    let def = p.document.pattern(pattern).unwrap();
+    // A pixel is a point, and black and white take turns along each row.
+    assert_eq!(def.tile, Rect::new(0.0, 0.0, 8.0, 8.0));
+    let NodeKind::Image(im) = &def.art[0].kind else { panic!("an image: {:?}", def.art[0].kind) };
+    let px = craft_image_codecs::decode(&p.document.images[&im.key].bytes).unwrap().to_rgba8();
+    let px = px.as_chunks::<4>().0;
+    assert_eq!(px.len(), 64);
+    for (i, c) in px.iter().enumerate() {
+        let want = if (i % 8 + i / 8) % 2 == 0 { 0 } else { 255 };
+        assert_eq!(*c, [want, want, want, 255], "pixel {i}");
+    }
     // eraseRect with an RGB background pattern.
     assert_eq!(fill_rgb(&v[1]), Some([0, 255, 0]));
-    assert!(p.warnings.iter().any(|w| w.contains("their average color")), "{:?}", p.warnings);
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
 }
 
 #[test]
