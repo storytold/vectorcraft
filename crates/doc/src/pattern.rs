@@ -420,7 +420,7 @@ impl PatternDef {
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
     pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
-        self.place_tiles(paint_xf, region, scaling.into(), false).unwrap_or_default()
+        self.place_tiles(paint_xf, region, scaling.into(), |_, _| true).unwrap_or_default()
     }
 
     /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
@@ -463,33 +463,45 @@ impl PatternDef {
         tiles.saturating_mul(size) <= MAX_TILE_WORK
     }
 
-    /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded
-    /// expansion. `None` when the expansion has no room for them, and for a fill that needs too many
-    /// tiles ([`Self::exceeds_tile_limit`]) or whose tiles are too detailed ([`Self::copies_fit`]).
+    /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
+    /// `None` when the expansion refuses them, when [`Self::offsets_covering`] places nothing because
+    /// the region takes too many tiles, and when the tiles are too detailed ([`Self::copies_fit`]), so
+    /// the caller keeps the pattern fill.
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
-        self.place_tiles(paint_xf, region, false.into(), true).filter(|tiles| !tiles.is_empty() || !self.exceeds_tile_limit(paint_xf, region))
+        self.place_tiles(paint_xf, region, false.into(), |tiles, count| self.copies_fit(tiles) && crate::live::reserve_placement_work(count))
     }
 
-    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, bounded: bool) -> Option<Vec<Node>> {
+    /// [`Self::instances_in_for_warp`] with `reserve` charged for the tiles' objects before any of
+    /// them is cloned; `None` also when it refuses.
+    pub fn instances_in_for_warp_reserving(&self, paint_xf: Affine, region: Rect, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.place_tiles(paint_xf, region, false.into(), |tiles, count| self.copies_fit(tiles) && reserve(count()))
+    }
+
+    /// The tiles over `region`, once `reserve` accepts how many there are and how many objects they
+    /// hold. `None` when it refuses and for a region that takes too many tiles
+    /// ([`Self::exceeds_tile_limit`]). A placement that can't be inverted lays none.
+    fn place_tiles(
+        &self,
+        paint_xf: Affine,
+        region: Rect,
+        scaling: Scaling,
+        reserve: impl FnOnce(usize, &dyn Fn() -> usize) -> bool,
+    ) -> Option<Vec<Node>> {
+        if self.exceeds_tile_limit(paint_xf, region) {
+            return None;
+        }
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        let reserve = || {
-            crate::live::reserve_placement_work(|| {
-                let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
-                offsets.len().saturating_mul(tile_size)
-            })
+        let count = || {
+            let tile_size = self.art.iter().map(|a| a.count_with_masks()).fold(0usize, usize::saturating_add);
+            offsets.len().saturating_mul(tile_size)
         };
-        if bounded && !(self.copies_fit(offsets.len()) && reserve()) {
+        if !reserve(offsets.len(), &count) {
             return None;
         }
         let mut out = vec![];
         for o in offsets {
             let m = paint_xf * self.instance_xf(o);
-            for a in &self.art {
-                let mut n = (**a).clone();
-                place_art(&mut n, m, scaling);
-                zero_ids(&mut n);
-                out.push(n);
-            }
+            out.extend(self.art.iter().map(|a| placed_copy(a, m, scaling)));
         }
         Some(out)
     }
@@ -833,6 +845,14 @@ pub fn art_size(n: &Node) -> usize {
     let mask = n.extras().mask.as_deref().map_or(0, |m| art_size(&m.art));
     let own = own.saturating_add(mask).saturating_add(1);
     n.children().into_iter().flatten().map(|c| art_size(c)).fold(own, usize::saturating_add)
+}
+
+/// A copy of pattern art `a` placed by `m` with `scaling` ([`place_art`]), without ids (id 0).
+pub fn placed_copy(a: &Node, m: Affine, scaling: impl Into<crate::node::Scaling>) -> Node {
+    let mut n = a.clone();
+    place_art(&mut n, m, scaling);
+    zero_ids(&mut n);
+    n
 }
 
 /// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks
@@ -2563,6 +2583,20 @@ impl RepeatSpec {
     }
     pub fn template_layout(&self) -> bool {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template)
+    }
+
+    /// Whether this is a Repeater that draws one source in each copy: a Template, or a Repeater that
+    /// draws one of several sources in each cell.
+    pub fn draws_sources_apart(&self) -> bool {
+        self.template_layout() || self.individual_grid().is_some()
+    }
+
+    /// Whether this is a Repeater that places its copies by a box of its sources in which a symbol
+    /// instance has the box of its symbol's art: one that draws one source in each copy
+    /// ([`Self::draws_sources_apart`]), or one whose cell fits the art of symbols, as a hex grid's
+    /// does ([`RepeaterGrid::fits_symbol_art`]).
+    pub fn places_sources_by_box(&self) -> bool {
+        self.draws_sources_apart() || self.fits_symbol_art()
     }
 
     /// Whether this is a Template Repeater with a source that one of its areas can place: art with
@@ -5565,6 +5599,20 @@ mod tests {
         // 53 x 4,716 = 249,948 positions; one row more is 53 x 4,717 = 250,001.
         assert_eq!(count(Rect::new(0.0, 0.0, 470.0, 47_100.0)), Some(249_948));
         assert!(def.offsets_covering(Rect::new(0.0, 0.0, 470.0, 47_110.0)).is_empty());
+    }
+
+    /// An envelope gets no tiles, instead of an empty list of them, for a region past the position
+    /// cap, so it keeps the pattern fill there.
+    #[test]
+    fn tiles_past_the_position_cap_leave_the_pattern_fill_to_the_envelope() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let past = Rect::new(0.0, 0.0, 470.0, 47_110.0);
+        assert!(def.instances_in_for_warp(Affine::IDENTITY, past).is_none());
+        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, |_| true).is_none());
+        let near = Rect::new(1.0, 1.0, 9.0, 9.0);
+        assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near).map(|tiles| tiles.len()), Some(1));
+        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, |_| true).map(|tiles| tiles.len()), Some(1));
+        assert!(def.instances_in(Affine::IDENTITY, past).is_empty());
     }
 
     /// A region far too large to count for either box gives none, though the two boxes' counts

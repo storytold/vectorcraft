@@ -312,7 +312,7 @@ fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
     };
     app.run("file.revert", json!({"confirmed": true})).unwrap();
     let state = app.session.active().unwrap();
-    let membership = Membership::of("Brand", app.session.libraries.get("Brand").unwrap(), Some((state.uid, state.reverts)));
+    let membership = Membership::of("Brand", app.session.libraries.get("Brand").unwrap(), Some((state.uid, state.reverts)), None);
     assert!(membership.landing(&held, None).is_none(), "hover refuses the stale swatch row");
     let mut panel = Harness::new(app, with_source);
     panel.frame();
@@ -728,6 +728,114 @@ fn a_color_theme_is_added_to_the_swatches() {
     assert!(panel.app().session.libraries.all()[0].1.color_themes.is_empty());
 }
 
+/// Type "Sale" at 31 pt, added to the document → its id.
+fn sale(app: &mut VectorcraftApp) -> NodeId {
+    NodeId(app.run("text.create", json!({"x": 10, "y": 80, "text": "Sale", "size": 31})).unwrap()["id"].as_u64().unwrap())
+}
+
+/// The characters and the first character's size of each type object in the document.
+fn type_objects(panel: &Harness) -> Vec<(String, f64)> {
+    let app = panel.app();
+    let mut found = vec![];
+    app.session.active().unwrap().doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            found.push((t.plain_text(), t.runs[0].style.size));
+        }
+    });
+    found
+}
+
+/// Add Content adds the selected type as text, shown under Text in both views. Its menu places a
+/// copy, or the text without its styles, or puts it into the type the Type tool edits, a row that is
+/// disabled otherwise. A double click places a copy and a click does not. Rename… and Delete act on
+/// the library's item.
+#[test]
+fn a_text_item_is_added_and_placed_from_the_panel() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let id = sale(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    panel.click("Add Content");
+    panel.click_menu_item("Text");
+    assert!(panel.shows("Text") && panel.shows("Sale"));
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    panel.frame();
+
+    let styled = ("Sale".to_string(), 31.0);
+    let plain = ("Sale".to_string(), vectorcraft_doc::CharStyle::default().size);
+    assert_ne!(styled, plain);
+    panel.click("Sale");
+    assert!(type_objects(&panel).is_empty(), "a click places nothing");
+    panel.advance(2.0);
+    panel.secondary_click("Sale");
+    assert!(!panel.menu_item_enabled("Place Inline"), "no type is being edited");
+    panel.click_menu_item("Place Copy");
+    assert_eq!(type_objects(&panel), std::slice::from_ref(&styled));
+    panel.advance(2.0);
+    panel.secondary_click("Sale");
+    panel.click_menu_item("Place Without Styles");
+    assert_eq!(type_objects(&panel), [styled.clone(), plain]);
+    for list in [false, true] {
+        panel.app().ui.libraries_list_view = list;
+        panel.advance(2.0);
+        panel.frame();
+        let before = type_objects(&panel).len();
+        panel.double_click("Sale");
+        assert_eq!(type_objects(&panel).len(), before + 1, "a double click places a copy, list view {list}");
+    }
+
+    let into = panel.app().run("text.create", json!({"x": 10, "y": 50, "text": "Big "})).unwrap()["id"].as_u64().unwrap();
+    {
+        let mut app = panel.app();
+        app.run("select.set", json!({"ids": [into]})).unwrap();
+        app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": into, "anchor": 4, "caret": 4}));
+    }
+    panel.advance(2.0);
+    panel.frame();
+    panel.secondary_click("Sale");
+    assert!(panel.menu_item_enabled("Place Inline"));
+    panel.click_menu_item("Place Inline");
+    assert!(type_objects(&panel).iter().any(|(text, _)| text == "Big Sale"), "{:?}", type_objects(&panel));
+
+    panel.advance(2.0);
+    panel.secondary_click("Sale");
+    panel.click_menu_item("Rename…");
+    let (dialog, name) = last_dialog(&panel.app());
+    assert_eq!(name, json!("Sale"));
+    answer_dialog(&mut panel.app(), dialog, &[("name", json!("Offer"))], true);
+    panel.frame();
+    panel.secondary_click("Offer");
+    panel.click_menu_item("Delete");
+    assert!(panel.app().session.libraries.all()[0].1.texts.is_empty());
+}
+
+/// One type object dragged off the canvas is added as text, and with Ctrl or Command held at the
+/// drop as a graphic; with other art it is part of a graphic. What is selected at the drop does not
+/// matter.
+#[test]
+fn dragged_type_is_added_as_text_or_with_the_command_key_as_a_graphic() {
+    for (with_art, mods, want) in [(false, Modifiers::NONE, (1, 0)), (false, Modifiers::COMMAND, (0, 1)), (true, Modifiers::NONE, (0, 1))] {
+        let mut app = app();
+        app.run("library.create", json!({"name": "Brand"})).unwrap();
+        let mut ids = if with_art { art(&mut app, 30.0, None) } else { vec![] };
+        ids.push(sale(&mut app));
+        app.run("select.none", json!({})).unwrap();
+        let state = app.session.active().unwrap();
+        let drag = PanelDrag::Art { document: state.uid, reverts: state.reverts, ids };
+        let mut panel = Harness::new(app, with_source);
+        CARRIED.with(|carried| *carried.borrow_mut() = Some(drag));
+        panel.frame();
+        let at = panel.rect("This library is empty").center();
+        panel.drag_to(SOURCE, at, mods);
+        panel.frame();
+        let lib = panel.app().session.libraries.get("Brand").unwrap().clone();
+        assert_eq!((lib.texts.len(), lib.graphics.len()), want, "with art {with_art}, {mods:?}");
+    }
+}
+
 /// Rename… in the menu of a graphic, a gradient, a pattern and a paragraph style opens the name
 /// dialog with the item's name (a graphic's name, not its id), and OK renames that item alone.
 #[test]
@@ -927,6 +1035,29 @@ fn graphic_thumbnails_decode_a_few_a_frame_and_once() {
     assert_eq!(decoded(&mut panel), 0, "a shown thumbnail is not decoded again");
 }
 
+/// An item that takes the name another one had shows its own thumbnail, also when the two are of the
+/// same length.
+#[test]
+fn an_item_renamed_to_an_earlier_name_shows_its_own_thumbnail() {
+    let (red, blue) = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC",
+    );
+    assert_eq!(red.len(), blue.len());
+    let mut app = app();
+    let file = json!({"name": "Brand", "texts": [{"name": "A", "data": "AAAA", "thumbnail": red}, {"name": "B", "data": "AAAB", "thumbnail": blue}]});
+    app.run("library.import", json!({"data": file.to_string()})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    assert_eq!(decoded(&mut panel), 0, "both show");
+    for (item, name) in [("A", "Old"), ("B", "A")] {
+        panel.app().run("library.renameItem", json!({"kind": "text", "item": item, "name": name})).unwrap();
+    }
+    let again: usize = (0..4).map(|_| decoded(&mut panel)).sum();
+    assert!(panel.shows("Old") && panel.shows("A") && !panel.shows("B"));
+    assert_eq!(again, 2, "each is decoded under its new name");
+}
+
 /// A pattern renamed to the name another pattern had shows its own thumbnail, also when the two
 /// PNGs are as long as each other and end alike, as with the same comment after the pixels.
 #[test]
@@ -1024,12 +1155,16 @@ fn a_color_theme_thumbnail_shows_its_colors_in_order() {
     assert!((filled.min - thumbnail.min).length() < 0.01 && (filled.max - thumbnail.max).length() < 0.01, "{filled:?} in {thumbnail:?}");
 }
 
-/// A theme's tip shows the first 256 characters of a swatch's name, which a library file can hold
-/// longer.
+/// A theme's tip shows the beginning and the end of a swatch name of more than 256 characters, which
+/// a library file can hold, so names that differ after 256 characters do so in the tip.
 #[test]
 fn a_color_theme_tip_shortens_long_swatch_names() {
     let color = |name: String| LibraryColor { name, color: Color::rgb(0.1, 0.5, 0.2), spot: None, tint: 1.0 };
-    assert_eq!(theme_value(&[color("n".repeat(300)), color("Sky".into())]), format!("{}, Sky", "n".repeat(256)));
+    let long = |end: &str| color(format!("{}{end}", "漢".repeat(300)));
+    let short = |end: &str| format!("{}…{}{end}", "漢".repeat(128), "漢".repeat(126));
+    assert_eq!(theme_value(&[long("a"), long("b"), color("Sky".into())]), format!("{}, {}, Sky", short("a"), short("b")));
+    let whole = "é".repeat(256);
+    assert_eq!(theme_value(&[color(whole.clone())]), whole);
 }
 
 /// The middle of the box around `vertices`.
@@ -1146,7 +1281,7 @@ fn group_membership_keeps_identical_keys_of_different_kinds_distinct() {
         ],
         ..Default::default()
     };
-    let membership = Membership::of("Brand", &lib, None);
+    let membership = Membership::of("Brand", &lib, None, None);
     assert_eq!(membership.group_of(ItemKind::Color, "Accent"), Some(0));
     assert_eq!(membership.group_of(ItemKind::CharStyle, "Accent"), Some(1));
     assert_eq!(membership.group_of(ItemKind::ParaStyle, "Accent"), None);

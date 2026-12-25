@@ -479,6 +479,24 @@ impl Document {
         at_mut(self.stored_root_mut(place.root)?, &steps)
     }
 
+    /// Whether stored object `id` ([`Self::stored_node`]) is the clipping path of a clip group or
+    /// clipping layer, or in one. The art that a clip group in a clipping path clips is not.
+    pub fn stored_in_clipping_path(&self, id: NodeId) -> bool {
+        let Some((place, steps)) = self.stored_path(id) else { return false };
+        let Some((mut n, _)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return false };
+        let mut clips = false;
+        for step in &steps {
+            clips = match step {
+                Step::Mask => false,
+                Step::Child(i) if n.clips() => *i == 0,
+                Step::Child(_) => clips,
+            };
+            let Some(next) = at(n, std::slice::from_ref(step)) else { return false };
+            n = next;
+        }
+        clips
+    }
+
     /// Gives the objects outside the layer tree (in opacity-mask art and in the art of symbols,
     /// graph designs and patterns) whose id is 0, past the id range, or already taken by an object
     /// visited before them (the layer tree's own objects first) a new id, so every stored object
@@ -606,6 +624,71 @@ mod tests {
         assert_eq!(before.graph_designs[0].art.name, None, "the earlier document is unchanged");
         d.stored_node_mut(NodeId(11)).unwrap().name = Some("mask".into());
         assert_eq!(d.stored_node(NodeId(11)).unwrap().0.name.as_deref(), Some("mask"));
+    }
+
+    /// A clip group's first object is its clipping path in every stored art, with what it holds. Its
+    /// other objects, the art of a clip group in a clipping path and mask art are not.
+    #[test]
+    fn stored_objects_in_a_clipping_path_are_told_apart() {
+        let clip_group = |id: u64, children: Vec<Node>| {
+            let mut g = Node::group(NodeId(id), children.into_iter().map(Arc::new).collect());
+            g.set_clips(true);
+            g
+        };
+        // Clip group 30, where group 31 clips 37. The group holds 32, whose mask art is 33, and
+        // clip group 34, where 35 clips 36.
+        let art = || {
+            let inner = clip_group(34, vec![rect(35), rect(36)]);
+            clip_group(30, vec![Node::group(NodeId(31), vec![masked(32, rect(33)).into(), inner.into()]), rect(37)])
+        };
+        let mut in_layer = Document::new(100.0, 100.0);
+        let layer = in_layer.layers[0].id;
+        in_layer.insert(Some(layer), 0, art()).unwrap();
+        let mut in_symbol = doc([12, 13, 14]);
+        in_symbol.symbols[0].art = Arc::new(art());
+        for d in [&in_layer, &in_symbol] {
+            for (id, want) in [(30, false), (31, true), (32, true), (33, false), (34, true), (35, true), (36, false), (37, false), (99, false)] {
+                assert_eq!(d.stored_in_clipping_path(NodeId(id)), want, "object {id}");
+            }
+        }
+        // The first object of a clipping layer is its clipping path.
+        in_layer.insert(Some(layer), 1, rect(38)).unwrap();
+        Arc::make_mut(&mut in_layer.layers[0]).set_clips(true);
+        assert!(in_layer.stored_in_clipping_path(NodeId(30)) && !in_layer.stored_in_clipping_path(NodeId(38)));
+        assert!(!in_layer.stored_in_clipping_path(NodeId(37)), "clipped by its own group");
+
+        // What a repeat or an envelope in a clipping path holds is in it, and a clip group in one
+        // clips by its first object.
+        let repeat =
+            |id: u64, source: Node| Node::new(NodeId(id), crate::NodeKind::Repeat(crate::RepeatSpec::mirror(vec![source.into()], 90.0, 0.0)));
+        let envelope = |id: u64, content: Node| {
+            let kind = crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+            let kind = crate::NodeKind::Envelope {
+                content: vec![content.into()],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Default::default(),
+            };
+            Node::new(NodeId(id), kind)
+        };
+        let mut live = Document::new(100.0, 100.0);
+        let layer = live.layers[0].id;
+        for art in [
+            clip_group(40, vec![repeat(41, rect(42)), rect(43)]),
+            clip_group(44, vec![envelope(45, rect(46)), rect(47)]),
+            envelope(48, clip_group(49, vec![rect(50), rect(51)])),
+            repeat(52, clip_group(53, vec![rect(54), rect(55)])),
+            // Clip groups in linked mask art.
+            clip_group(56, vec![repeat(57, masked(58, clip_group(59, vec![rect(60), rect(61)]))), rect(62)]),
+            envelope(63, masked(64, clip_group(65, vec![rect(66), rect(67)]))),
+        ] {
+            live.insert(Some(layer), 0, art).unwrap();
+        }
+        for (id, want) in [(41, true), (42, true), (45, true), (46, true), (50, true), (51, false), (54, true), (55, false), (60, true), (66, true)] {
+            assert_eq!(live.stored_in_clipping_path(NodeId(id)), want, "object {id}");
+        }
     }
 
     thread_local! {

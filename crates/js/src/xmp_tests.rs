@@ -3,6 +3,11 @@ use proptest::prelude::*;
 use crate::xmp::{self, Form, Registry, XmpError};
 use crate::{JsValue, LimitKind, Limits, Realm, RunErrorKind};
 
+mod date;
+mod layout;
+mod parts;
+mod values;
+
 fn realm() -> Realm {
     let mut r = Realm::with_options(crate::Options::default(), Limits::default());
     if let Err(e) = r.define_external_object() {
@@ -417,11 +422,7 @@ fn bad_arguments_and_unbuilt_members_throw() {
         thrown(&format!("{untagged} m.setLocalizedText(XMPConst.NS_DC, 'title', null, 'en', 'c')")),
         "Error: XMPMeta.setLocalizedText: title is not a language alternative array"
     );
-    assert_eq!(
-        thrown("new XMPMeta().getStructField(XMPConst.NS_DC, 'a', XMPConst.NS_DC, 'b')"),
-        "Error: XMPMeta.getStructField is not available yet"
-    );
-    assert_eq!(thrown("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/b')"), "RangeError: XMPMeta.getProperty: the value a/b is not available yet");
+    assert_eq!(thrown("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/b')"), "Error: XMPMeta.getProperty: a/b is not a valid property name");
     assert_eq!(
         thrown("XMPMeta.prototype.getProperty.call({}, XMPConst.NS_DC, 'a')"),
         "TypeError: XMPMeta.getProperty: the object is not an XMPMeta object"
@@ -589,7 +590,7 @@ fn error_messages_hold_a_bounded_part_of_the_script_text() {
     let cases = [
         ("new XMPMeta().getProperty('http://none/' + s, 'a')", "Error: XMPMeta.getProperty: the namespace http://none/"),
         ("new XMPMeta().setProperty(XMPConst.NS_DC, '1' + s, 'x')", "Error: XMPMeta.setProperty: 1"),
-        ("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/' + s)", "RangeError: XMPMeta.getProperty: the value a/"),
+        ("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/' + s)", "Error: XMPMeta.getProperty: a/"),
         ("new XMPMeta().getProperty(XMPConst.NS_DC, 'a', s)", "RangeError: XMPMeta.getProperty: the value "),
     ];
     for (src, start) in cases {

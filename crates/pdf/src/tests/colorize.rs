@@ -1022,6 +1022,61 @@ fn an_opaque_colorized_image_writes_paper_for_its_white_pixels() {
     }
 }
 
+/// Rich black in an sRGB print job leaves the pixels of a colorized image alone, as it does other
+/// images: its full black would be darker than the tints beside it.
+#[test]
+fn rich_black_leaves_a_colorized_image_in_an_srgb_print_alone() {
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+    for opaque in [false, true] {
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let samples = |rich_black| {
+            let opts = PrintOptions { colors: DocumentColors::Srgb, rich_black, created: Some(0), ..Default::default() };
+            image_samples(&print(&d, &opts).unwrap().bytes)
+        };
+        let plain = samples(false);
+        assert!(plain.len() == 1 && plain[0].0 == "DeviceRGB" && plain[0].1[0] > 10, "the profile's black: {plain:?}");
+        assert_eq!(samples(true), plain, "opaque: {opaque}");
+    }
+}
+
+/// The pixels of a colorized image in an sRGB print are the converted color itself: a working RGB
+/// space other than sRGB doesn't change them.
+#[test]
+fn a_colorized_image_in_an_srgb_print_is_converted_once() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::cmyk(0.0, 0.6, 0.8, 0.1))));
+    let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+    let wide = Arc::new(Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap());
+    let narrow = Arc::new(Cms::new(&ColorSettings { rgb: cms::SRGB.into(), ..Default::default() }).unwrap());
+    for opaque in [false, true] {
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let samples = |space: &Arc<Cms>| {
+            let opts = PrintOptions { colors: DocumentColors::Srgb, created: Some(0), ..Default::default() };
+            image_samples(&cms::with_active(space.clone(), || print(&d, &opts)).unwrap().bytes)
+        };
+        let want = samples(&narrow);
+        assert!(want.len() == 1 && want[0].0 == "DeviceRGB", "{want:?}");
+        assert_eq!(samples(&wide), want, "opaque: {opaque}");
+    }
+}
+
+/// A colorized image on the page prints as black ink, and the same one in an opacity mask stays the
+/// black that hides.
+#[test]
+fn a_colorized_image_in_an_opacity_mask_keeps_its_own_color_in_print() {
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::gray(1.0))));
+    let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let magenta = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+    let masked = Node::path(d.alloc_id(), square, magenta).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false))));
+    d.insert(d.default_layer(), 1, masked).unwrap();
+    let opts = PrintOptions { colors: DocumentColors::Srgb, created: Some(0), ..Default::default() };
+    let samples: Vec<Vec<u8>> = image_samples(&print(&d, &opts).unwrap().bytes).into_iter().map(|(_, s)| s).collect();
+    let black = |s: &Vec<u8>| s.iter().all(|&v| v == 0);
+    assert!(samples.len() == 2 && samples.iter().any(black) && !samples.iter().all(black), "{samples:?}");
+}
+
 /// An opaque colorized image whose own pixels have alpha (a color mask's, say) keeps that alpha as
 /// its soft mask: a clear white pixel stays clear instead of painting paper.
 #[test]

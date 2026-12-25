@@ -1,15 +1,15 @@
 use super::encoding::{
-    Ink, average, direct_fill, direct_stroke, finite, font_of, holds_as_text, in_japanese, invertible, latin_string, lost_attributes, rotated,
-    segment_point, shown_text, unit, writable,
+    Ink, SpotColor, average, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible, latin_string,
+    lost_attributes, near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
 };
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer, FillRule,
-    Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE, Justify,
-    LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection, ParaStyle,
-    PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES,
-    TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
+    Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
+    FillRule, Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE,
+    Justify, LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection,
+    ParaStyle, PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE,
+    TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
-use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
+use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED, TYPE_STROKES};
 use crate::gradient_key::gradient_key;
 use crate::scene::PATTERN_TILES;
 use vectorcraft_doc::PatternDef;
@@ -110,8 +110,8 @@ pub(super) struct Writer<'a> {
     pub(super) body: String,
     /// Gradient definitions, by the name objects use.
     pub(super) gradients: Vec<(String, Gradient)>,
-    /// Spot colors used: the name written and full CMYK equivalent.
-    pub(super) spots: Vec<(String, [f32; 4])>,
+    /// Spot colors used: the name written and the full color.
+    pub(super) spots: Vec<(String, SpotColor)>,
     /// The name each spot color (by its swatch's name) is written with ([`Self::spot`]).
     spot_names: std::collections::HashMap<String, String>,
     pub(super) warnings: Vec<String>,
@@ -251,11 +251,11 @@ impl<'a> Writer<'a> {
         latin_string(&self.latin_name(name, LAYER_NAME))
     }
 
-    /// Note spot color `name` (its swatch's name), of full CMYK equivalent `cmyk`, as a custom
+    /// Note spot color `name` (its swatch's name), of full color `full`, as a custom
     /// color of the document, and give the name it is written with. Its characters outside
     /// Windows-1252 are written as `?` (with a warning), and it is numbered when another spot color
     /// is already written with that name; the name is the same each time.
-    fn spot(&mut self, name: &str, cmyk: [f32; 4]) -> String {
+    fn spot(&mut self, name: &str, full: SpotColor) -> String {
         let written = match self.spot_names.get(name) {
             Some(w) => w.clone(),
             None => {
@@ -267,7 +267,7 @@ impl<'a> Writer<'a> {
         };
         if !self.spot_set.contains(&written) {
             self.spot_set.insert(written.clone());
-            self.spots.push((written.clone(), cmyk));
+            self.spots.push((written.clone(), full));
         }
         written
     }
@@ -906,11 +906,7 @@ impl<'a> Writer<'a> {
     /// gradient with stops as their average color, any other paint as a middle gray.
     pub(super) fn ink(&self, p: &Paint) -> Ink {
         let Paint::Solid { color, swatch, tint } = p else {
-            let near = match p {
-                Paint::Gradient(g) if !g.gradient.stops.is_empty() => average(&g.gradient),
-                _ => Color::gray(0.5),
-            };
-            return self.ink(&Paint::solid(near));
+            return self.ink(&Paint::solid(near_color(p)));
         };
         let doc = self.doc;
         let intent = self.cms.settings().intent;
@@ -919,7 +915,12 @@ impl<'a> Writer<'a> {
             && let Some(full) = sw.paint.color()
         {
             let full = doc.linked_color(full, true);
-            return Ink::Spot { cmyk: self.cms.to_cmyk(&full, intent).map(unit), name: name.clone(), tint: unit(*tint) };
+            // In an RGB document, a color that a plain fill writes in RGB is an RGB custom color.
+            let full = match self.ink(&Paint::solid(full)) {
+                Ink::Rgb(cmyk, rgb) if doc.color_mode == ColorMode::Rgb => SpotColor { cmyk, rgb: Some(rgb) },
+                _ => SpotColor { cmyk: self.cms.to_cmyk(&full, intent).map(unit), rgb: None },
+            };
+            return Ink::Spot { full, name: name.clone(), tint: unit(*tint) };
         }
         match *color {
             // Grey is ink coverage; the format's grey is lightness.
@@ -934,7 +935,7 @@ impl<'a> Writer<'a> {
     /// Set the fill (or with `stroke`, the stroke) colour to solid paint `p`.
     fn color(&mut self, p: &Paint, stroke: bool) {
         let ink = match self.ink(p) {
-            Ink::Spot { cmyk, name, tint } => Ink::Spot { name: self.spot(&name, cmyk), cmyk, tint },
+            Ink::Spot { full, name, tint } => Ink::Spot { name: self.spot(&name, full), full, tint },
             ink => ink,
         };
         let op = |fill: &'static str, line: &'static str| if stroke { line } else { fill };
@@ -952,12 +953,16 @@ impl<'a> Writer<'a> {
                 ps::push_nums(s, &rgb.map(f64::from));
                 let _ = writeln!(s, "{}", op("Xa", "XA"));
             }
-            Ink::Spot { cmyk, name, tint } => {
-                ps::push_nums(s, &cmyk.map(f64::from));
+            Ink::Spot { full, name, tint } => {
+                match full.rgb {
+                    Some(rgb) => ps::push_nums(s, &rgb.map(f64::from)),
+                    None => ps::push_nums(s, &full.cmyk.map(f64::from)),
+                }
                 let _ = write!(s, "{} ", latin_string(&name));
                 // The format's tint is how much lighter than the full colour (0: full).
                 ps::push_num(s, f64::from(1.0 - tint));
-                let _ = writeln!(s, " {}", op("x", "X"));
+                // `Xx` has the type of the custom color after its tint (1: RGB).
+                let _ = writeln!(s, " {}", if full.rgb.is_some() { op("1 Xx", "1 XX") } else { op("x", "X") });
             }
         }
     }
@@ -1003,8 +1008,8 @@ impl<'a> Writer<'a> {
             if let Some(sw) = &stop.swatch {
                 // Spot colours in stops are custom colours too.
                 let p = Paint::Solid { color: stop.color, swatch: Some(sw.clone()), tint: stop.tint };
-                if let Ink::Spot { cmyk, name, .. } = self.ink(&p) {
-                    self.spot(&name, cmyk);
+                if let Ink::Spot { full, name, .. } = self.ink(&p) {
+                    self.spot(&name, full);
                 }
             }
         }
@@ -1335,12 +1340,85 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of a
-    /// compound path for each run, with the run's fill and stroke, over the run's color glyphs.
+    /// The paths of a run's glyphs `path` (in the type's space, where the layout's bounds are
+    /// `bounds`) in style `style`, placed by the type's transform `xf` as the canvas paints them
+    /// ([`vectorcraft_effects::paint_type_piece`]): one path, or when the transform stretches or
+    /// shears a stroke, that stroke as a filled path over the run's fill. A stroke too complex
+    /// or too thin for that keeps its weight scaled evenly, as a plain line ([`plain_line`]) when
+    /// its outline at that weight fails or is empty too. A stroke whose dashes all miss the glyphs
+    /// is left out, as on the canvas.
+    pub(super) fn run_paths(&mut self, path: PathData, style: &CharStyle, bounds: Rect, xf: Affine) -> Vec<Node> {
+        let mut piece = Node::path(vectorcraft_doc::NodeId(0), path, vectorcraft_doc::Appearance::default());
+        let painted = vectorcraft_effects::try_live_outlines(|| {
+            let mut fill = piece.clone();
+            let stroke = vectorcraft_effects::paint_type_piece(&mut fill, style, bounds, xf);
+            (fill, stroke)
+        });
+        match painted {
+            Ok((fill, None))
+                if !style.has_stroke()
+                    || fill.appearance.stroke().is_some()
+                    || piece.path_data().is_some_and(|p| draws_nothing(p, &style.stroke_layer())) =>
+            {
+                vec![fill]
+            }
+            Ok((fill, Some(stroke))) => {
+                self.warn(STROKES);
+                if style.fill.is_none() { vec![stroke] } else { vec![fill, stroke] }
+            }
+            Ok((_, None)) | Err(_) => {
+                self.warn(TYPE_STROKES);
+                let mut ap = style.appearance();
+                ap.pin_gradients(bounds);
+                piece.appearance = ap.into();
+                piece.transform(xf, vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() });
+                // `shape` writes a stroke that isn't direct as its outline, which must be whole.
+                let plain = piece.appearance.stroke().filter(|s| !direct_stroke(s)).and_then(|s| {
+                    let outline = stroke::try_outline_region(piece.path_data()?, FillRule::NonZero, s);
+                    (!outline.is_ok_and(|o| !o.is_empty())).then(|| plain_line(s))
+                });
+                if let Some(plain) = plain
+                    && let Some(s) = piece.appearance.stroke_mut()
+                {
+                    let faded = matches!(&s.paint, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
+                    *s = plain;
+                    if faded {
+                        self.warn(TRANSPARENCY);
+                    }
+                }
+                vec![piece]
+            }
+        }
+    }
+
+    /// The paths of a run's glyphs ([`Self::run_paths`]), written. In a tile that is drawn enlarged
+    /// they are made at the size they are drawn at, so their outlined strokes are as smooth there.
+    /// Dashes too short to draw at the size the style has them leave the line solid at any size.
+    pub(super) fn run_art(&mut self, path: PathData, style: &CharStyle, bounds: Rect, xf: Affine) {
+        let solid;
+        let style = if style.stroke_dash.as_ref().is_some_and(|dash| !dash.is_drawn()) {
+            solid = CharStyle { stroke_dash: None, ..style.clone() };
+            &solid
+        } else {
+            style
+        };
+        let to_art = self.to_art;
+        let stretch = vectorcraft_doc::image_quad::max_stretch(to_art);
+        let scale = if stretch.is_finite() { stretch.max(1.0) } else { 1.0 };
+        self.to_art = to_art * Affine::scale(scale.recip());
+        for n in self.run_paths(path, style, bounds, Affine::scale(scale) * xf) {
+            if let Some(path) = n.path_data() {
+                self.shape(&n, path, FillRule::NonZero);
+            }
+        }
+        self.to_art = to_art;
+    }
+
+    /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of the
+    /// paths of each run ([`Self::run_art`]), over the run's color glyphs.
     fn outlines(&mut self, t: &TextObject) {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
-        let scale = t.xf.determinant().abs().sqrt();
         self.line("u");
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
@@ -1369,27 +1447,7 @@ impl<'a> Writer<'a> {
             if bp.elements().is_empty() {
                 continue;
             }
-            bp.apply_affine(t.xf);
-            let path = PathData::from_bezpath(&bp);
-            let fill =
-                (!run.style.fill.is_none()).then(|| FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(run.style.fill.clone()) });
-            let stroke = run.style.has_stroke().then(|| run.style.stroke_layer());
-            let items: Vec<AppearanceItem> = fill.map(AppearanceItem::Fill).into_iter().chain(stroke.map(AppearanceItem::Stroke)).collect();
-            // The run's gradients are placed in text space, unplaced ones over the whole type.
-            let mut appearance = vectorcraft_doc::Appearance { items, ..vectorcraft_doc::Appearance::default() };
-            appearance.pin_gradients(layout.bounds);
-            appearance.transform_gradients(t.xf);
-            let mut n = Node::path(vectorcraft_doc::NodeId(0), path, vectorcraft_doc::Appearance::default());
-            n.appearance = appearance.into();
-            // The width and dashes of the stroke are in text space. The run is written in a space of
-            // that size, so the type and the tiles around it scale them once, together.
-            n.transform(Affine::scale(scale.recip()), vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
-            if let NodeKind::Path { path, .. } = &n.kind {
-                let to_art = self.to_art;
-                self.to_art = to_art * Affine::scale(scale);
-                self.shape(&n, path, FillRule::NonZero);
-                self.to_art = to_art;
-            }
+            self.run_art(PathData::from_bezpath(&bp), &run.style, layout.bounds, t.xf);
         }
         self.line("U");
     }
