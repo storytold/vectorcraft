@@ -25,7 +25,7 @@ use craft::ui::fonts::{FaceBytes, FaceState};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacePaint, FacesCx as _};
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::memory::Remember;
+use craft::ui::runtime::memory::{Remember, SaveKey};
 use craft::ui::runtime::pending::{Job, Pending};
 use craft::ui::style::DataColor;
 use egui::{Color32, Rect, Ui, vec2};
@@ -134,7 +134,10 @@ pub(crate) fn family_sets<'a>(document: Option<&'a [String]>, recently_added: &'
     ]
 }
 
-/// The one font family picker of the app.
+/// Shared dropdown size for the text family fields, including the Character and Properties controls.
+pub(crate) const FONT_FAMILY_POPUP: SaveKey = SaveKey::new("vectorcraft.font_family_popup");
+
+/// The standalone font family picker of the app. Related text fields share their remembered dropdown size.
 pub(crate) fn family_picker<'a>(
     label: impl Into<Label>,
     family: Bind<'a, String>,
@@ -142,7 +145,7 @@ pub(crate) fn family_picker<'a>(
     filters: Bind<'a, FontFilters>,
     sets: &'a [FamilySet<'a>],
 ) -> FontPicker<'a> {
-    configured_picker(label, family, sets).settings(settings).filters(filters)
+    configured_picker(label, family, sets).settings(settings).filters(filters).remember_popup_size(FONT_FAMILY_POPUP)
 }
 
 /// The common picker over shared preferences, for returned table-cell components.
@@ -616,23 +619,42 @@ fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> Option<(&'st
     }
 }
 
-/// The text the menus sample: the Type tool's selected characters, else the first line of the
-/// first selected text object, at most a dozen characters. While a preview shows, the characters come
-/// from the text it edits, so the sample does not follow the preview's reflow.
+/// The text the menus sample: the first line of [`selected_text`] that is not blank, at most a dozen characters.
 pub(crate) fn sample_text(app: &VectorcraftApp) -> Option<String> {
-    let doc = crate::panels::character::preview_base(app)?;
-    let text = match crate::panels::character::text_editing_for_preview(app) {
-        Some((id, a, b)) if b > a => match &doc.node(id)?.kind {
-            vectorcraft_doc::NodeKind::Text(t) => t.plain_text().get(a..b).map(str::to_string),
-            _ => None,
-        },
-        _ => app.session.active()?.selection.objects.iter().find_map(|id| match &doc.node(*id)?.kind {
-            vectorcraft_doc::NodeKind::Text(t) => Some(t.plain_text()),
-            _ => None,
-        }),
-    }?;
+    let text = selected_text(app)?;
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     Some(line.chars().take(12).collect())
+}
+
+/// The most characters [`selected_text`] copies.
+const SELECTED_CHARS: usize = 4096;
+
+/// The first [`SELECTED_CHARS`] of the Type tool's selected characters, else of the first text object that is selected
+/// or in a selected group. While a preview shows, the characters come from the text it edits, so what is drawn from
+/// them does not follow the preview's reflow.
+pub(crate) fn selected_text(app: &VectorcraftApp) -> Option<String> {
+    let doc = crate::panels::character::preview_base(app)?;
+    let (node, range) = match crate::panels::character::text_editing_for_preview(app) {
+        Some((id, a, b)) if b > a => (doc.node(id)?, a..b),
+        _ => (crate::panels::character::first_selected_text_node_in(doc, &app.session.active()?.selection)?, 0..usize::MAX),
+    };
+    let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { return None };
+    let mut offset = 0;
+    let mut copied = String::new();
+    let mut left = SELECTED_CHARS;
+    for run in &text.runs {
+        let end = offset + run.text.len();
+        if left == 0 || offset >= range.end {
+            break;
+        }
+        let part = run.text.get(range.start.clamp(offset, end) - offset..range.end.clamp(offset, end) - offset)?;
+        for c in part.chars().take(left) {
+            copied.push(c);
+            left -= 1;
+        }
+        offset = end;
+    }
+    Some(copied)
 }
 
 #[cfg(test)]

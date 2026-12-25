@@ -1207,6 +1207,7 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     let shown = |nodes: Vec<&Node>| nodes.iter().map(|n| (n.name.clone().unwrap_or_default(), n.visible)).collect::<Vec<_>>();
     assert_eq!(shown(st.selection.in_paint_order(&st.doc).into_iter().filter_map(|id| st.doc.node(id)).collect()), shown(pasted.iter().collect()));
     let (r, page) = paste(&mut s, &file, false);
+    assert_eq!(page.len(), 3, "{r}");
     assert!(page.iter().all(|n| n.name.is_none()), "{r}");
     // A page of text only, or only a placeholder (saved without PDF compatibility): the editing
     // data's objects all the same.
@@ -1237,6 +1238,7 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     let (r, pasted) = paste(&mut s, &saved, true);
     assert_eq!(pasted.iter().map(|n| n.visible).collect::<Vec<_>>(), [true, false], "{r}");
     let (r, page) = paste(&mut s, &saved, false);
+    assert_eq!(page.len(), 1, "{r}");
     assert!(page.iter().all(|n| n.visible), "{r}");
 }
 
@@ -1992,6 +1994,7 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
         // The PDF part alone, as asked: its empty page.
         open(&mut s, "blank.ai", &ai::ai_with(&compressed(&ai::sample_data()), "", boxed), json!({"editingData": false})).unwrap();
         let layers = &s.doc().unwrap().doc.layers;
+        assert_eq!(layers.len(), 1, "{boxed:?}");
         assert!(layers.iter().all(|l| l.children().is_none_or(|c| c.is_empty())), "{boxed:?}");
     }
     // Editing data that can't be read leaves the empty page, as before.
@@ -2053,11 +2056,11 @@ fn carried_font_ai(content: &str, art: Option<[f64; 4]>) -> Vec<u8> {
     let face = vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").unwrap();
     let widths: Vec<String> =
         (32u8..=126).map(|c| format!("{:.0}", face.advance(face.glyph_for(char::from(c))) * 1000.0 / face.units_per_em())).collect();
-    carried_font_pdf(content, art, &typed_document("Zyxwvu-Serif"), &data, &widths.join(" "))
+    carried_font_pdf(content, art, &typed_document("Zyxwvu-Serif"), &data, &widths.join(" "), "Zyxwvu-Serif")
 }
 
 /// Wrap the editing copy in a PDF with the supplied embedded font as resource `/F1`.
-fn carried_font_pdf(content: &str, art: Option<[f64; 4]>, private: &str, data: &[u8], widths: &str) -> Vec<u8> {
+fn carried_font_pdf(content: &str, art: Option<[f64; 4]>, private: &str, data: &[u8], widths: &str, postscript: &str) -> Vec<u8> {
     let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
     let n = first_extra(1);
     let page = PdfPage {
@@ -2067,11 +2070,11 @@ fn carried_font_pdf(content: &str, art: Option<[f64; 4]>, private: &str, data: &
         ..PdfPage::new(100.0, 100.0, content)
     };
     let font = format!(
-        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Zyxwvu-Serif /FirstChar 32 /LastChar 126 /Widths [{widths}] /Encoding /WinAnsiEncoding /FontDescriptor {} 0 R >>",
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+{postscript} /FirstChar 32 /LastChar 126 /Widths [{widths}] /Encoding /WinAnsiEncoding /FontDescriptor {} 0 R >>",
         n + 2
     );
     let descriptor = format!(
-        "<< /Type /FontDescriptor /FontName /ABCDEF+Zyxwvu-Serif /Flags 34 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 900 /Descent -300 /CapHeight 660 /StemV 80 /FontFile2 {} 0 R >>",
+        "<< /Type /FontDescriptor /FontName /ABCDEF+{postscript} /Flags 34 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 900 /Descent -300 /CapHeight 660 /StemV 80 /FontFile2 {} 0 R >>",
         n + 3
     );
     let file = format!("<< /Length {} /Filter /ASCIIHexDecode >>\nstream\n{hex}>\nendstream", hex.len() + 1);
@@ -2122,6 +2125,54 @@ fn ai_type_from_the_editing_data_is_drawn_in_the_font_the_pdf_part_carries() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_document_folder_face_does_not_discard_an_imported_subset() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    let family = "Import Folder Precedence";
+    let postscript = "ImportFolderPrecedence-Regular";
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 0.0, 300.0, 650.0), 0.1);
+    let build = |postscript: &str, chars: &[char]| {
+        let info = FileFontInfo { family: family.into(), style: "Regular".into(), postscript: postscript.into(), ..Default::default() };
+        let glyphs: Vec<_> = chars.iter().map(|&ch| FileGlyph { ch, outline: outline.clone(), advance: 400.0 }).collect();
+        build_file_font(&info, &glyphs).unwrap()
+    };
+    // With an art box: a `.ai` page of type alone without one is the notice of a file saved
+    // without its PDF part.
+    let art = Some([0.0, 0.0, 100.0, 100.0]);
+    let file = carried_font_pdf(CARRIED_FONT_TEXT, art, &typed_document(postscript), &build(postscript, &['H', 'i']), &"400 ".repeat(95), postscript);
+    let _fonts = crate::adding_fonts();
+    let dir = vectorcraft_testkit::temp_dir("import-font-folder-precedence");
+    let db = FontDb::global();
+    // Open documents count their font users from 1.
+    let user = u64::MAX;
+    let opts = LoadOptions::default();
+    let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
+    for name in [postscript, "ImportFolderPrecedenceOther-Regular"] {
+        let path = dir.join(format!("{name}.ttf"));
+        std::fs::write(&path, build(name, &['x'])).unwrap();
+        assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces), "{name}");
+        let page = super::pdfimport::import(&file, &opened, &opts, true);
+        let editing = load_with("carried.ai", &file, &opts);
+        db.release_document_fonts(user);
+
+        let page = page.unwrap().document;
+        let editing = editing.unwrap();
+        assert!(editing.editing_data, "{name}");
+        for doc in [&page, &editing.doc] {
+            let mut kept = false;
+            doc.walk(|node| {
+                if let NodeKind::Text(t) = &node.kind {
+                    kept |= t.plain_text().trim() == "Hi" && !t.file_fonts_in_use().is_empty();
+                }
+            });
+            assert!(kept, "{name}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 #[test]
 fn an_unused_embedded_font_resource_leaves_the_first_editing_read_as_it_is() {
     let file = carried_font_ai("0.5 g 10 10 20 20 re f", None);
@@ -2149,7 +2200,7 @@ fn built_carried_font_ai(content: &str, art: Option<[f64; 4]>, private: &str, ch
     let outline = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 0.0, 300.0, 250.0), 0.1);
     let glyphs: Vec<_> = chars.iter().map(|&ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 400.0 }).collect();
     let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
-    carried_font_pdf(content, art, private, &bytes, &"400 ".repeat(95))
+    carried_font_pdf(content, art, private, &bytes, &"400 ".repeat(95), "Zyxwvu-Serif")
 }
 
 #[test]
@@ -2361,6 +2412,21 @@ fn outlined_type_in_perspective_of_the_editing_data_clips_and_draws_as_it_did() 
     let got = region(&doc);
     let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
     assert!(off.iter().all(|d| d.abs() < 0.01), "{got:?}, clipped to {want:?}");
+}
+
+/// Type in a clipping repeat that makes more objects than live evaluation allows stays type, and one
+/// warning tells so.
+#[test]
+fn outlined_type_in_a_clipping_repeat_past_the_object_limit_stays_type_with_a_warning() {
+    let _fonts = crate::adding_fonts();
+    let clip = crate::tests_typeclip::type_clips().into_iter().find(|c| c.name.contains("repeat")).unwrap();
+    let doc = clip.session.doc().unwrap().doc.as_ref().clone();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let (doc, warnings) = vectorcraft_doc::live::with_generation_budget(1, || load::outlined_if_asked(doc, vec![], &opts));
+    assert_eq!(warnings, ["type in a clipping path that makes too many objects was not converted to outlines"]);
+    let mut types = 0;
+    doc.walk(|n| types += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!(types, 1, "the repeat keeps its type");
 }
 
 /// Clipping type of the editing data, outlined: the group or layer it clips looks as it did, its
@@ -3339,6 +3405,10 @@ fn type_in_the_copy_its_pdf_part_sets_comes_back_in_it_from_a_save() {
 
 /// Two threaded frames whose story is set in a wide font the file carries for the first frame.
 fn thread_with_carried_font(story: &str) -> (Document, NodeId, NodeId) {
+    thread_with_named_carried_font(story, "Zyxwvu Carried")
+}
+
+fn thread_with_named_carried_font(story: &str, family: &str) -> (Document, NodeId, NodeId) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
     let a =
@@ -3360,11 +3430,11 @@ fn thread_with_carried_font(story: &str) -> (Document, NodeId, NodeId) {
             advance: 1000.0,
         })
         .collect();
-    let (family, style) = ("Zyxwvu Carried", "Regular");
+    let style = "Regular";
     let info = vectorcraft_text::FileFontInfo {
         family: family.into(),
         style: style.into(),
-        postscript: "ZyxwvuCarried-Regular".into(),
+        postscript: format!("{}-Regular", family.replace(' ', "")),
         ascent: 800.0,
         descent: -200.0,
         fs_type: None,
@@ -3434,6 +3504,42 @@ fn a_threaded_story_in_a_font_the_file_carries_flows_and_stays_in_it() {
     }
     // The first frame holds what fits it in the carried font, measured in that font.
     assert!(!vectorcraft_text::layout(db, first).overflow, "{:?}", first.plain_text());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_document_folder_font_does_not_replace_a_threads_embedded_font() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    let family = "Thread Folder Precedence Fixture";
+    let story = "wide letters fill the frame ".repeat(6);
+    let (mut expected, a, b) = thread_with_named_carried_font(&story, family);
+    let mut doc = expected.clone();
+    load::initialize_file_threads(&mut expected, false, true);
+    let parts = [a, b].map(|id| imported_frame(&expected, id).plain_text());
+
+    let dir = vectorcraft_testkit::temp_dir("thread-font-folder-precedence");
+    let path = dir.join("Folder.ttf");
+    let info = FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 250.0, 700.0), 0.1);
+    std::fs::write(&path, build_file_font(&info, &[FileGlyph { ch: 'x', outline, advance: 300.0 }]).unwrap()).unwrap();
+    let _fonts = crate::adding_fonts();
+    let db = FontDb::global();
+    // Open documents count their font users from 1.
+    let user = u64::MAX;
+    assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_file(path).unwrap();
+
+    load::initialize_file_threads(&mut doc, false, true);
+    let actual = [a, b].map(|id| imported_frame(&doc, id).plain_text());
+    let mut session = Session::new();
+    session.add_document(doc, None);
+    let fonts = session.execute("text.fonts", &json!({})).unwrap();
+    db.release_document_fonts(user);
+
+    assert_eq!(actual, parts);
+    let row = fonts.as_array().unwrap().iter().find(|f| f["family"] == family).unwrap();
+    assert_eq!(row["missingGlyphs"], 0, "{row}");
 }
 
 /// A native save of an imported thread keeps its frame breaks and carried font on reopen.

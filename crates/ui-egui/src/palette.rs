@@ -2081,7 +2081,9 @@ mod tests {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
         let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-        assert!(menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0)).all(|c| ids.contains(c.0)));
+        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c)).collect();
+        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3, "each skipped command is a UI command");
+        assert!(kept.iter().all(|c| ids.contains(*c)));
     }
 
     /// Each panel is a result under Window › Show Panel. A pick shows the panel, and a second pick

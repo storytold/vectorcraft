@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use craft::behavior::{EditEvent, Mixed, Preview};
+use craft::font_manager::picker::{FontFilters, FontPickerSettings, FontPickerStore};
 
 use crate::VectorcraftApp;
 
@@ -322,6 +323,94 @@ fn a_preview_size_asked_for_sets_the_preference_and_keeps_the_preview() {
         app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).is_none(),
         "undo takes the type away: no step was added for the size"
     );
+}
+
+/// The default picker preferences, for a table cell's picker that changes none of them.
+struct DefaultStore;
+
+impl FontPickerStore for DefaultStore {
+    fn settings(&self) -> FontPickerSettings {
+        FontPickerSettings::default()
+    }
+
+    fn filters(&self) -> FontFilters {
+        FontFilters::default()
+    }
+
+    fn set_settings(&self, _: FontPickerSettings) {}
+
+    fn set_filters(&self, _: FontFilters) {}
+}
+
+/// The family fields that share one dropdown size, the bars' and the Character controls' in the Properties panel, and
+/// between them the picker of a Composite Fonts table cell. They are as wide as a docked panel in a window of any width.
+fn family_fields(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    use craft::ui::contract::{Bind, Show as _};
+    ui.set_width(crate::tests::panel_harness::ROOM.x);
+    super::font_fields(app, ui);
+    let sets = super::family_sets(None, &[]);
+    super::family_picker_with_store("Table font", Bind::given("Inter".to_owned()), &DefaultStore, &sets).show(ui);
+    crate::panels::character::controls(app, ui, craft::text::ui::character::CharacterRows::PROPERTIES);
+}
+
+/// A size dragged in the Properties panel's family dropdown is the size the bars' family dropdown opens at, and a
+/// Composite Fonts table cell's dropdown does not take it.
+#[test]
+fn the_family_dropdowns_share_a_dragged_size_and_a_table_cells_does_not_take_it() {
+    use craft::ui::runtime::overlay::open_popups;
+    use egui::{Key, Modifiers, Vec2, vec2};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app_with_type(&["Inter"]);
+    app.run("select.all", serde_json::json!({})).unwrap();
+    let mut panel = Panel::new(app, family_fields);
+    // A drag may take a dropdown to the window's edge, while one that opens keeps a margin there. This window has room
+    // for the dragged size and the margin, so the two sizes compare exactly.
+    panel.room(vec2(1600.0, 1600.0));
+    let popup = |panel: &Panel| {
+        let popups = open_popups(panel.ctx());
+        assert_eq!(popups.len(), 1, "the family dropdown is the one open popup: {popups:?}");
+        popups[0].2
+    };
+    let open = |panel: &mut Panel, field: &str| {
+        panel.focus(field);
+        panel.key(Key::ArrowDown, Modifiers::ALT);
+        for _ in 0..10 {
+            panel.frame();
+        }
+        popup(panel)
+    };
+    let close = |panel: &mut Panel| {
+        panel.key(Key::Escape, Modifiers::NONE);
+        for _ in 0..12 {
+            panel.frame();
+        }
+        assert!(open_popups(panel.ctx()).is_empty(), "Escape closes the dropdown");
+    };
+    let close_to = |a: Vec2, b: Vec2| (a - b).abs().max_elem() < 1.5;
+
+    let start = open(&mut panel, "Font family");
+    let corner = start.right_bottom() - Vec2::splat(3.0);
+    panel.drag_between(corner, corner + vec2(120.0, 90.0), Modifiers::NONE);
+    for _ in 0..3 {
+        panel.frame();
+    }
+    let dragged = popup(&panel);
+    assert!((dragged.size() - start.size()).min_elem() > 50.0, "the corner resizes the dropdown: {start:?} -> {dragged:?}");
+    let window = panel.ctx().content_rect();
+    assert!(
+        window.shrink(20.0).contains(dragged.right_bottom()),
+        "the dragged dropdown stays clear of the window's edges: {dragged:?} in {window:?}"
+    );
+    close(&mut panel);
+
+    let bar = open(&mut panel, "Font Family");
+    assert!(close_to(bar.size(), dragged.size()), "the bars' dropdown opens at the dragged size: {bar:?}, {dragged:?}");
+    close(&mut panel);
+
+    let table = open(&mut panel, "Table font");
+    assert!(!close_to(table.size(), dragged.size()), "the table cell's dropdown keeps its own size: {table:?}, {dragged:?}");
 }
 
 #[test]
