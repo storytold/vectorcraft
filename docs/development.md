@@ -539,6 +539,10 @@ Most commands refuse a parameter that their params text does not list. The comma
 
 The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
 
+`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
+
+The step follows the second parameter of the function or closure that runs a command, `p`, into the engine's functions that take it as `p` or `&p`, and reports `p.get("key")`, `p.contains_key("key")` and `p["key"]`, also with the key in a constant or given to a function (`bool_or(p, "key", false)`). It does not report a read that a command which lists the key reaches too, or that other code can reach: a function that the engine also calls with a value of its own, or that it passes as a value. It does not follow a method (`self.apply(p)`), and it leaves out a read that code leaves to saved steps (`if s.replaying() { … }`, or after `if !s.replaying() { return … }`), because saved steps can hold keys that `execute` refuses.
+
 ### Waits and memory bounds
 
 The lint also fails on a hit of these three rules:
@@ -591,6 +595,16 @@ The rule does not report an object that has no fill either, because a symbol ins
 
 The rule does not report a closure that reads the appearance, the id or the name of the object, that reads a field of the path or passes the object or its path to a function, that takes other objects than paths too, that takes only clipping paths, that has a `match`, an `else`, a `return` or a `!`, or that only counts paths. When a path without paint is the point of the test, write `// test-lint: allow unpainted-bounds <reason>` above the `walk`.
 
+### Limits and counters of one thread
+
+A `thread_local!` value such as `TEST_MAX_OBJECTS` holds only on the thread of the test. `import_with_report` reads the file inside `with_deep_stack`, on another thread, where the limit still has its usual value and a counter of the test stays 0. The lint also fails on a hit of `thread-limit`, which reports a call between the line that sets such a value and the line that restores it, or between two reads of a counter, when the call goes to another thread: `with_deep_stack`, the `with_stack` of `crates/testkit`, a function of the crate that calls `with_deep_stack` or only returns what such a function returns, or a helper of the test's file that calls one of these. The body of a closure or a nested function counts where it runs. Call the function that does the same work on the thread that asks, such as `crate::import::read`. A limit can also be set inside the closure that the other thread runs, and a counter can be set to 0 and read inside it, with the closure returning the count.
+
+The rule reads the values that a `thread_local!` in test code declares. The line that restores one sets it to the value from before, to `None`, or to a constant that its declaration names (`Cell::new(MAX_OBJECTS)`); any other constant is a limit of the test, and so is a value worked out from the one before (`N.get() - 1`). A `use` that names the function of a call decides which function it is. The rule does not report a function in another folder of the crate than the value, such as a call of `src/import` with a counter of `src/export`, or a function that calls `with_deep_stack` in a loop and does a part of the work on the thread that asks. It does not follow the helpers of other test files, methods, a value that a guard object sets, or a thread that the code under test starts with `std::thread`. When the thread of the call does not matter to the test, write `// test-lint: allow thread-limit <reason>` above the call.
+
+### Guides a tool draws
+
+`tool.snap.guides()` is what the snapping of a tool keeps, and `tool.overlays(&cx)` is what the canvas shows, which can leave a guide out or move it. The lint also fails on a hit of `private-guides`, which reports a test that reads `….snap.guides()`, itself or through a test function of the file, and calls `overlays` neither itself nor through one; a nested function or a closure that nothing uses does not count, and neither does a function of the same name in another module. Compare the labels, the lines and their places in what `overlays(&cx)` returns. The rule does not report the tests of the snapping itself, where no tool holds the `snap`. When the list is the point of the test, write `// test-lint: allow private-guides <reason>` above the call that the lint names.
+
 ### Objects a test looks up by id
 
 A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:
@@ -611,6 +625,15 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 `vectorcraft_brush::defaults()[0]` is "3 pt. Round" until someone adds a brush in front of it. The test then runs on a brush of another type, and `if let BrushKind::Calligraphic(c) = &mut lib[0].kind` skips its edit without a message. The lint also fails on a hit of `default-brush`, which reports a test that takes a brush by its position (`[0]`, `first()`, `last()`, `remove(0)`, `iter().next()`) from `defaults()` or from the `library(&d)` of a new document. It also reports an `if let` without an `else` on the `kind` of such an entry of any document's library. Look the brush up by its name, `vectorcraft_brush::find(&d, "3 pt. Round").unwrap()`, or by its kind.
 
 The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
+
+### Searches repeated in a loop
+
+Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.
+
+- `name-scan-in-loop` reports a loop that searches a list by `name`, `key` or `family` and adds to the same list, such as `if !sheet.rows.iter().any(|r| r.name == name) { sheet.rows.push(…) }`. Keep the names in a `HashSet`, or their places in a `HashMap`, and fill it before the loop. The rule does not report a list whose length the loop compares with a constant (`kept.len() >= SavedView::MAX`), a loop over an array or a constant, or a loop that ends when it has added an entry.
+- `paired-search` reports a loop that cuts a text from its start and searches the rest of it twice on each pass, with `find`, `position` or `split_once`, when it compares the two results. In a text with many `;` and a `{` only at its end, `s.find('{')` reads the whole rest for each `;`. Search once for whichever comes first (`s.find(['{', ';'])`, or `find_any` in `crates/svg/src/import/scan.rs`). A second search that goes only up to the first result (`s[..open].find(';')`) is not reported, but it does not help such a text: `s.find('{')` still reads the whole rest on each pass. The rule does not report a text that each pass gets anew, such as a line of `text.lines()`.
+
+Neither rule reads code that only test builds have, and neither follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
 
 ## Tests
 
@@ -668,6 +691,10 @@ in the code:
 | `v.last().unwrap()`, `v.pop().unwrap()` | `if let Some(l) = v.last_mut()`, `let Some((last, rest)) = v.split_last() else { … }` |
 | `panic!`, `unreachable!()` in a match arm | return an error (`EngineError::Other`, `bad(C, "…")`) or a sensible default |
 | `todo!`, `unimplemented!` | don't merge unfinished paths; return an error that says what isn't supported |
+| `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
+| `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
+
+The last two also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples

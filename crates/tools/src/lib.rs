@@ -82,7 +82,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
     nudge_step, ordinary_isolation,
 };
-pub use cursor::Cursor;
+pub use cursor::{Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -300,6 +300,11 @@ pub trait Tool: Send {
     /// in (none for a path of one point), while the tool draws one: the Quick Pen toolbar sits
     /// beside it.
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
+        None
+    }
+    /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
+    /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
+    fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
         None
     }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
@@ -639,6 +644,23 @@ pub(crate) mod testutil {
         }
         d.insert(Some(l), usize::MAX, n).unwrap();
         id
+    }
+
+    /// What `t` draws in the color of the Smart Guides, in order.
+    pub fn drawn_smart_guides(t: &dyn Tool, cx: &ToolContext) -> Vec<Overlay> {
+        let guide = |o: &Overlay| match o {
+            Overlay::Path { color, .. }
+            | Overlay::SharedPath { color, .. }
+            | Overlay::Line { color, .. }
+            | Overlay::Anchor { color, .. }
+            | Overlay::CurvePoint { color, .. }
+            | Overlay::Handle { color, .. }
+            | Overlay::Label { color, .. }
+            | Overlay::Distance { color, .. }
+            | Overlay::GridSnapGuide { color, .. } => *color == cx.smart_guide_color,
+            _ => false,
+        };
+        t.overlays(cx).into_iter().filter(guide).collect()
     }
 
     /// `c` with the guides hidden (View → Hide Guides).
