@@ -722,26 +722,33 @@ fn with_own_look(mut m: Node, n: &Node) -> Node {
 /// it. The objects it generates, those its effects add included, are charged to [`REPEATER_LEFT`].
 ///
 /// `None` for other objects, for a distorted Repeater ([`bake_distorted_repeater`]), inside an
-/// object the export leaves out ([`UNWRITTEN`]), for an envelope in a clipping path, which the writers
-/// evaluate as a region, for one that a caller keeps live and what is in it ([`IN_SPOT_BLEND`]), and
+/// object the export leaves out ([`UNWRITTEN`]), at 0% opacity where no blend can show it, when the
+/// Repeat in it does not show, for an envelope in a clipping path, which the writers evaluate as a
+/// region, for one that a caller keeps live and what is in it ([`IN_SPOT_BLEND`]), and
 /// when the art does not fit in the allowance; the contents of `n` are then baked and `n` stays live.
 /// The art takes the `place` of `n`.
 fn bake_live_contents(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
     fn reshapes(n: &Node) -> bool {
         reshapes_own(n) || n.children().is_some_and(|ch| ch.iter().any(|c| reshapes(c)))
     }
-    fn holds(n: &Node) -> bool {
+    // `in_blend`: a blend's steps can show `n` when it is hidden or at 0% opacity.
+    fn holds(n: &Node, in_blend: bool) -> bool {
         match &n.kind {
             NodeKind::Repeat(r) if !r.distorted() => reshapes(n) || placed_symbol_in(n, false),
-            _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds(c))),
+            _ => {
+                let shown = shows_hidden_members(n, in_blend);
+                n.children().is_some_and(|ch| ch.iter().any(|c| (shown || !undrawn(c)) && holds(c, shown)))
+            }
         }
     }
+    let here = PLACE.with(std::cell::Cell::get);
     if !matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. })
         || is_distorted_repeater(n)
         || UNWRITTEN.with(std::cell::Cell::get)
         || (baking_clipping_path() && matches!(n.kind, NodeKind::Envelope { .. }))
         || IN_SPOT_BLEND.with(std::cell::Cell::get)
-        || !holds(n)
+        || (here == Place::Undrawn && SHOWS.with(std::cell::Cell::get) != Shows::Hidden)
+        || !holds(n, here == Place::InBlend)
     {
         return None;
     }
@@ -1461,11 +1468,16 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         && matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. })
         && blends_spots(d, n)
     {
+        struct Kept;
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                IN_SPOT_BLEND.with(|c| c.set(false));
+            }
+        }
         let _around = AtPlace::at(place.0);
         IN_SPOT_BLEND.with(|c| c.set(true));
-        let out = bake_object(d, n);
-        IN_SPOT_BLEND.with(|c| c.set(false));
-        return out;
+        let _kept = Kept;
+        return bake_object(d, n);
     }
     if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_live_contents(d, n, place.0)) {
         return Some(m);
