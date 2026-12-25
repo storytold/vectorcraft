@@ -19701,12 +19701,15 @@ total before it is unpacked. One that doesn't fit is left out without being unpa
 after it can still be placed. An `.emz` or `.wmz` file in a picture follows the rule of a `.docx` document. A picture both linked and embedded
 is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
 left out without a warning of its own. A picture whose shape has more than 256 records is left out as damaged, whatever
-its size. So is one whose file is past the first 256 after the shape, except that one that is linked as well is left out
+its size. So is an inline one whose file is past the first 256 after the shape, except that one that is linked as well is left out
 as linked, and one whose crop leaves less than a thousandth of the image has no warning. A floating picture is an inline graphic
-where its anchor is in the main text or in a placed header or footer, at the size of the rectangle the document gives it, with the same rules and limits. No more than 65,536
+where its anchor is in the main text or in a placed header or footer, at the size of the rectangle the document gives it, with the same rules and limits,
+with three exceptions. The shape holds the file or gives its number among the files of the document's drawings, which can be past 256. A floating picture
+whose shape is damaged or has more than 256 records is left out under the warning about floating pictures and shapes that can't be read. The file counts
+towards the 64 MiB of the stream that holds it, and a document with a larger stream is refused. No more than 65,536
 records of the document's drawings are read, and floating pictures and shapes after those are left out. A document last saved with fast save places as it was
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
-are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+are refused, and so are a stream of text, formatting or floating pictures larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
 properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
