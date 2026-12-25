@@ -1287,6 +1287,16 @@ impl<'a> Writer<'a> {
                 self.text_string(&mut bytes);
             }
         }
+        // An empty last paragraph has no characters: its attributes, and the space before it (`Tl`)
+        // with the style of the paragraph break it follows, are written before the end.
+        if para_start
+            && para > 0
+            && let Some(run) = t.runs.iter().rfind(|r| !r.text.is_empty())
+        {
+            let p = t.para_at(para);
+            self.paragraph(p);
+            self.char_style(&run.style, p, &font_of(&run.style), in_japanese(&shown_text(run)));
+        }
         if self.kumi {
             self.line("0 TY");
             self.kumi = false;

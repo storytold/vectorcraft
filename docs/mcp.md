@@ -3671,8 +3671,8 @@ family and style, or the name of the face it is drawn in if its family name is n
 encoding has (髙, ～) makes its text object outlines, and vertical type and type with ruby, warichu (except on a
 path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
 names the Japanese settings left out of the text (mojikumi, kinsoku, Regular burasagari, Proportional Metrics). Force
-burasagari and Kurikaeshi Moji Shori are kept for each paragraph as binding punctuation and the repeat character
-(`Tg`). Type with
+burasagari and Kurikaeshi Moji Shori are kept for each paragraph of type written as text, as binding punctuation and
+the repeat character (`Tg`); type written as outlines has no paragraph settings. Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate

@@ -3552,10 +3552,9 @@ fn japanese_type_settings_are_warned_as_left_out() {
         assert!(warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
     }
     // `Tg` holds these.
-    for para in [
-        ParaStyle { burasagari: Burasagari::Forced, ..ParaStyle::default() },
-        ParaStyle { kurikaeshi_moji_shori: true, ..ParaStyle::default() },
-    ] {
+    for para in
+        [ParaStyle { burasagari: Burasagari::Forced, ..ParaStyle::default() }, ParaStyle { kurikaeshi_moji_shori: true, ..ParaStyle::default() }]
+    {
         assert!(!warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
     }
     // A threaded frame is a text object of its own: a repeat mark that starts one has no character
@@ -3644,6 +3643,32 @@ fn binding_punctuation_and_the_repeat_character_are_written_and_read_back() {
 
     // Type with neither.
     assert_eq!(bind_repeat_lines(&write(&typed()).bytes), Vec::<String>::new());
+}
+
+/// An empty last paragraph, which has no characters, keeps its own settings, also after another
+/// empty one, and the next text object starts from them. Its alignment, indents and space before
+/// it are kept too.
+#[test]
+fn an_empty_last_paragraph_keeps_its_attributes() {
+    use vectorcraft_doc::Burasagari::{Forced, None as Off};
+    use vectorcraft_doc::{Justify, ParaStyle};
+    let objects: [(&str, &[Bound]); 4] = [
+        ("日本\n", &[(Forced, false), (Off, false)]),
+        ("Latin\n", &[(Off, false), (Forced, true)]),
+        ("日本", &[(Forced, true)]),
+        ("日本\n\n", &[(Off, true), (Off, false), (Forced, false)]),
+    ];
+    let out = write(&bound_type(&objects));
+    assert_eq!(bind_repeat_lines(&out.bytes), ["1 Tg", "0 Tg", "3 Tg", "2 Tg", "0 Tg", "1 Tg"]);
+    let want: Vec<Vec<_>> = objects.iter().map(|(_, paras)| paras.to_vec()).collect();
+    assert_eq!(read_bind_repeat(&out.bytes), want);
+
+    let last = ParaStyle { justify: Justify::Center, left_indent: 4.0, space_before: 6.0, ..ParaStyle::default() };
+    let first = ParaStyle { justify: Justify::Right, ..ParaStyle::default() };
+    let doc = typed_in("Missingmincho", "日本\n", |t| t.set_paragraph_styles(vec![first, last]));
+    let read = texts(&crate::import(&write(&doc).bytes).unwrap().document);
+    let kept: Vec<_> = read[0].1.paragraph_styles().iter().map(|p| (p.justify, p.left_indent, p.space_before)).collect();
+    assert_eq!(kept, [(Justify::Right, 0.0, 0.0), (Justify::Center, 4.0, 6.0)]);
 }
 
 /// `Tg` has no value for Regular burasagari: it is written without binding punctuation, not as the

@@ -8450,6 +8450,22 @@ fn an_overflow_break_keeps_the_paragraph_attributes_it_was_read_with() {
     }
 }
 
+/// The empty paragraph after a story's last paragraph break takes the attributes in force where the
+/// text object ends, or at an overflow break that ends the story there; without a paragraph break
+/// at its end, the story has no such paragraph.
+#[test]
+fn an_empty_last_paragraph_takes_the_attributes_it_ends_with() {
+    use vectorcraft_doc::Justify::{Center, Right};
+    let justified = |text: &str, end: &str| -> (String, Vec<vectorcraft_doc::Justify>) {
+        let t = &legacy_texts(&point_type("1 Ta", text).replace("TO\n", &format!("{end}\nTO\n")))[0];
+        (t.plain_text(), t.paragraph_styles().iter().map(|p| p.justify).collect())
+    };
+    assert_eq!(justified("a\\r", "2 Ta"), ("a\n".to_string(), vec![Center, Right]));
+    assert_eq!(justified("a\\r", ""), ("a\n".to_string(), vec![Center, Center]));
+    assert_eq!(justified("a\\r", "2 Ta\n(\\r) TX\n1 Ta"), ("a\n".to_string(), vec![Center, Right]));
+    assert_eq!(justified("a", "2 Ta"), ("a".to_string(), vec![Center]));
+}
+
 /// The glyph origins of a legacy-format text object.
 fn legacy_origins(t: &vectorcraft_doc::TextObject) -> Vec<(f64, f64)> {
     vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| (g.origin.x, g.origin.y)).collect()
