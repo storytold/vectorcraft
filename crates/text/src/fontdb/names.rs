@@ -1,4 +1,6 @@
-use super::{MetadataProvider, StringId};
+use craft::font_catalog::LocalizedName;
+
+use super::{Arc, MetadataProvider, StringId};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -96,6 +98,9 @@ pub(super) fn name(font: &skrifa::FontRef<'_>, ids: &[StringId]) -> Option<Strin
 /// The most distinct legacy family (and style) names of a font used as keys.
 pub(super) const MAX_LEGACY_NAMES: usize = 64;
 
+/// The most distinct family names, with their languages, kept of a face ([`family_names`]).
+const MAX_FAMILY_NAMES: usize = 128;
+
 /// Records can share their encoded bytes, so a small table names many long strings: stop at this
 /// many records or decoded bytes (real fonts have a few dozen short names per id).
 const MAX_NAME_RECORDS: usize = 1024;
@@ -123,21 +128,65 @@ fn is_english_lang(lang: Option<&str>) -> bool {
     })
 }
 
-/// A non-English family label from the name table, for Preferences › Type › Show Font Names in
-/// English (off). Prefers a record whose language isn't English; else any label that differs from
-/// `english` and isn't plain ASCII. `None` when the font has no other name.
-pub(super) fn pick_native_label(english: &str, pairs: &[(Option<String>, String)]) -> Option<String> {
-    pairs
-        .iter()
-        .find(|(lang, s)| !s.eq_ignore_ascii_case(english) && !is_english_lang(lang.as_deref()))
-        .or_else(|| pairs.iter().find(|(_, s)| !s.eq_ignore_ascii_case(english) && !s.is_ascii()))
-        .map(|(_, s)| s.clone())
+/// The language of a tag without its region, and whether it is Chinese in Simplified characters:
+/// `zh-CN` and `zh-Hans` are one language, `zh-TW` and `zh-Hant` another.
+fn written_language(tag: &str) -> (String, bool) {
+    let language = tag.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+    (language, craft_i18n::han(tag) == Some(craft_i18n::Han::Simplified))
 }
 
-/// The family's native-language name from the font (typographic, else legacy), when it has one.
-pub(super) fn native_family_name(font: &skrifa::FontRef<'_>, english: &str) -> Option<String> {
-    pick_native_label(english, &localized(font, StringId::TYPOGRAPHIC_FAMILY_NAME))
-        .or_else(|| pick_native_label(english, &localized(font, StringId::FAMILY_NAME)))
+/// How far a name's language tag is from the interface language `wanted`: 0 the same
+/// [`written_language`], whatever its region (a font tags its typographic and legacy names with
+/// different ones), 1 Chinese in the other characters. `None` for another language.
+fn language_distance(tag: &str, wanted: &str) -> Option<u8> {
+    let ((language, simplified), (wanted_language, wanted_simplified)) = (written_language(tag), written_language(wanted));
+    (language == wanted_language).then_some(u8::from(simplified != wanted_simplified))
+}
+
+/// The label of a family with the English name `english` and the names `names`, for Preferences ›
+/// Type › Show Font Names in English (off), in the interface language `language`: the first name
+/// nearest that language ([`language_distance`]), which can be the same as the English one. For an
+/// English interface, or without such a name, the first name whose language isn't English, then any
+/// that differs from `english` and isn't plain ASCII. `None` when the font has no other name.
+pub(super) fn pick_native_label(english: &str, language: &str, names: &[LocalizedName]) -> Option<String> {
+    let is_other = |n: &LocalizedName| !n.name.eq_ignore_ascii_case(english);
+    let nearest = || {
+        names
+            .iter()
+            .filter_map(|n| Some((language_distance(n.language.as_deref()?, language)?, n)))
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, n)| n)
+    };
+    (!is_english_lang(Some(language)))
+        .then(nearest)
+        .flatten()
+        .or_else(|| names.iter().find(|n| is_other(n) && !is_english_lang(n.language.as_deref())))
+        .or_else(|| names.iter().find(|n| is_other(n) && !n.name.is_ascii()))
+        .map(|n| n.name.clone())
+}
+
+/// The family's names in every language the font has them in: the typographic ones, then the legacy
+/// ones (which can name a single weight) of the languages those leave out, with the English family
+/// name for the English name of a weight. Each name once in a [`written_language`], at most
+/// [`MAX_FAMILY_NAMES`]. A face and its named instances share the list.
+pub(super) fn family_names(font: &skrifa::FontRef<'_>) -> Arc<[LocalizedName]> {
+    let key = |language: &Option<String>| language.as_deref().map(written_language);
+    let mut names = localized(font, StringId::TYPOGRAPHIC_FAMILY_NAME);
+    let named: std::collections::HashSet<_> = names.iter().map(|(language, _)| key(language)).collect();
+    let legacy = localized(font, StringId::FAMILY_NAME);
+    // Beside an English typographic name, the English legacy ones name a single weight. Another
+    // language that repeats one has the English name of the family.
+    let english = |(language, _): &&(Option<String>, String)| is_english_lang(language.as_deref());
+    let family = names.iter().find(english).map(|(_, name)| name.clone());
+    let weights: std::collections::HashSet<String> = legacy.iter().filter(english).map(|(_, name)| name.clone()).collect();
+    names.extend(legacy.into_iter().filter(|(language, _)| !named.contains(&key(language))).map(|(language, name)| match &family {
+        Some(family) if weights.contains(&name) => (language, family.clone()),
+        _ => (language, name),
+    }));
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|(language, name)| seen.insert((key(language), name.clone())));
+    names.truncate(MAX_FAMILY_NAMES);
+    names.into_iter().map(|(language, name)| LocalizedName { language, name }).collect()
 }
 
 /// Every localized string of `id`.

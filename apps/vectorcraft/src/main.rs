@@ -47,6 +47,8 @@ mod launch_profile;
 #[cfg(target_os = "linux")]
 mod linux_stylus;
 mod logging;
+#[cfg(target_os = "macos")]
+mod mac_apple_events;
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 mod mac_color_space;
 #[cfg(target_os = "macos")]
@@ -1053,6 +1055,9 @@ fn main() -> std::process::ExitCode {
     // Files opened from Finder and the Dock arrive as events, not arguments.
     #[cfg(target_os = "macos")]
     open_documents::install();
+    // So do the commands of AppleScript.
+    #[cfg(target_os = "macos")]
+    mac_apple_events::install();
     // Those an earlier start was asked to open before it started this one on another renderer.
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
     let handoff_error = queue_open_handoff();
@@ -1352,9 +1357,14 @@ fn main() -> std::process::ExitCode {
                 {
                     app = app.with_agents(agents);
                 }
+                // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
+                if !nightly && prefs_enabled() {
+                    app.services.artcraft = host_services::artcraft();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
+                    app = app.with_apple_events(mac_apple_events::requests(&cc.egui_ctx));
                     // The macOS menu bar, installed now so winit's default menu doesn't stay up.
                     if !in_window_menus {
                         app.services.native_menu = vectorcraft_ui_egui::menus::native::install(&cc.egui_ctx, &mut app);
