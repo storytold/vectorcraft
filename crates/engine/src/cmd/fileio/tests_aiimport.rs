@@ -2571,6 +2571,127 @@ fn threaded_type_places_as_outlines_with_each_frames_text_in_its_own_font() {
     check_places_outlines_of(doc.clone(), &doc, [a, b]);
 }
 
+/// Two threaded frames that each keep their own subset of one font, `X` and `H i`, the first with
+/// room for one of its two lines.
+fn full_thread_with_two_subsets() -> (Document, NodeId, NodeId) {
+    let (mut doc, a, b) = thread_with_two_subsets("X\nX", "iiii", 700.0);
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+        t.area.first_baseline_min = 20.0;
+        t.runs[0].style.leading = Some(100.0);
+    }
+    let first = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), imported_frame(&doc, a));
+    assert!(first.overflow, "the first frame has no room for its second line");
+    (doc, a, b)
+}
+
+/// The id of the face that frame `id` of `doc` keeps for its type.
+fn kept_face(doc: &Document, id: NodeId) -> u32 {
+    let faces = vectorcraft_text::FontDb::global().file_faces(imported_frame(doc, id));
+    faces[0].as_ref().unwrap().id()
+}
+
+/// Text that moves to the next frame of a thread places as outlines in the subset of the frame it
+/// comes from, beside text in the next frame's own subset of the same font.
+#[test]
+fn text_that_flows_to_a_frame_with_another_subset_places_as_outlines_in_its_own() {
+    let (doc, a, b) = full_thread_with_two_subsets();
+    let faces = [a, b].map(|id| kept_face(&doc, id));
+    assert_ne!(faces[0], faces[1]);
+    let mut shown = doc.clone();
+    for (id, parts) in [(a, vec![("X\n", faces[0])]), (b, vec![("X", faces[0]), ("iiii", faces[1])])] {
+        let NodeKind::Text(t) = &mut shown.node_mut(id).unwrap().kind else { panic!("not text") };
+        let style = t.runs[0].style.clone();
+        let run = |(text, face)| vectorcraft_doc::TextRun::new(text, vectorcraft_doc::CharStyle { file_font_id: Some(face), ..style.clone() });
+        t.runs = parts.into_iter().map(run).collect();
+        t.file_fonts = None;
+        t.first_para_continues = false;
+    }
+    check_places_outlines_of(doc, &shown, [a, b]);
+}
+
+/// A frame that stays type after its thread flowed is bound to the subset that draws its text, and
+/// its runs name no face, which a saved document can't hold.
+#[test]
+fn type_left_after_its_thread_flowed_is_bound_to_the_subset_that_draws_it() {
+    let (mut doc, a, b) = full_thread_with_two_subsets();
+    let [first, second] = [a, b].map(|id| kept_face(&doc, id));
+    let flowed = load::reflow_threads_out_of_room(&mut doc);
+    let named = |doc: &Document, id| imported_frame(doc, id).runs.iter().map(|r| (r.text.clone(), r.style.file_font_id)).collect::<Vec<_>>();
+    assert_eq!(named(&doc, a), [("X\n".to_string(), Some(first))]);
+    assert_eq!(named(&doc, b), [("X".to_string(), Some(first)), ("iiii".to_string(), Some(second))]);
+
+    load::bind_type_left_in_flow(&mut doc, &flowed);
+    assert_eq!(named(&doc, a), [("X\n".to_string(), None)]);
+    assert_eq!(kept_face(&doc, a), first, "the first frame keeps its subset");
+    // Neither subset draws all of the second frame's type.
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "Xiiii");
+    assert_eq!(last.runs.iter().find_map(|r| r.style.file_font_id), None);
+    assert!(last.file_fonts_in_use().is_empty());
+
+    // A frame whose text all names its own subset is bound to it, not to the thread's first one that
+    // covers the text too.
+    let (mut doc, a, b) = thread_with_two_subsets("i\nH\n", "iiii", 700.0);
+    let own = kept_face(&doc, b);
+    assert_ne!(kept_face(&doc, a), own);
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 20.0;
+    t.runs[0].style.leading = Some(100.0);
+    let flowed = load::reflow_threads_out_of_room(&mut doc);
+    assert_eq!(imported_frame(&doc, a).plain_text(), "i\n");
+    // The frame holds only the text that names its own subset.
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.runs.retain(|r| r.style.file_font_id == Some(own));
+    assert_eq!(t.plain_text(), "iiii");
+    load::bind_type_left_in_flow(&mut doc, &flowed);
+    assert_eq!(kept_face(&doc, b), own);
+}
+
+/// A paragraph that two frames share takes the style of the first frame's part when the thread
+/// flows. Text whose font that changes flows and is drawn in the subset the file carries for its new
+/// font, so what a frame has no room for in that subset shows in the next one.
+#[test]
+fn text_restyled_as_its_thread_flows_takes_the_subset_of_its_new_font() {
+    let (first_part, second_part) = ("wide letters fill the frame ".repeat(3), "letters ".repeat(40));
+    let (doc, a, b) = thread_with_carried_font(&first_part);
+    let (style, font) = (imported_frame(&doc, a).runs[0].style.clone(), imported_frame(&doc, a).file_fonts_in_use()[0].clone());
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    let other = vectorcraft_doc::CharStyle { font_family: "Zyxwvu Other".into(), ..style.clone() };
+    for (id, text, name, style) in [(a, first_part.as_str(), "First", &style), (b, second_part.as_str(), "Second", &other), (c, "", "Second", &other)]
+    {
+        if id != c {
+            doc.para_styles.push(serde_json::from_value(json!({"name": name, "char_attrs": {"font_family": style.font_family}})).unwrap());
+        }
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, style.clone())];
+        t.set_all_paras(vectorcraft_doc::ParaStyle { style_name: Some(name.into()), ..Default::default() });
+        t.file_fonts = (id == a).then(|| Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], text)));
+        assert!(db.bind_file_fonts(t, |key| images.get(key)));
+    }
+    let carried = kept_face(&doc, a);
+
+    load::reflow_threads_out_of_room(&mut doc);
+    let frames = [a, b, c].map(|id| imported_frame(&doc, id));
+    assert_eq!(frames.map(|t| t.plain_text()).concat(), format!("{first_part}{second_part}"));
+    for t in frames {
+        assert!(!t.plain_text().is_empty(), "each frame shows some of the text");
+        for r in &t.runs {
+            assert_eq!((&r.style.font_family, r.style.file_font_id), (&font.family, Some(carried)), "{:?}", r.text);
+        }
+    }
+    for t in &frames[..2] {
+        assert!(!vectorcraft_text::layout(db, t).overflow, "a frame before the last has room for its text");
+    }
+}
+
 /// Type of the editing data outlined keeps its transparency, opacity mask and effects, and is
 /// shown and locked as the type was.
 #[test]

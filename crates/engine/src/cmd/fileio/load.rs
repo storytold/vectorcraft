@@ -576,7 +576,7 @@ fn measuring_fonts(doc: &Document, id: NodeId) -> usize {
 
 /// A font a file carries for type of a thread: the frames' reference to it, its face, whether the
 /// family and style are installed, and the face ID if this subset is chosen for measurement.
-struct ThreadFont {
+pub(super) struct ThreadFont {
     reference: FileFont,
     face: std::sync::Arc<FontFace>,
     available: bool,
@@ -805,14 +805,18 @@ fn restored_for_place(mut doc: Document, mut notes: Vec<String>, opts: &LoadOpti
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, notes);
     }
-    reflow_threads_out_of_room(&mut doc);
-    type_outlined(doc, notes)
+    let flowed = reflow_threads_out_of_room(&mut doc);
+    let (mut doc, notes) = type_outlined(doc, notes);
+    bind_type_left_in_flow(&mut doc, &flowed);
+    (doc, notes)
 }
 
 /// Reflow the threads of `doc` in which a frame before the last has no room for all of its text, in
 /// the fonts the document keeps for them, so that the frames after it show the rest. The other
-/// threads keep the text and the fonts of each frame.
-fn reflow_threads_out_of_room(doc: &mut Document) {
+/// threads keep the text and the fonts of each frame. Returns the threads that flowed. Their runs name
+/// their faces ([`name_thread_faces`]) until they are outlines or [`bind_type_left_in_flow`] binds
+/// the frames.
+pub(super) fn reflow_threads_out_of_room(doc: &mut Document) -> Vec<FlowedThread> {
     let db = FontDb::global();
     // A frame listed again is laid out once.
     let mut seen = HashSet::new();
@@ -821,11 +825,105 @@ fn reflow_threads_out_of_room(doc: &mut Document) {
         let frames: Vec<_> = thread.iter().filter(|id| seen.insert(**id)).filter_map(|id| crate::cmd::threads::text_of(doc, *id)).collect();
         frames.split_last().is_some_and(|(_, before)| before.iter().any(|t| vectorcraft_text::layout(db, t).overflow))
     });
+    // Reflow takes the first place of a frame listed again.
+    let mut seen = HashSet::new();
+    let mut flowed = vec![];
+    for thread in &full {
+        let frames: Vec<_> = thread.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let fonts = name_thread_faces(doc, &frames);
+        flowed.push((frames, fonts));
+    }
     doc.text_threads = full;
     if !doc.text_threads.is_empty() {
-        reflow_threads_keeping_file_fonts(&Document::new(1.0, 1.0), doc);
+        let none = Document::new(1.0, 1.0);
+        crate::cmd::threads::reflow(&none, doc);
+        if name_restyled_faces(doc, &flowed) {
+            // Fitted in the substitute, the text of those runs flows again in the faces they name.
+            crate::cmd::threads::reflow(&none, doc);
+        }
     }
     doc.text_threads.extend(fitting);
+    flowed
+}
+
+/// Name the shared face of its thread on each run of `flowed` that names none: a paragraph that two
+/// frames share takes one style as the thread flows, and a run whose font that changes loses its
+/// face. Whether any run got one.
+fn name_restyled_faces(doc: &mut Document, flowed: &[FlowedThread]) -> bool {
+    let mut any = false;
+    for (frames, fonts) in flowed {
+        for id in frames {
+            let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
+            for r in t.runs.iter_mut().filter(|r| r.style.file_font_id.is_none()) {
+                r.style.file_font_id = shared_face(fonts, &r.style);
+                any |= r.style.file_font_id.is_some();
+            }
+        }
+    }
+    any
+}
+
+/// The face chosen for all the type of a thread in the family and style of `style`, among the
+/// thread's `fonts`.
+fn shared_face(fonts: &[ThreadFont], style: &CharStyle) -> Option<u32> {
+    fonts.iter().find(|f| f.measure.is_some() && f.matches(style)).and_then(|f| f.measure)
+}
+
+/// The frames of a thread and the fonts its type is drawn in that the file carries.
+pub(super) type FlowedThread = (Vec<NodeId>, Vec<ThreadFont>);
+
+/// Name on each run of `thread` the face the document keeps for it, so that text which moves to
+/// another frame stays in its face: the subset that covers the thread's type in a family and style
+/// ([`choose_thread_measuring_fonts`]), else the subset that draws the run's frame. Returns the
+/// thread's fonts. The frames' bindings, made for the text they held, are cleared.
+fn name_thread_faces(doc: &mut Document, thread: &[NodeId]) -> Vec<ThreadFont> {
+    let db = FontDb::global();
+    let mut fonts = thread_file_fonts(doc, thread);
+    choose_thread_measuring_fonts(doc, thread, &mut fonts, false, usize::MAX);
+    for id in thread {
+        let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
+        let own = db.file_faces(t);
+        for (i, r) in t.runs.iter_mut().enumerate() {
+            r.style.file_font_id = shared_face(&fonts, &r.style).or_else(|| own.get(i)?.as_ref().map(|face| face.id()));
+        }
+        t.file_fonts = None;
+    }
+    fonts
+}
+
+/// Bind the frames of `flowed` that are still type to the fonts their runs name, and clear those
+/// names, which are not saved. A frame takes one subset for a family and style: the one that all of
+/// its type there names, else the first that covers that type, also for an installed font. Without
+/// either it draws in the substitute.
+pub(super) fn bind_type_left_in_flow(doc: &mut Document, flowed: &[FlowedThread]) {
+    let db = FontDb::global();
+    let images = std::mem::take(&mut doc.images);
+    for (frames, fonts) in flowed {
+        for id in frames {
+            let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
+            let mut bound = HashSet::new();
+            let named_by_all = |f: &ThreadFont| {
+                let mut runs = t.runs.iter().filter(|r| !r.text.is_empty() && f.matches(&r.style)).peekable();
+                runs.peek().is_some() && runs.all(|r| r.style.file_font_id == Some(f.face.id()))
+            };
+            let kept: Vec<_> = fonts
+                .iter()
+                .filter(|f| named_by_all(f))
+                .chain(fonts.iter().filter(|f| f.covers(t)))
+                .filter(|f| bound.insert((&f.reference.family, &f.reference.style)))
+                .map(|f| f.reference.clone())
+                .collect();
+            for r in &mut t.runs {
+                r.style.file_font_id = None;
+            }
+            if !kept.is_empty() {
+                t.file_fonts = Some(Box::new(FileFonts::new(kept, &t.plain_text())));
+                db.bind_file_fonts(t, |key| images.get(key));
+            }
+            crate::cmd::typecmd::refresh_bounds(t);
+        }
+    }
+    doc.images = images;
 }
 
 /// Page `page_index` (0-based) read from a PDF or `.ai` (`read`, as [`super::page_document`] reads
