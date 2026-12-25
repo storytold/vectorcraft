@@ -4036,32 +4036,52 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   RGB raster exports through the CMYK ICC profile the file embeds: the inks, the profile and the CMYK output stay as the
   file has them, the document is not assigned the profile, and the choice is saved with the image. An embedded
   profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
-  the working CMYK profile. The policies also apply when a document takes in an RGB or CMYK image as an embedded one
-  (`file.place` without a link, `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds
-  a profile other than the document's (the profile it is assigned, else the working space). `off` and
+  the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
+  policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
+  an RGB one that carry the file's profile. The document is
+  not tagged with the image's profile. With `profileChoice` `assign`, which gives the document of an image file an RGB
+  profile, the RGB policy compares an RGB image's profile with the profile assigned, and `convert` converts the image
+  into it. `warnings` say whether the image's RGB or CMYK profile was left out, or which profile its colors were
+  converted into, and the document opens with unsaved changes when its image changed. When Color Settings change while
+  the desktop app reads such a file, or a document tagged with a profile, for the user, the policies are applied again
+  off the UI thread with the new settings before the document opens, and `file.cancelOpen` drops it. A document whose
+  profile question was answered stays as chosen, and an image whose inks were converted to RGB when it was read (below)
+  keeps those colors.
+  `profileChoice` is about the document's own profile, not the one its image embeds. The policies also apply
+  when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
+  `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
+  document's (the profile it is assigned, else the working space). `off` and
   `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
-  profile. An image whose profile is unusable (see `convert`) keeps that profile under both, without a warning.
+  profile. An image whose profile is unusable (see `convert`) keeps its color numbers under both, without a warning.
+  It keeps the profile too, unless reading the file left it out, as it does for an RGB TIFF, for an image that its
+  EXIF orientation turns and for a PSD or PSB file.
   `convert` converts the pixels into the document's profile with the intent and black point compensation, at the 8 or
   16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
-  profile. `convert` leaves an image whose profile is unusable (damaged, or of other colors than the image's) as it is,
-  and so does each policy an image that is too large to change; the reply's `warnings` say so. They also say when inks
-  converted without the black point compensation asked for, because a profile's black point can't be measured. RGB
-  pixels take no compensation in a document whose RGB profile converts through lookup tables. The status bar shows
-  the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the warnings of the first
-  step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
+  profile. `convert` keeps the colors of an image whose profile is unusable (damaged, or of other colors than the
+  image's), which show as those of an image without a profile. Each policy leaves an image that is too large to
+  change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a
+  PSD or PSB file is left out without a warning. `links.embed` has none for a linked image whose unusable profile was
+  left out when the document took in its pixels, as it is for an RGB TIFF and for an image that its EXIF orientation
+  turns. They also say when inks converted without the black point compensation asked for, because a profile's black
+  point can't be measured. RGB pixels take no compensation in a document whose RGB profile converts through lookup
+  tables. The status bar shows the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the
+  warnings of the first step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
   `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
-  file's profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
-  it is read, and stored without a profile. A HEIC file whose ICC profile can't be read or is not of RGB colors is read
-  as sRGB. One without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
-  with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
+  file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
+  of a shape that comes in as a path, and the images stored without the profile. A JPEG 2000 or HEIC file is converted to sRGB through its own ICC profile when
+  it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
+  colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
+  description names the Display P3 primaries with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
   can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
   numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
   is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
-  The policies leave all of these as they are. A bitmap `clipboard.importImage` loaded follows them for the document it
+  A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
+  the SDR range. The policies leave all of these as they are, and also the images inside a vector file or a Word
+  document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. A linked image
   keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
   in force, also to the colors its color mask hides. The mask's `tolerance` stays, so a pixel that is near a hidden
@@ -4082,9 +4102,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   it asks when the document has no profile of its color mode (leave it, assign the working space, or assign a
   profile). Each question starts on what the model's policy does, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
-  while it is open (another working space), OK asks the new question instead of opening. `document.open` never
-  asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`, `assignWorking`, `assign` with
-  `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
+  while it is open (another working space), OK asks the new question instead of opening. A document that had no
+  question when it was read asks too when Color Settings change before it opens so that it has one and the policies
+  would change it. `document.open` never asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`,
+  `assignWorking`, `assign` with `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
   for the document's question, not what it did: `convert` from a profile that is not available keeps the profile,
   and a warning says the colors were not converted. Copy remembers the profiles the colors showed through (a
   document's assigned profile that was removed since counts as the working space it draws through); pasting them
