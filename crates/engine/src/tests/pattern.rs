@@ -134,6 +134,32 @@ fn empty_point_type_is_not_saved_into_the_pattern() {
     }
 }
 
+/// The same for new type that Undo empties while the Eyedropper holds its edit.
+#[test]
+fn point_type_emptied_with_the_eyedropper_is_not_saved_into_the_pattern() {
+    for cmd in ["object.pattern.done", "object.exitIsolation"] {
+        let mut s = session();
+        s.prefs.placeholder_text = false;
+        let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        sel(&mut s, &[r]);
+        s.execute("object.pattern.make", &json!({"name": "P"})).unwrap();
+        let v = ViewInfo::default();
+        s.select_tool("type", v).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 200.0, 200.0), v).unwrap();
+        }
+        s.tool_text("Hi", v).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        s.select_tool("eyedropper", v).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.tool_options()["editing"].is_u64(), "{cmd}: the Eyedropper holds the edit of the empty type");
+        s.execute(cmd, &json!({})).unwrap();
+        let art = &doc(&s).pattern("P").unwrap().art;
+        assert_eq!(art.len(), 1, "{cmd}: the tile keeps only the square");
+        assert!(!matches!(art[0].kind, NodeKind::Text(_)), "{cmd}");
+    }
+}
+
 /// The same while a Cmd/Ctrl press has lent the Selection tool to the Type tool: Done or Exit
 /// Isolation Mode before the release gives the Type tool back first, so the empty point type is
 /// still discarded, and the release that follows leaves the tile as it is.

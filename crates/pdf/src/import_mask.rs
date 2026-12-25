@@ -220,9 +220,14 @@ fn changes_on(art: &[Arc<Node>], black: bool, cells: &CellBlends) -> bool {
 }
 
 /// `art`, or the members of the group that is all of it when the group does nothing but isolate them:
-/// the art of a mask with nothing drawn under it is a picture of its own already.
+/// the art of a mask with nothing drawn under it is a picture of its own already. A path that is all of
+/// it does not isolate its blending either.
 fn unisolated(mut art: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     let [only] = art.as_mut_slice() else { return art };
+    if only.isolate && matches!(only.kind, NodeKind::Path { .. }) {
+        Arc::make_mut(only).isolate = false;
+        return art;
+    }
     let plain = matches!(only.kind, NodeKind::Group { clip: false, .. })
         && only.isolate
         && only.visible

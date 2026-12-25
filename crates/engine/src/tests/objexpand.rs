@@ -369,6 +369,44 @@ fn a_groups_shadow_falls_from_its_members_shadow_when_expanded() {
     assert_eq!(diff, 0, "{diff} pixels differ");
 }
 
+/// Each copy of the solids of a 3D effect on a path or a group draws the drop shadow listed before
+/// the Transform effect under itself, and Expand Appearance keeps those shadows: the square (20..40)
+/// has its shadow 20 pt to its right, which paints over its copy moved 30 pt right (50..70), and the
+/// copy has its own (70..90). The expanded art has no effects left.
+#[test]
+fn each_copied_solids_shadow_expands_as_the_canvas_draws_it() {
+    for grouped in [false, true] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        if grouped {
+            run(&mut s, "object.group", json!({}));
+        }
+        let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        for (effect, params) in [
+            ("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+            ("stylize.dropShadow", shadow),
+            ("distort.transform", json!({"moveH": 30, "copies": 1})),
+        ] {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params}));
+        }
+        let before = render(&s);
+        assert_eq!(before.pixel(55, 30), [0, 255, 0, 255], "grouped {grouped}: the square's shadow over the copy");
+        assert_eq!(before.pixel(80, 30), [0, 255, 0, 255], "grouped {grouped}: the copy's shadow");
+        assert_eq!(before.pixel(100, 30), [255, 255, 255, 255], "grouped {grouped}: past the copy's shadow");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let after = render(&s);
+        let diff = differing(&before, &after, 64);
+        assert_eq!(diff, 0, "grouped {grouped}: {diff} pixels differ");
+        let mut effects = 0;
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| effects += n.appearance.effects.len());
+        }
+        assert_eq!(effects, 0, "grouped {grouped}: no effects are left");
+    }
+}
+
 /// Each copy of the Transform effect of a group, a symbol instance or an image draws the shadow of
 /// the object's own fill under itself, moved and scaled with it, and Expand Appearance keeps those
 /// shadows. The square (20..40) has its shadow 20 pt to its right. Its copy scaled 200 % and moved
@@ -2481,12 +2519,19 @@ fn cyan_to_rgb_red() -> Value {
     json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": "#ff0000"}])
 }
 
-/// Native stops with an off-center midpoint have an RGB midpoint color on the canvas.
+/// Native stops with an off-center midpoint expand to inks: black alone between two grays.
 #[test]
 fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
     for (a, b) in [(json!({"c": 1, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 1})), (json!({"gray": 0}), json!({"gray": 1}))] {
         for command in ["objects", "mesh", "create"] {
             let (mut s, id) = cmyk_gradient(json!([{"offset": 0, "midpoint": 0.3, "color": a}, {"offset": 1, "color": b}]));
+            let check = |c: Color| {
+                if a.get("gray").is_some() {
+                    assert!(c.black_ink().is_some(), "{command}: black ink alone between two grays, not {c:?}");
+                } else {
+                    inks(c);
+                }
+            };
             let before = render(&s);
             match command {
                 "objects" => {
@@ -2507,14 +2552,14 @@ fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
                 let (_, strips) = clip_parts(&result);
                 assert!(!strips.is_empty());
                 for strip in strips {
-                    inks(fill_color(strip));
+                    check(fill_color(strip));
                 }
             } else {
                 let mesh = if command == "create" { &result } else { clip_parts(&result).1[0] };
                 let NodeKind::Mesh(m) = &mesh.kind else { panic!("a mesh: {:?}", mesh.kind) };
                 assert!(!m.points.is_empty());
                 for p in &m.points {
-                    inks(p.color);
+                    check(p.color);
                 }
             }
         }

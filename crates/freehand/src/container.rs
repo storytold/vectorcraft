@@ -1,4 +1,4 @@
-//! AGD header, optional Macintosh chunk wrapper, zlib (or raw) record stream, name dictionary
+//! AGD header, optional MacBinary and Macintosh chunk wrappers, zlib (or raw) record stream, name dictionary
 //! and the record-type list. The drawing itself is parsed from the decompressed records.
 //!
 //! Versions 8 through 11 (MX) are read. Older FreeHand headers are recognised so they are not
@@ -12,6 +12,7 @@ use flate2::read::ZlibDecoder;
 
 use crate::Error;
 use crate::cursor::{Cur, Phase};
+use crate::macbinary;
 use crate::records::{self, RawFile};
 
 /// Caps on untrusted sizes. Past one of these the file is refused instead of allocating.
@@ -128,10 +129,11 @@ fn classify(magic: &[u8]) -> Option<Class> {
     }
 }
 
-/// `FreeHand10` or `FreeHand11` inside the first 24 bytes, when present.
+/// `FreeHand10` or `FreeHand11` inside the first 24 bytes, when present. In a MacBinary header,
+/// valid or not, those bytes hold the file's name, which says nothing about the contents.
 fn product_text(bytes: &[u8]) -> bool {
     let head = bytes.get(..24).unwrap_or(bytes);
-    head.windows(10).any(|w| w == b"FreeHand11" || w == b"FreeHand10")
+    head.windows(10).any(|w| w == b"FreeHand11" || w == b"FreeHand10") && !macbinary::has_name_field(bytes)
 }
 
 /// Header offset and declared payload length. A bounded probe can see the header
@@ -180,14 +182,22 @@ fn locate(bytes: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// A bare or chunk-wrapped file signature, independent of any product name.
+/// The drawing's own bytes: the data fork of a MacBinary file, or all of `bytes`.
+fn without_macbinary(bytes: &[u8]) -> &[u8] {
+    macbinary::data_fork(bytes).unwrap_or(bytes)
+}
+
+/// A file signature, independent of any product name: bare, chunk-wrapped, or either of those in
+/// a MacBinary file.
 pub fn has_header(bytes: &[u8]) -> bool {
+    let bytes = without_macbinary(bytes);
     bytes.starts_with(b"ALDUS LZW") || locate(bytes).is_some()
 }
 
 /// Whether `bytes` is recognisably FreeHand, including versions this reader refuses.
 pub fn is_freehand(bytes: &[u8]) -> bool {
-    product_text(bytes) || has_header(bytes)
+    // A MacBinary header holds the file's name, which is not the product text.
+    product_text(without_macbinary(bytes)) || has_header(bytes)
 }
 
 fn unsupported(n: &str) -> Error {
@@ -260,7 +270,7 @@ enum Structure {
 fn drawing_structure(bytes: &[u8]) -> Structure {
     let limits = Limits::default();
     // Hosts can also supply a whole buffer. Keep the probe's work bounded there too.
-    let bytes = bytes.get(..=limits.max_input).unwrap_or(bytes);
+    let bytes = without_macbinary(bytes.get(..=limits.max_input).unwrap_or(bytes));
     let Some((start, len)) = locate(bytes) else { return Structure::Invalid };
     let Some(file) = bytes.get(start..) else { return Structure::Invalid };
     let Some(Class::Supported(version)) = classify(file) else { return Structure::Invalid };
@@ -311,6 +321,7 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     if bytes.len() > limits.max_input {
         return Err("the FreeHand file is larger than can be read".into());
     }
+    let bytes = without_macbinary(bytes);
     if bytes.starts_with(b"ALDUS LZW") {
         return Err(unsupported("1"));
     }

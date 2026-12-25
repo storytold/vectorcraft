@@ -170,6 +170,236 @@ fn switching_documents_discards_it_in_the_document_left() {
     assert!(texts(&s).is_empty() && undo_labels(&s).is_empty());
 }
 
+/// A red rectangle, selected, for the Eyedropper to sample at (525, 325).
+fn red_rectangle(s: &mut Session) -> NodeId {
+    let id = s.execute("shape.rectangle", &json!({"x": 500, "y": 300, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": "#ff0000"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    NodeId(id)
+}
+
+/// The type being edited, all of it selected, takes the fill of [`red_rectangle`] from the Eyedropper, which stays
+/// the tool.
+fn sample_red(s: &mut Session) {
+    s.execute("select.all", &json!({})).unwrap();
+    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+    click(s, 525.0, 325.0);
+}
+
+/// `Hi` typed as new point type with `tool` and sampled into with the Eyedropper, which stays the tool.
+fn new_type_sampled(s: &mut Session, tool: &str) -> NodeId {
+    s.select_tool(tool, ViewInfo::default()).unwrap();
+    click(s, 100.0, 100.0);
+    s.tool_text("Hi", ViewInfo::default()).unwrap();
+    sample_red(s);
+    let [(id, true, text)] = &texts(s)[..] else { panic!("expected one point type object: {:?}", texts(s)) };
+    assert_eq!(text, "Hi");
+    assert_eq!(fill(s, *id), "#ff0000");
+    assert_eq!(s.tool_options()["editing"], id.0);
+    *id
+}
+
+/// The fill of the first characters of type `id`.
+fn fill(s: &Session, id: NodeId) -> String {
+    let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected text") };
+    t.runs[0].style.fill.color().unwrap().to_hex()
+}
+
+/// Clicks after the first character of type `id` with the current tool.
+fn click_in(s: &mut Session, id: NodeId) {
+    let at = {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected text") };
+        let (a, b) = vectorcraft_text::caret_position(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t), 1);
+        t.xf * a.midpoint(b)
+    };
+    click(s, at.x + 0.1, at.y);
+    assert_eq!(s.tool_options()["editing"], id.0);
+}
+
+/// New type sampled into with the Eyedropper and emptied afterwards is discarded with all its steps, the
+/// Eyedropper's included, whichever type tool made it or goes on with the edit.
+#[test]
+fn new_type_emptied_after_sampling_leaves_nothing() {
+    let v = ViewInfo::default();
+    for (made_with, back) in [("type", "type"), ("verticalType", "verticalType"), ("type", "areaType")] {
+        for twice in [false, true] {
+            let mut s = session();
+            red_rectangle(&mut s);
+            let (doc, steps) = (s.doc().unwrap().doc.clone(), undo_labels(&s));
+            new_type_sampled(&mut s, made_with);
+            s.select_tool(back, v).unwrap();
+            if twice {
+                sample_red(&mut s);
+                // As letting go of a held tool shortcut does.
+                s.switch_tool(back, v).unwrap();
+            }
+            assert!(s.tool_wants_text());
+            key(&mut s, ToolKey::Backspace);
+            assert_eq!(texts(&s).len(), 1, "the edit goes on");
+            key(&mut s, ToolKey::Escape);
+            assert!(texts(&s).is_empty(), "{made_with}, {back}, twice: {twice}");
+            assert_eq!(undo_labels(&s), steps, "{made_with}, {back}, twice: {twice}");
+            assert!(s.doc().unwrap().doc == doc, "the document is as it was before the type");
+            assert!(s.execute("edit.redo", &json!({})).is_err(), "nothing to redo");
+        }
+    }
+}
+
+#[test]
+fn new_type_that_holds_text_after_sampling_stays() {
+    let v = ViewInfo::default();
+    // Typed over after the sample.
+    let mut s = session();
+    red_rectangle(&mut s);
+    let id = new_type_sampled(&mut s, "type");
+    s.select_tool("type", v).unwrap();
+    s.tool_text("New", v).unwrap();
+    key(&mut s, ToolKey::Escape);
+    assert_eq!(texts(&s), [(id, true, "New".to_string())]);
+    // Left from the Eyedropper.
+    let mut s = session();
+    red_rectangle(&mut s);
+    let id = new_type_sampled(&mut s, "type");
+    s.select_tool("selection", v).unwrap();
+    assert_eq!(texts(&s), [(id, true, "Hi".to_string())]);
+    // Emptied, and the text put back by Undo.
+    let mut s = session();
+    red_rectangle(&mut s);
+    let id = new_type_sampled(&mut s, "type");
+    s.select_tool("type", v).unwrap();
+    key(&mut s, ToolKey::Backspace);
+    s.execute("edit.undo", &json!({})).unwrap();
+    key(&mut s, ToolKey::Escape);
+    assert_eq!(texts(&s), [(id, true, "Hi".to_string())]);
+    assert_eq!(fill(&s, id), "#ff0000");
+}
+
+/// Type that was there before the edit stays when it is emptied, with the Eyedropper in between or not.
+#[test]
+fn existing_type_emptied_after_sampling_stays() {
+    let v = ViewInfo::default();
+    for sampled in [false, true] {
+        let mut s = session();
+        red_rectangle(&mut s);
+        let id = NodeId(s.execute("text.create", &json!({"x": 100, "y": 100, "text": "Old"})).unwrap()["id"].as_u64().unwrap());
+        s.select_tool("type", v).unwrap();
+        click_in(&mut s, id);
+        if sampled {
+            sample_red(&mut s);
+            s.select_tool("type", v).unwrap();
+        } else {
+            s.execute("select.all", &json!({})).unwrap();
+        }
+        key(&mut s, ToolKey::Backspace);
+        key(&mut s, ToolKey::Escape);
+        assert_eq!(texts(&s), [(id, true, String::new())], "sampled: {sampled}");
+    }
+}
+
+/// Undo with the Eyedropper takes back the sample, then the typing, and the edit of the type goes on in the Type
+/// tool: Redo still brings the text back, and the type is discarded when it is empty at the end of the edit.
+#[test]
+fn new_type_emptied_by_undo_with_the_eyedropper_is_discarded_when_its_edit_ends() {
+    let v = ViewInfo::default();
+    for redo in [false, true] {
+        let mut s = session();
+        red_rectangle(&mut s);
+        let steps = undo_labels(&s);
+        let id = new_type_sampled(&mut s, "type");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.select_tool("type", v).unwrap();
+        assert_eq!(texts(&s), [(id, true, String::new())]);
+        assert!(s.tool_wants_text());
+        if redo {
+            s.execute("edit.redo", &json!({})).unwrap();
+        }
+        key(&mut s, ToolKey::Escape);
+        if redo {
+            assert_eq!(texts(&s), [(id, true, "Hi".to_string())]);
+        } else {
+            assert!(texts(&s).is_empty());
+            assert_eq!(undo_labels(&s), steps);
+        }
+    }
+}
+
+/// Undo past the step that made the type ends its edit: Redo brings back an empty type object that stays.
+#[test]
+fn undoing_new_type_with_the_eyedropper_ends_its_edit() {
+    let mut s = session();
+    red_rectangle(&mut s);
+    let id = new_type_sampled(&mut s, "type");
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert!(texts(&s).is_empty());
+    assert!(s.tool_options()["editing"].is_null());
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    assert!(!s.tool_wants_text());
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    assert_eq!(texts(&s), [(id, true, String::new())]);
+}
+
+#[test]
+fn switching_documents_ends_the_edit_of_sampled_new_type() {
+    let v = ViewInfo::default();
+    // Emptied before the switch: discarded in the document left.
+    let mut s = session();
+    red_rectangle(&mut s);
+    let steps = undo_labels(&s);
+    new_type_sampled(&mut s, "type");
+    s.select_tool("type", v).unwrap();
+    key(&mut s, ToolKey::Backspace);
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.set_active(0);
+    assert!(texts(&s).is_empty());
+    assert_eq!(undo_labels(&s), steps);
+    // Emptied in a later edit: it stays, as type that was there before that edit.
+    let mut s = session();
+    red_rectangle(&mut s);
+    let id = new_type_sampled(&mut s, "type");
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.set_active(0);
+    assert!(s.tool_options()["editing"].is_null());
+    s.select_tool("type", v).unwrap();
+    assert!(!s.tool_wants_text());
+    click_in(&mut s, id);
+    s.execute("select.all", &json!({})).unwrap();
+    key(&mut s, ToolKey::Backspace);
+    key(&mut s, ToolKey::Escape);
+    assert_eq!(texts(&s), [(id, true, String::new())]);
+}
+
+/// Select All in new type that holds no text gives the Eyedropper nothing to sample into: the type is discarded,
+/// and with Select Newly Drawn Objects off the objects from before it are selected. So is type whose characters
+/// were typed and deleted, with the typing still in progress.
+#[test]
+fn choosing_the_eyedropper_with_empty_new_type_selected_discards_it() {
+    for typed in [false, true] {
+        let mut s = session();
+        s.prefs.select_newly_drawn_objects = false;
+        let rect = red_rectangle(&mut s);
+        let (doc, steps) = (s.doc().unwrap().doc.clone(), undo_labels(&s));
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        click(&mut s, 100.0, 100.0);
+        if typed {
+            s.tool_text("Hi", ViewInfo::default()).unwrap();
+            key(&mut s, ToolKey::Backspace);
+            key(&mut s, ToolKey::Backspace);
+        }
+        s.execute("select.all", &json!({})).unwrap();
+        assert_eq!(s.tool_options()["typing"], typed);
+        s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+        assert!(texts(&s).is_empty(), "typed: {typed}");
+        assert!(s.tool_options()["editing"].is_null(), "typed: {typed}");
+        assert_eq!(s.doc().unwrap().selection.objects, [rect], "typed: {typed}");
+        assert_eq!(undo_labels(&s), steps, "typed: {typed}");
+        assert!(s.doc().unwrap().doc == doc, "the document is as it was before the type, typed: {typed}");
+    }
+}
+
 #[test]
 fn discard_empty_command() {
     let mut s = session();

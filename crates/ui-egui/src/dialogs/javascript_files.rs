@@ -128,6 +128,8 @@ impl StackDialog for JavaScriptFiles {
         Some(json!({ "file": self.form.file, "selected": self.shown_selected() }))
     }
 
+    super::batch::sets_all_or_none!(form.file, form.selected);
+
     fn set_json_field(&mut self, _ctx: &Context, field: &str, value: Value) -> Result<(), String> {
         let target = match field {
             "file" => &mut self.form.file,
@@ -289,6 +291,16 @@ mod tests {
     fn json_selected(panel: &Panel) -> Value {
         let dialogs = panel.app().dialogs().unwrap();
         dialogs.with(|host| host.get::<JavaScriptFiles>().and_then(StackDialog::json_fields)).unwrap()["selected"].clone()
+    }
+
+    /// A refused batch keeps the selected file as the document links it, not as the list shows it.
+    #[test]
+    fn a_refused_batch_keeps_the_selected_file_as_linked() {
+        let linked = "file:///files/menu.js";
+        let mut dialog = JavaScriptFiles::new(vec![(linked.into(), "menu.js".into())]);
+        dialog.form.selected = linked.into();
+        crate::dialogs::batch::refused(&mut dialog, &[("file", json!("b.js")), ("selected", json!(5))]);
+        assert_eq!((dialog.form.file.as_str(), dialog.form.selected.as_str()), ("", linked));
     }
 
     #[test]
