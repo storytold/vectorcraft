@@ -556,8 +556,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 cx.inlines += u32::from(n.extras().inline_art);
                 for (i, c) in n.editing_children().iter().enumerate() {
                     if i == 0 && n.clips() && !only_clips {
-                        let paint = c.clip_paint();
-                        cx.only_clips = paint.fill.is_none() && paint.stroke.is_none();
+                        cx.only_clips = !c.paints_as_clip();
                     }
                     walk(doc, c, opacity, xf, (depth, level + 1), out, cx)?;
                     cx.only_clips = only_clips;

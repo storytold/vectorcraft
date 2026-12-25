@@ -334,33 +334,22 @@ impl Node {
     /// keeping only the pieces of those fills or strokes.
     pub fn clip_paint(&self) -> ClipPaint {
         use crate::appearance::AppearanceItem;
-        let item = |fill: bool, i: &AppearanceItem| match i {
-            AppearanceItem::Fill(f) => fill && f.visible && !f.paint.is_none(),
-            AppearanceItem::Stroke(s) => !fill && s.visible && !s.paint.is_none() && s.width > 0.0,
-        };
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
             let part = |fill: bool| {
-                let mut paints = false;
-                let mut n = pieces_of(self, fill, &|i| item(fill, i), &mut paints)?;
+                let mut n = self.clip_part_paints(fill).then(|| pieces_of(self, fill))??;
                 n.extras_mut().clip_pieces = false;
-                paints.then_some(n)
+                Some(n)
             };
             return ClipPaint { background: None, fill: part(true), stroke: part(false) };
         }
-        let runs = match &self.kind {
-            NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => None,
-            NodeKind::Text(t) => Some(&t.runs),
-            _ => return ClipPaint::default(),
-        };
-        let paints = |fill: bool| {
-            let item = |i: &AppearanceItem| item(fill, i);
-            let run = |r: &crate::text::TextRun| if fill { !r.style.fill.is_none() } else { !r.style.stroke.is_none() && r.style.stroke_width > 0.0 };
-            self.appearance.items.iter().any(item) || runs.is_some_and(|rs| rs.iter().any(run))
-        };
+        if !matches!(self.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
+            return ClipPaint::default();
+        }
+        let item = item_paints;
         let as_art =
             transforms_paint(&self.appearance.effects) || self.appearance.items.iter().any(|i| item(i.is_fill(), i) && transforms_paint(i.effects()));
         let part = |fill: bool| {
-            paints(fill).then(|| {
+            self.clip_part_paints(fill).then(|| {
                 let mut n = self.clone();
                 for i in (0..n.appearance.items.len()).rev() {
                     if matches!(n.appearance.items[i], AppearanceItem::Fill(_)) != fill {
@@ -404,6 +393,44 @@ impl Node {
             });
         ClipPaint { background, fill, stroke }
     }
+
+    /// Whether this object paints a fill or a stroke as the clipping path of a clip group: whether
+    /// [`Self::clip_paint`] gives a `fill` or a `stroke`, without copying the object.
+    pub fn paints_as_clip(&self) -> bool {
+        self.clip_part_paints(true) || self.clip_part_paints(false)
+    }
+
+    /// Whether [`Self::clip_paint`] gives the part of this object's fills (`fill`) or of its strokes.
+    fn clip_part_paints(&self, fill: bool) -> bool {
+        let items = || self.appearance.items.iter().any(|i| item_paints(fill, i));
+        match &self.kind {
+            NodeKind::Group { clip: false, .. } => self.extras().clip_pieces && pieces_paint(self, fill),
+            NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => items(),
+            NodeKind::Text(t) => {
+                let run =
+                    |r: &crate::text::TextRun| if fill { !r.style.fill.is_none() } else { !r.style.stroke.is_none() && r.style.stroke_width > 0.0 };
+                items() || t.runs.iter().any(run)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether `item` is a fill (`fill`) or a stroke (not `fill`) that paints.
+fn item_paints(fill: bool, item: &crate::appearance::AppearanceItem) -> bool {
+    use crate::appearance::AppearanceItem;
+    match item {
+        AppearanceItem::Fill(f) => fill && f.visible && !f.paint.is_none(),
+        AppearanceItem::Stroke(s) => !fill && s.visible && !s.paint.is_none() && s.width > 0.0,
+    }
+}
+
+/// Whether one of the pieces that [`pieces_of`] keeps of `n` paints.
+fn pieces_paint(n: &Node, fill: bool) -> bool {
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => children.iter().any(|c| pieces_paint(c, fill)),
+        _ => n.appearance.items.iter().any(|i| item_paints(fill, i)),
+    }
 }
 
 /// Do `effects` hold a visible Transform effect with Transform Patterns or Scale Strokes & Effects on?
@@ -414,11 +441,10 @@ fn transforms_paint(effects: &[crate::Effect]) -> bool {
 
 /// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills
 /// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
-/// holds none. `paints` is set when one of the kept fills or strokes paints.
-fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::AppearanceItem) -> bool, paints: &mut bool) -> Option<Node> {
-    use crate::appearance::AppearanceItem;
+/// holds none.
+fn pieces_of(n: &Node, fill: bool) -> Option<Node> {
     if let NodeKind::Group { children, clip: false } = &n.kind {
-        let kept: Vec<_> = children.iter().filter_map(|c| pieces_of(c, fill, paints_item, paints).map(std::sync::Arc::new)).collect();
+        let kept: Vec<_> = children.iter().filter_map(|c| pieces_of(c, fill).map(std::sync::Arc::new)).collect();
         if kept.is_empty() {
             return None;
         }
@@ -428,12 +454,7 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
         }
         return Some(m);
     }
-    let items = &n.appearance.items;
-    if !items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill) {
-        return None;
-    }
-    *paints |= items.iter().any(paints_item);
-    Some(n.clone())
+    n.appearance.items.iter().any(|i| i.is_fill() == fill).then(|| n.clone())
 }
 
 /// What a clipping path paints ([`Node::clip_paint`]).

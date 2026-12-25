@@ -1019,6 +1019,10 @@ impl<'a> SymbolBoxes<'a> {
             return None;
         }
         self.depth(name)?;
+        // Finding the depth reads symbol art, which can pass the room for copies.
+        if self.copy_limited.get() {
+            return None;
+        }
         let art = self.symbol_art(name)?;
         self.runs.set(self.runs.get() + 1);
         Some(measure(art))
@@ -5450,6 +5454,22 @@ mod tests {
         assert_eq!(boxes.spent_of(read + 1), None);
         let art = boxes.symbol_art("Hiding").unwrap();
         assert!(Arc::ptr_eq(&boxes.drawn_art("Hiding", art), art));
+    }
+
+    /// Finding how deep symbols nest in art reads it. When that takes more than the room for copies,
+    /// the art is not measured.
+    #[test]
+    fn art_that_takes_more_than_the_room_to_read_is_not_measured() {
+        let mut d = Document::new(200.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Mark", vec![shown]);
+        let read = copied_objects(&d.symbols[0].art);
+        for (room, measured) in [(0, None), (read - 1, None), (read, Some(()))] {
+            let boxes = d.symbol_boxes().copying_at_most(room);
+            assert_eq!(boxes.measure_art("Mark", |_| ()), measured, "room for {room} of {read}");
+            assert_eq!(boxes.art_measured(), usize::from(measured.is_some()), "room for {room} of {read}");
+            assert_eq!(boxes.spent_of(room), measured.map(|()| read), "room for {room} of {read}");
+        }
     }
 
     /// The boxes that measure the art for its 9-slice guides copy and read symbol art in the room

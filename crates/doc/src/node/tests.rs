@@ -1750,6 +1750,45 @@ fn review6_clip_frame_paint_splits_once() {
     assert!(n.clip_paint().stroke.is_none());
 }
 
+/// An object paints as a clipping path when it gives a fill or a stroke that paints: a path or type
+/// by its own, and a group of a clipping path's pieces by those at any depth in it.
+#[test]
+fn an_object_paints_as_a_clipping_path_when_it_gives_a_fill_or_a_stroke() {
+    let black = || Paint::solid(Color::BLACK);
+    let square =
+        |fill, stroke, width| Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::basic(fill, stroke, width));
+    let grouped = |n: Node, clip_pieces| {
+        let mut group = Node::group(NodeId(2), vec![Arc::new(Node::group(NodeId(3), vec![Arc::new(n)]))]);
+        group.extras_mut().clip_pieces = clip_pieces;
+        group
+    };
+    let mut hidden = square(black(), Paint::None, 0.0);
+    hidden.appearance.fill_mut().unwrap().visible = false;
+    let letters = |fill, stroke| {
+        let style = crate::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+        let t = crate::TextObject::point(Point::ZERO, "H", style);
+        Node::new(NodeId(4), NodeKind::Text(Box::new(t)))
+    };
+    let cases = [
+        ("filled", square(black(), Paint::None, 0.0), (true, false)),
+        ("stroked", square(Paint::None, black(), 1.0), (false, true)),
+        ("a stroke without a width", square(Paint::None, black(), 0.0), (false, false)),
+        ("a hidden fill", hidden, (false, false)),
+        ("filled letters", letters(black(), Paint::None), (true, false)),
+        ("stroked letters", letters(Paint::None, black()), (false, true)),
+        ("bare letters", letters(Paint::None, Paint::None), (false, false)),
+        ("filled pieces", grouped(square(black(), Paint::None, 0.0), true), (true, false)),
+        ("stroked pieces", grouped(square(Paint::None, black(), 1.0), true), (false, true)),
+        ("bare pieces", grouped(square(Paint::None, Paint::None, 0.0), true), (false, false)),
+        ("another group", grouped(square(black(), black(), 1.0), false), (false, false)),
+    ];
+    for (name, n, gives) in cases {
+        let paint = n.clip_paint();
+        assert_eq!((paint.fill.is_some(), paint.stroke.is_some()), gives, "{name}");
+        assert_eq!(n.paints_as_clip(), gives.0 || gives.1, "{name}");
+    }
+}
+
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
 /// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
 /// 3D faces.
