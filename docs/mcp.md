@@ -11146,8 +11146,8 @@ clip cuts its outline. Revolve sweeps the path
 itself, so its edges are the same either way. The object keeps the center it turns about on the canvas, and geometry
 effects after the 3D effect measure the art with its outlined strokes. With Perspective, Inflate moves the viewpoint
 back for a high puff, and the area inside a path puffs higher than its stroke, so all the object's edges can then lie
-a little off the drawn ones. The default is General › Expand as Wireframes Traces Strokes
-as Single Lines (`wireframesTraceStrokesAsLines`, off by default). The value used is recorded in the journal, and a
+a little off the drawn ones. The default is Trace Strokes as Single Lines beside the
+panel's button (the preference `wireframesTraceStrokesAsLines`, off by default). The value used is recorded in the journal, and a
 played-back entry without it acts as `false`. Any value but true or false is an error, and nothing changes.
 
 ```json
@@ -17017,7 +17017,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   an earlier Undo or Redo with it on put back. `edit.undo` and `edit.redo` take `transformAgainFollowsHistory` (true or false, default:
   the preference) for one call; the journal records it when it is on, and a played-back entry without it acts as off.
   Params must be an object or null, and a supplied flag must be true or false. Invalid params leave history unchanged.
-- `wireframesTraceStrokesAsLines` (General › Expand as Wireframes Traces Strokes as Single Lines, off by default): the
+- `wireframesTraceStrokesAsLines` (3D and Materials panel › Trace Strokes as Single Lines, off by default): the
   default of the `singleLineStrokes` param of `effect.expandAsWireframes` (see
   [Expand as Wireframes](#expand-as-wireframes)). On, a stroked shape gives its own path with Rotate and the solid
   inside its path with Extrude & Bevel and Inflate, with the exceptions listed there; off, it gives both sides of the
@@ -17056,8 +17056,8 @@ off, an empty window, and the Home button or `app.home` still shows the screen),
 default: on, a click away from a panel popped out of the icon column puts it away), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu),
 `hidePropertiesSnapOptions` (off by default: on, the Properties panel leaves out the Snap Options section it shows with
-nothing selected; neither setting changes snapping, the View menu, the shortcuts or the Control bar's Snapping menu), `swatchGroupFolders` (off by
-default: the Swatches panel and the Fill and Stroke Swatches popovers list every color group's swatches under its
+nothing selected; neither setting changes snapping, the View menu, the shortcuts or the Control bar's Snapping menu), `swatchGroupFolders` (Swatches panel menu ›
+Open Swatch Color Groups as Folders, off by default: the Swatches panel and the Fill and Stroke Swatches popovers list every color group's swatches under its
 folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
 selects the group; on, each color group is a folder that a
 click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
@@ -17941,7 +17941,9 @@ Display › Selection, Force Snap to Grid (`forceSnapToGrid`) on Guides & Grid �
 (`monitorProfileDisplay`) and both Display Bitmaps settings (`smoothBitmaps`, `antiAliasedBitmaps`) on User Interface ›
 Canvas, Linux Display Server (`linuxDisplayServer`) on User Interface › Window, and Enable Contextual Task Bar
 (`__taskBar`) on User Interface › Panels and Tools. `prefs.list` still reports each preference's own `category`, and
-`prefs.reset {category}` still resets it. The search also finds a setting by its section's title. The Reset All
+`prefs.reset {category}` still resets it. The search also finds a setting by its section's title. It lists
+`wireframesTraceStrokesAsLines`, `swatchGroupFolders` and `exportForScreensExtended` as well, each with a button that
+applies the changes made in the window, closes it and opens the panel or dialog that has the control. The Reset All
 Preferences… button, at the top of General under Preferences File, opens a
 question over Preferences, which `ui.inspect` does not list in `dialogs`. While it shows, `ui.dialog.cancel` on
 Preferences answers it and shows Preferences again as it was, and `ui.dialog.confirm` shows it again with every preference at its default value, applied by OK in
@@ -20273,12 +20275,13 @@ Batch exports (#1935):
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
   only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
   mobile and density rows included.
-- **Extended dialog options:** with the File Handling preference `exportForScreensExtended` on (`prefs.set`; off by
+- **Extended dialog options:** with the dialog's More Options on (the preference `exportForScreensExtended`; off by
   default), the Export for Screens dialog also shows Export Preset (Custom and every preset, with Save Preset… and
   Delete Preset buttons; Delete applies to a saved preset only), Folders (the five `folders` modes, in place of
   Create Sub-folders), Insert (adds a token to the end of the filename pattern), Start at (`counterStart`, a whole
   number from 0 to 999999), an example of the first file's name, and a Preset list for the format rows (Custom, or the
-  mobile or density rows). With it off, the dialog shows its standard controls only. Whatever the preference, `ui.dialog.set` on the dialog takes `folders`
+  mobile or density rows). With it off, the dialog shows its standard controls only, and a line names
+  item folders and a counter start other than 1 that the export still uses. Whatever the preference, `ui.dialog.set` on the dialog takes `folders`
   (one of the five modes) and `counterStart` (a whole number from 0 to 999999) and refuses other values, and
   `ui.inspect` reports the folder mode in effect as `folders`.
 

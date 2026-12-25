@@ -1,5 +1,5 @@
-//! The extended options of Export for Screens, shown while the File Handling preference
-//! `exportForScreensExtended` is on: Export Preset (a list of the format presets with Save and Delete
+//! The extended options of Export for Screens, shown while the dialog's More Options (the preference
+//! `exportForScreensExtended`) is on: Export Preset (a list of the format presets with Save and Delete
 //! buttons), Folders (all five folder modes of `document.exportForScreens`), Insert (the filename
 //! pattern's tokens), Start at (the counter's first value), an example of the first file's name, and
 //! the Preset list of the format rows (Custom, or the mobile or density rows). They read and write the
@@ -134,6 +134,18 @@ pub(crate) fn with_token(pattern: &str, token: &str) -> String {
 /// The counter's first value in `fields`: `counterStart`, 1 when it has none.
 pub(crate) fn counter_start(fields: &Map<String, Value>) -> u64 {
     fields.get("counterStart").and_then(Value::as_u64).unwrap_or(1)
+}
+
+/// The choices of `fields` that the export uses and that only the extended options show, as a line for the dialog
+/// without them: item folders, and a counter in the filename pattern that does not start at 1. `None` when there are
+/// none.
+pub(crate) fn choices_in_use(fields: &Map<String, Value>) -> Option<String> {
+    let mode = folders(fields);
+    let folder = FOLDERS.iter().find(|(id, _)| *id == mode && matches!(mode, "item" | "itemFormat"));
+    let start = Some(counter_start(fields)).filter(|start| *start != 1 && text(fields, "name").contains('#'));
+    let folder = folder.map(|(_, label)| format!("{} {}", tl!("Folders:"), tl!(label)));
+    let choices: Vec<String> = folder.into_iter().chain(start.map(|start| format!("{} {start}", tl!("Start at:")))).collect();
+    (!choices.is_empty()).then(|| crate::i18n::fmt(tl!("In use from More Options: {choices}"), &[("choices", &choices.join("; "))]))
 }
 
 /// Insert (a menu of [`TOKENS`] that adds the token picked to the end of the filename pattern), Start

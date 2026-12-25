@@ -203,6 +203,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         cmd("showFind"),
         cmd("showRecent"),
+        cmd("groupFolders"),
         PanelRow::Separator,
         cmd("options"),
         cmd("spotColors"),
@@ -246,6 +247,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     }
     states.set(CommandRef::new(id("showFind")), CommandState::new().checked(app.ui.swatches_panel.show_find));
     states.set(CommandRef::new(id("showRecent")), CommandState::new().checked(app.ui.swatches_show_recent_colors));
+    let folders = CommandState::new().checked(app.session.prefs.swatch_group_folders).icon("dc-folder");
+    states.set(CommandRef::new(id("groupFolders")), folders);
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(v == app.ui.swatches_view));
     }
@@ -275,6 +278,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("sortByKind", "Sort by Kind"),
         ("showFind", "Show Find Field"),
         ("showRecent", "Show Recent Colors"),
+        ("groupFolders", "Open Swatch Color Groups as Folders"),
         ("options", "Swatch Options…"),
         ("spotColors", "Spot Colors…"),
     ];
@@ -350,6 +354,10 @@ fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result
         "showRecent" => {
             app.ui.swatches_show_recent_colors = !app.ui.swatches_show_recent_colors;
             done
+        }
+        "groupFolders" => {
+            let on = !app.session.prefs.swatch_group_folders;
+            app.run("prefs.set", json!({ "key": "swatchGroupFolders", "value": on }))
         }
         "options" => match opts {
             Some(n) => app.run("ui.swatchOptions", json!({ "name": n })),

@@ -165,8 +165,8 @@ pages describe it.
   effect, on the object or on a fill or stroke, reshape the edges as they reshape the drawn art. Shadows are not
   part of the wireframe. The paths have a 0.5 pt black stroke with round joins and no fill, which is VectorCraft's
   own choice. Rotate, Extrude & Bevel, their 3D (Classic) forms and Inflate outline a stroke before they turn or
-  extrude it, so a stroked shape gives the edges of both sides of its stroke. With VectorCraft's own preference
-  General › Expand as Wireframes Traces Strokes as Single Lines (`wireframesTraceStrokesAsLines`, off by default),
+  extrude it, so a stroked shape gives the edges of both sides of its stroke. With VectorCraft's own option Trace
+  Strokes as Single Lines beside the button (`wireframesTraceStrokesAsLines`, off by default),
   Rotate gives a stroked shape's own path, once and without arrowheads, and Extrude & Bevel and Inflate give the edges
   of the solid inside the path, so a stroked box gives the same nine edges as a filled one. An Extrude & Bevel or
   Inflate shape keeps both sides of its stroke when it has an open or a straight subpath, which encloses no area, or

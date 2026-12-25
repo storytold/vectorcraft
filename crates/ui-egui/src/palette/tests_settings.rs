@@ -109,6 +109,30 @@ fn a_dialog_setting_opens_its_dialog() {
     assert!(open.iter().any(|dialog| dialog.key.as_deref() == Some("object.move")), "{}", app.ui.status);
 }
 
+/// A preference whose control is on a panel or in a dialog is found by its own name, which opens that panel or dialog
+/// and not Preferences.
+#[test]
+fn a_preference_with_its_control_elsewhere_opens_that_panel_or_dialog() {
+    let mut app = listing();
+    let built = built_for(&app);
+    for (name, target) in [
+        ("Expand as Wireframes Traces Strokes as Single Lines", "panel:threeD"),
+        ("Open Swatch Color Groups as Folders", "panel:swatches"),
+        ("Export for Screens: Show Extended Options", "file.exportForScreens"),
+    ] {
+        let id = format!("{target}#{name}");
+        assert!(ranked(&built, name).contains(&id), "{name}");
+        let in_preferences = built.entries.iter().map(id_of).find(|id| id.starts_with("preferences:") && id.ends_with(name));
+        assert_eq!(in_preferences, None);
+        pick(&mut app, &built, &id);
+        match target.strip_prefix("panel:") {
+            Some(panel) => assert!(crate::panel_docking::showing(&app.ui, panel), "{name}: {}", app.ui.status),
+            None => assert!(app.any_dialog_open(), "{name}: {}", app.ui.status),
+        }
+    }
+    assert!(!crate::prefs_dialog::is_open(&app));
+}
+
 /// The name of a setting in a tool's options finds the tool while settings have no results of their own.
 #[test]
 fn a_tools_option_finds_the_tool_with_settings_unlisted() {

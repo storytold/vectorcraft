@@ -1671,6 +1671,104 @@ fn another_page_opens_scrolled_to_the_top() {
     assert!(at_top(&panel, "Keyboard Increment", increment_top), "General shown after the search opens with no scroll");
 }
 
+/// Preferences open with a changed Keyboard Increment, searching for the name of preference `key`.
+fn searching_for(key: &str, increment: Value) -> crate::tests::panel_harness::Panel {
+    let sp = spec(key).expect("a preference");
+    let mut a = app();
+    a.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    open(&mut a, Some(sp.category));
+    set_field(&mut a, "keyboardIncrement", increment).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    set_field(&mut panel.app(), "__search", json!(sp.label)).unwrap();
+    panel.frame();
+    panel
+}
+
+/// A search lists a preference whose control is on a panel or in a dialog. Its button applies the changes made in the
+/// window, closes it and opens the panel or dialog. Without a search the window has no such row.
+#[test]
+fn a_search_leads_to_a_control_outside_the_window() {
+    for (key, button) in [
+        ("wireframesTraceStrokesAsLines", "Open 3D and Materials"),
+        ("swatchGroupFolders", "Open Swatches"),
+        ("exportForScreensExtended", "Open Export for Screens"),
+    ] {
+        let mut panel = searching_for(key, json!(7.0));
+        assert!(panel.shows(button), "{key}");
+        set_field(&mut panel.app(), "__search", json!("")).unwrap();
+        panel.frame();
+        assert!(!panel.shows(button), "{key}: no row without a search");
+
+        let mut panel = searching_for(key, json!(7.0));
+        panel.click(button);
+        let a = panel.app();
+        assert!(!is_open(&a), "{key}: Preferences closes");
+        assert_eq!(a.session.prefs.to_json()["keyboardIncrement"], json!(7.0), "{key}: the change is applied");
+        match moved::of(key).expect("a moved preference").target.strip_prefix("panel:") {
+            Some(id) => assert!(crate::panel_docking::showing(&a.ui, id), "{key}: {}", a.ui.status),
+            None => assert!(a.any_dialog_open(), "{key}: {}", a.ui.status),
+        }
+    }
+}
+
+/// The 3D and Materials panel left on Lighting, which has no Expand as Wireframes, opens on the page that shows the box
+/// the search result names.
+#[test]
+fn a_search_result_opens_the_3d_panel_where_its_box_shows() {
+    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(7.0));
+    panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    panel.app().run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    panel.app().three_d.page = "lighting".into();
+    panel.click("Open 3D and Materials");
+    let app = std::mem::replace(&mut *panel.app(), app());
+    let shown = crate::tests::panel_harness::Panel::new(app, crate::panels::three_d::show);
+    assert!(shown.shows("Trace Strokes as Single Lines"));
+}
+
+/// A change that Preferences cannot apply keeps the window open, and the panel does not open.
+#[test]
+fn a_refused_change_keeps_the_window_open_when_a_result_leads_elsewhere() {
+    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(-5.0));
+    let before = crate::panel_docking::showing(&panel.app().ui, "threeD");
+    panel.click("Open 3D and Materials");
+    let a = panel.app();
+    assert!(is_open(&a));
+    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
+    assert_eq!(crate::panel_docking::showing(&a.ui, "threeD"), before);
+}
+
+/// Presentation Mode hides every panel, so the button that opens one is dimmed there.
+#[test]
+fn a_result_that_opens_a_panel_is_dimmed_in_presentation_mode() {
+    let row = |screen_mode| {
+        let mut a = app();
+        a.ui.screen_mode = screen_mode;
+        open(&mut a, Some("User Interface"));
+        a.prefs.as_mut().expect("open").searching = true;
+        row_state(&mut a, "swatchGroupFolders").expect("a row during a search").0
+    };
+    assert!(row(0));
+    assert!(!row(3));
+}
+
+/// Export for Screens needs a document, so its button is dimmed without one.
+#[test]
+fn a_result_whose_dialog_needs_a_document_is_dimmed_without_one() {
+    let row = |with_document: bool| {
+        let mut a = app();
+        if with_document {
+            a.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        }
+        open(&mut a, Some("File Handling"));
+        a.prefs.as_mut().expect("open").searching = true;
+        row_state(&mut a, "exportForScreensExtended").expect("a row during a search").0
+    };
+    assert!(row(true));
+    assert!(!row(false));
+}
+
 /// A new, empty folder of its own for test `name`.
 fn temp_folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vc-ui-prefs-{name}-{}", std::process::id()));

@@ -1427,8 +1427,7 @@ fn expand_as_wireframes_replaces_the_object_with_its_edges() {
     assert_eq!(undo_len(&app), history);
 }
 
-/// With General › Expand as Wireframes Traces Strokes as Single Lines on, the panel's button gives a
-/// stroked plane as one path.
+/// With Trace Strokes as Single Lines on, the panel's button gives a stroked plane as one path.
 #[test]
 fn expand_as_wireframes_follows_the_single_lines_preference() {
     for on in [false, true] {
@@ -1441,6 +1440,29 @@ fn expand_as_wireframes_follows_the_single_lines_preference() {
         let paths = app.session.active().unwrap().doc.node(id).unwrap().children().unwrap().len();
         assert_eq!(paths == 1, on, "{on}: {paths} paths");
     }
+}
+
+/// Trace Strokes as Single Lines beside Expand as Wireframes shows and sets the preference, with a click and with
+/// Space, and leaves the document alone.
+#[test]
+fn the_single_lines_box_sets_the_preference() {
+    use crate::tests::panel_harness::Panel;
+
+    const BOX: &str = "Trace Strokes as Single Lines";
+    let mut app = app();
+    set_type(&mut app, "plane").unwrap();
+    let history = undo_len(&app);
+    let mut panel = Panel::new(app, show);
+    let shown = |panel: &Panel| (panel.toggled(BOX), panel.app().session.prefs.wireframes_trace_strokes_as_lines);
+    assert_eq!(shown(&panel), (Some(Mixed::Same(false)), false));
+    panel.click(BOX);
+    panel.frame();
+    assert_eq!(shown(&panel), (Some(Mixed::Same(true)), true));
+    panel.focus(BOX);
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    assert_eq!(shown(&panel), (Some(Mixed::Same(false)), false));
+    assert_eq!(undo_len(&panel.app()), history);
 }
 
 /// An app with a square given Extrude & Bevel with `params`, and the panel on its Lighting page.

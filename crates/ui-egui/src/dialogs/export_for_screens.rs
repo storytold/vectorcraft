@@ -4,16 +4,16 @@
 //! picker, Open Location after Export, Create Sub-folders by scale or by format; the web downloads
 //! instead), Export PDFs As (one file of every artboard or a file each), and the format rows
 //! ([`screen_formats::rows`]: scale, suffix, format, the iOS and Android rows, the format presets
-//! and Format Settings); below, how many items are selected and how many files the export writes.
+//! and Format Settings); below, More Options, how many items are selected and how many files the export writes.
 //! It opens on the settings the document last exported with, except that while the Artboard tool
 //! is in use the artboards it has selected are the ones chosen. On the desktop with Background
 //! Export on, the files are encoded and written on the background thread ([`crate::background`])
-//! after the dialog closes. With the File Handling preference `exportForScreensExtended` on, the
-//! dialog also shows the extended options of [`screen_extended`].
+//! after the dialog closes. More Options opens and closes the extended options of [`screen_extended`]; the preference
+//! `exportForScreensExtended` keeps whether they are open.
 //!
 //! The dialog lives on the window's dialog host. Its `show` gets no app, so [`pump`] gives it what
 //! it shows from the app (the document, the artboard thumbnails, the presets) and runs what it asks
-//! for (a preset pick, an artboard or asset rename, the export on OK).
+//! for (a preset pick, an artboard or asset rename, opening or closing the extended options, the export on OK).
 //!
 //! `document.exportForScreens` also supports layers, the selection and custom counter settings in scripts.
 //!
@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock};
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection, SelectionChange};
 use craft::host::PickRequest;
 use craft::theme::Srgba;
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction,
@@ -272,6 +272,7 @@ pub fn open(app: &mut VectorcraftApp) {
         coloring: None,
         drawn_colors: None,
         extended: app.session.prefs.export_for_screens_extended,
+        extended_picked: None,
         example: None,
         example_fields: None,
         example_settings: None,
@@ -735,8 +736,10 @@ pub(crate) struct ExportForScreensDialog {
     coloring: Option<&'static str>,
     /// The color each Format Settings swatch draws in place of its own, for a format that writes CMYK.
     drawn_colors: Option<DrawnColors>,
-    /// The File Handling preference `exportForScreensExtended`, from the pump: the extended options show.
+    /// The preference `exportForScreensExtended`, from the pump: the extended options show.
     extended: bool,
+    /// Whether More Options was turned on or off, for the pump to set the preference.
+    extended_picked: Option<bool>,
     /// The first file the export writes, for the extended options' example ("" while the settings
     /// choose nothing to export), from the pump; `None` before the pump first made it.
     example: Option<String>,
@@ -1463,7 +1466,23 @@ impl StackDialog for ExportForScreensDialog {
                 tl!("Selected: {n}, Total number of files to export: {m}"),
                 &[("n", &picked.to_string()), ("m", &files.to_string())],
             );
-            Text::new(status).shade(Shade::Muted).show(ui);
+            Row::new().wrap(true).show(ui, |ui, _| {
+                let more = ToggleButton::new(tl!("More Options"), Bind::given(self.extended))
+                    .icon(IconId::new("chevron_down"))
+                    .on_icon(IconId::new("chevron_up"))
+                    .tooltip(crate::prefs_dialog::moved::description("exportForScreensExtended"))
+                    .show(ui);
+                // A second pass of the frame has no press: only a press replaces what the first pass asked for.
+                if let Some(&on) = more.value() {
+                    self.extended_picked = Some(on);
+                }
+                Text::new(status.clone()).shade(Shade::Muted).show(ui);
+            });
+            if !self.extended
+                && let Some(line) = screen_extended::choices_in_use(fields)
+            {
+                Text::new(line).shade(Shade::Muted).show(ui);
+            }
             selection_params(doc.as_deref(), fields).is_ok()
         });
         self.fields = fields;
@@ -1488,6 +1507,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let key = app.session.active().map(|st| (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()));
     let contents = app.session.active().map(|st| (st.uid, st.reverts));
     let pdf_presets = pdf::presets(&app.session);
+    // Set before the dialog reads the preference below, so the options show in the next pass.
+    let picked = dialogs.with(|host| host.get_mut_by_id::<ExportForScreensDialog>(id).and_then(|d| d.extended_picked.take()));
+    if let Some(on) = picked {
+        if let Err(e) = app.run("prefs.set", json!({ "key": "exportForScreensExtended", "value": on })) {
+            app.status(e);
+        }
+        ctx.request_repaint();
+    }
     let saved = &app.session.prefs.screen_export_presets;
     let extended = app.session.prefs.export_for_screens_extended;
     let Some((shown, shown_contents, pending, rename, filed)) = dialogs.with(|host| {

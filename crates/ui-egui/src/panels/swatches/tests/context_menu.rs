@@ -104,6 +104,29 @@ fn add_to_library_keeps_a_color_group_as_a_color_theme() {
     assert_eq!((doc(&app), undo_steps(&app)), (before, undo));
 }
 
+/// Open Swatch Color Groups as Folders in the panel menu turns the preference on and off, and its check mark follows
+/// the preference. The document is not edited.
+#[test]
+fn the_panel_menu_turns_color_group_folders_on_and_off() {
+    const ROW: &str = "ui.swatches.groupFolders";
+    let checked = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        actions::menu_states(app, &mut states);
+        states.get(&CommandRef::new(ROW)).and_then(CommandState::is_checked)
+    };
+    let mut app = app();
+    let rows = actions::menu_rows(&app);
+    let listed = |row: &craft::ui::menu::PanelRow| matches!(row, craft::ui::menu::PanelRow::Command(command) if command.id == ROW);
+    assert!(rows.iter().any(listed), "the panel menu has the row");
+    let undo = undo_steps(&app);
+    for on in [true, false] {
+        assert_eq!((checked(&app), app.session.prefs.swatch_group_folders), (Some(!on), !on));
+        actions::run(&mut app, ROW, &json!({})).expect("the panel's row").unwrap();
+        assert_eq!((checked(&app), app.session.prefs.swatch_group_folders), (Some(on), on));
+    }
+    assert_eq!(undo_steps(&app), undo);
+}
+
 /// The items are rebuilt each pass, so a group removed while its menu is open disables them, and a swatch's items
 /// do nothing on a group row.
 #[test]

@@ -16,8 +16,10 @@ use craft::behavior::EditEvents;
 use craft::behavior::{CancelReason, EditEvent, GestureId, SelectionChange, keyed};
 use craft::theme::Srgba;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, Trigger, clicked};
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::Row;
 use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamRows};
 use craft::ui::runtime::requests::ColorRequest;
@@ -61,12 +63,14 @@ const LIGHT: &str = "__light";
 const EDIT_BEVELS: &str = "__editBevels";
 /// The setting that holds the single light's color.
 const LIGHT_COLOR: &str = "lightColor";
+/// The preference Trace Strokes as Single Lines sets, beside Expand as Wireframes.
+const SINGLE_LINES: &str = "wireframesTraceStrokesAsLines";
 
 /// The panel's view state and the edit in progress, kept on the app between passes.
 #[derive(Default)]
 pub(crate) struct Model {
     /// The page the rows show (`rotation`, `materials`, `lighting`); empty until one is picked.
-    page: String,
+    pub(crate) page: String,
     library: material_library::Model,
     /// The selected light of the Lighting page.
     light: usize,
@@ -670,7 +674,24 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if quick_actions_shown(&t.effect, &app.three_d.page) {
         Text::new(tl!("Quick Actions")).show(ui);
         let tip = tl!("Replace the selected 3D objects with the edges of their faces, as stroked paths.");
-        if clicked(&Button::new(tl!("Expand as Wireframes")).tooltip(tip).show(ui)) {
+        let single = app.session.prefs.wireframes_trace_strokes_as_lines;
+        let (mut expand, mut picked) = (false, None);
+        Row::new().wrap(true).show(ui, |ui, _| {
+            expand = clicked(&Button::new(tl!("Expand as Wireframes")).tooltip(tip).show(ui));
+            picked = Checkbox::new(Bind::given(single))
+                .label(tl!("Trace Strokes as Single Lines"))
+                .tooltip(crate::prefs_dialog::moved::description(SINGLE_LINES))
+                .id_salt("wireframesSingleLines")
+                .show(ui)
+                .value()
+                .copied();
+        });
+        if let Some(on) = picked.filter(|on| *on != single)
+            && let Err(e) = app.run("prefs.set", json!({ "key": SINGLE_LINES, "value": on }))
+        {
+            app.status(e);
+        }
+        if expand {
             finish(app);
             if let Err(e) = expand_as_wireframes(app) {
                 app.ui.status = e;

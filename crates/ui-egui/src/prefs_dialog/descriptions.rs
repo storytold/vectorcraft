@@ -82,10 +82,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "transformAgainFollowsHistory",
         "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
     ),
-    (
-        "wireframesTraceStrokesAsLines",
-        "Expand as Wireframes gives a stroked shape turned by Rotate as its own path, and one with Extrude & Bevel or Inflate as the solid inside its path. When off, and where that solid can't stand for the path (as with an open one), it gives both sides of the stroke. Revolve is the same either way.",
-    ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
     (
@@ -493,10 +489,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "hidePropertiesSnapOptions",
         "The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.",
     ),
-    (
-        "swatchGroupFolders",
-        "The Swatches panel shows each color group as a folder; click a folder or press Enter on it to see its swatches, and Back to return. Off, every color group shows its swatches in the list, all groups at once.",
-    ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
     (
         "toolStripsInRow",
@@ -577,10 +569,6 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "On the desktop, exports to files and packages are written in the background while you keep editing; off, you wait for them.",
     ),
     ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
-    (
-        "exportForScreensExtended",
-        "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
-    ),
     (
         "autosaveRecovery",
         "Every few minutes, keeps a recovery copy of each document with unsaved changes made since its last copy; off, no timed copies are made.",

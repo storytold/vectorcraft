@@ -231,7 +231,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("scaleSymbolArtStrokes", "General", "Options", "Scale Strokes in Symbol Instances", bool),
     p!("trimInnerStrokeLobes", "General", "Options", "Trim Inner Stroke Lobes on Tight Curves", bool),
     p!("transformAgainFollowsHistory", "General", "Options", "Transform Again Follows Undo History", bool),
-    p!("wireframesTraceStrokesAsLines", "General", "Options", "Expand as Wireframes Traces Strokes as Single Lines", bool),
+    p!(
+        at "3D and Materials panel: Trace Strokes as Single Lines",
+        "wireframesTraceStrokesAsLines",
+        "General",
+        "Options",
+        "Expand as Wireframes Traces Strokes as Single Lines",
+        bool
+    ),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
@@ -530,7 +537,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
     p!("hideStatusBarSnapping", "User Interface", "", "Hide Snapping Controls in the Status Bar", bool),
     p!("hidePropertiesSnapOptions", "User Interface", "", "Hide Snap Options in the Properties Panel", bool),
-    p!("swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
+    p!(at "Swatches panel menu", "swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
     p!("addToolSubmenus", "User Interface", "", "Add Tool… Menu in Submenus", bool),
@@ -569,7 +576,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
-    p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
+    p!(
+        at "Export for Screens: More Options",
+        "exportForScreensExtended",
+        "File Handling",
+        "",
+        "Export for Screens: Show Extended Options",
+        bool
+    ),
     p!(
         at "File › Export Selection as Multiple Assets…",
         "exportSelectionPerObject",
