@@ -256,10 +256,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// The image for `natural` and the document's slices, as the dialog opens with them. The slices are
 /// laid out after the image is drawn: drawing reads the placed files not read yet, whose brush art
-/// can move the slices that Save cuts.
+/// can move the slices that Save cuts. Like the image, they are those of the document laid out in the
+/// fonts now ([`vectorcraft_engine::Session::with_layout_now`]).
 fn opening(app: &mut VectorcraftApp, natural: &WebSettings) -> (Rendered, Vec<WebSlice>) {
     let render = render_for(app, natural);
-    let areas = app.session.active().map(|st| vectorcraft_render::encode::slice_layout(&st.doc)).unwrap_or_default();
+    let areas =
+        app.session.with_layout_now(|session| session.active().map(|st| vectorcraft_render::encode::slice_layout(&st.doc)).unwrap_or_default());
     let slices = areas
         .iter()
         .map(|a| {

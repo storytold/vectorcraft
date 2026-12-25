@@ -714,6 +714,56 @@ fn opening_holds_the_brush_art_of_a_placed_file_not_read_yet() {
     assert!((covered.min - nib.min).length() < 1.0 && (covered.max - nib.max).length() < 1.0, "{covered:?}");
 }
 
+/// The slices the dialog opens with are those of the art in its image. While the Dimension tool waits
+/// for its second point, both are made from the type laid out in the fonts now, and the open document
+/// stays.
+#[test]
+fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
+    use vectorcraft_doc::{NodeId, NodeKind, TextKind};
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+    let dir = vectorcraft_testkit::TempDir::new("sfw-slices-fonts");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let story = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "size": 13, "area": area});
+    let id = NodeId(app.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+    app.run("object.slice.create", json!({"x": 20, "y": 20, "width": 30, "height": 20})).unwrap();
+    app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
+    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
+    let covered = |slices: &[WebSlice]| slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
+    let (render, slices) = opening(&mut app, &natural);
+    let (laid_out, image) = (covered(&slices), render.unwrap().1);
+
+    let view = ViewInfo::default();
+    app.session.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    // A frame as other fonts sized it.
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
+        && let TextKind::Area { frame } = &mut text.kind
+    {
+        let b = frame.bounds().unwrap();
+        let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 500.0);
+        *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&sized, 0.1));
+        text.cached_bounds = Some(sized);
+    }
+    doc.type_measured.set(0);
+    let open = app.session.doc().unwrap().doc.clone();
+    let bottom = vectorcraft_render::encode::slice_layout(&open).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
+    assert!(bottom > f64::from(laid_out.max.y) + 100.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
+
+    let (render, slices) = opening(&mut app, &natural);
+    let drawn = render.unwrap().1;
+    assert_eq!((drawn.width, drawn.height), (image.width, image.height));
+    let now = covered(&slices);
+    assert!((now.min - laid_out.min).length() < 0.01 && (now.max - laid_out.max).length() < 0.01, "{now:?} is not {laid_out:?}");
+    assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &open), "the open document was replaced");
+}
+
 /// A page's image that is there already, which the save panel did not ask about, is asked about
 /// before anything is written: Cancel leaves it as it is and writes no page, OK writes both. The
 /// explicit path is also checked before replacement.
