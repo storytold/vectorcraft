@@ -2947,9 +2947,9 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
         NodeKind::Text(_) if has_object_fx(n) => 0.0,
         NodeKind::Text(_) => letters_reach(symbols, n),
         // A clip hides what the members under its clipping path draw past it.
-        _ if n.clips() => n.children().and_then(|c| c.first()).map_or(0.0, |c| {
-            drawn_type_reach_in(symbols, &effects::clipping_type_in(c, bent, joined), place)
-        }),
+        _ if n.clips() => {
+            n.children().and_then(|c| c.first()).map_or(0.0, |c| drawn_type_reach_in(symbols, &effects::clipping_type_in(c, bent, joined), place))
+        }
         _ if n.is_compound_shape() && !stretched => effects::united_type(symbols.document(), n, bent).children().map_or(0.0, |c| members(c)),
         NodeKind::SymbolInstance { symbol, xf } => {
             let measure = || {
@@ -3007,13 +3007,15 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
             }
             // A step between keys whose characters have strokes can take the weight of one and the
             // joins of another, and draw longer miter spikes than either. Without room left to make the
-            // steps, the keys count as if the steps placed type unevenly. They are walked once, so the work
-            // for blends inside one another past the limit does not double with each of them.
+            // steps, the keys count as if the steps placed type unevenly, with room for the longest spikes
+            // the steps could draw ([`effects::blend_type_reach`]). They are measured once, so the work for
+            // blends inside one another past the limit does not double with each of them.
             sharing_measured_art(|| match effects::measuring_effects(|| expand_to_measure(symbols, n)) {
                 Some(steps) => steps.iter().map(|c| drawn_type_reach_in(symbols, c, place)).fold(turned(members(children)), f64::max),
                 None => {
                     let place = TypePlace { stretched: true, ..place };
-                    turned(children.iter().map(|c| drawn_type_reach_in(symbols, c, place)).fold(0.0, f64::max))
+                    let spikes = effects::blend_type_reach(n, true, joined);
+                    turned(children.iter().map(|c| drawn_type_reach_in(symbols, c, place)).fold(spikes, f64::max))
                 }
             })
         }
@@ -5264,6 +5266,33 @@ mod tests {
         assert_eq!(MEASURED_ART_LEFT.take(), Some(0));
         // Each blend and its second key, and the innermost type.
         assert_eq!(DRAWN_TYPE_VISITS.get() - before, 2 * DEPTH + 1);
+    }
+
+    /// With no objects left to measure with, a blend keeps room for steps that take the weight of one
+    /// key's character stroke and the miter limit of the other's, and draw longer spikes than either.
+    #[test]
+    fn a_blend_of_stroked_type_past_the_limit_keeps_room_for_the_spikes_of_its_steps() {
+        use vectorcraft_color::{Color, Paint};
+        // The first use of the wedge adds its font.
+        let _adding = crate::tests_fontchange::adding_fonts();
+        let doc = Document::new(400.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let key = |id: u64, x: f64, stroke_width: f64, stroke_miter_limit: f64| {
+            let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width, stroke_miter_limit, ..Default::default() };
+            let t = vectorcraft_text::test_fonts::wedge_type(craft_geom::Point::new(x, 90.0), style).unwrap();
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        // The heavy stroke bevels the tip of its wedge, and the light one draws a spike 3.5 pt long.
+        let children = vec![key(1, 40.0, 20.0, 2.0), key(2, 160.0, 1.0, 20.0)];
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: children.clone(), spec: Box::new(spec) });
+        let keys = children.iter().map(|c| drawn_type_reach(&symbols, c)).fold(0.0, f64::max);
+        let steps = drawn_type_reach(&symbols, &blend);
+        assert!(steps > keys + 5.0, "the steps reach {steps}, the keys {keys}");
+        MEASURED_ART_LEFT.set(Some(0));
+        let estimate = drawn_type_reach(&symbols, &blend);
+        assert_eq!(MEASURED_ART_LEFT.take(), Some(0));
+        assert!(estimate >= steps, "{estimate} without the steps, {steps} with them");
     }
 
     /// The reach kept for a symbol's art does not depend on what the measure around the first

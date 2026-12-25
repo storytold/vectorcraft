@@ -296,8 +296,8 @@ fn counts_at(art: &Node, path: &[u32], clips: bool) -> bool {
 /// factor, contour margin and transform stretch among the keys. With `clips`, of a clip group only
 /// the clipping path counts: the steps between clip groups clip as well. The type in a compound shape
 /// counts with its strokes, as the steps between compound shapes are plain groups, which paint the
-/// strokes of their type.
-fn blend_type_reach(n: &Node, clips: bool, joined: bool) -> f64 {
+/// strokes of their type. `joined` as in [`clipping_type_in`].
+pub fn blend_type_reach(n: &Node, clips: bool, joined: bool) -> f64 {
     let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let mut stroked = false;
     walk_counted(n, clips, joined, &mut |c| {
