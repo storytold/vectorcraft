@@ -14,7 +14,7 @@
 //! cap is left out (`files`).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use craft_svg::tree::usvg::roxmltree;
 
@@ -204,13 +204,23 @@ fn past_tag(b: &[u8], at: usize) -> (usize, bool) {
 struct Entities<'s> {
     /// How deep the elements of the deepest value nest.
     deepest: usize,
-    /// The names declared so far.
-    declared: HashSet<&'s [u8]>,
-    /// The names of the entities that leave an element open. The XML reader nests what follows a
-    /// reference to one in that element, so each reference nests the rest one deeper.
-    open: HashSet<&'s [u8]>,
-    /// For each name, the entities whose values refer to it.
-    referrers: HashMap<&'s [u8], Vec<&'s [u8]>>,
+    /// The names declared or referred to.
+    names: scan::Names<'s>,
+    /// The entity of each name, by the name's number.
+    named: HashMap<usize, Entity>,
+    /// Whether any entity leaves an element open.
+    any_open: bool,
+}
+
+/// An entity of a document type, by its name.
+#[derive(Default)]
+struct Entity {
+    declared: bool,
+    /// Whether it leaves an element open. The XML reader nests what follows a reference to it in that
+    /// element, so each reference nests the rest one deeper.
+    open: bool,
+    /// The entities whose values refer to it, each once.
+    referrers: Vec<usize>,
 }
 
 impl<'s> Entities<'s> {
@@ -221,22 +231,37 @@ impl<'s> Entities<'s> {
         let nested = measure_entity(value, |text| refers_to.extend(references(text)));
         self.deepest = self.deepest.max(nested.deepest);
         // XML reads the first of the declarations of a name.
-        let Some(name) = entity_name(before).filter(|name| self.declared.insert(name)) else { return };
-        if nested.now > 0 {
-            self.open.insert(name);
+        let Some(name) = entity_name(before) else { return };
+        let number = self.names.number(name);
+        let entity = self.entity(number);
+        if std::mem::replace(&mut entity.declared, true) {
+            return;
         }
+        let open = nested.now > 0;
+        entity.open = open;
+        self.any_open |= open;
         for to in refers_to {
-            self.referrers.entry(to).or_default().push(name);
+            let to = self.names.number(to);
+            let referrers = &mut self.entity(to).referrers;
+            // A value's references are added together, so an entity added before is the last.
+            if referrers.last() != Some(&number) {
+                referrers.push(number);
+            }
         }
+    }
+
+    /// The entity whose name has number `number`.
+    fn entity(&mut self, number: usize) -> &mut Entity {
+        self.named.entry(number).or_default()
     }
 
     /// Adds to the open entities those that refer to one, by way of others too. For when every value
     /// is added.
     fn follow_references(&mut self) {
-        let mut todo: Vec<&[u8]> = self.open.iter().copied().collect();
-        while let Some(name) = todo.pop() {
-            for by in self.referrers.remove(name).unwrap_or_default() {
-                if self.open.insert(by) {
+        let mut todo: Vec<usize> = self.named.iter().filter(|(_, entity)| entity.open).map(|(number, _)| *number).collect();
+        while let Some(number) = todo.pop() {
+            for by in std::mem::take(&mut self.entity(number).referrers) {
+                if !std::mem::replace(&mut self.entity(by).open, true) {
                     todo.push(by);
                 }
             }
@@ -245,7 +270,8 @@ impl<'s> Entities<'s> {
 
     /// Does `text`, between two tags, refer to an entity that leaves an element open?
     fn opened_by(&self, text: &[u8]) -> bool {
-        !self.open.is_empty() && references(text).any(|name| self.open.contains(name))
+        let open = |name| self.names.known(name).and_then(|number| self.named.get(&number)).is_some_and(|entity| entity.open);
+        self.any_open && references(text).any(open)
     }
 }
 
@@ -596,6 +622,35 @@ mod tests {
         let read = scan::bytes_read(|| assert!(!xml_too_deep(&text)));
         assert!(read >= text.len(), "the document type is counted: {read}");
         assert!(read <= 3 * text.len(), "{read} bytes read of {}", text.len());
+    }
+
+    /// The name of an entity is read for its declaration and for each reference to it, not again for
+    /// each reference its own value holds: to one entity many times, or to many.
+    #[test]
+    fn an_entity_that_refers_to_others_many_times_is_named_once() {
+        let name = "n".repeat(1000);
+        let (one, each): (String, String) = ("&a;".repeat(200), (0..200).map(|i| format!("&e{i};")).collect());
+        let open: String = (0..200).map(|i| format!("<!ENTITY e{i} '<g>'>")).collect();
+        for value in [one, each] {
+            let text = format!("<!DOCTYPE svg [ <!ENTITY a '<g>'>{open}<!ENTITY {name} '{value}'> ]><svg>&{name};</svg>");
+            let read = scan::bytes_read(|| assert!(xml_too_deep(&text)));
+            assert!(read >= text.len(), "the names are counted: {read}");
+            assert!(read <= 4 * text.len(), "{read} bytes read of {}", text.len());
+        }
+    }
+
+    /// An entity that refers to another more than once is among those that lead to it once.
+    #[test]
+    fn a_referrer_is_kept_once() {
+        let mut entities = Entities::default();
+        entities.add(b"<!ENTITY a ", b"<g>'");
+        entities.add(b"<!ENTITY b ", b"&a;&c;&a;<g/>&a;'");
+        entities.add(b"<!ENTITY c ", b"&a;'");
+        let mut referrers = |name: &'static [u8]| {
+            let number = entities.names.number(name);
+            entities.entity(number).referrers.len()
+        };
+        assert_eq!((referrers(b"a"), referrers(b"b"), referrers(b"c")), (2, 0, 1));
     }
 
     /// What looks like a mark in a quoted value, a declaration or a comment of the document type
