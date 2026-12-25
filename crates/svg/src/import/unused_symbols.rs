@@ -12,7 +12,7 @@ use super::css::XNode;
 const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text"];
 
 /// The elements whose content isn't drawn where it stands.
-const ELSEWHERE: &[&str] = &["defs", "symbol", "clipPath", "mask", "pattern", "marker", "filter"];
+pub(super) const ELSEWHERE: &[&str] = &["defs", "symbol", "clipPath", "mask", "pattern", "marker", "filter"];
 
 fn is_symbol(n: &XNode) -> bool {
     svg_name(*n) == Some("symbol")
@@ -50,20 +50,28 @@ pub(super) fn note(xml: &roxmltree::Document) -> Option<String> {
     }
 }
 
-/// The elements of `xml` that hold anything that draws. Found from the shapes up, through the
-/// elements around each and the `<use>`s that show it, so each is looked at once and loops end.
+/// The elements of `xml` that hold anything that draws.
 fn with_art<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> HashSet<roxmltree::NodeId> {
+    holding(xml, ids, |n| svg_name(n).is_some_and(|name| SHAPES.contains(&name)))
+}
+
+/// The elements of `xml` that are `wanted` or show one that is. Found from the wanted ones up,
+/// through the elements around each and the `<use>`s that show it, so each is looked at once and
+/// loops end.
+pub(super) fn holding<'a, 'i>(
+    xml: &'a roxmltree::Document<'i>,
+    ids: &HashMap<&'a str, XNode<'a, 'i>>,
+    wanted: impl Fn(XNode) -> bool,
+) -> HashSet<roxmltree::NodeId> {
     let mut shown_by: HashMap<roxmltree::NodeId, Vec<XNode>> = HashMap::new();
     let mut todo = vec![];
     for n in xml.descendants() {
-        match svg_name(n) {
-            Some("use") => {
-                if let Some(target) = link_target(n, ids) {
-                    shown_by.entry(target.id()).or_default().push(n);
-                }
+        if svg_name(n) == Some("use") {
+            if let Some(target) = link_target(n, ids) {
+                shown_by.entry(target.id()).or_default().push(n);
             }
-            Some(name) if SHAPES.contains(&name) => todo.push(n),
-            _ => {}
+        } else if wanted(n) {
+            todo.push(n);
         }
     }
     let mut found = HashSet::new();
@@ -72,7 +80,8 @@ fn with_art<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&'a str, XNo
             continue;
         }
         todo.extend(shown_by.remove(&n.id()).unwrap_or_default());
-        if svg_name(n).is_some_and(|name| !ELSEWHERE.contains(&name)) {
+        // A wanted element can be one usvg doesn't read (`<flowRoot>`).
+        if svg_name(n).is_none_or(|name| !ELSEWHERE.contains(&name)) {
             todo.extend(n.parent_element().filter(is_part));
         }
     }

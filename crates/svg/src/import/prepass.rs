@@ -256,7 +256,9 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
 /// * a gradient or pattern that takes its transform over from the one it links to gets it as its own
 ///   ([`server_transform`]);
-/// * what style sheet rules with a `:not()` or a `:root` set goes in `style` attributes ([`not_rules`]).
+/// * what style sheet rules with a `:not()` or a `:root` set goes in `style` attributes ([`not_rules`]);
+/// * so does what all the rules set, when the text import may copy what `<use>`s show
+///   ([`needs_inline_styles`](super::text::needs_inline_styles)).
 ///
 /// Whether each is there at all is read from `markers`: `svg` with its data URLs left out
 /// ([`depth::prescan`]), so an embedded picture isn't searched a dozen times. The edits are made
@@ -375,14 +377,31 @@ pub(super) fn prepass<'s>(
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    if attribute_selectors && !edits.ids.is_empty() || rules_reach_marks(xml, &found.mixing) {
-        if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
-            let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
-            found.text_source = Some(text_edits.apply(svg).into_owned());
-        }
-        id_styles::preserve_matches(svg, xml, &mut edits, &mut found.warnings)?;
-    }
+    let marked = attribute_selectors && !edits.ids.is_empty() || rules_reach_marks(xml, &found.mixing);
+    inline_styles(svg, xml, marked, &mut edits, &mut found)?;
     Ok((edits.apply(svg), found))
+}
+
+/// Write what the style sheets set in `style` attributes when what is written here could change what
+/// they match (`marked`), or the text import may copy what `<use>`s show.
+fn inline_styles(svg: &str, xml: &roxmltree::Document, marked: bool, edits: &mut Edits, found: &mut Found) -> Result<(), crate::SvgError> {
+    if !marked && !super::text::needs_inline_styles(xml) {
+        return Ok(());
+    }
+    if xml.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "text" | "flowRoot")) {
+        let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
+        found.text_source = Some(text_edits.apply(svg).into_owned());
+    }
+    if marked {
+        return id_styles::preserve_matches(svg, xml, edits, &mut found.warnings);
+    }
+    // Only for the texts in what `<use>`s show: where the rules set too much, the sheets stay, and the
+    // text import says what that leaves out.
+    let before = edits.clone();
+    if id_styles::preserve_matches(svg, xml, edits, &mut vec![]).is_err() {
+        *edits = before;
+    }
+    Ok(())
 }
 
 /// The attributes of the elements that become objects in other applications' namespaces, by the
