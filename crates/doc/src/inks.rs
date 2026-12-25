@@ -646,7 +646,7 @@ mod tests {
         tree_blends_on_spot_ink(&mut n);
         let NodeKind::Text(t) = &n.kind else { panic!("no text") };
         let paint = t.type_path_paint.as_deref().unwrap();
-        assert!(paint.items.iter().all(|i| i.blend() == BlendMode::Normal));
+        assert_eq!(paint.items.iter().map(AppearanceItem::blend).collect::<Vec<_>>(), [BlendMode::Normal; 2]);
         assert_eq!(paint.effects, [shadow("normal")]);
     }
 

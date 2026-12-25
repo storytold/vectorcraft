@@ -57,7 +57,7 @@ fn an_unused_spot_plate_stays_empty_under_difference_and_exclusion() {
         // Both spot plates together.
         let shown = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &plates(&["Red Ink", "Blue Ink"]));
         let shown = shown.pixel(50, 50);
-        assert!(shown.iter().all(|v| *v > 250), "{mode:?}: {shown:?}");
+        assert!(shown.iter().min() > Some(&250), "{mode:?}: {shown:?}");
     }
 }
 
