@@ -1385,10 +1385,11 @@ pub struct ReadFile {
     type_left: bool,
     /// The loaded fonts and search notes, held until the document opens.
     document_fonts: Option<crate::cmd::documentfonts::Loaded>,
-    /// The images of a raster image file as they were before the policies took them in.
-    taken: Option<TakenImages>,
+    /// The images of a raster image file as they were before the policies took them in. Boxed, as is
+    /// `tagged`: each holds a document, and an app keeps the read file in its own state.
+    taken: Option<Box<TakenImages>>,
     /// A document tagged with a profile as it was before the policies, unless an answer decided.
-    tagged: Option<TaggedDocument>,
+    tagged: Option<Box<TaggedDocument>>,
 }
 
 /// A document tagged with an RGB or CMYK profile as it was read, to apply Color Settings' policies
@@ -1406,12 +1407,12 @@ struct TaggedDocument {
 
 impl TaggedDocument {
     /// `doc` before the policies of `working`. `None` when it has no profile, which they leave alone.
-    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Self> {
+    fn of(doc: &Document, warnings: &[String], rest: Rest, working: std::sync::Arc<vectorcraft_color::cms::Cms>) -> Option<Box<Self>> {
         if crate::cmd::colormgmt::doc_profiles(doc) == (None, None) {
             return None;
         }
         let policies = ImagePolicies::of_settings(doc, working.settings());
-        Some(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest })
+        Some(Box::new(Self { working, policies, doc: doc.clone(), warnings: warnings.to_vec(), rest }))
     }
 
     /// Can the policies in force now do otherwise with the document's profiles?
@@ -1747,7 +1748,7 @@ impl ReadFile {
             let st = vectorcraft_color::cms::working_settings();
             crate::cmd::colormgmt::ProfileQuestion::of(&tagged.doc, &st).is_some_and(|q| q.asked(&st))
         };
-        if !self.as_template && self.choice.is_none() && self.tagged.as_ref().is_some_and(asks) {
+        if !self.as_template && self.choice.is_none() && self.tagged.as_deref().is_some_and(asks) {
             self.apply_policies_again();
         }
         self.asked = self.question();
@@ -1787,7 +1788,7 @@ impl ReadFile {
         self.rest.is_some()
             || self.left.is_some()
             || self.type_left
-            || self.tagged.as_ref().is_some_and(TaggedDocument::changed)
+            || self.tagged.as_deref().is_some_and(TaggedDocument::changed)
             || self.taken.as_ref().is_some_and(|taken| taken.changed(&vectorcraft_color::cms::working_settings()).is_some())
     }
 
@@ -1841,7 +1842,7 @@ impl ReadFile {
         self.links = links;
         self.loaded.warnings.extend(notes.iter().cloned());
         let notes = [left.shown_notes, notes].concat();
-        self.taken = left.images.map(|policies| TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed });
+        self.taken = left.images.map(|policies| Box::new(TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed }));
         self.policy_changed |= changed;
         self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
@@ -1877,7 +1878,8 @@ impl ReadFile {
     /// Put a document tagged with a profile back as it was decoded, for [`Self::apply_answer`] to do
     /// the rest, when Color Settings changed since so that its policies can do otherwise with it.
     fn apply_policies_again(&mut self) {
-        if let Some(TaggedDocument { doc, warnings, rest, .. }) = self.tagged.take_if(|tagged| tagged.changed()) {
+        if let Some(tagged) = self.tagged.take_if(|tagged| tagged.changed()) {
+            let TaggedDocument { doc, warnings, rest, .. } = *tagged;
             (self.loaded.doc, self.loaded.warnings, self.rest) = (doc, warnings, Some(rest));
         }
     }
