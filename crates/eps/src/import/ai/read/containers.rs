@@ -11,7 +11,7 @@ use super::{
     AppearanceItem, Arc, BezPath, BlendMode, ColorMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
     Rc, Reader, V, obj,
 };
-use crate::import::ai::envelope::WarpedLook;
+use crate::import::ai::envelope::{DashedLook, WarpedLook};
 use kurbo::Point;
 use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
 
@@ -977,19 +977,23 @@ impl<'a> Reader<'a> {
     }
 
     /// What [`Self::copy_slots`] copies for object `id` when it is a text slot: the points of its frame, as it is and
-    /// painted, its name and the look of its warped type.
+    /// painted, its name, the look of its warped type and, while a copy may wait to be checked, its style with dashes
+    /// aligned to corners. The look of the latter is in the art beside the slot, which counts it.
     fn slot_weight(&self, id: NodeId) -> usize {
         let frame = self.slot_frames.get(&id).and_then(Option::as_ref).map_or(0, |f| f.elements().len());
         let painted = self.painted_frames.get(&id).and_then(|(f, _)| f.path_data()).map_or(0, PathData::anchor_count);
         let name = self.slot_names.get(&id).map_or(0, String::len);
         // A look holds no text slot, so this goes no deeper.
         let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map_or(0, |w| self.copy_weight(&w.look, 1));
-        [painted, name, look].into_iter().fold(frame, usize::saturating_add)
+        let dashed = self.dashed_type.iter().filter(|_| self.dashed_type.len() < self.dash_checks).find(|d| d.slot == id);
+        // The style is on a node with the slot's own id: what is beside it counts here already.
+        let styled = dashed.map_or(0, |d| copy_weight(&d.styled, 1, &|_| 0));
+        [painted, name, look, styled].into_iter().fold(frame, usize::saturating_add)
     }
 
     /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint,
-    /// clipped groups, unread styles and looks of warped type that those of `read` have. A look's copy
-    /// has ids of its own too.
+    /// clipped groups, groups with a look, unread styles, styles with dashes aligned to corners and looks
+    /// of warped type that those of `read` have. A look's copy has ids of its own too.
     pub(super) fn copy_slots(&mut self, read: &Node, copy: &Node) {
         if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
             return;
@@ -1002,7 +1006,8 @@ impl<'a> Reader<'a> {
         let mut ids = HashMap::new();
         pair_ids(read, copy, &mut ids, 0);
         // Mask art that several objects share is copied for each of them. The slot in copy `n` of a clipping
-        // group, and the type beside a slot in its copy `n`, are those of the same copy.
+        // group or of a group with a look, and the type beside a slot in its copy `n`, are those of the same
+        // copy.
         let copies = ids.iter().flat_map(|(from, copies)| copies.iter().enumerate().map(move |(n, to)| (*from, n, *to)));
         let same_copy = |slot: &NodeId, n: usize| ids.get(slot).and_then(|copies| copies.get(n)).copied();
         for (from, n, to) in copies {
@@ -1012,6 +1017,9 @@ impl<'a> Reader<'a> {
             copied(&mut self.ungrouped_looks, from, to);
             if let Some(slot) = self.type_clips.get(&from).and_then(|slot| same_copy(slot, n)) {
                 self.type_clips.insert(to, slot);
+            }
+            if let Some(slot) = self.text_looks.get(&from).and_then(|slot| same_copy(slot, n)) {
+                self.text_looks.insert(to, slot);
             }
             if let Some(beside) = self.type_left_plain.get(&from) {
                 // Past the budget the type is noted whatever is beside it ([`Self::style_marker`]).
@@ -1036,6 +1044,22 @@ impl<'a> Reader<'a> {
             self.warped_slots.insert(slot, self.warped_type.len());
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
+        // Each copy of type with dashes aligned to corners is over its copy of the look, and as many wait as
+        // there are checks left, as in [`Self::style_marker`].
+        let room = self.dash_checks.saturating_sub(self.dashed_type.len());
+        let copies_of = |id: &NodeId| ids.get(id).into_iter().flatten().copied();
+        let dashed: Vec<DashedLook> = self
+            .dashed_type
+            .iter()
+            .flat_map(|d| copies_of(&d.slot).zip(copies_of(&d.look)).map(move |(slot, look)| (d, slot, look)))
+            .map(|(d, slot, look)| {
+                let mut styled = Node::clone(&d.styled);
+                styled.id = slot;
+                DashedLook { slot, look, characters: d.characters, style: d.style.clone(), styled: Arc::new(styled) }
+            })
+            .take(room)
+            .collect();
+        self.dashed_type.extend(dashed);
     }
 
     /// An `Xy` right after the layer's last mesh (or the group of its patches), blend or plug-in group,
@@ -1147,7 +1171,20 @@ impl<'a> Reader<'a> {
         // whether it is shown or not and whether guides show, and a group doesn't draw a hidden member or a left-out guide.
         let art = match children.as_slice() {
             [only] if !clip && only.visible && !matches!(only.kind, NodeKind::Path { guide: true, .. }) => only.clone(),
-            _ => Arc::new(self.new_node(NodeKind::Group { children, clip }, &f.gs)),
+            all => {
+                // Shown type over a look that it may take the place of once it is laid out
+                // ([`crate::import::ai::envelope::DashedLook`]): where it does, it is the art itself too, with
+                // its own knockout and lock, as the group has no state of its own.
+                let styled = match all {
+                    [look, object] if !clip && object.visible => {
+                        self.dashed_type.last().filter(|d| (d.look, d.slot) == (look.id, object.id)).map(|d| d.slot)
+                    }
+                    _ => None,
+                };
+                let group = self.new_node(NodeKind::Group { children, clip }, &f.gs);
+                self.text_looks.extend(styled.map(|slot| (group.id, slot)));
+                Arc::new(group)
+            }
         };
         self.gs = f.gs;
         self.pending_unread_fill = f.pending_unread_fill;
@@ -3140,7 +3177,8 @@ mod tests {
     }
 
     /// Two objects can share the art of one opacity mask. In a copy of both each has mask art of its own, and the type in
-    /// each keeps its name, frame, paint, look, the group it clips and the type beside it, all of its own copy.
+    /// each keeps its name, frame, paint, look, the group it clips, the type beside it and its style with dashes aligned
+    /// to corners, with that style's look and the group of both, all of its own copy. The style's copies count.
     #[test]
     fn copies_of_mask_art_that_objects_share_each_keep_what_their_type_has() {
         let mut reader = Reader::new(&[]);
@@ -3152,8 +3190,12 @@ mod tests {
         };
         let (clipping, beside) = (slot(&mut reader, "0:0"), slot(&mut reader, "1:0"));
         let (text, other) = (clipping.id, beside.id);
-        let clipped = Node::group(reader.doc.alloc_id(), vec![Arc::new(clipping)]);
+        let drawn = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+        let styled = Arc::new(clipping.clone());
+        reader.dashed_type.push(DashedLook { slot: text, look: drawn.id, characters: true, style: "Dashed".into(), styled });
+        let clipped = Node::group(reader.doc.alloc_id(), vec![Arc::new(clipping), Arc::new(drawn)]);
         reader.type_clips.insert(clipped.id, text);
+        reader.text_looks.insert(clipped.id, text);
         reader.slot_names.insert(text, "Title".into());
         reader.slot_frames.insert(text, Some(square.to_bezpath()));
         reader.painted_frames.insert(text, (Node::path(NodeId(900), square.clone(), Default::default()), false));
@@ -3171,6 +3213,10 @@ mod tests {
             })
             .collect();
         let read = Node::group(reader.doc.alloc_id(), masked);
+        let weight = reader.copy_weight(&read, 1);
+        let dashed = std::mem::take(&mut reader.dashed_type);
+        assert_eq!(weight - reader.copy_weight(&read, 1), 2 * copy_weight(&dashed[0].styled, 1, &|_| 0));
+        reader.dashed_type = dashed;
         let mut copy = reader.doc.reid(&read);
         reader.reid_masks(&mut copy, 0);
         reader.copy_slots(&read, &copy);
@@ -3188,8 +3234,11 @@ mod tests {
             assert_eq!(reader.type_left_plain.get(&text), Some(&vec![beside.id]), "{i}");
             let look = reader.warped_slots.get(&text).and_then(|at| reader.warped_type.get(*at));
             assert_eq!(look.map(|w| w.slot), Some(text), "{i}");
+            assert_eq!(reader.text_looks.get(&group.id), Some(&text), "{i}");
+            let dashed: Vec<_> = reader.dashed_type.iter().filter(|d| d.slot == text).map(|d| (d.look, d.styled.id)).collect();
+            assert_eq!(dashed, [(group.children().unwrap()[1].id, text)], "{i}");
         }
-        assert_eq!(reader.warped_type.len(), 3);
+        assert_eq!((reader.warped_type.len(), reader.dashed_type.len()), (3, 3));
     }
 
     /// What was found out about a container is looked up again once a style takes objects out of it, at
