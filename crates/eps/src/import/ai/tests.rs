@@ -19536,6 +19536,42 @@ fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
     }
 }
 
+/// The look of a hidden group whose Transform makes copies can hold the group and each copy in a
+/// group written as shown. Where all the group's members are hidden, that look is compared with what
+/// its groups hold shown, and shows it when it stays. A member hidden in a shown group stays hidden.
+#[test]
+fn a_hidden_group_shows_what_its_copies_hold_in_shown_groups() {
+    // GUARDS: the groups made for the copies counted as shown members, so the look drew nothing.
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let filled = |x: f64| format!("{RED}{}f\n", copied_square(x));
+    let in_shown_group = |art: &str| format!("0 Xw\nu\n1 Xw\n{art}U\n1 Xw\n");
+    let copies = |xs: [f64; 2]| xs.map(|x| in_shown_group(&filled(x))).concat();
+    let (plain, nested) = (format!("u\n{}U\n", filled(0.0)), format!("u\n{}U\n", in_shown_group(&filled(0.0))));
+    let deeper = format!("u\n{nested}U\n");
+    let styles = distort_styles("Adobe Transform", &copied(1, 10.0), None);
+    for (what, look, own, style, live, expected) in [
+        ("copies as the effect makes them", copies([10.0, 0.0]), &plain, "Bent", true, vec![]),
+        ("an empty group beside them", copies([10.0, 0.0]) + "0 Xw\nu\nU\n1 Xw\n", &plain, "Bent", true, vec![]),
+        ("a copy on the other side", copies([-10.0, 0.0]), &plain, "Bent", false, vec![red, red]),
+        // Both draw nothing: the group's own shown group holds a member hidden for itself.
+        ("a member in a shown group", copies([10.0, 0.0]), &nested, "Bent", true, vec![]),
+        ("a member in a shown group in a hidden one", copies([10.0, 0.0]), &deeper, "Bent", true, vec![]),
+        // The look has states of its own, which all stay.
+        ("shown art beside a copy", format!("{}0 Xw\n{}1 Xw\n", in_shown_group(&filled(10.0)), filled(0.0)), &plain, "Bent", false, vec![red]),
+        ("a style that makes no copies", copies([10.0, 0.0]), &plain, "Unlisted", false, vec![]),
+    ] {
+        let object = bent_object(&look, own).replace("(Bent) XW", &format!("({style}) XW"));
+        let r = read_ok(&format!("{styles}{}", layer(&format!("1 Xw\n{object}0 Xw\n"))));
+        let a = art(&r.doc);
+        assert_eq!((a.len(), a[0].visible, a[0].appearance.effects.len()), (1, false, usize::from(live)), "{what}: {a:#?}");
+        if !live {
+            assert_eq!(fills_when_shown(&a[0]), expected, "{what}: {a:#?}");
+            // The groups written as shown are shown.
+            assert!(a[0].children().unwrap().iter().all(|c| c.visible), "{what}: {a:#?}");
+        }
+    }
+}
+
 /// The look an object keeps, shown or hidden, holds an envelope's source type, hidden beside the
 /// envelope's drawn art. An envelope all on `%_` lines is a copy, and the look holds none of it.
 #[test]

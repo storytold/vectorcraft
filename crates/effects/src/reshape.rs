@@ -1612,20 +1612,27 @@ pub(crate) fn outline_text_with_frame(n: &Node, drawn: bool) -> Option<Node> {
 /// ([`placed_inline`]), without its marks ([`unmark_inlines`]). A graphic whose symbol `doc` lacks,
 /// or that passes a limit, is left out.
 pub fn outline_text_with_graphics(doc: &Document, n: &Node) -> Option<Node> {
+    let mut art = outline_text_with_marked_graphics(doc, n)?;
+    if matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())) {
+        unmark_inlines(&mut art);
+    }
+    Some(art)
+}
+
+/// [`outline_text_with_graphics`] with its marks ([`unmark_inlines`]).
+fn outline_text_with_marked_graphics(doc: &Document, n: &Node) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     if t.runs.iter().all(|r| r.inline.is_none()) {
         return outline_text(n);
     }
     let Some(frame) = InlineFrame::enter() else { return outline_text(n) };
-    let mut art = outline_text_as_drawn(doc, n, &frame)?;
-    unmark_inlines(&mut art);
-    Some(art)
+    outline_text_as_drawn(doc, n, &frame)
 }
 
-/// [`outline_text_with_graphics`], returning `None` if a limit left inline artwork out or its
-/// geometry effects were incomplete ([`INLINES_DROPPED`]).
+/// [`outline_text_with_graphics`] with its marks ([`unmark_inlines`]), returning `None` if a limit
+/// left inline artwork out or its geometry effects were incomplete ([`INLINES_DROPPED`]).
 pub fn outline_text_with_complete_graphics(doc: &Document, n: &Node) -> Option<Node> {
-    with_complete_inlines(|| outline_text_with_graphics(doc, n))
+    with_complete_inlines(|| outline_text_with_marked_graphics(doc, n))
 }
 
 /// [`outline_text`] with the type's inline graphics as instances of their symbols in `doc`
@@ -2181,6 +2188,21 @@ thread_local! {
     /// How many times the depth limit of nested symbols left a symbol instance in an inline graphic
     /// as it was ([`note_inline_instance_past_depth`]).
     static INSTANCES_PAST_DEPTH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// What [`INLINES`], [`INLINES_DROPPED`] and [`INSTANCES_PAST_DEPTH`] hold, for [`set_inline_counts`].
+#[derive(Clone, Copy)]
+pub(crate) struct InlineCounts((u32, u64), bool, u64);
+
+pub(crate) fn inline_counts() -> InlineCounts {
+    InlineCounts(INLINES.get(), INLINES_DROPPED.get(), INSTANCES_PAST_DEPTH.get())
+}
+
+/// Put back `counts` ([`inline_counts`]) from before an evaluation that was dropped.
+pub(crate) fn set_inline_counts(counts: InlineCounts) {
+    INLINES.set(counts.0);
+    INLINES_DROPPED.set(counts.1);
+    INSTANCES_PAST_DEPTH.set(counts.2);
 }
 
 /// At the depth limit, only graphics that would have been placed count as dropped.
@@ -3505,12 +3527,21 @@ pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
 
 /// The geometric bounds of `n` ([`Node::geometric_bounds`]) with each group or layer in it that
 /// [`painted_clip_inner`] finds measured as its clip group, so the strokes of a clipping type
-/// outside the clip do not widen them.
+/// outside the clip do not widen them, and each group that its last member measures
+/// ([`vectorcraft_doc::NodeExtras::measured_by_last`]) measured by that member.
 pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
     fn holds(n: &Node) -> bool {
-        n.clip_paint_bounds().is_some() || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
+        n.extras().measured_by_last
+            || n.clip_paint_bounds().is_some()
+            || painted_clip_inner(n).is_some()
+            || n.children().into_iter().flatten().any(|c| holds(c))
     }
     fn unwrap(n: &mut Node) {
+        if n.extras().measured_by_last
+            && let Some(children) = n.children_mut()
+        {
+            children.drain(..children.len().saturating_sub(1));
+        }
         if let Some(inner) = painted_clip_inner(n) {
             let mut inner = inner.clone();
             inner.visible = n.visible;
@@ -4161,7 +4192,7 @@ fn copied_raster_art(
     let is_type = matches!(n.kind, NodeKind::Text(_));
     let measure = |art: &Node| {
         let letters = if is_type { letter_bounds(art, Node::geometric_bounds) } else { None };
-        letters.or_else(|| art.geometric_bounds())
+        letters.or_else(|| crate::group::measured_bounds(art))
     };
     let later: Vec<&Effect> = ran.iter().skip(t + 1).filter(|e| e.visible && is_geometry(&e.id)).collect();
     if let (Some(e), Some(bounds)) = (ran.get(t), measure(&art)) {
@@ -5706,7 +5737,7 @@ impl Step<'_> {
                 let room = max.minus(used.minus(before));
                 if let Some(made) = paint_leaf(leaf, plugin, params, bounds, room, self.doc, at) {
                     *used = used.minus(before).plus(made);
-                } else if self.strict {
+                } else if self.strict && !(self.doc.is_none() && leaf_pieces_need_document(leaf, plugin, params, bounds, at)) {
                     kept = true;
                 }
             });
@@ -6951,6 +6982,22 @@ fn paint_leaf(
     Some(made)
 }
 
+/// Do the pieces that live-effect plug-in `plugin` returns for `leaf`, from the run [`paint_leaf`] makes
+/// of these inputs, name a swatch or pattern, so that it refuses them without a document? The leaf then
+/// stays as it is for the evaluation that has one, which is no incomplete effect, as in
+/// [`crate::apply_geometry`].
+fn leaf_pieces_need_document(
+    leaf: &Node,
+    plugin: &str,
+    params: &serde_json::Value,
+    bounds: Rect,
+    at: Option<vectorcraft_plugins::deferred::Stage>,
+) -> bool {
+    let Some((path, rule)) = leaf_geometry(leaf) else { return false };
+    let paints = vectorcraft_plugins::effect::Paints { appearance: Some(&leaf.appearance), item: None, at };
+    vectorcraft_plugins::effect::needs_document(plugin, params, &path, bounds, rule, paints)
+}
+
 /// Gives `one`, the object a painted piece becomes, the piece's `look`: its opacity times the
 /// object's, its blending mode, and its effects after the object's own. The visible geometry effects
 /// among them, and only those, reshape the piece at once ([`reshape_leaves_checked`], with `doc`), so they run
@@ -7331,7 +7378,10 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             let (group, made) = if let Some(built) = painted.and_then(build) {
                 built
             } else {
-                crate::note_incomplete_effect();
+                // Pieces refused only for want of a document are left to the evaluation that has one.
+                if doc.is_some() || !vectorcraft_plugins::effect::needs_document(plugin, &params, &g, tb, rule, paints) {
+                    crate::note_incomplete_effect();
+                }
                 if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
                     *used = used_before;
                     return;
@@ -7494,7 +7544,9 @@ fn transform_piece(
                 let before = if painted { counted } else { geometry };
                 let room = max.minus(used.minus(before));
                 let Some(made) = piece_stage(leaf, &e, &at, (&appearance, 0), room) else {
-                    crate::note_incomplete_effect();
+                    if !stage_needs_document(leaf, &e, &at, (&appearance, 0)) {
+                        crate::note_incomplete_effect();
+                    }
                     return None;
                 };
                 *used = used.minus(before).plus(made);
@@ -7624,7 +7676,7 @@ fn transform_piece(
                             Some((sub, cost, paints))
                         }
                         _ => {
-                            incomplete |= takes;
+                            incomplete |= takes && !effect(item).is_some_and(|e| stage_needs_document(leaf, &e, &at, (&appearance, k)));
                             None
                         }
                     };
@@ -7754,6 +7806,19 @@ impl PieceStage<'_> {
         crate::distort::pin_reference(&e.id, &mut e.params, self.seed, |_| self.turned.iter().find(|(m, _)| *m == map).map(|(_, b)| *b));
         Cow::Owned(e)
     }
+}
+
+/// Is `e`, the effect of stage `at` that [`piece_stage`] did not apply to `leaf`, a live-effect plug-in
+/// that paints pieces which name a swatch or pattern, in an evaluation without a document? The fill or
+/// stroke then stays as it is for the evaluation that has one, which is no incomplete effect.
+fn stage_needs_document(leaf: &Node, e: &Effect, at: &PieceStage, (appearance, index): (&Appearance, usize)) -> bool {
+    if at.doc.is_some() {
+        return false;
+    }
+    let e = &*at.pinned(e);
+    let (Some(plugin), Some((path, rule))) = (painted_plugin(e), leaf_geometry(leaf)) else { return false };
+    let paints = vectorcraft_plugins::effect::Paints { appearance: Some(appearance), item: Some(index), at: Some(at.stage) };
+    vectorcraft_plugins::effect::needs_document(plugin, &merged_params(&e.id, &e.params), &path, at.bounds, rule, paints)
 }
 
 /// Each map that a placement gave the Transform effects at index `j` of the fills and strokes in `p`

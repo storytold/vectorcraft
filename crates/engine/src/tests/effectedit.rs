@@ -203,6 +203,20 @@ fn rendered_warning_is_in_effect_command_results() {
     assert!(plain.get("warning").is_none());
 }
 
+/// An effect on a group that reshapes paths alone draws a rendered member's shaded faces, and the result says
+/// so. One that images take does not.
+#[test]
+fn a_group_effect_that_shows_a_rendered_members_faces_warns() {
+    let (mut s, _) = session_with_rect();
+    run(&mut s, "paint.setFill", json!({"color": "#338ad6"}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered", "quality": "low"}}}));
+    run(&mut s, "object.group", json!({}));
+    let moved = run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 10}}));
+    assert!(moved.get("warning").is_none(), "{moved}");
+    let offset = run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
+    assert_eq!(offset["warning"], vectorcraft_render::effects::rendered::PATHS_ONLY);
+}
+
 /// The color space of each color image (not a soft mask) in PDF `bytes`, in order.
 fn image_spaces(bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes);

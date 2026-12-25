@@ -183,6 +183,11 @@ thread_local! {
     /// distorted Repeaters are charged to that Repeater's allowance, or [`with_repeaters_charged`]
     /// is evaluating an object, which charges every distorted Repeater in it.
     static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the art of the next object's own 3D effect is the shaded faces in Render Settings ›
+    /// Rendered too ([`bake_isolated_document`]). [`bake_object`] takes it, and passes it on to the
+    /// members whose 3D art the effects around the object reshape
+    /// ([`crate::group::reshapes_three_d_members`]).
+    static FACES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many groups and layers [`bake_around_repeaters`] has baked without effects of their own
     /// on this thread so far ([`group_effects_left_out`]).
     static GROUP_EFFECTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1288,6 +1293,13 @@ fn builds_three_d_art(doc: &Document, n: &Node) -> bool {
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to
 /// [`bake_node`].
 fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
+    let faces = FACES.take();
+    if crate::group::ends_paths_only(n) {
+        return crate::group::taken_from_around(false, || {
+            FACES.set(faces);
+            bake_object(d, n)
+        });
+    }
     let _showing = Showing::enter(n);
     // Inside an object the export leaves out, effects are baked but no instance is placed.
     if !UNWRITTEN.with(|c| c.get()) && unwritten(n) {
@@ -1306,8 +1318,10 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // A distorted Repeater is charged once, whichever of its effects is baked first below.
     let unwritten_repeater = is_distorted_repeater(n) && UNWRITTEN.with(|c| c.get());
     if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !unwritten_repeater {
+        FACES.set(faces);
         return charged_to_repeaters(|| bake_object(d, n));
     }
+    let own_three_d = crate::has_solid(n) || crate::has_revolve(n);
     // A clipping path clips by the frames of its placed documents, not by their art. An object that
     // only holds members to bake stays as it is, so that a live object is evaluated after them. A
     // blend is evaluated first, since its steps lie between placed documents, not between a baked
@@ -1317,11 +1331,14 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         && (needs_own_bake(n) || matches!(n.kind, NodeKind::Blend { .. }))
         && let Some(framed) = n.with_placed_frames(Some(&crate::clip::glyph_runs))
     {
+        FACES.set(faces);
         return Some(bake_object(d, &framed).unwrap_or(framed));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         && let Some(group) = separate_type_path(d, n)
     {
+        // The frame keeps a 3D effect that is only its own past the effects around the type.
+        FACES.set(faces && own_three_d);
         let mut baked = bake_node(d, &group).unwrap_or(group);
         // Separation shares the source id; keep it through evaluation for id-seeded effects.
         fresh_ids(d, &mut baked, &mut HashSet::new());
@@ -1334,13 +1351,17 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     {
         // The recolored object takes the place of `n`.
         let _around = AtPlace::at(place.0);
+        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+        // Objects of the symbol keep their own 3D effects past the effects around the instance.
+        FACES.set(faces && (!instance || own_three_d));
         let mut baked = bake_node(d, &m).unwrap_or(m);
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        if instance {
             own_piece_ids(d, &mut baked);
         }
         return Some(baked);
     }
-    // Crop marks: the object and its marks.
+    // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
+    // ([`crate::has_paths_only_effects_around`]), so `faces` is not for it, nor for a Vector Halftone.
     if let Some(m) = crop_marks_art(n) {
         // The group of the two takes the place of the object.
         let _around = AtPlace::at(place.0);
@@ -1351,7 +1372,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if let Some(m) = crate::addons::halftone::halftone_art(d, n) {
         return Some(bake_pieces(d, m));
     }
-    if let Some(m) = crate::revolve_art_drawn_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
+    let build = if faces { crate::solids::Build::Vector } else { crate::solids::Build::Draw };
+    if let Some(m) = crate::rendered::three_d_art(Some(d), n, build) {
         return Some(bake_solids(d, n, m));
     }
     // Type, images, symbol instances and live objects: reshaped through their outlines, and so are
@@ -1481,55 +1503,74 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     match evaluated_container(d, n) {
         Ok(Some(m)) => return Some(bake_pieces(d, m)),
         Ok(None) => {}
-        Err(RepeaterRefused) => return Some(bake_around_repeaters(d, n, place.0)),
+        Err(RepeaterRefused) => {
+            FACES.set(faces && crate::group::reshapes_three_d_members(n));
+            return Some(bake_around_repeaters(d, n, place.0));
+        }
     }
     if let Some(m) = bake_distorted_repeater(d, n) {
         return Some(m);
     }
-    if let Some(ch) = n.children() {
-        if matches!(n.kind, NodeKind::Compound { .. })
-            && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i))))
-        {
-            return bake_leaf(d, n);
-        }
-        if let Some(m) = clip_group_with_type_clip(d, n) {
-            return Some(m);
-        }
-        if let Some(m) = region_and_paint(d, n) {
-            return Some(bake_pieces(d, m));
-        }
-        let mut m = n.clone();
-        // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
-        // compound path's paths before the compound path's own ([`crate::clip::with_clip_effects_applied`]);
-        // the pieces it is made of then get ids of their own. The symbol instances in it stay as
-        // they are.
-        let clip = usize::from(n.clips());
-        let baked: Vec<Arc<Node>> = ch
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let baked = if i < clip {
-                    with_clipping_path(true, || {
-                        let applied = baked_with_lobes(|| {
-                            let a = crate::clip::with_clip_effects_applied(c)?;
-                            let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
-                            fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
-                            Some(a)
-                        });
-                        applied.or_else(|| one_deeper(|| bake_node(d, c)))
-                    })
-                } else {
-                    one_deeper(|| bake_node(d, c))
-                };
-                baked.map_or_else(|| c.clone(), Arc::new)
-            })
-            .collect();
-        if let Some(ch) = m.children_mut() {
-            *ch = baked;
-        }
-        return Some(m);
+    if n.children().is_some() {
+        return bake_members(d, n, faces);
     }
     bake_leaf(d, n)
+}
+
+/// [`bake_object`] for `n`, an object with members and without art of its own in their place: `n` with its
+/// members baked. `faces` is the [`FACES`] of `n`.
+fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
+    if matches!(n.kind, NodeKind::Compound { .. })
+        && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i))))
+    {
+        return bake_leaf(d, n);
+    }
+    // Members that give their shaded faces are baked first: what the clipping path paints does not.
+    let mut m = n.clone();
+    if faces && crate::group::reshapes_three_d_members(n) {
+        for c in m.children_mut().into_iter().flatten().skip(usize::from(n.clips())) {
+            FACES.set(true);
+            if let Some(baked) = one_deeper(|| bake_node(d, c)) {
+                *c = Arc::new(baked);
+            }
+        }
+    }
+    if let Some(m) = clip_group_with_type_clip(d, &m) {
+        return Some(m);
+    }
+    if let Some(m) = region_and_paint(d, &m) {
+        return Some(bake_pieces(d, m));
+    }
+    let ch = m.children().cloned().unwrap_or_default();
+    // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
+    // compound path's paths before the compound path's own ([`crate::clip::with_clip_effects_applied`]);
+    // the pieces it is made of then get ids of their own. The symbol instances in it stay as
+    // they are.
+    let clip = usize::from(n.clips());
+    let baked: Vec<Arc<Node>> = ch
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let baked = if i < clip {
+                with_clipping_path(true, || {
+                    let applied = baked_with_lobes(|| {
+                        let a = crate::clip::with_clip_effects_applied(c)?;
+                        let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
+                        fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
+                        Some(a)
+                    });
+                    applied.or_else(|| one_deeper(|| bake_node(d, c)))
+                })
+            } else {
+                one_deeper(|| bake_node(d, c))
+            };
+            baked.map_or_else(|| c.clone(), Arc::new)
+        })
+        .collect();
+    if let Some(ch) = m.children_mut() {
+        *ch = baked;
+    }
+    Some(m)
 }
 
 /// Group or layer `n` as plain art, with the type that its Transform effects only move kept as type
@@ -2040,6 +2081,29 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     Some(g)
 }
 
+/// Does `n` hold type, itself included? Type in a placed document is not seen.
+fn holds_type(n: &Node) -> bool {
+    let mut text = false;
+    n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
+    text
+}
+
+/// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type under `moves`? Not in
+/// its clipping path, nor in a member that export bakes to art: a group, layer or blend with a 3D
+/// effect, or a group or layer with a Pathfinder or geometry effect or a fill or stroke of its own
+/// that paints. Live objects are not evaluated here, so any other that holds type counts, and so does
+/// any placed document.
+fn may_keep_type(n: &Node, moves: &[serde_json::Value]) -> bool {
+    n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| match c.kind {
+        NodeKind::Text(_) => moved_type(c, moves).is_some(),
+        NodeKind::PlacedDocument(_) => true,
+        NodeKind::Blend { .. } if crate::exports_three_d(c) => false,
+        _ if vectorcraft_doc::live::is_live(c) => holds_type(c),
+        _ if crate::exports_three_d(c) => false,
+        _ => !has_pathfinder(c) && !has_own_paint(c) && geometry_effects(c).is_empty() && may_keep_type(c, moves),
+    })
+}
+
 /// `n`, a group or layer without Pathfinder effects or fills and strokes that paint, whose geometry
 /// effects only move its members ([`transform_moves`]), as plain art in which the type it holds
 /// stays type: each type object moved, or replaced by a group of its copies ([`moved_type`]).
@@ -2094,35 +2158,37 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     let fx = geometry_effects(n);
     let moves = transform_moves(&fx)?;
-    let mut text = false;
-    n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
-    if !text {
+    // Checked before the 3D art of the members is made: without type that stays type that art would be
+    // dropped, and `evaluate_container` would make it again.
+    if !holds_type(n) || !may_keep_type(n, &moves) {
         return None;
     }
-    // The members' raster effects then follow the Transform effects of `n` as well.
-    let later = crate::raster::LaterGroups::enter(n);
-    // What the live members draw and the other members share one total of placed art.
-    let total = crate::group::PlacedTotal::enter();
-    let before = nested_counts();
-    let mut m = crate::reshape::evaluated(Some(d), n);
-    crate::group::drop_shaper_sources(&mut m);
-    let mut kept = false;
-    keep(d, &mut m, &moves, false, &mut kept);
-    if !kept {
-        // [`evaluate_container`] draws the instances in the live objects of `n` again.
-        restore_nested(before);
-        return None;
-    }
-    // The members' own effects run first, as on the canvas.
-    crate::group::members_as_drawn(Some(d), &mut m);
-    drop(total);
-    drop(later);
-    reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
-    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
-    m.appearance.items.clear();
-    m.appearance.contents_index = None;
-    Some(m)
+    crate::group::with_three_d_members_drawn(Some(d), n, |n| {
+        // The members' raster effects then follow the Transform effects of `n` as well.
+        let later = crate::raster::LaterGroups::enter(n);
+        // What the live members draw and the other members share one total of placed art.
+        let total = crate::group::PlacedTotal::enter();
+        let before = nested_counts();
+        let mut m = crate::reshape::evaluated(Some(d), n);
+        crate::group::drop_shaper_sources(&mut m);
+        let mut kept = false;
+        keep(d, &mut m, &moves, false, &mut kept);
+        if !kept {
+            // [`evaluate_container`] draws the instances in the live objects of `n` again.
+            restore_nested(before);
+            return None;
+        }
+        // The members' own effects run first, as on the canvas.
+        crate::group::members_as_drawn(Some(d), &mut m);
+        drop(total);
+        drop(later);
+        reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
+        m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
+        m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+        m.appearance.items.clear();
+        m.appearance.contents_index = None;
+        Some(m)
+    })
 }
 
 /// A new path of `n`'s (its geometry `path`, filled under `rule`) painted by `item` alone, with
@@ -2312,7 +2378,7 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
         return;
     }
     if crate::has_container_appearance(n)
-        && let Some(m) = crate::evaluate_container(Some(&*d), n)
+        && let Some(m) = crate::drawing_three_d_members(false, || evaluate_container(Some(&*d), n))
     {
         *n = m;
     }
@@ -2572,6 +2638,14 @@ pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
 }
 
+/// [`bake_document`] for a `doc` whose layers hold objects taken out of the groups and layers around
+/// them. `faces` has a value for each object of a layer, in order: whether the effects of those around
+/// it reshape its 3D art and leave images as they are ([`crate::has_paths_only_effects_around`]). Its
+/// 3D effects in Render Settings › Rendered then give their shaded faces instead of their image.
+pub fn bake_isolated_document(doc: &Document, faces: &[bool]) -> Option<Document> {
+    bake_with_faces(doc, None, faces)
+}
+
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a
 /// [`Document::with_placed_art`] copy), with its live geometry effects baked into plain paths;
 /// `None` when there is nothing to do.
@@ -2591,7 +2665,7 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
-    bake_node(doc, n)
+    crate::drawing_three_d_members(false, || bake_node(doc, n))
 }
 
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes
@@ -2697,6 +2771,11 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
+    bake_with_faces(doc, placing, &[])
+}
+
+/// [`bake`] with the `faces` of [`bake_isolated_document`].
+fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, faces: &[bool]) -> Option<Document> {
     let placed = doc.with_placed_art();
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
         let symbols = drawn_symbols(&placed);
@@ -2733,7 +2812,21 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
     let layers = d.layers.clone();
-    d.layers = layers.iter().map(|l| bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone())).collect();
+    let mut bake_layer = |l: &Arc<Node>| {
+        if !faces.contains(&true) {
+            return bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone());
+        }
+        let mut layer = l.clone();
+        for (c, faces) in Arc::make_mut(&mut layer).children_mut().into_iter().flatten().zip(faces) {
+            FACES.set(*faces);
+            if let Some(baked) = crate::group::taken_from_around(*faces, || one_deeper(|| bake_node(&mut d, c))) {
+                *c = Arc::new(baked);
+            }
+        }
+        layer
+    };
+    let layers = crate::drawing_three_d_members(false, || layers.iter().map(&mut bake_layer).collect());
+    d.layers = layers;
     Some(d)
 }
 
