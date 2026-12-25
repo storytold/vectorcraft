@@ -92,7 +92,7 @@ fn scale_art_option(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// A check box of the Artboard tool's option `key`, which is `on`; a click sets the other value.
-fn tool_check(app: &mut VectorcraftApp, ui: &mut Ui, key: &str, label: &str, on: bool) {
+fn tool_check(app: &mut VectorcraftApp, ui: &mut Ui, key: &str, label: &'static str, on: bool) {
     if let Some(next) = Checkbox::new(Bind::given(on)).label(label).show(ui).events.landed().cloned().filter(|next| *next != on) {
         app.run("tool.setOption", json!({ "key": key, "value": next })).ok();
     }
@@ -141,8 +141,8 @@ fn name_field(ui: &mut Ui, name: &str, target: egui::IdSalt) -> Option<String> {
 /// that each group leaves the bar on its own rank: the active artboard's preset and orientation, New
 /// Artboard, Delete Artboard and its name; Artboard Options and Rearrange All Artboards; the Transform link
 /// (the Transform panel in a popover); Move and Scale Artwork with Artboard, with Include Locked and Hidden
-/// between them while there is room for it; and the reference point with the artboard's X, Y, W and H. Each control runs the command its Properties panel or Transform panel
-/// counterpart runs. With `options` false (the bar's panel menu has its Artboard Options group off), the
+/// between them while there is room for it; and the reference point with the artboard's X, Y, W and H.
+/// Each control runs the command its Properties panel or Transform panel counterpart runs. With `options` false (the bar's panel menu has its Artboard Options group off), the
 /// groups other than the Transform link and the fields are left out; with `transform` false (its Transform
 /// group off), the link and the fields are. Returns false, and draws nothing, while another tool is in use.
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, transform: bool) -> bool {

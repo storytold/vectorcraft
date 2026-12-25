@@ -28,8 +28,8 @@ use crate::panels::{artboards, transform};
 /// Edit Artboards (the Artboard tool): a Transform section with the active artboard's reference
 /// point, position and size (a new W or H, preset or orientation goes to the selected artboards
 /// in one undo step, skipping locked artboards among the other selected ones), its preset and
-/// orientation, and Move and Scale Artwork with Artboard with Include Locked and Hidden between them; then an Artboards section with its
-/// name (edited to rename it), the Artboard Options icon, its Fill, Guide Label, display
+/// orientation, and Move and Scale Artwork with Artboard with Include Locked and Hidden between
+/// them; then an Artboards section with its name (edited to rename it), the Artboard Options icon, its Fill, Guide Label, display
 /// marks and Video Ruler Pixel Aspect Ratio (also for every selected artboard), New Artboard and Delete Artboard;
 /// Global with Artboard Options' three application preferences; and Quick Actions: Rearrange All and Exit back to the
 /// Selection tool.
