@@ -127,6 +127,13 @@ pub enum Item {
         clip: Path,
         children: Vec<Item>,
     },
+    /// The two objects a blend goes between, with `steps` evenly spaced steps from the first to
+    /// the last. The steps are not stored in the drawing. The objects are made of the same parts:
+    /// paths, compound paths with as many subpaths, and groups of those.
+    Blend {
+        ends: Box<[Item; 2]>,
+        steps: u32,
+    },
     Compound(Path),
     Path(Path),
     Text(Text),
@@ -162,6 +169,8 @@ pub struct Document {
 
 const KAPPA: f64 = 0.5522847498307936;
 const DEPTH: u8 = 64;
+/// Most steps the blends of one drawing make in all. One live blend draws at most this many (`MAX_BLEND_STEPS` in the document crate).
+const MAX_STEPS: usize = 100_000;
 
 /// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
@@ -212,9 +221,17 @@ struct Builder<'a> {
     attribute_bytes: usize,
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
-    /// Cubic segments of arrowheads still allowed, counted each time one is drawn. Starts at
-    /// `Limits::max_geometry`.
+    /// Cubic segments of arrowheads still allowed, counted for each line that has one. The steps of a
+    /// blend count theirs in `step_art`. Starts at `Limits::max_geometry`.
     arrow_geometry: usize,
+    /// Steps of blends still allowed. They are drawn from the blend later and are not built here.
+    /// Starts at [`MAX_STEPS`].
+    steps: usize,
+    /// Art still allowed in those steps ([`step_size`]). Starts at `Limits::max_geometry`.
+    step_art: usize,
+    /// Blends read so far, with or without their steps. A blend whose objects add to it holds
+    /// another one.
+    blends: usize,
     notes: BTreeMap<String, usize>,
     // Cache only local data by source record. Parent transforms and style overrides
     // are applied separately on each visit. Record sizes are charged by the parser.
@@ -262,6 +279,9 @@ impl<'a> Builder<'a> {
             // record is charged again each time its geometry is built.
             geometry: limits.max_geometry,
             arrow_geometry: limits.max_geometry,
+            steps: MAX_STEPS,
+            step_art: limits.max_geometry,
+            blends: 0,
             notes: BTreeMap::new(),
             frames: HashMap::new(),
             fonts: HashMap::new(),
@@ -312,6 +332,16 @@ impl<'a> Builder<'a> {
         }
         self.geometry -= n;
         Ok(())
+    }
+
+    /// Charge `steps` steps that hold `size` art each. False when they do not fit in what is left.
+    fn spend_steps(&mut self, steps: u32, size: usize) -> bool {
+        let steps = usize::try_from(steps).unwrap_or(usize::MAX);
+        let (Some(steps), Some(art)) = (self.steps.checked_sub(steps), self.step_art.checked_sub(size.saturating_mul(steps))) else {
+            return false;
+        };
+        (self.steps, self.step_art) = (steps, art);
+        true
     }
 
     fn refund_geometry(&mut self, n: usize) {
@@ -455,10 +485,11 @@ impl<'a> Builder<'a> {
             Step::Path { style, closed, even_odd } => Ok(self.path_item(id, style, closed, even_odd, matrix)?.into_iter().collect()),
             Step::Shape(shape) => Ok(self.shape_item(&shape, matrix)?.into_iter().collect()),
             Step::Symbol { class, matrix: local } => self.symbol(class, local, matrix),
-            Step::Blend([objects, first, last]) => {
-                self.note("blends were drawn without their steps");
+            Step::Blend { lists: [objects, first, last], steps } => {
                 let objects = self.list(objects);
                 self.spend_work(objects.len())?;
+                self.blends = self.blends.saturating_add(1);
+                let blends = self.blends;
                 let mut ends = [Vec::new(), Vec::new()];
                 let mut between = Vec::new();
                 for (i, &id) in objects.iter().enumerate() {
@@ -481,6 +512,20 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let [mut out, last] = ends;
+                // The files that were checked blend two objects made of the same parts. How the steps
+                // of other blends are made is not known. A blend left without its steps looks like plain
+                // objects here, so blends inside this one are counted.
+                let nested = self.blends != blends;
+                let size = if objects.len() == 2 && !nested && has_art(&out) { step_size(&out, &last) } else { None };
+                match steps.zip(size) {
+                    Some((steps, size)) => {
+                        if self.spend_steps(steps, size) {
+                            return Ok(vec![Item::Blend { ends: Box::new([one_item(out), one_item(last)]), steps }]);
+                        }
+                        self.note("blends past the safety limit were drawn without their steps");
+                    }
+                    None => self.note("blends were drawn without their steps"),
+                }
                 out.extend(between);
                 out.extend(last);
                 Ok(out)
@@ -513,7 +558,7 @@ impl<'a> Builder<'a> {
             Some(Rec::Path { style, closed, even_odd, .. }) => Step::Path { style: *style, closed: *closed, even_odd: *even_odd },
             Some(Rec::Shape(shape)) => Step::Shape(shape.clone()),
             Some(Rec::SymbolInstance { class, matrix }) => Step::Symbol { class: *class, matrix: *matrix },
-            Some(Rec::Blend { lists }) => Step::Blend(*lists),
+            Some(Rec::Blend { lists, steps }) => Step::Blend { lists: *lists, steps: *steps },
             Some(Rec::Text(text)) => Step::Text(text),
             Some(Rec::Image(image)) => Step::Image(*image),
             Some(Rec::Movie) => Step::Movie,
@@ -1775,10 +1820,75 @@ fn has_art(items: &[Item]) -> bool {
 fn has_drawable(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_drawable(kids),
+        Item::Blend { ends, .. } => has_drawable(&ends[..]),
         Item::Path(path) | Item::Compound(path) => !path.subpaths.is_empty() && (!matches!(path.fill, Fill::None) || path.stroke.is_some()),
         Item::Text(text) => text.runs.iter().any(|run| !run.text.is_empty()),
         Item::Image(_) => true,
     })
+}
+
+/// `items` as one object: a group, unless there is only one.
+fn one_item(mut items: Vec<Item>) -> Item {
+    match items.pop() {
+        Some(only) if items.is_empty() => only,
+        Some(last) => {
+            items.push(last);
+            Item::Group(items)
+        }
+        None => Item::Group(items),
+    }
+}
+
+/// How much art a step between the objects `a` and `b` holds at most, or `None` when they are not
+/// made of the same parts: paths, compound paths with as many subpaths, and groups of those.
+fn step_size(a: &[Item], b: &[Item]) -> Option<usize> {
+    if a.len() != b.len() {
+        return None;
+    }
+    a.iter().zip(b).try_fold(a.len(), |sum, pair| {
+        let size = match pair {
+            (Item::Group(a), Item::Group(b)) => step_size(a, b)?,
+            (Item::ClipGroup { clip: a, children: held_a }, Item::ClipGroup { clip: b, children: held_b })
+                if a.subpaths.len() == b.subpaths.len() =>
+            {
+                path_step_size(a, b).saturating_add(step_size(held_a, held_b)?)
+            }
+            (Item::Path(a), Item::Path(b)) => path_step_size(a, b),
+            (Item::Compound(a), Item::Compound(b)) if a.subpaths.len() == b.subpaths.len() => path_step_size(a, b),
+            _ => return None,
+        };
+        Some(sum.saturating_add(size))
+    })
+}
+
+/// [`step_size`] of two paths: the segments, subpaths, gradient stops, dash lengths and arrowhead
+/// segments of both, and the work of giving each pair of subpaths the same number of segments. For each segment that
+/// is added, the segments of the shorter subpath are looked at. When one of the two is closed, the
+/// blend also tries up to 512 starts, and a 64th of the longer subpath's segments more, and looks at
+/// all of its segments for each. A thousand of those looks count as one segment. An open subpath runs
+/// there and back to blend with a closed one, so it counts twice.
+fn path_step_size(a: &Path, b: &Path) -> usize {
+    let art = |path: &Path| {
+        let stops = match &path.fill {
+            Fill::Linear { stops, .. } | Fill::Radial { stops, .. } => stops.len(),
+            Fill::None | Fill::Solid(_) => 0,
+        };
+        let stroke = path.stroke.as_ref();
+        let dash = stroke.map_or(0, |stroke| stroke.dash.len());
+        let head = |arrow: &Option<Arc<Arrowhead>>| arrow.as_ref().map_or(0, |head| head.outline.cubics.len());
+        let heads = stroke.map_or(0, |stroke| head(&stroke.start_arrow).saturating_add(head(&stroke.end_arrow)));
+        [path_segments(path), path.subpaths.len(), stops, dash, heads].into_iter().fold(0, usize::saturating_add)
+    };
+    let looks = a.subpaths.iter().zip(&b.subpaths).map(|(a, b)| {
+        let segments = |sub: &Subpath| sub.cubics.len().saturating_mul(if !sub.closed && a.closed != b.closed { 2 } else { 1 });
+        let closed = a.closed || b.closed;
+        let (a, b) = (segments(a), segments(b));
+        let longer = a.max(b);
+        let starts = if closed { longer.min(512).saturating_add(longer / 64) } else { 0 };
+        a.min(b).saturating_mul(a.abs_diff(b)).saturating_add(starts.saturating_mul(longer))
+    });
+    let looks = looks.fold(0, usize::saturating_add);
+    art(a).saturating_add(art(b)).saturating_add(looks / 1000)
 }
 
 fn ord(a: f64, b: f64) -> (f64, f64) {
@@ -1800,7 +1910,7 @@ enum Step<'a> {
     Path { style: u32, closed: bool, even_odd: bool },
     Shape(ShapeRec),
     Symbol { class: u32, matrix: Matrix },
-    Blend([u32; 3]),
+    Blend { lists: [u32; 3], steps: Option<u32> },
     Text(&'a TextRec),
     Image(ImageRec),
     Movie,
@@ -1900,16 +2010,16 @@ mod tests {
                 Rec::List { ids: vec![1] },
                 Rec::List { ids: vec![2] },
                 Rec::List { ids: vec![2, 1] },
-                Rec::Blend { lists: [5, 3, 4] },
-                Rec::Blend { lists: [0, 3, 4] },
+                Rec::Blend { lists: [5, 3, 4], steps: None },
+                Rec::Blend { lists: [0, 3, 4], steps: None },
                 path(3.0),
                 Rec::Group { style: 0, elements: 0, xform: 0, clip: false },
                 // The first end is an empty group, and the last end is missing.
                 Rec::List { ids: vec![9, 8, 1] },
                 Rec::List { ids: vec![2, 8, 0] },
-                Rec::Blend { lists: [10, 4, 3] },
-                Rec::Blend { lists: [11, 3, 3] },
-                Rec::Blend { lists: [10, 0, 0] },
+                Rec::Blend { lists: [10, 4, 3], steps: None },
+                Rec::Blend { lists: [11, 3, 3], steps: None },
+                Rec::Blend { lists: [10, 0, 0], steps: None },
             ],
         };
         // With no paths to stand in for it, the empty group stays.
@@ -1926,6 +2036,170 @@ mod tests {
                 })
                 .collect();
             assert_eq!(found, expected, "record {blend}");
+        }
+    }
+
+    /// A blend of two paths (record 11), one between two paths and one path (12), one of three
+    /// objects (13), one without a step count (14), one that lost its last object (15), one between
+    /// the first blend and a path (17), and one of two groups of two paths (19). The groups are
+    /// empty, so the stored copies of their paths stand in for them. Then a blend between two blends
+    /// without a step count (21), and one between two groups that hold such a blend (25).
+    fn blends() -> RawFile {
+        let path = |x| {
+            let node = |a| crate::records::Node3 { a, cin: a, cout: a };
+            Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
+        };
+        let recs = vec![
+            path(1.0),
+            path(2.0),
+            path(3.0),
+            Rec::List { ids: vec![1, 2] },
+            Rec::List { ids: vec![3, 1] },
+            Rec::List { ids: vec![2] },
+            Rec::Group { style: 0, elements: 0, xform: 0, clip: false },
+            Rec::List { ids: vec![7, 2] },
+            Rec::List { ids: vec![1, 2, 3] },
+            Rec::List { ids: vec![1, 0] },
+            Rec::Blend { lists: [4, 0, 6], steps: Some(5) },
+            Rec::Blend { lists: [8, 5, 6], steps: Some(5) },
+            Rec::Blend { lists: [9, 0, 0], steps: Some(5) },
+            Rec::Blend { lists: [4, 0, 6], steps: None },
+            Rec::Blend { lists: [10, 0, 0], steps: Some(5) },
+            Rec::List { ids: vec![11, 3] },
+            Rec::Blend { lists: [16, 0, 0], steps: Some(4) },
+            Rec::List { ids: vec![7, 7] },
+            Rec::Blend { lists: [18, 5, 4], steps: Some(6) },
+            Rec::List { ids: vec![14, 14] },
+            Rec::Blend { lists: [20, 0, 0], steps: Some(4) },
+            Rec::List { ids: vec![14] },
+            Rec::Group { style: 0, elements: 22, xform: 0, clip: false },
+            Rec::List { ids: vec![23, 23] },
+            Rec::Blend { lists: [24, 0, 0], steps: Some(4) },
+        ];
+        RawFile { version: 9, names: vec![], block_id: 0, props_id: 0, fallback: None, recs }
+    }
+
+    /// Where the paths of `item` start, with `steps(first last)` for a blend and brackets for a group.
+    fn outline(item: &Item) -> String {
+        let all = |items: &[Item]| items.iter().map(outline).collect::<Vec<_>>().join(" ");
+        match item {
+            Item::Path(path) => path.subpaths[0].start[0].to_string(),
+            Item::Group(kids) => format!("[{}]", all(kids)),
+            Item::Blend { ends, steps } => format!("{steps}({})", all(&ends[..])),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_blend_of_two_like_objects_keeps_its_steps() {
+        let file = blends();
+        let without = "blends were drawn without their steps";
+        for (id, expected, warning) in [
+            (11, "5(1 2)", None),
+            (12, "3 1 2", Some(without)),
+            (13, "1 2 3", Some(without)),
+            (14, "1 2", Some(without)),
+            (15, "1", Some(without)),
+            (17, "5(1 2) 3", Some(without)),
+            (19, "6([3 1] [1 2])", None),
+            (21, "1 2 1 2", Some(without)),
+            (25, "[1 2] [1 2]", Some(without)),
+        ] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let items = builder.one(id, IDENTITY).expect("blend");
+            assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), expected, "record {id}");
+            assert!(builder.notes.keys().map(String::as_str).eq(warning), "record {id}: {:?}", builder.notes);
+        }
+    }
+
+    #[test]
+    fn blend_steps_past_the_limit_are_left_out_with_a_warning() {
+        let file = blends();
+        // Each of the 5 steps of one blend counts 5: itself, and the subpath and the segment of each
+        // of the two paths.
+        for (art, steps, expected) in [(50, 10, "5(1 2) 5(1 2)"), (49, 10, "5(1 2) 1 2"), (50, 9, "5(1 2) 1 2"), (24, 10, "1 2 1 2")] {
+            let mut builder = Builder::new(&file, &Limits { max_geometry: art, ..Limits::default() });
+            builder.steps = steps;
+            let mut items = builder.one(11, IDENTITY).expect("first blend");
+            items.extend(builder.one(11, IDENTITY).expect("second blend"));
+            assert_eq!(items.iter().map(outline).collect::<Vec<_>>().join(" "), expected, "{art} {steps}");
+            let warned = builder.notes.contains_key("blends past the safety limit were drawn without their steps");
+            assert_eq!(warned, (art, steps) != (50, 10), "{art} {steps}");
+        }
+    }
+
+    #[test]
+    fn only_objects_of_the_same_parts_blend() {
+        let path = || Item::Path(Path { subpaths: vec![], even_odd: false, fill: Fill::None, stroke: None });
+        let group = |n: usize| Item::Group((0..n).map(|_| path()).collect());
+        let clip = |n: usize| Item::ClipGroup {
+            clip: Path { subpaths: vec![], even_odd: false, fill: Fill::None, stroke: None },
+            children: (0..n).map(|_| path()).collect(),
+        };
+        let compound = |n: usize| {
+            let empty = Subpath { start: [0.0; 2], cubics: vec![], closed: false };
+            Item::Compound(Path { subpaths: vec![empty; n], even_odd: false, fill: Fill::None, stroke: None })
+        };
+        let image = || Item::Image(Image { origin: [0.0; 2], right: [1.0, 0.0], down: [0.0, 1.0], color: None, file: Arc::default() });
+        let clipped_by = |clip: Item| match clip {
+            Item::Compound(clip) => Item::ClipGroup { clip, children: vec![path()] },
+            other => other,
+        };
+        let blend = || Item::Blend { ends: Box::new([path(), path()]), steps: 1 };
+        let nested = |n| Item::Group(vec![path(), group(n)]);
+        for (a, b, same) in [
+            (compound(2), compound(2), true),
+            (compound(2), compound(3), false),
+            (compound(1), path(), false),
+            (clipped_by(compound(2)), clipped_by(compound(2)), true),
+            (clipped_by(compound(2)), clipped_by(compound(3)), false),
+            (image(), image(), false),
+            (group(2), group(2), true),
+            (group(2), group(3), false),
+            (nested(2), nested(2), true),
+            (nested(2), nested(1), false),
+            (clip(2), clip(2), true),
+            (clip(2), clip(1), false),
+            (clip(2), group(2), false),
+            (group(1), path(), false),
+            (blend(), blend(), false),
+        ] {
+            assert_eq!(step_size(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_some(), same, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_counts_all_that_it_copies() {
+        let line = |n| Subpath { start: [0.0; 2], cubics: vec![[[1.0; 2]; 3]; n], closed: false };
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let plain = Path { subpaths: vec![line(1)], even_odd: false, fill: Fill::None, stroke: None };
+        let long = |n| Item::Path(Path { subpaths: vec![line(n)], ..plain.clone() });
+        let closed = |n| Item::Path(Path { subpaths: vec![Subpath { closed: true, ..line(n) }], ..plain.clone() });
+        let compound = |lens: [usize; 2]| Item::Compound(Path { subpaths: lens.map(line).to_vec(), ..plain.clone() });
+        let stops = vec![Stop { offset: 0.0, color: black }; 40];
+        let shaded = Path { fill: Fill::Radial { cx: 0.5, cy: 0.5, stops }, ..plain.clone() };
+        let stroked = |dash: Vec<f64>, heads: [Option<usize>; 2]| {
+            let [start_arrow, end_arrow] = heads.map(|head| head.map(|n| Arc::new(Arrowhead { outline: line(n) })));
+            Path { stroke: Some(Stroke { color: black, width: 1.0, dash, start_arrow, end_arrow }), ..plain.clone() }
+        };
+        let dashed = stroked(vec![1.0; 20], [None, None]);
+        let arrowed = stroked(vec![], [Some(30), Some(7)]);
+        let clip = |clip: &Path| Item::ClipGroup { clip: clip.clone(), children: vec![Item::Path(plain.clone())] };
+        for (case, a, b, size) in [
+            ("stops", clip(&shaded), clip(&plain), 50),
+            ("shaded", Item::Path(shaded), long(1), 45),
+            ("dashed", Item::Path(dashed), long(1), 25),
+            ("arrowheads", Item::Path(arrowed), long(1), 42),
+            // 2000 segments are added to the shorter path of 1000.
+            ("unequal", long(1000), long(3000), 1 + 1001 + 3001 + 2000),
+            // 527 starts of 1000 segments, then 558 starts of 3000 beside the 2000 segments added.
+            ("closed", closed(1000), closed(1000), 1 + 1001 + 1001 + 527),
+            ("closed and unequal", closed(1000), closed(3000), 1 + 1001 + 3001 + 2000 + 1674),
+            // There and back, the open path has 2000 segments, so 1000 are added and 543 starts tried.
+            ("open and closed", long(1000), closed(1000), 1 + 1001 + 1001 + 1000 + 1086),
+            ("crossed", compound([1000, 3000]), compound([3000, 1000]), 1 + 4002 + 4002 + 4000),
+        ] {
+            assert_eq!(step_size(&[a], &[b]), Some(size), "{case}");
         }
     }
 

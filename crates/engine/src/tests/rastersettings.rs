@@ -457,6 +457,70 @@ fn expand_rasterize_then_transform_matches_canvas() {
     }
 }
 
+/// PDF export and Expand Appearance keep the image that Rasterize makes of type or an image when a
+/// Transform effect follows it, and place it where the canvas draws it: turned about the center of
+/// the art.
+#[test]
+fn a_rasterized_letter_or_image_exports_and_expands_turned_by_the_transform_after_it() {
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+    // A letter, or an image of 5 × 5 pixels in colors of their own, 24 pt wide, with a Rasterize effect.
+    let made = |letter: bool| {
+        let mut s = session();
+        let n = if letter {
+            id(&s.execute("text.create", &json!({"x": 50, "y": 100, "text": "R", "size": 40})).unwrap())
+        } else {
+            let mut png = vec![];
+            image::RgbImage::from_fn(5, 5, |x, y| image::Rgb([x as u8 * 50, y as u8 * 50, 90]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let blob = vectorcraft_doc::ImageBlob::new("image/png", png);
+            let mut made = NodeId(0);
+            s.edit("Place", |d, _| {
+                let key = blob.content_key();
+                d.images.insert(key.clone(), blob);
+                let xf = craft_geom::Affine::translate((50.0, 60.0)) * craft_geom::Affine::scale(4.8);
+                let image = vectorcraft_doc::ImageObject { key, width: 5, height: 5, xf, link: None, placement: Default::default(), pixels: None };
+                made = d.alloc_id();
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, vectorcraft_doc::Node::new(made, NodeKind::Image(Box::new(image)))).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            made
+        };
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [n.0]})).unwrap();
+        (s, n)
+    };
+    for letter in [true, false] {
+        let (s, _) = made(letter);
+        let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+        let (w, h, xf, png, _) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert!(w > 20 && h > 20, "letter: {letter}, {w} × {h}");
+
+        let (mut s, n) = made(letter);
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 30}, "ids": [n.0]})).unwrap();
+        let d = s.doc().unwrap().doc.clone();
+        let (_, maps) = vectorcraft_render::rasterize_stage(&d, d.node(n).unwrap()).expect("the canvas moves the image");
+        let [map] = maps[..] else { panic!("one place: {maps:?}") };
+        let turn = craft_geom::Affine::rotate(-30f64.to_radians());
+        let off = map.as_coeffs()[..4].iter().zip(&turn.as_coeffs()[..4]).filter(|(a, b)| (*a - *b).abs() > 1e-9).count();
+        assert_eq!(off, 0, "letter: {letter}, a turn by 30 degrees: {map:?}");
+        let check = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
+            let (w2, h2, xf2, png2, _) = rasterized(d, n);
+            assert_eq!((w2, h2), (w, h), "letter: {letter}, {what}");
+            assert!(png2 == png, "letter: {letter}, {what}: the same pixels");
+            let want = map * xf;
+            let off = xf2.as_coeffs().iter().zip(&want.as_coeffs()).filter(|(a, b)| (*a - *b).abs() > 1e-6).count();
+            assert_eq!(off, 0, "letter: {letter}, {what}: {xf2:?} {want:?}");
+        };
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        check(&flat, &flat.layers[0].children().unwrap()[0], "PDF export");
+        s.execute("effect.expandAppearance", &json!({"ids": [n.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        check(d, d.node(n).unwrap(), "Expand Appearance");
+    }
+}
+
 /// With copies, the Transform effect after Rasterize places the one image on the original and on
 /// each copy: Expand Appearance and PDF export make a group of the image placed by each copy's
 /// map, the last copy lowest and the original on top, as the canvas draws it, all on the pixels
@@ -618,6 +682,42 @@ fn a_long_list_of_placed_images_exports_one_image() {
         // The rectangle and its stroke, over 50..91 by 49.75..80.75 pt, moved by `n` pt.
         let x = 50.0 + n as f64;
         assert!((b.x0 - x).abs() < 1.5 && (b.y0 - 49.75).abs() < 1.5 && (b.x1 - x - 41.0).abs() < 1.5, "{n}: {b:?}");
+    }
+}
+
+/// A Rasterize effect after the Transform effect that places the image of an earlier one exports as
+/// the image Object › Rasterize makes of the object without it: at its own resolution, not at the
+/// finer one of the earlier effect. A Transform effect after it moves that image.
+#[test]
+fn a_rasterize_after_a_placed_image_exports_at_its_own_resolution() {
+    let raster = |ppi: u32| json!({"useDocumentResolution": false, "resolution": ppi, "background": "white"});
+    let object = |effects: &[(&str, Value)]| {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        for (effect, params) in effects {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [r.0]})).unwrap();
+        }
+        s
+    };
+    let placed = [("rasterize", raster(150)), ("distort.transform", json!({"rotate": 30}))];
+    let mut s = object(&placed);
+    s.execute("object.rasterize", &json!({"ppi": 36, "background": "white"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (w, h, xf, png, _) = rasterized(d, &d.layers[0].children().unwrap()[0]);
+
+    for moved in [0.0, 20.0] {
+        let mut list = placed.to_vec();
+        list.push(("rasterize", raster(36)));
+        if moved > 0.0 {
+            list.push(("distort.transform", json!({"moveH": moved})));
+        }
+        let flat = crate::flatten_raster_effects(&object(&list).doc().unwrap().doc).unwrap();
+        let (w2, h2, xf2, png2, _) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert_eq!((w2, h2), (w, h), "moved by {moved}");
+        assert!(png2 == png, "the same pixels, moved by {moved}");
+        let want = craft_geom::Affine::translate((moved, 0.0)) * xf;
+        let near = xf2.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6);
+        assert!(near, "{xf2:?} {want:?}");
     }
 }
 
