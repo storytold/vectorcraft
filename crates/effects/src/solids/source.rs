@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, RepeatKind};
 
 use super::{MAX_MEMBERS, Scope, geometry, is_container, members, mesh_paint, profile, region, reshape_members, solid_paints};
 use crate::{GeomContext, is_geometry, is_pathfinder};
@@ -68,13 +68,61 @@ fn needs(n: &Node) -> bool {
     false
 }
 
+/// The fewest objects that [`Resolver::list`] counts of `members`, `depth` levels into the contents
+/// of an envelope, once the envelope is evaluated, and whether each member leaves at least one.
+/// Counting stops past [`MAX_MEMBERS`]. Members that may leave none are not counted: hidden ones,
+/// guides, those with effects of their own or that paint nothing, type, symbol instances and
+/// clipping paths, and those deeper than [`MAX_DEPTH`]. The limit on the work bounds what these
+/// make ([`MAX_WORK`]). `placed` is whether `members` are the source of a repeat or the keys of a
+/// blend, whose copies can be turned or scaled: only Specified Steps blends keep their steps then,
+/// and a Repeater, laid out again, isn't counted.
+pub(super) fn fewest_objects(doc: Option<&Document>, members: &[Arc<Node>], depth: usize, placed: bool) -> (usize, bool) {
+    let (mut fewest, mut every) = (0usize, true);
+    for n in members {
+        let here = if !n.visible || n.is_guide() || has_effects(n) || depth > MAX_DEPTH { 0 } else { fewest_of(doc, n, depth, placed) };
+        fewest = fewest.saturating_add(here);
+        every &= here > 0;
+        if fewest > MAX_MEMBERS {
+            break;
+        }
+    }
+    (fewest, every)
+}
+
+/// [`fewest_objects`] for the visible object `n` without effects.
+fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> usize {
+    let inside = |members: &[Arc<Node>], placed| fewest_objects(doc, members, depth + 1, placed);
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => usize::from(n.appearance.items.iter().any(crate::paints)),
+        NodeKind::Repeat(r) => match (&r.kind, inside(r.repeated(), true)) {
+            // A Repeater may place one source at a time.
+            (RepeatKind::Repeater(_), (_, true)) if !placed => r.instances(doc),
+            (RepeatKind::Repeater(_), _) | (_, (0, _)) => 0,
+            (_, (each, _)) => r.instances(doc).saturating_mul(each),
+        },
+        NodeKind::Blend { children, spec } => {
+            let (keys, every) = inside(children, true);
+            let keeps_steps = !placed || matches!(spec.spacing, BlendSpacing::Steps(_));
+            if !every || !keeps_steps || keys > MAX_MEMBERS {
+                return keys;
+            }
+            vectorcraft_doc::blend::blend_steps(children, spec).into_iter().fold(keys, usize::saturating_add)
+        }
+        NodeKind::Envelope { content, .. } => inside(content, placed).0,
+        _ if n.clips() => inside(kids(n).get(1..).unwrap_or_default(), placed).0,
+        // A Shaper group's original shapes are not drawn.
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => inside(n.editing_children(), placed).0,
+        _ => 0,
+    }
+}
+
 /// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
 /// is one [`resolves`] takes, otherwise a group with `n`'s id, appearance and transparency holding
 /// that art (a symbol instance's symbol art from `doc`). A Shaper group becomes a plain group
 /// without its original shapes, which are not drawn, so the first piece of the art made from it is
-/// not taken for them. An error names what can't be resolved: an image, a missing symbol, art
-/// nested or numbering past the limits, or a clipping path too complex to cut the art with. `label`
-/// is the effect's name. The art is cut for the solid effect `n` carries ([`resolve_for`]).
+/// not taken for them. An error names what can't be resolved: an image, a missing symbol, art nested
+/// or numbering past the limits, or a clipping path too complex to cut the art with. `label` is the
+/// effect's name. The art is cut for the solid effect `n` carries ([`resolve_for`]).
 pub(crate) fn resolve<'a>(doc: Option<&Document>, n: &'a Node, label: &str) -> Result<Cow<'a, Node>, String> {
     let every_fill = super::solid(&n.appearance.effects).is_some_and(|(_, fx)| super::is_plane(&fx.id));
     resolve_for(doc, n, label, every_fill)
@@ -272,10 +320,14 @@ impl Resolver<'_> {
                 Ok(self.list(&steps, depth + 1)?.0)
             }
             NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-                // Counted before the copies are made, as a blend's steps are.
-                if let NodeKind::Repeat(r) = &n.kind
-                    && self.leaves.saturating_add(r.instances(self.doc)) > MAX_MEMBERS
-                {
+                // Counted before the copies are made, as a blend's steps are. An envelope makes those
+                // of the repeats and blends in it as it bends them.
+                let made = match &n.kind {
+                    NodeKind::Repeat(r) => r.instances(self.doc),
+                    NodeKind::Envelope { content, .. } => fewest_objects(self.doc, content, 0, false).0,
+                    _ => 0,
+                };
+                if self.leaves.saturating_add(made) > MAX_MEMBERS {
                     return Err(self.too_many());
                 }
                 // Evaluation reserves each object before it makes it, out of what the limit has left.
@@ -317,9 +369,9 @@ impl Resolver<'_> {
 
     /// The visible members of `children` as plain art: images refused, guides and the original
     /// shapes of a Shaper group among them left out, objects that [`resolves`] takes resolved into
-    /// groups with their transparency and geometry effects, groups holding them rebuilt. Also
-    /// whether any member changed: a group whose members did not is kept as it is. Each object is
-    /// visited once.
+    /// groups with their transparency and geometry effects, groups holding them rebuilt. Also whether
+    /// any member changed: a group whose members did not is kept as it is. Each object is visited
+    /// once.
     fn list(&mut self, children: &[Arc<Node>], depth: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
         let mut out = Vec::with_capacity(children.len());
         let mut changed = false;

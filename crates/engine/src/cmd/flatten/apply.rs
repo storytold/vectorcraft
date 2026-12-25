@@ -1270,6 +1270,8 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool, grid: effects:
     if b.shapes.is_empty() {
         return None;
     }
+    // Art that opaque art covers shows nowhere: its outline would only cut what covers it.
+    b.leave_out_hidden(&elems);
     // An unclipped full raster needs no regions.
     let whole = o.balance <= 0.0 && !o.clip_complex_regions;
     // Nor does one that splits into more regions than the balance allows: the build stops at the
@@ -2621,6 +2623,8 @@ pub(crate) fn mask_drops_on<'a>(
 
     // Mount the resources used by placed artwork under their private names.
     vectorcraft_doc::cancel::check()?;
+    // Name the brush owners in mounted resources, expanded art and rendered copies.
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     let mounted = doc.with_bitmap_placed_art().0;
     let doc = mounted.as_ref();
     vectorcraft_doc::cancel::check()?;

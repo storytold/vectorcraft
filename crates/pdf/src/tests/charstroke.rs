@@ -47,7 +47,6 @@ fn character_and_object_strokes_on_type_keep_join_and_dashes() {
 /// and in a group, a knockout group and a symbol. Without the stroke, the type is left out.
 #[test]
 fn type_whose_miter_spike_reaches_the_page_is_written() {
-    use std::sync::Arc;
     use vectorcraft_doc::{Knockout, Symbol};
 
     for mitered in [true, false] {

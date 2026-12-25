@@ -144,8 +144,9 @@ fn ends(c: &CubicBez, short2: f64) -> (Vec2, Vec2) {
 /// divide by the missing speed, which leaves points that aren't finite. A handle that is almost on
 /// its end turns the curve on the spot, between the points the fit is checked at. What is left out is
 /// so short that the stroke only turns there ([`Expander::turn`]). It doesn't depend on the
-/// tolerance, which would make the stroke's shape depend on it.
-fn sharp_start(c: &CubicBez) -> Option<(f64, Vec<Vec2>)> {
+/// tolerance, which would make the stroke's shape depend on it. The lengths below are those of a
+/// curve that `c` is `enlarged` times larger than.
+fn sharp_start(c: &CubicBez, enlarged: f64) -> Option<(f64, Vec<Vec2>)> {
     /// The longest handle that counts as on its end, also as a share of the curve's size.
     const ON_END: f64 = 2e-3;
     const ON_END_SHARE: f64 = 1e-4;
@@ -159,11 +160,11 @@ fn sharp_start(c: &CubicBez) -> Option<(f64, Vec<Vec2>)> {
     const CLOSER: f64 = 0.75;
     const SAMPLES: i32 = 80;
     const STEP: f64 = 0.5;
-    let size = [c.p1, c.p2, c.p3].iter().map(|p| (*p - c.p0).hypot()).fold(0.0, f64::max);
-    if c.p1.distance(c.p0) > ON_END.min(ON_END_SHARE * size).max(SHORT2.sqrt()) || is_collinear(c) {
+    let size = [c.p1, c.p2, c.p3].iter().map(|p| (*p - c.p0).hypot()).fold(0.0, f64::max) / enlarged;
+    if c.p1.distance(c.p0) / enlarged > ON_END.min(ON_END_SHARE * size).max(SHORT2.sqrt()) || is_collinear(c) {
         return None;
     }
-    let goes = LEFT_OUT.min(LEFT_OUT_SHARE * size);
+    let goes = LEFT_OUT.min(LEFT_OUT_SHARE * size) * enlarged;
     let within = |t: f64| c.eval(t).distance(c.p0) <= goes;
     let mut end = 1e-9;
     while end < 0.25 && within(end) {
@@ -327,12 +328,14 @@ impl Expander<'_> {
         if c.p1 == c.p0 && c.p2 == c.p0 && c.p3 == c.p0 {
             return;
         }
-        let cutoff = if self.trim { OUTLINE_TOL } else { self.tol };
+        // Every turn whose inner side runs backward by more than this is found, trimmed or not: a part
+        // that stays when trimming ([`Expander::keep`]) needs a contour of its own as well.
+        let cutoff = if self.trim { self.tol.min(OUTLINE_TOL) } else { self.tol };
         let short2 = SHORT2 * self.enlarged.powi(2);
         // A curve too small to have directions goes straight between its turns, if any.
         if [c.p0, c.p1, c.p2].iter().all(|p| (c.p3 - *p).hypot2() <= short2) {
             let mut join = self.style.join;
-            for p in folds(&c, self.tol.min(cutoff) * self.enlarged).unwrap_or_else(|| vec![c.p3]) {
+            for p in folds(&c, cutoff * self.enlarged).unwrap_or_else(|| vec![c.p3]) {
                 self.line_joined(join, p);
                 join = Join::Round;
             }
@@ -343,7 +346,10 @@ impl Expander<'_> {
         self.dir = t0.normalize();
         // What is left out of the curve at an end that turns too sharply is a turn on the spot.
         let whole = without_tiny_handles(c, short2);
-        let (start, end) = (sharp_start(&whole), sharp_start(&reversed(&whole)));
+        // When trimming, an enlarged stroke is cut into the parts it has at its own size, so that the
+        // same ones are trimmed.
+        let enlarged = if self.trim { self.enlarged } else { 1.0 };
+        let (start, end) = (sharp_start(&whole, enlarged), sharp_start(&reversed(&whole), enlarged));
         let c = match (&start, &end) {
             // Without a handle too short to count, a curve can be straight.
             (None, None) => whole,
@@ -354,9 +360,9 @@ impl Expander<'_> {
         }
         // A nearly straight fold can still make a tight turn. Classify it on the
         // curve before replacing it with straight segments.
-        let parts = if is_collinear(&c) { Vec::new() } else { tight_parts(&c, self.half, cutoff, self.tol) };
+        let parts = if is_collinear(&c) { Vec::new() } else { tight_parts(&c, self.half, cutoff, self.keep, self.tol) };
         if parts.is_empty()
-            && let Some(turns) = folds(&c, self.tol.min(cutoff))
+            && let Some(turns) = folds(&c, cutoff)
         {
             // A curve along a line: where it turns back it is round, as a very tight curve is.
             for p in turns {
@@ -597,7 +603,7 @@ struct Tight {
     t1: f64,
     /// The side it turns toward: 1 along [`normal`], −1 against it.
     side: f64,
-    /// How far its inner side runs backward.
+    /// How far its inner side runs backward, as [`backward_run`] measures it.
     back: f64,
     /// Where each two neighboring normals cross on that side (no farther out than half the
     /// width), in the direction of travel, without the points a line through the others passes.
@@ -618,8 +624,9 @@ pub(super) fn may_turn_tightly(c: &CubicBez, d1: &QuadBez, half: f64) -> bool {
 }
 
 /// The parts of `c` that turn tighter than `half`, in order, leaving out those whose inner parallel
-/// curve runs backward by no more than `cutoff`. The retained inner edge is fitted at `tol`.
-fn tight_parts(c: &CubicBez, half: f64, cutoff: f64, tol: f64) -> Vec<Tight> {
+/// curve runs backward by no more than `cutoff`. Whether one runs backward by more than `keep` does
+/// not depend on `cutoff` ([`backward_run`]). `tol` is how closely the inner edge follows the centers.
+fn tight_parts(c: &CubicBez, half: f64, cutoff: f64, keep: f64, tol: f64) -> Vec<Tight> {
     let d1 = c.deriv();
     if !may_turn_tightly(c, &d1, half) {
         return vec![];
@@ -666,7 +673,7 @@ fn tight_parts(c: &CubicBez, half: f64, cutoff: f64, tol: f64) -> Vec<Tight> {
     let mut close = |open: &mut Option<(f64, f64)>, t1: f64| {
         if let Some((t0, side)) = open.take() {
             let (t0, t1) = (if t0 <= EDGE { 0.0 } else { t0 }, if t1 >= 1.0 - EDGE { 1.0 } else { t1 });
-            out.extend(centers(c, [t0, t1], side, half, cutoff, tol).map(|(back, centers)| Tight { t0, t1, side, back, centers }));
+            out.extend(centers(c, [t0, t1], side, half, [cutoff, keep], tol).map(|(back, centers)| Tight { t0, t1, side, back, centers }));
         }
     };
     for w in at.windows(2) {
@@ -779,24 +786,32 @@ fn turn_steps(c: &CubicBez, [t0, t1]: [f64; 2], side: f64, turn: f64) -> Option<
     Some(steps)
 }
 
+/// How far the inner side of a tight part runs backward: the length of the line through its points
+/// at the part's `steps` ([`turn_steps`]), half the width out on side `side`. Finer steps measure a
+/// little more.
+fn backward_run(steps: &[(Point, Vec2)], side: f64, half: f64) -> f64 {
+    let offset = |(p, d): (Point, Vec2)| p + normal(d) * (side * half);
+    steps.windows(2).map(|w| offset(w[0]).distance(offset(w[1]))).sum()
+}
+
 /// How far the inner side of a tight part of curve `c` runs backward, and the centers
 /// ([`Tight::centers`]) it turns around, each with an offset of up to `tol` toward the curve for the
-/// far contour. The lobe qualifies at `cutoff` before the centers are
-/// fitted at the requested tolerance.
-fn centers(c: &CubicBez, range: [f64; 2], side: f64, half: f64, cutoff: f64, tol: f64) -> Option<(f64, Vec<(Point, Vec2)>)> {
+/// far contour. `None` for a part that runs backward by no more than `cutoff`. One that runs backward
+/// by more than `keep` in the steps that `cutoff` takes is measured in the steps that `keep` takes,
+/// so that a stroke and an enlarged copy of it, whose `keep` is as much larger, trim the same parts
+/// at any tolerance.
+fn centers(c: &CubicBez, range: [f64; 2], side: f64, half: f64, [cutoff, keep]: [f64; 2], tol: f64) -> Option<(f64, Vec<(Point, Vec2)>)> {
     let turn_at = |distance: f64| (2.0 * (1.0 - (distance / half).min(1.0)).acos()).max(MIN_TURN);
-    let detect_turn = turn_at(cutoff);
-    let mut steps = turn_steps(c, range, side, detect_turn)?;
-    let offset = |(p, d): (Point, Vec2)| p + normal(d) * (side * half);
-    let back: f64 = steps.windows(2).map(|w| offset(w[0]).distance(offset(w[1]))).sum();
+    let steps = turn_steps(c, range, side, turn_at(cutoff))?;
+    let mut back = backward_run(&steps, side, half);
     if back <= cutoff {
         return None;
     }
-    let fit_turn = turn_at(tol);
-    if fit_turn < detect_turn
-        && let Some(refined) = turn_steps(c, range, side, fit_turn)
+    if keep > cutoff
+        && back > keep
+        && let Some(steps) = turn_steps(c, range, side, turn_at(keep))
     {
-        steps = refined;
+        back = backward_run(&steps, side, half);
     }
     let cross = |w: &[(Point, Vec2)]| {
         let ((p, d), (q, e)) = (w[0], w[1]);
@@ -840,9 +855,10 @@ mod tests {
         // flattens. Its radius stays less than the stroke's half-width of 4.
         let c = CubicBez::new((0.0, 0.0), (1.0 / 12.0, 0.0), (1.0 / 6.0, 1.0 / 12.0), (0.25, 0.25));
         let cutoff = OUTLINE_TOL;
-        let coarse = tight_parts(&c, 4.0, cutoff, cutoff);
-        let fine = tight_parts(&c, 4.0, cutoff, cutoff / 1000.0);
+        let parts = |tol: f64| tight_parts(&c, 4.0, tol, cutoff, tol);
+        let (coarse, fine) = (parts(cutoff), parts(cutoff / 1000.0));
         assert_eq!((coarse.len(), fine.len()), (1, 1), "the same lobe qualifies at both tolerances");
+        assert_eq!(coarse[0].back, fine[0].back, "and is measured alike");
         let exact = Point::new(0.0, 0.125);
         let error = |part: &Tight| part.centers[0].0.distance(exact);
         assert!(error(&fine[0]) < error(&coarse[0]) / 4.0, "coarse error {}, fine error {}", error(&coarse[0]), error(&fine[0]));
@@ -874,8 +890,8 @@ mod tests {
         // curvature peaks near 0.155 at t = 0.443 and stays below 0.114 at every grid and speed
         // probe, so a half width of 8.8 turns tighter than the peak and than no probe.
         let c = CubicBez::new((0.0, 0.0), (100.0 / 3.0, 0.0), (-25.0 / 3.0, -64.0 / 3.0), (87.0, 43.0 / 3.0));
-        let parts = tight_parts(&c, 8.8, 0.01, 0.01);
+        let parts = tight_parts(&c, 8.8, 0.01, 0.01, 0.01);
         assert!(parts.iter().any(|p| p.t0 < 0.443 && 0.443 < p.t1), "{:?}", parts.iter().map(|p| (p.t0, p.t1)).collect::<Vec<_>>());
-        assert!(tight_parts(&c, 5.0, 0.01, 0.01).is_empty(), "a half width below the tightest turn has room");
+        assert!(tight_parts(&c, 5.0, 0.01, 0.01, 0.01).is_empty(), "a half width below the tightest turn has room");
     }
 }
