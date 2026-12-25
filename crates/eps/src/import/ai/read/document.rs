@@ -1,12 +1,12 @@
 use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
-use super::legacy_object::{is_legacy_text, name_legacy_slots};
+use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
-    Structure, Swatch, Unit, V, obj,
+    Structure, Swatch, Tok, Unit, V, obj,
 };
 use crate::import::ai::NameEncoding;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
@@ -22,6 +22,20 @@ fn ruler_unit(v: u8) -> Option<Unit> {
         6 => Unit::Pixels,
         _ => return None,
     })
+}
+
+/// Gives the drawn art each live envelope in the layers of `doc` took the place of the envelope's
+/// own properties (name, transparency, opacity mask…): some are written after the envelope's `XP`,
+/// and the art put back in the envelope's place has them too.
+fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
+    if drawn.is_empty() {
+        return;
+    }
+    let places = doc.index_paths(drawn.iter().map(|(id, _)| *id));
+    for (id, art) in drawn {
+        let Some(envelope) = places.get(id).and_then(|at| doc.node_at(at)) else { continue };
+        *art = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+    }
 }
 
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
@@ -142,9 +156,9 @@ pub(super) fn crops_are_artboards(creator: &[u8]) -> bool {
 /// The `AI Auto Rasterize` dictionary of the `/Document` (Document Raster Effects Settings) into
 /// `doc`: `dpi.` the resolution (`/Int`, 1 to 2400), `mask`, `alis` and `spot` the clipping mask,
 /// anti-aliasing and Preserve Spot Colors (`/Bool`), `padd` the room added around the object
-/// (`/Real`, points), and `colr` the color model and background (`/Int`: 0 the document's model on
-/// white, 4 the document's model, transparent, 6 grayscale, transparent). A value of another type,
-/// out of range or not one of these leaves the setting as it is.
+/// (`/Real`, points), and `colr` the color model and background (`/Int`: 0 RGB or 1 CMYK on white, 4
+/// RGB or 5 CMYK, transparent, all four read as the document's model, and 6 grayscale, transparent).
+/// A value of another type, out of range or not one of these leaves the setting as it is.
 fn raster_settings(r: &Obj, doc: &mut Document) {
     use vectorcraft_doc::rastersettings::{MAX_ADD_AROUND, RasterColorModel};
     use vectorcraft_doc::setup::Background;
@@ -165,13 +179,225 @@ fn raster_settings(r: &Obj, doc: &mut Document) {
         s.add_around = pad;
     }
     let model = match typed(r, "colr", "Int") {
-        Some(0.0) => Some((RasterColorModel::Document, Background::White)),
-        Some(4.0) => Some((RasterColorModel::Document, Background::Transparent)),
+        Some(0.0 | 1.0) => Some((RasterColorModel::Document, Background::White)),
+        Some(4.0 | 5.0) => Some((RasterColorModel::Document, Background::Transparent)),
         Some(6.0) => Some((RasterColorModel::Grayscale, Background::Transparent)),
         _ => None,
     };
     if let Some((model, background)) = model {
         (s.color_model, s.background) = (model, background);
+    }
+}
+
+/// Finds the resolution [`raster_settings`] reads (`dpi.` of the `AI Auto Rasterize` dictionary) in
+/// the tokens of the editing data, for the art styles: they come before the `/Document`.
+#[derive(Default)]
+pub(super) struct RasterPpi {
+    /// The entry being read.
+    entry: RasterEntry,
+    /// The dictionaries being read, the innermost last (at most [`MAX_DEPTH`]).
+    open: Vec<RasterDict>,
+    /// The resolution: `None` when no `/Document` gives one, NaN when one gives one that isn't read
+    /// or two give different ones.
+    pub found: Option<f64>,
+}
+
+/// What [`RasterPpi`] keeps of a dictionary.
+#[derive(Default)]
+struct RasterDict {
+    /// Its type is `/Array`: its entries have no keys.
+    array: bool,
+    /// Its type is `/Document`.
+    document: bool,
+    /// Its type is one whose `X=` starts art the reader keeps apart, up to `X+`: an opacity mask or
+    /// text that was never updated.
+    keeps_art: bool,
+    /// It stands for such art, which no entry holds: the entry read when the art started.
+    art: Option<RasterEntry>,
+    /// Its first `dpi.`: NaN when its value isn't a resolution.
+    ppi: Option<f64>,
+    /// It had an `AI Auto Rasterize` entry: the document reads the first one.
+    settings: bool,
+    /// The `ppi` of the settings [`find_entry`] finds in it: its own entry's dictionary, else those
+    /// found in the first of the dictionaries it holds that has them.
+    found: Option<Option<f64>>,
+    /// The `[`s open in the entry being read.
+    brackets: usize,
+    /// The first dictionary the entry being read holds, as `Obj::obj` takes it: the `[`s open around
+    /// it and its `ppi`.
+    holds: Option<(usize, Option<f64>)>,
+    /// The first dictionary the entry being read holds that has settings: the `[`s open around it
+    /// and its `found`.
+    holder: Option<(usize, Option<f64>)>,
+}
+
+/// What [`RasterPpi`] keeps of a dictionary entry's values.
+#[derive(Default)]
+struct RasterEntry {
+    /// How many values were read.
+    count: usize,
+    /// The first value, when it is a number.
+    number: Option<f64>,
+    /// The second value is `/Int`.
+    int: bool,
+    /// The last value, when it is a string (in hex or not) or a name [`RasterPpi`] looks for.
+    last: RasterKey,
+    /// The last value is a name.
+    named: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum RasterKey {
+    #[default]
+    Other,
+    Dpi,
+    Settings,
+    Array,
+    Document,
+    KeepsArt,
+}
+
+impl RasterEntry {
+    /// Take the next value: `text` that of a string or name, `named` for a name.
+    fn value(&mut self, text: &[u8], named: bool) {
+        self.int |= self.count == 1 && named && text == b"Int";
+        self.count = self.count.saturating_add(1);
+        self.last = match text {
+            b"dpi." => RasterKey::Dpi,
+            b"AI Auto Rasterize" => RasterKey::Settings,
+            b"Array" => RasterKey::Array,
+            b"Document" => RasterKey::Document,
+            _ if text == b"Mask" || text == LEGACY_TEXT.as_bytes() => RasterKey::KeepsArt,
+            _ => RasterKey::Other,
+        };
+        self.named = named;
+    }
+}
+
+impl RasterPpi {
+    pub fn token(&mut self, tok: &Tok<'_>) {
+        match tok {
+            Tok::Num(v) => {
+                if self.entry.count == 0 {
+                    self.entry.number = Some(*v);
+                }
+                self.entry.value(b"", false);
+            }
+            Tok::Str(text) | Tok::Hex(text) => self.entry.value(text, false),
+            Tok::Name(text) => self.entry.value(text, true),
+            Tok::Word(b"[") => {
+                self.entry.value(b"", false);
+                if let Some(d) = self.open.last_mut() {
+                    d.brackets = d.brackets.saturating_add(1);
+                }
+            }
+            Tok::Word(b"]") => {
+                self.entry.value(b"", false);
+                if let Some(d) = self.open.last_mut().filter(|d| d.brackets > 0) {
+                    // A dictionary inside the array isn't one the entry holds.
+                    d.holds = d.holds.filter(|(brackets, _)| *brackets < d.brackets);
+                    d.holder = d.holder.filter(|(brackets, _)| *brackets < d.brackets);
+                    d.brackets -= 1;
+                }
+            }
+            Tok::Word(b",") => self.end_entry(),
+            Tok::Word(b":") => {
+                let ty = if self.entry.named { self.entry.last } else { RasterKey::Other };
+                self.entry = RasterEntry::default();
+                self.open_dict(RasterDict {
+                    array: ty == RasterKey::Array,
+                    document: ty == RasterKey::Document,
+                    keeps_art: ty == RasterKey::KeepsArt,
+                    ..RasterDict::default()
+                });
+            }
+            // The art's own dictionaries have closed: this one closes nothing.
+            Tok::Word(b";") if self.open.last().is_some_and(|d| d.art.is_some()) => {}
+            Tok::Word(b";") => {
+                // A last entry without a `,` is one when it ends with a name, as in `obj::close`.
+                if self.entry.named && self.open.last().is_some_and(|d| !d.array) {
+                    self.end_entry();
+                }
+                let closed = self.open.pop();
+                // The dictionary is a value of the entry around it.
+                self.entry = RasterEntry::default();
+                self.entry.value(b"", false);
+                let Some(closed) = closed else { return };
+                if let Some(d) = self.open.last_mut().filter(|d| d.art.is_none()) {
+                    d.holds.get_or_insert((d.brackets, closed.ppi));
+                    if let Some(ppi) = closed.found {
+                        d.holder.get_or_insert((d.brackets, ppi));
+                    }
+                } else if closed.document {
+                    self.found = match (self.found, closed.found.flatten()) {
+                        (Some(a), Some(b)) if a != b => Some(f64::NAN),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
+            // A number the file leaves out, which the reader keeps as a value.
+            Tok::Word(b"--") => self.entry.value(b"", false),
+            // Around art in a dictionary: the reader leaves the entry's values.
+            Tok::Word(b"X=") => {
+                if self.open.last().is_some_and(|d| d.keeps_art) {
+                    let art = Some(std::mem::take(&mut self.entry));
+                    self.open_dict(RasterDict { art, ..RasterDict::default() });
+                }
+            }
+            Tok::Word(b"X+") => {
+                if let Some(entry) = self.open.pop_if(|d| d.art.is_some()).and_then(|d| d.art) {
+                    self.entry = entry;
+                }
+            }
+            // Any other operator takes the entry's values: in art, those before it in the dictionary
+            // that keeps the art too.
+            Tok::Word(_) => {
+                self.entry = RasterEntry::default();
+                for d in self.open.iter_mut().rev() {
+                    (d.brackets, d.holds, d.holder) = (0, None, None);
+                    match &mut d.art {
+                        Some(entry) => *entry = RasterEntry::default(),
+                        None => break,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Add `d` to the dictionaries being read, leaving out the outermost past [`MAX_DEPTH`].
+    fn open_dict(&mut self, d: RasterDict) {
+        if self.open.len() >= MAX_DEPTH {
+            self.open.remove(0);
+        }
+        self.open.push(d);
+    }
+
+    /// End the entry being read: its last value is its key, as `obj::add_entry` takes it.
+    fn end_entry(&mut self) {
+        let entry = std::mem::take(&mut self.entry);
+        // How deep in the `/Document` it is, as [`find_holder`] counts (no further than it looks).
+        let around = self.open.iter().rev().take_while(|d| d.art.is_none()).take(MAX_HOLDER_DEPTH + 2).count();
+        let depth = around.saturating_sub(1);
+        let Some(d) = self.open.last_mut() else { return };
+        let (holds, holder) = (d.holds.take(), d.holder.take());
+        d.brackets = 0;
+        if d.found.is_none() {
+            d.found = holder.map(|(_, ppi)| ppi);
+        }
+        match entry.last {
+            RasterKey::Dpi if !d.array && d.ppi.is_none() => {
+                // Written as [`raster_settings`] reads it: a number, `/Int` and the key.
+                let read = entry.number.filter(|v| entry.count == 3 && entry.int && v.fract() == 0.0 && (1.0..=2400.0).contains(v));
+                d.ppi = Some(read.unwrap_or(f64::NAN));
+            }
+            RasterKey::Settings if !d.array && !std::mem::replace(&mut d.settings, true) => {
+                if let Some((_, ppi)) = holds.filter(|_| depth <= MAX_HOLDER_DEPTH) {
+                    d.found = Some(ppi);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -735,8 +961,16 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
 }
 
 impl Reader<'_> {
+    /// The swatch colors of the styles that are one paint, which the text document's characters name
+    /// for their fills and strokes, in the order of the styles' names.
+    pub(super) fn type_colors(&self) -> Vec<(&String, &(Paint, Option<super::Named>))> {
+        let mut colors: Vec<_> = self.styles.iter().filter_map(|(style, st)| Some((style, st.simple_color.as_ref()?))).collect();
+        colors.sort_by_key(|(style, _)| *style);
+        colors
+    }
+
     /// Style-only ink definitions, in a stable order after artwork and header definitions.
-    fn style_colors(&self) -> impl Iterator<Item = &super::Named> {
+    pub(super) fn style_colors(&self) -> impl Iterator<Item = &super::Named> {
         let mut styles: Vec<_> = self.styles.iter().collect();
         styles.sort_by_key(|(name, _)| *name);
         styles.into_iter().flat_map(|(_, style)| &style.named)
@@ -892,7 +1126,12 @@ impl<'a> Reader<'a> {
             self.ruler_units = outer.ruler_units;
         }
         self.names.absorb(outer.names);
-        for n in outer.custom_colors {
+        self.extend_custom_colors(outer.custom_colors);
+    }
+
+    /// Add custom colors up to the header's limit, keeping the first definition of each name.
+    pub(super) fn extend_custom_colors(&mut self, colors: impl IntoIterator<Item = super::Named>) {
+        for n in colors {
             if self.custom_colors.len() < super::directives::MAX_CUSTOM_COLORS && !self.custom_colors.iter().any(|c| c.name == n.name) {
                 self.custom_colors.push(n);
             }
@@ -1028,8 +1267,15 @@ impl<'a> Reader<'a> {
             n.extras_mut().colorize_clear_on_screen = kind == 2.0;
         }
         self.constraint_art(o);
+        if let Some(turn) = o.text("BBAccumRotation")
+            && let Some(id) = self.last_object().map(|n| n.id)
+        {
+            self.turned = Some((id, turn.trim().parse().unwrap_or(f64::NAN)));
+        }
         self.asset_art(o);
+        self.perspective_art(o);
         self.placed_page(o);
+        self.trace_dictionary(o);
         // A blend's key object or spine.
         if let Some(kind) = o.text("ShapeBlendPathType")
             && let Some(id) = self.last_object().map(|n| n.id)
@@ -1122,6 +1368,10 @@ impl<'a> Reader<'a> {
         if slot_of(n.name.as_deref()).is_some() {
             let id = n.id;
             self.slot_names.insert(id, name);
+        } else if n.extras().trace.is_some() {
+            // An Image Trace object keeps the name that makes it one.
+            let id = n.id;
+            self.trace_name = Some((id, name));
         } else {
             n.name = Some(name);
         }
@@ -1129,15 +1379,16 @@ impl<'a> Reader<'a> {
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
     /// (`CropAreaActive`, `/Int`: its index in the `ArtboardArray`, next to it), Document Raster
-    /// Effects Settings, its variable library (the first one read), its Objects on Path records and its
-    /// Asset Export collection. The artboards of a version 14 file, which has no `ArtboardArray`, are
-    /// its `CropAreaArray` ([`crop_area`]).
+    /// Effects Settings, its variable library (the first one read), its Objects on Path records, its
+    /// Asset Export collection and its perspective grid. The artboards of a version 14 file, which has
+    /// no `ArtboardArray`, are its `CropAreaArray` ([`crop_area`]).
     pub(super) fn document(&mut self, o: &Obj) {
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
         }
         self.constraint_data(o);
         self.asset_data(o);
+        self.perspective_data(o);
         if let Some(r) = find_entry(o, "AI Auto Rasterize", 0) {
             raster_settings(r, &mut self.doc);
         }
@@ -1549,6 +1800,7 @@ impl<'a> Reader<'a> {
                 appearance.scale_strokes(s);
                 appearance.scale_effects(s, vectorcraft_effects::scale_effect);
             }
+            appearance.keep_strokes_in_range();
             let id = u32::try_from(styles.len() + 1).unwrap_or(u32::MAX);
             ids.insert(name.clone(), id);
             let mut style = GraphicStyle { id, ..GraphicStyle::new(name, appearance) };
@@ -1558,6 +1810,19 @@ impl<'a> Reader<'a> {
             styles.push(style);
         }
         (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
+    }
+
+    /// An error that names everything in the data that isn't read, when there is any.
+    fn check_supported(&mut self) -> Result<(), String> {
+        if !self.unknown.is_empty() {
+            let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
+            self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+        }
+        if !self.unsupported.is_empty() {
+            let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
+            return Err(format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list)));
+        }
+        Ok(())
     }
 
     pub(super) fn finish(mut self) -> Result<Structure, String> {
@@ -1570,14 +1835,11 @@ impl<'a> Reader<'a> {
         for p in std::mem::take(&mut self.envelopes) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
-        if !self.unknown.is_empty() {
-            let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
-            self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+        // So does an Image Trace object, and its source image stays hidden.
+        if self.trace.take().is_some() {
+            self.warn(super::trace::DRAWN);
         }
-        if !self.unsupported.is_empty() {
-            let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
-            return Err(format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list)));
-        }
+        self.check_supported()?;
         if self.doc.layers.is_empty() {
             return Err("it has no layers".into());
         }
@@ -1591,10 +1853,15 @@ impl<'a> Reader<'a> {
             return Err("its large canvas scale comes after symbols that hold type".into());
         }
         self.order_symbols();
-        drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        self.unclip_deep_linked_type();
+        self.name_legacy_assets();
+        let keys = self.typed_blends.iter().flat_map(|b| &b.slots).copied().collect();
+        drop_commented_copies(&mut self.doc.layers, &self.hidden_ids, &keys);
         self.paint_slot_frames();
+        self.paint_symbol_frames();
         self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
+        self.finish_perspective();
         let mut held = std::collections::HashSet::new();
         fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
             held.insert(n.id);
@@ -1687,11 +1954,7 @@ impl<'a> Reader<'a> {
             }
             None => false,
         };
-        // The swatch colors of the styles that are one paint, which the text document's characters
-        // name for their fills and strokes, in the order of the styles' names.
-        let mut type_colors: Vec<(&String, &(Paint, Option<super::Named>))> =
-            self.styles.iter().filter_map(|(style, st)| Some((style, st.simple_color.as_ref()?))).collect();
-        type_colors.sort_by_key(|(style, _)| *style);
+        let type_colors = self.type_colors();
         let type_named: Vec<super::Named> = type_colors.iter().filter_map(|(_, (_, named))| named.clone()).collect();
         let renamed = self.file_swatches(&mut doc, own_palette, &type_named);
         let type_colors: Vec<(String, Paint)> = type_colors
@@ -1774,7 +2037,22 @@ impl<'a> Reader<'a> {
         let (bindings, bindings_skipped) = (variables.bindings, variables.bindings_skipped);
         // Symbols that hold instances of themselves can't be drawn: those instances go before the
         // layers are compared with the page.
+        let mut frames_of_left_keys = vec![];
         if !doc.symbols.is_empty() {
+            // Merging objects would leave the own art of a blend that waits for its type, hidden, among
+            // the art round it: that art leaves first, and the blends keep their drawn steps.
+            if !self.typed_blends.is_empty() && doc.layers_too_deep() {
+                let waiting = super::super::blend::TypedBlends { blends: std::mem::take(&mut self.typed_blends), budget: 0 };
+                let slots = waiting.slots();
+                doc.walk(|n| {
+                    let name = n.name.as_deref().filter(|_| slots.contains(&n.id));
+                    frames_of_left_keys.extend(slot_of(name).flatten().map(|story| (story, slot_frame(name))));
+                });
+                let drawn = super::super::blend::DRAWN;
+                if waiting.settle(&mut doc, Some) > 0 && !warnings.iter().any(|w| w == drawn) {
+                    warnings.push(drawn.to_string());
+                }
+            }
             doc.limit_depth_noting(&mut warnings);
         }
         warnings.extend(self.names.notes());
@@ -1791,6 +2069,8 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        let mut envelopes_drawn = self.envelopes_drawn;
+        take_envelope_properties(&mut envelopes_drawn, &doc);
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {
             doc,
@@ -1799,7 +2079,7 @@ impl<'a> Reader<'a> {
             artboard,
             template: self.template,
             hidden_unread: self.hidden_unread,
-            unread: self.unread,
+            unread: self.unread.into_marks(),
             unread_elsewhere: self.unread_elsewhere,
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
@@ -1809,7 +2089,7 @@ impl<'a> Reader<'a> {
             placed_elsewhere: self.placed_elsewhere,
             placed_pages: self.placed_pages,
             placed_eps: self.placed_eps,
-            envelopes_drawn: self.envelopes_drawn,
+            envelopes_drawn,
             warped_type: super::super::envelope::WarpedType {
                 looks: self.warped_type,
                 dashed: self.dashed_type,
@@ -1821,6 +2101,8 @@ impl<'a> Reader<'a> {
                 alone: None,
                 type_clips: self.type_clips,
             },
+            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget },
+            frames_of_left_keys,
             styles_read,
             text_paints,
             page_widths: Default::default(),
@@ -1939,9 +2221,12 @@ pub(super) fn find_entry<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o 
     find_holder(o, key, depth).and_then(|h| h.obj(key))
 }
 
+/// How many dictionaries deep [`find_holder`] looks.
+const MAX_HOLDER_DEPTH: usize = 8;
+
 /// The dictionary that [`find_entry`] finds the entry `key` in: `o` or one it holds.
 fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
-    if depth > 8 {
+    if depth > MAX_HOLDER_DEPTH {
         return None;
     }
     if o.obj(key).is_some() {

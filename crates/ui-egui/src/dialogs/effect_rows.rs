@@ -379,7 +379,7 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::effect_params::{GAUSSIAN_BLUR, GLASS, RADIAL_BLUR, ROUGH_PASTELS, SCRIBBLE, TEXTURIZER};
+    use super::super::effect_params::{GAUSSIAN_BLUR, GLASS, RADIAL_BLUR, ROUGH_PASTELS, SCRIBBLE, SMART_BLUR, TEXTURIZER};
     use super::super::tests_warp::{json_fields, set};
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
@@ -500,16 +500,18 @@ mod tests {
         }
     }
 
-    /// Gaussian Blur's Radius and Radial Blur's Amount have a slider beside their number field. A drag to an end gives
-    /// that end, so the radius never becomes 0, and the live preview follows. A field refuses a number that the effect
-    /// draws as another one, and the Radius field takes a radius past the slider. OK stores the number, and the dialog
-    /// shows it again.
+    /// Gaussian Blur's Radius, Radial Blur's Amount and Smart Blur's Radius and Threshold have a slider beside their
+    /// number field. A drag to an end gives that end, so the radius never becomes 0, and the live preview follows. A
+    /// field refuses a number that the effect draws as another one, and Gaussian Blur's field takes a radius past the
+    /// slider. OK stores the number, and the dialog shows it again.
     #[test]
     fn blur_dialogs_have_a_slider_beside_their_field() {
         // The text typed last, the number it stores and the slider's value at it.
         let radius = ("Radius", "radius", 0.1, 250.0, 5.0, ("600 pt", 600.0, 250.0), (1000.0, 1001.0));
         let amount = ("Amount", "amount", 1.0, 100.0, 10.0, ("12.5", 12.5, 12.5), (100.0, 101.0));
-        for (effect, row) in [(GAUSSIAN_BLUR, radius), (RADIAL_BLUR, amount)] {
+        let smart_radius = ("Radius", "radius", 0.1, 100.0, 3.0, ("62.5 pt", 62.5, 62.5), (100.0, 101.0));
+        let threshold = ("Threshold", "threshold", 1.0, 100.0, 25.0, ("12.25", 12.25, 12.25), (100.0, 101.0));
+        for (effect, row) in [(GAUSSIAN_BLUR, radius), (RADIAL_BLUR, amount), (SMART_BLUR, smart_radius), (SMART_BLUR, threshold)] {
             let (label, key, low, high, default, (text, typed, thumb), (most, past)) = row;
             let (mut panel, dialog, id) = open(effect);
             let near = |value: Option<f64>, want: f64| value.is_some_and(|v| (v - want).abs() < 1e-6);
@@ -558,6 +560,31 @@ mod tests {
         }
     }
 
+    /// Smart Blur's Threshold moves by a whole level on an arrow key in its field or on its slider, and a drag of the
+    /// slider stops at whole levels. The field also takes the levels below 1 that the effect draws, down to 0.1.
+    #[test]
+    fn smart_blurs_threshold_moves_by_whole_levels() {
+        let (mut panel, dialog, _) = open(SMART_BLUR);
+        let threshold = |panel: &Panel| json_fields(&panel.app(), dialog)["threshold"].as_f64().unwrap();
+        assert_eq!(threshold(&panel), 25.0);
+        panel.click_role("Threshold", Role::SPIN_BUTTON);
+        panel.key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(threshold(&panel), 26.0);
+
+        let rail = panel.rect_role("Threshold", Role::SLIDER);
+        panel.drag_hold_between(rail.center(), egui::pos2(rail.left() + rail.width() * 0.313, rail.center().y));
+        panel.release();
+        let dragged = threshold(&panel);
+        assert!(dragged > 1.0 && dragged < 50.0 && dragged.fract() == 0.0, "{dragged}");
+        panel.access_role("Threshold", Role::SLIDER, craft::ui::testing::focus::AccessActionKind::Focus);
+        panel.key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(threshold(&panel), dragged + 1.0);
+
+        set(&panel.app(), dialog, "threshold", json!(0.1));
+        assert_eq!(threshold(&panel), 0.1);
+        assert!(refuses(&panel, dialog, "threshold", 0.0));
+    }
+
     /// Near the left end of Gaussian Blur's slider, a drag reaches the radii below a point.
     #[test]
     fn gaussian_blurs_slider_reaches_radii_below_a_point() {
@@ -569,25 +596,92 @@ mod tests {
         assert!(radius > 0.1 && radius < 1.0, "{radius}");
     }
 
-    /// A blur saved with a number past what its field takes keeps it when OK is clicked without an edit.
-    #[test]
-    fn blur_dialogs_keep_a_stored_number_past_their_field() {
-        for (effect, key, stored) in [(GAUSSIAN_BLUR, "radius", 5000.0), (RADIAL_BLUR, "amount", 250.0)] {
-            let (mut panel, dialog, id) = open(effect);
-            panel.click("OK");
-            panel.frame();
-            panel.frame();
-            assert!(!still_open(&panel, dialog), "{effect}");
-            {
-                let mut app = panel.app();
-                let state = app.session.doc_mut().unwrap();
-                let doc = std::sync::Arc::make_mut(&mut state.doc);
-                doc.node_mut(id).unwrap().appearance.effects[0].params[key] = json!(stored);
+    /// A rectangle that has `effect` with `params` over its own, with its id and no dialog open.
+    fn saved(effect: &str, params: &Value) -> (Panel, NodeId) {
+        let (mut panel, dialog, id) = open(effect);
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert!(!still_open(&panel, dialog), "{effect}");
+        {
+            let mut app = panel.app();
+            let state = app.session.doc_mut().unwrap();
+            let doc = std::sync::Arc::make_mut(&mut state.doc);
+            let stored = &mut doc.node_mut(id).unwrap().appearance.effects[0].params;
+            for (key, value) in params.as_object().unwrap() {
+                stored[key] = value.clone();
             }
+        }
+        (panel, id)
+    }
+
+    /// The dialog that edits the first effect of the selection, an `effect`.
+    fn edit(panel: &mut Panel, effect: &str) -> DialogId {
+        panel.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        panel.frame();
+        panel.app().effect_dialogs.effect.as_ref().unwrap().id
+    }
+
+    /// Whether the dialog refuses `value` for its field `key`, as `ui.dialog.set` gives it.
+    fn refuses(panel: &Panel, dialog: DialogId, key: &str, value: f64) -> bool {
+        let app = panel.app();
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, key, json!(value))).is_err()
+    }
+
+    /// Crystallize's Cell Size goes from 3 to 300 points: a size typed past an end becomes that end, which the live
+    /// preview draws and OK stores, and `ui.dialog.set` is refused.
+    #[test]
+    fn a_distance_typed_past_its_range_becomes_the_nearer_end() {
+        const CRYSTALLIZE: &str = "pixelate.crystallize";
+        let (mut panel, dialog, id) = open(CRYSTALLIZE);
+        for (text, end) in [("900", 300.0), ("1", 3.0)] {
+            panel.click_role("Cell Size", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(text);
+            panel.key(Key::Tab, Modifiers::NONE);
+            assert_eq!(json_fields(&panel.app(), dialog)["cellSize"].as_f64(), Some(end), "{text} typed");
+            assert_eq!(live(&panel, id, CRYSTALLIZE)["cellSize"].as_f64(), Some(end), "{text} in the preview");
+        }
+        assert!(refuses(&panel, dialog, "cellSize", 301.0));
+        assert!(refuses(&panel, dialog, "cellSize", 2.0));
+        set(&panel.app(), dialog, "cellSize", json!(300.0));
+        panel.frame();
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert!(!still_open(&panel, dialog));
+        assert_eq!(live(&panel, id, CRYSTALLIZE)["cellSize"].as_f64(), Some(300.0));
+    }
+
+    /// A tile that Scale Strokes & Effects took past its range can be set up to the size reached and no further. The
+    /// same number stored without that record leaves the documented range.
+    #[test]
+    fn a_scaled_tile_keeps_the_sizes_up_to_the_one_reached() {
+        const MOSAIC: &str = "texture.mosaicTiles";
+        let (mut panel, _) = saved(MOSAIC, &json!({"tileSize": 240.0, "_scaled": {"tileSize": 240.0}}));
+        let dialog = edit(&mut panel, MOSAIC);
+        assert!(!refuses(&panel, dialog, "tileSize", 200.0));
+        assert!(refuses(&panel, dialog, "tileSize", 241.0));
+        let (mut panel, _) = saved(MOSAIC, &json!({"tileSize": 240.0}));
+        let dialog = edit(&mut panel, MOSAIC);
+        assert!(refuses(&panel, dialog, "tileSize", 200.0));
+        assert!(!refuses(&panel, dialog, "tileSize", 100.0));
+    }
+
+    /// An effect saved with a number past what its field takes keeps it when OK is clicked without an edit.
+    #[test]
+    fn dialogs_keep_a_stored_number_past_their_field() {
+        for (effect, key, stored) in [
+            (GAUSSIAN_BLUR, "radius", 5000.0),
+            (RADIAL_BLUR, "amount", 250.0),
+            (SMART_BLUR, "radius", 400.0),
+            (SMART_BLUR, "threshold", 250.0),
+            ("pixelate.crystallize", "cellSize", 900.0),
+        ] {
+            let (mut panel, id) = saved(effect, &json!({key: stored}));
             let undo = panel.app().session.active().unwrap().history.undo.len();
-            panel.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
-            panel.frame();
-            let dialog = panel.app().effect_dialogs.effect.as_ref().unwrap().id;
+            let dialog = edit(&mut panel, effect);
             panel.click("OK");
             panel.frame();
             panel.frame();

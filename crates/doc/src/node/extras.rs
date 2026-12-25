@@ -43,6 +43,17 @@ impl ClipPaintBounds {
     }
 }
 
+/// What a shape in evaluated art is from ([`NodeExtras::shape_source`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeSource {
+    /// The object it is an outline of: a number of its own for each type object, and for each path
+    /// without a fill whose strokes become shapes.
+    pub object: Option<u32>,
+    /// It draws only strokes: a stroke outlined as a filled path, or a shape apart from the object's
+    /// fills that its strokes paint.
+    pub stroke: bool,
+}
+
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,6 +75,11 @@ pub struct NodeExtras {
     /// copies of the art of the object's opacity mask copy it whole, read before the first effect.
     /// Copies keep it. Documents do not save it.
     pub mask_copied_whole: Option<bool>,
+    /// While an effect runs on the art of a group: this group is what one path draws with its own
+    /// geometry effects. A Transform effect treats it as that path: it copies one with a linked
+    /// opacity mask whole, mask included, and without copies it scales its raster effects and moves
+    /// its SVG filters. Copies keep it. Documents do not save it.
+    pub drawn_object: bool,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -75,6 +91,10 @@ pub struct NodeExtras {
     /// During AI import, this is the root art of an unlinked mask in the layer's reduced units.
     /// Documents do not save this flag.
     pub compact_unlinked_mask: bool,
+    /// During AI import, the id that the linked image of a placed file was read under. Copies keep it, also
+    /// those with ids of their own, so what the import knows of the placed file goes for them too.
+    /// Documents do not save it.
+    pub placed_image: Option<NodeId>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
     /// panel shows them; `view` is its [`crate::TraceView`] id, absent for the tracing result, and
     /// `split` the Split view's divider, [`crate::TraceView::split_of`]).
@@ -108,8 +128,16 @@ pub struct NodeExtras {
     /// effects still use the stroke row after an Envelope maps this path. Documents do not save
     /// this flag.
     pub outlined_text_stroke: bool,
+    /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
+    /// its members. Copies keep it. Documents do not save it.
+    pub shape_source: Option<ShapeSource>,
+    /// The fills of clipping type that an envelope takes apart: the strokes of its characters only
+    /// give an Outline Stroke effect their settings, and its glyph outlines get them as hidden
+    /// strokes. Documents do not save this flag.
+    pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
-    /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
+    /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
+    /// a coarse image of an EPS). A colorized image drawn reduced is smoothed all the same.
     pub pixelated: bool,
     /// Editable Shaper composition; the original art is retained in its source child.
     pub shaper: Option<Box<crate::shaper::ShaperSpec>>,
@@ -247,6 +275,15 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
+    /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
+    /// keeps such groups in the document, so files save it.
+    pub instance_art: bool,
+    /// As a placed document in the art that another one shows, what the Transform effects around it
+    /// and its own do to its art: the linear part of their map in the other document's file and of
+    /// their map where that file is placed, both in this object's own coordinates. Live evaluation
+    /// sets it ([`crate::placed_document::FileArt::around`]); documents do not save it.
+    pub placed_around: Option<Box<[Affine; 2]>>,
     /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
     /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
     /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
@@ -266,10 +303,12 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     baked_stroke_lobes: false,
     design_mask_link: None,
     mask_copied_whole: None,
+    drawn_object: false,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,
     compact_unlinked_mask: false,
+    placed_image: None,
     trace: None,
     wrap: None,
     auto_layer_name: None,
@@ -280,6 +319,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     inline_art: false,
     converted_type: false,
     outlined_text_stroke: false,
+    shape_source: None,
+    hidden_text_strokes: false,
     pixelated: false,
     shaper: None,
     graphic_style: None,
@@ -323,6 +364,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    instance_art: false,
+    placed_around: None,
     slicing_box: None,
     layout_box: None,
 };

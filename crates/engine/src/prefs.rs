@@ -87,6 +87,11 @@ pub struct Prefs {
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
+    /// General › Corner Tool Uses Last Corner Radius: on, a corner radius or kind set in a
+    /// panel, the Control bar, the Contextual Task Bar or the Corners pop-up while the Corner Tool
+    /// is active, and the radius a drag with the tool leaves, are what its next click cuts with.
+    /// Off (the default), the tool keeps its own radius and kind.
+    pub corner_tool_uses_last_radius: bool,
     /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
     /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
     /// a standalone make only while it is still the document's last edit.
@@ -121,7 +126,9 @@ pub struct Prefs {
     /// default.
     pub run_startup_scripts: bool,
     pub anti_aliased_artwork: bool,
-    /// General › Gradients › Show Contour Gradient Type.
+    /// General › Gradients › Show Contour Gradient Type: the Gradient and Properties panels offer
+    /// the Contour type. Off, they show it only for a paint that is a contour gradient. Commands
+    /// take contour gradients either way.
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
@@ -159,6 +166,10 @@ pub struct Prefs {
     /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
     /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
     pub convert_to_artboards_offset: f64,
+    /// Artboards Panel Click Selects the Artboard Tool: a plain click on an unlocked artboard's row in the
+    /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
+    /// keeps the tool in use.
+    pub artboards_panel_selects_tool: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -258,9 +269,9 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
-    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
-    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
-    /// default); off, Shift+Alt adds an anchor point like Alt.
+    /// Stored for older preferences files and scripts; nothing reads it. Shift+Alt with the Scissors
+    /// tool always splits an open path's variable-width profile between the two pieces or rotates a
+    /// closed path's profile, so widths stay in place.
     pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
@@ -291,6 +302,10 @@ pub struct Prefs {
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
+    /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
+    /// default), Alt at the release of the button decides between a copy and a move.
+    pub alt_drag_keeps_copy: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -368,7 +383,8 @@ pub struct Prefs {
     // Smart Guides
     /// Allow View snapping during tool gestures without changing individual modes.
     pub allow_snapping: bool,
-    /// Snap selection resizes to a size marked in the current document.
+    /// Snap selection resizes to a size marked in the current document. `select.markSizeReference` turns it on, and
+    /// `select.clearSizeReference` turns it off when no open document has a marked size left.
     pub snap_to_size_reference: bool,
     /// With Smart Guides on, snap to the edges and centers of the shown user slices.
     pub snap_to_slices: bool,
@@ -384,7 +400,10 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    /// Kept for saved preferences and `prefs.set`; nothing reads it. Shift and Alt over a curve always show its normals
+    /// with the Measure & Inspect tool.
     pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options › Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
@@ -547,9 +566,10 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
-    /// File Handling › Export Selection: one asset per object; an object inside another selected
-    /// object is part of that object's asset. The default for `multiple` when File › Export
-    /// Selection is invoked without that parameter. Off by default.
+    /// File › Export Selection… makes one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
+    /// is run without that parameter. It has no row in the Preferences window: File › Export
+    /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
@@ -995,6 +1015,7 @@ impl Default for Prefs {
             ease_arc_ends: false,
             keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
+            corner_tool_uses_last_radius: false,
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
@@ -1020,6 +1041,7 @@ impl Default for Prefs {
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
+            artboards_panel_selects_tool: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1066,6 +1088,7 @@ impl Default for Prefs {
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
             cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -1122,7 +1145,7 @@ impl Default for Prefs {
             anchor_path_labels: true,
             measurement_labels: true,
             measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: vectorcraft_tools::addons::measure_inspect::DIVISIONS,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,

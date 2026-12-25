@@ -878,7 +878,6 @@ impl Session {
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
-            scissors_cut_width_profile: self.prefs.scissors_cut_width_profile,
             select_width_edited_paths: self.prefs.select_width_edited_paths,
             width_start_arrow: self.prefs.width_tool_start_arrow,
             selection_tolerance: self.prefs.selection_tolerance,
@@ -896,6 +895,7 @@ impl Session {
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
             paintbrush_click_dot: self.prefs.paintbrush_click_draws_dot,
+            corner_tool_last_radius: self.prefs.corner_tool_uses_last_radius,
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
@@ -903,6 +903,8 @@ impl Session {
             snap_tolerance: self.prefs.snap_to_point_tolerance,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
+            alt_drag_keeps_copy: self.prefs.alt_drag_keeps_copy,
+            copy_shown: st.interaction.as_ref().is_some_and(|it| it.copy_shown),
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
             move_locked_with_artboard: self.prefs.move_locked_with_artboard,
             pen_rubber_band: self.prefs.pen_rubber_band,
@@ -914,7 +916,6 @@ impl Session {
             alignment_guides: self.prefs.alignment_guides,
             anchor_path_labels: self.prefs.anchor_path_labels,
             measurement_labels: self.prefs.measurement_labels,
-            measure_curve_normals: self.prefs.measure_curve_normals,
             measure_curve_normal_divisions: self.prefs.measure_curve_normal_divisions,
             transform_tools_guides: self.prefs.transform_tools_guides,
             spacing_guides: self.prefs.spacing_guides,
@@ -951,6 +952,7 @@ impl Session {
             precise_cursors: view.precise,
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
+            interaction_base: st.interaction.as_ref().map(|it| (&*it.selection, it.revision)),
         };
         let tool = if lender {
             let Some(tool) = &mut self.lender else { return R::default() };
@@ -1042,6 +1044,8 @@ impl Session {
     /// the selection ([`Self::tool_moves_selection`]): only the last preview of the run is applied.
     /// The drag that opens the move or copy is recognized as soon as it is fed, so later drags
     /// in the batch hold their previews. The decision is made again after each event that is not a drag.
+    /// Applied or held, a preview of the batch is not on show until the batch ends, so a copy that Alt
+    /// asked for and let go of within it is not kept ([`ToolContext::copy_shown`]).
     /// Feeding stops after a sample that fails, that asks the frontend for more than a status
     /// message, or that leaves the tool computing an edit on another thread, so the frontend acts
     /// on it before the samples after it.
@@ -1053,6 +1057,7 @@ impl Session {
         let mut fed = 0;
         let mut holds = self.holds_previews || self.sampled_previews_held();
         let outer = std::mem::replace(&mut self.holds_previews, holds);
+        self.feeds_samples = true;
         for ev in evs {
             fed += 1;
             if ev.kind != PointerKind::Drag && !outer {
@@ -1089,6 +1094,11 @@ impl Session {
         }
         self.holds_previews = outer;
         let held = if outer { Ok(vec![]) } else { self.apply_sampled_preview() };
+        self.feeds_samples = false;
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.copy_shown |= it.preview_copied;
+        }
+        self.measure_queued_copy();
         let r = match (failed, held) {
             (Some(e), _) | (None, Err(e)) => Err(e),
             (None, Ok(more)) => {
@@ -1476,16 +1486,22 @@ impl Session {
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
         }
+        let released = keep && ev.kind == PointerKind::Up;
         let r = self.take_tool_panic().and_then(|()| {
             // A gesture may change options (Alt-drag sizes a Liquify brush): keep them.
-            if keep && ev.kind == PointerKind::Up {
+            if released {
                 self.keep_tool_settings();
             }
+            // So may the tool once it hears that its edit has run (the radius a Corner Tool drag left).
+            let notified = released && acts.iter().any(|a| matches!(a, Action::Notify(_)));
             let mut ui = kept_first;
             ui.extend(self.apply_actions(acts)?);
+            if notified {
+                self.keep_tool_settings();
+            }
             Ok(with_status(ui, settled))
         });
-        let kept = if keep && ev.kind == PointerKind::Up { self.keep_cut_off_drag() } else { Ok(vec![]) };
+        let kept = if released { self.keep_cut_off_drag() } else { Ok(vec![]) };
         let r = r.and_then(|mut ui| {
             ui.extend(kept?);
             Ok(ui)
@@ -2789,14 +2805,16 @@ impl Session {
 
     /// Before the press or double-click `ev`, give the tool the release that never came of the drag
     /// it has open, when it is a selection tool, which then takes `ev` on the moved art, or when it
-    /// does not see `ev` because Cmd lends another tool for it. Any other tool takes `ev` with its
-    /// drag open.
+    /// does not see `ev` because Cmd lends another tool for it. The Corner Tool gets it too with
+    /// General › Corner Tool Uses Last Corner Radius on, so that `ev` cuts with the radius that drag
+    /// left. Any other tool takes `ev` with its drag open.
     fn end_lost_drag(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         let presses = matches!(ev.kind, PointerKind::Down | PointerKind::DoubleClick | PointerKind::TripleClick);
         if !presses || self.open_press_drag().is_none() {
             return Ok(vec![]);
         }
-        if vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
+        let leaves_radius = self.prefs.corner_tool_uses_last_radius && self.tool.id() == vectorcraft_tools::addons::corner_tool::ID;
+        if leaves_radius || vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
             return self.release_lost_press(view);
         }
         Ok(vec![])
@@ -2905,6 +2923,9 @@ impl Session {
                         && !nine_slice_guide_preview(&cmd, &p)
                     {
                         self.queue_tool_preview(cmd, p)?;
+                        if !self.feeds_samples {
+                            self.measure_queued_copy();
+                        }
                         continue;
                     }
                     if holds {
@@ -3023,6 +3044,20 @@ impl Session {
         Ok(ui)
     }
 
+    /// With Alt-Drag Keeps the Copy When Alt Is Released First on, whether a drag can show a copy decides
+    /// what its next move without Alt does ([`ToolContext::copy_shown`]). With Real-time Drawing off, a
+    /// queued copy is therefore measured here until one has shown: after each move, or once for a batch
+    /// of samples. The canvas reuses the measurement for its outlines.
+    fn measure_queued_copy(&mut self) {
+        if !self.prefs.alt_drag_keeps_copy {
+            return;
+        }
+        let queued = self.active().and_then(|st| st.interaction.as_ref()).filter(|it| it.preview_queued && !it.copy_shown);
+        if let Some((cmd, p)) = queued.and_then(|it| it.preview.clone()).filter(|(cmd, p)| crate::session::previews_copy(cmd, p)) {
+            self.deferred_feedback(&cmd, &p);
+        }
+    }
+
     /// Replaces the shown preview with a command to apply when the tool commits.
     fn queue_tool_preview(&mut self, cmd: String, p: Value) -> Result<()> {
         self.clear_deferred_overlay_cache();
@@ -3049,6 +3084,7 @@ impl Session {
             it.preview = Some((cmd, p));
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
+            it.preview_copied = false;
             it.clear_preview_commands();
             it.repeater_last = None;
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
