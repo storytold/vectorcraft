@@ -33,6 +33,8 @@ pub struct FamilyTool {
     id: &'static str,
     start: Option<Point>,
     last: Point,
+    /// Where the pointer was at the last drag event, before snapping: the size label goes by it.
+    raw: Point,
     mods: Mods,
     began: bool,
     pub closed: bool,
@@ -99,6 +101,7 @@ impl FamilyTool {
             id,
             start: None,
             last: Point::ZERO,
+            raw: Point::ZERO,
             mods: Mods::default(),
             began: false,
             closed: false,
@@ -330,6 +333,7 @@ impl Tool for FamilyTool {
             }
             PointerKind::Drag => {
                 let Some(mut s) = self.start else { return vec![] };
+                self.raw = ev.pos;
                 let pos = self.snap.drag(cx, ev.pos, self.leave(cx, s, ev.mods).as_ref());
                 let ev = &PointerEvent { pos, ..*ev };
                 crate::shape::space_moves(&mut s, &mut self.last, ev, self.began);
@@ -459,7 +463,7 @@ impl Tool for FamilyTool {
             // An arc's or a grid's along the Constrain Angle's axes, as it is drawn.
             let r = turned_box(s, self.last, self.mods, cx.constrain_angle).0;
             let (w, h) = if self.id == "spiral" { ((self.last - s).x.abs(), (self.last - s).y.abs()) } else { (r.width(), r.height()) };
-            o.push(Overlay::Measure { p: past_mark(cx, self.last), text: cx.size_label(w, h) });
+            o.push(Overlay::Measure { p: past_mark(cx, self.raw), text: cx.size_label(w, h) });
         }
         o
     }
@@ -847,6 +851,28 @@ mod tests {
                 let turned = offset(deg);
                 assert!((turned.0 - straight.0).abs() < 1e-6 && (turned.1 - straight.1).abs() < 1e-6, "{id} at {deg}: {turned:?}, not {straight:?}");
             }
+        }
+    }
+
+    /// A drag whose corner snaps away from the pointer keeps its label right of and below the pointer, where the
+    /// crosshair is, and still measures to the snapped corner: here a gridline up and left of the pointer.
+    #[test]
+    fn a_drags_label_stays_by_the_pointer_when_the_corner_snaps_away() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: false, measurement_labels: true, snap_to_grid: true, force_snap_to_grid: true, ..cx(&d, &s, &p) };
+        let (from, to, snapped) = (Point::new(100.0, 100.0), Point::new(226.0, 226.0), Point::new(200.0, 200.0));
+        for id in ["arc", "spiral", "rectangularGrid", "polarGrid", "lineSegment", "rectangle", "ellipse"] {
+            let mut t = crate::create(id);
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, from.x, from.y));
+            t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+            let o = t.overlays(&c);
+            let label = o.iter().find_map(|o| if let Overlay::Measure { p, text } = o { Some((*p, text.clone())) } else { None });
+            let (at, text) = label.expect("a label");
+            assert_eq!(at, past_mark(&c, to), "{id}");
+            let want = if id == "lineSegment" { c.segment_measure_label(from, snapped) } else { c.size_label(100.0, 100.0) };
+            assert_eq!(text, want, "{id}");
         }
     }
 

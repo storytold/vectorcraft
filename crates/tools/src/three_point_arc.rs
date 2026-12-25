@@ -480,7 +480,9 @@ impl Tool for ThreePointArcTool {
                         o.push(Overlay::Line { a: c - Vec2::new(arm, 0.0), b: c + Vec2::new(arm, 0.0), color, dashed: false });
                         o.push(Overlay::Line { a: c - Vec2::new(0.0, arm), b: c + Vec2::new(0.0, arm), color, dashed: false });
                         if cx.measurement_labels {
-                            o.push(Overlay::Measure { p: past_mark(cx, p), text: format!("R: {}", cx.len(arc.radius)) });
+                            // By the pointer itself, which the third point can snap away from.
+                            let at = self.raw.map_or(p, |(raw, _)| raw);
+                            o.push(Overlay::Measure { p: past_mark(cx, at), text: format!("R: {}", cx.len(arc.radius)) });
                         }
                     }
                     // A pointer on an end gives no third point yet, so no label.

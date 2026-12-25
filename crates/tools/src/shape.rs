@@ -110,6 +110,8 @@ pub struct ShapeTool {
     id: &'static str,
     start: Option<Point>,
     last: Point,
+    /// Where the pointer was at the last drag event, before snapping: the size label goes by it.
+    raw: Point,
     mods: Mods,
     began: bool,
     pub sides: u32,
@@ -212,6 +214,7 @@ impl ShapeTool {
             id,
             start: None,
             last: Point::ZERO,
+            raw: Point::ZERO,
             mods: Mods::default(),
             began: false,
             sides: 6,
@@ -802,6 +805,7 @@ impl Tool for ShapeTool {
             PointerKind::Drag => {
                 let Some(mut s) = self.start else { return vec![] };
                 let raw = ev.pos;
+                self.raw = raw;
                 let pos = self.snap.drag(cx, ev.pos, self.leave(cx, s, ev.mods).as_ref());
                 let ev = &PointerEvent { pos, ..*ev };
                 // The inner radius of the star the last drag showed, with the ratio it drew with:
@@ -1120,7 +1124,7 @@ impl Tool for ShapeTool {
             o.push(Overlay::Measure { p: *p, text: text.clone() });
         }
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
-            let p = past_mark(cx, self.last);
+            let p = past_mark(cx, self.raw);
             let text = if self.id == "lineSegment" {
                 let (a, b) = tangent.unwrap_or_else(|| line_endpoints(s, self.last, self.mods.alt));
                 cx.segment_measure_label(a, b)
