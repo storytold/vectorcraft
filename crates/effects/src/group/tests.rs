@@ -3920,10 +3920,17 @@ fn the_art_of_a_shaper_group_keeps_its_first_piece() {
     filled.appearance.items = black().items;
     let below = filled.appearance.items.len();
     filled.appearance.set_contents_at(below);
-    for (case, g) in [("copies", copies()), ("filled", filled)] {
+    // The left and right ends of the paths each draws, the lowest first: the face and its copy, and
+    // the fill, which paints both original shapes and the face, below the face.
+    let faces: [(&str, Node, &[(f64, f64)]); 2] =
+        [("copies", copies(), &[(0.0, 10.0), (20.0, 30.0)]), ("filled", filled, &[(5.0, 15.0), (10.0, 20.0), (5.0, 15.0), (5.0, 15.0)])];
+    for (case, g, want) in faces {
         let art = evaluate_container(None, &g).unwrap();
         assert!(art.extras().shaper.is_none(), "{case}");
-        assert_eq!(art.children().unwrap().len(), 2, "{case}");
+        let mut ends = vec![];
+        art.walk(&mut |c| ends.extend(c.path_data().and_then(PathData::bounds).map(|b| (b.x0, b.x1))));
+        let same = ends.len() == want.len() && ends.iter().zip(want).all(|(e, w)| (e.0 - w.0).abs() < 0.01 && (e.1 - w.1).abs() < 0.01);
+        assert!(same, "{case}: {ends:?}");
     }
     let (got, bounds) = combined(vec![Arc::new(copies())], "pathfinder.add");
     let b = bounds.unwrap();
