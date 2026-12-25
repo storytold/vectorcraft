@@ -1936,11 +1936,12 @@ fn rectangle_tool() -> (VectorcraftApp, egui::Context, craft::behavior::CanvasVi
     (app, ctx, xf)
 }
 
-/// The bounds of the paths in the active document.
+/// The bounds of the paths in the active document. Each of them has to have a fill or a stroke that draws.
 fn drawn_paths(app: &VectorcraftApp) -> Vec<Rect> {
     let mut found = vec![];
     app.session.active().unwrap().doc.walk(|n| {
         if n.path_data().is_some() {
+            assert!(n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke(), "a path draws nothing: {:?}", n.geometric_bounds());
             found.extend(n.geometric_bounds());
         }
     });
@@ -7436,6 +7437,31 @@ fn a_flip_during_a_press_waits_for_the_release() {
     assert_eq!(app.session.journal.last().unwrap().0, "path.freehand", "the stroke ends with the Paintbrush");
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.session.tool_id(), "eraser", "the frame after the release");
+}
+
+/// With Use Pressure Pen on, a pen that lands lightly and then presses harder without moving has Bloat work at the
+/// harder pressure while it is held.
+#[test]
+fn a_still_pen_pressed_harder_works_harder() {
+    let (mut app, stylus, ctx) = pen_app();
+    app.session.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 100, "height": 100})).unwrap();
+    app.select_tool("bloat");
+    app.session.set_tool_option("usePressure", &json!(true));
+    let at = app.canvas_view().unwrap().to_screen(Point::new(400.0, 250.0));
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    stylus.set(tip(0.25));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), button(true)]);
+    stylus.set(tip(0.75));
+    // Half a second of the frames egui counts as a sixtieth of a second each.
+    for _ in 0..30 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    frame(&mut app, &ctx, vec![button(false)]);
+    let (command, params) = app.session.journal.last().unwrap().clone();
+    assert_eq!(command, "object.liquify");
+    let pressures: Vec<f64> = params["points"].as_array().unwrap().iter().map(|p| p[2].as_f64().unwrap()).collect();
+    assert!(pressures.len() > 1, "the hold adds to the stroke: {pressures:?}");
+    assert!(pressures[1..].iter().all(|p| *p > pressures[0]), "at the harder pressure: {pressures:?}");
 }
 
 /// A selected Hand tracks its drag in the framework, outside the document tool's grab.

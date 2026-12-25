@@ -1642,9 +1642,10 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // Tall enough to show its asset list and, in the lower half it gives them, the export settings of a 3D asset
         // above the Export button. A shorter dock area caps the window at its height.
         crate::panels::asset_export::ID => egui::vec2(320.0, 600.0),
-        // Tall enough to show an extruded object's Object page, whose sliders sit under their labels at this width, down
-        // to the Export 3D Object button. A shorter dock area caps the window at its height, and the panel scrolls.
-        crate::panels::three_d::ID => egui::vec2(260.0, 900.0),
+        // Wide enough for the Lighting page's sliders to stand on their labels' lines, and tall enough to show an extruded
+        // object's Object page, whose longer sliders sit under their labels at this width, down to the Export 3D Object
+        // button. A shorter dock area caps the window at its height, and the panel scrolls.
+        crate::panels::three_d::ID => egui::vec2(310.0, 900.0),
         _ => egui::vec2(260.0, 360.0),
     }
 }
@@ -2087,21 +2088,20 @@ pub(crate) fn floating_window_shown(app: &VectorcraftApp, panel: &str) -> Option
     )
 }
 
-/// Whether the OS window of a floating panel lies at `pos`, a point of the main window: a palette
-/// window stays in front of the main window. A hidden or minimized palette window does not count.
+/// Whether another OS window lies in front of the running one at `pos`, a point of the running window: a floating
+/// panel's, or a window with a document that came to the front after this one. A hidden or minimized window lies in
+/// front of nothing, and a running window that is minimized shows nowhere, so every point of it counts as covered.
+/// Where the platform tells no window position, none does.
 pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    if app.dock_rt.windows.is_empty() {
+    if app.dock_rt.windows.is_empty() && app.ui.floating.is_empty() {
         return false;
     }
     // A dialog takes the pointer from the canvas. It hides the palette windows a few passes after it opens (on Windows
-    // they can stay behind it), and `WindowHost::viewports_at` lists the shown ones: while a dialog is open, none counts.
+    // they can stay behind it), and `WindowHost::covered_at` counts the shown ones: while a dialog is open, none counts.
     if app.any_dialog_open() {
         return false;
     }
-    let origin = ctx.input(|i| i.raw.viewports.get(&i.raw.viewport_id).and_then(|v| v.inner_rect).map(|r| r.min.to_vec2()));
-    let Some(origin) = origin else { return false };
-    let under = craft::ui::runtime::windows::WindowHost::of(ctx).viewports_at(pos + origin);
-    under.iter().any(|viewport| app.dock_rt.windows.iter().any(|(_, shown)| shown == viewport))
+    WindowHost::of(ctx).covered_at(ctx.viewport_id(), pos)
 }
 
 /// The floating window holding `panel` takes over the held primary press on the next pass, with the

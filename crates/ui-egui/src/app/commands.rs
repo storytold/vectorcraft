@@ -17,9 +17,10 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
-/// template and Revert replies list import and color-policy warnings. Link updates and paste commands list
-/// image and swatch warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width
-/// Tab Titles setting. Direct saves include warnings from the save and any omitted draft.
+/// template and Revert replies list import and color-policy warnings, and so do the replies of the commands that
+/// embed linked images and replace embedded ones. Link updates and paste commands list image and swatch
+/// warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width Tab Titles setting.
+/// Direct saves include warnings from the save and any omitted draft.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -30,6 +31,8 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.newFromTemplate"
             | "file.newProfiles.applyDefaults"
             | "file.revert"
+            | "links.embed"
+            | "links.replaceEmbedded"
             | "links.update"
             | "prefs.import"
     ) || id.starts_with("edit.paste")
@@ -61,7 +64,7 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
                 let source_id = step["command"].as_str().unwrap_or_default();
                 match &mut first {
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
-                    Some((warnings, _)) if matches!(source_id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts") => {
+                    Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
                         for note in reply_warnings(source_id, result).into_iter().flatten() {
                             if !warnings.contains(&note) {
                                 warnings.push(note);
@@ -91,7 +94,16 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
 #[test]
 fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
-    for id in ["cut.export", "file.newProfiles.applyDefaults", "links.update", "edit.paste", "edit.pasteInPlace", "edit.pasteOnAllArtboards"] {
+    for id in [
+        "cut.export",
+        "file.newProfiles.applyDefaults",
+        "links.embed",
+        "links.replaceEmbedded",
+        "links.update",
+        "edit.paste",
+        "edit.pasteInPlace",
+        "edit.pasteOnAllArtboards",
+    ] {
         assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["Preview warning", "Profile warning", "Font warning"], id)));
     }
 }
@@ -444,9 +456,11 @@ impl VectorcraftApp {
         // shows the document again.
         let covered = menus::covered_document(self);
         let result = self.run_now(id, params, for_download, saving_draft);
+        self.note_clipboard_import();
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
         panels::links::drop_stale_picks(self);
+        panels::color::forget_passed_view(self);
         if saving_draft
             && (id == "document.save" || self.ui.status_sets == status_sets)
             && let Err(e) = &result

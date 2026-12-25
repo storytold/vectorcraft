@@ -283,9 +283,25 @@ pub struct Imported {
 /// Read an EMF or WMF file (with or without a placeable header) into a document whose one
 /// artboard is the picture's frame.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
+    let mut i = import_to_scale(bytes)?;
+    keep_strokes_in_range(&mut i.document);
+    Ok(i)
+}
+
+/// [`import`] for a caller that scales the art: the weights and dashes of its strokes are the
+/// picture's, also past the ranges a document takes. The caller keeps them in range once the art
+/// is scaled ([`vectorcraft_doc::Node::keep_strokes_in_range`]).
+pub fn import_to_scale(bytes: &[u8]) -> Result<Imported, String> {
     let mut i = import::import(bytes)?;
     i.document.limit_depth_noting(&mut i.warnings);
     Ok(i)
+}
+
+/// Keep the strokes of a picture read into `doc` within the ranges a document takes.
+fn keep_strokes_in_range(doc: &mut Document) {
+    for layer in &mut doc.layers {
+        std::sync::Arc::make_mut(layer).keep_strokes_in_range();
+    }
 }
 
 /// A QuickDraw picture read into a document.
@@ -307,6 +323,7 @@ pub fn is_pict(bytes: &[u8]) -> bool {
 pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
     let mut p = import::import_pict(bytes)?;
     p.document.limit_depth_noting(&mut p.warnings);
+    keep_strokes_in_range(&mut p.document);
     Ok(p)
 }
 
@@ -320,6 +337,7 @@ pub fn is_cgm(bytes: &[u8]) -> bool {
 pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
     let mut p = import::import_cgm(bytes)?;
     p.document.limit_depth_noting(&mut p.warnings);
+    keep_strokes_in_range(&mut p.document);
     Ok(p)
 }
 

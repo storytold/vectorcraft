@@ -245,11 +245,11 @@ impl Writer<'_> {
         let ImageTag { name, size, aspect, href } = image;
         let id = self.id_attr(n);
         let transform = self.matrix(self.xf * im.xf);
-        // The node's own Pixelated setting is written as it is. A black-and-white one (a 1-bit
-        // image mask) keeps hard pixels too, as the renderer and PDF export draw it
-        // ([`css::hard_pixels`]).
-        let pixelated = if n.extras().pixelated { " image-rendering=\"pixelated\"" } else { "" };
-        let hard = if bilevel && pixelated.is_empty() { css::hard_pixels(self.tiny()) } else { vec![] };
+        // A black-and-white image (a 1-bit image mask) keeps hard pixels, as the renderer and PDF
+        // export draw it, with or without the node's own Pixelated setting ([`css::hard_pixels`]).
+        // Another's setting is written as it is.
+        let pixelated = if n.extras().pixelated && !bilevel { " image-rendering=\"pixelated\"" } else { "" };
+        let hard = if bilevel { css::hard_pixels(self.tiny()) } else { vec![] };
         self.note_color(&color, swatch);
         if self.tiny() || opaque {
             let mut props = css::transparency(n);
