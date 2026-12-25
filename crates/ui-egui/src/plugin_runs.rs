@@ -696,8 +696,10 @@ fn poll_checks(app: &mut VectorcraftApp) {
         };
         let checked = match checked {
             Some(Err(e)) if pressed => {
-                // The worker ends now, whatever it was doing; the report waits.
+                // The worker ends now, whatever it was doing; the report waits, without the module.
                 c.worker.link.terminate();
+                c.worker.request = None;
+                c.module = Value::Null;
                 c.failed = Some(e);
                 None
             }

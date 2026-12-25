@@ -2032,13 +2032,14 @@ impl Session {
         self.pointer_held
     }
 
-    /// Does the active tool hold a press: it took the press the pointer holds, or it is busy with
-    /// the button held? Some tools take a press before they are busy: the Dimension tool until its
-    /// first point is picked, and the Rotate tool until its drag begins. A tool chosen or started
-    /// afresh during the press (by a document switch, a script or a pick that gives the tool back)
-    /// holds none.
+    /// Does the active tool, or the tool it lends for the press, hold the press the pointer holds:
+    /// did it take that press, and is the press not over ([`Self::forget_tool_press`])? Some tools
+    /// take a press before they are busy: the Dimension tool until its first point is picked, and
+    /// the Rotate tool until its drag begins. A tool chosen or started afresh during the press (by a
+    /// document switch, a script or a pick) holds none, and neither does the tool a Cmd press lent
+    /// from once it is given back during the press, though it may be busy between its own clicks.
     pub fn tool_holds_press(&self) -> bool {
-        self.pointer_held && (self.tool_pressed || self.tool_busy())
+        self.pointer_held && self.tool_pressed
     }
 
     /// The press the active tool took is over with the button still down: the app passes on no drag

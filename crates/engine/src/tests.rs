@@ -1352,6 +1352,20 @@ fn a_tool_holds_a_press_until_the_release_or_a_fresh_tool() {
     assert!(s.tool_holds_press(), "the lent tool holds the press");
     s.select_tool("pen", v).unwrap();
     assert!(s.pointer_held() && !s.tool_holds_press(), "the Pen took no press");
+    // The Dimension tool given back that way still waits for its second point, and took no press either.
+    let mut s = session();
+    s.select_tool("dimension", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 100.0, 100.0), v).unwrap();
+    }
+    s.pointer(&PointerEvent { mods: cmd, ..PointerEvent::new(PointerKind::Down, 300.0, 100.0) }, v).unwrap();
+    assert!(s.tool_id() != "dimension" && s.tool_holds_press(), "the lent tool holds the press");
+    s.select_tool("dimension", v).unwrap();
+    assert!(s.pointer_held() && s.tool_busy(), "the first point still waits for the second");
+    assert!(!s.tool_holds_press(), "the Dimension tool took no press");
+    s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 100.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 100.0), v).unwrap();
+    assert!(s.tool_busy() && s.tool_holds_press(), "its next press is its own");
 }
 
 /// How many steps there are to undo and to redo, and whether the document has unsaved changes.
