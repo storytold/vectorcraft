@@ -18350,31 +18350,51 @@ fn a_shadowed_image_leaves_room_for_the_image_in_its_mask() {
     assert_eq!(n.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{n:?}");
 }
 
-/// An image with a shadow keeps it when a second one, above it, loses its own for a copy of the image
-/// in its opacity mask: written once, the second one has room for its mask, and no image is missing.
+/// An image with a shadow keeps it when a second one, above it, loses its own for the image in its
+/// opacity mask: written once, the second one has room for its mask, and no image is missing. So it
+/// is whether the mask's image and the second one were written before or not, and with a symbol in the
+/// mask, which is defined while the second one is written and stays defined.
 #[test]
 fn a_shadowed_image_written_again_with_its_mask_leaves_the_others_their_shadows() {
     let copy = SPECKLED_WHOLE - 2;
-    let shadowed = |d: &mut Document| {
-        let mut n = speckled_photo(d);
+    let photo = |d: &mut Document, seed: Option<u32>| match seed {
+        Some(seed) => image_node(d, ImageBlob::png(seeded_png(seed, (64, 64))), (64, 64), Affine::new([2.0, 0.0, 0.0, 2.0, 20.0, 10.0]), None),
+        None => speckled_photo(d),
+    };
+    let shadowed = |d: &mut Document, seed: Option<u32>| {
+        let mut n = photo(d, seed);
         n.appearance.effects = vec![drop_shadow()];
         n
     };
-    let mut doc = photo_doc(shadowed);
-    let n = shadowed(&mut doc);
-    let art = speckled_photo(&mut doc);
-    put(&mut doc, with_mask(n, art));
-    for (limit, fits) in [(5 * copy, true), (5 * copy - 1, false)] {
-        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
-        let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
-        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
-        let warnings = out.unwrap().warnings;
-        assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), !fits, "{limit}: {warnings:?}");
-        assert!(!warnings.iter().any(|w| w == writer::IMAGE_DATA), "{limit}: {warnings:?}");
-        let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{limit}: {:#?}", lines(&back)) };
-        let effects = (below.appearance.effects.len(), above.appearance.effects.len());
-        assert_eq!(effects, (1, usize::from(fits)), "{limit}: {below:?} {above:?}");
-        assert_eq!(above.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{limit}: {above:?}");
+    // The second image and the one in its mask, `None` for the image below them.
+    for (what, above, inside, symbol) in [
+        ("copies in both", None, None, false),
+        ("another image in the mask", None, Some(3), false),
+        ("two other images", Some(5), Some(3), false),
+        ("a symbol before a copy in the mask", None, None, true),
+    ] {
+        let mut doc = photo_doc(|d| shadowed(d, None));
+        let n = shadowed(&mut doc, above);
+        let mut art = photo(&mut doc, inside);
+        if symbol {
+            let dot = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), SKY);
+            doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(dot), dynamic: false });
+            let dot = instance(&mut doc, "Dot", Affine::translate((30.0, 20.0)));
+            art = group(&mut doc, vec![dot, art], false);
+        }
+        put(&mut doc, with_mask(n, art));
+        for (limit, fits) in [(5 * copy, true), (5 * copy - 1, false)] {
+            let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+            let (out, back) = (export_ai_editing(&doc, &opts()), read_back(&doc));
+            writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+            let warnings = out.unwrap().warnings;
+            assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), !fits, "{what}, {limit}: {warnings:?}");
+            assert!(!warnings.iter().any(|w| w == writer::IMAGE_DATA), "{what}, {limit}: {warnings:?}");
+            let [below, above] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}, {limit}: {:#?}", lines(&back)) };
+            let effects = (below.appearance.effects.len(), above.appearance.effects.len());
+            assert_eq!(effects, (1, usize::from(fits)), "{what}, {limit}: {below:?} {above:?}");
+            assert_eq!(above.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{what}, {limit}: {above:?}");
+        }
     }
 }
 

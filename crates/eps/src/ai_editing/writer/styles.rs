@@ -1558,7 +1558,9 @@ impl Writer<'_> {
     /// after writing: without room for the objects, the name or all the image's pixels, nothing is
     /// written ([`Styling::NoRoom`]), and the object counts neither as written with its graphic style
     /// nor as written with a brush on its stroke. So too when some of the look's art, of the object or
-    /// of its opacity mask's art is left out for a limit after that ([`Styling::Cut`]): what was written
+    /// of its opacity mask's art is left out for a limit after that, or the images in the mask of an
+    /// image with effects ([`raster_effects_image`]) go past the limit on image data
+    /// ([`Styling::Cut`]): what was written
     /// is taken out again, with what it counted. An image with a Warp written as an image takes one of
     /// the reader's checks ([`Self::check_left`]), and an object written leaves `copies_left` of those
     /// of Transform's copies ([`Self::copies_after`]). A linked image without a Warp is itself bound
@@ -1687,6 +1689,10 @@ impl Writer<'_> {
             // Its opacity mask is left out when its art has no room.
             cut = self.art_left_out_since(charges);
         }
+        // Both copies of an image with effects had room ([`Self::check_left`]): what its opacity mask
+        // holds went past the limit, and there may be room for the mask without them.
+        let past = self.payload_bytes > super::images::max_image_data();
+        cut |= past && raster_effects_image(orig);
         self.bound_type = None;
         self.hidden -= 1;
         self.shown = shown_by;
@@ -1694,7 +1700,7 @@ impl Writer<'_> {
         hide(&part, &mut self.body);
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
-        if !cut && !(copied && self.payload_bytes > super::images::max_image_data()) {
+        if !cut && !(copied && past) {
             return Styling::Written;
         }
         let lines = self.body.split_off(start);
@@ -1728,11 +1734,11 @@ impl Writer<'_> {
 
     /// `orig`, cut short since `c` ([`Styling::Cut`]), is written again without its style. An image
     /// without its effects needs less room, so nothing is missing yet: art and images left out since
-    /// then no longer count, and the warning about images goes. Not when a definition was written since,
-    /// which stays, or fell short, which may not be tried again. At `c`, `image_left_out` was whether an
-    /// image was left out, and `shortfalls` how often definitions fell short.
+    /// then no longer count, and the warning about images goes. A definition written since stays, and has
+    /// all of its art. Not when one fell short, which may not be tried again. At `c`, `image_left_out` was
+    /// whether an image was left out, and `shortfalls` how often definitions fell short.
     fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
-        if !raster_effects_image(orig) || self.definition_objects != c.kept_objects || self.shortfalls != shortfalls {
+        if !raster_effects_image(orig) || self.shortfalls != shortfalls {
             return;
         }
         self.forget_left_out(c);
