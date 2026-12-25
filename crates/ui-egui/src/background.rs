@@ -740,6 +740,18 @@ pub(crate) fn queue(
     Ok(queued_reply())
 }
 
+/// Runs `f` ahead of the queued work: what it starts does not wait for that work, and what it queues comes before it.
+pub(crate) fn ahead<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    if app.background.from_queue.is_some() {
+        return f(app);
+    }
+    app.background.from_queue = Some(0);
+    // A panic caught further up still leaves the queue as it was.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
+    app.background.from_queue = None;
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
 /// Work that has to be done before the command returns ([`in_foreground`]) can't be queued.
 fn may_queue(app: &VectorcraftApp) -> Result<(), String> {
     if app.background.foreground {

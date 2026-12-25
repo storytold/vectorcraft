@@ -661,6 +661,10 @@ pub(crate) fn run_followed(
         follow
     };
     let queued = matches!(&r, Some(Ok(v)) if v["queued"] == true);
+    if queued {
+        // Also when the flow ended with a picked file, whose write is not the flow's.
+        app.background.goes_first();
+    }
     match &r {
         Some(Ok(v)) if v["pending"] == file_asks::REPLACE_FILE => app.file_asks.follow_replace(uid, follow),
         Some(r) if !queued && !matches!(r, Ok(v) if v.get("pending").is_some()) => follow(app, r.clone()),

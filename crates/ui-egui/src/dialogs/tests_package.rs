@@ -1133,10 +1133,11 @@ fn a_package_queued_during_the_comparison_follows_that_save() {
 
 /// Package follows an earlier File › Save that still compares the file. When the write finds a location that refuses
 /// writes and the save goes on with a save panel, the package follows the file picked there. It is not made once Cancel
-/// Export dropped it, or once the panel is canceled, also when the document is saved later.
+/// Export dropped it, or once the panel is canceled, also when the document is saved later. A second package that waits in
+/// the queue meanwhile is made after it.
 #[test]
 fn a_package_follows_the_save_panel_of_a_refused_location() {
-    for (queued, end) in [(false, "pick"), (false, "cancel export"), (true, "pick"), (true, "cancel panel")] {
+    for (queued, end) in [(false, "pick"), (false, "cancel export"), (true, "pick"), (true, "pick for two"), (true, "cancel panel")] {
         check_refused_location(queued, end);
     }
 }
@@ -1174,6 +1175,11 @@ fn check_refused_location(queued: bool, end: &str) {
     if queued {
         crate::io::export(&mut app, Some("svg"), Some(dir.path("first.svg")), &json!({})).unwrap();
     }
+    if end == "pick for two" {
+        package_dialog(&mut app, &dir.path("later"));
+        assert_eq!(reply(&mut app).unwrap()["queued"], true);
+        close_all(&app);
+    }
     crate::io::save::wait_for_checks(&mut app);
     if end == "cancel export" {
         assert_eq!(crate::io::cancel_exports(&mut app)["cancelled"], 1, "the package waits for the save");
@@ -1195,8 +1201,11 @@ fn check_refused_location(queued: bool, end: &str) {
     }
     background::wait_all(&mut app);
     assert!(!app.session.active().unwrap().is_dirty(), "{queued}, {end}: the document is saved");
-    assert_eq!(packaged.is_file(), end == "pick", "{queued}, {end}: {}", app.ui.status);
-    assert_eq!(std::path::Path::new(&out).join("card Folder").exists(), end == "pick", "{queued}, {end}");
+    let picks = end.starts_with("pick");
+    assert_eq!(packaged.is_file(), picks, "{queued}, {end}: {}", app.ui.status);
+    assert_eq!(std::path::Path::new(&out).join("card Folder").exists(), picks, "{queued}, {end}");
+    let second = dir.0.join("later/card Folder/second.vectorcraft");
+    assert_eq!(second.is_file(), end == "pick for two", "{queued}, {end}: {}", app.ui.status);
 }
 
 /// The save applies an SVG Source draft that is not applied yet: the package that waited for the changed-on-disk
