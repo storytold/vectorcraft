@@ -1,0 +1,1 @@
+Auto Space and Kern on the Kerning tab of Create Font spaces and kerns every character of a font in one step. It fits the margin on each side of every glyph and compares the glyph sides in groups of like shapes. Pairs that a person added, changed or deleted stay that way in the next run. The run shows its progress, can be canceled, and is one undo step.

@@ -1,0 +1,689 @@
+//! Spacing and kerning for every character of a font in one step.
+//!
+//! The spacing is the fitted margin of automatic spacing. The kerning compares shapes: each side of a glyph is a list
+//! of depths, one for each horizontal band, that says how far the ink stays behind the side's edge. Two facing sides
+//! move together by the least sum of their depths, so straight and round sides keep their margins and only open shapes
+//! such as those of A, T and V get a pair. Sides with the same depths form a group, and each two groups are compared
+//! once.
+
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+use craft_geom::{BezPath, PathEl, Point, Shape, kurbo};
+use serde_json::{Value, json};
+use unicode_script::{Script, UnicodeScript};
+use vectorcraft_doc::{Document, cancel};
+
+use crate::cmd::bad;
+use crate::font_design::{Letters, MAX_PAIRS, parse_pairs, parse_pairs_up_to};
+use crate::font_export::{KEY, OutlineUse, Settings};
+
+pub const COMMAND: &str = "document.autoSpaceAndKern";
+
+/// The height of a band in font units.
+const BAND: f64 = 10.;
+/// The font height at which the first band starts. Ink outside the bands counts in the nearest one.
+const LOWEST: f64 = -1000.;
+const BANDS: usize = 300;
+/// The largest depth that counts, so a glyph with a long arm does not take its neighbor in completely.
+const DEEPEST: i16 = 125;
+/// The least depth: ink this far past the edge. Two depths together fit the numbers used for them.
+const FARTHEST_PAST: f64 = -10_000.;
+/// The depth of a band without ink.
+const NO_INK: i16 = i16::MAX;
+/// How much the depths of one group can differ.
+const ALIKE: i16 = 8;
+/// The smallest adjustment that makes a pair.
+const LEAST: i16 = 10;
+/// The farthest that ink above or below a gap keeps the other glyph away.
+const MOST_CLEARANCE: u16 = 100;
+/// How many pairs the record of the last run holds: those it made, and those that a person set or deleted.
+const MAX_RECORD: usize = 4 * MAX_PAIRS;
+/// The adjustment that marks a pair in the record as set or deleted by a person.
+const BY_PERSON: i16 = i16::MIN;
+
+type Pair = (char, char);
+/// A pair with its adjustment.
+type Kern = (char, char, i16);
+
+/// The font settings with the new spacing and kerning.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoKerning {
+    /// The parameters for `document.setFontSettings`.
+    pub settings: Value,
+    /// How many pairs the font has, those set by hand included.
+    pub pairs: usize,
+    /// How many pairs set by hand were kept.
+    pub by_hand: usize,
+    /// How many pairs did not fit in the font.
+    pub left_out: usize,
+}
+
+/// Fits a margin of `margin` units (the saved one when `None`) and kerns all mapped characters of the font settings
+/// `saved` for `doc`. Custom glyph metrics stay. Pairs set by hand stay unless `replace` is set. It reports its
+/// progress to [`cancel::progress`] and stops when the work on this thread is canceled.
+pub fn auto_space_and_kern(doc: &Document, saved: &Value, margin: Option<u16>, replace: bool) -> crate::Result<AutoKerning> {
+    let mut settings: Settings = serde_json::from_value(saved.clone()).map_err(|e| bad(COMMAND, e.to_string()))?;
+    settings.auto_space = true;
+    settings.margin = margin.unwrap_or(settings.margin);
+    if settings.margin > 500 {
+        return Err(bad(COMMAND, "Use an integer margin from 0 to 500."));
+    }
+    settings.features.font_metrics.validate(settings.baseline as i16).map_err(|e| bad(COMMAND, e))?;
+    cancel::check()?;
+    let kept = if replace { Kept::default() } else { Kept::read(&settings.pairs, &settings.auto_kerning).map_err(|e| bad(COMMAND, e))? };
+    let font = Font::collect(doc, &settings);
+    // A canceled collection fails with a message of its own.
+    cancel::check()?;
+    let font = font.map_err(|e| bad(COMMAND, e))?;
+    crate::font_export::validate(&font.letters, "Proof", &pairs_text(&kept.by_hand)).map_err(|e| bad(COMMAND, e))?;
+    let settled: BTreeSet<Pair> = kept.by_hand.iter().map(|&(a, b, _)| (a, b)).chain(kept.removed).collect();
+    let room = MAX_PAIRS.saturating_sub(kept.by_hand.len()).min(MAX_RECORD.saturating_sub(settled.len()));
+    let clearance = settings.margin.min(MOST_CLEARANCE);
+    let (found, left_out) = kern(&font, settings.margin, clearance, &settled, room)?;
+
+    let mut pairs = kept.by_hand.clone();
+    pairs.extend(&found);
+    settings.pairs = pairs_text(&pairs);
+    // Pairs that a person set or deleted stay in the record, so a later run does not make them again.
+    let mut automatic = found;
+    automatic.extend(settled.into_iter().map(|(a, b)| (a, b, BY_PERSON)));
+    automatic.sort_unstable();
+    settings.auto_kerning = pairs_text(&automatic);
+    let settings = serde_json::to_value(&settings).map_err(|e| bad(COMMAND, e.to_string()))?;
+    Ok(AutoKerning { settings, pairs: pairs.len(), by_hand: kept.by_hand.len(), left_out })
+}
+
+/// `document.autoSpaceAndKern`: saves what [`auto_space_and_kern`] makes of the saved font settings.
+pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    let params = p.as_object().ok_or_else(|| bad(COMMAND, "Use an object for the options."))?;
+    if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "family" | "margin" | "replace")) {
+        return Err(bad(COMMAND, format!("Unknown option {key}.")));
+    }
+    if session.tool_editing() {
+        return Err(bad(COMMAND, "Wait for the current edit to finish before kerning the font."));
+    }
+    let margin = params
+        .get("margin")
+        .map(|v| v.as_u64().filter(|n| *n <= 500).ok_or_else(|| bad(COMMAND, "Use an integer margin from 0 to 500.")))
+        .transpose()?
+        .map(|n| n as u16);
+    let replace = params.get("replace").map(|v| v.as_bool().ok_or_else(|| bad(COMMAND, "replace must be a boolean."))).transpose()?;
+    let st = session.doc()?;
+    let mut saved = st.doc.unknown.get(KEY).cloned().unwrap_or_else(|| json!({}));
+    if !saved.is_object() {
+        return Err(bad(COMMAND, "The font settings saved in the drawing cannot be read."));
+    }
+    if let Some(family) = params.get("family") {
+        let family = family.as_str().ok_or_else(|| bad(COMMAND, "family must be text."))?;
+        saved["family"] = family.into();
+    } else if saved.get("family").is_none() {
+        return Err(bad(COMMAND, "Specify a font family."));
+    }
+    let doc = st.doc.clone();
+    let made = auto_space_and_kern(&doc, &saved, margin, replace.unwrap_or(false))?;
+    let changed = crate::font_export::save(session, &made.settings, COMMAND, "Auto Space and Kern")?;
+    Ok(json!({"changed": changed, "pairs": made.pairs, "byHand": made.by_hand, "leftOut": made.left_out}))
+}
+
+/// The kerning text of `pairs`, as the pairs field takes it.
+fn pairs_text(pairs: &[Kern]) -> String {
+    pairs.iter().map(|(a, b, delta)| format!("{a}{b} {delta}")).collect::<Vec<_>>().join(", ")
+}
+
+/// The pairs in the record `automatic` of the last run.
+pub(crate) fn parse_record(automatic: &str) -> Result<Vec<Kern>, String> {
+    parse_pairs_up_to(automatic, MAX_RECORD, "Use at most 43,680 pairs in the record of Auto Space and Kern.")
+}
+
+/// The record of the last run for `pairs` that were imported: only the pairs that are the same. The others were not
+/// deleted by a person, so the next run can make them again.
+pub fn record_after_import(pairs: &str, automatic: &str) -> String {
+    let (Ok(pairs), Ok(mut automatic)) = (parse_pairs(pairs), parse_record(automatic)) else { return String::new() };
+    let pairs: BTreeSet<Kern> = pairs.into_iter().collect();
+    automatic.retain(|pair| pairs.contains(pair));
+    pairs_text(&automatic)
+}
+
+/// The kerning `pairs` and the record of the last run, without the pairs that lost the artboard of a glyph; `None` when no
+/// pair did. Font settings with such a pair cannot be saved. A pair set by hand stays unless `replace` is set.
+pub fn without_lost_glyphs(doc: &Document, sequence: &str, pairs: &str, automatic: &str, replace: bool) -> Result<Option<(String, String)>, String> {
+    let mapped: BTreeSet<char> = crate::font_export::glyph_artboards(doc, sequence)?.into_iter().map(|(ch, _)| ch).collect();
+    let (pairs, mut automatic) = (parse_pairs(pairs)?, parse_record(automatic)?);
+    let made = made_by_run(&automatic);
+    let is_dropped = |pair: &Kern| (!mapped.contains(&pair.0) || !mapped.contains(&pair.1)) && (replace || made.contains(pair));
+    let (dropped, pairs): (Vec<Kern>, Vec<Kern>) = pairs.into_iter().partition(is_dropped);
+    if dropped.is_empty() {
+        return Ok(None);
+    }
+    // The pairs that a person set or deleted stay in the record for when the artboard comes back.
+    let dropped: BTreeSet<Kern> = dropped.into_iter().collect();
+    automatic.retain(|pair| !dropped.contains(pair));
+    Ok(Some((pairs_text(&pairs), pairs_text(&automatic))))
+}
+
+/// The pairs that the last run made itself, of those in its record.
+fn made_by_run(automatic: &[Kern]) -> BTreeSet<Kern> {
+    automatic.iter().copied().filter(|(.., delta)| *delta != BY_PERSON).collect()
+}
+
+/// What a person changed in the kerning.
+#[derive(Default)]
+struct Kept {
+    /// The pairs that no run made, or that have another value now.
+    by_hand: Vec<Kern>,
+    /// The deleted pairs.
+    removed: Vec<Pair>,
+}
+
+impl Kept {
+    /// Compares the kerning `pairs` with the record of the last run. Without any pair left, the next run starts over.
+    fn read(pairs: &str, automatic: &str) -> Result<Self, String> {
+        let pairs = parse_pairs(pairs)?;
+        if pairs.is_empty() {
+            return Ok(Self::default());
+        }
+        let automatic = parse_record(automatic)?;
+        let made = made_by_run(&automatic);
+        let present: BTreeSet<Pair> = pairs.iter().map(|&(a, b, _)| (a, b)).collect();
+        Ok(Self {
+            by_hand: pairs.into_iter().filter(|pair| !made.contains(pair)).collect(),
+            removed: automatic.into_iter().map(|(a, b, _)| (a, b)).filter(|pair| !present.contains(pair)).collect(),
+        })
+    }
+}
+
+/// The placed outlines of a font, and which of them can be kerned.
+struct Font {
+    letters: Letters,
+    kerned: Vec<char>,
+    italic_angle: i8,
+}
+
+impl Font {
+    fn collect(doc: &Document, settings: &Settings) -> Result<Self, String> {
+        let features = &settings.features;
+        let mapped: String = crate::font_export::glyph_artboards(doc, &settings.sequence)?.into_iter().map(|(ch, _)| ch).collect();
+        let kerning = OutlineUse::Kerning(&mapped);
+        let mut letters = crate::font_export::collect_outlines(doc, &settings.sequence, settings.baseline, true, settings.margin, kerning, features)?;
+        // An artboard without artwork has nothing to kern yet, and neither has a glyph composed of one.
+        let recipes = crate::font_components::sources_by_target(&features.components)?;
+        let drawn: String = mapped.chars().filter(|&ch| is_drawn(ch, &letters, &recipes)).collect();
+        features.without_undrawn_masters(&drawn)?.apply_kerning_metrics(&mut letters, &drawn)?;
+        // The weight masters of a glyph take its kerning.
+        let masters: BTreeSet<char> = features.weight_master_families().into_iter().flat_map(|family| family.into_iter().skip(1)).collect();
+        let anchors = &letters.plan.anchors;
+        let kerned = drawn
+            .chars()
+            .filter(|&ch| takes_kerning(ch) && !masters.contains(&ch) && !anchors.is_mark(ch))
+            .filter(|ch| letters.get(ch).is_some_and(|(outline, advance)| *advance > 0 && !outline.is_empty()))
+            .collect();
+        Ok(Self { kerned, italic_angle: features.italic_angle, letters })
+    }
+}
+
+/// Whether `ch` has an outline, or every glyph its recipe places has one.
+fn is_drawn(ch: char, letters: &Letters, recipes: &BTreeMap<char, Vec<char>>) -> bool {
+    let mut seen = BTreeSet::from([ch]);
+    let mut pending = vec![ch];
+    while let Some(ch) = pending.pop() {
+        if let Some(sources) = recipes.get(&ch) {
+            pending.extend(sources.iter().copied().filter(|source| seen.insert(*source)));
+        } else if letters.get(&ch).is_none_or(|(outline, _)| outline.is_empty()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether pairs with `ch` are useful: scripts set on a grid, right-to-left text, icons, combining marks and the
+/// underscore, which joins its neighbors, are left out.
+fn takes_kerning(ch: char) -> bool {
+    let grid = matches!(ch.script(), Script::Han | Script::Hangul | Script::Hiragana | Script::Katakana | Script::Bopomofo | Script::Yi);
+    let private = matches!(ch, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{10ffff}');
+    !grid
+        && !private
+        && ch != '_'
+        && !vectorcraft_text::retype::is_nonspacing_mark(ch)
+        && !vectorcraft_text::char_is_rtl(ch.encode_utf8(&mut [0; 4]), None, 0)
+}
+
+/// How soon a pair gets a place in the font, lowest first; `None` for letters of two writing systems, which do not
+/// stand side by side. Pairs that text seldom has come last.
+fn rank(a: char, b: char) -> Option<u8> {
+    let specific = |ch: char| Some(ch.script()).filter(|script| !matches!(script, Script::Common | Script::Inherited | Script::Unknown));
+    if let (Some(a), Some(b)) = (specific(a), specific(b))
+        && a != b
+    {
+        return None;
+    }
+    let seldom = (a.is_lowercase() && b.is_uppercase()) || (!a.is_alphanumeric() && !b.is_alphanumeric());
+    Some(rarity(a) + rarity(b) + if seldom { 3 } else { 0 })
+}
+
+/// How rare a character is in text: the basic letters, digits and punctuation come first, then the letters of other
+/// alphabets, the accented Latin letters, and last the symbols and phonetic letters.
+fn rarity(ch: char) -> u8 {
+    match ch {
+        '.' | ',' | ':' | ';' | '!' | '?' | '-' | '\'' | '"' | '(' | ')' | '\u{2013}'..='\u{201e}' => 0,
+        _ if ch.is_ascii_alphanumeric() => 0,
+        '\u{391}'..='\u{3c9}' | '\u{410}'..='\u{44f}' => 1,
+        '\u{531}'..='\u{1cff}' if ch.is_alphabetic() => 1,
+        '\u{c0}'..='\u{17f}' => 2,
+        '\u{370}'..='\u{52f}' | '\u{1e00}'..='\u{1fff}' => 3,
+        _ => 4,
+    }
+}
+
+/// One side of a glyph: how far the ink of each band is behind the edge. Ink past the edge has a negative depth.
+#[derive(Clone, Debug, PartialEq)]
+struct Side(Vec<i16>);
+
+impl Side {
+    /// The side whose ink ends at `ink` in each band, measured from `edge` in the direction of `sign`.
+    fn new(ink: &[f64], edge: f64, sign: f64) -> Self {
+        let depth = |x: &f64| if x.is_finite() { (sign * (edge - x)).round().clamp(FARTHEST_PAST, f64::from(DEEPEST)) as i16 } else { NO_INK };
+        let mut depths: Vec<i16> = ink.iter().map(depth).collect();
+        // Ink above and below closes a gap: a neighbor cannot move into C as it can under the arm of T.
+        let least = |least: &mut i16, depth: &i16| {
+            *least = (*least).min(*depth);
+            Some(*least)
+        };
+        let below: Vec<i16> = depths.iter().scan(NO_INK, least).collect();
+        let mut above: Vec<i16> = depths.iter().rev().scan(NO_INK, least).collect();
+        above.reverse();
+        for (depth, (below, above)) in depths.iter_mut().zip(below.into_iter().zip(above)) {
+            if *depth != NO_INK {
+                let open = below.max(above);
+                *depth = open + (*depth - open) / 3;
+            }
+        }
+        Self(depths)
+    }
+
+    /// The side whose ink also fills `bands` bands above and below it.
+    fn with_clearance(&self, bands: usize) -> Self {
+        let spread = |i: usize| self.0.get(i.saturating_sub(bands)..(i + bands + 1).min(self.0.len())).into_iter().flatten().min().copied();
+        Self((0..self.0.len()).map(|i| spread(i).unwrap_or(NO_INK)).collect())
+    }
+
+    /// Whether the two sides can have the same kerning. Ink that only one of them has must be deep.
+    fn is_like(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).all(|(&a, &b)| match (a == NO_INK, b == NO_INK) {
+            (false, false) => (a - b).abs() <= ALIKE,
+            (true, true) => true,
+            _ => a.min(b) >= DEEPEST - ALIKE,
+        })
+    }
+
+    /// Makes the side hold the ink of both.
+    fn join(&mut self, other: &Self) {
+        for (depth, other) in self.0.iter_mut().zip(&other.0) {
+            *depth = (*depth).min(*other);
+        }
+    }
+
+    /// How far a glyph with the left side `next` can move toward this right side; `None` where no band has ink of both.
+    fn room(&self, next: &Self) -> Option<i16> {
+        self.0.iter().zip(&next.0).filter(|(a, b)| **a != NO_INK && **b != NO_INK).map(|(a, b)| a + b).min()
+    }
+}
+
+/// The left and the right side of `outline`. The edges are those of the ink, or the ends of the advance less `margin`
+/// where the ink goes past them, as it does in an i with a wide accent. In a slanted glyph the ends move as far as the
+/// margins of an upright stem of the same height do when it is slanted, so its stems have no depth.
+fn sides(outline: &BezPath, advance: u16, margin: u16, italic_angle: i8) -> (Side, Side) {
+    let mut left = vec![f64::INFINITY; BANDS];
+    let mut right = vec![f64::NEG_INFINITY; BANDS];
+    // Slanted glyphs are measured upright: a slant shared by all glyphs opens no gap.
+    let slant = f64::from(italic_angle).to_radians().tan();
+    let band = |y: f64| ((y - LOWEST) / BAND).floor().clamp(0., (BANDS - 1) as f64) as usize;
+    let mut add = |p: Point, q: Point| {
+        let (p, q) = if p.y <= q.y { (p, q) } else { (q, p) };
+        for i in band(p.y)..=band(q.y) {
+            let at = |edge: usize| {
+                let y = (LOWEST + BAND * edge as f64).clamp(p.y, q.y);
+                let t = if q.y > p.y { (y - p.y) / (q.y - p.y) } else { 0. };
+                p.x + t * (q.x - p.x) + y * slant
+            };
+            let ends = if q.y > p.y { [at(i), at(i + 1)] } else { [p.x + p.y * slant, q.x + q.y * slant] };
+            for x in ends {
+                left[i] = left[i].min(x);
+                right[i] = right[i].max(x);
+            }
+        }
+    };
+    let (mut first, mut last) = (Point::ZERO, Point::ZERO);
+    kurbo::flatten(outline.iter(), 0.5, |el| {
+        let to = match el {
+            PathEl::MoveTo(p) => {
+                (first, last) = (p, p);
+                return;
+            }
+            PathEl::LineTo(p) => p,
+            PathEl::ClosePath => first,
+            _ => return,
+        };
+        add(last, to);
+        last = to;
+    });
+    let ink = outline.bounding_box();
+    let (foot, top) = (ink.y0 * slant, ink.y1 * slant);
+    let margin = f64::from(margin);
+    let left_edge = left.iter().copied().fold(f64::INFINITY, f64::min).max(margin + foot.max(top));
+    let right_edge = right.iter().copied().fold(f64::NEG_INFINITY, f64::max).min(f64::from(advance) - margin + foot.min(top));
+    (Side::new(&left, left_edge, -1.), Side::new(&right, right_edge, 1.))
+}
+
+/// Glyph sides with the same kerning.
+struct Group {
+    /// The side that the members are like.
+    first: Side,
+    /// The ink of all members.
+    side: Side,
+    members: Vec<char>,
+}
+
+fn add_to_group(groups: &mut Vec<Group>, ch: char, side: Side) {
+    if let Some(group) = groups.iter_mut().find(|group| group.first.is_like(&side)) {
+        group.side.join(&side);
+        group.members.push(ch);
+    } else {
+        groups.push(Group { first: side.clone(), side, members: vec![ch] });
+    }
+}
+
+/// The pairs of `font`, sorted, and how many more there were than the `room` for them. No pair of `settled` is made.
+fn kern(font: &Font, margin: u16, clearance: u16, settled: &BTreeSet<Pair>, room: usize) -> crate::Result<(Vec<Kern>, usize)> {
+    let count = font.kerned.len() as u64;
+    let (mut lefts, mut rights) = (Vec::new(), Vec::new());
+    for (done, &ch) in font.kerned.iter().enumerate() {
+        cancel::check()?;
+        cancel::progress(done as u64, 2 * count, "glyph");
+        let Some((outline, advance)) = font.letters.get(&ch) else { continue };
+        crate::font_design::validate_coordinates(outline).map_err(|e| bad(COMMAND, format!("{e}\n{ch}")))?;
+        let (left, right) = sides(outline, *advance, margin, font.italic_angle);
+        add_to_group(&mut lefts, ch, left);
+        add_to_group(&mut rights, ch, right.with_clearance((f64::from(clearance) / BAND).round() as usize));
+    }
+    let advance = |ch: char| font.letters.get(&ch).map_or(0, |(_, advance)| *advance);
+    let (mut best, mut found) = (BinaryHeap::new(), 0);
+    let groups = rights.len() as u64;
+    for (done, right) in rights.iter().enumerate() {
+        cancel::check()?;
+        cancel::progress(count + count * done as u64 / groups, 2 * count, "glyph");
+        for left in &lefts {
+            let Some(gap) = right.side.room(&left.side).filter(|gap| *gap >= LEAST) else { continue };
+            for &a in &right.members {
+                for &b in &left.members {
+                    let widths = [advance(a), advance(b)];
+                    // Digits of one width line up in columns.
+                    if settled.contains(&(a, b)) || (a.is_numeric() && b.is_numeric() && widths[0] == widths[1]) {
+                        continue;
+                    }
+                    let Some(rank) = rank(a, b) else { continue };
+                    let narrower = i16::try_from(widths[0].min(widths[1]) / 2).unwrap_or(i16::MAX);
+                    let closer = gap.min(narrower);
+                    if closer < LEAST {
+                        continue;
+                    }
+                    found += 1;
+                    best.push((rank, -closer, a, b));
+                    if best.len() > room {
+                        best.pop();
+                    }
+                }
+            }
+        }
+    }
+    let mut pairs: Vec<_> = best.into_iter().map(|(_, delta, a, b)| (a, b, delta)).collect();
+    pairs.sort_unstable();
+    let left_out = found - pairs.len();
+    Ok((pairs, left_out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EngineError, Session};
+    use craft_geom::{PathData, Rect};
+    use vectorcraft_doc::{Appearance, Node};
+
+    const TRIANGLE: &[(f64, f64)] = &[(0., 800.), (300., 100.), (600., 800.)];
+    const WEDGE: &[(f64, f64)] = &[(0., 100.), (600., 100.), (300., 800.)];
+    const STEM: &[(f64, f64)] = &[(100., 100.), (400., 100.), (400., 800.), (100., 800.)];
+    const LEANING_STEM: &[(f64, f64)] = &[(300., 100.), (500., 100.), (351.2, 800.), (151.2, 800.)];
+
+    /// A drawing with one artboard for each glyph. The baseline is at 800 from the top.
+    fn session(glyphs: &[(char, &[(f64, f64)])]) -> Session {
+        let mut doc = Document::new(600., 1000.);
+        let template = doc.artboards[0].clone();
+        doc.artboards.clear();
+        let layer = doc.layers[0].id;
+        for (index, (name, points)) in glyphs.iter().enumerate() {
+            let mut board = template.clone();
+            let x = index as f64 * 700.;
+            board.id = (index + 1) as u32;
+            board.name = name.to_string();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let Some((first, rest)) = points.split_first() else { continue };
+            let mut path = BezPath::new();
+            path.move_to((first.0 + x, first.1));
+            rest.iter().for_each(|point| path.line_to((point.0 + x, point.1)));
+            path.close_path();
+            let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), Appearance::default_art());
+            doc.insert(Some(layer), 0, node).unwrap();
+        }
+        let mut session = Session::new();
+        session.add_document(doc, None);
+        session
+    }
+
+    fn run(session: &mut Session, p: Value) -> Value {
+        session.execute(COMMAND, &p).unwrap()
+    }
+
+    fn saved(session: &Session) -> Value {
+        session.active().unwrap().doc.unknown.get(KEY).cloned().unwrap_or_default()
+    }
+
+    /// The saved adjustment of the pair `ab`.
+    fn kern_of(session: &Session, ab: &str) -> Option<i16> {
+        let pair: Vec<char> = ab.chars().collect();
+        parse_pairs(saved(session)["pairs"].as_str().unwrap()).unwrap().into_iter().find(|&(a, b, _)| [a, b] == *pair).map(|(.., delta)| delta)
+    }
+
+    /// Saves the kerning with `ab` set to `delta`, or without it, as a person does in Create Font.
+    fn set_by_hand(session: &mut Session, ab: &str, delta: Option<i16>) {
+        let mut settings = saved(session);
+        let mut pairs: Vec<String> =
+            settings["pairs"].as_str().unwrap().split(", ").filter(|pair| !pair.starts_with(ab)).map(str::to_owned).collect();
+        pairs.extend(delta.map(|delta| format!("{ab} {delta}")));
+        settings["pairs"] = pairs.join(", ").into();
+        session.execute("document.setFontSettings", &settings).unwrap();
+    }
+
+    #[test]
+    fn open_shapes_are_kerned_and_straight_ones_keep_the_margin() {
+        let mut session = session(&[('A', TRIANGLE), ('H', STEM), ('V', WEDGE)]);
+        let result = run(&mut session, json!({"family": "Proof", "margin": 60}));
+        assert_eq!((&result["changed"], &result["byHand"], &result["leftOut"]), (&json!(true), &json!(0), &json!(0)));
+        assert_eq!((&saved(&session)["autoSpace"], &saved(&session)["margin"]), (&json!(true), &json!(60)));
+        for pair in ["AV", "VA"] {
+            assert!(kern_of(&session, pair).is_some_and(|delta| delta <= -80), "{pair}: {:?}", kern_of(&session, pair));
+        }
+        for pair in ["HH", "AH", "HV", "AA", "VV"] {
+            assert_eq!(kern_of(&session, pair), None, "{pair}");
+        }
+    }
+
+    #[test]
+    fn pairs_changed_added_and_deleted_by_hand_stay_in_the_next_run() {
+        let narrow_top: &[(f64, f64)] = &[(100., 100.), (300., 100.), (400., 800.), (0., 800.)];
+        let narrow_foot: &[(f64, f64)] = &[(0., 100.), (400., 100.), (300., 800.), (100., 800.)];
+        let mut session = session(&[('A', TRIANGLE), ('H', STEM), ('M', narrow_top), ('V', WEDGE), ('W', narrow_foot)]);
+        run(&mut session, json!({"family": "Proof"}));
+        let automatic = (kern_of(&session, "AV"), kern_of(&session, "VA"), kern_of(&session, "MW"));
+        assert!(automatic.0.is_some() && automatic.1.is_some() && automatic.2.is_some(), "{automatic:?}");
+        set_by_hand(&mut session, "AV", Some(-5));
+        set_by_hand(&mut session, "VA", None);
+        set_by_hand(&mut session, "HH", Some(20));
+
+        // Another margin gives the pairs of the run other values.
+        let result = run(&mut session, json!({"margin": 10}));
+        assert_eq!(result["byHand"], 2);
+        assert_eq!((kern_of(&session, "AV"), kern_of(&session, "VA"), kern_of(&session, "HH")), (Some(-5), None, Some(20)));
+        assert!(kern_of(&session, "MW").is_some_and(|delta| Some(delta) != automatic.2));
+
+        let before = session.active().unwrap().revision;
+        assert_eq!(run(&mut session, json!({}))["changed"], false);
+        assert_eq!(session.active().unwrap().revision, before);
+
+        // A pair that was set by hand and deleted later stays away too.
+        set_by_hand(&mut session, "AV", None);
+        assert_eq!(run(&mut session, json!({}))["byHand"], 1);
+        assert_eq!(kern_of(&session, "AV"), None);
+
+        assert_eq!(run(&mut session, json!({"margin": 50, "replace": true}))["byHand"], 0);
+        assert_eq!((kern_of(&session, "AV"), kern_of(&session, "VA"), kern_of(&session, "MW")), automatic);
+        assert_eq!(kern_of(&session, "HH"), None);
+    }
+
+    #[test]
+    fn one_undo_takes_back_the_spacing_and_the_kerning() {
+        let mut session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
+        session.execute("document.setFontSettings", &json!({"family": "Proof", "pairs": "AV -7", "margin": 20})).unwrap();
+        let before = saved(&session);
+        run(&mut session, json!({"margin": 60}));
+        assert_ne!(saved(&session), before);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(saved(&session), before);
+    }
+
+    #[test]
+    fn glyphs_without_artwork_get_no_pairs() {
+        let mut session = session(&[('A', TRIANGLE), ('V', WEDGE), ('W', &[]), ('Ẅ', &[])]);
+        run(&mut session, json!({"family": "Proof"}));
+        assert!(kern_of(&session, "AV").is_some());
+        assert_eq!((kern_of(&session, "AW"), kern_of(&session, "AẄ")), (None, None));
+        // A glyph composed of a drawn one is kerned like it.
+        let mut settings = saved(&session);
+        settings["features"]["components"] = "Ẅ=V".into();
+        session.execute("document.setFontSettings", &settings).unwrap();
+        run(&mut session, json!({}));
+        assert_eq!(kern_of(&session, "AẄ"), kern_of(&session, "AV"));
+    }
+
+    #[test]
+    fn the_slant_of_an_italic_opens_no_gap() {
+        let glyphs: &[(char, &[(f64, f64)])] = &[('H', LEANING_STEM), ('N', LEANING_STEM)];
+        let run_with = |italic_angle: i32| {
+            let mut session = session(glyphs);
+            let settings = json!({"family": "Proof", "features": {"italicAngle": italic_angle}});
+            session.execute("document.setFontSettings", &settings).unwrap();
+            run(&mut session, json!({}));
+            kern_of(&session, "HN")
+        };
+        assert_eq!(run_with(-12), None);
+        assert!(run_with(0).is_some(), "without the angle the slant looks like a gap");
+    }
+
+    #[test]
+    fn slanted_shapes_that_stand_as_close_as_stems_get_no_pair() {
+        // M, W and V lean by 12 degrees. The slant uses up the gaps between M and W, but not the one under V.
+        let narrow_top: &[(f64, f64)] = &[(248.8, 100.), (448.8, 100.), (400., 800.), (0., 800.)];
+        let narrow_foot: &[(f64, f64)] = &[(148.8, 100.), (548.8, 100.), (300., 800.), (100., 800.)];
+        let wedge: &[(f64, f64)] = &[(148.8, 100.), (548.8, 100.), (200., 800.)];
+        let low: &[(f64, f64)] = &[(221.3, 700.), (321.3, 700.), (300., 800.), (200., 800.)];
+        let mut session = session(&[('M', narrow_top), ('W', narrow_foot), ('V', wedge), ('u', low)]);
+        let settings = json!({"family": "Proof", "margin": 40, "features": {"italicAngle": -12}});
+        session.execute("document.setFontSettings", &settings).unwrap();
+        run(&mut session, json!({}));
+        assert_eq!(kern_of(&session, "MW"), None);
+        assert!(kern_of(&session, "Vu").is_some_and(|delta| delta <= -80), "{:?}", kern_of(&session, "Vu"));
+    }
+
+    #[test]
+    fn a_weight_master_without_artwork_does_not_stop_a_font_with_custom_metrics() {
+        let mut session = session(&[('A', TRIANGLE), ('B', &[]), ('H', STEM), ('V', WEDGE)]);
+        let features = json!({"weightMasters": "A=B", "glyphMetrics": {"H": {"advance": 400, "leftBearing": 50}}});
+        session.execute("document.setFontSettings", &json!({"family": "Proof", "features": features})).unwrap();
+        run(&mut session, json!({}));
+        assert!(kern_of(&session, "AV").is_some());
+        assert_eq!(saved(&session)["features"]["weightMasters"], "A=B");
+    }
+
+    #[test]
+    fn imported_pairs_keep_only_the_same_pairs_of_the_record() {
+        assert_eq!(record_after_import("AV -9, To -5", "AV -9, To -8, VA -9, WA -32768"), "AV -9");
+        assert_eq!(record_after_import("AV", "AV -9"), "");
+    }
+
+    #[test]
+    fn a_large_font_keeps_the_pairs_of_plain_letters() {
+        let letters: Vec<char> = ('A'..='Z').chain('\u{c0}'..='\u{d6}').chain('\u{100}'..='\u{17f}').filter(|ch| ch.is_alphabetic()).collect();
+        let glyphs: Vec<(char, &[(f64, f64)])> =
+            letters.iter().enumerate().map(|(index, &ch)| (ch, if index % 2 == 0 { TRIANGLE } else { WEDGE })).collect();
+        let mut session = session(&glyphs);
+        let result = run(&mut session, json!({"family": "Proof"}));
+        assert_eq!(result["pairs"], MAX_PAIRS);
+        assert!(result["leftOut"].as_u64().is_some_and(|left_out| left_out > 0), "{result}");
+        let plain: Vec<char> = ('A'..='Z').collect();
+        for (index, a) in plain.iter().enumerate() {
+            let b = plain[(index + 1) % plain.len()];
+            assert!(kern_of(&session, &format!("{a}{b}")).is_some(), "{a}{b}");
+        }
+
+        // Pairs that were left out take the places of deleted ones.
+        set_by_hand(&mut session, "AB", None);
+        set_by_hand(&mut session, "BA", None);
+        let next = run(&mut session, json!({}));
+        assert_eq!((&next["pairs"], next["leftOut"].as_u64()), (&json!(MAX_PAIRS), result["leftOut"].as_u64().map(|left_out| left_out - 2)));
+        assert_eq!((kern_of(&session, "AB"), kern_of(&session, "BA")), (None, None));
+    }
+
+    #[test]
+    fn a_canceled_run_changes_nothing() {
+        let mut session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        let result = cancel::scope(&token, None, || session.execute(COMMAND, &json!({"family": "Proof"})));
+        assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+        assert_eq!(saved(&session), Value::Null);
+    }
+
+    #[test]
+    fn pairs_of_a_glyph_without_an_artboard_are_dropped_unless_set_by_hand() {
+        let session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
+        let doc = &session.active().unwrap().doc;
+        let drop = |pairs, replace| without_lost_glyphs(doc, "", pairs, "AV -9, AW -8, WA -8", replace).unwrap();
+        assert_eq!(drop("AV -9, AW -8, WA -3", false), Some(("AV -9, WA -3".into(), "AV -9, WA -8".into())));
+        assert_eq!(drop("AV -9, AW -8, WA -3", true), Some(("AV -9".into(), "AV -9, WA -8".into())));
+        assert_eq!(drop("AV -9", false), None);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_an_error() {
+        let mut doc = Document::new(600., 1000.);
+        doc.unknown.insert(KEY.into(), json!([]));
+        let mut session = Session::new();
+        session.add_document(doc, None);
+        assert!(matches!(session.execute(COMMAND, &json!({"family": "Proof"})), Err(EngineError::BadParams { .. })));
+    }
+
+    #[test]
+    fn invalid_options_are_rejected() {
+        let mut session = session(&[('A', TRIANGLE), ('V', WEDGE)]);
+        for p in [
+            json!({}),
+            json!({"family": 1}),
+            json!({"family": "Proof", "margin": 501}),
+            json!({"family": "Proof", "margin": -1}),
+            json!({"family": "Proof", "replace": "yes"}),
+            json!({"family": "Proof", "gap": 50}),
+        ] {
+            assert!(matches!(session.execute(COMMAND, &p), Err(EngineError::BadParams { .. })), "{p}");
+        }
+        assert_eq!(saved(&session), Value::Null);
+    }
+}

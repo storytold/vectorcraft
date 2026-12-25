@@ -413,6 +413,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("text.insertInline", "dc-insert-inline-symbol"),
     ("type.hiddenCharacters", "pilcrow"),
     // Type: Command Palette results that are no menu row
+    ("document.autoSpaceAndKern", "dc-auto-space-kern"),
     ("type.systemLayout", "dc-system-layout"),
     ("type.fractionalWidths", "dc-fractional-widths"),
     ("type.fitHeadline", "dc-fit-headline-frame"),
@@ -1136,6 +1137,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-asset-settings", include_bytes!("../../../../assets/icons/dc-asset-settings.svg")),
     ("dc-assign-profile", include_bytes!("../../../../assets/icons/dc-assign-profile.svg")),
     ("dc-attributes-options", include_bytes!("../../../../assets/icons/dc-attributes-options.svg")),
+    ("dc-auto-space-kern", include_bytes!("../../../../assets/icons/dc-auto-space-kern.svg")),
     ("dc-auto-spell-check", include_bytes!("../../../../assets/icons/dc-auto-spell-check.svg")),
     ("dc-autosave", include_bytes!("../../../../assets/icons/dc-autosave.svg")),
     ("dc-average", include_bytes!("../../../../assets/icons/dc-average.svg")),

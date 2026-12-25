@@ -29,6 +29,7 @@ use vectorcraft_engine::font_export::{
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
+pub(crate) mod auto_kern;
 #[cfg(not(target_arch = "wasm32"))]
 mod install;
 mod live_preview;
@@ -192,6 +193,12 @@ pub(crate) struct Studio {
     features: Features,
     sequence: String,
     pairs: String,
+    /// The record of Auto Space and Kern, as the font settings save it.
+    #[serde(rename = "autoKerning", skip_serializing_if = "String::is_empty")]
+    auto_kerning: String,
+    /// The run of Auto Space and Kern, and its options.
+    #[serde(skip)]
+    auto_kern: auto_kern::AutoKern,
     sample: String,
     baseline: Option<u16>,
     #[serde(rename = "autoSpace")]
@@ -721,6 +728,8 @@ impl Studio {
                 let pairs = result["pairs"].as_str().ok_or("Missing kerning pairs.")?.to_owned();
                 let studio = app.ui.font_studio.as_mut().ok_or("The font project closed.")?;
                 studio.features = features;
+                studio.auto_kerning = vectorcraft_engine::font_auto_kern::record_after_import(&pairs, &studio.auto_kerning);
+                studio.auto_kern.settings_changed();
                 studio.pairs = pairs;
                 studio.drop_preview();
                 studio.checked_format = None;
@@ -776,10 +785,21 @@ impl Studio {
         Ok(())
     }
 
-    fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
-        let mut value = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
+    /// The settings shown, as `document.setFontSettings` takes them.
+    fn settings_value(&self) -> Result<serde_json::Value, String> {
+        let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         value["baseline"] = self.baseline.unwrap_or(800).into();
-        session.execute("document.setFontSettings", &value).map(|_| ()).map_err(|e| match e {
+        Ok(value)
+    }
+
+    fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
+        let value = self.settings_value()?;
+        self.save(session, &value)
+    }
+
+    /// Saves the font settings `value` in the drawing.
+    fn save(&mut self, session: &mut vectorcraft_engine::Session, value: &serde_json::Value) -> Result<(), String> {
+        session.execute("document.setFontSettings", value).map(|_| ()).map_err(|e| match e {
             vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
             other => other.to_string(),
         })?;
@@ -801,6 +821,7 @@ impl Studio {
     /// Drops everything made from the settings before the user changed them.
     fn settings_changed(&mut self) {
         self.suggestion = None;
+        self.auto_kern.settings_changed();
         self.drop_preview();
         self.error.clear();
         self.outline_error = None;
@@ -816,6 +837,8 @@ impl Studio {
     fn keep_window_state(&mut self, before: Studio) {
         self.live = before.live;
         self.live.restart();
+        self.auto_kern = before.auto_kern;
+        self.auto_kern.settings_changed();
         self.parts = before.parts;
         self.export_format = before.export_format;
         #[cfg(not(target_arch = "wasm32"))]
@@ -915,6 +938,7 @@ impl Studio {
             "metric-link-set" => self.set_metric_link(&mut app.session),
             "metric-link-update" => self.update_metric_links(&mut app.session, self.features.clone()),
             "check" => self.check(app),
+            "auto-kern" => auto_kern::start(self, app),
             _ => self.build(app, action),
         };
         self.show_message = self.suggestion.is_some().then_some(Message::Suggestion);
@@ -2273,6 +2297,9 @@ fn window_closed(app: &mut VectorcraftApp) {
     app.ui.font_import_pick = None;
     app.ui.font_import_collection = None;
     app.ui.font_import_coverage = None;
+    if let Some(studio) = &mut app.ui.font_studio {
+        studio.auto_kern.cancel();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     install::window_closed(app);
 }
@@ -2493,7 +2520,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             Err(error) => s.fail(error),
         }
     }
-    if let Some(ext) = action {
+    auto_kern::save_result(&mut s, app, &ctx);
+    let kern_asked = std::mem::take(&mut app.ui.font_studio_view.auto_kern) && uid.is_some();
+    if let Some(ext) = action.or(kern_asked.then_some("auto-kern")) {
         s.perform_action(app, ext);
     }
     apply_collection_action(app, &ctx, collection, open);
@@ -2838,6 +2867,7 @@ mod tests {
         let revision = app.session.active().unwrap().revision;
         let picker = crate::tests::picks::scripted_browser(&mut app);
         let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
+        studio.auto_kerning = "AV -80, VA -20".into();
         studio.perform_action(&mut app, "fea-import");
         app.ui.font_studio = Some(studio);
         assert_eq!(picker.requests()[0].filters[0].extensions, ["fea"]);
@@ -2845,6 +2875,7 @@ mod tests {
         file_asks::poll(&mut app);
         let mut studio = app.ui.font_studio.take().unwrap();
         assert_eq!(studio.pairs, "AV -80");
+        assert_eq!(studio.auto_kerning, "AV -80", "a pair that the file lacks was not deleted by hand");
         assert_eq!(app.session.active().unwrap().revision, revision);
         assert!(!app.session.active().unwrap().doc.unknown.contains_key(KEY));
 
@@ -6196,7 +6227,8 @@ mod tests {
         app
     }
 
-    fn clean_glyph_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
+    /// Create Font of `app` in a panel.
+    pub(super) fn clean_glyph_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
         let mut panel = crate::tests::panel_harness::Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         panel

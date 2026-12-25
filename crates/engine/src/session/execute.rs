@@ -44,7 +44,8 @@ fn selection_summary(s: &Selection) -> SelectionSummary {
 
 /// Font settings and glyph assignments that changed nothing are not journaled.
 fn unchanged_font_settings(id: &str, r: &Value) -> bool {
-    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs") && r.get("changed").and_then(Value::as_bool) == Some(false))
+    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs" | crate::font_auto_kern::COMMAND)
+        && r.get("changed").and_then(Value::as_bool) == Some(false))
         || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty))
 }
 

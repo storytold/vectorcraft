@@ -59,6 +59,11 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         crate::dialogs::smart_punctuation::COMMAND => crate::dialogs::smart_punctuation::open(app),
         // Set Fold Angle… opens on the angle the selected fold lines fold at, and says why while it can change none.
         crate::addons::packaging::SET_FOLD_ANGLE => crate::addons::packaging::open_dialog(app),
+        // Create Font shows the progress of the run and its result.
+        vectorcraft_engine::font_auto_kern::COMMAND if app.session.active().is_some() => {
+            crate::font_studio::auto_kern::open(app);
+            Ok(Value::Null)
+        }
         _ => return None,
     })
 }
