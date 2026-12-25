@@ -2233,8 +2233,8 @@ fn expanded_node(
     expanded_art(d, n, brushes, skip, out, raster)
 }
 
-/// Include live frame effects when deciding whether partial expansion can renumber its owners.
-fn has_seeded_frame(n: &Node) -> bool {
+/// [`has_seeded`], with the effects of the frames and paths of type, which the id of the type seeds.
+pub(crate) fn has_seeded_frame(n: &Node) -> bool {
     let mut frame = false;
     n.walk(&mut |n| {
         frame |= n.type_path_shape().is_some_and(|shape| has_seeded(&shape)) || n.extras().mask.as_ref().is_some_and(|m| has_seeded_frame(&m.art));

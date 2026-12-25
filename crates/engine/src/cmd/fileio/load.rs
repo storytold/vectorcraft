@@ -458,7 +458,8 @@ fn is_page_note(w: &str) -> bool {
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
 /// effects. The type of opacity masks and of the definitions of symbols, graph designs, patterns and
 /// brushes becomes outlines too. Type in a live clipping object that makes too many objects stays
-/// type, with a warning, and so does type of a definition that would look different as outlines.
+/// type, with a warning, and so does type that would look different as outlines, such as the type of a
+/// Repeat or a Blend.
 pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);

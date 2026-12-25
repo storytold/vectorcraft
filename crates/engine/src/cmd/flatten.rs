@@ -59,7 +59,7 @@ mod report;
 mod underlap;
 
 pub(crate) use analysis::{
-    Clips, LiveClipWork, carry, clips_by, in_clipping_path, instance_group_as_drawn, outline_text_in_place, see_through_images,
+    Clips, LiveClipWork, carry, clips_by, holds_graphics, in_clipping_path, instance_group_as_drawn, outline_text_in_place, see_through_images,
     separate_clipping_type,
 };
 #[cfg(feature = "craft-objects")]

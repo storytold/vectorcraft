@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
@@ -185,6 +186,9 @@ fn translate_outline_bounds(bounds: &mut Vec<Rect>, delta: craft_geom::Vec2, cop
 
 /// Why a live object past the shared budget of [`Scratch`] is not flattened.
 pub(super) const TOO_MANY_LIVE_OBJECTS: &str = "Flatten Transparency: the blends, envelopes and repeats make too many objects";
+
+/// Why type with inline graphics past the limit on their art is not outlined ([`LiveClipWork::graphics_stay`]).
+pub(super) const TOO_MANY_GRAPHICS: &str = "Flatten Transparency: the inline graphics of type make too many objects";
 
 /// Why a placed file's art with more in its opacity masks than that budget is not flattened.
 const TOO_MANY_MASK_OBJECTS: &str = "Flatten Transparency: the opacity masks in a placed file make too many objects";
@@ -1246,7 +1250,7 @@ pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
 }
 
 /// Whether `n` is type with inline graphics.
-pub(super) fn holds_graphics(n: &Node) -> bool {
+pub(crate) fn holds_graphics(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
 }
 
@@ -1273,6 +1277,51 @@ pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
         return drawn_in_perspective(doc, n, None);
     }
     outlined_text_with_graphics(doc, n)
+}
+
+/// [`outlined_text_as_drawn`], where the art of the type's inline graphics takes the objects it makes
+/// from `graphics`. Type whose graphics do not fit in that, or pass a limit of their own, gets them as
+/// instances of the symbols of `doc`, and counts as [`effects::SYMBOL_ART_MAX_NODES`] objects or more.
+/// Shape effects of type on a perspective plane do not reach the art of instances, so that type gets
+/// the art of the graphics that a limit of its own has room for. Once `graphics` is spent, no more art
+/// is built, and that type gives nothing.
+fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>) -> Option<Node> {
+    use vectorcraft_doc::live::with_placement_work;
+
+    if !holds_graphics(n) {
+        return outlined_text_as_drawn(doc, n);
+    }
+    let on_plane = n.projection().is_some();
+    if graphics.get() > 0 {
+        let mut left = usize::try_from(graphics.get()).unwrap_or(usize::MAX);
+        let art = with_placement_work(&mut left, || {
+            let art = if on_plane {
+                effects::reshape_with_complete_inlines(Some(doc), n, None)
+            } else {
+                effects::outline_text_with_complete_graphics(doc, n)
+            };
+            let made = art.as_ref().map_or(effects::SYMBOL_ART_MAX_NODES as usize, Node::count_with_masks);
+            (art, made)
+        });
+        // Work that a limit refused is not all in `left`.
+        let refused = if art.is_none() { effects::SYMBOL_ART_MAX_NODES } else { 0 };
+        graphics.set((left as u64).saturating_sub(refused));
+        if let Some((Some(mut art), _)) = art {
+            if !on_plane {
+                return Some(Node { knockout: Knockout::Off, ..carry(n, art) });
+            }
+            effects::unmark_inlines(&mut art);
+            art.set_clipping_path(n.is_clipping_path());
+            return Some(art);
+        }
+    }
+    if on_plane && effects::has_geometry(&n.appearance.effects) {
+        let art = if graphics.get() > 0 { drawn_in_perspective(doc, n, None)? } else { return None };
+        graphics.set(graphics.get().saturating_sub(art.count_with_masks() as u64));
+        return Some(art);
+    }
+    let art = outlined_text_with_instances(doc, n);
+    if on_plane { drawn_in_perspective(doc, n, Some(&art?)) } else { art }
 }
 
 /// Type `n` in a clipping path as a path of the region the canvas clips by
@@ -1432,14 +1481,19 @@ fn live_clip_region(n: &Node, left: &mut u64) -> Result<Option<Node>, TooManyLiv
     }))
 }
 
-/// What evaluating the live clipping objects of one edit may still make. Each one that is refused
-/// is evaluated once, however much type it holds.
+/// What evaluating the live clipping objects of one edit, and the inline graphics of the type it
+/// outlines, may still make. Each live object that is refused is evaluated once, however much type it
+/// holds.
 pub(crate) struct LiveClipWork {
     /// Objects left for the ones that show.
     shown: u64,
     /// Objects left for the ones that are hidden or clip nothing that shows, which do not take from
     /// the others.
     hidden: u64,
+    /// Objects left for the outlines of type with inline graphics that shows ([`outlined_text_within`]).
+    graphics: Cell<u64>,
+    /// Objects left for the outlines of the other type with inline graphics.
+    hidden_graphics: Cell<u64>,
     refused: HashSet<NodeId>,
     /// Where the output shows art: everywhere without them.
     regions: Option<Vec<Rect>>,
@@ -1457,7 +1511,35 @@ impl LiveClipWork {
     /// The work of an edit for output that shows only `regions`.
     pub(super) fn for_output(regions: Option<Vec<Rect>>) -> Self {
         let limit = vectorcraft_doc::MAX_SYMBOL_NODES;
-        Self { shown: limit, hidden: limit, refused: HashSet::new(), regions, off: HashMap::new() }
+        Self {
+            shown: limit,
+            hidden: limit,
+            graphics: Cell::new(limit),
+            hidden_graphics: Cell::new(limit),
+            refused: HashSet::new(),
+            regions,
+            off: HashMap::new(),
+        }
+    }
+
+    /// The objects left for the inline graphics of type `id` of `d`. Type that is hidden or outside the
+    /// output does not take from the type that shows.
+    fn graphics_left(&self, d: &Document, id: NodeId) -> &Cell<u64> {
+        let Some(n) = d.node(id).filter(|n| holds_graphics(n)) else { return &self.graphics };
+        let regions = self.regions.as_deref();
+        let shows = d.is_visible(id) && OutlineOutput::new(regions, d, id).reaches(|| vectorcraft_render::painted_bounds(d, n));
+        if shows { &self.graphics } else { &self.hidden_graphics }
+    }
+
+    /// Whether visible type `id` of `d`, which [`outline_text_in_place`] made `out` of, still paints as
+    /// type: no objects are left for its inline graphics, which its shape effect would miss as instances.
+    pub(super) fn graphics_stay(&self, d: &Document, id: NodeId, out: Option<&OutlinedInPlace>) -> bool {
+        let stays = |n: &Node| holds_graphics(n) && n.projection().is_some() && effects::has_geometry(&n.appearance.effects);
+        self.graphics.get() == 0
+            && match out {
+                Some(out) => d.is_visible(out.id) && out.painted.iter().any(stays),
+                None => d.is_visible(id) && d.node(id).is_some_and(stays),
+            }
     }
 
     /// Whether the clip group or clipping layer `holder` of `d`, or an object around it, lies outside
@@ -1514,8 +1596,9 @@ pub(crate) struct OutlinedInPlace {
 /// it clips to ([`outlined_clipping_text`]), and so does a live object there that holds it
 /// ([`live_clip_region`]). When the type is itself the clipping path of a group or layer that is not
 /// in another clipping path, what it paints becomes art of that group or layer
-/// ([`effects::separate_type_clip`]). An error, with `d` unchanged, when that live object makes too
-/// many objects for `work` to know its region.
+/// ([`effects::separate_type_clip`]). The art of the type's inline graphics counts toward `work`
+/// ([`outlined_text_within`]). An error, with `d` unchanged, when that live object makes too many
+/// objects for `work` to know its region.
 pub(crate) fn outline_text_in_place(
     d: &mut Document,
     id: NodeId,
@@ -1527,16 +1610,25 @@ pub(crate) fn outline_text_in_place(
         Clips::Part { holder, live: Some(live) } => work.region(d, holder, live)?,
         _ => None,
     };
-    Ok(outline_text_as(d, id, clips, live, finish))
+    let graphics = work.graphics_left(d, id);
+    Ok(outline_text_as(d, id, clips, live, graphics, finish))
 }
 
 /// [`outline_text_in_place`], for type that clips as `clips` tells, with the region and the source
-/// of the live object that holds it in a clipping path (`live`).
-fn outline_text_as(d: &mut Document, id: NodeId, clips: Clips, live: Option<(Node, Node)>, finish: &dyn Fn(&mut Node)) -> Option<OutlinedInPlace> {
+/// of the live object that holds it in a clipping path (`live`), and the objects left for its inline
+/// graphics (`graphics`).
+fn outline_text_as(
+    d: &mut Document,
+    id: NodeId,
+    clips: Clips,
+    live: Option<(Node, Node)>,
+    graphics: &Cell<u64>,
+    finish: &dyn Fn(&mut Node),
+) -> Option<OutlinedInPlace> {
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+    let piece = |d: &mut Document, n: &Node| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics) } else { None };
     if let Clips::Holder(holder) = clips
-        && let Some(out) =
-            separate_in_place(d, holder, &text, &|d, n| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_as_drawn(d, n) } else { None }, finish)
+        && let Some(out) = separate_in_place(d, holder, &text, &piece, finish)
     {
         return Some(out);
     }
@@ -1544,7 +1636,7 @@ fn outline_text_as(d: &mut Document, id: NodeId, clips: Clips, live: Option<(Nod
     let (outlines, from) = match live {
         Some(live) => live,
         None if region => (outlined_clipping_text(&text)?, text),
-        None => (outlined_text_as_drawn(d, &text)?, text),
+        None => (outlined_text_within(d, &text, graphics)?, text),
     };
     let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
     let painted = if region { vec![] } else { vec![outlines.clone()] };
@@ -4073,6 +4165,68 @@ mod tests {
         assert!(outline_text_in_place(&mut d, second, &mut work, &|_| {}).unwrap().is_some());
         assert!(d.node(live_id).is_none(), "the region takes the place of the live object");
         assert!(work.shown < MAX_SYMBOL_NODES && work.hidden == MAX_SYMBOL_NODES);
+    }
+
+    /// The outlines of type with inline graphics share one limit on objects. The graphics of type
+    /// past it are instances of their symbols, on a perspective plane too, and no more art is built.
+    #[test]
+    fn inline_graphics_of_outlined_type_past_the_shared_limit_are_instances() {
+        use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextObject, TextRun};
+
+        let (mut s, _) = crate::tests_persp_select::persp_session();
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        let dot = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+        d.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(dot), dynamic: false });
+        let layer = d.layers[0].id;
+        let texts = [1, 2, 3, 4].map(|row| {
+            let mut text = TextObject::point(craft_geom::Point::new(430.0, 100.0 * f64::from(row)), "A", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Dot"), CharStyle::default()));
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            let id = text.id;
+            d.insert(Some(layer), usize::MAX, text).unwrap();
+            id
+        });
+        s.edit("Type", |doc, _| {
+            *doc = d;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("perspective.attach", &serde_json::json!({"ids": [texts[3].0], "plane": "right"})).unwrap();
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        assert!(d.node(texts[3]).unwrap().projection().is_some());
+
+        // Hidden type takes nothing from the type that shows.
+        let (mut hidden, mut shaped) = (d.clone(), d.clone());
+        hidden.node_mut(texts[0]).unwrap().visible = false;
+        let mut spent = LiveClipWork::default();
+        outline_text_in_place(&mut hidden, texts[0], &mut spent, &|_| {}).unwrap().unwrap();
+        let one = vectorcraft_doc::MAX_SYMBOL_NODES - spent.hidden_graphics.get();
+        assert!(one > 1 && spent.graphics.get() == vectorcraft_doc::MAX_SYMBOL_NODES, "{one}");
+
+        let mut work = LiveClipWork { graphics: Cell::new(2 * one + 1), ..Default::default() };
+        let mut instances = vec![];
+        for id in texts {
+            let out = outline_text_in_place(&mut d, id, &mut work, &|_| {}).unwrap().unwrap();
+            let mut found = 0;
+            d.node(out.id).unwrap().walk(&mut |n| found += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            instances.push(found);
+        }
+        assert_eq!(instances, [0, 0, 1, 1]);
+        assert_eq!(work.graphics.get(), 0, "nothing is left to build more art");
+
+        // A shape effect of type on a plane does not reach instances, so that type stays type.
+        shaped.node_mut(texts[3]).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"rotate": 30}),
+            visible: true,
+        });
+        assert!(outline_text_in_place(&mut shaped, texts[3], &mut work, &|_| {}).unwrap().is_none());
+        assert!(work.graphics_stay(&shaped, texts[3], None));
+        assert!(!LiveClipWork::default().graphics_stay(&shaped, texts[3], None), "the limit is not reached");
+        shaped.node_mut(texts[3]).unwrap().visible = false;
+        assert!(!work.graphics_stay(&shaped, texts[3], None), "hidden type");
+        shaped.node_mut(texts[3]).unwrap().visible = true;
+        assert!(outline_text_in_place(&mut shaped, texts[3], &mut LiveClipWork::default(), &|_| {}).unwrap().is_some());
     }
 
     /// In output, the live clipping path of a clip group off the page leaves the budget of the ones
