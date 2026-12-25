@@ -319,7 +319,7 @@ impl Session {
         if !self.script_in_run
             && let Some(text) = &mut self.script_user_text
         {
-            text.tool_switched(from, id);
+            text.tool_switched(from, self.tool.id());
         }
         self.clear_lent_selection_override();
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).

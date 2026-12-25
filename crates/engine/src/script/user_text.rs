@@ -30,20 +30,25 @@ pub(crate) struct UserText {
     /// The document from before the run, which the run's undo step holds once it is made: ending
     /// the edit as the run ends is part of that step.
     pub(super) run_step: Option<Arc<Document>>,
-    /// Whether the person chose another tool while the script ran, which ends the edit, also when
-    /// they chose `tool` again after it ([`Self::tool_switched`]).
+    /// Whether the person chose a tool that does not take the text over while the script ran, which
+    /// ends the edit, also when they chose `tool` again after it ([`Self::tool_switched`]).
     left: bool,
 }
 
 impl UserText {
     /// Notes that the person switched from tool `from` to tool `to` while the script ran. A type tool
-    /// and the Eyedropper hand selected characters to each other, as they do without a script; any
-    /// other switch ends the edit.
-    pub(crate) fn tool_switched(&mut self, from: &str, to: &str) {
+    /// and the Eyedropper hand selected characters to each other, as they do without a script: `to`
+    /// then has the text after the run. Any other switch ends the edit.
+    pub(crate) fn tool_switched(&mut self, from: &str, to: &'static str) {
         let holds = crate::tooling::holds_text_selection;
         let hands_on = holds(from) && holds(to) && (from == "eyedropper") != (to == "eyedropper");
         let selected = self.selection.get("story").is_some() || self.selection["anchor"] != self.selection["caret"];
-        self.left |= !(hands_on && selected);
+        if !self.left && hands_on && selected {
+            self.tool = to;
+            self.prev_tool = Value::Null;
+        } else {
+            self.left = true;
+        }
     }
 
     /// Whether `text` is in the type object the person edits.
@@ -83,8 +88,8 @@ impl Session {
         Some(UserText { uid, frame, tool, selection, prev_tool, before, new_type, run_step: None, left: false })
     }
 
-    /// Whether the tool that held `text` is still the current one, with no other tool chosen by the
-    /// person since the run started.
+    /// Whether the tool that held `text`, or the one it was handed to since the run started, is still
+    /// the current one, with no other tool chosen by the person in between.
     pub(super) fn keeps_tool_of(&self, text: &UserText) -> bool {
         self.tool_id() == text.tool && !text.left
     }

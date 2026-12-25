@@ -507,23 +507,36 @@ fn a_tool_chosen_again_in_a_run_does_not_have_the_text_again() {
 }
 
 /// A type tool and the Eyedropper hand selected characters to each other while a script runs, as
-/// they do without one, so the edit goes on. An insertion point is not handed over.
+/// they do without one, so the edit goes on in the tool chosen last, whether the run ends or
+/// fails. An insertion point is not handed over, and no other tool hands characters on.
 #[test]
-fn the_eyedropper_chosen_and_left_in_a_run_keeps_the_selected_characters() {
-    for (tool, by_way_of, anchor, kept) in
-        [("type", "eyedropper", 7, true), ("eyedropper", "type", 7, true), ("type", "eyedropper", 4, false), ("type", "areaType", 7, false)]
-    {
-        let (mut s, id) = editing(0, 0);
-        select_text(&mut s, tool, id, anchor, 4);
-        s.script_frames = true;
-        assert_eq!(run(&mut s, "vc.log(1);").unwrap()["running"], true);
-        for tool in [by_way_of, tool] {
-            s.select_tool(tool, ViewInfo::default()).unwrap();
+fn a_type_tool_and_the_eyedropper_hand_selected_characters_on_in_a_run() {
+    let cases: [(&str, &[&str], usize, bool); 9] = [
+        ("type", &["eyedropper"], 7, true),
+        ("eyedropper", &["areaType"], 7, true),
+        ("type", &["eyedropper", "type"], 7, true),
+        ("eyedropper", &["type", "eyedropper"], 7, true),
+        ("type", &["eyedropper", "areaType"], 7, true),
+        ("type", &["eyedropper"], 4, false),
+        ("type", &["eyedropper", "type"], 4, false),
+        ("type", &["areaType", "type"], 7, false),
+        ("type", &["selection", "type", "eyedropper"], 7, false),
+    ];
+    for (tool, chosen, anchor, kept) in cases {
+        for source in ["vc.log(1);", "throw new Error('no');"] {
+            let (mut s, id) = editing(0, 0);
+            select_text(&mut s, tool, id, anchor, 4);
+            s.script_frames = true;
+            assert_eq!(run(&mut s, source).unwrap()["running"], true);
+            for tool in chosen {
+                s.select_tool(tool, ViewInfo::default()).unwrap();
+            }
+            let ended = (0..10_000).find_map(|_| s.script_pump()).expect("the run ends");
+            assert_eq!(ended.is_err(), source.starts_with("throw"));
+            assert_eq!(Some(&s.tool_id()), chosen.last(), "{tool} {chosen:?} {anchor}");
+            let now = if kept { [json!(id.0), json!(anchor), json!(4)] } else { [const { Value::Null }; 3] };
+            assert_eq!(in_tool(&s), now, "{tool} {chosen:?} {anchor} {source}");
         }
-        (0..10_000).find_map(|_| s.script_pump()).expect("the run ends").unwrap();
-        assert_eq!(s.tool_id(), tool, "{tool} {by_way_of} {anchor}");
-        let now = if kept { [json!(id.0), json!(anchor), json!(4)] } else { [const { Value::Null }; 3] };
-        assert_eq!(in_tool(&s), now, "{tool} {by_way_of} {anchor}");
     }
 }
 
