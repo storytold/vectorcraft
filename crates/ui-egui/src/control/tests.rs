@@ -1625,8 +1625,36 @@ fn synthetic_pointer_rejects_a_backquote_that_is_not_a_boolean() {
     }
 }
 
-/// `ui.pointer` refuses an unknown event kind, a pen value or `space` of the wrong type, or a
-/// screen-space event with no canvas, before any of the packet's events runs.
+/// `ui.pointer` refuses a release without coordinates and leaves the drag as it was, so a release
+/// with them ends it where one sent alone would.
+#[test]
+fn synthetic_pointer_refuses_a_release_without_coordinates_and_keeps_the_drag() {
+    let left_after_drag = |refused_release: bool| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        assert_eq!(input_request(&mut app, "ui.tool.select", json!({"tool": "selection"}))["ok"], true);
+        let drag = json!({"events": [{"kind": "down", "x": 125, "y": 125}, {"kind": "drag", "x": 145, "y": 125}]});
+        let r = input_request(&mut app, "ui.pointer", drag);
+        assert_eq!(r["ok"], true, "{r}");
+        if refused_release {
+            let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "up"}]}));
+            assert_eq!(r["ok"], false, "{r}");
+            assert!(r["error"].as_str().is_some_and(|e| e.contains("pointer event needs numeric `x`")), "{r}");
+        }
+        let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "up", "x": 145, "y": 125}]}));
+        assert_eq!(r["ok"], true, "{r}");
+        app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0
+    };
+    let moved = left_after_drag(false);
+    assert!(moved > 100.0, "the drag moves the rectangle to the right: {moved}");
+    assert_eq!(left_after_drag(true), moved);
+}
+
+/// `ui.pointer` refuses an unknown event kind, a missing or malformed coordinate, a pen value or
+/// `space` of the wrong type, or a screen-space event with no canvas, before any of the packet's
+/// events runs.
 #[test]
 fn synthetic_pointer_rejects_an_unknown_kind_before_any_event_runs() {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
@@ -1638,6 +1666,9 @@ fn synthetic_pointer_rejects_an_unknown_kind_before_any_event_runs() {
     let moves = [json!({"kind": "down", "x": 125, "y": 125}), json!({"kind": "drag", "x": 145, "y": 125}), json!({"kind": "up", "x": 145, "y": 125})];
     for (last, error) in [
         (json!({"kind": "wiggle", "x": 145, "y": 125}), "unknown pointer kind `wiggle`"),
+        (json!({"kind": "move", "y": 125}), "pointer event needs numeric `x`"),
+        (json!({"kind": "move", "x": 145, "y": null}), "pointer event needs numeric `y`"),
+        (json!({"kind": "move", "x": "145", "y": 125}), "pointer event needs numeric `x`"),
         (json!({"kind": "move", "x": 145, "y": 125, "space": "screen"}), "no canvas yet"),
         (json!({"kind": "move", "x": 145, "y": 125, "pressure": "bad"}), "`pressure` must be a number"),
         (json!({"kind": "move", "x": 145, "y": 125, "holdMs": "800"}), "`holdMs` must be a number"),
