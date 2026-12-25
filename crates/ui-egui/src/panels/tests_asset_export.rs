@@ -1020,6 +1020,254 @@ fn a_3d_asset_takes_its_format_from_the_row_and_exports_as_a_mesh() {
     assert!(log[1].0.starts_with("Flat"), "{}", log[1].0);
 }
 
+/// The web downloads the mesh file of an object with a library material and the material's pictures
+/// as one zip.
+#[test]
+fn a_library_materials_pictures_download_with_the_mesh_as_one_zip() {
+    let (mut app, log, [a, _]) = app(true);
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    app.run("material.new", json!({"name": "Brick"})).unwrap();
+    app.run("material.setMap", json!({"name": "Brick", "role": "baseColor", "dataBase64": vectorcraft_format::base64_encode(&png.into_inner())}))
+        .unwrap();
+    app.run("material.apply", json!({"name": "Brick", "ids": [a]})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "usda"})).unwrap();
+    let ids = asset_ids(&mut app);
+    super::asset_export::export(&mut app, ids);
+    let log = log.borrow();
+    let [(name, zip)] = log.as_slice() else { panic!("{:?} {}", log.iter().map(|f| &f.0).collect::<Vec<_>>(), app.ui.status) };
+    assert!(name.ends_with(".zip"), "{name}");
+    let has_name = |n: &str| zip.windows(n.len()).any(|w| w == n.as_bytes());
+    assert!(has_name("Box.usda") && has_name("Box-texture-1.png"));
+}
+
+/// The web downloads the USDA of an object painted with a gradient and the gradient's picture as one
+/// zip.
+#[test]
+fn a_gradients_picture_downloads_with_the_mesh_as_one_zip() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "usda"})).unwrap();
+    let ids = asset_ids(&mut app);
+    super::asset_export::export(&mut app, ids);
+    let log = log.borrow();
+    let [(name, zip)] = log.as_slice() else { panic!("{:?} {}", log.iter().map(|f| &f.0).collect::<Vec<_>>(), app.ui.status) };
+    assert!(name.ends_with(".zip"), "{name}");
+    let has_name = |n: &str| zip.windows(n.len()).any(|w| w == n.as_bytes());
+    assert!(has_name("Box.usda") && has_name("Box-texture-1.png"));
+}
+
+/// Collects object `a` as the 3D asset Box, whose OBJ export has one warning, and `b` as the picture
+/// asset Flat.
+#[cfg(not(target_arch = "wasm32"))]
+fn a_mesh_with_a_warning_and_a_picture(app: &mut VectorcraftApp, [a, b]: [u64; 2]) -> Vec<u64> {
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let map = vectorcraft_format::base64_encode(&png.into_inner());
+    app.run("material.new", json!({"name": "Brick"})).unwrap();
+    // An OBJ has no place for this map, which the export warns of.
+    app.run("material.setMap", json!({"name": "Brick", "role": "ambientOcclusion", "dataBase64": map})).unwrap();
+    app.run("material.apply", json!({"name": "Brick", "ids": [a]})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "obj"})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+    asset_ids(app)
+}
+
+/// A 3D asset's warnings stay when its files are written and the pictures exported with it are not:
+/// they are listed after the failure or the cancellation, and shown with the question about a
+/// picture's file that appeared meanwhile, whose Cancel leaves them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_3d_assets_warnings_stay_when_the_pictures_are_not_written() {
+    use std::sync::Arc;
+    for outcome in ["web", "foreground", "background", "cancel", "taken"] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-mesh-warnings-stopped");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, objects) = app(outcome == "web");
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.session.prefs.background_export = outcome != "foreground";
+        app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
+        let new_file = crate::testing::new_file_writer();
+        app.services.write_new = Some(Arc::new(move |p, b| match (p.ends_with("Flat.png"), outcome) {
+            (true, "taken") => Ok(false),
+            (true, _) => Err("disk full".into()),
+            (false, _) => new_file(p, b),
+        }));
+        if outcome == "web" {
+            app.services.download = Some(Box::new(|name, _| if name.ends_with("-3D.zip") { Ok(()) } else { Err("disk full".into()) }));
+        }
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        let doc = &mut app.session.active_mut().unwrap().doc;
+        Arc::make_mut(doc).export_settings.insert("folder".into(), json!(folder));
+        super::asset_export::export(&mut app, ids);
+        if outcome == "cancel" {
+            crate::io::export::cancel_exports(&mut app);
+        }
+        crate::background::wait_all(&mut app);
+        assert_eq!(dir.join("Box.obj").exists(), outcome != "web", "{outcome}: {}", app.ui.status);
+        if outcome == "taken" {
+            assert!(crate::dialogs::confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+            crate::tests::picks::answer_replace(&mut app, false);
+        }
+        let status = app.ui.status.clone();
+        let (noted, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(noted, status, "{outcome}");
+        let shown = match outcome {
+            "cancel" => crate::io::EXPORT_CANCELLED,
+            "taken" => "ambient occlusion",
+            _ => "disk full",
+        };
+        assert!(status.contains(shown), "{outcome}: {status}");
+        // A question is no failure: its status names the warning itself.
+        let first = usize::from(outcome != "taken");
+        assert_eq!(notes.len(), first + 1, "{outcome}: {notes:?}");
+        assert!(notes[first].contains("ambient occlusion"), "{outcome}: {notes:?}");
+        if outcome == "cancel" {
+            // A later export without 3D assets, cancelled too, does not show them again.
+            app.run("file.exportForScreens", json!({"folder": folder, "formats": [{"format": "svg"}]})).unwrap();
+            assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+            assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+            assert_eq!(app.ui.status_notes, None);
+            crate::background::wait_all(&mut app);
+        }
+        if matches!(outcome, "web" | "foreground" | "background") {
+            // The picture alone, failing with the same text, does not show them again.
+            let picture = assets(&mut app).iter().find(|a| a["name"] == "Flat").unwrap()["id"].as_u64().unwrap();
+            super::asset_export::export(&mut app, vec![picture]);
+            crate::background::wait_all(&mut app);
+            assert_eq!((app.ui.status.clone(), app.ui.status_notes.clone()), (status, None), "{outcome}");
+        }
+    }
+}
+
+/// Cancelled after the mesh's files and before the picture, a joint export writes no picture and
+/// lists the mesh's warnings after the cancellation. A line set after the Cancel stays, with its
+/// notes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_joint_export_cancelled_between_its_halves_leaves_a_newer_status_line() {
+    use std::sync::{Arc, Mutex, mpsc};
+    /// How long either thread waits for the other before the test fails.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+    for newer in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-cancelled-between");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, objects) = app(false);
+        crate::tests::background::threaded(&mut app);
+        app.session.prefs.background_export = true;
+        app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
+        // The worker stops after the mesh's last file until the export is cancelled.
+        let (wrote, mesh_written) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = Mutex::new(resumed);
+        let new_file = crate::testing::new_file_writer();
+        app.services.write_new = Some(Arc::new(move |p, b| {
+            let made = new_file(p, b)?;
+            if p.ends_with("Box.mtl") {
+                wrote.send(()).map_err(|e| e.to_string())?;
+                resumed.lock().unwrap().recv_timeout(WAIT).map_err(|e| e.to_string())?;
+            }
+            Ok(made)
+        }));
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        let doc = &mut app.session.active_mut().unwrap().doc;
+        Arc::make_mut(doc).export_settings.insert("folder".into(), json!(folder));
+        super::asset_export::export(&mut app, ids);
+        mesh_written.recv_timeout(WAIT).expect("the mesh is written first");
+        assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+        let later = vec!["one".to_string(), "two".to_string()];
+        if newer {
+            crate::io::show_with_notes(&mut app, "Newer".into(), later.clone());
+        }
+        resume.send(()).unwrap();
+        crate::background::wait_all(&mut app);
+        assert!(dir.join("Box.obj").exists() && dir.join("Box.mtl").exists(), "newer {newer}");
+        assert!(!dir.join("Flat.png").exists() && !dir.join("1x/Flat.png").exists(), "newer {newer}");
+        let (noted, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(noted, app.ui.status, "newer {newer}");
+        if newer {
+            assert_eq!((noted.as_str(), notes), ("Newer", later));
+        } else {
+            assert_eq!(noted, crate::io::EXPORT_CANCELLED);
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[1].contains("ambient occlusion"), "{notes:?}");
+        }
+    }
+}
+
+/// An export of one file drops the notes that a stopped export of 3D assets left: its own message
+/// can have the same text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_export_of_one_file_drops_the_notes_of_a_stopped_export() {
+    use std::sync::Arc;
+    let dir = vectorcraft_testkit::TempDir::new("one-file-after-stopped");
+    // Its folder does not exist, so writing there fails.
+    let at = |ext: &str| dir.join("missing").join(format!("a.{ext}")).to_string_lossy().replace('\\', "/");
+    for command in ["file.exportAs", "file.export.pdf", "document.export"] {
+        let (mut app, ..) = app(false);
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.session.prefs.background_export = true;
+        app.services.write_shared = Some(Arc::new(|_, _| Err("disk full".into())));
+        crate::io::export::stop_after_meshes(&mut app, crate::io::EXPORT_CANCELLED.into(), vec!["a map left out".into()]);
+        assert!(app.ui.status_notes.is_some());
+        match command {
+            "file.exportAs" => {
+                crate::io::export(&mut app, Some("svg"), Some(at("svg")), &json!({})).unwrap();
+                assert_eq!(app.ui.status_notes, None, "{command}");
+                assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+                crate::background::wait_all(&mut app);
+                assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+            }
+            "file.export.pdf" => assert!(crate::io::export_pdf(&mut app, json!({"path": at("pdf")})).is_err()),
+            _ => {
+                let params = json!({"format": "svg", "path": at("svg")});
+                assert!(crate::io::save_command_output(&mut app, command, "svg", params, |_, _| Ok(json!({}))).is_err());
+            }
+        }
+        assert_eq!(app.ui.status_notes, None, "{command}");
+    }
+}
+
+/// Exported with picture assets, 3D assets keep their warnings: the web's status bar names them
+/// after both downloads, and a joint export into a folder lists them before the pictures' own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_3d_assets_warnings_stay_when_pictures_are_exported_with_it() {
+    let dir = vectorcraft_testkit::TempDir::new("joint-mesh-warnings");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    for web in [true, false] {
+        let (mut app, log, objects) = app(web);
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        if web {
+            super::asset_export::export(&mut app, ids);
+            assert_eq!(log.borrow().len(), 2, "{}", app.ui.status);
+        } else {
+            let [mesh, picture] = ids[..] else { panic!("{ids:?}") };
+            let staged = crate::io::export::stage_joint_assets(
+                &mut app,
+                json!({"folder": folder, "assets": [mesh]}),
+                json!({"folder": folder, "assets": [picture], "formats": [{"format": "png", "quality": 50}]}),
+            )
+            .unwrap();
+            let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+            staged.write(&mut app, asking).unwrap();
+            crate::background::wait_all(&mut app);
+            assert!(dir.join("Box.obj").exists() && dir.join("Flat.png").exists(), "{}", app.ui.status);
+        }
+        let (status, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(status, app.ui.status, "web: {web}");
+        assert!(notes.first().is_some_and(|n| n.contains("ambient occlusion")), "web: {web}, {notes:?}, {status}");
+        let own: Vec<bool> = notes[1..].iter().map(|n| n.contains("quality")).collect();
+        assert_eq!(own, if web { vec![] } else { vec![true] }, "web: {web}, {notes:?}");
+    }
+}
+
 /// When the 3D assets fail to export, Export leaves the picture assets unexported and the status
 /// bar keeps the 3D error.
 #[test]

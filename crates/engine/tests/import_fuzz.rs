@@ -5633,6 +5633,54 @@ proptest! {
         survive("hostile .ai warped type", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
+    /// A `.ai` whose freeform gradient is damaged or hostile: any counts, colors, places and turn, on
+    /// an object of any size, the text cut short.
+    #[test]
+    fn ai_freeform_gradients_never_panic(
+        counts in (0usize..4, 0usize..3, 0usize..4),
+        said in (0i64..5, -1i64..4, 0i64..5),
+        numbers in prop::collection::vec(prop_oneof![arb_num(), Just("1".to_string()), Just("0.5".to_string()), Just("nan".to_string())], 8),
+        color in prop::sample::select(vec!["0 1 1 0 1 0 0 Xa", "0 1 1 0 (Ink) 0.5 0 Xx", "", "(Dots) p", "1 g"]),
+        reach in prop::sample::select(vec!["90", "10", "1e308", "nan"]),
+        turn in prop::sample::select(vec!["0.5", "nan", "1e308", "", "left"]),
+        cut in 0usize..3_000,
+        edits in prop::collection::vec((0usize..3_000, prop::sample::select(vec!['0', '9', '-', ' ', '\n', '(', ')', '/', ':', ';', ',', '[', ']', '%', '_', 'X', 'a'])), 0..8),
+    ) {
+        use vectorcraft_testkit::ai;
+        let point = format!("{color}\n1 {} {} {} {}\n/ColorPoint ,\n", numbers[0], numbers[1], numbers[2], numbers[3]);
+        let segment = format!("{color}\n{} 0 {} {} 0 0 {} {}\n/ColorSegment ,\n", numbers[0], numbers[4], numbers[5], numbers[6], numbers[7]);
+        let curve = format!("1 {} /ColorSegments ,\n{}/ColorCurve ,\n", said.2, segment.repeat(counts.2));
+        // One time in five the counts are the true ones.
+        let (points, curves) = if said.0 == 4 { (counts.0 as i64, counts.1 as i64) } else { (said.0, said.1) };
+        let header = format!(
+            "%AI9_BeginArtStyles\n/KnownStyle :\n(Fade) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+             /BasicFilter :\n(Smooth Shading Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/SmoothShadingStyle : (S) {points} /ColorPoints ,\n{}\
+             {curves} /ColorCurves ,\n{}0 /InterpolationType ,\n;\n (SmoothShadingStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n%AI9_EndArtStyles\n",
+            point.repeat(counts.0),
+            curve.repeat(counts.1),
+        );
+        let object = format!(
+            "u\n10 10 m\n{reach} 10 L\n{reach} {reach} L\nf\nU\n6 () XW\n%_10 10 m\n%_{reach} 10 L\n%_{reach} {reach} L\n%_n\n\
+             %_/ArtDictionary :\n%_({turn}) /String (BBAccumRotation) ,\n%_;\n%_\n1 (Fade) XW\n"
+        );
+        let text = ai::editing_data(200.0, 100.0, &format!("{header}%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n{object}LB\n%AI5_EndLayer--\n"));
+        let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&mutate_text(&text, cut, &edits))].concat();
+        let mut broken = vec![];
+        survive("hostile .ai freeform gradient", || {
+            let d = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0;
+            d.walk(|n| {
+                if let Some(vectorcraft_color::Paint::Gradient(g)) = n.appearance.fill().map(|f| &f.paint)
+                    && let Some(f) = &g.freeform
+                    && (f.points.is_empty() || f.points.iter().any(|p| !p.at.is_finite() || !(0.0..=1.0).contains(&p.spread)))
+                {
+                    broken.push(f.clone());
+                }
+            });
+            Some(d)
+        })?;
+        prop_assert_eq!(broken, vec![], "a gradient that was read has points, at finite places, with spreads that are fractions");
+    }
+
     /// A `.ai` whose editing data is damaged or hostile.
     #[test]
     fn ai_editing_data_never_panics(cut in 0usize..3_000, edits in prop::collection::vec((0usize..3_000, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '/', ':', ';', '[', ']', '%', 'q', 'Q', 'W', 'u', 'U', 'L', 'l', 'c', 'C', 'v', 'V', 'y', 'Y', 'k', 'x'])), 0..12), damage in prop::collection::vec((0usize..4_000, any::<u8>()), 0..4)) {

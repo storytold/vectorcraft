@@ -560,7 +560,8 @@ fn outline_view_measures_the_effects_on_an_overridden_paint_in_a_template_layer_
     let fill = SymbolOverride { path: vec![0, 0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() };
     changed.extras_mut().symbol_overrides = vec![fill];
     let symbols = d.symbol_boxes();
-    let _outline = crate::placed_document::LayerMode { options: false, outline: true, images: false }.enter();
+    // Only a view that Layer Options apply to keeps a template layer in Preview.
+    let _outline = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
     let right = |n: &Node| crate::fx::cull_bounds(&symbols, n).unwrap().x1;
     assert!(right(&plain) < 2.0, "no shadow without paint: {}", right(&plain));
     assert!(right(&changed) >= 9.0, "the shadow ends at x = 9: {}", right(&changed));

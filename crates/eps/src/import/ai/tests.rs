@@ -11038,7 +11038,7 @@ fn an_object_with_a_distort_effect_that_draws_alike_comes_in_as_itself_with_it_l
 
 #[test]
 fn an_object_with_a_distort_effect_drawn_another_way_keeps_its_drawn_look() {
-    // Pucker & Bloat and Zig Zag draw other outlines than the file's, a Free Distort whose corners
+    // The look isn't the outline Pucker & Bloat or Zig Zag draws, a Free Distort whose corners
     // aren't a parallelogram bends the curves differently, and Transform's copies paint as one path.
     let hidden_rect = rect_path(20.0, 20.0, 60.0, 50.0).replace('\n', "\n%_");
     let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_Bb\n%_{hidden_rect}f\n%_0 BB\n1 (Bent) XW\n", rect_path(16.0, 16.0, 64.0, 54.0));
@@ -11147,6 +11147,100 @@ fn a_path_with_zig_zag_comes_in_as_itself_where_its_look_has_that_outline() {
     assert!(matches!(art(&r.doc)[0].kind, NodeKind::Path { .. }), "{:#?}", art(&r.doc));
     let r = read_ok(&format!("{}{}", distort_styles("Adobe Zigzag", one, BLUE_FILL), layer(&object("20 17 m\n40 23 L\n60 17 L\n"))));
     assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+}
+
+/// The rectangle `[x0, y0, x1, y1]` of an object centered at `c`, as Pucker & Bloat of `amount`
+/// draws it: each corner `amount` percent of its way to `c`, and the handles of the sides, which lie
+/// on the corners, as far the other way.
+fn puckered([x0, y0, x1, y1]: [f64; 4], c: [f64; 2], amount: f64) -> String {
+    let moved = |p: [f64; 2], k: f64| format!("{:.4} {:.4}", p[0] + (c[0] - p[0]) * k, p[1] + (c[1] - p[1]) * k);
+    let k = amount / 100.0;
+    let corners = [[x0, y0], [x0, y1], [x1, y1], [x1, y0], [x0, y0]];
+    let mut out = format!("{} m\n", moved(corners[0], k));
+    for side in corners.windows(2) {
+        out += &format!("{} {} {} c\n", moved(side[0], -k), moved(side[1], -k), moved(side[1], k));
+    }
+    out
+}
+
+#[test]
+fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outline() {
+    // GUARDS: a path, compound path or group keeps its Pucker & Bloat live at any amount.
+    const BLUE: &str = "0 0 1 0 0 0 1 Xa\n";
+    let hidden = |s: &str| format!("%_{}", s.trim_end_matches('\n').replace('\n', "\n%_"));
+    let object = |look: &str, own: &str| format!("0 Ae\nu\n{look}U\n%_0 Ae\n{}\n1 (Bent) XW\n", hidden(own));
+    let styles = |amount: f64, paint| distort_styles("Adobe Punk and Bloat", &format!("{amount} /Real (d_factor) ,\n"), paint);
+    let read = |styles: &str, art_: &str| read_ok(&format!("{GRADIENT_G}{styles}{}", layer(art_)));
+
+    let rect = format!("{}f\n", rect_path(20.0, 20.0, 60.0, 50.0));
+    let path = |amount: f64| object(&format!("{BLUE}{}f\n", puckered([20.0, 20.0, 60.0, 50.0], [40.0, 35.0], amount)), &rect);
+    // By hand: the corner (20, 20) goes to (10, 12.5) and its handles to (30, 27.5).
+    assert!(path(-50.0).contains("10.0000 12.5000 m\n30.0000 27.5000 30.0000 42.5000 10.0000 57.5000 c\n"), "{}", path(-50.0));
+    // Large enough that every point against every segment would pass the check's budget.
+    let big_rect = format!("{}f\n", rect_path(0.0, 0.0, 900.0, 700.0));
+    let big = object(&format!("{BLUE}{}f\n", puckered([0.0, 0.0, 900.0, 700.0], [450.0, 350.0], 35.0)), &big_rect);
+    // A ring: its hole moves about the center of the whole.
+    let (outer, hole) = ([20.0, 20.0, 60.0, 50.0], [22.0, 22.0, 30.0, 30.0]);
+    let flat = |[x0, y0, x1, y1]: [f64; 4]| rect_path(x0, y0, x1, y1);
+    let ring = object(
+        &format!("{BLUE}*u\n{}f\n{}f\n*U\n", puckered(outer, [40.0, 35.0], -30.0), puckered(hole, [40.0, 35.0], -30.0)),
+        &format!("*u\n{}f\n{}f\n*U\n", flat(outer), flat(hole)),
+    );
+    // A group of a red and a blue square, about the center of both.
+    let (first, second, center) = ([0.0, 0.0, 10.0, 10.0], [5.0, 0.0, 15.0, 10.0], [7.5, 5.0]);
+    let members = format!("u\n{RED}{}f\n{BLUE}{}f\nU\n", flat(first), flat(second));
+    let shown = |amount: f64| [format!("{RED}{}f\n", puckered(first, center, amount)), format!("{BLUE}{}f\n", puckered(second, center, amount))];
+    let group = object(&shown(40.0).concat(), &members);
+    // The same group with a second square that paints nothing, in its look too.
+    let unpainted = format!("u\n{RED}{}f\n{}n\nU\n", flat(first), flat(second));
+    let unpainted_too = object(&format!("{}{}n\n", shown(40.0)[0], puckered(second, center, 40.0)), &unpainted);
+    // A path hidden with its look.
+    let hidden_path = format!("1 Xw\n{}0 Xw\n", path(-50.0));
+    for (what, r, amount, children) in [
+        ("a hidden path", read(&styles(-50.0, BLUE_FILL), &hidden_path), -50.0, 0),
+        ("a puckered path", read(&styles(-50.0, BLUE_FILL), &path(-50.0)), -50.0, 0),
+        ("a bloated path", read(&styles(35.0, BLUE_FILL), &path(35.0)), 35.0, 0),
+        ("a path at the end of the range", read(&styles(-200.0, BLUE_FILL), &path(-200.0)), -200.0, 0),
+        ("a path with a stroke", read(&with_red_stroke(&styles(-50.0, BLUE_FILL)), &path(-50.0)), -50.0, 0),
+        ("a large path", read(&styles(35.0, BLUE_FILL), &big), 35.0, 0),
+        ("a compound path", read(&styles(-30.0, BLUE_FILL), &ring), -30.0, 2),
+        ("a group", read(&styles(40.0, None), &group), 40.0, 2),
+        ("a group with a member without paint", read(&styles(40.0, None), &unpainted_too), 40.0, 2),
+    ] {
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert_eq!(a[0].children().map_or(0, |c| c.len()), children, "{what}: the object, not its look: {a:#?}");
+        let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
+        assert_eq!((e.id.as_str(), e.params["amount"].as_f64()), ("distort.puckerBloat", Some(amount)), "{what}");
+    }
+
+    // A look of another amount, a gradient (which stays where it is placed), and a group whose look
+    // leaves out a member or has one that moved about its own center, keep the drawn look. So does
+    // one whose look has the outline only hidden, in a hidden group or painted with nothing, and one
+    // whose look paints an outline that the object, or a member of the group, doesn't.
+    let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
+    let shaded = members.replace(BLUE, "Bb\n1 (G) 5 5 0 10 1 0 0 1 0 0 Bg\n").replacen("f\nU\n", "f\n0 BB\nU\n", 1);
+    let own_center = format!("{RED}{}f\n{}", puckered(first, [5.0, 5.0], 40.0), shown(40.0)[1]);
+    let outline = puckered([20.0, 20.0, 60.0, 50.0], [40.0, 35.0], -50.0);
+    for (what, r) in [
+        ("another amount", read(&styles(-50.0, BLUE_FILL), &path(-25.0))),
+        ("a gradient", read(&styles(-50.0, gradient), &path(-50.0))),
+        ("a gradient in a group", read(&styles(40.0, None), &object(&shown(40.0).concat(), &shaded))),
+        ("a member left out", read(&styles(40.0, None), &object(&shown(40.0)[0], &members))),
+        ("a member about its own center", read(&styles(40.0, None), &object(&own_center, &members))),
+        ("a hidden outline", read(&styles(-50.0, BLUE_FILL), &object(&format!("1 Xw\n{BLUE}{outline}f\n0 Xw\n"), &rect))),
+        ("an outline in a hidden group", read(&styles(-50.0, BLUE_FILL), &object(&format!("1 Xw\nu\n0 Xw\n{BLUE}{outline}f\nU\n0 Xw\n"), &rect))),
+        ("an outline without paint", read(&styles(-50.0, BLUE_FILL), &object(&format!("{outline}n\n"), &rect))),
+        ("a hidden member", read(&styles(40.0, None), &object(&format!("{}1 Xw\n{}0 Xw\n", shown(40.0)[0], shown(40.0)[1]), &members))),
+        ("an outline only the look paints", read(&styles(-50.0, None), &path(-50.0))),
+        ("a member only the look paints", read(&styles(40.0, None), &object(&shown(40.0).concat(), &unpainted))),
+    ] {
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert!(a[0].appearance.effects.is_empty(), "{what}: the drawn look: {a:#?}");
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+    }
 }
 
 /// The gradient `G`, white to black, defined for a document.

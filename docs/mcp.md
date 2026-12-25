@@ -6013,9 +6013,11 @@ through `$`:
   `remove()`, and the character and paragraph attributes themselves. `contents` takes a string, or a number as
   `String(number)` writes it. Setting `length` to a whole number from 0 to the units left in the frame moves the range's
   end and leaves the text as it is. The `characters`, `words` and `paragraphs` collections
-  (https://ai-scripting.docsforadobe.dev/jsobjref/Words/) have `length`, `parent`, `[i]`,
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Words/) have `length`, `parent`, `[i]`, `index(key)`,
   `add(contents, relativeObject?, insertionLocation?)` and `addBefore(contents)`, which insert the text and give its
-  range, as one `text.editRange`. Character attributes are `size` (0.1 to 1296 pt), `leading` (0.1 to
+  range, as one `text.editRange`, and `removeAll()`; the lists paragraph below
+  describes `index` and `removeAll`, and `lines`, `insertionPoints` and `textRanges`. Character attributes are
+  `size` (0.1 to 1296 pt), `leading` (0.1 to
   5000 pt), `autoLeading`, `tracking` (-1000 to 10000), `baselineShift` (-1296 to 1296 pt), `horizontalScale` and
   `verticalScale` (1 to 10000 percent), `rotation` (-360 to 360 degrees), `underline`, `strikeThrough`, `textFont`,
   `fillColor` and `strokeColor` (color objects, as a path takes them; a `NoColor` takes the paint away) and
@@ -6041,7 +6043,8 @@ through `$`:
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
   before throws `Stale text range` even when the file read back holds the same text. These objects keep a record of the
-  frame's last 100,000 edits, and a range made before an edit that is no longer in that record throws
+  frame's last 100,000 edits, or fewer when the `words.removeAll()` calls among them deleted more than 100,000 words
+  in all, and a range made before an edit that is no longer in that record throws
   `Stale text range` too. A character attribute
   read on characters that differ gives the first one's value, and set on an empty range it changes nothing. Setting
   `autoLeading` to false gives each character with auto leading the leading it is set with at that moment, from its
@@ -6057,7 +6060,7 @@ through `$`:
   `addBefore` before its first; with one, a text range or the text frame of the same frame, `PLACEBEFORE` and
   `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. An added word is
   kept apart from the characters next to it by a space, and an added paragraph by a paragraph break; adding an empty
-  string runs no command. Members the help pages list that are not here, such as `TextFrame.lines`,
+  string runs no command. Members the help pages list that are not here, such as
   `TextFrame.textPath` and `TextRange.changeCaseTo`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - `Document.characterStyles` and `Document.paragraphStyles`
@@ -6077,11 +6080,14 @@ through `$`:
   VectorCraft's own rules: a document's list starts with `[Normal Character Style]` or `[Normal Paragraph Style]`,
   followed by the panel's order. A name is trimmed and must then have 1 to 256 characters and no control characters.
   An attribute a style does not set reads `undefined`, and setting one changes text in the style where it had the
-  style's old value. `applyTo` takes a text range, a text frame or its characters, words or paragraphs, in the
-  style's document; a character style on an empty range inside text changes nothing, on empty text it styles the
-  text typed or set later, and a paragraph style styles every paragraph the text touches. `clearingOverrides` left
-  out is false. `applyTo` on a frame that is hidden or locked, in a hidden or locked layer or group, or on a locked
-  artboard throws `Cannot edit` with nothing changed. A range lists each style once, in the order
+  style's old value. `applyTo` takes a text range, a text frame or its characters, words, paragraphs, lines or text
+  ranges, in the style's document; a character style on an empty range inside text changes nothing, on empty text it
+  styles the text typed or set later, and a paragraph style styles every paragraph the text touches. `lines` take the
+  style whole, whatever part of them the range touches. A character style leaves out the break that ends the last
+  line, which `removeAll` can delete: in `one two` and `six` on two lines, `f.words[1].lines` styles `one two` without
+  the break, and its `removeAll()` leaves `six`. `clearingOverrides` left out is false. `applyTo` on a
+  frame that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard throws `Cannot edit`
+  with nothing changed. A range lists each style once, in the order
   its text first uses it, the Normal style standing for text in no other style, and its lists cannot add or remove
   styles. The Normal styles cannot be renamed or removed. A style object keeps naming its style after a rename made
   through `name`; after the style is removed, renamed another way or its document closed or reverted, it throws
@@ -6098,7 +6104,7 @@ through `$`:
   after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`; `startTValue` and `endTValue` are
   not available yet. `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
   `parent` (its document), `length`, `textFrames` (an array of its frames in thread order), `textRange`, `characters`,
-  `words` and `paragraphs`; `lines`, `insertionPoints`, `textRanges` and `textSelection` are not available yet.
+  `words`, `paragraphs`, `lines`, `insertionPoints` and `textRanges`; `textSelection` is not available yet.
   VectorCraft's own rules: point type, a frame of another document, the frame itself, a frame inside a story, a link
   that would make a loop and a story with a hidden or locked frame are refused with nothing changed, and assigning the
   link that is already there, or `null` where there is none, runs no command. `postFix` is true when it is left out,
@@ -6110,11 +6116,49 @@ through `$`:
   deleted. The text of a story of one frame is that frame's text, with its ranges. The text of a longer story is its
   frames' text in thread order, counted in UTF-16 units: its `textRange` reads and writes across the frames, and
   writing it edits the frames from the last one it reaches back to the first, inside the run's one undo step, and the
-  story then flows through its frames again. Such a range has `contents`, `start`, `end`, `characterOffset`,
-  `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`, `getParagraphLength()` and
-  `remove()`; its character and paragraph attributes and the other members are not available yet. It keeps its place
+  story then flows through its frames again; when one of the frames whose text the edit replaces is hidden or locked,
+  in a hidden or locked layer or group, or on a locked artboard, it throws `Cannot edit` with nothing changed. The
+  story flows through its other frames even when they are hidden or locked, as after typing. Such a range has `contents`,
+  `start`, `end`, `characterOffset`, `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`,
+  `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()` and `remove()`; its character and paragraph
+  attributes and the other members are not available yet. `add` and `addBefore` on its `characters`, `words` and
+  `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
+  text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
+  or into the second after a paragraph break, and takes the character attributes of the character before it. When
+  the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
+  the frame with the break has no room for it, and otherwise throws `Cannot edit`. An edit of a
+  longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
+- A `TextFrame`, a `TextRange` and a `Story` list their `lines`, `insertionPoints` and `textRanges`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Lines/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/InsertionPoints/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/TextRanges/) with `length`, `parent`, `[i]` and `index(key)`;
+  `lines` and `textRanges` have `removeAll()`. An item of `lines` or `textRanges` is a `TextRange`, and an item of
+  `insertionPoints` is an `InsertionPoint` (https://ai-scripting.docsforadobe.dev/jsobjref/InsertionPoint/) with
+  `parent`, `story`, `characters`, `words`, `lines`, `paragraphs` and `textRanges`; `characters.add(contents)` on it
+  inserts text there.
+  VectorCraft's own rules: `lines` are the whole lines a range touches as the text is laid out at that moment, a
+  story's from its first frame to its last. Text that does not fit its frame is in no line. A line keeps the spaces at
+  its end and leaves out the paragraph break or forced line break that ends it; the parts of a line on two sides of an
+  object the text wraps around are two lines, and type on a path is one line. The empty line after a break at the end
+  of the text belongs only to an empty range there. `insertionPoints` has one point before each character of the range
+  and one after the last. An insertion point stays after text inserted at it; its lists are those of an empty range
+  there, and its `parent` is the text range of its whole frame or story. `textRanges` has one range for each
+  character. The items of these lists have no names: `index` with a number gives that item, and with a number past the
+  end or a string it throws `Not found`. `removeAll()` on `characters`, `paragraphs`, `lines` or `textRanges` deletes
+  the text from the start of the first item to the end of the last one inside the run's one undo step, with any text
+  between two lines of a story that does not fit its frame; for `lines`, the break after the last line goes too when
+  the first one follows a break or starts the text. `removeAll()` on `words` deletes the words alone, also inside
+  the run's one undo step: the spaces, tabs, forced line breaks and paragraph breaks between them stay, with their own
+  character and paragraph attributes, and `one two` keeps one space. A range of a deleted word is then empty where
+  the word was, and ranges of the white space still hold it. Ruby goes with the words it is over, and stays when some
+  of them stay. Each frame that holds some of the words is edited with one `text.editRange`, and when one of them is
+  hidden or locked, in a hidden or locked layer or group, or on a locked artboard, the call throws `Cannot edit` with
+  nothing changed. A run lays a frame out again for `lines` only after the frame, the
+  fonts or the hyphenation exceptions changed, or when the lines it keeps would hold more than 64 MB, which gives
+  up all but those of the text read last, whatever their size; it lays a threaded frame out once for its own lines and
+  once for its story's. Each byte laid out counts as 64 bytes of the data the run passes.
 - A `Document` also has `variables`, `dataSets`, `activeDataset`, `variablesLocked`, `importVariables(file)` and
   `exportVariables(file)` (https://ai-scripting.docsforadobe.dev/jsobjref/Document/). `variables`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Variables/) and `dataSets`
@@ -7180,8 +7224,10 @@ rules for these objects:
   `iterator()` ran. A property with more parts than can be reached is
   given whole: `skipSubtree()` or the next property follows it, and a `next()` that goes into it throws `… the XMP data
   is too large`, after which the walk goes on with the next property. Every prefix in a path
-  is the one registered when `next()` runs. A path names a property by its prefix or alias, so when that prefix or alias
-  is deleted and registered again for something else, a later lookup finds what it stands for then. After `deleteNamespace`, `next()` throws `… the metadata uses a namespace that
+  is the one registered when `next()` runs. A later lookup uses the prefixes and aliases registered
+  then. An alias, or the prefix of a field or qualifier, that was deleted and registered again for something else leads
+  to what it stands for at the lookup. The first prefix in a path must still stand for the `namespace`, or the lookup
+  throws. After `deleteNamespace`, `next()` throws `… the metadata uses a namespace that
   is not registered` for a property, field or qualifier in that namespace, and the walk goes on with the next property.
 - `XMPMeta.registerAlias` makes a name stand for a property, or for the first or `x-default` item of an array, and every
   member that takes a path follows it. Metadata that already has a property with the alias's own name keeps it, and
@@ -10388,7 +10434,9 @@ set with `effect.apply` or `effect.setParams` in one undo step. A key left out t
 material draws the surface as it was drawn before materials existed; in shaded rendering (`shade` true, not
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
-`inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). A `material` that
+`inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). For
+an object with a lit library material it writes `inputs:metallic` at 0 too, and the MTL file of an OBJ has `Pr` and `Pm`.
+For an unlit one, USD has `inputs:metallic` at 1 and no roughness, and the MTL file has neither factor. A `material` that
 is not an object or that contains invalid surface parameters is refused before the document changes. The three
 Classic effects have their own surface settings. See [three-d.md](three-d.md#material-properties).
 
@@ -10747,7 +10795,10 @@ A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 b
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
 leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB, and so does one whose Color Mask
-hides pixels, because a CMYK image can't be masked.
+hides pixels, because a CMYK image can't be masked. `edit.colors.toCMYK`, and `edit.colors.adjustBalance` with
+`mode: "cmyk"`, `convert: true` and no ink moved, leave the pixels of such an image as they are and don't count it in
+`changed`. `warning`, which the app shows in the status bar, then gives the number of images left as they are, and
+`warningDetails` lists each warning on its own. A pass that also changes the colors, such as `recolor.apply`, shows the new inks in the image's RGB pixels.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
@@ -11253,7 +11304,8 @@ Sack (`texture.texturizer`), Cracked Glaze (`texture.craquelure`), Mosaic Floor 
 styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphicStyle.addFromLibrary {library, name? |
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
 document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
-the patterns and brushes the styles paint with come along. If a matching style names a missing brush that the library
+the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
+use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
 document already has under any name is used as it is. An incoming brush gets a number when its name belongs to a different
 brush or is referenced by a document stroke whose brush is missing. That reservation includes type paths, opacity masks,
@@ -11268,7 +11320,7 @@ of the document; the next object still takes the look that was set, and is not l
 that the undo takes out with the style is not drawn on that object. Setting a style the
 document already has with all its library brushes is not an undo step. With `apply`, an empty `ids` list or a library without styles is refused before anything is added.
 Clicking a style in the library panel runs this with `apply: true`. Library thumbnails use only the brushes in that
-library. Library styles keep placed gradients in unit-box
+library, for a style whose only brushed strokes are in its pattern tiles too. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
@@ -11288,12 +11340,15 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 ```
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns and brushes
-they paint with). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
+they paint with, the brushes the strokes in those patterns' tiles use included). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
 their source swatches. Without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
-(category `user`, User Defined). A style whose pattern tile contains an image or placed document causes the library
-save to stop before writing. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
+(category `user`, User Defined). A style whose pattern tile holds an object other than a path, compound path or group (an
+image or placed document, for example) causes the library save to stop before writing. So does one whose tile uses a
+swatch, another pattern, a symbol or image in a 3D effect, a brush the document doesn't have or a brush of a placed
+file, in the tile's Shaper edits too. A missing brush that only a Shaper look that is never drawn names (a face's, or an edge's
+that a later edit replaced or erased) doesn't stop it. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
 So does a style whose brush art holds an object other than a path, compound path or group (an image, type or a
-gradient mesh, for example), or uses a symbol, a pattern or another brush. A document loaded as a library leaves
+gradient mesh, for example), or uses a symbol or image in a 3D effect, a pattern or another brush. A document loaded as a library leaves
 such a brush out, and adding its style gives the missing brush warning when the document has no brush of that name.
 `graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
 file, or another document's graphic styles, as a library to add from (a `.ai` or EPS whose editing data holds graphic
@@ -16308,8 +16363,8 @@ lands on:
   in a symbol's art scale only with both Scale Strokes & Effects and Scale Strokes in Symbol Instances on.
 - `snapToSlices` (off by default): with Smart Guides on, points, moves, resizes, artboards and ruler guides also snap to
   the edges and centers of the user slices as drawn (clipped with Clip to Artboard on; a moved or resized artboard
-  snaps to the whole slice). A slice resized with the Slice Selection tool snaps to the other slices; a moved slice does
-  not snap. The reference point of the Rotate, Reflect, Scale and Shear tools snaps to slices, as to artboards, when it
+  snaps to the whole slice). A slice moved or resized with the Slice Selection tool snaps to the other slices, and slices
+  moved together snap to the ones that stay. The reference point of the Rotate, Reflect, Scale and Shear tools snaps to slices, as to artboards, when it
   is dragged and not when it is clicked. An object slice adds no target of its own, since its object is one already.
   Hidden slices (`view.slices.hide`) are left out; locked ones are not. With `snapActiveArtboardOnly` on, only slices
   drawn touching the active artboard count, and with `snapIsolatedGroupOnly` on, none does in isolation mode; a dragged
@@ -17277,7 +17332,8 @@ file's contents as the object was made from them, stored in the document or read
 the file again. When those can't be had, because the file is missing or changed since, `links.embed` returns no error:
 the object stays linked and its id is in `missing`, so check `missing`. Object › Expand returns an error. A native save with
 `version: 3` or older writes each placed document as a group of its art, sublayers included, or as an image of its saved
-preview when the file can't be read. `at` centres it, `rect` fits it, `replace`
+preview when the file can't be read. The symbols, patterns and images that the art uses are saved under names that
+start with `placed:`, and later saves of the opened file keep them, in every version. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 `parent`, a shown, unlocked layer or group, puts the art on top of that layer's or group's contents in every drawing
 mode. A Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on
@@ -18890,9 +18946,13 @@ The Slice tool (`slice`, Shift+K) and the Slice Selection tool (`sliceSelection`
 `object.slice.create {x, y, width, height}` (the Slice tool's drag; it snaps as drawn points do, then to ruler guides),
 `object.slice.select {slices?, toggle?}`, `object.slice.move {slices?, dx, dy}` (an object slice moves its object, and
 a move that would put an object off the canvas is refused, also when a clipping path hides it),
-`object.slice.setRect {id, x, y, width, height}` (user slices) and `object.slice.delete {slices?}`. Slice ids are user
-slice ids and the ids of objects with an object slice. `object.slice.select` with `slices` left out or null deselects
-the slices.
+`object.slice.setRect {id, x, y, width, height}` (user slices) and `object.slice.delete {slices?}`. A drag with the Slice
+Selection tool snaps; the commands put the slices where their params say, except that art aligned to the pixel grid is
+then snapped to that grid again (Align to Pixel Grid): a moved object with the property, such art and instances of
+pixel-aligned symbols inside a moved object, a moved instance itself, and the whole pixel-aligned compound path that
+holds a moved path. An object slice inside another moved object slice's object, such as a path in its group, moves once,
+with that object. A move by 0 and a rectangle the slice already has record no undo step. Slice ids are user slice ids
+and the ids of objects with an object slice. `object.slice.select` with `slices` left out or null deselects the slices.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.slice.create","params":{"x":0,"y":0,"width":200,"height":80}}}
@@ -20135,8 +20195,8 @@ asset's `format3D` (null for a picture asset).
 `assets.export3D {assets?, folder?, zip?, textureSize?}` writes each 3D asset (default: all of them) as a mesh file named after it:
 `.usda`, `.usdz`, `.gltf` (glTF 2.0, its buffer embedded) or `.obj` with its `.mtl` (whitespace and `#` in an OBJ's
 name become `_`). Every solid of the object (the
-fill's, each stroke's, a group's members') is its own mesh, with a two-sided material in the color it is painted
-(a gradient's stops averaged, a pattern gray); a solid with mapped graphics is split into a textured mesh for each face
+fill's, each stroke's, a group's members') is its own mesh, with a two-sided material in the color it is painted,
+or a PNG texture of its gradient or pattern, as described below; a solid with mapped graphics is split into a textured mesh for each face
 that carries them and a plain mesh for the rest, as described below. The mesh holds the solid's faces before they are projected onto the
 page, those turned away from the viewer included, at the object's 3D rotation, y up, about the point the object turns
 about: in points (USD's layer gives `metersPerUnit`), in meters in glTF. Each corner's normal is its face's, except
@@ -20146,8 +20206,19 @@ puff without facets ([three-d.md](three-d.md#3d-meshes)). Every corner also has 
 (`vt`, `TEXCOORD_0`, `primvars:st`), laid out for each kind of face as three-d.md describes. A mesh whose lists do not
 match, or that holds a value that is not a number, stops the export with "The 3D object's mesh is incomplete or holds a
 value that is not a number", and nothing is written. Files that would share a name get `-2`, `-3` and so on.
+A solid painted with a gradient or a pattern gets a PNG texture of that paint as it lies on the art before the 3D
+effect, flat and unlit. Every face shows the point of the art it is made from: a wall or bevel the point in front of it,
+with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
+end cap the paint of its rim. Transparent stops and a pattern's gaps are clear in the texture. This placement is
+VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
+gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
+type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
+3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
+side that carries graphics are exported in one color, the average of the gradient's stops, or gray for a pattern. So is
+a pattern that the document does not have. A solid with a library surface has no texture of its gradient or pattern
+either: the surface's own base color replaces the paint, and a surface without one takes the paint's one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
-texture of that face: the face's color with its graphics drawn over it, flat and unlit, on a mesh of the face's own
+texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
 in the texture's alpha: as on the canvas, the graphics take the opacity of the face's fill or stroke, and the object's
 opacity applies to the face and its graphics together. glTF embeds the PNG as a data URI
@@ -20156,19 +20227,38 @@ opacity applies to the face and its graphics together. glTF embeds the PNG as a 
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
 (whitespace, `#` and `@` become `_`). USD reads a face's opacity from the texture's alpha (`outputs:a`), and an OBJ
 whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as gray levels, for the MTL's `map_d`.
-Faces with the same color, graphics and bounds share one texture. `textureSize` (128 to
-4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture; one export
-draws at most 67,108,864 texture pixels in all, and past that it is refused. Graphics on Revolve's side are a texture
+Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
+asset's textures count toward the limits below. `textureSize` (128 to
+4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
+textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files. A texture's opacity picture
+counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
+graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
+says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
-Library surfaces preserve their supported PBR maps and UV transforms in glTF. If both normal and height maps
-are present, glTF keeps the normal map and omits the height map, with a warning in the export result. Retain
-an original texture package to keep both maps. Exporting an asset with a library surface as USDA, USDZ or OBJ
-reports an error. `material.export` separately exports the current library entry by name. An edited entry
-can differ from an earlier applied copy, and a deleted entry cannot be exported by name.
+Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
+beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). glTF export is refused
+when a surface whose alpha mode is Mask lies on art that is not opaque; OBJ, USDA and USDZ export it. In an OBJ with a
+library surface every picture has a number of its own, `<name>-texture-2.png` and so on, the `map_d` pictures too. If both normal and
+height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
+keep both maps. OBJ, USDA and USDZ hold only the base color and opacity maps of an unlit material, and no emissive map
+when the emissive color is black. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
+picture, and leaves them out. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
+4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
+the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ),
+for a mirror image that OBJ draws beside a picture, or for a gradient or pattern exported in one color because of its
+kind or its place, such as a contour gradient. The pictures of one
+asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
+USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
+PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
+drawn for different colors or factors included. An export past these limits that drew gradients or patterns without
+graphics is made again with them in one color, as above, and is refused when it still passes a limit. Any other export
+past these limits is refused.
+`material.export` separately exports the current library entry by name. An edited entry can differ from an earlier
+applied copy, and a deleted entry cannot be exported by name.
 With `zip`, the files go into one ZIP named after the document with `-3D` added (`Untitled-1-3D.zip`), or
 `3D Assets.zip` when the document's title gives no file name.
 An object whose face has a hole that crosses the face's outline or another hole is refused, by `assets.add3D` and
@@ -24668,6 +24758,11 @@ bounds nearer a gridline lands on it when that edge ends within a quarter cell o
 edge also lands only when it ends within a quarter cell of a gridline: a horizontal or vertical move can land only an
 edge on its own axis, and a 45° move lands the edge on the axis whose nonzero correction is smaller. When no edge on
 those axes is that close, the move does not snap. A perpendicular move does not snap.
+Once a `drag` event has followed the press, a drag with the `perspectiveSelection` or `perspectiveGrid` tool ends with
+the position, Shift and Alt of its `up` event: to copy, or to keep a constraint, give that event `mods` too, or set the
+call's top-level `mods`. An `up` event with the position, Shift and Alt of the last `drag` event keeps the edit on
+show, also when a key pressed since that `drag` (`1` to `5`, with or without Shift) changed it. Without a `drag` event
+the `up` is a click, wherever it is.
 `press_key` Escape during a move, a resize or a plane widget drag cancels it and puts the objects and the
 grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10,
 Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
@@ -27258,10 +27353,27 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
 - Running the command again on a masked image replaces its mask. All the images change in one undo step. An image whose
   mask does not change is left as it is, and when none changes the command adds no undo step and returns `changed: 0`.
   `hidden` counts the pixels made fully clear in the images that changed.
-- When the image's own pixels are replaced later (Update Link, Relink, Crop Image, a recolor, or a linked file read
-  again when the document opens), the mask is made again for the new pixels. When the new pixels can't be masked (CMYK
-  pixels, missing pixels, every pixel would be hidden, or the image is grayscale and colorized with a process color
-  and the mask would hide some of its pixels), the mask keeps its settings and hides nothing.
+- Crop Image cuts what the mask shows together with the image's own pixels: the pixels that were hidden stay hidden and
+  no others are hidden, also when only hidden pixels are left. The mask keeps its settings.
+- When the image's own pixels are replaced later (Update Link, Relink, or a linked file read again when the document
+  opens), the mask is made again for the new pixels. When the new pixels can't be masked (CMYK pixels, missing
+  pixels, an image too large to change, every pixel would be hidden, or the image is grayscale and colorized with a
+  process color and the mask would hide some of its pixels), the mask keeps its settings and hides nothing.
+- After a recolor (Edit Colors, Recolor Artwork) the image shows its new colors, the pixels the mask hides stay hidden,
+  and no others are hidden. When the recolor changes the image's pixels, each of the mask's `colors` is recolored on
+  its own as well. They are used only when the
+  mask is made again for new pixels or the command is run again, and can then match other pixels than before the
+  recolor: choose the colors again when they do. An image with hidden pixels stays RGB when the new colors are CMYK,
+  because a CMYK image can't be masked, and Convert to CMY and Convert to CMYK leave such an image as it is. A mask
+  on a CMYK image, which hides nothing, is made again when a recolor or Crop Image makes the image RGB.
+- A crop that makes new pixels, and a recolor that changes the image's pixels, make the mask again from its settings,
+  which can hide other pixels, in two cases: when the saved masked pixels are missing or can't be read, and when the
+  image's file has an EXIF orientation, because earlier versions turned the pixels of such a mask. A trim that removes
+  nothing and a recolor that changes no pixel leave the mask as it is, and a mask that hides nothing stays that way
+  (unless the image was CMYK, as above).
+- Changing a mask takes more memory than recoloring the pixels. An image that is too large for the first and not for
+  the second, such as one masked on the desktop and recolored in the web app, is recolored, and its mask then hides
+  nothing.
 - The command refuses, and changes nothing, when an object in `ids` is not an image, an image is CMYK, a linked image
   shows its preview (embed or relink it first), an image would need more than the decode allowance, or the mask would
   hide every pixel of an image.

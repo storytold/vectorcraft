@@ -249,6 +249,7 @@ impl VectorcraftApp {
             display_profile: Default::default(),
             perf: Perf::default(),
             spans: Default::default(),
+            caught: Default::default(),
             dock_rt: Default::default(),
             titlebar_inset: 0.0,
             last_effect: None,
@@ -441,7 +442,7 @@ impl VectorcraftApp {
     /// The folders this pass may read and write: the automation roots while the pass carries
     /// input the control channel injected, or while the drag session still holds files the OS
     /// dropped in such a pass; anywhere otherwise.
-    fn automation_scope(&self, ctx: &egui::Context) -> Option<Arc<AutomationRoots>> {
+    pub(crate) fn automation_scope(&self, ctx: &egui::Context) -> Option<Arc<AutomationRoots>> {
         (WindowHost::of(ctx).injected_pass() || self.confined_drop.is_some()).then(|| self.automation_roots.clone()).flatten()
     }
 
@@ -690,18 +691,9 @@ impl VectorcraftApp {
     /// with unsaved work.
     pub fn tick(&mut self, ctx: &egui::Context) {
         let confined = self.automation_scope(ctx);
-        if let Err(msg) = file_access::confine(confined.as_ref(), || vectorcraft_engine::guard::catch_panic(|| self.tick_frame(ctx))) {
+        if let Err(msg) = file_access::confine(confined.as_ref(), || vectorcraft_engine::guard::catch_panic_unlogged(|| self.tick_frame(ctx))) {
             self.caught_panic(&msg);
         }
-    }
-
-    /// Shows the panic `msg`, which [`Self::tick`] or [`Self::ui`] caught, in the status bar. In this crate's
-    /// tests it fails the test.
-    fn caught_panic(&mut self, msg: &str) {
-        self.session.set_replaying(false);
-        self.status(format!("Internal error: {msg} (please report this bug)"));
-        #[cfg(test)]
-        crate::testing::fail_on_caught_panic(msg);
     }
 
     /// [`Self::tick`]'s work.
@@ -932,34 +924,52 @@ impl VectorcraftApp {
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
                 app.canvas.panes.drops = floats.then(Vec::new);
-                // Tiled panes and a floating document do not draw through `canvas::show`.
-                canvas::end_released_trace_hold(app, ui.ctx());
-                if !canvas::tiled_area(app, ui) {
-                    if floats {
-                        let rect = ui.available_rect_before_wrap();
-                        if let Some(w) = crate::doc_windows::tab_window(app)
-                            && canvas::pane(app, ui, w, rect)
-                        {
-                            crate::doc_windows::show_window(app, w);
-                        }
-                    } else {
-                        canvas::show(app, ui);
-                    }
-                }
-                // Over the canvas inside the rulers, so the rulers and scroll bars stay uncovered.
-                if !presenting
-                    && !floats
-                    && !menus::home_showing(app)
-                    && let Some(view) = app.canvas_view()
-                {
-                    chrome::isolation_bar(app, ui, view.rect);
-                    crate::language_packs::bar(app, ui, view.rect);
-                }
+                // What stops here leaves the tabs, which still lead to the other documents.
+                crate::caught::dock_part(app, ui, crate::doc_windows::BODY_PART, |app, ui| app.canvas_body(ui, floats));
             });
     }
 
-    /// Lay out the whole window, once per pass. The guard confines a pass that carries injected
-    /// input to the automation roots and turns a panic into an error message.
+    /// The canvas panel's body under the document tabs. `floats` is whether the current document is in a floating
+    /// window. A document that keeps panicking stops alone, and the other tiled panes go on.
+    fn canvas_body(&mut self, ui: &mut egui::Ui, floats: bool) {
+        // Tiled panes and a floating document do not draw through `canvas::show`.
+        canvas::end_released_trace_hold(self, ui.ctx());
+        let tiled = canvas::tiled_area(self, ui);
+        let part = crate::doc_windows::docked_part(self);
+        if tiled {
+            crate::caught::over_part(self, ui, &part, |app, ui| app.canvas_bars(ui, floats));
+            return;
+        }
+        crate::caught::dock_part(self, ui, &part, |app, ui| {
+            if floats {
+                let rect = ui.available_rect_before_wrap();
+                if let Some(w) = crate::doc_windows::tab_window(app)
+                    && canvas::pane(app, ui, w, rect)
+                {
+                    crate::doc_windows::show_window(app, w);
+                }
+            } else {
+                canvas::show(app, ui);
+            }
+            app.canvas_bars(ui, floats);
+        });
+    }
+
+    /// The bars over the current document's canvas, inside the rulers, so the rulers and scroll bars stay uncovered.
+    /// `floats` is as in [`Self::canvas_body`].
+    fn canvas_bars(&mut self, ui: &mut egui::Ui, floats: bool) {
+        if !self.ui.presenting()
+            && !floats
+            && !menus::home_showing(self)
+            && let Some(view) = self.canvas_view()
+        {
+            chrome::isolation_bar(self, ui, view.rect);
+            crate::language_packs::bar(self, ui, view.rect);
+        }
+    }
+
+    /// Lay out the whole window, once per pass. The guard ([`Self::guarded_pass`]) confines a pass
+    /// that carries injected input to the automation roots and turns a panic into an error message.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let pass_t0 = monotonic_ms();
@@ -972,49 +982,48 @@ impl VectorcraftApp {
         self.adopt_context(&ctx);
         updates_ui::frame_drawn(self, &ctx);
         self.note_confined_drop(&ctx);
-        let confined = self.automation_scope(&ctx);
-        if let Err(msg) = file_access::confine(confined.as_ref(), || {
-            vectorcraft_engine::guard::catch_panic(|| {
-                self.handle_input(&ctx);
-                if cfg!(target_arch = "wasm32") {
-                    crate::ui_fonts::retry_failed_languages(&ctx, i18n::served_faces());
-                }
-                let pass = self.ui_frame(ui);
-                self.window_keys(&ctx);
-                // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
-                // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
-                self.run_key_fired_in_pass(&ctx);
-                self.flush_clipboard_out();
-                self.note_presented(&ctx, pass);
-                self.note_paste_origin(&ctx);
-                io::save::after_ui(self, &ctx);
-                // A font folder problem that a font lookup found, in this pass or before, shows in
-                // the status bar once, in the next frame.
-                #[cfg(not(target_arch = "wasm32"))]
-                if vectorcraft_text::font_folder_warning_count() > self.font_folder_warnings_shown {
-                    self.report_font_folder_warnings(vectorcraft_text::font_folder_warnings());
-                    ctx.request_repaint();
-                }
-                // What the canvas, a panel, a dialog or a window key changed in this pass reaches
-                // the plug-ins that react to it now, since an idle app draws no further frame; a
-                // line a handler wrote shows in the next one. The handlers' time counts toward the
-                // frame-time sample of a pass egui presents.
-                let t0 = monotonic_ms();
-                if !self.session.script_running() && self.deliver_plugin_events() {
-                    ctx.request_repaint();
-                }
-                if !ctx.will_discard() {
-                    self.perf.frame_ms += monotonic_ms() - t0;
-                } else {
-                    self.perf.early_events_ms += monotonic_ms() - t0;
-                }
-            })
-        }) {
-            self.caught_panic(&msg);
-        }
+        self.guarded_pass(ui, Self::whole_pass);
         // After the pass's UI, which reads whether the pass carries injected input.
         self.poll_input(&ctx);
         self.end_pass_spans(&ctx, pass_t0);
+    }
+
+    /// The pass [`Self::ui`] guards: the input, the window ([`Self::ui_frame`]) and what follows from them.
+    fn whole_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.handle_input(&ctx);
+        if cfg!(target_arch = "wasm32") {
+            crate::ui_fonts::retry_failed_languages(&ctx, i18n::served_faces());
+        }
+        let pass = self.ui_frame(ui);
+        self.window_keys(&ctx);
+        // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
+        // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
+        self.run_key_fired_in_pass(&ctx);
+        self.flush_clipboard_out();
+        self.note_presented(&ctx, pass);
+        self.note_paste_origin(&ctx);
+        io::save::after_ui(self, &ctx);
+        // A font folder problem that a font lookup found, in this pass or before, shows in
+        // the status bar once, in the next frame.
+        #[cfg(not(target_arch = "wasm32"))]
+        if vectorcraft_text::font_folder_warning_count() > self.font_folder_warnings_shown {
+            self.report_font_folder_warnings(vectorcraft_text::font_folder_warnings());
+            ctx.request_repaint();
+        }
+        // What the canvas, a panel, a dialog or a window key changed in this pass reaches
+        // the plug-ins that react to it now, since an idle app draws no further frame; a
+        // line a handler wrote shows in the next one. The handlers' time counts toward the
+        // frame-time sample of a pass egui presents.
+        let t0 = monotonic_ms();
+        if !self.session.script_running() && self.deliver_plugin_events() {
+            ctx.request_repaint();
+        }
+        if !ctx.will_discard() {
+            self.perf.frame_ms += monotonic_ms() - t0;
+        } else {
+            self.perf.early_events_ms += monotonic_ms() - t0;
+        }
     }
 
     /// Adds this pass's time and its requests to discard a pass to its frame's, which the next
@@ -1106,7 +1115,7 @@ impl VectorcraftApp {
         // After every window this pass may open, and before the palette's field takes the keyboard.
         panel_docking::close_overlays_for_modal(self, &ctx);
         let drawn_document = self.session.active().map(|st| (st.uid, st.revision));
-        dialogs::host::pump(self, &ctx);
+        self.pump_dialogs(&ctx);
         // The pump answered the held OKs it could: the confirms waiting on them reply before the next pass's shell
         // closes an accepted dialog.
         self.poll_held();

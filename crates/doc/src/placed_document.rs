@@ -430,6 +430,9 @@ impl Document {
             for root in roots_mut(self) {
                 update(root, &doc);
             }
+            // The groups use the resources and swatches that were mounted, so they are the document's own.
+            self.placed_reads.mounted = Default::default();
+            self.placed_reads.private_swatches = Default::default();
         }
     }
 
@@ -861,6 +864,7 @@ pub(crate) struct PlacedReads {
     brush_dependencies: Option<PlacementDependencies>,
     /// The reads whose resources [`Document::with_read_resources`] added, by placement key.
     named: Arc<BTreeMap<String, Arc<ReadDocument>>>,
+    mounted: Arc<MountedNames>,
     /// The document's own swatches by name before mounting, when mounted art links to the
     /// definitions of its file ([`Document::separate_placed_swatches`]).
     own_swatches: Option<Arc<BTreeMap<String, Swatch>>>,
@@ -869,6 +873,16 @@ pub(crate) struct PlacedReads {
     /// How the art of each mounted file links to swatches, by placement, when
     /// [`Document::separate_placed_swatches`] tells them apart.
     swatch_links: Arc<MountedSwatchLinks>,
+}
+
+/// The names of the resources that mounting placed documents added to a prepared document. A
+/// document can hold resources of its own whose names start with [`RESOURCE_PREFIX`] too: a save
+/// for a version before placed documents writes the art they show with such names.
+#[derive(Clone, Default)]
+struct MountedNames {
+    symbols: BTreeSet<String>,
+    patterns: BTreeSet<String>,
+    images: BTreeSet<String>,
 }
 
 /// How the colors of a placed file's art link to swatches in the document that shows it: a link
@@ -1644,12 +1658,13 @@ impl Document {
     }
 
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
+    /// The document's own resources stay, those under such names included.
     pub fn drop_placed_resources(&mut self) {
         self.swatches.retain(|s| !self.placed_reads.private_swatches.contains_key(&s.name));
-        self.placed_reads = PlacedReads::default();
-        self.symbols.retain(|s| !s.name.starts_with(RESOURCE_PREFIX));
-        self.patterns.retain(|p| !p.name.starts_with(RESOURCE_PREFIX));
-        self.images.retain(|k, _| !k.starts_with(RESOURCE_PREFIX));
+        let mounted = std::mem::take(&mut self.placed_reads).mounted;
+        self.symbols.retain(|s| !mounted.symbols.contains(&s.name));
+        self.patterns.retain(|p| !mounted.patterns.contains(&p.name));
+        self.images.retain(|k, _| !mounted.images.contains(k));
         self.placed_preview_keys.retain(|k| !k.starts_with(RESOURCE_PREFIX));
         self.placed_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
         self.image_preview_read_limit.retain(|k| !k.starts_with(RESOURCE_PREFIX));
@@ -1719,6 +1734,7 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
             let mut s = s.clone();
             rename(&mut s.art);
             d.copy_symbol_natural_size(src, &s.name, &name);
+            Arc::make_mut(&mut d.placed_reads.mounted).symbols.insert(name.clone());
             d.symbols.push(Symbol { name, ..s });
         }
     }
@@ -1728,11 +1744,15 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
         if patterns.insert(name.clone()) {
             let mut p = p.clone();
             p.art.iter_mut().for_each(rename);
+            Arc::make_mut(&mut d.placed_reads.mounted).patterns.insert(name.clone());
             d.patterns.push(PatternDef { name, ..p });
         }
     }
     for (k, b) in &src.images {
-        d.images.entry(format!("{prefix}{k}")).or_insert_with(|| b.clone());
+        if let std::collections::btree_map::Entry::Vacant(e) = d.images.entry(format!("{prefix}{k}")) {
+            Arc::make_mut(&mut d.placed_reads.mounted).images.insert(e.key().clone());
+            e.insert(b.clone());
+        }
     }
     d.placed_preview_keys.extend(src.placed_preview_keys.iter().map(|k| format!("{prefix}{k}")));
     d.placed_preview_read_limit.extend(src.placed_preview_read_limit.iter().map(|k| format!("{prefix}{k}")));
@@ -2373,6 +2393,39 @@ mod tests {
         assert_eq!(serde_json::from_value::<PlacedDocument>(v).unwrap(), trim);
     }
 
+    /// A document can hold resources of its own under names that placed documents' take, as a save for
+    /// a version before placed documents writes them. Only the mounted ones are dropped.
+    #[test]
+    fn dropping_mounted_resources_leaves_the_documents_own() {
+        fn give(d: &mut Document, name: &str) {
+            let art = Arc::new(Node::group(NodeId(60), vec![]));
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: art.clone() });
+            d.patterns.push(PatternDef::new(name, vec![art]));
+            d.images.insert(name.into(), ImageBlob::new("image/png", vec![1, 2, 3]));
+        }
+        fn names(d: &Document) -> [Vec<String>; 3] {
+            [
+                d.symbols.iter().map(|s| s.name.clone()).collect(),
+                d.patterns.iter().map(|p| p.name.clone()).collect(),
+                d.images.keys().cloned().collect(),
+            ]
+        }
+        let mut file = Document::new(40.0, 20.0);
+        give(&mut file, "Own");
+        give(&mut file, "Added");
+        let mut d = Document::new(200.0, 200.0);
+        give(&mut d, "placed:doc1-1/Own");
+        let own = names(&d);
+        // Nothing is mounted.
+        d.drop_placed_resources();
+        assert_eq!(names(&d), own);
+        // The file's `Own` has a name that the document uses, and `Added` is mounted.
+        add_resources(&mut d, &file, "doc1-1", &prefix("doc1-1"));
+        assert_eq!(names(&d).map(|names| names.len()), own.each_ref().map(|names| names.len() + 1));
+        d.drop_placed_resources();
+        assert_eq!(names(&d), own);
+    }
+
     #[test]
     fn the_art_and_its_resources_join_only_a_prepared_copy_under_their_own_names() {
         set_loader(stub_loader);
@@ -2412,6 +2465,11 @@ mod tests {
         let mut older = prepared.clone().into_owned();
         older.placed_as_groups();
         assert!(!older.has_placed());
+        // The groups use the resources, so they are not dropped with those only mounted.
+        older.drop_placed_resources();
+        let names: Vec<&str> = older.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Star", "placed:doc1-1/Star", "placed:placed:doc1-1/inner/Star"]);
+        assert!(older.images.contains_key("placed:doc1-1/pic"));
         let mut saved = prepared.into_owned();
         saved.drop_placed_resources();
         assert_eq!((saved.symbols.len(), saved.images.len()), (1, 1));

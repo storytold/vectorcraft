@@ -34,6 +34,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
 use craft::ui::runtime::env::{Env, PaneEdge, ShellCx};
+use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::chrome_state;
@@ -78,6 +79,8 @@ pub(crate) struct Runtime {
     space: Option<FloatSpace<String>>,
     /// A panel a command showed: its floating window comes forward on the next frame.
     raise: Option<String>,
+    /// A click whose press and release came in one pass opened a flyout: the next pass takes the focus off its icon.
+    release_keys: bool,
     /// A closed panel that a command run inside the dock pass opens: it comes into view once the pass has ended and its
     /// change to the layout applies ([`reveal_now`]).
     reveal: Option<String>,
@@ -1862,6 +1865,10 @@ impl Panels<'_> {
             let holds_flyout = app.ui.open_panel.as_ref().is_some_and(|open| column.panels().any(|held| held == open));
             return Some(if holds_flyout { crate::dock::every_pass(&self.ctx) } else { 0 });
         }
+        // A panel that stopped after an error shows the error and its Try Again button.
+        if app.caught.stopped(panel) {
+            return Some(crate::dock::every_pass(&self.ctx));
+        }
         // A tool rail has a version of its own.
         let rail = match rail_owner(&app.ui, panel) {
             Some(owner) => Some(crate::toolbar::rail_version(app, &self.ctx, &owner)?),
@@ -1984,7 +1991,7 @@ impl DockPanels<String> for Panels<'_> {
         {
             self.app.dock_rt.drawing_layers.push(layer);
         }
-        crate::dock::panel_body(self.app, ui, panel);
+        crate::caught::dock_part(self.app, ui, panel, |app, ui| crate::dock::panel_body(app, ui, panel));
         // A floating panel's OS window runs a pass of its own, whose leftover keys the main window's pass never sees.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
             crate::shortcuts::palette_window_keys(self.app, ui.ctx());
@@ -1996,7 +2003,7 @@ impl DockPanels<String> for Panels<'_> {
             return Some(match at {
                 GroupAt::Measure(_) => 0.0,
                 GroupAt::Show(rect) => {
-                    self.app.canvas_area(ui);
+                    crate::caught::dock_part(self.app, ui, CANVAS, VectorcraftApp::canvas_area);
                     rect.height()
                 }
             });
@@ -2011,7 +2018,7 @@ impl DockPanels<String> for Panels<'_> {
         if native {
             crate::shortcuts::leave_to_labels(self.app, ui.ctx());
         }
-        let height = crate::toolbar::rail_view(self.app, ui, owner, at, cx);
+        let height = crate::caught::rail_part(self.app, ui, &owner.panel(), at, |app, ui| crate::toolbar::rail_view(app, ui, owner, at, cx));
         if native {
             crate::shortcuts::escape(self.app, ui.ctx());
         }
@@ -2114,6 +2121,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
     app.dock_rt.visibility_pending = false;
     let ctx = ui.ctx().clone();
+    if std::mem::take(&mut app.dock_rt.release_keys) {
+        focus::release_keyboard(&ctx);
+    }
     let raise = app.dock_rt.raise.take();
     // A tab let go outside the window floats in the pass after its session ended.
     let drag_now = dock_drag(&ctx);
@@ -2164,7 +2174,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         .floating_rounded_body(true)
         .tab_look(PanelTabLook::Block)
         .column_cards(ColumnCards::Stepped)
-        .flush_docks(true);
+        .flush_docks(true)
+        // A select or list that took the focus would read the letters of the tool shortcuts.
+        .flyout_pointer_keeps_focus(true);
     // Beside block tabs an icon column marks its open panel with the tab's faint fill. Contrast: High marks it as it
     // does every other icon button that is on.
     if theme::high_contrast(&app.session.prefs) {
@@ -2201,6 +2213,26 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     drop(before);
     // A command of this pass that opened or closed a flyout wins over the area's own change.
     if app.ui.open_panel == flyout_before {
+        // A click on an icon gives the keys back to the canvas or the type being edited. A focused icon would take
+        // Space and the arrows. A tab in the flyout keeps the focus its click gave it.
+        let last_button = |event: &egui::Event| match event {
+            egui::Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
+            _ => None,
+        };
+        // A press after the click moves the focus itself.
+        if flyout.is_some()
+            && flyout != flyout_before
+            && let Some((at, false)) = ctx.input(|i| i.events.iter().rev().find_map(last_button))
+            && !ctx.layer_id_at(at).is_some_and(|layer| app.dock_rt.panel_layers.contains(&layer.id))
+        {
+            // A press of this pass focuses the icon only as the pass ends.
+            app.dock_rt.release_keys = ctx.input(|i| i.pointer.any_pressed());
+            if app.dock_rt.release_keys {
+                ctx.request_repaint();
+            } else {
+                focus::release_keyboard(&ctx);
+            }
+        }
         app.ui.open_panel = flyout;
     }
     if output.error.is_some() {
