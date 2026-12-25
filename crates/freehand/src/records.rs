@@ -1067,7 +1067,7 @@ fn rgb3(c: &mut Cur<'_>) -> Result<(f64, f64, f64), Error> {
     Ok((channel(c)?, channel(c)?, channel(c)?))
 }
 
-/// An id follows the first four bytes from version 10. Before that the ink amounts start there.
+/// Four bytes follow the RGB values, then an id from version 10 on, then the ink amounts.
 fn color6(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let inks = x.c.u16()?;
     let _name = x.c.id()?;
