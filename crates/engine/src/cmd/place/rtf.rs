@@ -624,6 +624,16 @@ impl Reader {
         self.group.dest = dest;
     }
 
+    /// Font `n` of the font table follows.
+    fn start_font(&mut self, n: i32) {
+        self.finish_bytes();
+        self.commit_font();
+        self.font = n;
+        if let Some(sets) = Rc::get_mut(&mut self.font_sets) {
+            sets.remove(&n);
+        }
+    }
+
     fn commit_font(&mut self) {
         let name = std::mem::take(&mut self.font_name);
         let name = name.trim();
@@ -685,7 +695,9 @@ impl Reader {
             return;
         }
         let page = self.code_page();
-        if page != self.byte_page {
+        // A digit is no trail byte. In code page 936 the decoder would hold it with the lead byte, as
+        // the start of a four-byte GB 18030 character.
+        if page != self.byte_page || self.lead_waits && b.is_ascii_digit() {
             self.finish_bytes();
         }
         self.byte_page = page;
@@ -757,6 +769,18 @@ impl Reader {
             Dest::Colors if c == ';' => self.commit_color(),
             Dest::Fonts | Dest::Colors | Dest::Skip => {}
         }
+    }
+
+    /// Ends a table cell, unless its mark is hidden or deleted text.
+    fn end_cell(&mut self) {
+        self.finish_bytes();
+        if self.left_out() {
+            return;
+        }
+        self.marker = None;
+        self.joined = false;
+        self.cell_tab();
+        self.flow.cell_tab = true;
     }
 
     /// Writes the tab after a cell that has just ended.
@@ -1054,14 +1078,7 @@ impl Reader {
             "deff" => self.default_font = v,
             // Destinations of a font that are not its name, also when no `\*` marks them.
             "panose" | "falt" | "fname" | "fontemb" | "fontfile" if self.group.dest == Dest::Fonts => self.set_dest(Dest::Skip),
-            "f" if self.group.dest == Dest::Fonts => {
-                self.finish_bytes();
-                self.commit_font();
-                self.font = v;
-                if let Some(sets) = Rc::get_mut(&mut self.font_sets) {
-                    sets.remove(&v);
-                }
-            }
+            "f" if self.group.dest == Dest::Fonts => self.start_font(v),
             "fcharset" if self.group.dest == Dest::Fonts => {
                 if let Some(set) = self.font_set() {
                     set.charset = Some(v);
@@ -1095,15 +1112,7 @@ impl Reader {
                 }
                 self.paragraph_mark();
             }
-            "cell" | "nestcell" if self.group.dest == Dest::Body => {
-                self.finish_bytes();
-                if !self.left_out() {
-                    self.marker = None;
-                    self.joined = false;
-                    self.cell_tab();
-                    self.flow.cell_tab = true;
-                }
-            }
+            "cell" | "nestcell" if self.group.dest == Dest::Body => self.end_cell(),
             "chpgn" | "sectnum" | "chdate" | "chdpl" | "chdpa" | "chtime" if self.group.dest == Dest::Body => {
                 self.unstored |= !self.left_out();
             }
@@ -1430,6 +1439,9 @@ mod tests {
             // In Big5, A4 81 is one U+FFFD, and so is FF, which is no lead byte.
             (r"950 \'a4\b\'81 X", [("\u{FFFD}", "Regular"), (" X", "Bold")]),
             (r"950 A\b\'ff X", [("A", "Regular"), ("\u{FFFD} X", "Bold")]),
+            // In GBK, a digit after a lead byte is a character of its own.
+            (r"936 \'d6\b 0A", [("\u{FFFD}", "Regular"), ("0A", "Bold")]),
+            (r"936 \'d6\b 0", [("\u{FFFD}", "Regular"), ("0", "Bold")]),
         ] {
             let s = read(&format!(r"{{\rtf1\ansi\ansicpg{body}}}"));
             let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
