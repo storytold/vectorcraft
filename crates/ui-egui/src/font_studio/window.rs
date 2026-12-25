@@ -1,8 +1,13 @@
-//! What the Create Font window shows: the sample and its preview, the settings on tabs, and the check and export row.
+//! What the Create Font window shows: the preview and its sample, the settings on tabs, and the check and export row.
 
-use craft::theme::variant::Variant;
-use craft::ui::contract::FieldLayout;
+use craft::behavior::IconId;
+use craft::theme::variant::{Emphasis, Variant};
+use craft::ui::buttons::{IconButton, SplitButton};
+use craft::ui::contract::{FieldLayout, Gap, PopupKind, Trigger};
 use craft::ui::display::Text;
+use craft::ui::layout::RowAlign;
+use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::primitives::IconSpec;
 use craft::ui::tabs::{Tab as TabItem, TabKind, TabStrip};
 use serde_json::Value;
 
@@ -33,11 +38,11 @@ const TABS: [(Tab, &str); 6] = [
 /// The formats of the Export format menu, in the order shown.
 const EXPORTS: [&str; 11] = ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png", "pdf", "web", "ttc", "otc"];
 
-/// The size of a line of the preview at its full width.
-const PREVIEW_LINE: egui::Vec2 = egui::vec2(420., 90.);
+/// The width of the contents under which the preview is lower and the install status takes a line above the buttons.
+pub(super) const NARROW: f32 = 480.;
 
-/// The preview lines that show without scrolling.
-const PREVIEW_LINES: usize = 2;
+/// The lines the sample field grows to before it scrolls.
+const SAMPLE_LINES: usize = 3;
 
 /// What the Create Font window shows while the app runs. Each drawing keeps its own settings; the tab stays when the
 /// active drawing changes.
@@ -139,6 +144,11 @@ pub(super) struct Contents<'a> {
     pub(super) asked: Asked,
 }
 
+/// Whether this pass draws, and does not only measure.
+fn painted(ui: &egui::Ui) -> bool {
+    !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
+}
+
 /// A narrow form puts its labels above the fields.
 fn fitted_field(ui: &egui::Ui, label: &'static str) -> Field<'static> {
     let field = Field::new(label);
@@ -237,15 +247,17 @@ impl Contents<'_> {
         self.messages(ui, true);
     }
 
-    /// The part above the settings: an import or export error, the sample with its preview, and the tabs.
+    /// The part above the settings: an import or export error, the preview with its sample under it, and the tabs.
     fn header(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         self.panel_error(ui, scrolls);
         let label = self.tr("Sample");
-        let hint = self.tr("The preview shows up to 80 characters per line and clips text at the right edge.");
+        let hint = self.tr("The preview shows up to 80 characters per line.");
         let before = self.s.sample.clone();
-        fitted_field(ui, label).show(ui, |ui, _| {
-            let sample = TextField::new(label, Bind::bound(&mut self.s.sample)).lines(2).tab_inserts(false).escape_keeps().limit(None);
-            sample.tooltip(hint).show(ui);
+        Stack::new().fill_width().gap(Gap::Inline).show(ui, |ui, _| {
+            preview_well::show(ui, self.tr("Font preview"), self.s.live.shown.as_ref());
+            let sample = TextField::new(label, Bind::bound(&mut self.s.sample)).lines(1).max_lines(SAMPLE_LINES);
+            let sample = sample.leading(IconSpec::svg(IconId::new("text"))).placeholder(label).sizing(Sizing::FillWidth);
+            sample.tab_inserts(false).escape_keeps().limit(None).tooltip(hint).show(ui);
         });
         if self.s.sample != before {
             self.s.settings_changed();
@@ -253,7 +265,7 @@ impl Contents<'_> {
         if self.manual_preview && Button::new(self.tr("Preview")).show(ui).clicked() {
             self.asked.preview = true;
         }
-        self.preview(ui);
+        self.preview_error(ui);
         self.tabs(ui);
     }
 
@@ -282,42 +294,25 @@ impl Contents<'_> {
         }
     }
 
-    /// Shows the last picture in a view one to two lines tall, keeping its height while redrawing, and any build error.
-    fn preview(&self, ui: &mut egui::Ui) {
-        let line = PREVIEW_LINE * (ui.available_width() / PREVIEW_LINE.x).clamp(0., 1.);
+    /// Shows why the settings could not be drawn; the last picture stays in the well. Where the preview waits for its
+    /// button, an error shows only for the settings it was drawn with.
+    fn preview_error(&self, ui: &mut egui::Ui) {
         let live = &self.s.live;
-        let error = |ui: &mut egui::Ui| {
-            // Where the preview waits for its button, an error shows only for the settings it was drawn with.
-            if let Some(error) = live.error.as_ref().filter(|_| live.settled || !self.manual_preview) {
-                let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
-                notice.announce(Politeness::Polite).show(ui);
-            }
-        };
-        let gaps = (PREVIEW_LINES - 1) as f32 * ui.spacing().item_spacing.y;
-        let height = PREVIEW_LINES as f32 * line.y + gaps;
-        egui::ScrollArea::vertical().id_salt("font-preview").max_height(height).min_scrolled_height(line.y).show(ui, |ui| {
-            let line = PREVIEW_LINE * (ui.available_width() / PREVIEW_LINE.x).clamp(0., 1.);
-            ui.set_min_height(line.y);
-            let Some(picture) = &live.shown else { return error(ui) };
-            for (index, (image, text)) in picture.rows.iter().zip(&picture.lines).enumerate() {
-                let id = egui::Id::unique(("font-proof", index));
-                let texture = ui.ctx().load_texture_cached("font-proof", id, image.clone(), egui::TextureOptions::LINEAR);
-                ui.add(egui::Image::new((texture.id(), line)).alt_text(format!("{} {text}", self.tr("Font preview"))));
-            }
-        });
-        if live.shown.is_some() {
-            error(ui);
+        if let Some(error) = live.error.as_ref().filter(|_| live.settled || !self.manual_preview) {
+            let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
+            notice.announce(Politeness::Polite).show(ui);
         }
     }
 
-    /// Shows the settings tabs and picks the active tab, also from the More tabs menu of a strip too narrow for them all.
+    /// Shows the settings tabs and picks the active tab, also from the More tabs menu, which lists every tab where the
+    /// strip is too narrow for them all.
     fn tabs(&mut self, ui: &mut egui::Ui) {
         let keys: [usize; TABS.len()] = std::array::from_fn(|index| index);
         let lang = self.lang;
         // The menu names its rows with this text.
         let source = keyed(&keys, |key: &usize| *key).with_text(|key| std::borrow::Cow::Borrowed(crate::i18n::tr(lang, TABS[*key].1)));
         let shown = TABS.iter().position(|(tab, _)| *tab == self.state.font_studio_view.tab).unwrap_or(0);
-        let strip = TabStrip::new(self.tr("Font settings")).kind(TabKind::Panel).shown(shown);
+        let strip = TabStrip::new(self.tr("Font settings")).kind(TabKind::Text).shown(shown);
         let out = strip.show_items(ui, &source, &mut |key, _| TabItem::new(self.tr(TABS[*key].1)));
         let picked = out.picked.or_else(|| crate::panels::learn::picked(out.response.events));
         if let Some((tab, _)) = picked.and_then(|index| TABS.get(index)) {
@@ -536,17 +531,15 @@ impl Contents<'_> {
             let mut remove = None;
             control_list(ui, "imported-glyph-metrics", 170., |ui, view| {
                 for (ch, metrics) in &mut s.features.glyph_metrics {
-                    ui.push_id(*ch, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            Text::new(ch.to_string()).show(ui);
-                            changed |= listed_number(ui, view, &format!("{} {ch}", tr("Advance")), &mut metrics.advance, 0..=16000);
-                            changed |= listed_number(ui, view, &format!("{} {ch}", tr("Left bearing")), &mut metrics.left_bearing, -16000..=16000);
-                            let reset = Button::new(format!("{} {ch}", tr("Reset metrics"))).show(ui);
-                            reveal_in_list(&reset, view);
-                            if reset.clicked() {
-                                remove = Some((*ch, reset.has_focus()));
-                            }
-                        });
+                    list_row(ui, *ch, |ui| {
+                        Text::new(ch.to_string()).show(ui);
+                        changed |= listed_number(ui, view, &format!("{} {ch}", tr("Advance")), &mut metrics.advance, 0..=16000);
+                        changed |= listed_number(ui, view, &format!("{} {ch}", tr("Left bearing")), &mut metrics.left_bearing, -16000..=16000);
+                        let reset = Button::new(format!("{} {ch}", tr("Reset metrics"))).show(ui);
+                        reveal_in_list(&reset, view);
+                        if reset.clicked() {
+                            remove = Some((*ch, reset.has_focus()));
+                        }
                     });
                 }
             });
@@ -832,57 +825,109 @@ impl Contents<'_> {
         });
     }
 
-    /// The part below the settings: what the last action did, and the buttons that save, check and export.
+    /// The part below the settings: what the last action did, the status of the installed font, and the buttons that
+    /// export and install the font, with the other actions in a menu. Where the footer scrolls with the other parts
+    /// (`scrolls`), a new status that the user asked for or has to act on scrolls into view.
     fn footer(&mut self, ui: &mut egui::Ui, scrolls: bool) {
-        let lang = self.lang;
-        let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        self.messages(ui, scrolls);
-        let s = &mut *self.s;
-        let action = &mut self.asked.action;
-        #[cfg(not(target_arch = "wasm32"))]
-        let (installed, asked_install) = (self.install, &mut self.asked.install);
-        let format = s.export_format.unwrap_or(EXPORTS[0]);
-        let entries = EXPORTS.map(|ext| Entry::new(ext, tr(export_name(ext))));
-        let narrow = ui.available_width() < NARROW_SELECT;
-        let actions = |ui: &mut egui::Ui, action: &mut Option<&'static str>| {
-            if Button::new(tr("Save Settings")).show(ui).clicked() {
-                *action = Some("settings");
-            }
-            if Button::new(tr("Check")).tooltip(tr("Check every glyph's outlines and whether the font can be built.")).show(ui).clicked() {
-                *action = Some("check");
-            }
-            if Button::new(tr("Spacing proof")).show(ui).clicked() {
-                *action = Some("spacing");
-            }
-        };
-        let mut export = |ui: &mut egui::Ui, action: &mut Option<&'static str>| {
-            let formats = Select::new(tr("Export format"), Bind::given(format), &entries);
-            if let Some(picked) = fitted_select(ui, formats).show(ui).events.committed() {
-                s.export_format = Some(*picked);
-            }
-            if Button::new(tr("Export")).variant(Variant::PRIMARY).show(ui).clicked() {
-                *action = Some(s.export_format.unwrap_or(EXPORTS[0]));
-            }
-        };
         // The web build has no font store.
         #[cfg(not(target_arch = "wasm32"))]
-        let mut install = |ui: &mut egui::Ui| {
-            if let Some(asked) = installed.and_then(|shown| install::controls(ui, shown, lang)) {
-                *asked_install = Some((asked, crate::dialogs::missing_fonts::download::caller(ui)));
+        let new_status = painted(ui) && scrolls && self.s.show_message.take_if(|message| *message == Message::Installed).is_some();
+        self.messages(ui, scrolls);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(shown) = self.install.clone() {
+            let lang = self.lang;
+            let mut status = egui::Rect::NOTHING;
+            if ui.available_width() < NARROW || shown.wants_a_line() {
+                status = install::status(ui, &shown, lang);
+                Row::new().fill_width().align(RowAlign::End).wrap(true).show(ui, |ui, _| self.buttons(ui, Some(&shown)));
+            } else {
+                Row::new().fill_width().show(ui, |ui, _| {
+                    status = install::status(ui, &shown, lang);
+                    self.buttons(ui, Some(&shown));
+                });
             }
-        };
-        if narrow {
-            ui.horizontal_wrapped(|ui| actions(ui, action));
-            export(ui, action);
+            if new_status {
+                self.scroll_to_message(ui, status);
+            }
+            return;
+        }
+        Row::new().fill_width().align(RowAlign::End).wrap(true).show(ui, |ui, _| {
             #[cfg(not(target_arch = "wasm32"))]
-            ui.horizontal_wrapped(install);
-        } else {
-            Row::new().wrap(true).show(ui, |ui, _| {
-                actions(ui, action);
-                export(ui, action);
-                #[cfg(not(target_arch = "wasm32"))]
-                install(ui);
-            });
+            self.buttons(ui, None);
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.more(ui);
+                self.export(ui, true);
+            }
+        });
+    }
+
+    /// The footer's buttons. While an install or a removal runs, only its Cancel shows.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn buttons(&mut self, ui: &mut egui::Ui, shown: Option<&install::Shown>) {
+        let mut more = None;
+        if !shown.is_some_and(install::Shown::working) {
+            more = Some(self.more(ui));
+            self.export(ui, shown.is_none());
+        }
+        let Some(shown) = shown else { return };
+        let settled = self.s.install.removal_settled(ui.input(|input| input.time), shown.offers_removal());
+        let clicked = install::button(ui, shown, self.lang, settled);
+        if let Some(asked) = clicked.asked {
+            self.asked.install = Some((asked, crate::dialogs::missing_fonts::download::caller(ui)));
+        }
+        self.asked.jump = self.asked.jump.or(clicked.jump);
+        if !painted(ui) {
+            return;
+        }
+        let focused = ui.memory(|memory| memory.focused());
+        if let Some(id) = self.s.install.next_focus(focused, more, clicked.button, shown.offers_removal()) {
+            focus::request(ui.ctx(), FocusTarget::Id(id));
+        }
+    }
+
+    /// The menu with the footer's other actions. → its button.
+    fn more(&mut self, ui: &mut egui::Ui) -> egui::Id {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let label = tr("More font actions");
+        let more = IconButton::new(IconId::new("more")).label(label).tooltip(label).popup(PopupKind::Menu).show(ui);
+        Menu::new(label).opened_by(&more.response, Trigger::Click).show(ui, |ui, _| {
+            let mut row = |ui: &mut egui::Ui, item: MenuItem<'_>, action: &'static str| {
+                if item.show(ui).ran {
+                    self.asked.action = Some(action);
+                }
+            };
+            row(ui, MenuItem::new(tr("Save Settings")).enabled(!self.s.settings_saved()), "settings");
+            let check = MenuItem::new(tr("Check")).tooltip(tr("Check every glyph's outlines and whether the font can be built."));
+            row(ui, check, "check");
+            row(ui, MenuItem::new(tr("Spacing proof")), "spacing");
+            row(ui, MenuItem::new(tr("Save spacing CSV")).enabled(self.s.spacing.is_some()), "csv");
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(asked) = self.install.as_ref().and_then(|shown| install::menu(ui, shown, lang)) {
+                self.asked.install = Some((asked, crate::dialogs::missing_fonts::download::caller(ui)));
+            }
+        });
+        more.response.id
+    }
+
+    /// Export saves the format it names, and its menu saves another one, which it names from then on. It is the `leading`
+    /// button where the font can't be installed, and has the look of the buttons beside it elsewhere.
+    fn export(&mut self, ui: &mut egui::Ui, leading: bool) {
+        let variant = if leading { Variant::PRIMARY } else { Variant::look(Emphasis::Filled, Tone::Neutral) };
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let format = self.s.export_format.unwrap_or(EXPORTS[0]);
+        let short = if format == "web" { tr("web package").to_owned() } else { format.to_uppercase() };
+        let entries = EXPORTS.map(|ext| Entry::new(ext, tr(export_name(ext))).checked(ext == format));
+        let label = crate::i18n::fmt(tr("Export {format}"), &[("format", &short)]);
+        let out = SplitButton::new(label, &entries).arrow_label(tr("Export format")).variant(variant).show(ui);
+        if out.activated {
+            self.asked.action = Some(format);
+        }
+        if let Some(picked) = out.chosen {
+            self.s.export_format = Some(picked);
+            self.asked.action = Some(picked);
         }
     }
 
@@ -891,8 +936,7 @@ impl Contents<'_> {
     fn messages(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        let painted = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-        let new = if painted && scrolls { self.s.show_message.take() } else { None };
+        let new = if painted(ui) && scrolls { self.s.show_message.take() } else { None };
         let s = &*self.s;
         let notice = |ui: &mut egui::Ui, tone: Tone, message: String| {
             Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui).response.rect
@@ -933,15 +977,6 @@ impl Contents<'_> {
         if let Some(error) = &s.outline_error {
             found(Message::Error, show_error(ui, lang, error).rect);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(done) = s.install.done {
-                found(Message::Installed, notice(ui, Tone::Good, tr(done).to_owned()));
-            }
-            if let Some(error) = &s.install.error {
-                found(Message::Installed, show_error(ui, lang, error).rect);
-            }
-        }
         if let Some(warnings) = self.st.and_then(|st| self.state.font_export_warnings.get(&st.uid)) {
             let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
             found(Message::Warnings, notice(ui, Tone::Warn, warnings.join(" ")));
@@ -956,7 +991,7 @@ impl Contents<'_> {
 mod tests {
     use craft::ui::contract::Role;
 
-    use super::super::tests::{choose_export, open_section, open_tab, settle_preview, studio_with_a_clean_glyph};
+    use super::super::tests::{choose_export, font_action, open_section, open_tab, settle_preview, studio_with_a_clean_glyph};
     use super::*;
     use crate::tests::panel_harness::Panel;
 
@@ -981,7 +1016,7 @@ mod tests {
             for (other, setting) in own {
                 assert_eq!(panel.shows(setting), other == tab, "{setting} on the {tab} tab");
             }
-            let (sample, setting, export) = (panel.rect("Sample"), panel.rect(control), panel.rect("Export"));
+            let (sample, setting, export) = (panel.rect("Sample"), panel.rect(control), panel.rect("Export TTF"));
             assert!(sample.bottom() <= setting.top() && setting.bottom() <= export.top(), "{tab}: {sample:?}, {setting:?}, {export:?}");
         }
     }
@@ -1034,7 +1069,7 @@ mod tests {
         }
     }
 
-    /// In a narrow window, the More tabs menu lists the tabs that do not fit by name, and picking one opens it.
+    /// In a narrow window, the More tabs menu lists every tab by name, and picking one that does not fit opens it.
     #[test]
     fn the_more_tabs_menu_opens_a_tab_that_does_not_fit() {
         let mut panel = studio_with_a_clean_glyph();
@@ -1043,11 +1078,28 @@ mod tests {
         assert!(!panel.shows_role("Info", Role::TAB), "the Info tab does not fit");
         panel.click("More tabs");
         panel.frame();
-        assert!(!panel.shows_role("Glyphs", Role::MENU_ITEM), "the menu leaves out the tabs that show");
+        assert!(panel.shows_role("Glyphs", Role::MENU_ITEM_CHECK_BOX), "the menu marks the tab shown");
+        for name in ["Spacing", "Kerning", "Style", "Features", "Info"] {
+            assert!(panel.shows_role(name, Role::MENU_ITEM), "the menu lists {name}");
+        }
         panel.click_role("Info", Role::MENU_ITEM);
         panel.advance(1.);
         panel.frame();
         assert!(panel.shows("Font metadata") && !panel.shows("Glyph coverage"), "the Info tab shows its settings");
+    }
+
+    /// The sample field starts with one line and grows with its text to three.
+    #[test]
+    fn the_sample_field_grows_with_its_lines() {
+        let mut panel = studio_with_a_clean_glyph();
+        let mut height = |lines: usize| {
+            panel.set_text("Sample", &["A"].repeat(lines).join("\n"));
+            panel.frame();
+            panel.rect("Sample").height()
+        };
+        let heights = [1, 2, SAMPLE_LINES, 2 * SAMPLE_LINES].map(&mut height);
+        assert!(heights.is_sorted() && heights[0] < heights[1] && heights[1] < heights[2], "{heights:?}");
+        assert!((heights[3] - heights[2]).abs() < 1., "a longer sample scrolls in the field: {heights:?}");
     }
 
     /// The tab stays when another drawing becomes active.
@@ -1069,7 +1121,7 @@ mod tests {
         panel.exact_window(egui::vec2(800., 700.)).frame();
         panel.advance(1.);
         panel.frame();
-        let at = |panel: &Panel| (panel.rect("Sample"), panel.rect("Export"), panel.rect("Designer").top());
+        let at = |panel: &Panel| (panel.rect("Sample"), panel.rect("Export TTF"), panel.rect("Designer").top());
         let (sample, export, setting) = at(&panel);
         assert!(dialog(&panel).contains_rect(sample) && dialog(&panel).contains_rect(export));
         panel.scroll_at(egui::pos2(sample.center().x, (panel.rect_role("Font metadata", Role::BUTTON).bottom() + export.top()) / 2.), -200.);
@@ -1225,7 +1277,7 @@ mod tests {
     #[test]
     fn an_export_warning_scrolls_into_view_when_its_drawing_is_back() {
         let mut panel = studio_with_a_clean_glyph();
-        panel.exact_window(egui::vec2(800., 260.)).frame();
+        panel.exact_window(egui::vec2(800., 300.)).frame();
         let settle = |panel: &mut Panel| {
             for _ in 0..5 {
                 panel.advance(1.);
@@ -1279,7 +1331,7 @@ mod tests {
             assert_eq!((pinned(&panel), in_sight(&panel, "Sample")), (fixed, fixed), "at a height of {height}");
         }
 
-        panel.click("Export");
+        panel.click("Export TTF");
         picker.fail("Could not show the save dialog.");
         file_asks::poll(&mut panel.app());
         settle(&mut panel);
@@ -1287,34 +1339,74 @@ mod tests {
         assert!(in_sight(&panel, "TTF font export failed: Could not show the save dialog.") && in_sight(&panel, "Sample"));
     }
 
-    /// Export saves the format chosen in the menu, and TTF before one is chosen.
+    /// Export saves TTF first, its menu saves another format, and the button names and saves that one from then on.
     #[test]
-    fn export_saves_the_chosen_format() {
+    fn export_names_and_saves_the_format_chosen_last() {
         let mut panel = studio_with_a_clean_glyph();
         let picker = crate::tests::picks::scripted(&mut panel.app());
-        panel.click("Export");
-        assert_eq!(picker.requests().last().and_then(|request| request.file_name.clone()).as_deref(), Some("Proof-Regular.ttf"));
-        picker.cancel();
-        file_asks::poll(&mut panel.app());
+        let asks = |panel: &mut Panel, count: usize, name: &str| {
+            let requests = picker.requests();
+            assert_eq!((requests.len(), requests.last().and_then(|request| request.file_name.as_deref())), (count, Some(name)));
+            picker.cancel();
+            file_asks::poll(&mut panel.app());
+            panel.frame();
+        };
+        panel.click("Export TTF");
+        asks(&mut panel, 1, "Proof-Regular.ttf");
         choose_export(&mut panel, "WOFF2 font");
-        panel.click("Export");
-        assert_eq!(picker.requests().last().and_then(|request| request.file_name.clone()).as_deref(), Some("Proof-Regular.woff2"));
+        asks(&mut panel, 2, "Proof-Regular.woff2");
+        assert!(!panel.shows("Export TTF"));
+        panel.click("Export WOFF2");
+        asks(&mut panel, 3, "Proof-Regular.woff2");
+        panel.click("Export format");
+        panel.frame();
+        let current = |name: &str| panel.toggled(name) == Some(craft::behavior::Mixed::Same(true));
+        assert!(current("WOFF2 font") && !current("TTF font"), "the menu marks the format that Export saves");
+    }
+
+    /// Save Settings has nothing to do until a setting or the sample changes, and the CSV needs a proof.
+    #[test]
+    fn the_menu_disables_what_has_nothing_to_do() {
+        let mut panel = studio_with_a_clean_glyph();
+        let enabled = |panel: &mut Panel, item: &str| {
+            panel.click("More font actions");
+            panel.frame();
+            let enabled = panel.menu_item_enabled(item);
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+            panel.frame();
+            enabled
+        };
+        assert!(enabled(&mut panel, "Save Settings"), "the drawing has no font settings yet");
+        font_action(&mut panel, "Save Settings");
+        assert!(!enabled(&mut panel, "Save Settings"));
+        for change in [|studio: &mut Studio| studio.sample = "AA".into(), |studio: &mut Studio| studio.margin = 60] {
+            if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+                change(studio);
+                studio.settings_changed();
+            }
+            panel.frame();
+            assert!(enabled(&mut panel, "Save Settings"));
+            font_action(&mut panel, "Save Settings");
+            assert!(!enabled(&mut panel, "Save Settings"));
+        }
+
+        assert!(!enabled(&mut panel, "Save spacing CSV"));
+        font_action(&mut panel, "Spacing proof");
+        assert!(enabled(&mut panel, "Save spacing CSV"));
     }
 
     /// Check reports the outlines and whether the font builds, with one button.
     #[test]
     fn check_reports_the_outlines_and_the_font() {
         let mut panel = studio_with_a_clean_glyph();
-        panel.click("Check");
-        panel.frame();
+        font_action(&mut panel, "Check");
         assert!(panel.shows("No outline issues found."));
         assert!(panel.shows("TTF export is ready."));
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             studio.family.clear();
             studio.settings_changed();
         }
-        panel.click("Check");
-        panel.frame();
+        font_action(&mut panel, "Check");
         assert!(panel.shows("No outline issues found."), "the outline report stays beside the font's error");
         assert!(!panel.shows("TTF export is ready."));
         assert!(panel.app().ui.font_studio.as_ref().is_some_and(|studio| !studio.error.is_empty()));
@@ -1356,8 +1448,7 @@ mod tests {
         // The window leaves more than half of its height to the settings, so the export row stays in place below them.
         panel.exact_window(egui::vec2(1200., 1000.)).frame();
         panel.frame();
-        panel.click("Check");
-        panel.frame();
+        font_action(&mut panel, "Check");
         // Supply a long report while keeping the glyph usable for the spacing proof.
         {
             let mut app = panel.app();
@@ -1380,7 +1471,7 @@ mod tests {
         };
         let report = "Glyphs with outline issues 26. Outline issues 26.";
         let tab = panel.rect_role("Spacing", Role::TAB);
-        let button = panel.rect("Spacing proof");
+        let button = panel.rect("More font actions");
         assert!(dialog(&panel).contains_rect(button));
         let at = egui::pos2(dialog(&panel).center().x, (tab.bottom() + button.top()) / 2.);
         if !visible(&panel, report) {
@@ -1391,7 +1482,7 @@ mod tests {
         assert!(visible(&panel, report));
         let last = panel.rect("Z  U+005A Go to glyph artboard");
         assert!(last.top() > button.bottom(), "the report is longer than the settings' view, so the proof starts out of sight");
-        panel.click("Spacing proof");
+        font_action(&mut panel, "Spacing proof");
         panel.advance(1.);
         panel.frame();
         panel.frame();
@@ -1409,7 +1500,7 @@ mod tests {
         assert!(panel.shows("Open a drawing with one artboard for each glyph, or import the outlines of a font."));
         assert!(panel.shows("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"), "the import is open");
         assert!(!panel.shows_role("Glyphs", Role::TAB));
-        assert!(!panel.shows("Sample") && !panel.shows("Export"));
+        assert!(!panel.shows("Sample") && !panel.shows("Export TTF"));
     }
 
     /// Selecting art shows the Contextual Task Bar below Create Font in the window order, though the bar opens later.

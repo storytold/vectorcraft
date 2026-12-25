@@ -35,6 +35,7 @@ use std::io::Read as _;
 use super::lex::find;
 use crate::ps;
 
+pub(crate) use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlends, holds_type, texts_in, type_as_read, wrapped_around};
@@ -58,6 +59,7 @@ pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
+pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
 #[cfg(test)]
 pub(crate) use read::objects_read;
@@ -79,7 +81,7 @@ pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
-pub(crate) use read::{clip_by_type, is_look_slot};
+pub(crate) use read::{clip_by_type, is_look_slot, with_parts};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]

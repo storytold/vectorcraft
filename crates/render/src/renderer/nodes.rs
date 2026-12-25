@@ -572,6 +572,7 @@ impl Renderer {
         self.forget_wide_layers(|_| true);
         self.fx_geom.clear();
         self.fx_stages.clear();
+        self.fx_reach.clear();
         self.fx_arts.clear();
         self.clips.clear();
         self.clip_paints.clear();
@@ -579,6 +580,7 @@ impl Renderer {
         self.pixel_fx.clear();
         self.placed_arts.clear();
         self.live.clear();
+        self.shown_bounds.clear();
         self.let_go_of_measured();
     }
 
@@ -615,6 +617,9 @@ impl Renderer {
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));
+            self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
+            self.shown_bounds
+                .retain(|_, e| e.0.upgrade().is_some_and(|n| !holds_plugin_effect(&n) && !holds_instance(&n) && !crate::holds_placed_document(&n)));
             self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
             self.forget_wide_layers(|n| holds_plugin_effect(n) || holds_instance(n) || crate::holds_placed_document(n));
             // The art of a group holds what its members' plug-in effects draw.
@@ -771,12 +776,25 @@ impl Renderer {
         }
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
-        let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
+        let normal = vectorcraft_color::BlendMode::Normal;
+        let own = self.object_composite(f, a).1;
+        let inside = !a.isolate && self.blends_through(a);
+        // With its backdrop out of reach the group is isolated ([`Self::group`]): the object's blend
+        // mode then applies to the group, scaled by the mask. In an element of a knockout group, so
+        // is an object that only blends as a whole, which saves the copy of its backdrop. An editor
+        // visibility probe follows the marks the object holds through a group in Normal mode, so it
+        // copies the backdrop where it can.
+        let apart = self.nested > 0 || self.knockout_passes > 0 && !inside && f.editor_probe.is_none();
+        let blends = inside || own != normal && !apart;
+        let lifted = if !apart || self.outline_for(f, a) { normal } else { own };
+        let marks = lifted != normal && f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
+        let frame = f.blended(lifted);
+        let blend = if marks { normal } else { lifted };
         // A piece of a mesh-warped image that isn't painted straight into its mask's shape, as those
         // at the image's edge aren't: only the pixels under the shape show.
         let piece = matches!(a.kind, NodeKind::Image(_)) && a.extras().warp_piece && only_pixels(a) && white_shape_mask(m);
         let clip = if piece { self.clip_of(&m.art) } else { None };
-        self.group(ctx, f, Composite { mask: Some(group::Mask::Scale(mask)), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
+        self.group(ctx, &frame, Composite { mask: Some(group::Mask::Scale(mask)), blend, blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             r.piece_clip = clip.as_ref().map(|region| region.0.clone());
             if force {
                 r.draw_node(c, fr, a, true);
@@ -1829,10 +1847,7 @@ impl Renderer {
             }
             self.knockout_passes += u32::from(nests);
             self.knockout_pass(ctx, f, c, Compose::DestOut);
-            match &backdrop {
-                Some(b) => self.knockout_over(ctx, f, c, b),
-                None => self.knockout_pass(ctx, f, c, Compose::Plus),
-            }
+            self.knockout_add(ctx, f, c, backdrop.as_ref());
             self.knockout_passes -= u32::from(nests);
         });
         self.backdrop = backdrop;

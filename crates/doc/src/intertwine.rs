@@ -43,8 +43,20 @@ pub fn expand(children: &[Arc<Node>]) -> Vec<Node> {
     expand_budgeted(children, None)
 }
 
+/// [`expand`] with the ids of each member and of the objects in it kept in its raised copies too, so
+/// a click on raised art finds the member it is drawn from. The clip groups and their areas have
+/// id 0.
+pub fn expand_keeping_ids(children: &[Arc<Node>]) -> Vec<Node> {
+    expand_with(children, None, true)
+}
+
 /// Reserve each original member and each tier copy before building the expanded art.
 pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>) -> Vec<Node> {
+    expand_with(children, reserve, false)
+}
+
+/// [`expand_budgeted`], whose raised copies keep their ids with `keep_ids`.
+fn expand_with(children: &[Arc<Node>], reserve: Option<&dyn Fn(usize) -> bool>, keep_ids: bool) -> Vec<Node> {
     let mut over = Vec::new();
     for (i, child) in children.iter().enumerate() {
         let count = reserve.map_or(0, |_| child.count_with_masks());
@@ -67,24 +79,37 @@ pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(us
         let mut clip = Node::new(NodeId(0), NodeKind::Path { path: area.clone(), rule: FillRule::NonZero, live: None, clipping: true, guide: false });
         clip.appearance = crate::Appearance::default().into();
         let mut copy = plain(c);
-        zero_ids(&mut copy);
+        if !keep_ids {
+            zero_ids(&mut copy);
+        }
         out.push(Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true }));
     }
     out
 }
 
-/// Reserve the members, raised copies and their clips before expanding.
+/// Reserve the members, raised copies and their clips before expanding, with the anchors of each
+/// area that clips where the placement budget counts them.
 pub(crate) fn expand_bounded(
     children: &[Arc<Node>],
     reserve: impl FnOnce(usize) -> bool,
     budget: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<Vec<Node>> {
     let cost = children.iter().fold(0usize, |total, child| {
-        let member = child.count_with_masks();
-        let raised = if child.visible { tier_areas(child).count() } else { 0 };
-        total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2)))
+        let areas = area_anchors(child);
+        // The expansion's members and copies do not keep the child's own areas.
+        let member = crate::live::placement_size(child).saturating_sub(areas);
+        let (raised, clips) = if child.visible { (tier_areas(child).count(), areas) } else { (0, 0) };
+        total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2))).saturating_add(clips)
     });
     reserve(cost).then(|| expand_budgeted(children, budget))
+}
+
+/// The anchors of the Intertwine areas of `n`, where the placement budget counts anchors (0 otherwise).
+pub(crate) fn area_anchors(n: &Node) -> usize {
+    if !crate::live::placement_counts_anchors() {
+        return 0;
+    }
+    tier_areas(n).fold(0, |total, (_, area)| total.saturating_add(area.anchor_count()))
 }
 
 /// `n` without its Intertwine areas (the expansion is plain art).
@@ -150,6 +175,19 @@ mod tests {
         assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
         assert_eq!(children[1].path_data(), kids[0].path_data());
         assert_eq!((out[2].id, children[1].id), (NodeId(0), NodeId(0)), "generated art has no ids of its own");
+    }
+
+    /// The expansion that keeps ids is the plain one, with the raised copy under its member's id.
+    #[test]
+    fn a_raised_copy_can_keep_its_members_id() {
+        let mut a = (*square(1, 0.0)).clone();
+        a.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
+        let kids = vec![Arc::new(a), square(2, 5.0)];
+        let mut out = expand_keeping_ids(&kids);
+        assert_eq!(out.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(1), NodeId(2), NodeId(0)]);
+        assert_eq!(out[2].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(0), NodeId(1)], "the area, then the copy");
+        zero_ids(&mut out[2]);
+        assert_eq!(out, expand(&kids));
     }
 
     #[test]

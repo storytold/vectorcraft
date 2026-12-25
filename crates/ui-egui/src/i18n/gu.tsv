@@ -490,7 +490,7 @@
 	CMYK	CMYK
 	CMYK Color	CMYK રંગ
 	CMYK Images	CMYK ઇમેજ
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK રંગો પોતાની કિંમતો સાથે છાપે છે; બંધ હોય ત્યારે તે રંગ સેટિંગમાંથી પણ પસાર થાય છે.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK રંગો પોતાની કિંમતો સાથે છાપે છે; બંધ હોય ત્યારે તે રંગ સેટિંગમાંથી પણ પસાર થાય છે.
 	CMYK:	CMYK:
 	RGB Policy:	RGB નીતિ:
 	CMYK Policy:	CMYK નીતિ:
@@ -752,7 +752,7 @@
 	Complexity:	જટિલતા:
 	Composite Fonts	કમ્પોઝિટ ફોન્ટ્સ
 	Composite Fonts…	કમ્પોઝિટ ફોન્ટ્સ…
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	કમ્પોઝિટ રંગો તેમાં રૂપાંતરિત થાય છે; CMYK પ્રોફાઇલ હોય ત્યારે સેપરેશન તેની સાથે અલગ પડે છે.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	કમ્પોઝિટ રંગો તેમાં રૂપાંતરિત થાય છે; CMYK પ્રોફાઇલ હોય ત્યારે સેપરેશન તેની સાથે અલગ પડે છે.
 	Compound Path	કમ્પાઉન્ડ પાથ
 	Compound Shapes	કમ્પાઉન્ડ આકારો
 	Compress (RLE)	કમ્પ્રેસ (RLE)
@@ -1591,6 +1591,176 @@
 	Font Style:	ફોન્ટ સ્ટાઇલ:
 	Font:	ફોન્ટ:
 	Fonts	ફોન્ટ્સ
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} લાગુ કરો
+	Available to all apps	બધી ઍપ માટે ઉપલબ્ધ
+	Cancel the download	ડાઉનલોડ રદ કરો
+	Cancel the download of {style}	{style}નું ડાઉનલોડ રદ કરો
+	Couldn't save where this family should be available: {error}	આ ફેમિલી ક્યાં ઉપલબ્ધ રહે તે સેટિંગ સાચવી શકાયું નહીં: {error}
+	Left in your system's fonts folder because the copies changed: {files}	નકલો બદલાઈ હોવાથી આ ફાઇલો તમારી સિસ્ટમના ફૉન્ટ ફોલ્ડરમાં રહેવા દીધી છે: {files}
+	Couldn't copy to your system's fonts folder: {error}	તમારી સિસ્ટમના ફૉન્ટ ફોલ્ડરમાં નકલ કરી શકાઈ નહીં: {error}
+	Not copied to your system's fonts folder: {file} is in the way	તમારી સિસ્ટમના ફૉન્ટ ફોલ્ડરમાં નકલ થઈ નહીં: ત્યાં {file} નામની ફાઇલ પહેલેથી છે
+	Not copied to your system's fonts folder: {file} already has the font name {name}	તમારી સિસ્ટમના ફૉન્ટ ફોલ્ડરમાં નકલ થઈ નહીં: {file} ફાઇલમાં ફૉન્ટનું નામ {name} પહેલેથી છે
+	Couldn't download	ડાઉનલોડ થઈ શક્યું નહીં
+	Couldn't install	ઇન્સ્ટૉલ થઈ શક્યું નહીં
+	Couldn't remove	દૂર કરી શકાયું નહીં
+	Couldn't update system fonts	સિસ્ટમ ફૉન્ટ્સ અપડેટ થઈ શક્યા નહીં
+	Designed by {designer}	ડિઝાઇન: {designer}
+	Downloading	ડાઉનલોડ થઈ રહ્યું છે
+	Install All	બધું ઇન્સ્ટૉલ કરો
+	Install for All Apps	બધી ઍપ માટે ઇન્સ્ટૉલ કરો
+	More Install All options	“બધું ઇન્સ્ટૉલ કરો”ના વધુ વિકલ્પો
+	Install for Craft Apps Only	ફક્ત Craft ઍપ માટે ઇન્સ્ટૉલ કરો
+	Install {style}	{style} ઇન્સ્ટૉલ કરો
+	Installed on this system	આ સિસ્ટમ પર ઇન્સ્ટૉલ થયેલું
+	Installing	ઇન્સ્ટૉલ થઈ રહ્યું છે
+	Keep in Craft apps only	ફક્ત Craft ઍપમાં રાખો
+	Kept in Craft apps only	ફક્ત Craft ઍપમાં રાખેલું
+	Languages · {n}	ભાષાઓ · {n}
+	{list} and {n} more	{list} અને બીજા {n}
+	License	લાઇસન્સ
+	License text	લાઇસન્સનું લખાણ
+	Loading…	લોડ થઈ રહ્યું છે…
+	Make available to all apps	બધી ઍપ માટે ઉપલબ્ધ કરો
+	No styles	કોઈ શૈલી નથી
+	Not curated	સમીક્ષા થયેલી નથી
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	આ ફેમિલી તમે ઉમેરેલા સ્રોત ({url})માંથી આવે છે. Craft તેના ફૉન્ટ્સ કે તેમનાં લાઇસન્સની સમીક્ષા કરતું નથી.
+	Select a font to see its styles.	શૈલીઓ જોવા માટે ફૉન્ટ પસંદ કરો.
+	Notice	કાનૂની નોંધ
+	Only in Craft apps: {reason}	ફક્ત Craft ઍપમાં: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	પૂર્વાવલોકન આ ફૉન્ટ ({size})ને ઇન્સ્ટૉલ કર્યા વિના આ સત્ર માટે ડાઉનલોડ કરે છે.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	બધું દૂર કરો
+	Remove {style}	{style} દૂર કરો
+	Removing	દૂર થઈ રહ્યું છે
+	Retry	ફરી પ્રયાસ કરો
+	Show License Text	લાઇસન્સનું લખાણ બતાવો
+	Show Notice	કાનૂની નોંધ બતાવો
+@plural	{n} style|{n} styles	{n} શૈલી|{n} શૈલીઓ
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} શૈલી ઇન્સ્ટૉલ થયેલી છે|{n} શૈલીઓ ઇન્સ્ટૉલ થયેલી છે
+	Some styles haven't been copied to your system's fonts folder yet	કેટલીક શૈલીઓની નકલ હજી તમારી સિસ્ટમના ફૉન્ટ ફોલ્ડરમાં થઈ નથી
+	System fonts are removed with your system's own font tools.	સિસ્ટમ ફૉન્ટ્સ તમારી સિસ્ટમનાં પોતાનાં ફૉન્ટ સાધનો વડે દૂર થાય છે.
+	Remove it with your system's font tools	તેને તમારી સિસ્ટમનાં ફૉન્ટ સાધનો વડે દૂર કરો
+	Updating system fonts	સિસ્ટમ ફૉન્ટ્સ અપડેટ થઈ રહ્યા છે
+	Upstream: {url}	મૂળ પ્રોજેક્ટ: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	તમારી સિસ્ટમના ફૉન્ટ ફોલ્ડરમાંથી નકલો દૂર કરી શકાઈ નહીં: {error}
+	Preview of {family} unavailable	{family}નું પૂર્વાવલોકન ઉપલબ્ધ નથી
+	Unavailable	ઉપલબ્ધ નથી
+	Add a source	સ્રોત ઉમેરો
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	તમે ઉમેરેલા સ્રોતની સમીક્ષા થતી નથી: તમને વિશ્વાસ હોય તેવી જ અનુક્રમણિકાઓ ઉમેરો. તેમ છતાં દરેક ફૉન્ટ વપરાય તે પહેલાં તેની અનુક્રમણિકા સાથે ચકાસાય છે.
+	Added. It downloads once downloads are allowed.	સ્રોત ઉમેર્યો. ડાઉનલોડની મંજૂરી મળ્યા પછી તે ડાઉનલોડ થશે.
+	Allow downloads to update	અપડેટ કરવા માટે ડાઉનલોડની મંજૂરી આપો
+	Changed since added	ઉમેર્યા પછી બદલાયેલો
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	આ સરનામા પરની અનુક્રમણિકા અહીંથી પહેલી વાર ડાઉનલોડ થયેલી અનુક્રમણિકા નથી. આ સ્રોતમાંથી ઇન્સ્ટૉલ કરતાં પહેલાં તેને ચકાસો.
+	The source couldn't be added: {error}	સ્રોત ઉમેરી શકાયો નહીં: {error}
+	The source couldn't be removed: {error}	સ્રોત દૂર કરી શકાયો નહીં: {error}
+	Downloading the sources…	સ્રોતો ડાઉનલોડ થઈ રહ્યા છે…
+@plural	{n} family|{n} families	{n} ફેમિલી|{n} ફેમિલી
+	Index address	અનુક્રમણિકાનું સરનામું
+	Font list from {date}	{date}ની ફૉન્ટ યાદી
+	Remove {source}	{source} દૂર કરો
+	Font sources	ફૉન્ટ સ્રોતો
+	Update sources	સ્રોતો અપડેટ કરો
+	All categories	બધા વર્ગો
+	All sources	બધા સ્રોતો
+	Allow Downloads	ડાઉનલોડની મંજૂરી આપો
+	Allow font downloads	ફૉન્ટ ડાઉનલોડની મંજૂરી આપો
+	Alphabet	મૂળાક્ષરો
+	Answer the question about downloads first.	પહેલાં ડાઉનલોડ વિશેના પ્રશ્નનો જવાબ આપો.
+	Any language	કોઈ પણ ભાષા
+	Any script	કોઈ પણ લિપિ
+	Apply {family}	{family} લાગુ કરો
+	Cancel the download of {family}	{family}નું ડાઉનલોડ રદ કરો
+	Families	ફેમિલી
+	Clear Filters	ફિલ્ટર સાફ કરો
+	Clear Search	શોધ સાફ કરો
+	Keep fonts in Craft apps only	ફૉન્ટ્સ ફક્ત Craft ઍપમાં રાખો
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	બંધ હોય ત્યારે: “ઇન્સ્ટૉલ કરો” બધી ઍપ માટે ફૉન્ટ્સની નકલ તમારી સિસ્ટમના ફૉન્ટ ફોલ્ડરમાં પણ કરે છે. પહેલેથી ઇન્સ્ટૉલ થયેલા ફૉન્ટ્સ પોતાનું સેટિંગ જાળવી રાખે છે.
+	From each font's source, only when you install or preview a font.	દરેક ફૉન્ટના સ્રોતમાંથી, ફક્ત તમે ફૉન્ટ ઇન્સ્ટૉલ કરો અથવા તેનું પૂર્વાવલોકન કરો ત્યારે.
+	Downloads are off	ડાઉનલોડ બંધ છે
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	ઇન્સ્ટૉલ ન થયેલા ફૉન્ટ્સનો નમૂનો તમે પૂર્વાવલોકન કરો તે પછી દેખાય છે. તમે મંજૂરી ન આપો ત્યાં સુધી કંઈ ડાઉનલોડ થતું નથી.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	ફિલ્ટરને કારણે યાદી ટૂંકી થઈ છે. બધા ફૉન્ટ્સમાં શોધવા માટે તેમને સાફ કરો.
+@plural	Filters: {n} on|Filters: {n} on	ફિલ્ટર: {n} ચાલુ|ફિલ્ટર: {n} ચાલુ
+	Hide installed fonts	ઇન્સ્ટૉલ થયેલા ફૉન્ટ્સ છુપાવો
+	The font indexes can't be read: {error}	ફૉન્ટની અનુક્રમણિકાઓ વાંચી શકાતી નથી: {error}
+	Install {family}	{family} ઇન્સ્ટૉલ કરો
+	Fonts you install from Browse go here, for every Craft app.	તમે “બ્રાઉઝ કરો”માંથી ઇન્સ્ટૉલ કરો તે ફૉન્ટ્સ દરેક Craft ઍપ માટે અહીં આવે છે.
+	Installed from {source}	{source}માંથી ઇન્સ્ટૉલ થયેલી
+	The {source} family of this name is installed. Install offers to replace it.	આ નામની {source}ની ફેમિલી ઇન્સ્ટૉલ થયેલી છે. “ઇન્સ્ટૉલ કરો” તેને બદલવાનો વિકલ્પ આપે છે.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	દરેક Craft ઍપ ફૉન્ટ ભંડારના ફૉન્ટ્સ વાપરે છે. સિસ્ટમ ફૉન્ટ્સ તમારી સિસ્ટમનાં પોતાનાં ફૉન્ટ સાધનો વડે ઉમેરાય અને દૂર થાય છે.
+	Nothing is installed until you allow downloads.	તમે ડાઉનલોડની મંજૂરી ન આપો ત્યાં સુધી કંઈ ઇન્સ્ટૉલ થતું નથી.
+	Can't open the font list	ફૉન્ટ યાદી ખોલી શકાતી નથી
+	The list on this computer is damaged. Your installed fonts still work.	આ કમ્પ્યુટર પરની યાદીને નુકસાન થયું છે. તમારા ઇન્સ્ટૉલ થયેલા ફૉન્ટ્સ હજી કામ કરે છે.
+	A newer font list couldn't be used in full, so the list in use stays.	વધુ નવી ફૉન્ટ યાદી પૂરેપૂરી વાપરી શકાઈ નહીં, તેથી હાલની યાદી ચાલુ રહેશે.
+	A newer font list needs an app update.	વધુ નવી ફૉન્ટ યાદી માટે ઍપ અપડેટ કરવી જરૂરી છે.
+	A newer font list failed its check, so it wasn't used.	વધુ નવી ફૉન્ટ યાદી ચકાસણીમાં નિષ્ફળ ગઈ, તેથી તે વપરાઈ નહીં.
+	The font list offered is older than the one in use, so it wasn't used.	મળેલી ફૉન્ટ યાદી હાલની યાદી કરતાં જૂની છે, તેથી તે વપરાઈ નહીં.
+	Couldn't check for a newer font list. Showing the built-in list.	વધુ નવી ફૉન્ટ યાદી છે કે નહીં તે તપાસી શકાયું નહીં. ઍપમાં સમાવેલી યાદી બતાવી રહ્યા છીએ.
+	Couldn't check for a newer font list. Showing the list from {date}.	વધુ નવી ફૉન્ટ યાદી છે કે નહીં તે તપાસી શકાયું નહીં. {date}ની યાદી બતાવી રહ્યા છીએ.
+	Loading fonts…	ફૉન્ટ્સ લોડ થઈ રહ્યા છે…
+	Looking for installed fonts…	ઇન્સ્ટૉલ થયેલા ફૉન્ટ્સ શોધી રહ્યા છીએ…
+	More options for {family}	{family} માટે વધુ વિકલ્પો
+	{shown} of {total} families	{total}માંથી {shown} ફેમિલી
+	No installed fonts match	ઇન્સ્ટૉલ થયેલો કોઈ ફૉન્ટ મેળ ખાતો નથી
+	No fonts match	કોઈ ફૉન્ટ મેળ ખાતો નથી
+	No fonts match “{text}”	“{text}” સાથે કોઈ ફૉન્ટ મેળ ખાતો નથી
+	This family comes from a source you added. Craft doesn't review it.	આ ફેમિલી તમે ઉમેરેલા સ્રોતમાંથી આવે છે. Craft તેની સમીક્ષા કરતું નથી.
+	You're offline	તમે ઑફલાઇન છો
+	Samples load when you reconnect.	ફરી કનેક્ટ થશો ત્યારે નમૂના લોડ થશે.
+	Font previews are unavailable	ફૉન્ટ પૂર્વાવલોકન ઉપલબ્ધ નથી
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	પૂર્વાવલોકન સર્વર {server} સુધી પહોંચી શકાતું નથી: {error}. સેટિંગ્સ → અદ્યતનમાં સરનામું તપાસો.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {size}ના {percent}%
+	Remove…	દૂર કરો…
+	Try {family} again	{family} માટે ફરી પ્રયાસ કરો
+	Same name installed	આ જ નામનો ફૉન્ટ ઇન્સ્ટૉલ થયેલો છે
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	ફૉન્ટ ભંડારની બહાર ઇન્સ્ટૉલ થયેલા એક ફૉન્ટનું આ જ નામ છે. આ ફૉન્ટ ઇન્સ્ટૉલ કરવા માટે પેલા ફૉન્ટને તમારી સિસ્ટમનાં ફૉન્ટ સાધનો વડે દૂર કરો.
+	Sample Text	નમૂનાનું લખાણ
+@id	fontsBrowse.script	લિપિ
+	Search fonts	ફૉન્ટ્સ શોધો
+	Search installed fonts	ઇન્સ્ટૉલ થયેલા ફૉન્ટ્સ શોધો
+	Selected text	પસંદ કરેલું લખાણ
+	Sentence	વાક્ય
+	Show Details	વિગતો બતાવો
+	Show Installed	ઇન્સ્ટૉલ થયેલા બતાવો
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} ફૉન્ટ સ્રોત લોડ થઈ શક્યો નહીં|{n} ફૉન્ટ સ્રોતો લોડ થઈ શક્યા નહીં
+	Try Again	ફરી પ્રયાસ કરો
+	Try another name.	બીજું નામ અજમાવો.
+	Your text	તમારું લખાણ
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} ({size}) {source}માંથી ડાઉનલોડ થશે. તમારો જવાબ દરેક ArtCraft ઍપને લાગુ પડશે.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} ({size}) તમે ઉમેરેલા સ્રોત {source}ના સર્વર {host} પરથી ડાઉનલોડ થશે. તમારો જવાબ દરેક ArtCraft ઍપને લાગુ પડશે.
+	Allow font downloads?	ફૉન્ટ ડાઉનલોડની મંજૂરી આપવી છે?
+	Downloads stay allowed until you turn them off.	તમે બંધ ન કરો ત્યાં સુધી ડાઉનલોડની મંજૂરી ચાલુ રહે છે.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager {source}માંથી {family} ({size}) ડાઉનલોડ કરે છે, અને વાપરતાં પહેલાં દરેક ફાઇલ ચકાસે છે.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager તમે ઉમેરેલા સ્રોત {source}ના સર્વર {host} પરથી {family} ({size}) ડાઉનલોડ કરે છે, અને વાપરતાં પહેલાં દરેક ફાઇલ ચકાસે છે.
+	Download from {source}?	{source}માંથી ડાઉનલોડ કરવું છે?
+	The Craft apps only setting couldn't be applied: {error}	“ફક્ત Craft ઍપ” સેટિંગ લાગુ કરી શકાયું નહીં: {error}
+	Download canceled.	ડાઉનલોડ રદ થયું.
+	{family} is installed.	{family} ઇન્સ્ટૉલ થઈ ગયું છે.
+	Font store	ફૉન્ટ ભંડાર
+	Handwriting	હસ્તલેખન
+	Monospace	સમાન પહોળાઈના અક્ષરો
+	There are no font files to remove.	દૂર કરવા માટે કોઈ ફૉન્ટ ફાઇલ નથી.
+	Not Now	હમણાં નહીં
+	Only you can make this change, with your own click or key press. An automation client can't.	આ ફેરફાર ફક્ત તમે જ તમારી ક્લિક અથવા કી દબાવીને કરી શકો છો. સ્વચાલન ક્લાયન્ટ તે કરી શકતું નથી.
+	{family} couldn't be removed: {error}	{family} દૂર કરી શકાયું નહીં: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft ઍપ આ ફૉન્ટ વાપરવાનું બંધ કરશે. તેને વાપરતા દસ્તાવેજોમાં તેની જગ્યાએ બીજો ફૉન્ટ દેખાશે.
+	Remove {family}?	{family} દૂર કરવું છે?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} પહેલેથી {installed}માંથી ઇન્સ્ટૉલ થયેલું છે. તેને {source}ની આવૃત્તિથી બદલવું છે?
+	Replace {family}?	{family} બદલવું છે?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{installed}માંથી {family} ઇન્સ્ટૉલ થઈ રહ્યું છે. તે પૂરું થાય પછી તમે તેને {source}ની આવૃત્તિથી બદલી શકો છો.
+	A font from {installed} is being removed. Try again when that finishes.	{installed}નો એક ફૉન્ટ દૂર થઈ રહ્યો છે. તે પૂરું થાય પછી ફરી પ્રયાસ કરો.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	ફૉન્ટ ભંડારની બહાર ઇન્સ્ટૉલ થયેલા એક ફૉન્ટનું નામ પહેલેથી {family} અથવા તેની કોઈ શૈલીનું જ નામ છે, અને ફૉન્ટ ભંડાર તેને બદલી શકતો નથી. {source}ની આવૃત્તિ ઇન્સ્ટૉલ કરવા માટે પહેલાં તે ફૉન્ટને તમારી સિસ્ટમનાં ફૉન્ટ સાધનો વડે દૂર કરો.
+	{family} can't be installed	{family} ઇન્સ્ટૉલ થઈ શકતું નથી
+	Sans serif	સૅન્સ સેરિફ
+	Serif	સેરિફ
+	The download setting couldn't be saved: {error}	ડાઉનલોડનું સેટિંગ સાચવી શકાયું નહીં: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	તમારી સિસ્ટમના ફૉન્ટ ફોલ્ડરમાં {families}ના ફૉન્ટ્સ અપડેટ થઈ શક્યા નહીં. કારણ જોવા માટે કોઈ ફેમિલી ખોલો.
+	Your system's fonts folder couldn't be updated: {error}	તમારી સિસ્ટમનું ફૉન્ટ ફોલ્ડર અપડેટ થઈ શક્યું નહીં: {error}
 	Fonts in Document	દસ્તાવેજમાં ફોન્ટ્સ
 	Fonts in Document: {count}	દસ્તાવેજમાં ફોન્ટ્સ: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	જે ફોન્ટ્સનું લાઇસન્સ એમ્બેડિંગની મંજૂરી આપતું નથી તે નકલ થશે નહીં.
@@ -1873,7 +2043,7 @@
 	Horizontal Scale	આડું સ્કેલ
 	Horizontal Scale %	આડું સ્કેલ %
 	Horizontal:	આડું:
-	How colours outside the press's gamut are separated.	પ્રેસના ગેમટની બહારના રંગો કેવી રીતે અલગ કરવામાં આવે છે.
+	How colors outside the press's gamut are separated.	પ્રેસના ગેમટની બહારના રંગો કેવી રીતે અલગ કરવામાં આવે છે.
 	Hue	હ્યૂ
 	Hue Shift	હ્યૂ શિફ્ટ
 	Hue ring	હ્યૂ રિંગ

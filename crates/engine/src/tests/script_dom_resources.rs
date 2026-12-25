@@ -55,7 +55,7 @@ fn swatches_are_live_and_keep_reserved_entries() {
         &mut s,
         "var w = app.activeDocument.swatches; vc.log(w.length); vc.log(w.typename); vc.log(w.parent.typename);\
          vc.log(w[0].name); vc.log(w[1].name); vc.log(w[1].typename); vc.log(w[w.length] === undefined);\
-         vc.log(w.getByName('Black').color.typename); try { w.getSelected(); } catch (e) { vc.log(e.message); }",
+         vc.log(w.getByName('Black').color.typename);",
     );
     assert_eq!(
         out,
@@ -67,8 +67,7 @@ fn swatches_are_live_and_keep_reserved_entries() {
             json!("[Registration]"),
             json!("Swatch"),
             json!(true),
-            json!("RGBColor"),
-            json!("Swatches.getSelected is not available yet")
+            json!("RGBColor")
         ]
     );
     let out = log(
@@ -90,6 +89,81 @@ fn swatches_are_live_and_keep_reserved_entries() {
     let steps = undo_steps(&s);
     log(&mut s, "app.activeDocument.swatches.removeAll();");
     assert_eq!(undo_steps(&s), steps, "a removeAll with nothing to remove records no step");
+}
+
+/// Logs the names `getSelected()` gives, joined, with each call of `list()`.
+const LIST_SELECTED: &str = "var w = app.activeDocument.swatches;\
+    function list() { vc.log(w.getSelected().map(function (s) { return s.name; }).join('|')); }";
+
+fn select_swatches(s: &mut Session, names: &[&str]) {
+    s.active_mut().unwrap().selected_swatches = names.iter().map(|n| n.to_string()).collect();
+}
+
+#[test]
+fn get_selected_gives_the_selected_swatches_in_panel_order() {
+    let (mut s, _) = doc();
+    let empty = "var e = app.activeDocument.swatches.getSelected(); vc.log(e instanceof Array); vc.log(e.length);";
+    assert_eq!(log(&mut s, empty), vec![json!(true), json!(0)], "a run without a window has no selection");
+    // The set holds the names in alphabetical order; one is no swatch's.
+    select_swatches(&mut s, &["Bright Red", "Black", "White", "[None]", "No Such Swatch"]);
+    let steps = undo_steps(&s);
+    let out = log(&mut s, &format!("{LIST_SELECTED} list(); vc.log(w.getSelected()[1].typename);"));
+    assert_eq!(out, vec![json!("[None]|White|Black|Bright Red"), json!("Swatch")]);
+    assert_eq!(undo_steps(&s), steps, "reading the selection is no step");
+}
+
+#[test]
+fn get_selected_follows_what_the_script_does_to_the_swatches() {
+    let (mut s, _) = doc();
+    select_swatches(&mut s, &["White", "Black"]);
+    let out = log(
+        &mut s,
+        &format!(
+            "{LIST_SELECTED} w.getSelected()[0].name = 'Paper'; list(); app.undo(); list();\
+             w.getByName('White').remove(); list(); app.undo(); vc.log(w.getByName('White').name); list();\
+             w.getByName('Black').remove(); vc.run('swatch.new', {{name: 'Black', color: '#ff0000'}}); list();"
+        ),
+    );
+    assert_eq!(
+        out,
+        vec![json!("Paper|Black"), json!("White|Black"), json!("Black"), json!("White"), json!("Black"), json!("")],
+        "a rename keeps a swatch selected; a deletion ends it, also when Undo or a new swatch brings the name back"
+    );
+}
+
+/// Several swatches can have one name in an opened file, and the name finds the first: deleting or merging that one ends
+/// its selection instead of leaving it to the next, also after Undo, and deleting a later one keeps it.
+#[test]
+fn a_deleted_swatch_does_not_leave_its_selection_to_another_of_its_name() {
+    use vectorcraft_color::{Swatch, SwatchGroup};
+    let named = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::rgb(0.0, 0.5, 0.5)), global: true, spot: false };
+    for (command, params, left) in [
+        ("swatch.delete", json!({"name": "Second"}), "Echo|Pair|Twin"),
+        ("swatch.delete", json!({"name": "First"}), "Echo|Twin"),
+        // The color group and the first swatch of the name.
+        ("swatch.delete", json!({"name": "Twin"}), "Echo|Pair"),
+        // Both color groups of the name.
+        ("swatch.delete", json!({"name": "Mix"}), "Pair|Twin"),
+        ("swatch.merge", json!({"names": ["Red", "Twin"]}), "Echo|Pair"),
+    ] {
+        let (mut s, _) = doc();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.swatches.push(named("Twin"));
+        let groups: [(&str, &[&str]); 6] =
+            [("First", &["Twin", "Pair"]), ("Second", &["Twin", "Pair"]), ("Twin", &[]), ("Mix", &[]), ("Mix", &["Echo"]), ("Last", &["Echo"])];
+        for (group, swatches) in groups {
+            d.swatch_groups.push(SwatchGroup { name: group.into(), swatches: swatches.iter().map(|n| named(n)).collect() });
+        }
+        select_swatches(&mut s, &["Echo", "Pair", "Twin"]);
+        let selected = |s: &Session| s.active().unwrap().selected_swatches.iter().cloned().collect::<Vec<_>>().join("|");
+        s.execute(command, &params).unwrap();
+        for name in ["Echo", "Pair", "Twin"] {
+            assert!(s.doc().unwrap().doc.swatch(name).is_some(), "{command} {params} leaves a swatch named {name}");
+        }
+        assert_eq!(selected(&s), left, "{command} {params}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(selected(&s), left, "Undo of {command} {params}");
+    }
 }
 
 #[test]
@@ -977,6 +1051,216 @@ fn symbols_add_keeps_the_source_and_instances_follow_their_symbol() {
         "var d = app.activeDocument, sym = d.symbols[0]; d.symbols.removeAll(); vc.log(d.symbols.length); try { sym.name; } catch (e) { vc.log(String(e.message)); }",
     );
     assert_eq!(out, vec![json!(0), json!("Stale Symbol")]);
+}
+
+/// The `symbolItems` of a layer and of a group list the instances directly in them, topmost first,
+/// and `add()` puts an instance on top of the contents without changing the current layer.
+#[test]
+fn a_layers_and_a_groups_symbol_items_are_the_instances_directly_in_them() {
+    let (mut s, _) = doc();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, sym = d.symbols.add(d.pageItems[0]), L = d.layers[0], g = L.groupItems.add();\
+         var top = d.layers.add(); top.name = 'Top';\
+         var one = L.symbolItems.add(sym); one.name = 'one'; var two = L.symbolItems.add(sym); two.name = 'two';\
+         var inner = g.symbolItems.add(sym); inner.name = 'one';\
+         vc.log([L.symbolItems.length, g.symbolItems.length, top.symbolItems.length, d.symbolItems.length]);\
+         vc.log([L.pageItems[0].name, L.pageItems[1].name, inner.parent.typename, d.activeLayer.name]);\
+         vc.log([L.symbolItems.typename, L.symbolItems.parent.typename, g.symbolItems.parent.typename]);\
+         var S = L.symbolItems;\
+         vc.log([S[0] === two, S[1] === one, S[2] === undefined, S.index(1) === one, S.getByName('one') === one, S['one'] === one,\
+                 'three' in S, g.symbolItems.getByName('one') === inner]);\
+         S.removeAll(); vc.log([L.symbolItems.length, g.symbolItems.length, d.symbolItems.length, L.pageItems.length]);",
+    );
+    assert_eq!(out[0], json!([2, 1, 0, 3]));
+    assert_eq!(out[1], json!(["two", "one", "GroupItem", "Top"]));
+    assert_eq!(out[2], json!(["SymbolItems", "Layer", "GroupItem"]));
+    assert_eq!(out[3], json!([true, true, true, true, true, true, false, true]));
+    // `removeAll()` leaves the group with its instance and the rectangle.
+    assert_eq!(out[4], json!([0, 1, 1, 2]));
+}
+
+/// `add()` on a group's `symbolItems` is one undo step and keeps the selection.
+#[test]
+fn a_groups_symbol_items_add_is_one_undo_step() {
+    let (mut s, a) = doc();
+    log(&mut s, "var d = app.activeDocument; d.symbols.add(d.pageItems[0]); d.layers[0].groupItems.add().name = 'G'; d.layers.add();");
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let (before, steps) = (resources(&s), undo_steps(&s));
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.groupItems[0]; g.symbolItems.add(d.symbols[0]); vc.log(g.symbolItems.length); vc.log(d.selection.length);",
+    );
+    assert_eq!(out, [json!(1), json!(1)]);
+    assert_eq!(s.active().unwrap().selection.objects, [a]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(resources(&s), before);
+}
+
+/// In Draw Behind, `symbol.place` with `parent` puts the instance on top of the group's contents;
+/// without it, the instance goes directly below the selected object.
+#[test]
+fn symbol_place_with_a_parent_ignores_draw_behind() {
+    let (mut s, _) = doc();
+    log(&mut s, "var d = app.activeDocument; d.symbols.add(d.pageItems[0]);");
+    let (a, b) = (rect(&mut s, 200.0, 20.0, 30.0, 40.0), rect(&mut s, 250.0, 20.0, 30.0, 40.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    let mut place = |params: Value| {
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        let id = NodeId(s.execute("symbol.place", &params).unwrap()["id"].as_u64().unwrap());
+        let members = s.active().unwrap().doc.node(NodeId(group)).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+        (id, members)
+    };
+    let (top, members) = place(json!({"parent": group}));
+    assert_eq!(members, [a, b, top]);
+    let (below, members) = place(json!({}));
+    assert_eq!(members, [below, a, b, top]);
+}
+
+/// A locked or hidden layer, a group in one, a Live Paint group, a deleted group and a symbol of
+/// another document make no instance, and the document stays as it was. Every command that makes one
+/// object with a `parent` refuses as `parent` each kind of group that makes its art from a source of
+/// its own, and changes nothing.
+#[test]
+fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
+    let (mut s, _) = doc();
+    log(&mut s, "var d = app.activeDocument; d.symbols.add(d.pageItems[0]); d.layers[0].groupItems.add().name = 'G';");
+    let lid = s.active().unwrap().doc.layers[0].id;
+    let add = "var d = app.activeDocument, sym = d.symbols[0], m = [];\
+               try { d.layers[0].symbolItems.add(sym); } catch (e) { m.push(e.message); }\
+               try { d.groupItems.getByName('G').symbolItems.add(sym); } catch (e) { m.push(e.message); }\
+               vc.log(m); vc.log(d.symbolItems.length);";
+    let says = "the layer or group is hidden or locked";
+    for (refused, allowed) in [(json!({"locked": true}), json!({"locked": false})), (json!({"visible": false}), json!({"visible": true}))] {
+        let with_id = |v: &Value| {
+            let mut v = v.clone();
+            v["id"] = json!(lid.0);
+            v
+        };
+        s.execute("layer.setProps", &with_id(&refused)).unwrap();
+        let before = resources(&s);
+        assert_eq!(log(&mut s, add), [json!([says, says]), json!(0)], "{refused}");
+        assert_eq!(resources(&s), before, "{refused}");
+        s.execute("layer.setProps", &with_id(&allowed)).unwrap();
+    }
+    let gone = "var d = app.activeDocument, g = d.groupItems.getByName('G'), S = g.symbolItems, m = []; g.remove();\
+                try { S.length; } catch (e) { m.push(e.message); } try { S.typename; } catch (e) { m.push(e.message); }\
+                try { S.add(d.symbols[0]); } catch (e) { m.push(e.message); } vc.log(m); vc.log(d.symbolItems.length);";
+    assert_eq!(log(&mut s, gone), [json!(["Stale page item", "Stale page item", "Stale page item"]), json!(0)]);
+    let (x, y) = (rect(&mut s, 100.0, 100.0, 50.0, 50.0), rect(&mut s, 120.0, 120.0, 50.0, 50.0));
+    s.execute("select.set", &json!({"ids": [x.0, y.0]})).unwrap();
+    s.execute("livePaint.make", &json!({})).unwrap();
+    let before = resources(&s);
+    let e = failure(&mut s, "var d = app.activeDocument; d.groupItems[0].symbolItems.add(d.symbols[0]);");
+    assert!(e.contains("Live Paint group"), "{e}");
+    assert_eq!(resources(&s), before);
+    // The groups that make their art from a source of their own, and groups inside them.
+    let paint = s.active().unwrap().doc.layers[0].children().unwrap().last().unwrap().id.0;
+    let (a, b) = (rect(&mut s, 200.0, 20.0, 30.0, 40.0), rect(&mut s, 220.0, 20.0, 30.0, 40.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let shaper = s.execute("shaper.scribble", &json!({"points": [[215, 40], [240, 40]]})).unwrap()["id"].as_u64().unwrap();
+    let (a, b) = (rect(&mut s, 300.0, 20.0, 30.0, 40.0), rect(&mut s, 320.0, 20.0, 30.0, 40.0));
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let member = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [member, b.0]})).unwrap();
+    let shape = s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let graph = json!({"type": "column", "x": 100, "y": 200, "width": 300, "height": 200, "csv": ",2024\nQ1,3\nQ2,5"});
+    let graph = NodeId(s.execute("graph.create", &graph).unwrap()["id"].as_u64().unwrap());
+    let art = s.active().unwrap().doc.node(graph).unwrap().children().unwrap();
+    let series = art.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })).unwrap().id.0;
+    let dimension = s.execute("dimension.create", &json!({"a": [20, 250], "b": [120, 250]})).unwrap()["id"].as_u64().unwrap();
+    let flare = s.execute("shape.flare", &json!({"cx": 60, "cy": 220, "diameter": 20})).unwrap()["id"].as_u64().unwrap();
+    let (path, bead) = (rect(&mut s, 20.0, 150.0, 60.0, 40.0), rect(&mut s, 150.0, 150.0, 8.0, 8.0));
+    let beads = s.execute("object.objectsOnPath.attach", &json!({"path": path.0, "ids": [bead.0]})).unwrap()["id"].as_u64().unwrap();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    let generated = s.execute("object.newGroup", &json!({"parent": layer.0})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Generated Art", |d, _| {
+        let settings = vectorcraft_doc::generated::GeneratedArt::new("test.plugin", "Test", serde_json::Map::new());
+        d.node_mut(NodeId(generated)).unwrap().extras_mut().generated = Some(Box::new(settings));
+        Ok(())
+    })
+    .unwrap();
+    // A black disc on white, traced.
+    let disc = vectorcraft_trace::Raster::from_fn(60, 60, |x, y| {
+        let (dx, dy) = (f64::from(x) + 0.5 - 30.0, f64::from(y) + 0.5 - 30.0);
+        if dx * dx + dy * dy <= 400.0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }
+    });
+    let disc = vectorcraft_format::base64_encode(&disc.encode_png());
+    let image = s.execute("file.place", &json!({"name": "disc.png", "dataBase64": disc})).unwrap()["ids"][0].clone();
+    let tracing = s.execute("imageTrace.make", &json!({"id": image})).unwrap()["id"].as_u64().unwrap();
+    let free = rect(&mut s, 350.0, 250.0, 20.0, 20.0);
+    let (before, steps) = (resources(&s), undo_steps(&s));
+    for (parent, says) in [
+        (tracing, "is an Image Trace object"),
+        (dimension, "is a dimension"),
+        (flare, "is a flare"),
+        (beads, "is an Objects on Path group"),
+        (generated, "is a plug-in's generated art"),
+        (paint, "is a Live Paint group"),
+        (shaper, "is a Shaper group"),
+        (shape, "is a compound shape"),
+        (member, "is inside a compound shape"),
+        (series, "is inside a graph"),
+    ] {
+        for (cmd, params) in [
+            ("symbol.place", json!({"parent": parent})),
+            ("object.newGroup", json!({"parent": parent})),
+            ("text.create", json!({"x": 5, "y": 5, "text": "a", "parent": parent})),
+            ("text.createInPath", json!({"path": free.0, "mode": "area", "parent": parent})),
+            ("text.createInPath", json!({"path": free.0, "mode": "onPath", "parent": parent})),
+            ("shape.rectangle", json!({"x": 0, "y": 0, "width": 9, "height": 9, "parent": parent})),
+            ("shape.ellipse", json!({"x": 0, "y": 0, "width": 9, "height": 9, "parent": parent})),
+            ("shape.polygon", json!({"cx": 9, "cy": 9, "radius": 5, "parent": parent})),
+            ("shape.star", json!({"cx": 9, "cy": 9, "radius1": 5, "parent": parent})),
+            ("path.create", json!({"d": "M0 0 L9 0 L9 9 Z", "parent": parent})),
+        ] {
+            let e = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(e.contains(says), "{cmd}, {says}: {e}");
+            assert_eq!(resources(&s), before, "{cmd}, {says}");
+            assert_eq!(undo_steps(&s), steps, "{cmd}, {says}");
+        }
+    }
+    // `add()` of such a group's `placedItems` and `symbolItems` refuses it too, before a file is
+    // given.
+    let groups = [
+        (dimension, "is a dimension"),
+        (flare, "is a flare"),
+        (beads, "is an Objects on Path group"),
+        (generated, "is a plug-in's generated art"),
+        (paint, "a Live Paint group"),
+        (shaper, "is a Shaper group"),
+        (shape, "is a compound shape"),
+        (member, "is inside a compound shape"),
+        (series, "is inside a graph"),
+    ];
+    s.edit("Names", |d, _| {
+        for (id, says) in groups {
+            d.node_mut(NodeId(id)).unwrap().name = Some(says.into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (before, steps) = (resources(&s), undo_steps(&s));
+    for (_, says) in groups {
+        let script = format!(
+            "var d = app.activeDocument, g = d.groupItems.getByName({}), m = [];\
+             try {{ g.placedItems.add(); m.push('made'); }} catch (e) {{ m.push(e.message); }}\
+             try {{ g.symbolItems.add(d.symbols[0]); m.push('made'); }} catch (e) {{ m.push(e.message); }} vc.log(m);",
+            json!(says)
+        );
+        let out = log(&mut s, &script);
+        let refused = out[0].as_array().unwrap();
+        assert!(refused.len() == 2 && refused.iter().all(|m| m.as_str().unwrap().contains(says)), "{says}: {out:?}");
+        assert_eq!((resources(&s), undo_steps(&s)), (before.clone(), steps), "{says}");
+    }
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let before = resources(&s);
+    let e = failure(&mut s, "app.documents[0].layers[0].symbolItems.add(app.documents[1].symbols[0]);");
+    assert!(e.contains("Cross-document"), "{e}");
+    assert_eq!(resources(&s), before);
 }
 
 #[test]

@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
 use vectorcraft_engine::cmd::fileio::ImagePolicies;
-use vectorcraft_engine::cmd::links::{EmbedJob, EmbedRead};
+use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::ScopeHandle;
 
@@ -694,18 +694,18 @@ enum Again {
     Copy(CopySource, std::sync::Arc<vectorcraft_color::cms::Cms>),
     /// The bitmap a paste brings.
     Image(ImageWork),
-    /// The images a place or an embed takes in.
+    /// The images a place takes in.
     Policies(ImagePolicies),
-    /// The images of an embed whose files were read again since.
-    Images(EmbedJob),
+    /// The images an embed takes in, as the document shows them now.
+    Images(ImagePolicies, EmbedShown),
 }
 
 /// When the color settings of the first read's document have changed since it was read, makes again
 /// what follows them (the copy or bitmap of a paste, the images of a placed file or of an embed) off
-/// the UI thread, from what was read → whether it does. So it makes the images of an embed whose
-/// files Update Link or a data set read again meanwhile. The read keeps its place: what was started
-/// after it is placed after it. The work runs on the thread that reads placed files, before the
-/// reads that wait there.
+/// the UI thread, from what was read → whether it does. It also makes the images of an embed whose
+/// files Update Link or a data set read again meanwhile, and reads again the files of those that show
+/// their preview since an undo. The read keeps its place: what was started after it is placed after
+/// it. The work runs on the thread that reads placed files, before the reads that wait there.
 fn decode_again(app: &mut VectorcraftApp) -> bool {
     let Some(p) = app.placing.pending.first_mut() else { return false };
     let Some(st) = app.session.documents().iter().find(|st| st.uid == p.doc && st.reverts == p.reverts) else { return false };
@@ -723,8 +723,8 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
         Some(Ok(Read::Answered(paste))) => copy(&mut paste.waiting.source),
         Some(Ok(Read::Place(read, _))) => Some(ImagePolicies::of(&st.doc)).filter(|now| !read.follows(now)).map(Again::Policies),
         Some(Ok(Read::Embed(read, _))) => {
-            let now = ImagePolicies::of(&st.doc);
-            if read.follows(&now) { read.left_to_make(st).map(Again::Images) } else { Some(Again::Policies(now)) }
+            let (now, shown) = (ImagePolicies::of(&st.doc), read.shown_in(st));
+            (!read.covers(&shown) || !read.follows(&now)).then_some(Again::Images(now, shown))
         }
         _ => None,
     };
@@ -771,8 +771,7 @@ fn made_again(read: Read, again: Again) -> Result<Read, String> {
             Read::Paste(paste)
         }
         (Read::Place(read, insertion), Again::Policies(now)) => Read::Place(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), insertion),
-        (Read::Embed(read, run), Again::Policies(now)) => Read::Embed(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), run),
-        (Read::Embed(read, run), Again::Images(job)) => Read::Embed(Box::new(read.with(job.read().map_err(|e| e.to_string())?)), run),
+        (Read::Embed(read, run), Again::Images(now, shown)) => Read::Embed(Box::new(read.with_shown(now, shown).map_err(|e| e.to_string())?), run),
         (read, _) => read,
     })
 }
@@ -1419,4 +1418,4 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
