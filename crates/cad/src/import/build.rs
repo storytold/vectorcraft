@@ -73,6 +73,9 @@ const MAX_IMAGE_SIDE: f64 = 1_048_576.0;
 /// the file is read.
 const IMAGE_KEY: &str = "dxf-image-";
 
+/// An object, with the number of the entity it is a part of ([`Item::entity`]).
+type Part = (Option<u32>, Node);
+
 /// How a path paints.
 #[derive(Clone, Copy)]
 enum Look<'g> {
@@ -80,6 +83,8 @@ enum Look<'g> {
     Line,
     /// Filled with its color.
     Fill,
+    /// Filled with its color by the non-zero rule.
+    Solid,
     /// Filled with a gradient hatch's gradient.
     Gradient(&'g Grad),
     /// Pattern hatch lines: stroked without the linetype; `dots` take round caps.
@@ -282,7 +287,7 @@ impl<'d, 'a> Build<'d, 'a> {
         Self {
             d,
             o,
-            conv: Converter::new(d.regions.clone()),
+            conv: Converter::new(d.refs.clone()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
             bounds: HashMap::new(),
@@ -411,6 +416,9 @@ impl<'d, 'a> Build<'d, 'a> {
     /// Import `layout`; `natural` and `ratio` are points per drawing unit in the drawing's own
     /// unit and at the scale asked for (fitting computes its own).
     pub fn run(mut self, layout: &LayoutDef, natural: f64, ratio: f64) -> Result<(Document, Vec<String>), String> {
+        if layout.block.is_some() {
+            self.conv.points.leave_model_view();
+        }
         let items = self.conv.items(&self.d.layout_records(layout));
         let bounds = items.iter().fold(None, |acc, it| craft_geom::union_opt(acc, self.item_bounds(it, 0)));
         let (k, size, offset) = self.placement(bounds, natural, ratio)?;
@@ -496,7 +504,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if def.xref {
             return None;
         }
-        let mut items = self.conv.block_items(&def.records, def.regions.clone());
+        let mut items = self.conv.block_items(name, &def.records, def.refs.clone());
         if let Some(prefix) = &def.prefix {
             rename(&mut items, prefix);
         }
@@ -789,7 +797,7 @@ impl<'d, 'a> Build<'d, 'a> {
             let p = &it.props;
             let on_zero = p.layer == "0";
             // Fills draw no stroke, and pattern lines carry their own dashes.
-            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_), .. });
+            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_) | Shade::Solid, .. });
             let stroked = !filled;
             let in_linetype = !filled && !matches!(&it.geom, Geom::Shaded { shade: Shade::Pattern { .. }, .. });
             s |= p.color == Col::ByBlock || p.alpha == Alpha::ByBlock;
@@ -917,7 +925,7 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// One doc layer per DXF layer holding art (in the order art first uses them), or one for all.
     fn layers(&mut self, items: &[Item]) -> Vec<Arc<Node>> {
-        let mut layers: Vec<(String, Vec<Arc<Node>>)> = vec![];
+        let mut layers: Vec<(String, Vec<Part>)> = vec![];
         let mut index: HashMap<String, usize> = HashMap::new();
         let top = Inherit::default();
         let map = self.map;
@@ -929,7 +937,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 layers.len() - 1
             });
             if let Some((_, children)) = layers.get_mut(i) {
-                children.push(Arc::new(node));
+                children.push((it.entity, node));
             }
         }
         layers
@@ -948,11 +956,35 @@ impl<'d, 'a> Build<'d, 'a> {
                     }
                 }
                 if let Some(c) = l.children_mut() {
-                    *c = children;
+                    *c = self.gathered(children).into_iter().map(Arc::new).collect();
                 }
                 Arc::new(l)
             })
             .collect()
+    }
+
+    /// `nodes` with the parts of each entity in a group. At the object limit the parts stay as they
+    /// are.
+    fn gathered(&mut self, nodes: Vec<Part>) -> Vec<Node> {
+        let mut out = Vec::with_capacity(nodes.len());
+        let mut rest = nodes.into_iter().peekable();
+        while let Some((entity, node)) = rest.next() {
+            let mut parts = vec![];
+            while entity.is_some()
+                && let Some((_, n)) = rest.next_if(|(e, _)| *e == entity)
+            {
+                parts.push(n);
+            }
+            if parts.is_empty() || self.nodes >= MAX_NODES {
+                out.push(node);
+                out.append(&mut parts);
+                continue;
+            }
+            self.nodes += 1;
+            let children = std::iter::once(node).chain(parts).map(Arc::new).collect();
+            out.push(Node::group(self.doc.alloc_id(), children));
+        }
+        out
     }
 
     /// One item as an object, drawn by `map` (world coordinates to its parent's space).
@@ -964,6 +996,7 @@ impl<'d, 'a> Build<'d, 'a> {
         let mut node = match &it.geom {
             Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Solid } => self.path(bp, Look::Solid, 0.0, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Pattern { dots } } => self.pattern(bp, *dots, &it.props, map, inh)?,
             Geom::Text(t) => self.text(t, &it.props, map, inh)?,
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
@@ -1030,7 +1063,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// A path painted as `look` says; `width`: a line's width in drawing units (0: the
     /// lineweight).
     fn path(&mut self, bp: &BezPath, look: Look<'_>, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
-        let fill = matches!(look, Look::Fill | Look::Gradient(_));
+        let fill = matches!(look, Look::Fill | Look::Solid | Look::Gradient(_));
         let n = bp.elements().len();
         if self.elements.saturating_add(n) > MAX_ELEMENTS {
             self.warn(TOO_MANY_POINTS);
@@ -1088,7 +1121,7 @@ impl<'d, 'a> Build<'d, 'a> {
             ap.keep_strokes_in_range();
             ap
         };
-        let rule = if fill { FillRule::EvenOdd } else { FillRule::NonZero };
+        let rule = if fill && !matches!(look, Look::Solid) { FillRule::EvenOdd } else { FillRule::NonZero };
         let kind = |path: PathData| NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
         let mut n = if path.subpaths.len() > 1 {
             // Several loops (a hatch with islands) paint as one compound path. Each loop is an
@@ -1379,9 +1412,10 @@ impl<'d, 'a> Build<'d, 'a> {
             if self.d.layer(self.layer_name(&it.props, inh)).is_some_and(|l| l.hidden) && it.props.layer != "0" {
                 continue;
             }
-            nodes.extend(self.item(it, map, inh, inner));
+            nodes.extend(self.item(it, map, inh, inner).map(|n| (it.entity, n)));
         }
         self.stack.pop();
+        let mut nodes = self.gathered(nodes);
         match nodes.len() {
             0 => None,
             1 => nodes.pop(),
@@ -1488,7 +1522,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 Geom::Path { width, .. } => {
                     *width > 0.0 || self.d.linetypes.get(&self.linetype(&it.props, inh)).is_some_and(|p| p.iter().take(64).any(|v| *v < 0.0))
                 }
-                // Gradients fill, and pattern lines carry their own dashes at the lineweight.
+                // Gradients and solid areas fill, and pattern lines carry their own dashes at the lineweight.
                 Geom::Shaded { .. } | Geom::Text(_) | Geom::Image(_) => false,
                 Geom::Insert(ins) => {
                     let child = self.inherit(&it.props, inh);

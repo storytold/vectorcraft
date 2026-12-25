@@ -213,6 +213,35 @@ fn referenced_regions_keep_their_drawings_binary_data_when_handles_collide() {
 }
 
 #[test]
+fn referenced_leaders_use_their_drawings_blocks_and_points_the_hosts_style() {
+    // Block record A1 is `Dot` in the reference and `HostDot` in the host.
+    let record = |name: &'static str| vec![(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "A1"), (2, name), (0, "ENDTAB")];
+    let block = |name: &'static str| {
+        let mut b = vec![(0, "BLOCK"), (8, "0"), (2, name), (70, "0"), (10, "0"), (20, "0")];
+        b.extend([(0, "LINE"), (8, "0"), (10, "-1"), (20, "0"), (11, "0"), (21, "0"), (0, "ENDBLK")]);
+        b
+    };
+    let style = |mode: &'static str| vec![(9, "$PDMODE"), (70, mode), (9, "$PDSIZE"), (40, "4")];
+    let mut art = vec![(0, "LEADER"), (8, "0"), (10, "0"), (20, "0"), (10, "100"), (20, "0")];
+    art.extend([(1001, "ACAD"), (1000, "DSTYLE"), (1002, "{"), (1070, "41"), (1040, "10"), (1070, "341"), (1005, "A1"), (1002, "}")]);
+    // The reference hides its points; the host shows a plus reaching 4 each way.
+    art.extend([(0, "POINT"), (8, "0"), (10, "50"), (20, "50")]);
+    let child = drawing(&style("1"), &record("Dot"), &block("Dot"), &art);
+    let mut blocks = xref_block("Plan", "plan.dxf", "4");
+    blocks.extend(block("HostDot"));
+    let host = drawing(&style("2"), &record("HostDot"), &blocks, &insert("Plan", "0", "0"));
+    let r = Disk::new(&[("plan.dxf", child)]).import(&host, &points());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let mut names = names(&r.document);
+    names.sort_unstable();
+    assert_eq!(names, ["Plan", "Plan|Dot"]);
+    let plan = symbol(&r.document, "Plan").children().unwrap();
+    let [_, plus] = &plan[..] else { panic!("{} objects", plan.len()) };
+    let b = plus.geometric_bounds().unwrap();
+    assert!((b.width() - 8.0).abs() < 1e-9 && (b.height() - 8.0).abs() < 1e-9, "{b:?}");
+}
+
+#[test]
 fn a_reference_not_found_is_listed_and_left_out() {
     let disk = Disk::new(&[]);
     let r = disk.import(&host("4"), &points());

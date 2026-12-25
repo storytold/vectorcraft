@@ -1,0 +1,219 @@
+//! What entities look up in the drawing they belong to: blocks, text styles and linetypes by handle,
+//! dimension and multiline styles, attribute definitions, region data, and how points are drawn.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use craft_dxf::Tag;
+use craft_dxf::model;
+use craft_dxf::model::objects::MLineStyle;
+use craft_geom::Point;
+
+use super::entity::{Props, TextItem, attribute_definition};
+use super::reader::point;
+
+/// The longest name a lookup keeps, in bytes: every entity using it copies it. CAD apps allow 255
+/// characters.
+const MAX_NAME: usize = 1024;
+/// The block that names no arrowhead.
+pub(super) const NO_ARROW: &str = "_NONE";
+/// The size of a point whose `$PDSIZE` is 0, in percent of the view's height.
+const POINT_PERCENT: f64 = 5.0;
+
+/// The lookups of one drawing.
+#[derive(Debug, Default)]
+pub(crate) struct Refs {
+    /// The binary solid-modeler data of the regions, by handle (DXF 2013 and later keep it in
+    /// the ACDSDATA section).
+    pub regions: HashMap<u64, Vec<u8>>,
+    pub points: PointStyle,
+    /// The upper-case names of the blocks the drawing defines, by the handle of their record.
+    pub blocks: HashMap<u64, String>,
+    /// The upper-case names of the text styles, by handle.
+    pub styles: HashMap<u64, String>,
+    /// The upper-case names of the linetypes, by handle.
+    pub linetypes: HashMap<u64, String>,
+    /// The attribute definitions of the blocks, by handle: `None` for the ones that show nothing.
+    pub attributes: HashMap<u64, Option<AttributeDef>>,
+    /// The dimension styles by upper-case name.
+    dims: HashMap<String, Dim>,
+    mlines: Vec<MLineStyle>,
+    mline_handles: HashMap<u64, usize>,
+    mline_names: HashMap<String, usize>,
+}
+
+/// How the drawing shows its points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PointStyle {
+    /// `$PDMODE`: 0 a dot, 1 nothing, 2 a plus, 3 a cross, 4 a tick; 32 more with a circle, 64
+    /// more with a square.
+    pub mode: i64,
+    /// The size in drawing units; `None` when it follows a view the file does not store.
+    pub size: Option<f64>,
+    /// The size follows the model space view.
+    relative: bool,
+}
+
+impl PointStyle {
+    /// Forgets a size that follows the model space view: a paper layout has a view of its own.
+    pub fn leave_model_view(&mut self) {
+        self.size = self.fixed();
+    }
+
+    /// The size where it is in units of the drawing: the only one that holds inside a block, which
+    /// is placed at any scale.
+    pub fn fixed(self) -> Option<f64> {
+        self.size.filter(|_| !self.relative)
+    }
+}
+
+/// An attribute definition of a block.
+#[derive(Clone, Debug)]
+pub(crate) struct AttributeDef {
+    /// The block (upper case) and its base point.
+    pub block: Rc<str>,
+    pub base: Point,
+    pub props: Props,
+    /// Where and how its text goes, in the block's coordinates; the text itself is empty.
+    pub text: TextItem,
+}
+
+/// The dimension variables that leaders use.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Dim {
+    /// `DIMASZ`: the arrowhead's length.
+    pub arrow: Option<f64>,
+    /// `DIMSCALE`: multiplies the other sizes.
+    pub scale: Option<f64>,
+    /// `DIMGAP`: the gap around the text; negative when a box is drawn around it at that gap.
+    pub gap: Option<f64>,
+    /// `DIMTAD`: where the text sits, 0 beside the line.
+    pub position: Option<i64>,
+    /// `DIMLDRBLK`: the arrowhead's block record.
+    pub block: Option<u64>,
+    /// `DIMCLRD` and `DIMLWD`: the line's color and lineweight.
+    pub color: model::Color,
+    pub lineweight: model::Lineweight,
+    /// `DIMLTYPE`: the line's linetype record.
+    pub linetype: Option<u64>,
+}
+
+impl Dim {
+    /// The values of a style that sets nothing. Files leave out the variables that have them, in
+    /// metric drawings too: metric styles store their own values.
+    fn new() -> Self {
+        Self {
+            arrow: Some(0.18),
+            scale: Some(1.0),
+            gap: Some(0.09),
+            position: Some(0),
+            block: None,
+            color: model::Color::ByBlock,
+            lineweight: model::Lineweight::ByBlock,
+            linetype: None,
+        }
+    }
+
+    /// Set variable `name` to the value in `tag`.
+    pub fn set(&mut self, name: &str, tag: &Tag) {
+        match name {
+            "DIMASZ" => self.arrow = Some(tag.f64()),
+            "DIMSCALE" => self.scale = Some(tag.f64()),
+            "DIMGAP" => self.gap = Some(tag.f64()),
+            "DIMTAD" => self.position = Some(tag.i64()),
+            "DIMLDRBLK" => self.block = model::parse_handle(&tag.str()).filter(|h| *h != 0),
+            "DIMCLRD" => self.color = model::Color::from_index(tag.i64()),
+            "DIMLWD" => self.lineweight = model::Lineweight::from_dxf(tag.i64()),
+            "DIMLTYPE" => self.linetype = model::parse_handle(&tag.str()),
+            _ => {}
+        }
+    }
+
+    /// Size `v` times the overall scale (a scale of 0 follows the layout: taken as 1).
+    pub fn scaled(&self, v: Option<f64>) -> f64 {
+        v.unwrap_or(0.0) * self.scale.filter(|s| *s > 0.0).unwrap_or(1.0)
+    }
+}
+
+/// `name` in upper case, unless it is too long to be one.
+fn upper(name: &str) -> Option<String> {
+    (name.len() <= MAX_NAME).then(|| name.to_uppercase())
+}
+
+impl Refs {
+    pub fn read(doc: &model::Document<'_>) -> Self {
+        let mut refs = Refs { regions: craft_dxf::acis::binary_data(doc), points: points(doc), ..Refs::default() };
+        let defined: HashSet<String> = doc.blocks.iter().filter(|b| !b.name.is_empty()).filter_map(|b| upper(b.name)).collect();
+        for (handle, name) in doc.block_names() {
+            // The block of the arrowhead "none" is empty: a file may name it without defining it.
+            if let Some(name) = upper(name).filter(|n| n == NO_ARROW || defined.contains(n)) {
+                refs.blocks.insert(handle, name);
+            }
+        }
+        for style in doc.text_styles() {
+            if let (Some(handle), Some(name)) = (style.handle, upper(&style.name)) {
+                refs.styles.insert(handle, name);
+            }
+        }
+        for linetype in doc.linetypes() {
+            if let (Some(handle), Some(name)) = (linetype.handle, upper(&linetype.name)) {
+                refs.linetypes.insert(handle, name);
+            }
+        }
+        for style in doc.dim_styles() {
+            let mut dim = Dim::new();
+            for (name, tag) in &style.vars {
+                dim.set(name, tag);
+            }
+            refs.dims.insert(style.name.to_uppercase(), dim);
+        }
+        let named = |s: &MLineStyle| s.elements.iter().all(|e| e.linetype.len() <= MAX_NAME);
+        for style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read).filter(named) {
+            let at = refs.mlines.len();
+            if let Some(handle) = style.handle {
+                refs.mline_handles.insert(handle, at);
+            }
+            refs.mline_names.insert(style.name.to_uppercase(), at);
+            refs.mlines.push(style);
+        }
+        for b in &doc.blocks {
+            let Some(name) = upper(b.name).map(Rc::<str>::from) else { continue };
+            for e in b.entities.iter().filter(|e| e.kind == "ATTDEF") {
+                let Some(handle) = e.record().handle() else { continue };
+                let def = attribute_definition(e)
+                    .filter(|(props, text)| [&props.layer, &props.linetype, &text.style].iter().all(|s| s.len() <= MAX_NAME))
+                    .map(|(props, text)| AttributeDef { block: name.clone(), base: point(b.base()), props, text });
+                refs.attributes.insert(handle, def);
+            }
+        }
+        refs
+    }
+
+    /// The variables of dimension style `name` (any case), or of a style that sets nothing.
+    pub fn dim(&self, name: &str) -> Dim {
+        self.dims.get(&name.to_uppercase()).copied().unwrap_or_else(Dim::new)
+    }
+
+    /// The style of a multiline: the one its handle names, else the one of its name.
+    pub fn mline(&self, m: &model::MLine) -> Option<&MLineStyle> {
+        let by_handle = m.style_handle.and_then(|h| self.mline_handles.get(&h));
+        let at = by_handle.or_else(|| self.mline_names.get(&m.style.trim().to_uppercase()))?;
+        self.mlines.get(*at)
+    }
+}
+
+/// How `doc` shows its points: a size of 0 or less is relative to the height of the view (the
+/// active viewport's).
+fn points(doc: &model::Document<'_>) -> PointStyle {
+    let size = doc.header.f("PDSIZE").unwrap_or(0.0);
+    let relative = size <= 0.0;
+    let size = if size > 0.0 {
+        Some(size)
+    } else {
+        let view = doc.vports().into_iter().find(|v| v.name.eq_ignore_ascii_case("*Active")).map(|v| v.height);
+        let percent = if size < 0.0 { -size } else { POINT_PERCENT };
+        view.map(|h| h * percent / 100.0)
+    };
+    let mode = doc.header.i("PDMODE").filter(|m| *m > 0).unwrap_or(0);
+    PointStyle { mode, size: size.filter(|s| *s > 0.0 && s.is_finite()), relative }
+}

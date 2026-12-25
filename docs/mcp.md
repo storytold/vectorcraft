@@ -20084,7 +20084,12 @@ which scale with the insert; and one per depth or set of ancestors when the nest
 own ancestors changes the art they draw), anonymous blocks such as dimensions groups. 3D faces, polyface
 meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
 lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
-(smoothed meshes draw their surface's vertices). Indexed colours
+(smoothed meshes draw their surface's vertices). Points become the mark the drawing shows them with (`$PDMODE` and
+`$PDSIZE`: a dot, a plus, a cross or a tick, with a circle or a square around it); a mark sized relative to a view is a
+dot in a block, in a paper layout and where the drawing stores no view, with a warning. Leaders and multileaders become
+their lines and arrowheads, multileaders with their text or block; multilines their lines with the cuts in them and
+their style's fill, joints and caps; a helix the path of its spline. An entity that comes in as several objects is a
+group. Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
 vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.

@@ -7,6 +7,8 @@ use std::rc::Rc;
 use craft_dxf::model::{self, EntityRecord};
 use craft_geom::Point;
 
+use super::refs::Refs;
+
 /// The first bytes of a binary DXF file (its format's signature).
 pub const BINARY_SENTINEL: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\x00";
 
@@ -48,8 +50,8 @@ pub(crate) struct BlockDef<'a> {
     pub name: String,
     pub base: Point,
     pub records: Vec<EntityRecord<'a>>,
-    /// Binary region data from the drawing that owns these records, by local handle.
-    pub regions: Rc<HashMap<u64, Vec<u8>>>,
+    /// What these records look up in the drawing that owns them.
+    pub refs: Rc<Refs>,
     /// A reference to another drawing whose art isn't in this file (not found, or not read).
     pub xref: bool,
     /// An external reference whose drawing was read: its art is that drawing's model space.
@@ -136,9 +138,8 @@ pub(crate) struct Drawing<'a> {
     pub images: HashMap<u64, ImageFile>,
     /// How many sections the file has (none: not a drawing).
     pub sections: usize,
-    /// The binary solid-modeler data of the regions, by handle (DXF 2013 and later keep it in
-    /// the ACDSDATA section).
-    pub regions: Rc<HashMap<u64, Vec<u8>>>,
+    /// What its entities look up.
+    pub refs: Rc<Refs>,
 }
 
 /// The colour of index `i` on paper: index 7 (white on a CAD screen) is black.
@@ -176,7 +177,7 @@ impl<'a> Drawing<'a> {
                 d.images.entry(h).or_insert(ImageFile { path: def.file, size: def.size });
             }
         }
-        d.regions = Rc::new(craft_dxf::acis::binary_data(&doc));
+        d.refs = Rc::new(Refs::read(&doc));
         for b in doc.blocks {
             if b.name.is_empty() {
                 continue;
@@ -194,7 +195,7 @@ impl<'a> Drawing<'a> {
                 lwdefault: None,
                 images: None,
                 records: b.entities,
-                regions: d.regions.clone(),
+                refs: d.refs.clone(),
             };
             d.blocks.insert(b.name.to_uppercase(), def);
         }
@@ -289,7 +290,7 @@ impl<'a> Drawing<'a> {
         }
         if let Some(b) = self.blocks.get_mut(key) {
             b.records = records;
-            b.regions = child.regions;
+            b.refs = child.refs;
             b.xref = false;
             b.attached = true;
             b.prefix = Some(name);

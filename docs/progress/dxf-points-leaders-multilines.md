@@ -1,0 +1,1 @@
+DXF and DWG import bring in points as the marks the drawing shows them with, leaders and multileaders with their arrowheads and text or block, multilines with their cuts, fill, joints and caps, and helixes. Headline numbers unchanged.

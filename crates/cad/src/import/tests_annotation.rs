@@ -1,0 +1,874 @@
+//! Points as the marks the drawing shows them with; leaders and multileaders with their arrowheads
+//! and text or block; multilines with their cuts, caps, joints and fill; helixes.
+
+use std::sync::Arc;
+
+use craft_geom::{FillRule, Point, Rect};
+use kurbo::{BezPath, PathEl, Shape};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{Document, LineCap, Node, NodeKind, Unit};
+
+use super::*;
+
+type Tags = Vec<(i32, &'static str)>;
+/// Tags whose values are made in the test.
+type OwnedTags = Vec<(i32, String)>;
+
+/// The parts of a drawing, each a run of `(code, value)` pairs.
+#[derive(Default)]
+struct Parts {
+    header: Tags,
+    tables: Tags,
+    blocks: Tags,
+    entities: Tags,
+    objects: Tags,
+}
+
+impl Parts {
+    fn entities(e: &[(i32, &'static str)]) -> Self {
+        Self { entities: e.to_vec(), ..Self::default() }
+    }
+
+    fn open(self) -> Imported {
+        self.open_layout(None)
+    }
+
+    fn open_layout(self, layout: Option<&str>) -> Imported {
+        let sections =
+            [("HEADER", self.header), ("TABLES", self.tables), ("BLOCKS", self.blocks), ("ENTITIES", self.entities), ("OBJECTS", self.objects)];
+        let mut s = String::new();
+        for (name, tags) in sections {
+            s.push_str(&format!("  0\nSECTION\n  2\n{name}\n"));
+            for (code, value) in tags {
+                s.push_str(&format!("{code:>3}\n{value}\n"));
+            }
+            s.push_str("  0\nENDSEC\n");
+        }
+        s.push_str("  0\nEOF\n");
+        // Points at 1:1, not centred: drawing (x, y) lands at document (x, artboard height − y).
+        let layout = layout.map(str::to_string);
+        let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, layout, ..ImportOptions::default() };
+        import(s.as_bytes(), &o).unwrap()
+    }
+}
+
+/// The objects of the only layer.
+fn art(doc: &Document) -> Vec<Arc<Node>> {
+    let [layer] = &doc.layers[..] else { panic!("{} layers", doc.layers.len()) };
+    layer.children().unwrap().clone()
+}
+
+/// The parts of the drawing's one entity, drawn as one group.
+fn parts(doc: &Document) -> Vec<Arc<Node>> {
+    let art = art(doc);
+    let [group] = &art[..] else { panic!("{} objects", art.len()) };
+    let NodeKind::Group { children, .. } = &group.kind else { panic!("not a group: {:?}", group.kind) };
+    children.clone()
+}
+
+/// `n`'s bounds in drawing coordinates.
+fn extent(doc: &Document, n: &Node) -> Rect {
+    let (r, h) = (n.geometric_bounds().unwrap(), doc.artboards[0].rect.height());
+    Rect::new(r.x0, h - r.y1, r.x1, h - r.y0)
+}
+
+fn near(a: Rect, b: Rect) -> bool {
+    [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-2)
+}
+
+#[track_caller]
+fn assert_extent(doc: &Document, n: &Node, x: (f64, f64), y: (f64, f64)) {
+    let (got, want) = (extent(doc, n), Rect::new(x.0, y.0, x.1, y.1));
+    assert!(near(got, want), "{got:?}, not {want:?}");
+}
+
+fn rgb(p: Option<&Paint>) -> [u8; 4] {
+    match p {
+        Some(Paint::Solid { color, .. }) => color.to_rgba8(1.0),
+        other => panic!("not a solid paint: {other:?}"),
+    }
+}
+
+fn stroke(n: &Node) -> [u8; 4] {
+    rgb(n.appearance.stroke().map(|s| &s.paint))
+}
+
+fn fill(n: &Node) -> [u8; 4] {
+    rgb(n.appearance.fill().map(|f| &f.paint))
+}
+
+fn elements(n: &Node) -> Vec<PathEl> {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.to_bezpath().elements().to_vec(),
+        NodeKind::Compound { children, .. } => children.iter().flat_map(|c| elements(c)).collect(),
+        other => panic!("not a path: {other:?}"),
+    }
+}
+
+fn warned(r: &Imported, what: &str) -> bool {
+    r.warnings.iter().any(|w| w.contains(what))
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+// ---------- points ----------
+
+/// A line, then a point at (50, 60) turned `angle` degrees, in point mode `mode` at `size`.
+fn point_drawing(mode: &'static str, size: &'static str, angle: &'static str) -> Parts {
+    let mut p = Parts::entities(&[(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "100"), (21, "100")]);
+    p.entities.extend([(0, "POINT"), (8, "0"), (62, "1"), (10, "50"), (20, "60"), (50, angle)]);
+    p.header = vec![(9, "$PDMODE"), (70, mode), (9, "$PDSIZE"), (40, size)];
+    p
+}
+
+#[test]
+fn points_show_the_mark_of_the_drawings_point_mode() {
+    for (mode, angle, x, y) in [
+        ("2", "0", (46.0, 54.0), (56.0, 64.0)),
+        ("3", "0", (46.0, 54.0), (56.0, 64.0)),
+        // The tick runs up from the point; the angle turns it clockwise.
+        ("4", "0", (50.0, 50.0), (60.0, 62.0)),
+        ("4", "90", (50.0, 52.0), (60.0, 60.0)),
+        // Frames: a circle, a square, and a plus reaching past its circle.
+        ("33", "0", (48.0, 52.0), (58.0, 62.0)),
+        ("65", "0", (48.0, 52.0), (58.0, 62.0)),
+        ("34", "0", (46.0, 54.0), (56.0, 64.0)),
+        // A dot in both frames.
+        ("96", "0", (48.0, 52.0), (58.0, 62.0)),
+    ] {
+        let r = point_drawing(mode, "4", angle).open();
+        let art = art(&r.document);
+        let [_, mark] = &art[..] else { panic!("mode {mode}: {} objects", art.len()) };
+        let got = extent(&r.document, mark);
+        assert!(near(got, Rect::new(x.0, y.0, x.1, y.1)), "mode {mode} at {angle}: {got:?}");
+        assert!(r.warnings.is_empty(), "mode {mode}: {:?}", r.warnings);
+        assert_eq!(matches!(mark.kind, NodeKind::Group { .. }), mode == "96", "only the dot is an object of its own");
+    }
+}
+
+#[test]
+fn points_are_dots_unless_the_drawing_says_otherwise() {
+    let plain = Parts::entities(&[(0, "POINT"), (8, "0"), (62, "1"), (10, "50"), (20, "60")]).open();
+    let art_of_plain = art(&plain.document);
+    let [dot] = &art_of_plain[..] else { panic!("{} objects", art_of_plain.len()) };
+    assert_eq!(elements(dot).len(), 2, "a line of no length");
+    assert_eq!(dot.appearance.stroke().unwrap().cap, LineCap::Round, "which a round cap shows");
+    assert_eq!(stroke(dot), RED);
+    assert_extent(&plain.document, dot, (50.0, 50.0), (60.0, 60.0));
+    assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+    // Mode 1 shows nothing.
+    let hidden = point_drawing("1", "4", "0").open();
+    assert_eq!(art(&hidden.document).len(), 1);
+    assert!(hidden.warnings.is_empty(), "{:?}", hidden.warnings);
+}
+
+#[test]
+fn point_sizes_of_zero_or_less_follow_the_view() {
+    let view = [(0, "TABLE"), (2, "VPORT"), (0, "VPORT"), (2, "*Active"), (12, "0"), (22, "0"), (40, "200"), (0, "ENDTAB")];
+    for (size, reach) in [("0", 10.0), ("-20", 40.0)] {
+        let mut p = point_drawing("2", size, "0");
+        p.tables = view.to_vec();
+        let r = p.open();
+        assert_extent(&r.document, &art(&r.document)[1], (50.0 - reach, 50.0 + reach), (60.0 - reach, 60.0 + reach));
+    }
+    // A drawing that stores no view shows dots, and says so.
+    let r = point_drawing("2", "0", "0").open();
+    assert_eq!(elements(&art(&r.document)[1]).len(), 2);
+    assert!(warned(&r, "point marks"), "{:?}", r.warnings);
+    // So does a paper layout, whose view is not the model's; a size in units stays.
+    for (size, width) in [("0", 0.0), ("4", 8.0)] {
+        let mut p = point_drawing("2", size, "0");
+        p.entities = vec![(0, "POINT"), (8, "0"), (67, "1"), (10, "50"), (20, "60")];
+        p.tables = view.to_vec();
+        p.tables.extend([(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "A"), (2, "*Paper_Space"), (0, "ENDTAB")]);
+        p.objects = vec![(0, "LAYOUT"), (100, "AcDbLayout"), (1, "Sheet"), (330, "A")];
+        let r = p.open_layout(Some("Sheet"));
+        assert!((extent(&r.document, &art_only(&r.document)).width() - width).abs() < 1e-9, "size {size}");
+        assert_eq!(warned(&r, "point marks"), size == "0", "{:?}", r.warnings);
+        // And so does a block, which is placed at any scale.
+        let mut p = point_drawing("2", size, "0");
+        p.entities = vec![(0, "INSERT"), (8, "0"), (2, "Mark"), (10, "0"), (20, "0"), (41, "3"), (42, "3")];
+        p.tables = view.to_vec();
+        p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Mark"), (70, "0"), (10, "0"), (20, "0")];
+        p.blocks.extend([(0, "POINT"), (8, "0"), (10, "5"), (20, "5"), (0, "ENDBLK")]);
+        let r = p.open();
+        assert_eq!(warned(&r, "point marks"), size == "0", "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_dimensions_definition_points_stay_out_of_its_art() {
+    let mut p = Parts::entities(&[(0, "DIMENSION"), (8, "0"), (2, "*D1"), (10, "0"), (20, "0"), (70, "0")]);
+    p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "*D1"), (70, "1"), (10, "0"), (20, "0")];
+    p.blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "80"), (21, "0")]);
+    p.blocks.extend([(0, "POINT"), (8, "Defpoints"), (10, "0"), (20, "-30"), (0, "ENDBLK")]);
+    let r = p.open();
+    let art = art(&r.document);
+    let [line] = &art[..] else { panic!("{} objects", art.len()) };
+    assert_extent(&r.document, line, (0.0, 80.0), (0.0, 0.0));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // Any other block keeps its points on that layer.
+    let mut p = Parts::entities(&[(0, "INSERT"), (8, "0"), (2, "Marks"), (10, "0"), (20, "0")]);
+    p.blocks = vec![(0, "BLOCK"), (8, "0"), (2, "Marks"), (70, "0"), (10, "0"), (20, "0")];
+    p.blocks.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "80"), (21, "0")]);
+    p.blocks.extend([(0, "POINT"), (8, "Defpoints"), (10, "0"), (20, "-30"), (0, "ENDBLK")]);
+    let r = p.open();
+    let [marks] = &r.document.symbols[..] else { panic!("{} symbols", r.document.symbols.len()) };
+    assert_eq!(marks.art.children().map(|c| c.len()), Some(2), "the line and the point's dot");
+}
+
+// ---------- leaders ----------
+
+/// A red leader from its tip (0, 0) along (100, 0) to (120, 20).
+const LEADER: &[(i32, &str)] =
+    &[(0, "LEADER"), (8, "0"), (62, "1"), (3, "Notes"), (10, "0"), (20, "0"), (10, "100"), (20, "0"), (10, "120"), (20, "20")];
+
+/// The extended data overriding dimension variables: pairs of a variable's code and its value.
+fn overrides(vars: &[(&'static str, (i32, &'static str))]) -> Tags {
+    let mut t = vec![(1001, "ACAD"), (1000, "DSTYLE"), (1002, "{")];
+    t.extend(vars.iter().flat_map(|(code, value)| [(1070, *code), *value]));
+    t.push((1002, "}"));
+    t
+}
+
+/// Dimension style `Notes`: arrowheads of 5 and gaps of 2, both at scale 2; text above the line;
+/// blue lines.
+fn notes_style() -> Tags {
+    let mut t = vec![(0, "TABLE"), (2, "DIMSTYLE"), (0, "DIMSTYLE"), (105, "27"), (2, "Notes"), (70, "0")];
+    t.extend([(40, "2"), (41, "5"), (147, "2"), (77, "1"), (176, "5"), (0, "ENDTAB")]);
+    t
+}
+
+#[test]
+fn a_leader_is_its_line_and_a_filled_arrowhead() {
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend(overrides(&[("41", (1040, "12"))]));
+    let r = p.open();
+    let parts = parts(&r.document);
+    let [line, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+    // The line starts at the back of the arrowhead, 12 long and 4 wide.
+    assert_extent(&r.document, line, (12.0, 120.0), (0.0, 20.0));
+    assert_extent(&r.document, arrow, (0.0, 12.0), (-2.0, 2.0));
+    assert_eq!((stroke(line), fill(arrow)), (RED, RED), "no style sets another color");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_leader_takes_its_look_and_hook_line_from_its_dimension_style() {
+    // With text 30 wide: the hook line runs the gap and the text's width on from the last point.
+    for (more, end) in [
+        (vec![(73, "0"), (75, "1"), (41, "30")], 154.0),
+        (vec![(73, "0"), (75, "1"), (74, "1"), (41, "30")], 120.0),
+        (vec![(73, "0"), (75, "0"), (41, "30")], 120.0),
+        (vec![(73, "3"), (75, "1"), (41, "30")], 120.0),
+    ] {
+        let mut p = Parts::entities(LEADER);
+        p.entities.extend(more.iter().copied());
+        p.tables = notes_style();
+        let r = p.open();
+        let parts = parts(&r.document);
+        let [line, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+        assert_extent(&r.document, line, (10.0, end), (0.0, 20.0));
+        assert_extent(&r.document, arrow, (0.0, 10.0), (-10.0 / 6.0, 10.0 / 6.0));
+        assert_eq!((stroke(line), fill(arrow)), (BLUE, BLUE));
+        // Group 74 turns the hook line back under the text: to 120 − (2 × 2 + 30).
+        let last = elements(line).last().copied();
+        let back = more.contains(&(74, "1"));
+        let Some(PathEl::LineTo(at)) = last else { panic!("{last:?}") };
+        assert!((at.x - if back { 86.0 } else { end }).abs() < 1e-9, "{at:?} with {more:?}");
+    }
+    // Without the text's width (as DWG files from 2010 on convert) the line ends at the last point,
+    // and the import says so.
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend([(73, "0"), (75, "1"), (41, "0")]);
+    p.tables = notes_style();
+    let r = p.open();
+    assert_extent(&r.document, &parts(&r.document)[0], (10.0, 120.0), (0.0, 20.0));
+    assert!(warned(&r, "width of their text"), "{:?}", r.warnings);
+    // Text beside the line (position 0) has no hook line; a box around the text (a gap below 0)
+    // keeps the gap's size.
+    for (code, value, end) in [("77", (1070, "0"), 120.0), ("147", (1040, "-2"), 154.0)] {
+        let mut p = Parts::entities(LEADER);
+        p.entities.extend([(73, "0"), (75, "1"), (41, "30")]);
+        p.entities.extend(overrides(&[(code, value)]));
+        p.tables = notes_style();
+        let r = p.open();
+        assert_extent(&r.document, &parts(&r.document)[0], (10.0, end), (0.0, 20.0));
+    }
+}
+
+#[test]
+fn a_spline_leaders_hook_line_is_straight() {
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend([(72, "1"), (73, "0"), (75, "1"), (41, "30")]);
+    p.tables = notes_style();
+    let r = p.open();
+    let els = elements(&parts(&r.document)[0]);
+    let [.., PathEl::CurveTo(_, _, corner), PathEl::LineTo(end)] = els[..] else { panic!("{els:?}") };
+    assert!((corner.x - 120.0).abs() < 1e-9 && (end.x - 154.0).abs() < 1e-9 && corner.y == end.y, "{els:?}");
+}
+
+#[test]
+fn an_arrowhead_longer_than_half_the_first_segment_is_not_drawn() {
+    // The first segment is 100 long.
+    for (size, parts_drawn) in [("50", 2), ("51", 1)] {
+        let mut p = Parts::entities(LEADER);
+        p.entities.extend(overrides(&[("41", (1040, size))]));
+        let r = p.open();
+        let NodeKind::Group { .. } = &art(&r.document)[0].kind else {
+            assert_eq!(parts_drawn, 1, "size {size}");
+            assert_extent(&r.document, &art_only(&r.document), (0.0, 120.0), (0.0, 20.0));
+            continue;
+        };
+        assert_eq!(parts(&r.document).len(), parts_drawn, "size {size}");
+    }
+}
+
+#[test]
+fn variables_a_dimension_style_leaves_out_do_not_depend_on_the_drawings_units() {
+    let mut p = Parts::entities(LEADER);
+    p.header = vec![(9, "$MEASUREMENT"), (70, "1")];
+    p.tables = vec![(0, "TABLE"), (2, "DIMSTYLE"), (0, "DIMSTYLE"), (105, "27"), (2, "Notes"), (70, "0"), (0, "ENDTAB")];
+    let r = p.open();
+    let arrow = extent(&r.document, &parts(&r.document)[1]);
+    assert!((arrow.width() - 0.18).abs() < 1e-9, "{arrow:?}");
+}
+
+#[test]
+fn a_leader_without_an_arrowhead_keeps_its_whole_path() {
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend([(71, "0"), (72, "1")]);
+    let r = p.open();
+    let art = art(&r.document);
+    let [curve] = &art[..] else { panic!("{} objects", art.len()) };
+    let els = elements(curve);
+    assert!(els[1..].iter().all(|e| matches!(e, PathEl::CurveTo(..))), "a spline path: {els:?}");
+    let first = *els.first().unwrap();
+    assert!(matches!(first, PathEl::MoveTo(p) if p.x.abs() < 1e-9), "{first:?}");
+
+    // One point, or several at one place, is no leader.
+    let r =
+        Parts::entities(&[(0, "LINE"), (10, "0"), (20, "0"), (11, "9"), (21, "9"), (0, "LEADER"), (10, "5"), (20, "5"), (10, "5"), (20, "5")]).open();
+    assert_eq!(art_len(&r.document), 1);
+    assert!(warned(&r, "two different points"), "{:?}", r.warnings);
+}
+
+fn art_len(doc: &Document) -> usize {
+    art(doc).len()
+}
+
+/// Block records `A1` (`_Dot`, a line from (−1, 0) to the tip) and `A2` (`_None`, not defined).
+fn arrow_blocks(p: &mut Parts) {
+    p.tables.extend([(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "A1"), (2, "_Dot")]);
+    p.tables.extend([(0, "BLOCK_RECORD"), (5, "A2"), (2, "_None"), (0, "ENDTAB")]);
+    p.blocks.extend([(0, "BLOCK"), (8, "0"), (2, "_Dot"), (70, "0"), (10, "0"), (20, "0")]);
+    p.blocks.extend([(0, "LINE"), (8, "0"), (10, "-1"), (20, "0"), (11, "0"), (21, "0"), (0, "ENDBLK")]);
+}
+
+#[test]
+fn a_leaders_arrowhead_can_be_a_block() {
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend(overrides(&[("41", (1040, "10")), ("341", (1005, "A1"))]));
+    arrow_blocks(&mut p);
+    let r = p.open();
+    let parts = parts(&r.document);
+    let [line, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+    assert_extent(&r.document, line, (10.0, 120.0), (0.0, 20.0));
+    let NodeKind::SymbolInstance { symbol, xf } = &arrow.kind else { panic!("{:?}", arrow.kind) };
+    assert_eq!(symbol, "_Dot");
+    // The block lies along the line, scaled to the arrowhead's length, its tip at the leader's.
+    let art = &r.document.symbols.iter().find(|s| s.name == *symbol).unwrap().art;
+    let ends: Vec<Point> =
+        elements(art).iter().filter_map(|e| if let PathEl::MoveTo(p) | PathEl::LineTo(p) = e { Some(*xf * *p) } else { None }).collect();
+    let h = r.document.artboards[0].rect.height();
+    let [back, tip] = &ends[..] else { panic!("{ends:?}") };
+    assert!(back.distance(Point::new(10.0, h)) < 1e-6 && tip.distance(Point::new(0.0, h)) < 1e-6, "{ends:?}");
+
+    // The block that means "no arrowhead" leaves the line whole.
+    let mut p = Parts::entities(LEADER);
+    p.entities.extend(overrides(&[("41", (1040, "10")), ("341", (1005, "A2"))]));
+    arrow_blocks(&mut p);
+    let r = p.open();
+    assert_extent(&r.document, &art_only(&r.document), (0.0, 120.0), (0.0, 20.0));
+}
+
+#[test]
+fn leader_lines_take_the_linetype_their_look_names() {
+    let mut leader = LEADER.to_vec();
+    leader.extend(overrides(&[("41", (1040, "12")), ("345", (1005, "E1"))]));
+    let solid = Parts::entities(&leader).open();
+    assert!(!dashed(&parts(&solid.document)[0]), "the drawing defines no such linetype");
+    for entities in [leader, note(&[(170, "1"), (172, "0"), (341, "E1")]).entities] {
+        for (name, dashes) in [("Dashed", true), ("ByBlock", false)] {
+            let mut p = Parts::entities(&entities);
+            p.tables = vec![(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (5, "E1"), (2, name), (73, "2"), (40, "15"), (49, "10"), (49, "-5")];
+            p.tables.push((0, "ENDTAB"));
+            let r = p.open();
+            let parts = parts(&r.document);
+            let [line, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+            assert_eq!((dashed(line), dashed(arrow)), (dashes, false), "{name}");
+        }
+    }
+}
+
+/// Is a stroke of `n` or of what it holds dashed?
+fn dashed(n: &Node) -> bool {
+    n.appearance.stroke().is_some_and(|s| s.dash.is_some()) || n.children().is_some_and(|c| c.iter().any(|c| dashed(c)))
+}
+
+/// The drawing's one object.
+fn art_only(doc: &Document) -> Arc<Node> {
+    let art = art(doc);
+    let [only] = &art[..] else { panic!("{} objects", art.len()) };
+    only.clone()
+}
+
+// ---------- multileaders ----------
+
+/// The start of a red MULTILEADER: its context with blue text `Note\PTwo` 3 high at (60, 52).
+const NOTE: &[(i32, &str)] = &[
+    (0, "MULTILEADER"),
+    (8, "0"),
+    (62, "1"),
+    (100, "AcDbMLeader"),
+    (300, "CONTEXT_DATA{"),
+    (10, "60"),
+    (20, "50"),
+    (41, "3"),
+    (140, "5"),
+    (290, "1"),
+    (304, r"Note\PTwo"),
+    (12, "60"),
+    (22, "52"),
+    (13, "1"),
+    (23, "0"),
+    (45, "1"),
+    (171, "1"),
+    (90, "-1023410171"),
+    (296, "0"),
+];
+
+/// Two lines, from (0, 0) and (0, 100), to a landing at (50, 50) with a dogleg of 8; then the end
+/// of the context.
+const TWO_LINES: &[(i32, &str)] = &[
+    (302, "LEADER{"),
+    (290, "1"),
+    (291, "1"),
+    (10, "50"),
+    (20, "50"),
+    (11, "1"),
+    (21, "0"),
+    (40, "8"),
+    (304, "LEADER_LINE{"),
+    (10, "0"),
+    (20, "0"),
+    (305, "}"),
+    (304, "LEADER_LINE{"),
+    (10, "0"),
+    (20, "100"),
+    (305, "}"),
+    (303, "}"),
+    (301, "}"),
+];
+
+fn note(own: &[(i32, &'static str)]) -> Parts {
+    Parts::entities(&[NOTE, TWO_LINES, own].concat())
+}
+
+fn text(n: &Node) -> String {
+    let NodeKind::Text(t) = &n.kind else { panic!("not text: {:?}", n.kind) };
+    t.plain_text()
+}
+
+#[test]
+fn a_multileader_is_its_lines_arrowheads_and_text() {
+    // The dogleg is drawn once; a drawing without it runs the lines to where it would end.
+    for (dogleg, second_end) in [("1", 50.0), ("0", 58.0)] {
+        let r = note(&[(170, "1"), (172, "2"), (291, dogleg)]).open();
+        let parts = parts(&r.document);
+        let [lines, arrows, words] = &parts[..] else { panic!("{} parts", parts.len()) };
+        let NodeKind::Compound { children, .. } = &lines.kind else { panic!("{:?}", lines.kind) };
+        let [first, second] = &children[..] else { panic!("{} lines", children.len()) };
+        assert!((extent(&r.document, first).x1 - 58.0).abs() < 1e-6);
+        assert!((extent(&r.document, second).x1 - second_end).abs() < 1e-6, "dogleg {dogleg}");
+        // An arrowhead at each tip, that the lines stop at the back of.
+        let tips = extent(&r.document, arrows);
+        assert!(tips.x0.abs() < 1e-6 && tips.y0.abs() < 1e-6 && (tips.y1 - 100.0).abs() < 1e-6, "{tips:?}");
+        assert!(extent(&r.document, lines).x0 > 3.0);
+        assert_eq!((stroke(first), fill(arrows)), (RED, RED));
+        assert_eq!(text(words), "Note\nTwo");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_multileaders_text_takes_its_own_color_and_place() {
+    let r = note(&[(170, "0"), (172, "2")]).open();
+    // Without lines the text is the only part, so it is not in a group.
+    let only = art_only(&r.document);
+    let NodeKind::Text(t) = &only.kind else { panic!("not text: {:?}", only.kind) };
+    assert_eq!(rgb(Some(&t.first_style().fill)), BLUE);
+    // Hung from its location: the first line's capitals start there and reach down 3.
+    let h = r.document.artboards[0].rect.height();
+    assert!((t.xf * Point::ZERO).distance(Point::new(60.0, h - 49.0)) < 1e-6, "{:?}", t.xf);
+}
+
+#[test]
+fn multileaders_report_what_is_left_out() {
+    let with = |tag: (i32, &'static str)| note(&[(170, "1"), (172, "2"), tag]).open();
+    assert!(warned(&with((292, "1")), "frames"));
+    // The leader is on the text's left: that side's attachment underlines it.
+    assert!(warned(&with((173, "6")), "lines under"));
+    assert!(!warned(&with((95, "6")), "lines under"));
+    let r = note(&[(170, "1"), (172, "3")]).open();
+    assert!(warned(&r, "tolerances"), "{:?}", r.warnings);
+    // A line that overrides the multileader's color (2), and one with a break.
+    for (tag, what) in [((93, "2"), "a look of their own"), ((11, "10"), "breaks")] {
+        let mut lines = TWO_LINES.to_vec();
+        lines.insert(11, tag);
+        let r = Parts::entities(&[NOTE, &lines, &[(170, "1"), (172, "2")]].concat()).open();
+        assert!(warned(&r, what), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_multileader_line_without_points_shows_nothing() {
+    let mut lines = TWO_LINES.to_vec();
+    // The first line loses its point; the second still draws the dogleg.
+    lines.drain(9..11);
+    let r = Parts::entities(&[NOTE, &lines, &[(170, "1"), (172, "0"), (291, "1")]].concat()).open();
+    let parts = parts(&r.document);
+    let [line, arrow] = &parts[..] else { panic!("{} parts", parts.len()) };
+    let b = extent(&r.document, line);
+    assert!((b.x1 - 58.0).abs() < 1e-6 && matches!(line.kind, NodeKind::Path { .. }), "{b:?}");
+    assert!(matches!(arrow.kind, NodeKind::Path { .. }), "one arrowhead");
+}
+
+#[test]
+fn arrowheads_at_one_place_stay_filled() {
+    // Both lines start at (0, 0).
+    let mut lines = TWO_LINES.to_vec();
+    lines[14] = (20, "0");
+    let r = Parts::entities(&[NOTE, &lines, &[(170, "1"), (172, "0")]].concat()).open();
+    let parts = parts(&r.document);
+    let NodeKind::Compound { children, rule } = &parts[1].kind else { panic!("{:?}", parts[1].kind) };
+    assert_eq!((children.len(), *rule), (2, FillRule::NonZero));
+}
+
+#[test]
+fn a_multileaders_lines_can_be_splines() {
+    let mut p = note(&[(170, "2"), (172, "0"), (342, "A2")]);
+    arrow_blocks(&mut p);
+    let r = p.open();
+    let lines = art_only(&r.document);
+    let els = elements(&lines);
+    assert_eq!(els.iter().filter(|e| matches!(e, PathEl::CurveTo(..))).count(), 2, "{els:?}");
+    assert_extent(&r.document, &lines, (0.0, 58.0), (0.0, 100.0));
+}
+
+/// A block `Tag` (record `B1`) with base point (1, 1): a line and `n` attribute definitions at
+/// (3, 1), of handles `C0`, `C1`….
+fn tag_block(n: usize) -> (OwnedTags, OwnedTags) {
+    let own = |t: &[(i32, &str)]| t.iter().map(|(c, v)| (*c, v.to_string())).collect::<Vec<_>>();
+    let tables = own(&[(0, "TABLE"), (2, "BLOCK_RECORD"), (0, "BLOCK_RECORD"), (5, "B1"), (2, "Tag"), (0, "ENDTAB")]);
+    let mut blocks = own(&[(0, "BLOCK"), (8, "0"), (2, "Tag"), (70, "2"), (10, "1"), (20, "1")]);
+    blocks.extend(own(&[(0, "LINE"), (8, "0"), (10, "1"), (20, "1"), (11, "9"), (21, "1")]));
+    for i in 0..n {
+        blocks.extend(own(&[(0, "ATTDEF"), (8, "0"), (10, "3"), (20, "1"), (40, "2"), (1, "default"), (2, "NO"), (70, "0")]));
+        blocks.push((5, format!("C{i:X}")));
+    }
+    blocks.push((0, "ENDBLK".to_string()));
+    (tables, blocks)
+}
+
+/// A drawing of `tables`, `blocks` and `entities`.
+fn owned_drawing(tables: &[(i32, String)], blocks: &[(i32, String)], entities: &[(i32, String)]) -> Imported {
+    let mut s = String::new();
+    for (name, tags) in [("TABLES", tables), ("BLOCKS", blocks), ("ENTITIES", entities)] {
+        s.push_str(&format!("  0\nSECTION\n  2\n{name}\n"));
+        for (code, value) in tags {
+            s.push_str(&format!("{code:>3}\n{value}\n"));
+        }
+        s.push_str("  0\nENDSEC\n");
+    }
+    s.push_str("  0\nEOF\n");
+    let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, ..ImportOptions::default() };
+    import(s.as_bytes(), &o).unwrap()
+}
+
+/// A multileader without lines placing block `B1` at (60, 50), twice the size, with the values of
+/// its attribute definitions `C0` to `C(n - 1)`.
+fn block_note(n: usize) -> OwnedTags {
+    let mut e: OwnedTags = [
+        (0, "MULTILEADER"),
+        (8, "0"),
+        (100, "AcDbMLeader"),
+        (300, "CONTEXT_DATA{"),
+        (290, "0"),
+        (296, "1"),
+        (341, "B1"),
+        (15, "60"),
+        (25, "50"),
+        (16, "2"),
+        (26, "2"),
+        (36, "2"),
+        (46, "0"),
+        (301, "}"),
+        (170, "0"),
+        (172, "1"),
+    ]
+    .iter()
+    .map(|(c, v)| (*c, v.to_string()))
+    .collect();
+    for i in 0..n {
+        e.extend([(330, format!("C{i:X}")), (177, "1".to_string()), (44, "0".to_string()), (302, format!("No {i}"))]);
+    }
+    e
+}
+
+/// The texts of `doc`.
+fn texts(doc: &Document) -> Vec<Node> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            out.push(n.clone());
+        }
+    });
+    out
+}
+
+#[test]
+fn a_multileaders_block_comes_in_with_the_text_of_its_attributes() {
+    let (tables, blocks) = tag_block(1);
+    let r = owned_drawing(&tables, &blocks, &block_note(1));
+    assert_eq!(r.document.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Tag"]);
+    let texts = texts(&r.document);
+    let [value] = &texts[..] else { panic!("{} texts", texts.len()) };
+    let NodeKind::Text(t) = &value.kind else { panic!() };
+    assert_eq!(t.plain_text(), "No 0", "the multileader's value, not the definition's");
+    // The definition is 2 right of the block's base point: 4 at twice the size.
+    let h = r.document.artboards[0].rect.height();
+    assert!((t.xf * Point::ZERO).distance(Point::new(64.0, h - 50.0)) < 1e-6, "{:?}", t.xf);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn missing_multileader_blocks_and_attributes_are_reported() {
+    // The value of a definition the block does not have.
+    let (tables, blocks) = tag_block(1);
+    let r = owned_drawing(&tables, &blocks, &block_note(2));
+    assert_eq!(texts(&r.document).len(), 1);
+    assert!(warned(&r, "attributes of multileaders"), "{:?}", r.warnings);
+    // An invisible attribute is left out as the drawing asks, without a word.
+    let hidden: Vec<(i32, String)> =
+        blocks.iter().map(|(c, v)| if (*c, v.as_str()) == (70, "0") { (70, "1".to_string()) } else { (*c, v.clone()) }).collect();
+    let r = owned_drawing(&tables, &hidden, &block_note(1));
+    assert!(texts(&r.document).is_empty());
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // A block record the drawing does not define.
+    let r = owned_drawing(&[], &blocks, &block_note(1));
+    assert!(r.document.symbols.is_empty());
+    assert!(warned(&r, "whose block is missing"), "{:?}", r.warnings);
+}
+
+#[test]
+fn the_attributes_of_multileaders_are_limited() {
+    // 26 multileaders of 40 attributes: 1,040, past the 1,000 that tests allow.
+    let (tables, blocks) = tag_block(40);
+    let entities: Vec<(i32, String)> = (0..26).flat_map(|_| block_note(40)).collect();
+    let r = owned_drawing(&tables, &blocks, &entities);
+    assert_eq!(texts(&r.document).len(), 1000);
+    assert!(warned(&r, "attributes in all"), "{:?}", r.warnings);
+}
+
+// ---------- multilines ----------
+
+/// A red multiline of style `Wall` through (0, 0), (100, 0) and (200, 0), its two lines 5 above and
+/// 5 below. `cut`: the first line's gap from 30 to 60 in the first segment. `flags`: group 71.
+fn wall(cut: bool, flags: &'static str) -> Tags {
+    let mut e = vec![(0, "MLINE"), (8, "0"), (62, "1"), (2, "Wall"), (40, "1"), (70, "1"), (71, flags), (72, "3"), (73, "2")];
+    for (i, x) in ["0", "100", "200"].into_iter().enumerate() {
+        e.extend([(11, x), (21, "0"), (12, "1"), (22, "0"), (13, "0"), (23, "1")]);
+        if cut && i == 0 {
+            e.extend([(74, "4"), (41, "5"), (41, "0"), (41, "30"), (41, "60")]);
+        } else {
+            e.extend([(74, "2"), (41, "5"), (41, "0")]);
+        }
+        e.extend([(75, "0"), (74, "2"), (41, "-5"), (41, "0"), (75, "0")]);
+    }
+    e
+}
+
+/// Multiline style `Wall` with handle `D1` and style flags `flags`: a blue fill, a green line above
+/// and one in the multiline's color below.
+fn wall_style(flags: &'static str) -> Tags {
+    let mut t = vec![(0, "MLINESTYLE"), (5, "D1"), (100, "AcDbMlineStyle"), (2, "Wall"), (70, flags), (3, ""), (62, "5")];
+    t.extend([(51, "90"), (52, "90"), (71, "2"), (49, "0.5"), (62, "3"), (6, "BYLAYER"), (49, "-0.5"), (62, "256"), (6, "BYLAYER")]);
+    t
+}
+
+#[test]
+fn a_multiline_is_its_parallel_lines() {
+    let r = Parts::entities(&wall(false, "1")).open();
+    let rails = parts(&r.document);
+    let [above, below] = &rails[..] else { panic!("{} parts", rails.len()) };
+    assert_extent(&r.document, above, (0.0, 200.0), (5.0, 5.0));
+    assert_extent(&r.document, below, (0.0, 200.0), (-5.0, -5.0));
+    assert_eq!((stroke(above), stroke(below)), (RED, RED), "without its style, in its own color");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn cuts_in_a_multilines_lines_stay_open() {
+    let r = Parts::entities(&wall(true, "1")).open();
+    let rails = parts(&r.document);
+    let NodeKind::Compound { children, .. } = &rails[0].kind else { panic!("{:?}", rails[0].kind) };
+    let [before, after] = &children[..] else { panic!("{} pieces", children.len()) };
+    assert_extent(&r.document, before, (0.0, 30.0), (5.0, 5.0));
+    assert_extent(&r.document, after, (60.0, 200.0), (5.0, 5.0));
+    assert_extent(&r.document, &rails[1], (0.0, 200.0), (-5.0, -5.0));
+}
+
+#[test]
+fn a_multilines_style_fills_joins_and_caps_it() {
+    // Filled (1), joints (2), a line across the start (16), an arc around the end (1024).
+    let mut p = Parts::entities(&wall(false, "1"));
+    p.objects = wall_style("1043");
+    let r = p.open();
+    let all = parts(&r.document);
+    let [area, above, below, low, high] = &all[..] else { panic!("{} parts", all.len()) };
+    assert_eq!((fill(area), stroke(above), stroke(below)), (BLUE, GREEN, RED));
+    assert_extent(&r.document, area, (0.0, 205.0), (-5.0, 5.0));
+    // Each half of the joint, the line and the arc has the color of the line it starts from.
+    for (half, color, y) in [(low, RED, (-5.0, 0.0)), (high, GREEN, (0.0, 5.0))] {
+        assert_eq!(stroke(half), color);
+        let NodeKind::Compound { children, .. } = &half.kind else { panic!("{:?}", half.kind) };
+        let [joint, line, arc] = &children[..] else { panic!("{} pieces", children.len()) };
+        assert_extent(&r.document, joint, (100.0, 100.0), y);
+        assert_extent(&r.document, line, (0.0, 0.0), y);
+        assert_extent(&r.document, arc, (200.0, 205.0), y);
+    }
+
+    // The multiline can leave out the caps of its start (4) and of its end (8).
+    let mut p = Parts::entities(&wall(false, "13"));
+    p.objects = wall_style("1043");
+    let r = p.open();
+    let all = parts(&r.document);
+    let [area, _, _, low, high] = &all[..] else { panic!("{} parts", all.len()) };
+    assert_extent(&r.document, area, (0.0, 200.0), (-5.0, 5.0));
+    assert_extent(&r.document, low, (100.0, 100.0), (-5.0, 0.0));
+    assert_extent(&r.document, high, (100.0, 100.0), (0.0, 5.0));
+
+    // Lines that look the same share whole joints and arcs.
+    let mut p = Parts::entities(&wall(false, "1"));
+    p.objects = wall_style("1026").into_iter().map(|t| if t == (62, "3") { (62, "256") } else { t }).collect();
+    let r = p.open();
+    let all = parts(&r.document);
+    let [_, _, ends] = &all[..] else { panic!("{} parts", all.len()) };
+    assert_eq!(stroke(ends), RED);
+    assert_extent(&r.document, ends, (100.0, 205.0), (-5.0, 5.0));
+}
+
+#[test]
+fn a_multilines_style_handle_goes_before_its_name() {
+    let mut p = Parts::entities(&wall(false, "1"));
+    p.entities.push((340, "D2"));
+    p.objects = wall_style("0");
+    p.objects.extend([
+        (0, "MLINESTYLE"),
+        (5, "D2"),
+        (100, "AcDbMlineStyle"),
+        (2, "Other"),
+        (70, "0"),
+        (49, "0.5"),
+        (62, "5"),
+        (49, "-0.5"),
+        (62, "5"),
+    ]);
+    let r = p.open();
+    let rails = parts(&r.document);
+    assert_eq!(rails.iter().map(|n| stroke(n)).collect::<Vec<_>>(), [BLUE, BLUE]);
+}
+
+#[test]
+fn a_closed_multiline_closes_its_lines_and_fills_between_them() {
+    // A square of 100 with its lines 10 in and out along the corners' bisectors.
+    let mut e = vec![(0, "MLINE"), (8, "0"), (2, "Wall"), (70, "1"), (71, "3")];
+    for (x, y, mx, my) in [("0", "0", "-1", "-1"), ("100", "0", "1", "-1"), ("100", "100", "1", "1"), ("0", "100", "-1", "1")] {
+        e.extend([(11, x), (21, y), (13, mx), (23, my), (74, "2"), (41, "10"), (41, "0"), (75, "0"), (74, "2"), (41, "-10"), (41, "0"), (75, "0")]);
+    }
+    let mut p = Parts::entities(&e);
+    p.objects = wall_style("1041");
+    let r = p.open();
+    let all = parts(&r.document);
+    let [area, outer, inner] = &all[..] else { panic!("{} parts, caps included?", all.len()) };
+    for (n, side) in [(outer, (-10.0, 110.0)), (inner, (10.0, 90.0))] {
+        assert_extent(&r.document, n, side, side);
+        assert!(matches!(elements(n).last(), Some(PathEl::ClosePath)), "{:?}", elements(n));
+    }
+    let NodeKind::Compound { children, .. } = &area.kind else { panic!("{:?}", area.kind) };
+    let [a, b] = &children[..] else { panic!("{} outlines", children.len()) };
+    let area_of = |n: &Node| BezPath::from_vec(elements(n)).area();
+    assert!(area_of(a) * area_of(b) < 0.0, "one outline runs the other way round, a hole in the other");
+}
+
+#[test]
+fn damaged_multilines_are_left_out_or_cut_short() {
+    let line = [(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "9"), (21, "9")];
+    // The second vertex has one line fewer.
+    let mut e = line.to_vec();
+    e.extend([(0, "MLINE"), (11, "0"), (21, "0"), (23, "1"), (74, "1"), (41, "5"), (74, "1"), (41, "-5")]);
+    e.extend([(11, "50"), (21, "0"), (23, "1"), (74, "1"), (41, "5")]);
+    let r = Parts::entities(&e).open();
+    assert_eq!(art_len(&r.document), 1);
+    assert!(warned(&r, "points or lines are missing"), "{:?}", r.warnings);
+    // A multiline has 16 lines at most.
+    let mut e = vec![(0, "MLINE")];
+    for x in ["0", "50"] {
+        e.extend([(11, x), (21, "0"), (23, "1")]);
+        e.extend([[(74, "1"), (41, "5")]; 20].concat());
+    }
+    let r = Parts::entities(&e).open();
+    assert_eq!(parts(&r.document).len(), 16);
+    assert!(warned(&r, "16 lines"), "{:?}", r.warnings);
+}
+
+#[test]
+fn the_names_multilines_copy_are_limited() {
+    // Two lines on a layer with a name of 10,000 bytes: up to 5 parts copy it, so the second
+    // multiline goes past the 64 KB that tests allow.
+    let one: OwnedTags = wall(false, "1").into_iter().map(|(c, v)| (c, if c == 8 { "L".repeat(10_000) } else { v.to_string() })).collect();
+    let r = owned_drawing(&[], &[], &one);
+    assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (1, false));
+    let r = owned_drawing(&[], &[], &[one.clone(), one].concat());
+    assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (1, true));
+}
+
+// ---------- the rest ----------
+
+#[test]
+fn a_helix_is_its_spline_seen_from_above() {
+    let mut e = vec![(0, "HELIX"), (8, "0"), (100, "AcDbSpline"), (70, "8"), (71, "3")];
+    e.extend(["0", "0", "0", "0", "1", "1", "1", "1"].map(|k| (40, k)));
+    for (x, y) in [("0", "0"), ("0", "40"), ("60", "40"), ("60", "0")] {
+        e.extend([(10, x), (20, y), (30, "7")]);
+    }
+    e.extend([(100, "AcDbHelix"), (90, "29"), (10, "500"), (20, "500"), (40, "30"), (41, "1")]);
+    let r = Parts::entities(&e).open();
+    assert_extent(&r.document, &art_only(&r.document), (0.0, 60.0), (0.0, 30.0));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // One without a spline can't be drawn, and is reported.
+    let r = Parts::entities(&[(0, "LINE"), (10, "0"), (20, "0"), (11, "9"), (21, "9"), (0, "HELIX"), (8, "0")]).open();
+    assert_eq!(art_len(&r.document), 1);
+    assert!(warned(&r, "HELIX"), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_part_out_of_range_leaves_the_whole_entity_out() {
+    let mut e = vec![(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "9"), (21, "9")];
+    e.extend([(0, "LEADER"), (8, "0"), (10, "0"), (20, "0"), (10, "2e12"), (20, "0")]);
+    let r = Parts::entities(&e).open();
+    assert_eq!(art_len(&r.document), 1, "no arrowhead without its line: {:?}", r.warnings);
+}
