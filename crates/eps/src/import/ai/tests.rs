@@ -677,6 +677,258 @@ fn a_gradient_stop_naming_a_process_colour_leaves_its_swatch_process() {
     assert!(near(sw.paint.color()), "{sw:?}");
 }
 
+/// The ink of #13740: its CMYK values, its RGB values and its name.
+const RGB_INK: &str = "0.18 1 1 0.1 0.733333 0 0.078431 (Ink Red)";
+const INK_CMYK: Color = Color::Cmyk { c: 0.18, m: 1.0, y: 1.0, k: 0.1 };
+const INK_RGB: Color = Color::Rgb { r: 0.733333, g: 0.0, b: 0.078431 };
+/// The document's color model in the header: CMYK.
+const CMYK_MODEL: &str = "%AI9_ColorModel: 2\n";
+
+/// A named color defined in RGB (type 1) takes the CMYK values the file gives beside its RGB ones in
+/// a CMYK document (#13740): art at any tint, a stroke, a global process color, a gradient's stop,
+/// a pattern's tile and the palette's swatch. In an RGB document, and in one that doesn't give its
+/// color model, it keeps its RGB values.
+#[test]
+fn a_color_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
+    let gradient =
+        format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n%_{RGB_INK} 0.5 1 4 1 6 50 100 Bs\n%_0 0 0 0 1 1 6 50 0 Bs\nBD\n%AI5_EndGradient\n");
+    let dots = DOTS.replace("0 0 0 1 K", &format!("{RGB_INK} 0 1 XX"));
+    let palette = format!("%AI5_BeginPalette\n0 0 Pb\n{RGB_INK} 0 1 Xx\n(Ink Red)\nPc\nPB\n%AI5_EndPalette\n");
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let global = RGB_INK.replace("Ink Red", "House Red");
+    let art_ = format!("{RGB_INK} 0 1 Xx\n{square}f\n{RGB_INK} 0.5 1 Xx\n{RGB_INK} 0 1 XX\n{square}b\n{global} 0 1 Xk\n{square}f\n");
+    for (model, mode, ink) in
+        [(CMYK_MODEL, ColorMode::Cmyk, INK_CMYK), ("%AI9_ColorModel: 1\n", ColorMode::Rgb, INK_RGB), ("", ColorMode::Rgb, INK_RGB)]
+    {
+        let r = read_ok(&format!("{model}{gradient}{dots}{palette}{}", layer(&art_)));
+        assert!(r.warnings.is_empty(), "{model}: {:?}", r.warnings);
+        let doc = r.doc;
+        assert_eq!(doc.color_mode, mode, "{model}");
+        let a = art(&doc);
+        assert_eq!(fill(&a[0]), Paint::Solid { color: ink, swatch: Some("Ink Red".into()), tint: 1.0 }, "{model}");
+        assert_eq!(fill(&a[1]), Paint::Solid { color: ink.tinted(0.5), swatch: Some("Ink Red".into()), tint: 0.5 }, "{model}: at its tint");
+        assert_eq!(a[1].appearance.stroke().unwrap().paint.color(), Some(ink), "{model}: a stroke");
+        assert_eq!(fill(&a[2]).color(), Some(ink), "{model}: a global process color");
+        let swatch = |name: &str| doc.swatch(name).unwrap_or_else(|| panic!("{model}: no swatch {name}"));
+        assert_eq!((swatch("Ink Red").paint.color(), swatch("Ink Red").spot), (Some(ink), true), "{model}: the palette's swatch");
+        assert_eq!((swatch("House Red").paint.color(), swatch("House Red").spot), (Some(ink), false), "{model}");
+        let tile = &doc.pattern("Dots").unwrap().art;
+        let mut dots = vec![];
+        for n in tile {
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| dots.extend(n.appearance.stroke().and_then(|s| s.paint.color())));
+        }
+        assert_eq!(dots, [ink], "{model}: a pattern's tile");
+    }
+    // The gradient is read whether or not the art uses it: its stop takes the same values.
+    for (model, ink) in [(CMYK_MODEL, INK_CMYK), ("", INK_RGB)] {
+        let filled = format!("Bb\n1 (Fade) 0 0 0 10 1 0 0 1 0 0 Bg\n{square}f\n0 BB\n");
+        let doc = read_ok(&format!("{model}{gradient}{}", layer(&filled))).doc;
+        let Paint::Gradient(g) = fill(&art(&doc)[0]) else { panic!("{:?}", fill(&art(&doc)[0])) };
+        let stop = g.gradient.stops.iter().find(|s| s.swatch.as_deref() == Some("Ink Red")).unwrap();
+        assert_eq!((stop.color, stop.tint), (ink.tinted(0.5), 0.5), "{model}");
+        assert_eq!(doc.swatch("Ink Red").unwrap().paint.color(), Some(ink), "{model}: the swatch a stop makes");
+    }
+}
+
+/// A color of type 1 without CMYK values keeps its RGB values in a CMYK document, and a Lab one
+/// (type 2) its Lab values.
+#[test]
+fn a_named_color_without_cmyk_values_or_in_lab_is_kept_in_a_cmyk_document() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let art_ = format!("0.733333 0 0.078431 (Bare Ink) 0 1 Xx\n{square}f\n0.18 1 1 0.1 40 60 40 (Lab Ink) 0 2 Xx\n{square}f\n");
+    let doc = read_ok(&format!("{CMYK_MODEL}{}", layer(&art_))).doc;
+    let a = art(&doc);
+    assert_eq!(fill(&a[0]).color(), Some(INK_RGB));
+    assert_eq!(fill(&a[1]).color(), Some(Color::lab(40.0, 60.0, 40.0)));
+}
+
+/// An art style of one paint in an ink defined in RGB, which type takes its color from, has the
+/// ink's CMYK values in a CMYK document.
+#[test]
+fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
+    let styles = format!(
+        "%AI9_BeginArtStyles\n/KnownStyle :\n(Inked) /Name ,\n/SimpleStyle :\n0 O\n{RGB_INK} 0 1 Xx\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n\
+         0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n"
+    );
+    for (model, ink) in [(CMYK_MODEL, INK_CMYK), ("", INK_RGB)] {
+        let r = read_ok(&format!("{model}{styles}{}", layer("")));
+        assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(ink), "{model}");
+    }
+}
+
+/// The ink of [`RGB_INK`] as an image or a mesh gives it: only its RGB values.
+const RGB_FORM: &str = "0.733333 0 0.078431 /DeviceRGB (Ink Red)";
+
+/// A gradient mesh of one patch in the color space `space`, each corner at `tints`.
+fn mesh_in(space: &str, tints: &str) -> String {
+    let corner =
+        |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| format!("%_[{tints} 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1);
+    format!(
+        "/Mesh X!\n%_{space} /CS X#\n%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n/End X!\n",
+        corner(0, 0, (0, 10), (10, 0)),
+        corner(0, 40, (10, 40), (0, 30)),
+        corner(40, 40, (40, 30), (30, 40)),
+        corner(40, 0, (30, 0), (40, 10)),
+    )
+}
+
+/// A file with an image in the ink `form` on its first layer, read: `model` ends its header comments,
+/// `setup` comes before the layer and `after` follows it.
+fn read_image_in(form: &str, model: &str, setup: &str, after: &str) -> Structure {
+    let mut data = ink_image(&format!("1 [{form} /Separation]"), 8, 0, 3, 2, &[0, 255]);
+    let mut insert = |before: &[u8], text: &str| {
+        let at = data.windows(before.len()).position(|w| w == before).unwrap();
+        data.splice(at..at, text.bytes());
+    };
+    insert(b"%AI5_BeginLayer\n", setup);
+    insert(b"%%EndComments\n", model);
+    insert(b"%%PageTrailer\n", after);
+    read(&data).unwrap()
+}
+
+/// The ink that the first object of `r`, an image, is in.
+fn image_ink(r: &Structure) -> Option<Color> {
+    art(&r.doc)[0].extras().colorize.as_deref().and_then(Paint::color)
+}
+
+/// The colors of the points of the gradient mesh `n`.
+fn mesh_colors(n: &Node) -> Vec<Color> {
+    let NodeKind::Mesh(m) = &n.kind else { panic!("{:?}", n.kind) };
+    m.points.iter().map(|p| p.color).collect()
+}
+
+/// The last color model a file gives is the document's, also for the inks of the art before it: an
+/// image and a mesh match the art and the swatch.
+#[test]
+fn a_color_model_after_the_art_sets_the_inks_of_images_and_meshes() {
+    let rgb_model = "%AI9_ColorModel: 1\n";
+    let used = format!("{RGB_INK} 0 1 Xx\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let body = layer(&(mesh_in(&format!("[{RGB_FORM} /Spot]"), "1") + &used));
+    for (model, last, mode, ink) in [
+        ("", CMYK_MODEL, ColorMode::Cmyk, INK_CMYK),
+        (rgb_model, CMYK_MODEL, ColorMode::Cmyk, INK_CMYK),
+        (CMYK_MODEL, rgb_model, ColorMode::Rgb, INK_RGB),
+    ] {
+        let r = read_image_in(RGB_FORM, model, "", &format!("{body}{last}"));
+        assert_eq!(r.doc.color_mode, mode, "{model}{last}");
+        assert_eq!(image_ink(&r), Some(ink), "{model}{last}: the image");
+        let after = r.doc.layers[1].children().unwrap();
+        assert_eq!(mesh_colors(&after[0]), [ink; 4], "{model}{last}: the mesh");
+        assert_eq!(fill(&after[1]).color(), Some(ink), "{model}{last}: the art");
+        assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(ink), "{model}{last}: the swatch");
+    }
+    // Only a brush's art, before the color model, gives the CMYK values.
+    let art_ = brush_art("Dot art", 4.0).replace("0 g\n", &format!("{RGB_INK} 0 1 Xx\n"));
+    let r = read_image_in(RGB_FORM, "", &format!("{art_}{}{CMYK_MODEL}", plugin_object(SCATTER, "Spray", SPRAY)), "");
+    assert_eq!(image_ink(&r), Some(INK_CMYK), "a brush's art");
+}
+
+/// Images and gradient meshes in an ink given in RGB take its CMYK color in a CMYK document,
+/// even when the CMYK values come later. An ink without CMYK values keeps its RGB ones.
+#[test]
+fn images_and_meshes_in_an_ink_defined_in_rgb_match_its_swatch_in_a_cmyk_document() {
+    let form = RGB_FORM;
+    // The inks' tints are listed last ink first: no black, the ink in full.
+    let two = mesh_in(&format!("[[{form} /Separation] [0 0 0 1 /DeviceCMYK (Black) /Separation] 2 /NChannel]"), "0 1");
+    let meshes = mesh_in(&format!("[{form} /Spot]"), "1") + &two;
+    let used = format!("{RGB_INK} 0 1 Xx\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let read_all = |model: &str, setup: &str, after: &str| read_image_in(form, model, setup, after);
+    let read_with = |model: &str, after: &str| read_all(model, "", after);
+    let r = read_with(CMYK_MODEL, &layer(&(meshes + &used)));
+    assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
+    assert_eq!(image_ink(&r), Some(INK_CMYK));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
+    let after = r.doc.layers[1].children().unwrap();
+    assert_eq!(after.len(), 3, "{after:#?}");
+    assert_eq!(mesh_colors(&after[0]), [INK_CMYK; 4], "a mesh in the ink alone");
+    assert_eq!(mesh_colors(&after[1]), [INK_CMYK; 4], "a mesh in the ink and black");
+    assert_eq!(fill(&after[2]).color(), Some(INK_CMYK));
+    // Only the image gives the ink's CMYK values.
+    let r = read_image_in("0.18 1 1 0.1 /DeviceCMYK (Ink Red)", CMYK_MODEL, "", &layer(&mesh_in(&format!("[{form} /Spot]"), "1")));
+    assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
+    assert_eq!(image_ink(&r), Some(INK_CMYK));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
+    assert_eq!(mesh_colors(&r.doc.layers[1].children().unwrap()[0]), [INK_CMYK; 4]);
+    // Nothing gives the ink's CMYK values, or the document is RGB.
+    assert_eq!(image_ink(&read_with(CMYK_MODEL, "")), Some(INK_RGB));
+    assert_eq!(image_ink(&read_with("%AI9_ColorModel: 1\n", &layer(&used))), Some(INK_RGB));
+    // Only a symbol's art gives them.
+    let r = read_all(CMYK_MODEL, &symbols(&symbol("Dot", &used, 5)), "");
+    assert_eq!(image_ink(&r), Some(INK_CMYK), "{:?}", r.warnings);
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
+    // A pattern's bounds are not the CMYK values of its first color.
+    let pattern = format!(
+        "%AI3_BeginPattern: (P)\n(P) 0 0 8 8\n0.733333 0 0.078431 (Ink Red) 0 1 Xx\n{}f\nE\n%AI3_EndPattern\n",
+        rect_path(0.0, 0.0, 8.0, 8.0)
+    );
+    let r = read_all(CMYK_MODEL, &pattern, "");
+    assert_eq!(image_ink(&r), Some(INK_RGB));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
+    let mut tile_colors = vec![];
+    for n in &r.doc.pattern("P").unwrap().art {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| tile_colors.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+    }
+    assert!(tile_colors.contains(&INK_RGB), "{tile_colors:?}");
+    // The image takes the swatch's values: the palette's, then the art's and brush art's color
+    // operators, then their gradient stops in the same order, then the first style's by name.
+    // A later alternative of versioned content gives none.
+    let other = RGB_INK.replace("0.18 1 1 0.1 ", "0 0.5 1 0 ");
+    let versioned = |ink: &str| format!("%AI17_Begin_Content_if_version_gt:17 1\n%AI17_Alternate_Content\n{ink}%AI17_End_Versioned_Content\n");
+    let gradient = |ink: &str| format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 1 Bd\n[\n%_{ink} 0 1 4 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n");
+    let style = |name: &str, ink: &str| {
+        format!(
+            "/KnownStyle :\n({name}) /Name ,\n/SimpleStyle :\n0 O\n{ink} 0 1 Xx\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n"
+        )
+    };
+    let styles = |list: &str| format!("%AI9_BeginArtStyles\n{list}%AI9_EndArtStyles\n");
+    // The header defines the ink, even when a style other than a type style defines it differently.
+    let header = format!("{CMYK_MODEL}%%CMYKCustomColor: 0.18 1 1 0.1 (Ink Red)\n");
+    let continuation = format!("{CMYK_MODEL}%%CMYKCustomColor: 0 0 0 1 (Another Ink)\n%%+ 0.18 1 1 0.1 (Ink Red)\n");
+    let stroke_style = styles(&style("Inked", &other).replace(" Xx\n", " XX\n").replace("0 1 Xd", "1 0 Xd"));
+    for (header, setup) in [(header.as_str(), ""), (continuation.as_str(), stroke_style.as_str())] {
+        let alone = read(stream_with_header(header, &format!("{setup}{}", layer(""))).as_bytes()).unwrap().doc;
+        assert_eq!(alone.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
+        let r = read_all(header, setup, "");
+        assert_eq!(image_ink(&r), Some(INK_CMYK), "{setup}");
+        assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
+    }
+    let palette = format!(
+        "%AI5_BeginPalette\n0 0 Pb\n{}{RGB_INK} 0 1 Xx\n(Ink Red)\nPc\nPB\n%AI5_EndPalette\n",
+        versioned(&format!("{other} 0 1 Xx\n(Ink Red)\nPc\n"))
+    );
+    let other_used = used.replace(RGB_INK, &other);
+    let brush = |colors: &str| brush_art("Dot art", 4.0).replace("0 g\n", colors) + &plugin_object(SCATTER, "Spray", SPRAY);
+    let unused_brush_art = brush_art("Unused art", 4.0).replace("0 g\n", &format!("{other} 0 1 Xx\n"));
+    let cases = [
+        (palette, layer(&other_used)),
+        (gradient(&other), layer(&used)),
+        (brush(&format!("{other} 0 1 Xx\n")), layer(&used)),
+        (brush_art("Dot art", 4.0).replace("0 g\n", &format!("{other} 0 1 Xx\n")) + &brush(&format!("{RGB_INK} 0 1 Xx\n")), layer("")),
+        (gradient(&other) + &brush(&format!("{RGB_INK} 0 1 Xx\n")), layer("")),
+        (unused_brush_art.clone() + &gradient(RGB_INK), layer("")),
+        (
+            brush_art("Tile one", 4.0).replace("0 g\n", &format!("{other} 0 1 Xx\n"))
+                + &plugin_object(PATTERN_BRUSH, "Fence", FENCE)
+                + &gradient(RGB_INK),
+            layer(""),
+        ),
+        (symbols(&symbol("Outer", &(symbol("Inner", &other_used, 5) + &dot()), 5)), layer(&used)),
+        (symbols(&symbol("Outer", &(unused_brush_art + &dot()), 5)), layer(&used)),
+        (brush(&(gradient(&other).replace("Fade", "Brush Fade") + "0 g\n")) + &gradient(RGB_INK), layer("")),
+        (symbols(&symbol("Dot", &(dot() + &versioned(&other_used)), 5)), layer(&used)),
+        (styles(&style("Inked", &other)) + &gradient(RGB_INK), layer("")),
+        (styles(&(style("Two", &other) + &style("One", RGB_INK))), layer("")),
+    ];
+    for (setup, after) in cases {
+        // Without the image, whose own swatch would take the values found for it.
+        let alone = read_ok(&format!("{CMYK_MODEL}{setup}{after}")).doc;
+        assert_eq!(alone.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK), "{setup}");
+        let r = read_all(CMYK_MODEL, &setup, &after);
+        assert_eq!(image_ink(&r), Some(INK_CMYK), "{setup}");
+        assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK), "{setup}");
+    }
+}
+
 /// A gradient whose name in the file is shown as the name of a color a later gradient's stop names
 /// is numbered: the color keeps its swatch.
 #[test]

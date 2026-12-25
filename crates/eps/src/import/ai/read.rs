@@ -342,21 +342,21 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
 pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, names);
+    let mut r = Reader::boxed(data, names, &[]);
     r.legacy_ai = true;
     r.read_as(large_canvas, page_art)
 }
 
 fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    Reader::boxed(data, names).read_as(large_canvas, page_art)
+    Reader::boxed(data, names, &[]).read_as(large_canvas, page_art)
 }
 
 impl<'a> Reader<'a> {
-    /// [`Self::with_names`] on the heap. An included EPS file is read while the reader of the file
+    /// [`Self::with_program_header`] on the heap. An included EPS file is read while the reader of the file
     /// around it waits, one inside another, so a reader isn't kept on the stack.
     #[inline(never)]
-    fn boxed(data: &'a [u8], encoding: NameEncoding) -> Box<Self> {
-        Box::new(Self::with_names(data, encoding))
+    fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Box<Self> {
+        Box::new(Self::with_program_header(data, encoding, program_colors))
     }
 
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
@@ -390,7 +390,7 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 /// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     let header = Reader::header_of(ps, names);
-    let mut r = Reader::boxed(data, names);
+    let mut r = Reader::boxed(data, names, &header.custom_colors);
     r.large_canvas = large_canvas.then_some(1.0);
     r.page_art = page_art;
     // A creator line of the editing data's own replaces this as it is read.
@@ -404,6 +404,90 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
     r.finish_boxed()
 }
 
+/// Whether the marker `m` ends what began with `begin` and ends with `end`, `depth` of its kind open
+/// inside it.
+fn closes(begin: &str, end: &str, depth: &mut usize, m: &str) -> bool {
+    if !begin.is_empty() && m == begin {
+        *depth += 1;
+    } else if m == end {
+        match depth.checked_sub(1) {
+            Some(d) => *depth = d,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// The colors of a CMYK document's named colors, found by [`swatch_names`] as it goes over the data.
+/// They come from other places than the names: also from symbols, but not from a section nested in a
+/// pattern, a symbol or brush art, whose colors the reader drops.
+struct InkScan {
+    colors: paint::ColorNames,
+    /// The nested section being passed over: its markers, and how many of its kind are open in it.
+    nested: Option<(&'static str, &'static str, usize)>,
+    /// Where the plug-in object being passed over starts.
+    plugin_at: Option<usize>,
+}
+
+impl InkScan {
+    /// Whether the section that starts with the marker `begin` is a pattern, a symbol or brush art.
+    fn defines(begin: &str) -> bool {
+        matches!(begin, "BeginPattern" | "BeginSymbol" | "BeginBrushPattern")
+    }
+
+    /// The top-level section `begin` starts at `at`.
+    fn begin(&mut self, begin: &str, at: usize) {
+        if Self::defines(begin) {
+            self.colors.end_definition();
+        }
+        match begin {
+            "BeginPattern" => self.colors.begin_pattern(),
+            "BeginSymbol" => self.colors.begin_symbol(),
+            "BeginBrushPattern" => self.colors.begin_brush_art(),
+            "BeginPluginObject" => self.plugin_at = Some(at),
+            _ => {}
+        }
+    }
+
+    /// The marker `m` in the top-level section `begin`.
+    fn marker(&mut self, begin: &str, m: &str) {
+        if let Some((b, e, depth)) = self.nested.as_mut() {
+            if closes(b, e, depth, m) {
+                self.nested = None;
+            }
+        } else if Self::defines(begin) {
+            self.nested = types::SKIPPED.iter().find(|(b, _)| *b == m).map(|(b, e)| (*b, *e, 0));
+        }
+    }
+
+    /// The top-level section `begin` of the data `lex` reads ends at `end`.
+    fn end(&mut self, begin: &str, lex: &Lexer<'_>, end: usize) {
+        if begin == "BeginBrushPattern" {
+            self.colors.end_brush_art();
+        }
+        if Self::defines(begin) {
+            self.colors.end_definition();
+        }
+        if let Some(at) = self.plugin_at.take() {
+            self.colors.plugin_object(lex.slice(at, end));
+        }
+        self.nested = None;
+    }
+
+    /// The token `tok`, in the top-level section `section`.
+    fn token(&mut self, tok: &Tok<'_>, section: Option<&str>) {
+        if self.nested.is_some() || self.plugin_at.is_some() {
+            return;
+        }
+        self.colors.place = match section {
+            Some("BeginBrushPattern") => paint::ColorPlace::BrushArt,
+            Some("BeginArtStyles" | "BeginArtStyleList") => paint::ColorPlace::Styles,
+            _ => paint::ColorPlace::Art,
+        };
+        self.colors.token(tok.clone());
+    }
+}
+
 /// The names the gradients and patterns of the editing data `data` get in the document
 /// ([`ShownNames`]), with the names its other swatches can have reserved first: Registration, the
 /// default swatches of both color modes when the palette the reader keeps is missing or empty, the
@@ -411,28 +495,34 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
 /// and patterns. Names come only from what the reader reads: not from the alternates of versioned
 /// content, the prolog, resources, sections it skips (such as symbols and the text document) or
 /// what follows the trailer. The palette the reader keeps is the last one outside those and the
-/// sections it reads on their own. Names that aren't UTF-8 are read in `encoding`.
-fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8]>) {
+/// sections it reads on their own. Names that aren't UTF-8 are read in `encoding`. With them, the
+/// first art styles section, and the [`obj::Names`] to read the data with, which hold the
+/// document's color model and, in a CMYK document, the colors of its named colors, those only
+/// symbols' art has too ([`Reader::with_names`] adds the header and style colors).
+fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8]>, obj::Names) {
+    let (found, complete) = scan_swatch_names(data, encoding, None);
+    if complete { found } else { scan_swatch_names(data, encoding, Some(true)).0 }
+}
+
+/// [`swatch_names`] in one pass, and whether it is complete: not when the last color model the data
+/// gives is CMYK but comes after content already passed over in another one. `cmyk` is the
+/// document's color model when it is known, whatever the data gives.
+fn scan_swatch_names(data: &[u8], encoding: NameEncoding, cmyk: Option<bool>) -> ((ShownNames, Option<&[u8]>, obj::Names), bool) {
     /// The sections the reader reads on their own whose definitions and colors it keeps.
     const READ_APART: &[&str] = &["BeginPattern", "BeginBrushPattern", "BeginPluginObject", "BeginArtStyles", "BeginArtStyleList"];
-    /// Whether the marker `m` ends what began with `begin` and ends with `end`, `depth` of its kind
-    /// open inside it.
-    fn closes(begin: &str, end: &str, depth: &mut usize, m: &str) -> bool {
-        if !begin.is_empty() && m == begin {
-            *depth += 1;
-        } else if m == end {
-            match depth.checked_sub(1) {
-                Some(d) => *depth = d,
-                None => return true,
-            }
-        }
-        false
-    }
     let mut names = ShownNames::default();
     names.reserve(vectorcraft_color::swatch::REGISTRATION);
     // The reader reads these names again, and keeps the notes on them.
     let mut decoder = obj::Names::new(encoding);
     let mut colors = paint::ColorNames::new(encoding);
+    let mut inks = InkScan { colors: paint::ColorNames::inks(encoding), nested: None, plugin_at: None };
+    if let Some(cmyk) = cmyk {
+        decoder.cmyk = cmyk;
+        colors.set_cmyk(cmyk);
+        inks.colors.set_cmyk(cmyk);
+    }
+    // Content was passed over while the color model wasn't CMYK: its inks aren't in `inks`.
+    let mut without_inks = false;
     let mut lex = Lexer::new(data);
     // What the reader skips wherever it is (the marker of one of its kind nested in it, its end
     // marker, how many are open inside it, and where reading goes on when it doesn't end), the
@@ -477,7 +567,7 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
                         palette = Some(lex.slice(at, before));
                         palette_at = None;
                     }
-                } else if m.starts_with("Alternate_Content") && section.is_none_or(|s| s.3) {
+                } else if m.starts_with("Alternate_Content") && section.is_none_or(|s| s.3 || s.0 == "BeginSymbol") {
                     skip = Some(("Begin_Content_if_version_gt", "End_Versioned_Content", 0, Some(lex.offset())));
                     versioned = Some(dictionaries.clone());
                 } else if m == "%BeginProlog" {
@@ -485,10 +575,12 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
                 } else if m == "%BeginResource" {
                     skip = Some(("", "%EndResource", 0, None));
                 } else if let Some((begin, end, depth, _)) = section.as_mut() {
+                    inks.marker(begin, m);
                     if closes(begin, end, depth, m) {
                         if let Some(at) = styles_at.take().filter(|_| *begin == "BeginArtStyles") {
                             styles = Some(lex.slice(at, before));
                         }
+                        inks.end(begin, &lex, before);
                         section = None;
                     }
                 } else if m == "BeginPalette" {
@@ -496,8 +588,15 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
                 } else if let Some((begin, end)) = types::SKIPPED.iter().find(|(b, _)| *b == m) {
                     section = Some((begin, end, 0, READ_APART.contains(begin)));
                     head = m == "BeginPattern";
+                    inks.begin(begin, lex.offset());
                     if m == "BeginArtStyles" && styles.is_none() {
                         styles_at = Some(lex.offset());
+                    }
+                } else if let Some(model) = cmyk_model(&line) {
+                    if cmyk.is_none() {
+                        decoder.cmyk = model;
+                        colors.set_cmyk(model);
+                        inks.colors.set_cmyk(model);
                     }
                 } else if matches!(m, "%PageTrailer" | "%Trailer") {
                     break;
@@ -505,7 +604,7 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
                 continue;
             }
             // A palette's names are those of the palette kept, as the palette reads them.
-            _ if skip.is_some() || palette_at.is_some() || section.is_some_and(|s| !s.3) => continue,
+            _ if skip.is_some() || palette_at.is_some() || section.is_some_and(|s| !s.3 && s.0 != "BeginSymbol") => continue,
             Tok::Str(s) | Tok::Hex(s) if std::mem::take(&mut head) => {
                 let text = decoder.bytes(s);
                 if !text.contains('\n') {
@@ -514,7 +613,14 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
             }
             _ => {}
         }
-        colors.token(t.tok);
+        if decoder.cmyk {
+            inks.token(&t.tok, section.map(|s| s.0));
+        } else {
+            without_inks = true;
+        }
+        if section.is_none_or(|s| s.3) {
+            colors.token(t.tok);
+        }
     }
     colors.gradients.iter().filter(|n| !n.contains('\n')).for_each(|n| names.reserve(n));
     let palette = palette.map(|p| super::palette::palette(p, &mut decoder)).unwrap_or_default();
@@ -530,7 +636,8 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
     }
     palette.own_names().for_each(|n| names.reserve(n));
     colors.names.iter().for_each(|n| names.reserve(n));
-    (names, styles)
+    let complete = !(decoder.cmyk && without_inks);
+    ((names, styles, inks.colors.into_names(&palette)), complete)
 }
 
 /// What the brushes and brush art read so far give a brushed stroke.
@@ -916,6 +1023,12 @@ fn marker(c: &str) -> &str {
     word.strip_prefix("AI").map(|r| r.trim_start_matches(|ch: char| ch.is_ascii_digit())).and_then(|r| r.strip_prefix('_')).unwrap_or(word)
 }
 
+/// Whether the document's color model that the comment `c` gives (`AI9_ColorModel: 2`) is CMYK; `None`
+/// for another comment.
+fn cmyk_model(c: &str) -> Option<bool> {
+    c.strip_prefix("AI9_ColorModel:").map(|v| v.trim() == "2")
+}
+
 /// Is `name` that of a text slot for type that a look draws ([`document::LOOK_SLOT`])?
 pub(crate) fn is_look_slot(name: Option<&str>) -> bool {
     name == Some(document::LOOK_SLOT)
@@ -958,14 +1071,33 @@ pub(crate) fn clip_by_type(
 impl<'a> Reader<'a> {
     /// A reader of the editing data `data` as a whole, with the names its gradients and patterns
     /// get in the document and its art styles found first ([`swatch_names`]): the symbols defined
-    /// before the art styles section use them too. Names that aren't UTF-8 are read in `encoding`.
+    /// before the art styles section use them too. The document's color model and the CMYK colors its
+    /// named colors have are found first as well: an image or a mesh can use an ink before the art
+    /// that gives its CMYK values. Names that aren't UTF-8 are read in `encoding`.
     fn with_names(data: &'a [u8], encoding: NameEncoding) -> Self {
+        Self::with_program_header(data, encoding, &[])
+    }
+
+    /// [`Self::with_names`] for editing data kept apart from its program, whose header gives the custom
+    /// colors `program_colors`: they count after those of the data's own header.
+    fn with_program_header(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Self {
         let mut r = Self::new(data);
-        r.names = obj::Names::new(encoding);
-        let (names, styles) = swatch_names(data, encoding);
+        let (names, styles, colors) = swatch_names(data, encoding);
         r.global_names = names;
+        r.names = colors;
         if let Some(section) = styles {
             r.styles = super::style::art_styles_in(section, &mut r.names);
+        }
+        if r.names.cmyk {
+            let of_type: Vec<_> =
+                r.type_colors().into_iter().filter_map(|(_, (_, named))| named.as_ref()).map(|n| (n.name.clone(), n.color)).collect();
+            r.names.add_inks(of_type.into_iter());
+            let mut header = Self::header_of(data, encoding);
+            header.extend_custom_colors(program_colors.iter().cloned());
+            // An RGB one keeps its place, as its swatch does: [`obj::Names::ink`] gives only CMYK colors.
+            r.names.add_inks(header.custom_colors.into_iter().map(|n| (n.name, n.color)));
+            let inks: Vec<_> = r.style_colors().map(|n| (n.name.clone(), n.color)).collect();
+            r.names.add_inks(inks.into_iter());
         }
         r
     }

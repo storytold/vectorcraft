@@ -9,7 +9,7 @@ use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
     PatternHead, Place, Raster, SKIPPED, SymbolHead, TypeLeftPlain, VERSIONED_UNENDED,
 };
-use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
+use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
@@ -278,8 +278,8 @@ impl<'a> Reader<'a> {
             self.template = four(v).or(self.template);
         } else if let Some(v) = line.strip_prefix("AI24_LargeCanvasScale:") {
             self.large_canvas_scale(v);
-        } else if let Some(v) = line.strip_prefix("AI9_ColorModel:") {
-            self.color_model = Some(v.trim() == "2");
+        } else if let Some(cmyk) = super::cmyk_model(line) {
+            self.color_model = Some(cmyk);
         }
         Ok(())
     }
@@ -422,7 +422,7 @@ impl<'a> Reader<'a> {
             Legacy::Yes(def) => return self.define_legacy_pattern(&def),
         }
         let mut sub = Reader::new(section);
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
         sub.tile_images_about_canvas = self.illustrator_creator || (self.symbols_own_size && self.pattern_raster_canvas);
@@ -458,7 +458,7 @@ impl<'a> Reader<'a> {
     /// tile's box (`_ &`). Each layer starts from the state the definition starts with.
     fn define_legacy_pattern(&mut self, def: &LegacyPattern) {
         let mut sub = Reader::new(b"");
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead { taken: true, name: self.names.bytes(&def.name), tile: Some(def.tile) });
         sub.gradients = std::mem::take(&mut self.gradients);
@@ -682,7 +682,7 @@ impl<'a> Reader<'a> {
             _ => return,
         };
         let mut sub = Reader::new(section);
-        sub.names = super::obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
@@ -933,7 +933,7 @@ impl<'a> Reader<'a> {
         let Some(Tok::Str(name) | Tok::Hex(name)) = lex.next_token().map(|t| t.tok) else { return };
         let name = self.names.bytes(&name);
         let mut sub = Reader::new(lex.slice(lex.offset(), section.len()));
-        sub.names = obj::Names::new(self.names.encoding);
+        sub.names = self.names.part();
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
         sub.in_brush_art = true;
@@ -1018,12 +1018,10 @@ impl<'a> Reader<'a> {
     pub(super) fn take_head(&mut self, mut vals: Vec<V>) -> Vec<V> {
         let Some(head) = self.pattern.as_mut().filter(|h| !h.taken) else { return vals };
         head.taken = true;
-        let Some(at) = vals.iter().position(|v| matches!(v, V::Str(_))) else { return vals };
-        let tile = Self::nums(vals.get(at + 1..at + 5).unwrap_or_default());
-        let [x0, y0, x1, y1] = tile.as_slice() else { return vals };
+        let Some((at, [x0, y0, x1, y1])) = paint::pattern_head(&vals) else { return vals };
         let Some(name) = vals.get(at).and_then(|v| self.names.text(v)) else { return vals };
         head.name = name;
-        head.tile = Some(Rect::new(*x0, *y0, *x1, *y1));
+        head.tile = Some(Rect::new(x0, y0, x1, y1));
         vals.split_off(at + 5)
     }
 }

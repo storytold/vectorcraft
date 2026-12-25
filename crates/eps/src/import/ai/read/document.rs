@@ -749,8 +749,16 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
 }
 
 impl Reader<'_> {
+    /// The swatch colors of the styles that are one paint, which the text document's characters name
+    /// for their fills and strokes, in the order of the styles' names.
+    pub(super) fn type_colors(&self) -> Vec<(&String, &(Paint, Option<super::Named>))> {
+        let mut colors: Vec<_> = self.styles.iter().filter_map(|(style, st)| Some((style, st.simple_color.as_ref()?))).collect();
+        colors.sort_by_key(|(style, _)| *style);
+        colors
+    }
+
     /// Style-only ink definitions, in a stable order after artwork and header definitions.
-    fn style_colors(&self) -> impl Iterator<Item = &super::Named> {
+    pub(super) fn style_colors(&self) -> impl Iterator<Item = &super::Named> {
         let mut styles: Vec<_> = self.styles.iter().collect();
         styles.sort_by_key(|(name, _)| *name);
         styles.into_iter().flat_map(|(_, style)| &style.named)
@@ -906,7 +914,12 @@ impl<'a> Reader<'a> {
             self.ruler_units = outer.ruler_units;
         }
         self.names.absorb(outer.names);
-        for n in outer.custom_colors {
+        self.extend_custom_colors(outer.custom_colors);
+    }
+
+    /// Add custom colors up to the header's limit, keeping the first definition of each name.
+    pub(super) fn extend_custom_colors(&mut self, colors: impl IntoIterator<Item = super::Named>) {
+        for n in colors {
             if self.custom_colors.len() < super::directives::MAX_CUSTOM_COLORS && !self.custom_colors.iter().any(|c| c.name == n.name) {
                 self.custom_colors.push(n);
             }
@@ -1702,11 +1715,7 @@ impl<'a> Reader<'a> {
             }
             None => false,
         };
-        // The swatch colors of the styles that are one paint, which the text document's characters
-        // name for their fills and strokes, in the order of the styles' names.
-        let mut type_colors: Vec<(&String, &(Paint, Option<super::Named>))> =
-            self.styles.iter().filter_map(|(style, st)| Some((style, st.simple_color.as_ref()?))).collect();
-        type_colors.sort_by_key(|(style, _)| *style);
+        let type_colors = self.type_colors();
         let type_named: Vec<super::Named> = type_colors.iter().filter_map(|(_, (_, named))| named.clone()).collect();
         let renamed = self.file_swatches(&mut doc, own_palette, &type_named);
         let type_colors: Vec<(String, Paint)> = type_colors
