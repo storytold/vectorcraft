@@ -36,8 +36,9 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
-    /// How far [`crate::DocState::rollbacks`] advanced while commands ran with the preview set aside that is on show
-    /// again as it was ([`crate::Session::put_back_interaction`]): what the preview made kept its IDs.
+    /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
+    /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
+    /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.
     pub(crate) resumed_rollbacks: u64,
     /// How often previews had been taken back ([`Interaction::taken_back`]) when the interaction was kept, or
     /// [`Interaction::NOT_KEPT`]. A file read for a layer or group that only a preview has made shares it

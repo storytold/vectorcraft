@@ -1,6 +1,7 @@
 use super::error::{EngineError, Result};
 use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
+use super::swatch_state::SwatchEdit;
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
 /// Rollback tracks edits separately from explicit choices, retaining their order and chosen root.
@@ -115,13 +116,19 @@ pub struct DocState {
     /// (`variable.highlight`). A name, so renaming a variable moves the highlight with it.
     pub variables_highlight: Option<String>,
     /// The character settings chosen with no type selected, which the Type tools give the type they
-    /// make next: the attributes that differ from `[Normal Character Style]`, in the form
-    /// `charStyle.new` takes (`text.newTypeStyle`). Kept while the document is open: not saved, not
-    /// undoable.
+    /// make next: the attributes that differed from what the Normal character and paragraph styles
+    /// give when they were chosen, in the form `charStyle.new` takes (`text.newTypeStyle`). Kept
+    /// while the document is open: not saved, not undoable.
     pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     /// The order of the Variables panel's list: the column it is sorted by, and whether it is
     /// reversed. Panel state: not saved, not undoable (`variable.sort`).
     pub variables_sort: cmd::VariableSort,
+    /// The names of the swatches selected in the Swatches panel, those of its selected color groups
+    /// included, which the UI keeps current before each command and script it runs: a script's
+    /// `swatches.getSelected()` reads them. Empty without a window, and in every document but the
+    /// active one. Renames and deletions made since are followed
+    /// ([`DocState::follow_swatch_edit`]). Panel state: not saved, not undoable.
+    pub selected_swatches: std::collections::BTreeSet<String>,
     /// Isolation mode container.
     pub isolation: Option<NodeId>,
     /// Edit-driven exits and explicit choices used to restore canceled isolation changes.
@@ -178,9 +185,9 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
-    /// The next free node ID left each time leaving symbol editing with no change took back the step
-    /// that entered it: what that step made had this ID or a later one, which new nodes can take.
-    pub(crate) symbol_entries_taken_back: Vec<u64>,
+    /// The node IDs freed each time leaving symbol editing with no change took back the step that
+    /// entered it: what that step made had one of these, which new nodes can take.
+    pub(crate) symbol_entries_taken_back: Vec<std::ops::Range<u64>>,
     /// Identity stamps for recorded SVG Source targets, kept through ordinary deletion for Undo.
     pub(crate) svg_source_targets: std::collections::BTreeMap<NodeId, u64>,
     /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
@@ -702,6 +709,7 @@ impl DocState {
             variables_highlight: None,
             new_type_attrs: Default::default(),
             variables_sort: Default::default(),
+            selected_swatches: Default::default(),
             isolation: None,
             isolation_changes: Default::default(),
             global_edit: None,
@@ -925,6 +933,11 @@ impl DocState {
     /// are not edits to save don't count, [`DocState::same_content`]).
     pub fn is_dirty(&self) -> bool {
         !self.same_content(&self.saved_doc)
+    }
+    /// Whether `doc`, the document now or the one a preview on show started from, has the content of
+    /// the saved one.
+    pub(crate) fn is_saved(&self, doc: &Arc<Document>) -> bool {
+        self.unsaved_changes.same(&self.saved_doc, doc)
     }
     /// Record the current document as saved.
     pub fn mark_saved(&mut self) {
@@ -1187,6 +1200,15 @@ impl DocState {
         Some(it)
     }
 
+    /// Notes that a failed command put back the preview on show when [`DocState::rollbacks`] was `before`:
+    /// what that preview made kept its IDs through the advances since.
+    pub(crate) fn note_preview_put_back(&mut self, before: u64) {
+        let advanced = self.rollbacks.saturating_sub(before);
+        if let Some(it) = &mut self.interaction {
+            it.resumed_rollbacks += advanced;
+        }
+    }
+
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
         if let Some(it) = self.discard_interaction() {
@@ -1298,6 +1320,21 @@ impl DocState {
     pub(crate) fn drop_stale_variables_highlight(&mut self) {
         if self.variables_highlight.as_ref().is_some_and(|h| self.doc.variables.variable(h).is_none()) {
             self.variables_highlight = None;
+        }
+    }
+    /// [`DocState::selected_swatches`] after `edit`: a renamed swatch stays selected, and a removed
+    /// one is not selected again when Undo brings it back or another swatch takes its name.
+    pub(crate) fn follow_swatch_edit(&mut self, edit: &SwatchEdit) {
+        match edit {
+            SwatchEdit::Rename { from, to } => {
+                if self.selected_swatches.remove(from) {
+                    self.selected_swatches.insert(to.clone());
+                }
+            }
+            SwatchEdit::Presence { name, present: false, .. } => {
+                self.selected_swatches.remove(name);
+            }
+            SwatchEdit::Presence { .. } => {}
         }
     }
     /// Count the document as modified, as if never saved (a document restored by Data Recovery).

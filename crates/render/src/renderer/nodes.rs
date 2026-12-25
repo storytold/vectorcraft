@@ -567,6 +567,7 @@ impl Renderer {
         self.forget_wide_layers(|_| true);
         self.fx_geom.clear();
         self.fx_stages.clear();
+        self.fx_reach.clear();
         self.fx_arts.clear();
         self.clips.clear();
         self.clip_paints.clear();
@@ -611,6 +612,7 @@ impl Renderer {
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));
+            self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
             self.shown_bounds
                 .retain(|_, e| e.0.upgrade().is_some_and(|n| !holds_plugin_effect(&n) && !holds_instance(&n) && !crate::holds_placed_document(&n)));
             self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
