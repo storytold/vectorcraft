@@ -2522,7 +2522,21 @@ mod tests {
         };
         d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(BlendMode::Multiply, false)) });
         d.symbols.push(Symbol { dynamic: false, name: "Inks".into(), art: Arc::new(square(BlendMode::Normal, true)) });
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(square(BlendMode::Multiply, false))]));
         let instance = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        // The blend mode of the fill that stains an instance is not drawn.
+        let mut stained = instance("Inks");
+        stained.appearance = square(BlendMode::Multiply, false).appearance;
+        // An overprinting fill under tiles that blend, `x` to the right. Placed too far away for a
+        // tiling pattern, they are written one by one.
+        let far = 2.0 * super::super::exporter::MAX_COORD;
+        let tiled = |x: f64, opacity: f32| {
+            let mut n = square(BlendMode::Normal, true);
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::Pattern { pattern: "Tile".into(), xf: Affine::translate((x, 0.0)) });
+            fill.opacity = opacity;
+            n.appearance.items.push(AppearanceItem::Fill(fill));
+            n
+        };
         let mut image = Node::new(
             NodeId(0),
             NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
@@ -2545,8 +2559,16 @@ mod tests {
             ("a blending fill that overprints", square(BlendMode::Multiply, true), true, true),
             ("a symbol that blends", instance("Art"), true, true),
             ("a symbol that overprints", instance("Inks"), false, true),
+            ("a stained symbol that overprints", stained, false, true),
+            ("tiles that blend", tiled(0.0, 1.0), true, true),
+            ("translucent tiles that blend", tiled(0.0, 0.5), true, true),
+            ("tiles that blend, one by one", tiled(far, 1.0), true, true),
             ("an image that overprints as a whole", image, false, false),
         ];
+        // Translucent tiles written one by one are in a group of their own, which keeps their blending.
+        // The object opens one for its overprint.
+        let mut translucent = tiled(far, 0.5);
+        translucent.isolate = true;
         let settings = crate::PdfSettings::default();
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
@@ -2566,6 +2588,10 @@ mod tests {
                     assert_eq!(search.mixes, mixes && !grouped, "{case}");
                 }
             }
+            assert_eq!(exporter.isolates_paints(&translucent), overprints);
+            search.mixes = false;
+            assert!(!search.node(&translucent, true, 0), "overprints {overprints}");
+            assert!(!search.mixes, "overprints {overprints}");
         }
         // A flattened page that keeps overprinting as a setting of the paint opens no group for it, so it
         // mixes with what is below it.
@@ -2573,7 +2599,7 @@ mod tests {
         (exporter.overprint, exporter.flattened) = (true, true);
         let ungrouped = !exporter.groups_overprints();
         let mut search = BrushSearch { overprints: true, ungrouped, ..BrushSearch::new(&symbols, &brushes) };
-        for mut n in [square(BlendMode::Normal, true), instance("Inks")] {
+        for mut n in [square(BlendMode::Normal, true), instance("Inks"), translucent] {
             n.isolate = true;
             assert!(!exporter.isolates_paints(&n));
             search.mixes = false;

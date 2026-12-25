@@ -435,12 +435,13 @@ fn an_isolating_overprinting_object_opens_no_group_without_overprint_or_in_pdf_1
 
 /// Isolate Blending on an object in which nothing blends or overprints opens no isolated group: a
 /// path, one whose overprinting fill is hidden or a white that knocks out, one whose fill has a blend
-/// mode and no paint, and a symbol instance.
+/// mode and no paint, and a symbol instance, also with a fill in a blend mode, which only stains the
+/// symbol's art.
 #[test]
 fn an_isolating_object_without_blending_inside_opens_no_group() {
     use std::sync::Arc;
 
-    for case in ["path", "hidden overprint", "white overprint", "clear paint", "symbol"] {
+    for case in ["path", "hidden overprint", "white overprint", "clear paint", "symbol", "stained symbol"] {
         let mut d = orange();
         assert!(d.setup.discard_white_overprint);
         let mut n = multiplied(&mut d, true);
@@ -450,11 +451,16 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
             "hidden overprint" => (fill.overprint, fill.visible) = (true, false),
             "white overprint" => (fill.overprint, fill.paint) = (true, Paint::solid(Color::WHITE)),
             "clear paint" => (fill.blend, fill.paint) = (BlendMode::Multiply, Paint::None),
-            "symbol" => {
+            "symbol" | "stained symbol" => {
+                let mut stain = n.appearance.clone();
+                stain.fill_mut().unwrap().blend = BlendMode::Multiply;
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n) });
                 let xf = craft_geom::Affine::IDENTITY;
                 n = Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Art".into(), xf });
                 n.isolate = true;
+                if case == "stained symbol" {
+                    n.appearance = stain;
+                }
             }
             _ => {}
         }
