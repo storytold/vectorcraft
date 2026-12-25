@@ -2295,6 +2295,51 @@ fn distorted_repeaters_of_clipping_placed_documents_share_the_allowance() {
     drop(budget);
 }
 
+/// The copies of a Repeat are placed by its source without effects, as on the canvas and in Expand, and
+/// not by what the effects make of it.
+#[test]
+fn effects_of_a_repeated_object_do_not_move_the_copies() {
+    let square = |effect: Effect| {
+        let mut n = Node::path(NodeId(801), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), Appearance::default_art());
+        n.appearance.effects.push(effect);
+        Arc::new(n)
+    };
+    let boxes = |d: &Document| {
+        let mut out = vec![];
+        for l in &d.layers {
+            crate::expand_live_deep(Some(d), l).walk(&mut |c| {
+                if matches!(c.kind, NodeKind::Path { .. }) && c.appearance.has_drawn_fill() {
+                    out.extend(c.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i64)));
+                }
+            });
+        }
+        out
+    };
+    let grown = fx("path.offsetPath", json!({"offset": 10}));
+    let moved = fx("distort.transform", json!({"moveH": 30, "moveV": 10}));
+    let grid = |effect| vectorcraft_doc::RepeatSpec::grid(vec![square(effect)], 10.0, 10.0);
+    let row = boxes(&bake_document(&doc_with(Node::new(NodeId(800), NodeKind::Repeat(grid(grown.clone()))))).unwrap());
+    assert!([[90, 90, 150, 150], [140, 90, 200, 150]].iter().all(|b| row.contains(b)), "50 pt apart: {row:?}");
+    for effect in [grown, moved] {
+        let radial = vectorcraft_doc::RepeatSpec::radial(vec![square(effect.clone())], 5, Some(60.0));
+        let mirror = vectorcraft_doc::RepeatSpec::mirror(vec![square(effect.clone())], 90.0, 10.0);
+        let repeat = |spec| Node::new(NodeId(800), NodeKind::Repeat(spec));
+        let mut key = Node::new(NodeId(802), NodeKind::Repeat(grid(effect.clone())));
+        key.transform(Affine::translate((0.0, 200.0)), true);
+        let spec = Box::new(vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(NodeId(800), NodeKind::Blend { children: vec![square(effect.clone()), Arc::new(key)], spec });
+        let cases = [("grid", repeat(grid(effect.clone()))), ("radial", repeat(radial)), ("mirror", repeat(mirror)), ("blend", blend)];
+        for (what, n) in cases {
+            let live = doc_with(n);
+            let expanded = doc_with(crate::expanded_live_group(Some(&live), live.node(NodeId(800)).unwrap()));
+            let baked = bake_document(&live).unwrap();
+            assert_eq!(boxes(&baked), boxes(&bake_document(&expanded).unwrap()), "{what} {}", effect.id);
+            // The canvas doesn't let the copies knock each other out in a knockout group.
+            assert_eq!(baked.node(NodeId(800)).unwrap().knockout == Knockout::Off, what != "blend", "{what}");
+        }
+    }
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(

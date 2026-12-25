@@ -64,9 +64,13 @@ pub fn needs_bake(n: &Node) -> bool {
 
 /// Does `n` itself need baking, whatever its members need?
 fn needs_own_bake(n: &Node) -> bool {
+    has_adjustment(n) || reshapes_own(n)
+}
+
+/// Does baking `n` itself do more than recolor it?
+fn reshapes_own(n: &Node) -> bool {
     crate::has_revolve(n)
         || crate::has_solid(n)
-        || has_adjustment(n)
         || has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || has_pathfinder(n)
@@ -159,17 +163,25 @@ thread_local! {
     /// Repeaters it bakes, with the live objects in their copies and in nested bakes, may still
     /// generate ([`charged_to_repeaters`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The objects that the other Repeats a bake expands ([`bake_repeat`]) may still generate, out of
+    /// [`vectorcraft_doc::live::MAX_GENERATED`].
+    static REPEATS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(vectorcraft_doc::live::MAX_GENERATED) };
     /// Whether [`charged_to_repeaters`] is baking a distorted Repeater, whose copies' own
     /// distorted Repeaters are charged to that Repeater's allowance.
     static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Starts [`REPEATER_LEFT`] for the outermost bake on this thread and ends it with that bake.
+/// Starts [`REPEATER_LEFT`] and [`REPEATS_LEFT`] for the outermost bake on this thread, and ends the
+/// first with that bake.
 struct RepeaterBudget(bool);
 
 impl RepeaterBudget {
     fn enter() -> Self {
-        Self(REPEATER_LEFT.with(|c| c.get().is_none() && c.replace(Some(vectorcraft_doc::live::MAX_GENERATED)).is_none()))
+        let outermost = REPEATER_LEFT.with(|c| c.get().is_none() && c.replace(Some(vectorcraft_doc::live::MAX_GENERATED)).is_none());
+        if outermost {
+            REPEATS_LEFT.with(|c| c.set(vectorcraft_doc::live::MAX_GENERATED));
+        }
+        Self(outermost)
     }
 }
 
@@ -529,10 +541,62 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
         return None;
     }
-    let mut m = crate::expanded_live_group(Some(d), n);
+    let m = with_own_look(crate::expanded_live_group(Some(d), n), n);
+    Some(bake_node(d, &m).unwrap_or(m))
+}
+
+/// `m`, the art of live object `n`, with the effects and attributes of `n`, and in its part as a clipping
+/// path or a member of a compound shape. A blend alone lets its members knock each other out; elsewhere
+/// the knockout between them is off, as the canvas draws them.
+fn with_own_look(mut m: Node, n: &Node) -> Node {
     m.appearance.effects.extend(n.appearance.effects.iter().cloned());
     m.extras_mut().attrs = n.extras().attrs.clone();
-    m.knockout = Knockout::Off;
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        m.knockout = Knockout::Off;
+    }
+    if n.is_clipping_path() {
+        m.set_clipping_path(true);
+    }
+    if m.extras().shape_mode != n.extras().shape_mode {
+        m.extras_mut().shape_mode = n.extras().shape_mode;
+    }
+    m
+}
+
+/// Repeat `n` as the group of its copies, each baked, when baking can change the size or place of
+/// something in its source, and a blend or envelope that holds such a Repeat as its art, baked. The
+/// canvas places the copies by the source without its effects, and then applies the effects to each
+/// copy; a writer that expands a Repeat of a baked source would place them by what the effects made of
+/// it. `None` for other objects, for a distorted Repeater ([`bake_distorted_repeater`]), inside an
+/// object the export leaves out ([`UNWRITTEN`]), for an envelope in a clipping path, which the writers
+/// evaluate as a region, and when the art does not fit in what the Repeats of the
+/// bake may generate ([`REPEATS_LEFT`]).
+fn bake_repeat(d: &mut Document, n: &Node) -> Option<Node> {
+    fn reshapes(n: &Node) -> bool {
+        reshapes_own(n) || n.children().is_some_and(|ch| ch.iter().any(|c| reshapes(c)))
+    }
+    fn holds(n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Repeat(r) if !r.distorted() => reshapes(n) || placed_symbol_in(n, false),
+            _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds(c))),
+        }
+    }
+    if !matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. })
+        || is_distorted_repeater(n)
+        || UNWRITTEN.with(std::cell::Cell::get)
+        || (baking_clipping_path() && matches!(n.kind, NodeKind::Envelope { .. }))
+        || !holds(n)
+    {
+        return None;
+    }
+    let mut left = REPEATS_LEFT.with(std::cell::Cell::get);
+    let (m, _) = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+        let m = crate::expanded_live_group(Some(d), n);
+        let made = m.count_with_masks();
+        (m, made)
+    })?;
+    REPEATS_LEFT.with(|c| c.set(left));
+    let m = with_own_look(m, n);
     Some(bake_node(d, &m).unwrap_or(m))
 }
 
@@ -938,7 +1002,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if let Some(m) = keeping_type.or_else(|| evaluate_container(Some(d), n)) {
         return Some(bake_pieces(d, m));
     }
-    if let Some(m) = bake_distorted_repeater(d, n) {
+    if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_repeat(d, n)) {
         return Some(m);
     }
     if let Some(ch) = n.children() {
