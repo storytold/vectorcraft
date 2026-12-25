@@ -5,7 +5,7 @@ use super::compare::{
 use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
-    TEXT_LEFT_OUT, TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
+    TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
     InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_text_objects, symbol_type_made, symbols_hold_type,
@@ -1430,29 +1430,27 @@ fn page_node_has_drawing_state(node: &Node) -> bool {
         || !node.appearance.effects.is_empty()
 }
 
-/// The visible art of `node` with its bounds, those of an outline in `lines` its stroke's: the art
-/// of an object that a stretched line reaches out of has the line too.
-fn index_page(node: &Arc<Node>, pages: &[Rect], moves: &[Affine], lines: &LineStrokes, art: &mut Vec<PageArt>, stateful_ancestor: bool) {
-    if !node.visible {
-        return;
-    }
-    let start = art.len();
-    let mut indexed = false;
-    if let Some(bounds) = lines.get(&node.id).unwrap_or(node).visual_bounds() {
-        let page = page_for(bounds, pages);
-        if let Some(shift) = moves.get(page) {
-            art.push(PageArt { node: Arc::clone(node), bounds: shift.transform_rect_bbox(bounds), page, end: start + 1, stateful_ancestor });
-            indexed = true;
+/// The visible art of `nodes` with its bounds, those of an outline in `lines` its stroke's: the art
+/// of an object that a stretched line reaches out of has the line too. A fill and its outlined line
+/// have the same bounds ([`box_with_line`]), so an object has both or neither.
+fn index_page(nodes: &[Arc<Node>], pages: &[Rect], moves: &[Affine], lines: &LineStrokes, art: &mut Vec<PageArt>, stateful_ancestor: bool) {
+    for (at, node) in nodes.iter().enumerate().filter(|(_, n)| n.visible) {
+        let start = art.len();
+        let mut indexed = false;
+        if let Some(bounds) = box_with_line(nodes, at, |n| lines.get(&n.id).unwrap_or(n).visual_bounds()) {
+            let page = page_for(bounds, pages);
+            if let Some(shift) = moves.get(page) {
+                art.push(PageArt { node: Arc::clone(node), bounds: shift.transform_rect_bbox(bounds), page, end: start + 1, stateful_ancestor });
+                indexed = true;
+            }
         }
-    }
-    if let Some(children) = node.children() {
-        for child in children {
-            index_page(child, pages, moves, lines, art, stateful_ancestor || page_node_has_drawing_state(node));
+        if let Some(children) = node.children() {
+            index_page(children, pages, moves, lines, art, stateful_ancestor || page_node_has_drawing_state(node));
         }
-    }
-    let end = art.len();
-    if indexed && let Some(entry) = art.get_mut(start) {
-        entry.end = end;
+        let end = art.len();
+        if indexed && let Some(entry) = art.get_mut(start) {
+            entry.end = end;
+        }
     }
 }
 
@@ -1684,9 +1682,7 @@ fn replace_unread(
         if layer.visible
             && let Some(children) = layer.children()
         {
-            for child in children {
-                index_page(child, &source_pages, &moves, &frame.lines, &mut art, false);
-            }
+            index_page(children, &source_pages, &moves, &frame.lines, &mut art, false);
         }
     }
     let mut by_x: Vec<usize> = (0..art.len()).collect();
@@ -4108,6 +4104,40 @@ mod candidate_tests {
         *doc.node_mut(id).unwrap() = narrow;
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on an artboard that has no page");
+    }
+
+    /// An unread object is replaced by a filled shape of the page and its outlined line together: by
+    /// neither when the line's stroke reaches out of the object, though the fill doesn't.
+    #[test]
+    fn a_fill_and_its_outlined_line_replace_an_unread_object_together() {
+        use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+        let shape = Rect::new(20.0, 20.0, 60.0, 60.0);
+        let replaced = |weight: f64| {
+            let mut doc = Document::new(100.0, 100.0);
+            let id = doc.alloc_id();
+            doc.insert(Some(doc.layers[0].id), 0, Node::path(id, craft_geom::shapes::rectangle(shape), Default::default())).unwrap();
+            let mut page = Document::new(100.0, 100.0);
+            let layer = page.layers[0].id;
+            let black = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            let art = |id: NodeId, name: &str, (fill, stroke, weight)| {
+                let look = vectorcraft_doc::Appearance::basic(fill, stroke, weight);
+                let mut n = Node::path(id, craft_geom::shapes::rectangle(shape), look);
+                n.name = Some(name.into());
+                n
+            };
+            let filled = || (black(), vectorcraft_color::Paint::None, 0.0);
+            let (fill, line) = (page.alloc_id(), page.alloc_id());
+            page.insert(Some(layer), 0, art(fill, STROKED_FILL, filled())).unwrap();
+            page.insert(Some(layer), 1, art(line, LINE_OUTLINE, filled())).unwrap();
+            let mut frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let stroke = art(line, LINE_OUTLINE, (vectorcraft_color::Paint::None, black(), weight));
+            frame.lines.insert(line, Arc::new(stroke));
+            replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new())
+                .map(|_| doc.node(id).and_then(Node::children).map_or(0, Vec::len))
+        };
+        // The stroke reaches half its weight out of the shape, whose bounds allow for 1 pt.
+        assert_eq!(replaced(1.0), Ok(2));
+        assert_eq!(replaced(10.0), Err("an unread object's page art wasn't found in its bounds".into()));
     }
 
     /// A nested placeholder's corner cannot replace its readable sibling.

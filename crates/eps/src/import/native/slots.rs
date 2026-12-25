@@ -172,23 +172,38 @@ pub(super) const OUTLINE_REACH: f64 = 6.0;
 /// (`graphics::Out::line_strokes`).
 pub(super) type LineStrokes = HashMap<NodeId, Arc<Node>>;
 
-/// Does `n` look like part of a text object's outline: a path with a stroke, or the outline of one
-/// ([`LINE_OUTLINE`]), inside `around`?
-fn outlines(n: &Node, around: Rect) -> bool {
-    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && (n.name.as_deref() == Some(LINE_OUTLINE)
-            || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0)))
-        && n.visual_bounds().is_some_and(|b| {
-            let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
-            b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
-        })
+/// The other part of a shape that the page draws as a fill ([`STROKED_FILL`]) and the outline of its
+/// line ([`LINE_OUTLINE`]) right after it, where `nodes[at]` is one of the two.
+fn fill_or_line(nodes: &[Arc<Node>], at: usize) -> Option<&Arc<Node>> {
+    let n = nodes.get(at)?;
+    let (other, name) = match n.name.as_deref()? {
+        STROKED_FILL => (nodes.get(at + 1)?, LINE_OUTLINE),
+        LINE_OUTLINE => (nodes.get(at.checked_sub(1)?)?, STROKED_FILL),
+        _ => return None,
+    };
+    (other.name.as_deref() == Some(name) && other.visible == n.visible).then_some(other)
 }
 
-/// Is `n` the fill ([`STROKED_FILL`]) of a text object's outline whose stroke is `line`, the node
-/// after it, inside `around`? The line is a stroke of the whole path ([`LineStrokes`]), so the
-/// fill is inside too.
-fn fills_outline(n: &Node, line: Option<&Arc<Node>>, around: Rect) -> bool {
-    n.name.as_deref() == Some(STROKED_FILL) && line.is_some_and(|line| line.name.as_deref() == Some(LINE_OUTLINE) && outlines(line, around))
+/// The box that tells where `nodes[at]`, one of the page's nodes in painting order, belongs: its own
+/// in `bounds`, or for a fill and its outlined line ([`fill_or_line`]) the box round both, which
+/// belong together.
+pub(super) fn box_with_line(nodes: &[Arc<Node>], at: usize, bounds: impl Fn(&Arc<Node>) -> Option<Rect>) -> Option<Rect> {
+    let own = bounds(nodes.get(at)?)?;
+    Some(fill_or_line(nodes, at).and_then(bounds).map_or(own, |other| own.union(other)))
+}
+
+/// Does `nodes[at]` look like part of a text object's outline: a path with a stroke, the outline of
+/// one ([`LINE_OUTLINE`]) or the fill it goes with ([`fill_or_line`]), inside `around`?
+fn outlines(nodes: &[Arc<Node>], at: usize, around: Rect) -> bool {
+    nodes.get(at).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && (n.name.as_deref() == Some(LINE_OUTLINE)
+                || fill_or_line(nodes, at).is_some()
+                || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0)))
+    }) && box_with_line(nodes, at, |n| n.visual_bounds()).is_some_and(|b| {
+        let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
+        b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
+    })
 }
 
 /// How far apart (points) the baselines of two text nodes may be for them to be on one line.
@@ -232,7 +247,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, lines: &LineStrokes, s
         while start > free
             && let Some(p) = nodes.get(start - 1)
             && shows(p) == shows(n)
-            && (outlines(p, bounds) || (start < i && fills_outline(p, nodes.get(start), bounds)))
+            && outlines(nodes, start - 1, bounds)
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
@@ -245,8 +260,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, lines: &LineStrokes, s
                 && baseline(next)
                     .zip(nodes.get(start..=end).unwrap_or_default().iter().find_map(|m| baseline(m)))
                     .is_some_and(|(x, y)| (x - y).abs() <= SAME_LINE)
-                || outlines(next, bounds)
-                || fills_outline(next, nodes.get(end + 2).filter(|line| shows(line) == shows(n)), bounds))
+                || outlines(nodes, end + 1, bounds))
         {
             end += 1;
             bounds = bounds.union(b);
