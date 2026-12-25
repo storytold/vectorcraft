@@ -1304,6 +1304,42 @@ fn an_envelope_and_a_repeat_in_a_group_keep_their_3d_effects() {
     }
 }
 
+/// The solids of a live object in a group with a geometry effect show through each other whatever
+/// the Knockout Group of the object, as on the object alone. Without a 3D effect the art keeps the
+/// setting.
+#[test]
+fn a_live_members_solids_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], -50.0, -50.0);
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square_at_100())],
+        kind: Box::new(vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 0.0,
+        editing: false,
+    };
+    let mut front = square_at_100();
+    front.opacity = 0.5;
+    let blend = NodeKind::Blend { children: vec![Arc::new(square_at_100()), Arc::new(front)], spec: Default::default() };
+    let knockout = |kind: &NodeKind, own: Effect, set: Knockout| {
+        let mut member = with_effect(Node::new(NodeId(20), kind.clone()), own);
+        member.knockout = set;
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+        evaluate_container(None, &g).unwrap().children().unwrap()[0].knockout
+    };
+    for (what, kind) in [("repeat", NodeKind::Repeat(grid)), ("envelope", envelope), ("blend", blend)] {
+        for id in [crate::solids::EXTRUDE, crate::REVOLVE] {
+            for set in [Knockout::On, Knockout::Neutral] {
+                assert_eq!(knockout(&kind, effect(id, serde_json::json!({})), set), Knockout::Off, "{id} on the {what}, {set:?}");
+            }
+        }
+        if what != "blend" {
+            assert_eq!(knockout(&kind, scaled(50.0), Knockout::On), Knockout::On, "{what}");
+        }
+    }
+}
+
 /// A nested group's Pathfinder effect runs before the outer group's geometry effects: the back
 /// square minus the front one is 50 pt wide, and offset by 10 pt it is 70 pt (offsetting the
 /// squares first leaves 50 pt).

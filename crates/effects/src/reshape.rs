@@ -2119,11 +2119,11 @@ pub(crate) fn symbol_art_with(paint_doc: Option<&Document>, art: &Node, outline:
 /// or a repeat with a 3D effect keeps all of them in order on the group, as a group with one does
 /// ([`crate::group::members_as_drawn`]); any other live object draws flat, so its 3D effects are
 /// left out ([`builds_solid`]). An Intertwine takes no geometry effects of its own, so they are left
-/// out. The art keeps the Knockout Group of `n` ([`live_knockout`]). Type in the art stays type
-/// unless geometry effects, a 3D effect or a distorted Repeater reshape it. `None` when `n` has no
-/// visible effect. With `reserve`, live art is charged while it is generated, and what outlining
-/// type and the effects add to it once `n`'s art is made; a refusal gives an empty group. The other
-/// arguments are those of [`resolved`].
+/// out. The art keeps the Knockout Group of `n`, Off for the solids of 3D effects
+/// ([`live_knockout`]). Type in the art stays type unless geometry effects, a 3D effect or a
+/// distorted Repeater reshape it. `None` when `n` has no visible effect. With `reserve`, live art is
+/// charged while it is generated, and what outlining type and the effects add to it once `n`'s art
+/// is made; a refusal gives an empty group. The other arguments are those of [`resolved`].
 fn live_member_art(
     symbols: Option<&Document>,
     paint_doc: Option<&Document>,
@@ -2191,8 +2191,12 @@ fn builds_solid(n: &Node) -> bool {
 }
 
 /// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that a blend's
-/// Knockout On is Off when its steps show no knockout.
+/// Knockout On is Off when its steps show no knockout. That of the solids its 3D effects build is
+/// Off, as the canvas draws them on `n` itself.
 fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
+    if builds_solid(n) {
+        return vectorcraft_doc::Knockout::Off;
+    }
     if matches!(n.kind, NodeKind::Blend { .. }) && n.knockout == vectorcraft_doc::Knockout::On && !vectorcraft_doc::blend::knockout_shows(art) {
         return vectorcraft_doc::Knockout::Off;
     }
