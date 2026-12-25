@@ -431,6 +431,24 @@ fn reading_a_part_checks_the_heap_first() {
     }
 }
 
+/// An iterator that starts at one item of an array of simple items reserves no room for the others.
+#[test]
+fn an_iterator_at_one_item_counts_the_room_of_that_item() {
+    let mut realm = realm();
+    let packet = list_packet("new Array(30001).join(\"<rdf:li>v</rdf:li>\")");
+    realm
+        .run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} {packet} var one = m.iterator(0, NS, 'list[2]'), all = m.iterator(); 0"))
+        .unwrap();
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    // The copy of the property is counted as less than 3 MiB, and its 30,000 items as a tree take more
+    // than 4 MiB besides.
+    realm.set_limits(Limits { heap_bytes: baseline + (4 << 20), ..Limits::default() });
+    let result = realm.run("all.next(); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
+    realm.run("if (one.next().path !== 'ex:list[2]') throw new Error('another item'); 0").unwrap();
+}
+
 /// A text set in the `x-default` item is copied into each item that had its text. The copies take
 /// fuel and room before they are made.
 #[test]
