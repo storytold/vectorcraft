@@ -244,11 +244,12 @@ fn timings_content(app: &VectorcraftApp, format: &craft::i18n::Format, ui: &mut 
     });
 }
 
-/// The button that shows Constrain Angle's `angle` (degrees) while it is not 0. Returns whether it was clicked, which sets
-/// the angle back to 0 (`view.resetConstrainAngle`).
+/// The button that shows Constrain Angle's `angle` (degrees) to two decimals while it is not 0. An angle nearer to 0 than
+/// 0.01° shows as 0.01° or -0.01°, never as 0°. Returns whether it was clicked, which sets the angle back to 0
+/// (`view.resetConstrainAngle`).
 fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
-    let shown = Env::of(ui).units().text(UnitKind::Degrees, angle, 0..=2);
-    Button::new(format!("{}: {shown}", tl!("Constrain Angle")))
+    let shown = Env::of(ui).units().text(UnitKind::Degrees, angle.abs().max(0.01).copysign(angle), 0..=2);
+    Button::new(format!("{shown} {}", tl!("Constrain Angle")))
         .painted(shown)
         .icon(IconId::new("dc-constrain-angle"))
         .tooltip(tl!("Shift and the arrow keys follow Constrain Angle. Click to set it to 0°."))
@@ -1516,19 +1517,25 @@ mod tests {
     }
 
     /// Constrain Angle shows as a button while it is not 0, in the bar the window replays, and a click on it sets the
-    /// angle back to 0, which takes the button away.
+    /// angle back to 0, which takes the button away. Its name starts with the angle it shows, and an angle too small for
+    /// two decimals does not show as 0.
     #[test]
     fn the_constrain_angle_button_shows_while_the_angle_is_not_0_and_resets_it() {
         let mut panel = settled_status_bar();
         let buttons = |panel: &Panel| panel.read_out().into_iter().filter(|node| node.contains("Constrain Angle")).count();
         assert_eq!(buttons(&panel), 0, "an angle of 0 takes no room");
-        for (angle, name) in [(15.0, "Constrain Angle: 15\u{b0}"), (-22.5, "Constrain Angle: -22.5\u{b0}")] {
+        for (angle, name) in [
+            (15.0, "15\u{b0} Constrain Angle"),
+            (0.001, "0.01\u{b0} Constrain Angle"),
+            (-0.001, "-0.01\u{b0} Constrain Angle"),
+            (-22.5, "-22.5\u{b0} Constrain Angle"),
+        ] {
             panel.app().run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
             panel.frame();
             assert!(panel.shows_role(name, Role::BUTTON), "{angle}: {:?}", panel.read_out());
         }
         let document = panel.app().session.active().unwrap().doc.clone();
-        panel.click_role("Constrain Angle: -22.5\u{b0}", Role::BUTTON);
+        panel.click_role("-22.5\u{b0} Constrain Angle", Role::BUTTON);
         panel.frame();
         assert_eq!(panel.app().session.prefs.constrain_angle, 0.0, "the click resets the angle");
         assert_eq!(buttons(&panel), 0, "and the button leaves");
