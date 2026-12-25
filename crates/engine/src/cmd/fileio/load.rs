@@ -290,6 +290,15 @@ pub fn load(name: &str, bytes: &[u8]) -> Result<Loaded> {
     load_with(name, bytes, &LoadOptions::default())
 }
 
+/// [`load`] for the document a library load command reads with its params `p`: their `path` finds
+/// the files it links to (an SVG's images, a DXF or DWG drawing's external references). An image an
+/// SVG links to is read up to [`crate::cmd::place::document::MAX_FILE`] bytes; a larger one is a
+/// placeholder with a note.
+pub(crate) fn load_library_document(name: &str, bytes: &[u8], p: &Value) -> Result<Loaded> {
+    let opts = LoadOptions { path: p["path"].as_str().map(str::to_string), ..Default::default() };
+    super::with_read_limit(crate::cmd::place::document::MAX_FILE, || load_with(name, bytes, &opts))
+}
+
 /// What reading a file's PDF part told of the CMYK profile its colours carry, which holds for the
 /// document read from the editing data too.
 struct PdfCmyk {
@@ -1323,19 +1332,32 @@ fn import_svg_finding(
     sizing: vectorcraft_svg::ImportSizing,
 ) -> Result<vectorcraft_svg::Imported> {
     let _fonts = own_fonts_only();
-    // The importer reads on a thread of its own (for its stack): what may be read is what may be
-    // read here.
+    // The importer reads on a thread of its own (for its stack): what may be read, and how much of
+    // it, is what may be read here.
     let scope = crate::file_access::ScopeHandle::capture();
+    let limit = super::access::read_limit();
     // Paths are checked as stored in a document inside `folder` (only the folder is used).
     let document = folder.map(|f| std::path::Path::new(f).join("-").to_string_lossy().into_owned());
     let read = |path: &str| {
         scope.clone().run(|| {
             let path = &super::document_path(path, document.as_deref()).ok()?;
             // Only files (not folders or devices) are read.
-            file_stamp(path)?;
-            let bytes = read_file(path).ok()?;
-            let link = crate::cmd::links::link_info(path, &bytes);
-            Some((bytes, link))
+            let (size, _) = file_stamp(path)?;
+            let bytes = match limit {
+                Some(max) => super::with_read_limit(max, || read_file(path)),
+                None => read_file(path),
+            };
+            match bytes {
+                Ok(bytes) => {
+                    let link = crate::cmd::links::link_info(path, &bytes);
+                    Some((bytes, link))
+                }
+                // No bytes and the size: the file is there and is past the limit.
+                Err(e) if e.to_string() == super::READ_TOO_LARGE => {
+                    Some((vec![], vectorcraft_doc::LinkInfo { size: Some(size), ..vectorcraft_doc::LinkInfo::new(path) }))
+                }
+                Err(_) => None,
+            }
         })
     };
     vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
@@ -1522,6 +1544,14 @@ impl Loaded {
             }
             _ => true,
         });
+    }
+
+    /// Takes the import notes to report for a document read as a library, those of what the import
+    /// left out first ([`is_loss_of`]), each group in the order the import gave them.
+    pub(crate) fn take_library_notes(&mut self) -> Vec<String> {
+        let mut notes = std::mem::take(&mut self.warnings);
+        notes.sort_by_key(|n| !is_loss_of(self.format.id, n));
+        notes
     }
 }
 
@@ -2102,21 +2132,7 @@ fn open_loaded(
         text_as,
         ..
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
-    // EPS now has an ordinary Save path. Its preview, partial-program and damaged-editing
-    // fallbacks must ask before overwriting the richer source they could not fully read. Every
-    // warning of a `.cdr` drawing or a `.cmx` file names content the import left out or changed.
-    let losses: Vec<String> = warnings
-        .iter()
-        .filter(|w| {
-            is_loss(w)
-                || matches!(format.id, "cdr" | "cdt" | "cmx")
-                || (format.id == "eps"
-                    && (matches!(w.as_str(), EDITING_DAMAGED | EDITING_STALE)
-                        || w.starts_with("this file's PostScript couldn't be read")
-                        || w.starts_with("the file was read up to an error")))
-        })
-        .cloned()
-        .collect();
+    let losses: Vec<String> = warnings.iter().filter(|w| is_loss_of(format.id, w)).cloned().collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
     // A template (saved by Save as Template, or an .ait, .vctemplate, .cdt or .dwt file) opens as a
     // new untitled document.
@@ -2807,6 +2823,19 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geo
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
     note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
+}
+
+/// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
+/// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
+/// source they could not fully read. Every warning of a `.cdr` drawing or a `.cmx` file names
+/// content the import left out or changed.
+fn is_loss_of(format: &str, note: &str) -> bool {
+    is_loss(note)
+        || matches!(format, "cdr" | "cdt" | "cmx")
+        || (format == "eps"
+            && (matches!(note, EDITING_DAMAGED | EDITING_STALE)
+                || note.starts_with("this file's PostScript couldn't be read")
+                || note.starts_with("the file was read up to an error")))
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading

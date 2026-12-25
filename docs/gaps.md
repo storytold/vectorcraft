@@ -711,8 +711,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   read and write them, `prefs.export` writes the legacy clipboard ones, and `prefs.import` reads those and the
   scratch disk choices `Startup` and `None` (a folder path there is an error). Also the
   documented Properties panel controls that some selection types lack, context menus in the panels that have none,
-  the macOS Application Frame and Application Bar items of the Window menu, and the Discover panel's articles, Quick
-  Actions and preferences.
+  and the Discover panel's articles, Quick Actions and preferences.
 - **Impact:** settings that silently do nothing erode trust.
 - **Estimate:** 13–20 h.
 

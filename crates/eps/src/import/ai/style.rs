@@ -967,7 +967,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
         "Bg" => {
             (f.gradient, f.fill_last) = (true, LastPaint::Gradient);
             let at = vals.iter().rposition(|v| matches!(v, V::Str(_)));
-            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.text(v));
+            let name = at.and_then(|i| vals.get(i)).and_then(|v| names.paint(v));
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
             f.gradient_of = Some((name, angle));
@@ -987,7 +987,7 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
 /// The operands of `(name) … [matrix] p`: the pattern's name read by `names`, its matrix (six
 /// finite numbers) and the numbers between the name and the matrix. `None` without a name.
 fn pattern_operands(vals: &[V], names: &mut Names) -> Option<StylePattern> {
-    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))?;
+    let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
     let matrix = vals.iter().rev().find_map(|v| match v {
         V::Arr(a) => {
             let n: Vec<f64> = a.iter().filter_map(V::num).collect();
