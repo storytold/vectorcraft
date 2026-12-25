@@ -8,8 +8,8 @@
 //! its name starts with [`LIVE_PAINT_PREFIX`]; its first child is a hidden group named
 //! [`SOURCES_NAME`] holding the original paths (the planar map's inputs, kept for Release / Merge /
 //! re-computation), followed by the face paths (named [`FACE_NAME`], fill only) and the edge paths
-//! (named [`EDGE_NAME`], stroke only, open). Everything else in the document sees a plain group of paths, so rendering,
-//! export, transforms and undo need no special cases.
+//! (named [`EDGE_NAME`], stroke only, open). Everything else in the document sees a plain group of
+//! paths, so rendering, export, transforms and undo need no special cases.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
