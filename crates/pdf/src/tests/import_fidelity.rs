@@ -632,12 +632,15 @@ fn half_group(isolate: bool) -> Document {
 
 #[test]
 fn isolated_and_non_isolated_groups_round_trip() {
+    // An isolated group of one path is that path, isolating the blending of its fill.
     let back = roundtrip(&half_group(true));
-    let groups: Vec<Node> = all(&back).into_iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: false, .. })).collect();
-    let [g] = groups.as_slice() else { panic!("one group: {groups:?}") };
-    assert!(g.isolate && g.extras().mask.is_none());
-    assert!((g.opacity - 0.5).abs() < 0.01, "{}", g.opacity);
-    assert_eq!(g.children().unwrap()[0].blend, BlendMode::Multiply);
+    let nodes = all(&back);
+    assert!(nodes.iter().all(|n| !matches!(n.kind, NodeKind::Group { clip: false, .. })), "{nodes:?}");
+    let isolated: Vec<&Node> = nodes.iter().filter(|n| n.isolate).collect();
+    let [m] = isolated.as_slice() else { panic!("one isolated object: {nodes:?}") };
+    assert!(m.extras().mask.is_none());
+    assert!((m.opacity - 0.5).abs() < 0.01, "{}", m.opacity);
+    assert_eq!((m.blend, m.appearance.fill().map(|f| f.blend)), (BlendMode::Normal, Some(BlendMode::Multiply)));
     // Not isolated: its 50% (a constant alpha mask in the file) is opacity again, here on the
     // only object inside, which blends with the backdrop as before.
     let back = roundtrip(&half_group(false));

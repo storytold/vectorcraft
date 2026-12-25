@@ -122,6 +122,7 @@ impl<'p> Builder<'p> {
             mapped_images: Default::default(),
             transfers_left: crate::import_transfer::MAX_READS,
             patterns: vec![],
+            blending_patterns: HashSet::new(),
             pattern_keys: HashMap::new(),
             function_paints: HashMap::new(),
             function_budget: FunctionBudget::new(),
@@ -516,7 +517,8 @@ impl<'p> Builder<'p> {
                 };
                 // Isolation only shows with blending or overprinting inside; knockout with several
                 // objects.
-                let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
+                let tiles = isolate && tiles_blend(&children, &self.blending_patterns);
+                let isolate = isolate && (tiles || Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
                 let knockout = knockout && children.len() > 1;
                 if knockout {
                     children.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
@@ -529,12 +531,23 @@ impl<'p> Builder<'p> {
                     None
                 } else if let [only] = children.as_slice()
                     && !only.is_container()
-                    && !isolate
+                    && (!isolate || isolates_inside(only, tiles))
                     && !knockout
                     && (mask.is_none() || only.extras().mask.is_none())
                 {
-                    // A single object in a group: fold opacity, blend and mask into the object.
+                    // A single object in a group: fold opacity, blend and mask into the object. In an
+                    // isolated group its fill or stroke blends, inside an object that isolates it.
                     let mut only = (**only).clone();
+                    if isolate {
+                        let inside = std::mem::replace(&mut only.blend, BlendMode::Normal);
+                        for item in &mut only.appearance.items {
+                            match item {
+                                AppearanceItem::Fill(f) => f.blend = inside,
+                                AppearanceItem::Stroke(st) => st.blend = inside,
+                            }
+                        }
+                        only.isolate = true;
+                    }
                     only.opacity *= opacity;
                     if blend != BlendMode::Normal {
                         only.blend = blend;
@@ -1377,6 +1390,9 @@ impl<'p> Builder<'p> {
             }
             None => {
                 let name = self.colors.take_pattern_name(self.patterns.len() + 1);
+                if Node::children_blend(&art, &mut |n| n.blends_through()) || tiles_blend(&art, &self.blending_patterns) {
+                    self.blending_patterns.insert(name.clone());
+                }
                 let mut def = PatternDef::new(&name, art);
                 def.tile = tile;
                 self.patterns.push(def);
@@ -2206,6 +2222,26 @@ fn lift_opacity(n: &mut Node) {
         }
         n.opacity *= opacity;
     }
+}
+
+/// Whether the path `n`, alone in an isolated group, draws the same without the group when it isolates
+/// blending and its fills and strokes take its blend mode: one that paints in Normal with tiles that
+/// blend (`tiles`), or one with a single fill or stroke. A fill and a stroke would also blend with
+/// each other.
+fn isolates_inside(n: &Node, tiles: bool) -> bool {
+    matches!(n.kind, NodeKind::Path { .. }) && if n.blend == BlendMode::Normal { tiles } else { n.appearance.items.len() == 1 }
+}
+
+/// Whether a visible object among `nodes` paints with one of `patterns`, directly or through members
+/// that don't isolate.
+fn tiles_blend(nodes: &[Arc<Node>], patterns: &HashSet<String>) -> bool {
+    let named = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if patterns.contains(pattern));
+    !patterns.is_empty()
+        && nodes.iter().any(|n| {
+            n.visible
+                && !n.isolate
+                && (vectorcraft_doc::swatches::node_paints(n).any(named) || n.children().is_some_and(|c| tiles_blend(c, patterns)))
+        })
 }
 
 /// Whether a visible fill or stroke among `children` overprints, characters' and colorized

@@ -227,10 +227,12 @@ fn hidden_pdf_layers_count_for_the_cmyk_page_group() {
     }
 }
 
+/// A path or a symbol instance that isolates blending is written in a group of its own, so blending
+/// inside it does not reach the paper and the page's group is isolated.
 #[test]
-fn opaque_symbol_leaves_do_not_isolate_blending() {
-    for isolate_art in [false, true] {
-        for (grouped, in_symbol) in [(false, true), (true, true), (true, false)] {
+fn blending_kept_by_an_isolating_path_or_symbol_leaves_the_page_group_isolated() {
+    for (isolate_art, isolate_symbol) in [(false, false), (false, true), (true, false)] {
+        for (grouped, in_symbol) in [(false, false), (false, true), (true, true), (true, false)] {
             let mut d = magenta(ColorMode::Cmyk);
             let mut art = square(|n| {
                 n.isolate = isolate_art;
@@ -242,14 +244,16 @@ fn opaque_symbol_leaves_do_not_isolate_blending() {
             }
             if in_symbol {
                 art = symbol(&mut d, "Art", art);
-                art.isolate = !isolate_art;
+                art.isolate = isolate_symbol;
             }
             add(&mut d, art);
             let t = text(&d);
-            assert!(
-                t.contains("/CS/DeviceCMYK") && t.contains("/S/Alpha"),
-                "isolate art {isolate_art}, grouped {grouped}, in symbol {in_symbol}: non-isolated page group"
-            );
+            let kept = isolate_art || (isolate_symbol && in_symbol);
+            let case = format!("isolate art {isolate_art}, isolate symbol {isolate_symbol}, grouped {grouped}, in symbol {in_symbol}");
+            assert!(t.contains("/CS/DeviceCMYK"), "{case}: the page has no CMYK group");
+            assert_eq!(t.contains("/S/Alpha"), !kept, "{case}: non-isolated page group");
+            // The page's group and the object's.
+            assert_eq!(t.matches("/Itrue").count(), if kept { 2 } else { 0 }, "{case}: isolated groups");
         }
     }
 }

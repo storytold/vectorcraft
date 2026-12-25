@@ -238,6 +238,8 @@ pub(super) struct Builder<'p> {
     pub(super) masks: HashMap<u128, (Arc<MaskSpec>, Option<f64>)>,
     /// Pattern swatches made, and per (pattern, stroke) the art signatures read and their names.
     pub(super) patterns: Vec<PatternDef>,
+    /// The names of those whose art blends with what is below the tiles.
+    pub(super) blending_patterns: HashSet<String>,
     pub(super) pattern_keys: HashMap<(u128, bool), Vec<PatternReading>>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,

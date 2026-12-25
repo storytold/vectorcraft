@@ -8,6 +8,7 @@ use vectorcraft_doc::{MaskId, OpacityMask};
 use crate::tags::Tagging;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
+use super::transparency::{draws_members, isolates};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
@@ -720,14 +721,18 @@ impl Exporter<'_> {
             _ => {}
         }
         self.warn_raster(&n.appearance.effects, || format!("{} objects", n.kind_label().to_lowercase()));
-        let container = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
         // Whether this container's children knock each other out (a knockout group is written as a
         // group). The steps of a blend object do as the children of a group ([`Self::live_art`]).
         let knockout = n.knocks_out(self.knockout) || (matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(self.knockout));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         // A reader can leave out a transparency group in which nothing is painted.
         let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
-        let (mut pushes, isolated_children) = if unpainted { (0, false) } else { transparency(s, n, page, container, knockout) };
+        let (mut pushes, isolated_children) = if unpainted {
+            (0, false)
+        } else {
+            let grouped = (draws_members(n) && (n.isolate || n.blend != BlendMode::Normal || knockout)) || self.isolates_paints(n);
+            transparency(s, n, page, grouped, knockout)
+        };
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
@@ -1742,21 +1747,21 @@ fn ink_mixed_mesh(m: &vectorcraft_doc::live::GradientMesh) -> Option<vectorcraft
     fine
 }
 
-/// Opens the blend mode and the transparency group `n` is drawn with (`container` when it is a
-/// group or layer whose children `knockout` each other). Returns how many were opened, and
-/// whether the children are to be drawn in an isolated group of their own: the knockout group of
-/// an unclipped group's elements is its isolated group too. An opaque knockout group in Normal
-/// mode that does not isolate opens no group: its elements are drawn on the art below it, in a
-/// knockout group without `/I` when there are several.
+/// Opens the blend mode and the transparency group `n` is drawn with (`grouped` when it can need a
+/// group at full opacity too, `knockout` when its children knock each other out). Returns how many
+/// were opened, and whether the children are to be drawn in an isolated group of their own: the
+/// knockout group of an unclipped group's elements is its isolated group too. An opaque knockout
+/// group in Normal mode that does not isolate opens no group: its elements are drawn on the art
+/// below it, in a knockout group without `/I` when there are several.
 #[inline(never)]
-fn transparency(s: &mut Surface, n: &Node, page: Rect, container: bool, knockout: bool) -> (usize, bool) {
+fn transparency(s: &mut Surface, n: &Node, page: Rect, grouped: bool, knockout: bool) -> (usize, bool) {
     let mut pushes = 0;
     if n.blend != BlendMode::Normal {
         s.push_blend_mode(blend(n.blend));
         pushes += 1;
     }
     let mut isolated_children = false;
-    if n.opacity < 1.0 || (container && (n.isolate || n.blend != BlendMode::Normal || knockout)) {
+    if n.opacity < 1.0 || grouped {
         if !n.isolate && n.blends_through() {
             // Not isolated: blending inside reaches the art below the group.
             let alpha = constant_mask(s, page, n.opacity);
@@ -1906,12 +1911,15 @@ struct BrushSearch<'a, 'd> {
     /// is not among them is drawn as a plain stroke.
     brushes: &'a vectorcraft_brush::BrushLookup,
     /// The answer for each symbol's and pattern's art, and each symbol's art as an instance
-    /// changes it, once found, and [`Self::mixes`] for that art: false while it is being looked
-    /// through, so that art that uses itself ends the search.
-    seen: HashMap<(SharedArt, String), (bool, bool)>,
+    /// changes it, once found, and [`Self::mixes`] and [`Self::blends`] for that art: false while
+    /// it is being looked through, so that art that uses itself ends the search.
+    seen: HashMap<(SharedArt, String), (bool, bool, bool)>,
     /// Whether something the search looked through can blend with or overprint what is below the
     /// art, from outside opacity-mask art and isolated groups, which keep it to themselves.
     mixes: bool,
+    /// Whether something it looked through can blend with what is below the art, as [`Self::mixes`]
+    /// but for overprinting: an object that isolates and is not a container opens a group only then.
+    blends: bool,
     /// Whether overprinting fills, strokes and characters mix with what is below them in the file.
     overprints: bool,
     /// Whether a plate is drawn, where Discard White Overprint was applied to characters before.
@@ -1933,6 +1941,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             brushes,
             seen: HashMap::new(),
             mixes: false,
+            blends: false,
             overprints: false,
             plate: false,
             discard_white: None,
@@ -1993,7 +2002,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             return true;
         }
         let depth = depth + 1;
-        let outside = self.mixes;
+        let (outside, outside_blends) = (self.mixes, std::mem::take(&mut self.blends));
         self.mixes |= n.blend != BlendMode::Normal;
         let mixes = self.mixes;
         self.mixes |= n.colorize_overprints() && n.extras().colorize.as_deref().is_some_and(|p| self.overprinted(p));
@@ -2023,6 +2032,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                 }
             };
             let others = self.mixes;
+            self.blends |= item.blend() != BlendMode::Normal;
             self.mixes |= item.blend() != BlendMode::Normal || (item.overprint() && self.overprinted(paint));
             if self.paint(paint, depth) {
                 return true;
@@ -2032,26 +2042,25 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             }
         }
         if own_mask && let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            let outside = self.mixes;
+            let outside = (self.mixes, self.blends);
             if self.node(&m.art, true, depth) {
                 return true;
             }
-            self.mixes = outside;
+            (self.mixes, self.blends) = outside;
         }
         if self.members(n, depth) {
             return true;
         }
         // What the objects that [`transparency`] draws in an isolated group hold does not mix.
-        if self.mixes && !mixes {
-            self.mixes = if n.opacity < 1.0 {
-                !n.isolate && n.blends_through()
-            } else {
-                !(n.isolate && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }))
-            };
+        let isolates = isolates(n);
+        if isolates && !mixes && (n.opacity < 1.0 || draws_members(n) || self.blends) {
+            self.mixes = false;
         }
+        self.blends = (self.blends && !isolates) || n.blend != BlendMode::Normal;
         if n.opacity <= 0.0 {
-            self.mixes = outside;
+            (self.mixes, self.blends) = (outside, false);
         }
+        self.blends |= outside_blends;
         false
     }
 
@@ -2122,15 +2131,17 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
     /// The answer of `search` for the shared art `kind` named `name`, found once.
     fn shared(&mut self, kind: SharedArt, name: &str, search: impl FnOnce(&mut Self) -> bool) -> bool {
         let key = (kind, name.to_string());
-        if let Some(&(b, mixes)) = self.seen.get(&key) {
+        if let Some(&(b, mixes, blends)) = self.seen.get(&key) {
             self.mixes |= mixes;
+            self.blends |= blends;
             return b;
         }
-        self.seen.insert(key.clone(), (false, false));
-        let outer = std::mem::take(&mut self.mixes);
+        self.seen.insert(key.clone(), (false, false, false));
+        let outer = (std::mem::take(&mut self.mixes), std::mem::take(&mut self.blends));
         let b = search(self);
-        self.seen.insert(key, (b, self.mixes));
-        self.mixes |= outer;
+        self.seen.insert(key, (b, self.mixes, self.blends));
+        self.mixes |= outer.0;
+        self.blends |= outer.1;
         b
     }
 }
@@ -2462,6 +2473,47 @@ mod tests {
             search.mixes = false;
             assert!(!search.node(n, true, 0), "{case}");
             assert_eq!(search.mixes, *mixes, "{case}");
+        }
+    }
+
+    /// An object that isolates blending mixes with the art below it only where it is written without
+    /// a group: when something in it overprints and nothing blends.
+    #[test]
+    fn an_object_mixes_unless_it_is_written_in_an_isolated_group() {
+        use vectorcraft_color::Color;
+
+        let mut d = Document::new(20.0, 20.0);
+        let square = |blend: BlendMode, overprint: bool| {
+            let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), blue);
+            let fill = n.appearance.fill_mut().unwrap();
+            (fill.blend, fill.overprint) = (blend, overprint);
+            n
+        };
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(BlendMode::Multiply, false)) });
+        d.symbols.push(Symbol { dynamic: false, name: "Inks".into(), art: Arc::new(square(BlendMode::Normal, true)) });
+        let instance = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        // What the object draws, and whether it opens a group when it isolates blending.
+        let cases = [
+            ("a blending fill", square(BlendMode::Multiply, false), true),
+            ("an overprinting fill", square(BlendMode::Normal, true), false),
+            ("a blending fill that overprints", square(BlendMode::Multiply, true), true),
+            ("a symbol that blends", instance("Art"), true),
+            ("a symbol that overprints", instance("Inks"), false),
+        ];
+        let settings = crate::PdfSettings::default();
+        let exporter = Exporter::new(&d, &settings);
+        let symbols = d.symbol_boxes();
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let mut search = BrushSearch { overprints: true, ..BrushSearch::new(&symbols, &brushes) };
+        for (case, mut n, grouped) in cases {
+            for isolate in [false, true] {
+                n.isolate = isolate;
+                assert_eq!(exporter.isolates_paints(&n), isolate && grouped, "{case}, isolate {isolate}");
+                search.mixes = false;
+                assert!(!search.node(&n, true, 0), "{case}, isolate {isolate}");
+                assert_eq!(search.mixes, !(isolate && grouped), "{case}, isolate {isolate}");
+            }
         }
     }
 

@@ -64,17 +64,26 @@ fn a_group_is_written_non_isolated_unless_it_isolates_blending() {
     let isolated = text(&half_group(true));
     assert!(isolated.contains("/Itrue") && isolated.contains("/ca0.5"), "{isolated}");
     assert!(!isolated.contains("/Alpha"), "{isolated}");
-    // Either way the child's blend mode reads back.
-    for d in [half_group(false), half_group(true)] {
-        let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
-        let mut bm = BlendMode::Normal;
-        back.walk(|n| {
-            if n.blend != BlendMode::Normal {
-                bm = n.blend;
-            }
-        });
-        assert_eq!(bm, BlendMode::Multiply);
+    // Either way the child's blend mode reads back: on the object, or on the fill of an object that
+    // isolates blending.
+    for isolate in [false, true] {
+        let back = import(&export(&half_group(isolate), &PdfOptions::default()).unwrap()).unwrap();
+        let want = if isolate { (BlendMode::Normal, BlendMode::Multiply) } else { (BlendMode::Multiply, BlendMode::Normal) };
+        assert_eq!(blends(&back), [(isolate, want.0, vec![want.1])], "isolate {isolate}");
     }
+}
+
+/// Whether each object of `d` that blends, or whose fills or strokes do, isolates blending, its blend
+/// mode and those of its fills and strokes, bottom first.
+fn blends(d: &Document) -> Vec<(bool, BlendMode, Vec<BlendMode>)> {
+    let mut out = vec![];
+    d.walk(|n| {
+        let rows: Vec<BlendMode> = n.appearance.items.iter().map(vectorcraft_doc::AppearanceItem::blend).collect();
+        if n.blend != BlendMode::Normal || rows.iter().any(|b| *b != BlendMode::Normal) {
+            out.push((n.isolate, n.blend, rows));
+        }
+    });
+    out
 }
 
 #[test]
@@ -116,6 +125,219 @@ fn knockout_squares(n: usize, knockout_shape: bool, isolate: bool) -> Document {
     (g.knockout, g.isolate) = (vectorcraft_doc::Knockout::On, isolate);
     add(&mut d, g);
     d
+}
+
+/// The color [`multiplied`] is filled with, and the color of [`orange`].
+const BLUE: [u8; 3] = [102, 204, 255];
+const ORANGE: [u8; 3] = [255, 153, 51];
+
+/// A 20 × 20 document filled with orange.
+fn orange() -> Document {
+    let mut d = Document::new(20.0, 20.0);
+    let backdrop = bytes_square(&mut d, ORANGE);
+    add(&mut d, backdrop);
+    d
+}
+
+/// A blue square in the middle of a 20 × 20 document whose fill is drawn in Multiply.
+fn multiplied(d: &mut Document, isolate: bool) -> Node {
+    let mut n = rect(Rect::new(2.0, 2.0, 18.0, 18.0), (0.4, 0.8, 1.0));
+    n.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    (n.id, n.isolate) = (d.alloc_id(), isolate);
+    n
+}
+
+/// How many objects of `d`, in its patterns too, isolate blending, and how many groups it has.
+fn isolating(d: &Document) -> (usize, usize) {
+    let (mut isolating, mut groups) = (0, 0);
+    let mut count = |n: &Node| {
+        isolating += usize::from(n.isolate);
+        groups += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }));
+    };
+    d.walk(&mut count);
+    for art in d.patterns.iter().flat_map(|p| &p.art) {
+        art.walk(&mut count);
+    }
+    (isolating, groups)
+}
+
+/// Fills and strokes that blend in a path or a compound path that isolates blending are written in
+/// one isolated group, so the art below them does not show through, as on the canvas. The file reads
+/// back as one object with the setting on, twice. With the setting off there is no group.
+#[test]
+fn an_isolating_path_keeps_the_blending_of_its_fill_or_stroke() {
+    for case in ["fill", "stroke", "compound path"] {
+        for (isolate, want) in [(false, [102, 122, 51]), (true, BLUE)] {
+            let mut d = orange();
+            let mut n = multiplied(&mut d, isolate);
+            if case == "stroke" {
+                let look = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.4, 0.8, 1.0)), 8.0);
+                n = Node::path(n.id, shapes::line((10.0, 2.0).into(), (10.0, 18.0).into()), look);
+                n.appearance.stroke_mut().unwrap().blend = BlendMode::Multiply;
+                n.isolate = isolate;
+            }
+            if case == "compound path" {
+                let mut parts = [Rect::new(4.0, 4.0, 16.0, 16.0), Rect::new(0.0, 0.0, 2.0, 2.0)].map(|r| rect(r, (0.0, 0.0, 0.0)));
+                parts.iter_mut().for_each(|p| p.id = d.alloc_id());
+                let children = parts.into_iter().map(std::sync::Arc::new).collect();
+                n.kind = vectorcraft_doc::NodeKind::Compound { children, rule: Default::default() };
+            }
+            add(&mut d, n);
+            let case = format!("{case}, isolate {isolate}");
+            assert_eq!(text(&d).matches("/Itrue").count(), usize::from(isolate), "{case}");
+            assert_eq!(text(&d).contains("/Transparency"), isolate, "{case}");
+            let mut read = d;
+            for round in 1..=2 {
+                assert_drawn(&read, 10, want);
+                read = import(&export(&read, &PdfOptions::default()).unwrap()).unwrap();
+                assert_eq!(isolating(&read), (usize::from(isolate), 0), "{case}, round {round}");
+            }
+        }
+    }
+}
+
+/// Two fills of an isolating path blend with each other and not with the art below. They read back
+/// as two objects in one isolated group, which stays one when the file is written again.
+#[test]
+fn the_fills_of_an_isolating_path_blend_with_each_other_only() {
+    for (isolate, want) in [(false, [102, 61, 26]), (true, [102, 102, 128])] {
+        let mut d = orange();
+        let mut n = multiplied(&mut d, isolate);
+        let over =
+            vectorcraft_doc::FillLayer { blend: BlendMode::Multiply, ..vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.5, 0.5))) };
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(over));
+        add(&mut d, n);
+        let mut read = d;
+        for round in 1..=2 {
+            assert_eq!(text(&read).matches("/Itrue").count(), usize::from(isolate), "isolate {isolate}, round {round}");
+            assert_drawn(&read, 10, want);
+            read = import(&export(&read, &PdfOptions::default()).unwrap()).unwrap();
+            assert_eq!(isolating(&read), (usize::from(isolate), usize::from(isolate)), "isolate {isolate}, round {round}");
+        }
+    }
+}
+
+/// Type with a fill in Multiply over its characters is written in an isolated group when it isolates
+/// blending, and draws in the file read back as on the canvas either way.
+#[test]
+fn isolating_type_keeps_the_blending_of_its_fill() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
+
+    for isolate in [false, true] {
+        let mut d = orange();
+        let look = multiplied(&mut d, isolate);
+        let style = CharStyle { size: 20.0, fill: Paint::None, ..CharStyle::default() };
+        let mut n = Node::new(look.id, NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(2.0, 17.0), "M", style))));
+        (n.appearance, n.isolate) = (look.appearance, isolate);
+        add(&mut d, n);
+        assert_eq!(text(&d).matches("/Itrue").count(), usize::from(isolate), "isolate {isolate}");
+        let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+        vectorcraft_testkit::raster::assert_similar(
+            &vectorcraft_testkit::raster::render_artboard(&back),
+            &vectorcraft_testkit::raster::render_artboard(&d),
+            8.0,
+            0.02,
+        );
+    }
+}
+
+/// An object that isolates blending keeps it with a blend mode, an opacity or an opacity mask of its
+/// own, in a knockout group, in the tiles of a pattern and in a clip group. So do a symbol instance,
+/// for the art of its symbol, and a path painted with tiles that blend. Each reads back drawn the
+/// same with the setting on one object, twice.
+#[test]
+fn an_isolating_object_keeps_its_blending_wherever_it_is_drawn() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Knockout, NodeKind, OpacityMask, PatternDef, Symbol};
+
+    let cases = [
+        ("blend mode", [255, 235, 255]),
+        ("opacity", [178, 178, 153]),
+        ("opacity mask", BLUE),
+        ("knockout group", BLUE),
+        ("pattern tile", BLUE),
+        ("clip group", BLUE),
+        ("symbol", BLUE),
+        ("blending tiles", BLUE),
+    ];
+    for (case, want) in cases {
+        let mut d = orange();
+        let mut n = multiplied(&mut d, true);
+        match case {
+            "blend mode" => n.blend = BlendMode::Screen,
+            "opacity" => n.opacity = 0.5,
+            "opacity mask" => {
+                n.extras_mut().mask = Some(Box::new(OpacityMask::new(rect(Rect::new(0.0, 0.0, 14.0, 20.0), (1.0, 1.0, 1.0)), true)));
+            }
+            "knockout group" => {
+                let red = bytes_square(&mut d, [200, 0, 0]);
+                n = Node::group(NodeId(0), vec![Arc::new(red), Arc::new(n)]);
+                n.knockout = Knockout::On;
+            }
+            "pattern tile" => {
+                let below = bytes_square(&mut d, ORANGE);
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(below), Arc::new(n)]));
+                n = bytes_square(&mut d, [0; 3]);
+                n.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+            }
+            "clip group" => {
+                let mut clip = rect(Rect::new(4.0, 4.0, 16.0, 16.0), (0.0, 0.0, 0.0));
+                (clip.id, clip.appearance) = (d.alloc_id(), Default::default());
+                n = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true });
+            }
+            "symbol" => {
+                n.isolate = false;
+                d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n) });
+                n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY });
+                n.isolate = true;
+            }
+            _ => {
+                let mut tile = bytes_square(&mut d, BLUE);
+                tile.blend = BlendMode::Multiply;
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+                n.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0).into();
+            }
+        }
+        add(&mut d, n);
+        let mut read = d;
+        for round in 1..=2 {
+            assert!(text(&read).contains("/Itrue"), "{case}, round {round}: no isolated group");
+            assert_drawn(&read, 10, want);
+            if case == "opacity mask" {
+                assert_drawn(&read, 16, ORANGE);
+            }
+            read = import(&export(&read, &PdfOptions::default()).unwrap()).unwrap();
+            assert_eq!(isolating(&read).0, 1, "{case}, round {round}");
+        }
+    }
+}
+
+/// Isolate Blending on an object in which nothing blends opens no isolated group: a path, one that
+/// overprints, one whose fill has a blend mode and no paint, and a symbol instance.
+#[test]
+fn an_isolating_object_without_blending_inside_opens_no_group() {
+    use std::sync::Arc;
+
+    for case in ["path", "overprint", "clear paint", "symbol"] {
+        let mut d = orange();
+        let mut n = multiplied(&mut d, true);
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = BlendMode::Normal;
+        match case {
+            "overprint" => fill.overprint = true,
+            "clear paint" => (fill.blend, fill.paint) = (BlendMode::Multiply, Paint::None),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n) });
+                let xf = craft_geom::Affine::IDENTITY;
+                n = Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+                n.isolate = true;
+            }
+            _ => {}
+        }
+        add(&mut d, n);
+        let t = text(&d);
+        assert!(!t.contains("/Itrue"), "{case}: {t}");
+    }
 }
 
 /// How many objects each knockout group of `d` holds.
