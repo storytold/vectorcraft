@@ -1753,6 +1753,37 @@ fn moving_type_in_perspective_snaps_its_own_box() {
     assert_same_box(got, box_on_plane(&s, plain), "snapped");
 }
 
+/// Type that was turned before it is attached has the perspective box and the bounds of a path drawn
+/// along its own box and turned with it, when it is attached and after a move with Snap to Grid. Edit
+/// Text shows it flat about the center of those bounds.
+#[test]
+fn type_turned_before_it_is_attached_is_measured_by_its_own_box() {
+    let (mut s, _) = persp_session();
+    let id = NodeId(s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let turned = node(&s, id);
+    let NodeKind::Text(t) = &turned.kind else { panic!("type") };
+    let outline = craft_geom::shapes::rectangle(t.local_bounds()).transformed(t.xf);
+    let plain = insert(&mut s, |d| vectorcraft_doc::Node::path(d.alloc_id(), outline, vectorcraft_doc::Appearance::default_art()));
+    for id in [id, plain] {
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    }
+    let bounds = |s: &Session, id: NodeId| node(s, id).geometric_bounds().unwrap();
+    assert_same_box(plane_box(&s, id), plane_box(&s, plain), "attached");
+    assert_same_box(bounds(&s, id), bounds(&s, plain), "bounds when attached");
+    for id in [id, plain] {
+        let p = json!({"ids": [id.0], "from": [500, 380], "to": [507, 380], "snap": true});
+        s.execute("perspective.move", &p).unwrap();
+    }
+    assert_same_box(plane_box(&s, id), plane_box(&s, plain), "snapped");
+    let drawn = bounds(&s, plain);
+    assert_same_box(bounds(&s, id), drawn, "bounds when snapped");
+    s.execute("perspective.editText", &json!({"id": id.0})).unwrap();
+    assert!(node(&s, id).projection().is_none(), "flat while editing");
+    assert!(bounds(&s, id).center().distance(drawn.center()) < 1e-6);
+}
+
 /// A repeat of an instance is projected about the center of the instance's art.
 #[test]
 fn attaching_a_repeat_of_an_instance_measures_its_art() {

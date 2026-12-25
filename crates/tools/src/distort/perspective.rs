@@ -1749,6 +1749,36 @@ mod tests {
         }
     }
 
+    /// The perspective box of type in a round frame that was turned before it went onto the plane is that
+    /// of the frame's path. The empty corners of the frame's own box, turned with it, do not count.
+    #[test]
+    fn plane_bounds_of_type_in_a_turned_round_frame_fit_the_frame() {
+        let mut d = Document::new(800.0, 600.0);
+        let layer = d.layers[0].id;
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let circle = craft_geom::shapes::ellipse(Rect::new(-30.0, -30.0, 30.0, 30.0));
+        let xf = Affine::translate((500.0, 380.0)) * Affine::rotate(45f64.to_radians());
+        let mut text = vectorcraft_doc::TextObject::point(Point::ORIGIN, "Type", Default::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame: circle.clone() };
+        text.xf = xf;
+        let place = text.bounds().unwrap();
+        let own = text.placed_corners().unwrap();
+        assert!(own[0].distance(own[2]) > 1.4 * place.width(), "{own:?} reaches past {place:?}");
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let path = Node::path(d.alloc_id(), circle.transformed(xf), vectorcraft_doc::Appearance::default_art());
+        let attach = g.keep_shape_homography(Plane::Right, place).unwrap();
+        let [id, path] = [text, path].map(|mut n| {
+            set_attachment(&mut n, Plane::Right, 0.0);
+            assert!(super::super::project_node(&mut n, &attach));
+            d.insert(Some(layer), 0, n).unwrap()
+        });
+        let [got, want] = [id, path].map(|id| g.plane_bounds(&d, &[id]).unwrap().2);
+        for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+            assert!((a - b).abs() < 1e-6, "{got:?}, not {want:?}");
+        }
+    }
+
     /// The perspective box of a turned image or placed document is that of a path along its frame, also
     /// when it is a clipping path. The page box of the frame covers a part of the plane at least 10 pt
     /// taller.

@@ -6,8 +6,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::hit::{AncestorClips, drawn_transform, placed_keys, placed_within};
-use vectorcraft_doc::{SymbolBoxes, TextKind};
 
 use super::snap::{Leave, meeting, seg_direction, touch_params};
 use super::{
@@ -415,18 +415,7 @@ pub(super) fn box_corners(n: &Node, symbols: &SymbolBoxes) -> Option<[Point; 4]>
     let corners = match &n.kind {
         NodeKind::Image(_) => n.image_corners()?,
         NodeKind::PlacedDocument(p) => p.corners(),
-        NodeKind::Text(t) => {
-            let r = match &t.kind {
-                TextKind::Point => t.local_bounds(),
-                TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path.bounds()?,
-            };
-            let flat = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|c| t.xf * Point::from(c));
-            // A corner sent to infinity leaves the box flat, as in [`Node::drawn_corners`].
-            match n.projection().map(|h| flat.map(|c| h.apply(c))) {
-                Some([Some(a), Some(b), Some(c), Some(d)]) => [a, b, c, d],
-                _ => flat,
-            }
-        }
+        NodeKind::Text(t) if n.projection().is_none() => t.placed_corners()?,
         _ => n.drawn_corners(symbols)?,
     };
     corners.iter().all(|c| c.is_finite()).then_some(corners)

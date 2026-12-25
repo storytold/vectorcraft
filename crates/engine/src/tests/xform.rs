@@ -2129,6 +2129,36 @@ fn distort_moves_type_and_symbol_instances_with_a_path_as_one() {
     }
 }
 
+/// Turned type distorted together with a path drawn on its own box, turned with it, keeps its corners on
+/// the anchors of that path and has the bounds of that path.
+#[test]
+fn distort_moves_turned_type_with_a_path_on_its_own_box() {
+    let mut s = session();
+    let id = type_or_instance(&mut s, false);
+    let b = bounds(&s, id);
+    let frame = rect(&mut s, b.x0, b.y0, b.width(), b.height());
+    s.execute("select.set", &json!({"ids": [id.0, frame.0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let b = bounds(&s, id);
+    let side = rect(&mut s, b.x1 + 50.0, b.y0 - 40.0, 80.0, 80.0);
+    s.execute("select.set", &json!({"ids": [id.0, frame.0, side.0]})).unwrap();
+    let all = s.doc().unwrap().doc.bounds_of(&[id, frame, side], false).unwrap();
+    let corners = [[all.x0 + 30.0, all.y0], [all.x1 - 10.0, all.y0 + 20.0], [all.x1 + 40.0, all.y1], [all.x0, all.y1 - 5.0]];
+    s.execute("object.distort", &json!({ "corners": corners })).unwrap();
+    let anchors = match &s.doc().unwrap().doc.node(frame).unwrap().kind {
+        vectorcraft_doc::NodeKind::Path { path, .. } => path.subpaths[0].anchors.iter().map(|a| a.p).collect::<Vec<_>>(),
+        k => panic!("not a path: {k:?}"),
+    };
+    let got = drawn_corners(&s, id);
+    for c in got {
+        assert!(anchors.iter().any(|p| p.distance(c) < 1e-6), "{got:?} against {anchors:?}");
+    }
+    let (got, want) = (bounds(&s, id), bounds(&s, frame));
+    for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+        assert!((a - b).abs() < 1e-6, "{got:?} against {want:?}");
+    }
+}
+
 /// Corners that would carry a type object's or a symbol instance's box past the warp's horizon,
 /// or fold it over, are refused, and nothing changes.
 #[test]

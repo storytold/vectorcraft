@@ -828,12 +828,13 @@ pub(super) fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Edit Text", |d, _| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         let h = n.projection().ok_or_else(|| EngineError::Other("select type in perspective".into()))?;
+        let drawn = n.projected_type_box();
         let NodeKind::Text(t) = &mut n.kind else { return Err(EngineError::Other("select type in perspective".into())) };
         // Shown flat where it is drawn: the type moves there and the projection moves the other
         // way, so the picture stays.
         let Some(flat) = t.bounds() else { return Ok(()) };
         let cross = || EngineError::Other("the object would cross the horizon of the perspective plane".into());
-        let drawn = h.map_rect_bbox(flat).ok_or_else(cross)?;
+        let drawn = drawn.ok_or_else(cross)?;
         let shift = craft_geom::Affine::translate(drawn.center() - flat.center());
         let moved = h.checked_then_after(&Homography::from_affine(shift.inverse())).ok_or_else(cross)?;
         t.transform(shift);
