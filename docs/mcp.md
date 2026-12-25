@@ -12269,7 +12269,17 @@ Symbol copies with sampled colors become editable artwork, including nested symb
 or with visible effects on their own fills or strokes stay linked, and so do those in a clipping path, where a symbol
 instance adds nothing to the region. Both commands return their IDs, including copies
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
-final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
+final IDs after applying effects that make copies. When Object Expand also expands a geometry effect of the Repeater
+itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
+with an opacity above 0, becomes the editable art it draws there. Such a copy stays linked when neither the
+Repeater nor a group around it that Object Expand expands has a geometry effect, and in these cases also when one has: a copy with a visible 3D effect (Extrude & Bevel, Inflate, Rotate or Revolve); a copy
+whose linked opacity mask, or that of an object in its art, holds an image, a symbol instance, a live object or type
+with inline graphics (a disabled mask counts too); a copy with an image in its art that has a linked opacity mask; a
+copy of a symbol inside that symbol's own art; and the copies past the 262,144 objects that the art of such copies, of
+the other symbol instances with geometry effects and of the images in the group can hold together. A copy of either kind
+stays only while the art around it does: when Object Expand makes an image of the Repeater or of a group around it for
+a raster effect such as Gaussian Blur, Feather or Inner Glow, the image takes the place of the copies in it, and the
+reply does not list them. A Drop Shadow or an Outer Glow goes below the art and leaves the copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 Object › Repeat › Convert to Symbol Set (`object.repeater.toSymbolSet`, also a button and a menu row of the Repeater
 panel) replaces each selected Repeater, or each one in `ids`, by a symbol set that the symbolism tools can change: a group

@@ -482,8 +482,8 @@ fn an_effect_on_an_envelope_keeps_the_paint_of_a_clipping_path_bent() {
 }
 
 /// In a symbol's art, the outlined stroke of that clipping path takes the instance's stroke effects,
-/// and its pattern fill, which stays one fill there, takes the fill effects, on the canvas and in
-/// print. The region takes neither.
+/// and its pattern fill takes the fill effects as one fill: a pattern on the canvas, and the group of
+/// its bent tiles in print. The region takes neither.
 #[test]
 fn the_paint_of_a_clipping_path_in_an_envelope_takes_the_instances_row_effects() {
     let mut doc = doc_with_dots();
@@ -502,16 +502,24 @@ fn the_paint_of_a_clipping_path_in_an_envelope_takes_the_instances_row_effects()
     let mut print = art;
     transfer.transfer_instance(&instance, &mut print, &|_| true, &|_, _, _, _| None, &HashSet::new()).expect("print takes the art");
 
-    for (what, art) in [("canvas", canvas), ("print", print)] {
-        // The effects stay on the rows, so the outlines are where the envelope puts them.
-        assert_parts(&art, &[CLIP, PATTERN_INSIDE, CLIPPED, OUTLINED], 0.0, what);
+    let moves_of = |effects: &[Effect]| effects.iter().filter_map(|e| e.params["moveH"].as_f64()).collect::<Vec<_>>();
+    let printed = vec![vec![3.0], vec![], vec![3.0], vec![7.0]];
+    for (what, art, expected, expected_moves) in [
+        ("canvas", canvas, vec![CLIP, PATTERN_INSIDE, CLIPPED, OUTLINED], vec![vec![3.0], vec![3.0], vec![7.0]]),
+        ("print", print, vec![CLIP, DOT_CLIP, DOTS, CLIPPED, OUTLINED], printed),
+    ] {
+        // The effects stay on the rows and the tiles, so the outlines are where the envelope puts them.
+        assert_parts(&art, &expected, 0.0, what);
         let mut moves = vec![];
         art.walk(&mut |n| {
+            if n.extras().pattern_tiles {
+                moves.push(moves_of(&n.appearance.effects));
+            }
             for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
-                moves.push(item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect::<Vec<_>>());
+                moves.push(moves_of(item.effects()));
             }
         });
-        assert_eq!(moves, [[3.0], [3.0], [7.0]], "{what}: the pattern fill, the clipped art, then the stroke");
+        assert_eq!(moves, expected_moves, "{what}: the pattern fill or its tiles and their dot, the clipped art, then the stroke");
     }
 }
 
