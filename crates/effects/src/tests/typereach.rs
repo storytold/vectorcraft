@@ -305,10 +305,10 @@ fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
 
 /// The strokes of the type in a clipping group, and of that in a compound shape, are not painted, so
 /// they do not count in a repeat or an envelope either, nor in a blend of such clip groups. They count
-/// where they can be drawn: around type in a compound shape that a Repeater can stretch, in a clip
-/// group whose region a compound shape joins to its area, and in a compound shape with too many members
-/// to make its area of, whose members draw as they are, also when an envelope makes the shapes of a
-/// path's stroke.
+/// where they can be drawn: in a blend of compound shapes, whose steps are plain groups, around type in
+/// a compound shape that a Repeater can stretch, in a clip group whose region a compound shape joins to
+/// its area, and in a compound shape with too many members to make its area of, whose members draw as
+/// they are, also when an envelope makes the shapes of a path's stroke.
 #[test]
 fn type_strokes_that_a_clip_or_a_compound_shape_leaves_out_do_not_count_in_live_objects() {
     let compound = |members: Vec<Arc<Node>>| {
@@ -362,6 +362,7 @@ fn type_strokes_that_a_clip_or_a_compound_shape_leaves_out_do_not_count_in_live_
         assert_eq!(type_reach_within(&symbols, &n), 0.0, "{what}");
     }
     let painted = [
+        ("a blend of the compound shape", blend(&shape)),
         ("a Repeater of the compound shape", repeater(&shape)),
         ("an envelope of the compound shape with a stroked path", envelope(&framed)),
         ("a compound shape of the clip group", (*joined).clone()),

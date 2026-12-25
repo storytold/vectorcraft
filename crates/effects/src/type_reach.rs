@@ -295,8 +295,8 @@ fn counts_at(art: &Node, path: &[u32], clips: bool) -> bool {
 /// Bounds the character strokes of interpolated type using the largest weight, stroke shape
 /// factor, contour margin and transform stretch among the keys. With `clips`, of a clip group only
 /// the clipping path counts: the steps between clip groups clip as well. The type in a compound shape
-/// counts with its strokes, as a step between keys that are turned over differently can be placed
-/// unevenly ([`stretches_type`]).
+/// counts with its strokes, as the steps between compound shapes are plain groups, which paint the
+/// strokes of their type.
 fn blend_type_reach(n: &Node, clips: bool, joined: bool) -> f64 {
     let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let mut stroked = false;

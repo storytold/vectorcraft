@@ -576,7 +576,8 @@ fn the_drawn_box_of_an_instance_leaves_out_the_strokes_of_type_in_a_compound_sha
 /// weight of the characters' strokes, over a clip group whose clipping path is a group with type and
 /// over a compound shape with type: neither paints those strokes. The strokes that are painted stay in
 /// the box: those of type that is the clipping path itself, those a clipping path or a compound shape has
-/// of its own, and those of type that is stretched in a compound shape, which are part of its area.
+/// of its own, and those of type that is stretched in a compound shape, which are part of its area. A
+/// blend of compound shapes keeps the room for the strokes, as its steps paint them.
 #[test]
 fn the_drawn_box_of_a_live_object_holds_only_the_type_strokes_it_paints() {
     use vectorcraft_doc::live::EnvelopeKind;
@@ -608,7 +609,7 @@ fn the_drawn_box_of_a_live_object_holds_only_the_type_strokes_it_paints() {
         let style = CharStyle { stroke: black(), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
         let mut t = wedge_type(Point::new(x, 90.0), style).unwrap();
         if over == CompoundOfStretchedType {
-            t.xf = Affine::scale_non_uniform(1.2, 1.0);
+            t.xf *= Affine::scale_non_uniform(1.2, 1.0);
         }
         let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
         if matches!(over, Compound | StrokedCompound | CompoundOfStretchedType) {
@@ -664,11 +665,18 @@ fn the_drawn_box_of_a_live_object_holds_only_the_type_strokes_it_paints() {
             let pixels = painted.map(|(x, y)| Rect::new(f64::from(x), f64::from(y), f64::from(x + 1), f64::from(y + 1)));
             let ink = pixels.reduce(|a, b| a.union(b)).expect("the art paints");
             assert!(drawn.inflate(1.0, 1.0).contains_rect(ink), "{what}: {drawn:?} holds the painted pixels {ink:?}");
-            if matches!(over, ClipByGroup | Compound) {
+            let paints_spike = !matches!(over, ClipByGroup | Compound);
+            if !paints_spike {
                 assert!((ink.x1 - tip).abs() < 2.0, "{what}: the art ends at the tip of the wedge {tip}: {ink:?}");
-                assert!(drawn.x1 < ink.x1 + 6.0, "{what}: {drawn:?} ends at the painted pixels {ink:?}");
+            }
+            if over == CompoundOfStretchedType {
+                assert!(ink.x1 > tip + 20.0, "{what}: the art ends past the tip of the wedge {tip}: {ink:?}");
+            }
+            // The step between two compound shapes is a plain group. It paints a spike, which ends left of the last key's tip.
+            if paints_spike || (over == Compound && live == "blend") {
+                assert!(drawn.x1 > tip + 20.0, "{what}: {drawn:?} has room for the spike past the tip of the wedge {tip}");
             } else {
-                assert!(drawn.x1 > tip + 20.0, "{what}: {drawn:?} holds the spike past the tip of the wedge {tip}");
+                assert!(drawn.x1 < ink.x1 + 6.0, "{what}: {drawn:?} ends at the painted pixels {ink:?}");
             }
         }
     }
