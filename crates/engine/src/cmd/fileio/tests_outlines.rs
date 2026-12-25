@@ -11,8 +11,8 @@ use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, Effect, GraphDesign, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatSpec, Symbol,
-    SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
+    Appearance, CharStyle, Document, Effect, GraphDesign, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, PerspectiveAttachment,
+    RepeatSpec, Symbol, SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
 };
 use vectorcraft_render::effects::{CROP_MARKS, EXTRUDE};
 use vectorcraft_render::{Rendered, Renderer};
@@ -620,6 +620,129 @@ fn wrapped_type_with_a_repeated_id_stays_type_beside_area_type_that_does() {
     let (out, warnings) = outlined(&d);
     assert_eq!(count(&out, is_type), 3);
     assert_eq!(warnings, [HELD]);
+}
+
+/// Type stays type when another object with its id does, whichever comes first, on the page and in an
+/// opacity mask: outlining finds one of them by the id. So it does when the other object is no type, and
+/// when the first one, with crop marks, clips, where it could become a region. Two words that can both
+/// become outlines do.
+#[test]
+fn type_with_the_id_of_an_object_that_stays_stays_type() {
+    for in_mask in [false, true] {
+        for (case, types) in [("random first", 2), ("random last", 2), ("path first", 1), ("path last", 1), ("clipping first", 2), ("same", 0)] {
+            let mut d = Document::new(200.0, 200.0);
+            let word = label(&mut d, "Hi", (20.0, 60.0), Color::BLACK);
+            let mut twin = label(&mut d, "Ho", (20.0, 160.0), Color::BLACK);
+            twin.id = word.id;
+            let objects = match case {
+                "random first" | "random last" => {
+                    twin.appearance.effects.push(random());
+                    if case == "random first" { vec![twin, word] } else { vec![word, twin] }
+                }
+                "path first" | "path last" => {
+                    let path = Node { id: word.id, ..square(&mut d, Rect::new(100.0, 100.0, 150.0, 150.0), Color::BLACK) };
+                    if case == "path first" { vec![path, word] } else { vec![word, path] }
+                }
+                "clipping first" => {
+                    let marks = Effect { id: CROP_MARKS.into(), params: json!({}), visible: true };
+                    twin.appearance.effects.push(marks.clone());
+                    let mut marked = word;
+                    marked.appearance.effects.push(marks);
+                    let mut clip = group(&mut d, vec![twin]);
+                    clip.set_clipping_path(true);
+                    let block = square(&mut d, Rect::new(0.0, 100.0, 100.0, 200.0), Color::BLACK);
+                    let mut clipped = group(&mut d, vec![clip, block]);
+                    clipped.set_clips(true);
+                    vec![clipped, marked]
+                }
+                _ => vec![word, twin],
+            };
+            let art = group(&mut d, objects);
+            if in_mask {
+                let block = square(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+                add(&mut d, masked(block, art));
+            } else {
+                add(&mut d, art);
+            }
+
+            let (out, warnings) = outlined(&d);
+            let what = format!("{case}, in a mask: {in_mask}");
+            assert_eq!(count(&out, is_type), types, "{what}");
+            assert_eq!(warnings, if types > 0 { vec![HELD] } else { vec![] }, "{what}");
+        }
+    }
+}
+
+/// Area type on a perspective plane with a shape effect and an inline graphic stays type when no
+/// objects are left for the graphic, and then so do the type that shapes a text wrap above it and the
+/// other frames of its story. While there are, all the type becomes outlines.
+#[test]
+fn type_that_area_type_past_the_graphics_limit_is_laid_out_by_stays_type() {
+    for (graphics, wraps, threaded, types) in
+        [(0, true, false, 2), (0, false, false, 1), (0, false, true, 2), (vectorcraft_doc::MAX_SYMBOL_NODES, true, true, 0)]
+    {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        // The other frame comes first in the paint order, so it would be outlined first.
+        let other = area(&mut d, "The quick brown fox", Rect::new(10.0, 160.0, 150.0, 190.0));
+        let below = area(&mut d, "The quick brown fox jumps", Rect::new(10.0, 10.0, 150.0, 150.0));
+        let below = turned_on_a_plane(with_graphics(below, &["Dot"]));
+        let mut word = label(&mut d, "Hi", (20.0, 60.0), Color::BLACK);
+        word.extras_mut().wrap = wraps.then(TextWrap::default);
+        if threaded {
+            d.text_threads = vec![vec![other.id, below.id]];
+        }
+        for n in [other, below, word] {
+            add(&mut d, n);
+        }
+
+        let mut out = d.clone();
+        let mut outliner = super::outlines::TypeOutliner::with_graphics(graphics, graphics);
+        outliner.document(&mut out);
+        let what = format!("{graphics} objects left, wraps: {wraps}, threaded: {threaded}");
+        assert_eq!(count(&out, is_type), types, "{what}");
+        let warnings: Vec<String> = outliner.warnings().collect();
+        assert_eq!(warnings, if types > 0 { vec![HELD] } else { vec![] }, "{what}");
+    }
+}
+
+/// Type `n` on a perspective plane, turned by a shape effect.
+fn turned_on_a_plane(mut n: Node) -> Node {
+    n.appearance.effects.push(turn(true));
+    let projection = Some(craft_geom::Homography::from_affine(Affine::IDENTITY).to_array());
+    n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..PerspectiveAttachment::new("right", 0.0) }));
+    n
+}
+
+/// Type on a perspective plane that stays type past the limit on inline graphics leaves the objects of
+/// that limit to other type, whose graphics keep their art. When it is hidden, type of that kind that
+/// shows becomes outlines.
+#[test]
+fn type_past_the_graphics_limit_leaves_the_limit_to_other_type() {
+    for hidden in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let dots = (0..100).map(|_| square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK)).collect();
+        let art = group(&mut d, dots);
+        add_symbol(&mut d, "Dots", art);
+        let large = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
+        let mut large = turned_on_a_plane(with_graphics(large, &["Dots"]));
+        large.visible = !hidden;
+        let other = with_graphics(label(&mut d, "B", (20.0, 160.0), Color::BLACK), &["Dot"]);
+        let other = if hidden { turned_on_a_plane(other) } else { other };
+        let large_id = large.id;
+        add(&mut d, large);
+        add(&mut d, other);
+
+        let mut out = d.clone();
+        let shown = if hidden { vectorcraft_doc::MAX_SYMBOL_NODES } else { 50 };
+        super::outlines::TypeOutliner::with_graphics(shown, 50).document(&mut out);
+        assert_eq!(count(&out, is_type), 1, "hidden: {hidden}");
+        assert!(out.node(large_id).is_some_and(is_type), "hidden: {hidden}");
+        assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::SymbolInstance { .. })), 0, "the art of the other graphic, hidden: {hidden}");
+    }
 }
 
 /// When the wraps of a symbol are worked out again, as an edit of the symbol does, its area type goes

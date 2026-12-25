@@ -12440,7 +12440,8 @@ changes: "Flatten Transparency: the blends, envelopes and repeats make too many 
 shows, the message is "Flatten Transparency: the symbol instances make too many objects".
 The inline graphics of type that `textToOutlines` outlines share a limit of 16,000,000 objects of their own. Past it they
 become instances of their symbols, and the command fails without changes for visible type on a perspective plane that has a
-shape effect: "Flatten Transparency: the inline graphics of type make too many objects".
+shape effect: "Flatten Transparency: the inline graphics of type make too many objects". Hidden type of that kind has a
+second limit of the same size. Past it, the type stays type, without an error.
 The objects the command
 flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
 first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come

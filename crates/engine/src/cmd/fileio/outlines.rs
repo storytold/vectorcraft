@@ -15,7 +15,7 @@ use vectorcraft_doc::{AppearanceItem, Document, GraphDesign, Node, NodeId, NodeK
 use vectorcraft_render::effects;
 
 use crate::cmd::effectcmd::has_seeded_frame;
-use crate::cmd::flatten::{Clips, LiveClipWork, clips_by, holds_graphics, in_clipping_path, outline_text_in_place};
+use crate::cmd::flatten::{Clips, LiveClipWork, clips_by, holds_graphics, in_clipping_path, needs_graphics_art, outline_text_in_place};
 use crate::cmd::graph::holds_total;
 
 /// The paths, in a symbol's art, of the objects that an instance changes, each with whether one
@@ -33,6 +33,10 @@ pub(super) struct TypeOutliner {
     held: bool,
     /// The symbols whose art has random effects, which are seeded by the ids of its objects.
     random: HashSet<String>,
+    /// Whether type that needs the art of its inline graphics ([`needs_graphics_art`]) passed the limit
+    /// on that art: type that does not show, and type that does. The rest of it then stays type, and
+    /// the objects left go to other type.
+    past_limit: [bool; 2],
 }
 
 /// How the art of a layer, a mask or a definition is used, which tells the type in it that would draw
@@ -98,16 +102,23 @@ struct Type {
 }
 
 impl TypeOutliner {
+    /// An outliner with `shown` objects left for the inline graphics of type that shows, and `hidden`
+    /// for those of the other type.
+    #[cfg(test)]
+    pub(super) fn with_graphics(shown: u64, hidden: u64) -> Self {
+        let work = LiveClipWork::default();
+        work.set_graphics_budget([hidden, shown]);
+        Self { work, ..Self::default() }
+    }
+
     /// Make outlines of the type of `doc`: in the layers, in the opacity masks there, and once in
     /// each definition, however many objects use it. Type that would draw another way as outlines stays
     /// type.
     pub(super) fn document(&mut self, doc: &mut Document) {
         self.random = random_symbols(doc);
         let page = Use { on_page: true, ..Use::default() };
-        // Settled for all the type first: outlining some of it can replace the objects around it.
-        let mut texts: Vec<NodeId> = doc.layers.iter().flat_map(|layer| self.convertible(doc, layer, page)).collect();
-        self.keep_layouts(doc, &doc.text_threads, &mut texts);
-        self.outline(doc, texts);
+        let threads = doc.text_threads.clone();
+        self.layers(doc, &threads, page);
         let mut layers = std::mem::take(&mut doc.layers);
         for layer in &mut layers {
             self.masks(doc, layer, page);
@@ -116,9 +127,80 @@ impl TypeOutliner {
         self.definitions(doc);
     }
 
+    /// Make outlines of the type in the layers of `doc` that can be ([`Self::convertible`]), opacity
+    /// masks left out. A layer here can also be the art of an opacity mask or a definition
+    /// ([`Self::objects`]). `threads` are the stories of that type.
+    fn layers(&mut self, doc: &mut Document, threads: &[Vec<NodeId>], used: Use) {
+        // Settled for all the type first: outlining some of it can replace the objects around it.
+        let repeated = repeated_ids(&doc.layers);
+        let mut texts: Vec<NodeId> = doc.layers.iter().flat_map(|layer| self.convertible(doc, layer, used, &repeated)).collect();
+        self.keep_repeated(doc, &repeated, &mut texts);
+        // The type that stays type past the limit on inline graphics, each with whether it shows. Type
+        // in a clipping path becomes a region without the graphics.
+        let mut limited: HashMap<NodeId, bool> = HashMap::new();
+        for id in &texts {
+            if doc.node(*id).is_some_and(needs_graphics_art) && !matches!(clips_by(doc, *id), Clips::Part { .. }) {
+                limited.insert(*id, self.work.shows(doc, *id));
+            }
+        }
+        // Such type can be area type that other type shapes a text wrap for, or a frame of a story, so it
+        // goes first. When some of it stays type, the pass starts again without it. Once the limit for the
+        // type that shows is passed, all such type that shows is left out, and likewise for the type that
+        // does not, so there are three passes at most.
+        loop {
+            let all = texts.len();
+            texts.retain(|id| !limited.get(id).is_some_and(|shows| self.past_limit[usize::from(*shows)]));
+            self.held |= texts.len() < all;
+            self.keep_layouts(doc, threads, &mut texts);
+            let (first, rest): (Vec<NodeId>, Vec<NodeId>) = texts.iter().copied().partition(|id| limited.contains_key(id));
+            if first.is_empty() {
+                break;
+            }
+            let (before, left) = (doc.layers.clone(), self.work.graphics_budget());
+            let stayed = self.outline(doc, &first);
+            if stayed.is_empty() {
+                texts = rest;
+                break;
+            }
+            for id in &stayed {
+                let shows = usize::from(limited.get(id).copied().unwrap_or_default());
+                self.past_limit[shows] |= self.work.graphics_budget()[shows] == 0;
+            }
+            texts.retain(|id| !stayed.contains(id));
+            doc.layers = before;
+            doc.drop_lookup_cache();
+            self.work.set_graphics_budget(left);
+        }
+        self.outline(doc, &texts);
+    }
+
+    /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type with an id
+    /// of `repeated` unless each object with that id is in `texts`: outlining finds an object by its
+    /// id, and would take one that stays type. An object that can stay type past the limit on inline
+    /// graphics ([`needs_graphics_art`]) counts as one that does.
+    fn keep_repeated(&mut self, doc: &Document, repeated: &HashSet<NodeId>, texts: &mut Vec<NodeId>) {
+        // For each such id, how many objects have it that are not in `texts`.
+        let mut staying: HashMap<NodeId, isize> = HashMap::new();
+        for id in texts.iter().filter(|id| repeated.contains(id)) {
+            *staying.entry(*id).or_default() -= 1;
+        }
+        if staying.is_empty() {
+            return;
+        }
+        for layer in &doc.layers {
+            layer.walk(&mut |n| {
+                if let Some(count) = staying.get_mut(&n.id) {
+                    *count += if needs_graphics_art(n) { 2 } else { 1 };
+                }
+            });
+        }
+        let all = texts.len();
+        texts.retain(|id| staying.get(id).is_none_or(|count| *count == 0));
+        self.held |= texts.len() < all;
+    }
+
     /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type that other
-    /// type which stays type lays its text out by. A layer here can also be the art of an opacity mask
-    /// or a definition ([`Self::objects`]).
+    /// type which stays type lays its text out by.
     ///
     /// - The other frames of its story, one of `threads`. A live object that clips becomes one region
     ///   with all the type in it, and can be past a limit, so the stories with a frame in one stay
@@ -173,23 +255,35 @@ impl TypeOutliner {
         .map(|(_, note)| note.to_string())
     }
 
-    fn outline(&mut self, doc: &mut Document, texts: Vec<NodeId>) {
+    /// Make outlines of `texts`, type of the layers of `doc`. Returns the type with inline graphics
+    /// among them that stayed type, as past the limit on their art.
+    fn outline(&mut self, doc: &mut Document, texts: &[NodeId]) -> HashSet<NodeId> {
+        let mut stayed = HashSet::new();
         for text in texts {
-            match outline_text_in_place(doc, text, &mut self.work, &|_| {}) {
+            let stays = match outline_text_in_place(doc, *text, &mut self.work, &|_| {}) {
                 // Type with inline graphics past the limit on their art, which draws another way with
                 // instances of them: what clipping type paints, or the type itself.
-                Ok(Some(out)) => self.held |= out.painted.iter().any(holds_graphics),
-                Ok(None) => self.held |= doc.node(text).is_some_and(holds_graphics),
-                Err(_) => self.too_many = true,
+                Ok(Some(out)) => out.painted.iter().any(holds_graphics),
+                Ok(None) => doc.node(*text).is_some_and(holds_graphics),
+                Err(_) => {
+                    self.too_many = true;
+                    false
+                }
+            };
+            if stays {
+                stayed.insert(*text);
             }
         }
+        self.held |= !stayed.is_empty();
+        stayed
     }
 
     /// The type of the objects of `art`, a layer of `doc`, that becomes outlines: all but the type
     /// that its use tells apart. In the art of a symbol with a part that an instance changes,
     /// clipping type stays type too: its outlines can add an object, which moves what the paths of
-    /// the parts name.
-    fn convertible(&mut self, doc: &Document, art: &Node, used: Use) -> Vec<NodeId> {
+    /// the parts name. `doc` finds only one of the objects with an id of `repeated`, so what each of them
+    /// clips is not known. Such type becomes outlines only when that makes no difference.
+    fn convertible(&mut self, doc: &Document, art: &Node, used: Use, repeated: &HashSet<NodeId>) -> Vec<NodeId> {
         let mut texts = vec![];
         types(art, Around::default(), used, &self.random, &mut texts);
         let paths = used.parts.filter(|paths| !paths.is_empty());
@@ -201,10 +295,11 @@ impl TypeOutliner {
         }
         let all = texts.len();
         texts.retain(|t| {
-            let moves_parts = paths.is_some() && in_clipping_path(doc, t.id);
+            let unknown = repeated.contains(&t.id);
+            let moves_parts = paths.is_some() && (unknown || in_clipping_path(doc, t.id));
             // A live object in a clipping path becomes the region it clips to, its copies in place.
-            let spaces_copies = t.copies.is_some_and(|live| !in_clipping_path(doc, live));
-            let clips = clips_by(doc, t.id);
+            let spaces_copies = t.copies.is_some_and(|live| unknown || !in_clipping_path(doc, live));
+            let clips = if unknown { Clips::Nothing } else { clips_by(doc, t.id) };
             // Whether `around`, an object that `t` is in, is outside the live object that becomes a region.
             let outside = |around: Option<NodeId>| {
                 let live = if let Clips::Part { live, .. } = clips { live } else { None };
@@ -212,7 +307,7 @@ impl TypeOutliner {
             };
             // The region of clipping type holds what its shape effects made. Art that is moved, scaled,
             // bent or mirrored takes the letters of type before those effects, and the region after them.
-            let clips_reshaped = !matches!(clips, Clips::Nothing) && t.shaped && (used.moved || used.scaled || outside(t.reshaped));
+            let clips_reshaped = (unknown || !matches!(clips, Clips::Nothing)) && t.shaped && (used.moved || used.scaled || outside(t.reshaped));
             let differs = clips_reshaped
                 || match clips {
                     // Type in a clipping path, other than the path itself, becomes the region that it or
@@ -233,9 +328,7 @@ impl TypeOutliner {
     fn objects(&mut self, doc: &mut Document, art: &Arc<Node>, used: Use) -> Arc<Node> {
         // The objects of a document are found by id in its layers.
         let layers = std::mem::replace(&mut doc.layers, vec![Arc::clone(art)]);
-        let mut texts = self.convertible(doc, art, used);
-        self.keep_layouts(doc, &[], &mut texts);
-        self.outline(doc, texts);
+        self.layers(doc, &[], used);
         let outlined = std::mem::replace(&mut doc.layers, layers);
         outlined.into_iter().next().unwrap_or_else(|| Arc::clone(art))
     }
@@ -385,6 +478,19 @@ impl TypeOutliner {
 
 fn is_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
+}
+
+/// The ids that more than one object of `layers` has, as in a damaged file.
+fn repeated_ids(layers: &[Arc<Node>]) -> HashSet<NodeId> {
+    let (mut seen, mut repeated) = (HashSet::new(), HashSet::new());
+    for layer in layers {
+        layer.walk(&mut |n| {
+            if !seen.insert(n.id) {
+                repeated.insert(n.id);
+            }
+        });
+    }
+    repeated
 }
 
 /// The text wraps of some art. Hidden objects count: showing them lays the text out by them.

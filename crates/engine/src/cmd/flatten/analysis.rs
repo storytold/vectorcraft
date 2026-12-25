@@ -1518,6 +1518,12 @@ pub(crate) fn holds_graphics(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
 }
 
+/// Whether `n` is type with inline graphics that becomes outlines only with their art: it is on a
+/// perspective plane and has a shape effect, which does not reach the art of instances.
+pub(crate) fn needs_graphics_art(n: &Node) -> bool {
+    holds_graphics(n) && n.projection().is_some() && effects::has_geometry(&n.appearance.effects)
+}
+
 /// [`outlined_text`] with the art of the type's inline graphics
 /// ([`effects::outline_text_with_complete_graphics`]). When a limit leaves some of that art out, the
 /// graphics are instances of the symbols of `doc` instead ([`outlined_text_with_instances`]).
@@ -1547,8 +1553,9 @@ pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
 /// from `graphics`. Type whose graphics do not fit in that, or pass a limit of their own, gets them as
 /// instances of the symbols of `doc`, and counts as [`effects::SYMBOL_ART_MAX_NODES`] objects or more.
 /// Shape effects of type on a perspective plane do not reach the art of instances, so that type gets
-/// the art of the graphics that a limit of its own has room for. Once `graphics` is spent, no more art
-/// is built, and that type gives nothing.
+/// the art of the graphics that a limit of its own has room for. When that art does not fit in
+/// `graphics` either, it spends the rest. Once `graphics` is spent, no more art is built, and that type
+/// ([`needs_graphics_art`]) gives nothing.
 fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>) -> Option<Node> {
     use vectorcraft_doc::live::with_placement_work;
 
@@ -1579,10 +1586,11 @@ fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>) -> Optio
             return Some(art);
         }
     }
-    if on_plane && effects::has_geometry(&n.appearance.effects) {
+    if needs_graphics_art(n) {
         let art = if graphics.get() > 0 { drawn_in_perspective(doc, n, None)? } else { return None };
-        graphics.set(graphics.get().saturating_sub(art.count_with_masks() as u64));
-        return Some(art);
+        let left = graphics.get().checked_sub(art.count_with_masks() as u64);
+        graphics.set(left.unwrap_or(0));
+        return left.map(|_| art);
     }
     let art = outlined_text_with_instances(doc, n);
     if on_plane { drawn_in_perspective(doc, n, Some(&art?)) } else { art }
@@ -1789,20 +1797,34 @@ impl LiveClipWork {
     /// The objects left for the inline graphics of type `id` of `d`. Type that is hidden or outside the
     /// output does not take from the type that shows.
     fn graphics_left(&self, d: &Document, id: NodeId) -> &Cell<u64> {
-        let Some(n) = d.node(id).filter(|n| holds_graphics(n)) else { return &self.graphics };
-        let regions = self.regions.as_deref();
-        let shows = d.is_visible(id) && OutlineOutput::new(regions, d, id).reaches(|| vectorcraft_render::painted_bounds(d, n));
-        if shows { &self.graphics } else { &self.hidden_graphics }
+        if !d.node(id).is_some_and(holds_graphics) || self.shows(d, id) { &self.graphics } else { &self.hidden_graphics }
+    }
+
+    /// Whether type `id` of `d` is visible and in the output.
+    pub(crate) fn shows(&self, d: &Document, id: NodeId) -> bool {
+        let Some(n) = d.node(id) else { return false };
+        d.is_visible(id) && OutlineOutput::new(self.regions.as_deref(), d, id).reaches(|| vectorcraft_render::painted_bounds(d, n))
+    }
+
+    /// The objects left for the inline graphics of type that does not show ([`Self::shows`]), and of
+    /// type that does.
+    pub(crate) fn graphics_budget(&self) -> [u64; 2] {
+        [self.hidden_graphics.get(), self.graphics.get()]
+    }
+
+    /// Put back what [`Self::graphics_budget`] gave, when the outlines made since are not kept.
+    pub(crate) fn set_graphics_budget(&self, [hidden, shown]: [u64; 2]) {
+        self.hidden_graphics.set(hidden);
+        self.graphics.set(shown);
     }
 
     /// Whether visible type `id` of `d`, which [`outline_text_in_place`] made `out` of, still paints as
     /// type: no objects are left for its inline graphics, which its shape effect would miss as instances.
     pub(super) fn graphics_stay(&self, d: &Document, id: NodeId, out: Option<&OutlinedInPlace>) -> bool {
-        let stays = |n: &Node| holds_graphics(n) && n.projection().is_some() && effects::has_geometry(&n.appearance.effects);
         self.graphics.get() == 0
             && match out {
-                Some(out) => d.is_visible(out.id) && out.painted.iter().any(stays),
-                None => d.is_visible(id) && d.node(id).is_some_and(stays),
+                Some(out) => d.is_visible(out.id) && out.painted.iter().any(needs_graphics_art),
+                None => d.is_visible(id) && d.node(id).is_some_and(needs_graphics_art),
             }
     }
 
@@ -5025,6 +5047,24 @@ mod tests {
         shaped.node_mut(texts[3]).unwrap().visible = false;
         assert!(!work.graphics_stay(&shaped, texts[3], None), "hidden type");
         shaped.node_mut(texts[3]).unwrap().visible = true;
+
+        // The art that type of that kind gets when a graphic passes a limit of its own takes its objects
+        // from the shared limit too: one object short, the type stays type and nothing is left.
+        let mut past_own = shaped.clone();
+        let keys = [0.0, 20.0].map(|x| Arc::new(black_square(&mut past_own, Rect::new(x, 0.0, x + 10.0, 10.0))));
+        let blend = Node::new(past_own.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+        past_own.symbols.iter_mut().find(|s| s.name == "Dot").unwrap().art = Arc::new(blend);
+        let outline = |left: u64| {
+            let (mut d, mut work) = (past_own.clone(), LiveClipWork { graphics: Cell::new(left), ..Default::default() });
+            let out = vectorcraft_doc::live::with_generation_budget(1, || outline_text_in_place(&mut d, texts[3], &mut work, &|_| {})).unwrap();
+            (out.is_some(), work.graphics.get(), work.graphics_stay(&d, texts[3], out.as_ref()))
+        };
+        let (made, left, _) = outline(vectorcraft_doc::MAX_SYMBOL_NODES);
+        let used = vectorcraft_doc::MAX_SYMBOL_NODES - left;
+        assert!(made && used > effects::SYMBOL_ART_MAX_NODES, "the graphic passes its own limit: {used}");
+        assert_eq!(outline(used), (true, 0, false));
+        assert_eq!(outline(used - 1), (false, 0, true));
+
         assert!(outline_text_in_place(&mut shaped, texts[3], &mut LiveClipWork::default(), &|_| {}).unwrap().is_some());
     }
 
