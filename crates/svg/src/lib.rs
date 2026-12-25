@@ -502,6 +502,10 @@ pub enum SvgError {
     /// copies and SVG images included, takes more tests than the reader allows.
     #[error("the SVG's style sheets take too long to match")]
     StylesTooComplex,
+    /// The style sheets, or a `style` attribute, have more selectors, declarations and values than
+    /// the reader keeps, a declaration counted for each selector of its rule.
+    #[error("the SVG's styles have more than {0} parts (selectors, declarations and values)")]
+    TooManyStyles(usize),
 }
 
 /// Export a document as an SVG string (linked images are not returned: see [`export_full`]).
@@ -686,8 +690,8 @@ pub fn import_with_report(svg: &str) -> Result<(Document, Vec<String>), SvgError
 /// Effect › SVG Filters › Import SVG Filter: the `<filter>` elements of SVG text `svg` that an SVG
 /// filter effect takes, as (name, XML) in document order, up to `room` of them and leaving out the
 /// names `taken` says, and how many it doesn't take. Filters past `room` or named as `taken` says
-/// are not checked. The text is read with the limits on depth and entities that [`import`] reads
-/// documents with.
+/// are not checked. The text is read with the limits on depth, entities, elements and styles that
+/// [`import`] reads documents with, and one past them is refused with all its filters.
 pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     import::svg_filters(svg, room, taken)
 }
@@ -773,7 +777,8 @@ pub struct LinkPlaceholder {
 pub type Found = std::collections::HashMap<String, vectorcraft_doc::NodeId>;
 
 /// Reads a linked file: its bytes and the link to it (absolute path, size, time and hash), or
-/// `None` when there is no readable file at the (absolute) path.
+/// `None` when there is no readable file at the (absolute) path. A file larger than the caller reads
+/// comes with no bytes and a link that has its size: it imports as a placeholder.
 pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::LinkInfo)> + Sync);
 
 /// How [`import_with`] reads the files an SVG's `<image>` elements link to.

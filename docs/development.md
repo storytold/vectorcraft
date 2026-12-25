@@ -233,11 +233,11 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   language's at once and the others the first time text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
-  By default, standard-size document tab titles use this face, scaled to the x-height of the
+  By default, document tab titles use this face, scaled to the x-height of the
   semibold face. The document font list omits the condensed face. Without `CRAFT_FONTS_DIR`, on the web, or
   with a checkout that lacks the row (a build warning), these titles use the semibold face.
   Preferences › User Interface › Document Tabs › Regular-Width Tab Titles (`regularWidthTabTitles`, off by default)
-  draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide the row.
+  draws document tab titles in the semibold face instead. Builds without the condensed face hide the row.
   `prefs.set` still stores the value without changing tab titles.
 - Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
@@ -538,6 +538,10 @@ The rule does not report a test that expects a count of the tag to equal another
 Most commands refuse a parameter that their params text does not list. The commands in `UNCHECKED` of `crates/engine/src/cmd/params.rs`, and the ones whose text refers to one of those with a `…` entry, skip that check: they ignore a key that their code does not read, and can still read or refuse one that the text leaves out, as `swatch.edit` refuses `swatch` beside `paint`. `s.execute("paint.setStroke", &json!({"color": "#000000", "width": 6})).unwrap()` keeps the stroke's weight, so a test that needs a wide stroke runs with a 1 pt one. The lint also fails on a hit of `unlisted-param`, which reports each such key. Use the command that takes the parameter (`stroke.set` with `weight`) or the name the text gives it (`blend`, not `blendMode`). When the command reads the parameter, add it to the params object at the start of the text.
 
 The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
+
+`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
+
+The step follows the second parameter of the function or closure that runs a command, `p`, into the engine's functions that take it as `p` or `&p`, and reports `p.get("key")`, `p.contains_key("key")` and `p["key"]`, also with the key in a constant or given to a function (`bool_or(p, "key", false)`). It does not report a read that a command which lists the key reaches too, or that other code can reach: a function that the engine also calls with a value of its own, or that it passes as a value. It does not follow a method (`self.apply(p)`), and it leaves out a read that code leaves to saved steps (`if s.replaying() { … }`, or after `if !s.replaying() { return … }`), because saved steps can hold keys that `execute` refuses.
 
 ### Waits and memory bounds
 

@@ -470,7 +470,7 @@ impl Exporter<'_> {
         if !n.is_distorted_image() {
             return self.masked_image(im, &shown, m, interpolate, false);
         }
-        let g = expanded.insert(vectorcraft_effects::expand_live_deep(Some(self.doc), n));
+        let g = expanded.insert(vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.tile_placement));
         let pieces = g.children().and_then(|c| c.first()).map_or(&[][..], |art| vectorcraft_doc::image_quad::distorted_pieces(art));
         let shared =
             self.warp_image_size(pieces).map(|s| SharedSize { key: shown.key.clone(), width: shown.width, height: shown.height, size: s.size });
@@ -527,7 +527,7 @@ impl Exporter<'_> {
     fn image_size(&self, im: &vectorcraft_doc::ImageObject) -> (f64, f64) {
         match &self.warp_size {
             Some(w) if (w.key.as_str(), w.width, w.height) == (im.key.as_str(), im.width, im.height) => w.size,
-            _ => placed_size(im),
+            _ => placed_size(im, self.tile_placement),
         }
     }
 
@@ -545,7 +545,7 @@ impl Exporter<'_> {
             let n = c.warp_piece_image()?;
             let NodeKind::Image(im) = &n.kind else { return None };
             let im = self.doc.shown_image(n, im);
-            let (w, h) = placed_size(&im);
+            let (w, h) = placed_size(&im, self.tile_placement);
             match &mut shared {
                 Some(s) if (s.key.as_str(), s.width, s.height) == (im.key.as_str(), im.width, im.height) => {
                     s.size = (s.size.0.max(w), s.size.1.max(h));
@@ -587,9 +587,9 @@ pub(super) struct SharedSize {
     size: (f64, f64),
 }
 
-/// The size image `im` is placed at: its pixel grid's sides through its transform.
-fn placed_size(im: &vectorcraft_doc::ImageObject) -> (f64, f64) {
-    let [a, b, c, d, ..] = im.xf.as_coeffs();
+/// The size image `im` is placed at: its pixel grid's sides through its transform, then `placement`.
+fn placed_size(im: &vectorcraft_doc::ImageObject, placement: craft_geom::Affine) -> (f64, f64) {
+    let [a, b, c, d, ..] = (placement * im.xf).as_coeffs();
     (im.width as f64 * a.hypot(b), im.height as f64 * c.hypot(d))
 }
 

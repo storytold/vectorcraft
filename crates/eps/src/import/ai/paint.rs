@@ -32,7 +32,7 @@ use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, Gradient
 use vectorcraft_color::{Color, Paint};
 
 use super::lex::{Lexer, Tok};
-use super::obj::{NameEncoding, Names, V};
+use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem};
 
 /// Largest number of stops read in one gradient.
 pub(crate) const MAX_STOPS: usize = 256;
@@ -204,7 +204,7 @@ pub(super) struct GradientDef {
 impl GradientDef {
     /// `(name) type stops Bd`, the name read by `names`.
     pub fn begin(vals: &[V], names: &mut Names) -> Option<Self> {
-        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))?;
+        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
         let nums: Vec<f64> = vals.iter().filter_map(V::num).collect();
         let kind = if nums.first().copied() == Some(1.0) { GradientKind::Radial } else { GradientKind::Linear };
         Some(Self { name, gradient: Gradient::new(kind, vec![]) })
@@ -580,7 +580,8 @@ pub(super) struct ShownNames {
     gradients: HashMap<String, String>,
     patterns: HashMap<String, String>,
     taken: HashSet<String>,
-    /// The number to try first for each shown name already taken.
+    /// The number to try first for each shown name already taken, by the part of it before a number
+    /// ([`numbered_stem`]).
     next: HashMap<String, usize>,
 }
 
@@ -619,11 +620,12 @@ impl ShownNames {
                 if self.taken.contains(base) {
                     // The first free number from the one after the last number this base got. Of
                     // the numbers `from..=tries`, at least one is free.
-                    let from = self.next.get(base).copied().unwrap_or(2);
+                    let stem = numbered_stem(base);
+                    let from = self.next.get(stem).copied().unwrap_or(2);
                     let tries = from.saturating_add(self.taken.len());
-                    let i = (from..tries).find(|i| !self.taken.contains(&format!("{base} {i}"))).unwrap_or(tries);
-                    self.next.insert(base.to_string(), i.saturating_add(1));
-                    format!("{base} {i}")
+                    let i = (from..tries).find(|i| !self.taken.contains(&numbered_name(base, *i))).unwrap_or(tries);
+                    self.next.insert(stem.to_string(), i.saturating_add(1));
+                    numbered_name(base, i)
                 } else {
                     base.to_string()
                 }
@@ -673,7 +675,7 @@ impl Instance {
     /// `flag (name) x y angle length a b c d tx ty Bg`, the name read by `names`.
     pub fn bg(&mut self, vals: &[V], names: &mut Names) {
         let Some(at) = vals.iter().rposition(|v| matches!(v, V::Str(_))) else { return };
-        self.name = vals.get(at).and_then(|v| names.text(v));
+        self.name = vals.get(at).and_then(|v| names.paint(v));
         let n: Vec<f64> = vals.get(at + 1..).unwrap_or_default().iter().filter_map(V::num).collect();
         if let [x, y, angle, length, m @ ..] = n.as_slice() {
             self.origin = Point::new(*x, *y);
@@ -979,6 +981,20 @@ mod tests {
         assert_eq!(shown.get(Global::Gradient, "Sky\n2"), "Sky 4");
         assert_eq!(shown.get(Global::Pattern, "Sky\n1"), "Sky 5");
         assert_eq!(shown.get(Global::Pattern, "Sky\n2"), "Sky\n2", "not a pattern's name");
+    }
+
+    /// Long names that start alike take their numbers from one count, so each finds a free one at the
+    /// first try.
+    #[test]
+    fn long_names_that_start_alike_share_their_numbers() {
+        let mut shown = ShownNames::default();
+        let start = "x".repeat(1003);
+        for (n, end) in ["a", "b", "c"].into_iter().enumerate() {
+            let base = format!("{start}{end}");
+            assert_eq!(shown.define(Global::Gradient, &format!("{base}\n1")), base);
+            assert_eq!(shown.define(Global::Gradient, &format!("{base}\n2")), format!("{start} {}", n + 2));
+            assert_eq!(shown.next, HashMap::from([(start.clone(), n + 3)]));
+        }
     }
 
     #[test]

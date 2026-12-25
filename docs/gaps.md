@@ -610,9 +610,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing, type core:** character settings chosen with nothing selected do not become the settings of new type (font,
   leading, scale, baseline shift, OpenType; the open pull request [#2057](https://github.com/storytold/vectorcraft/pull/2057) gives new type the font, style and size
   last set on a selection, and `main` starts it from `[Normal Character Style]`);
-  automatic hyphenation for some languages (Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them); CPAL palette
-  variables, some bitmap glyph types and color glyphs in ruby; the split caret on paths and at warichu boundaries, and
-  the composer choice and diacritic positions in `.ai`, EPS and PDF files.
+  automatic hyphenation without an installed Language pack with patterns in some languages (Catalan, Swedish, Norwegian,
+  Czech, Croatian and Serbian among them); CPAL palette variables, some bitmap glyph types and color
+  glyphs in ruby; the split caret on paths and at warichu boundaries, and the composer choice and diacritic positions in `.ai`, EPS and PDF files.
 - **Missing, advanced type:** the Mojikumi Settings dialog (custom mojikumi sets are done through commands and the
   Paragraph panel's menu) and import and export of `.mjk` files; the Retype
   panel's scan mode; and Retype recognition depth. Retype (#4934) lists the exactly matching
@@ -694,8 +694,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** Hyphenation › Default Language is the language of new type, unless Document Setup chose one, and each
   run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
   Dutch, Danish, Finnish, Bulgarian, Turkish and Russian have break points, and German, Polish, Portuguese and
-  Italian have them in builds that embed their patterns; other languages stay whole apart from the Exceptions
-  list (#394, #4947).
+  Italian have them in builds that embed their patterns; other languages break at the patterns of their
+  installed Language pack, and stay whole without one apart from the Exceptions list. Sanskrit, Nepali, Konkani,
+  Maithili, Bhojpuri and Kashmiri, written in Devanagari, take no break points from a pack and break only at the
+  Exceptions list (#394, #4947, #4936).
 - **Done (2026-11-20):** Properties panel Quick Actions include contextual text actions when live type is selected: Create Outlines (`type.createOutlines`), Retype (`ui.retype`), and Find and Replace… (`ui.findAndReplace`), while retaining standard actions (Arrange: Bring to Front, Lock) and suppressing path-only actions (Offset Path, Simplify) for type-only selections. Tests in `crates/ui-egui/src/panels/properties/tests.rs`.
 - **Done (2026-11-19):** Links panel row context menu: right-clicking a link row presents an item context menu offering Relink…, Go To Link, Update Link, Edit Original, Show in Folder, and Embed Image / Unembed…; right-clicking an unselected row selects it first, preserving selection if already part of a multi-selection. Tests in `crates/ui-egui/src/panels/tests_links.rs`.
 - **Done (2026-11-18, #8592):** Layers panel guide and blend spine row context menus: right-clicking a ruler guide row shows Hide / Show, Lock / Unlock, Release Guides, Delete and Locate Object / Locate Layer (selecting an unselected editable guide or preserving a multi-guide selection); right-clicking a blend spine row selects the blend and shows Select, Blend Options…, Reverse Spine, Reverse Front to Back, Expand, Release and Locate Object / Locate Layer. Tests in `crates/ui-egui/src/panels/layers/tests.rs`.
@@ -709,8 +711,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   read and write them, `prefs.export` writes the legacy clipboard ones, and `prefs.import` reads those and the
   scratch disk choices `Startup` and `None` (a folder path there is an error). Also the
   documented Properties panel controls that some selection types lack, context menus in the panels that have none,
-  the macOS Application Frame and Application Bar items of the Window menu, and the Discover panel's articles, Quick
-  Actions and preferences.
+  and the Discover panel's articles, Quick Actions and preferences.
 - **Impact:** settings that silently do nothing erode trust.
 - **Estimate:** 13–20 h.
 
