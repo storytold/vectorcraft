@@ -1261,7 +1261,8 @@ fn a_swatch_edit_keeps_the_contrast_of_legend_labels_with_a_light_black_ink() {
     let settings = ColorSettings { cmyk: FOGRA52_CMYK.into(), bpc: false, ..Default::default() };
     with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
         let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
-        assert!(black.to_rgb().into_iter().all(|v| v > 0.2), "{:?}", black.to_rgb());
+        let [r, g, b] = black.to_rgb();
+        assert!(r.min(g).min(b) > 0.2, "{:?}", black.to_rgb());
         let mut s = Session::new();
         run(&mut s, "file.new", json!({"width": 400, "height": 300, "colorMode": "cmyk"}));
         let g = branded_pie(&mut s);
@@ -1299,7 +1300,9 @@ fn a_swatch_edit_keeps_the_contrast_of_legend_labels_in_masks_and_library_art() 
             ("brush", legend_label(brush.art()[0], "North").1),
         ]
     };
-    assert!(norths(&s).iter().all(|(_, fill)| *fill == Paint::solid(Color::BLACK)), "{:?}", norths(&s));
+    for (place, fill) in norths(&s) {
+        assert_eq!(fill, Paint::solid(Color::BLACK), "{place}");
+    }
     run(&mut s, "swatch.edit", json!({"name": "Brand", "color": "#202020"}));
     for (place, fill) in norths(&s) {
         assert_eq!(fill, Paint::solid(Color::WHITE), "{place}");
