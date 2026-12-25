@@ -13091,7 +13091,8 @@ fn overprint_black_is_kept_for_legend_labels_converted_to_grayscale() {
         let some_labels = ["a", "b"].map(|name| text_id(&s, id, "Legend", name).0);
         let ids = if some { json!(some_labels) } else { json!([id.0]) };
         s.execute("edit.colors.toGrayscale", &json!({"ids": ids})).unwrap();
-        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0]})).unwrap();
+        // Full black ink shows lighter than black, so its gray is below 100%.
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "percentage": 85})).unwrap();
         for name in ["b", "c"] {
             assert!(label_run_style(&s, id, "Legend", name).overprint_fill, "{name}, some: {some}");
         }
@@ -13331,6 +13332,7 @@ fn a_native_file_keeps_a_series_overprint() {
     again.execute("document.open", &json!({"path": path})).unwrap();
     let id = graph_ids(&again)[0];
     assert_eq!(kept_overprint(&again, id, 0), (true, false));
+    again.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     again.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
     assert_eq!(overprints(&series_parts(&again, id, 0)), vec![(true, false); 4]);
 }
@@ -13366,6 +13368,7 @@ fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
                 assert_eq!(graphs.len(), usize::from(redrawn || whole), "{case}");
                 let Some(gid) = graphs.first().copied() else { continue };
                 assert_eq!(kept_overprint(&again, gid, 0), (true, true), "{case}");
+                again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
                 again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
                 assert_eq!(overprints(&series_parts(&again, gid, 0)), vec![(true, true); 4], "{case}");
                 assert_eq!(overprints(&series_parts(&again, gid, 1))[0].0, whole, "{case}: the other series");
