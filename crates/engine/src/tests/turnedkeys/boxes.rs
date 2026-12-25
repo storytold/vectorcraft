@@ -485,6 +485,51 @@ fn a_distort_to_the_drawn_box_changes_nothing() {
     }
 }
 
+/// A blend is mapped about the center of the art its keys draw. A quarter turn about the 20 pt
+/// square of a symbol instance swings art that lies away from the symbol's origin to another place.
+#[test]
+fn a_distort_of_a_blend_of_instances_is_about_the_art_its_turned_keys_draw() {
+    let mut s = session();
+    let keys = [Point::new(50.0, 50.0), Point::new(250.0, 250.0)];
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = craft_geom::shapes::rectangle(Rect::new(200.0, 300.0, 300.0, 340.0));
+    let art = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: std::sync::Arc::new(art) });
+    let layer = d.layers[0].id;
+    let [first, last] = keys.map(|at| {
+        let xf = Affine::translate(at.to_vec2());
+        let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+        let id = n.id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        id
+    });
+    let blend = blend_round(&mut s, (first, keys[0]), (last, keys[1]), &[Point::new(250.0, 50.0)]);
+    let place = |s: &Session| match stored(s, last).kind {
+        NodeKind::SymbolInstance { xf, .. } => xf,
+        kind => panic!("{kind:?} is not an instance"),
+    };
+    let doc = s.doc().unwrap().doc.clone();
+    let center = |n: &Node| n.geometric_bounds_with(&doc.symbol_boxes()).unwrap().center();
+    let drawn_center = center(&drawn_object(&doc, blend).unwrap());
+    assert!(drawn_center.distance(center(&stored(&s, blend))) > 100.0, "the turn moves the art");
+
+    // A perspective warp of a 200 × 80 box around that center. The center goes to where the
+    // diagonals of the corners cross.
+    let corner = drawn_center - craft_geom::Vec2::new(100.0, 40.0);
+    let at = |x: f64, y: f64| [corner.x + x, corner.y + y];
+    let p = json!({
+        "ids": [blend.0],
+        "from": [corner.x, corner.y, corner.x + 200.0, corner.y + 80.0],
+        "corners": [at(0.0, 0.0), at(200.0, 20.0), at(180.0, 90.0), at(10.0, 80.0)],
+    });
+    let (before, steps) = (place(&s), undo_steps(&s));
+    s.execute("object.distort", &p).unwrap();
+    assert_eq!(undo_steps(&s), steps + 1);
+    let map = place(&s) * before.inverse();
+    let want = corner + craft_geom::Vec2::new(3160.0 / 31.0, 1580.0 / 31.0);
+    assert!((map * drawn_center).distance(want) < 1e-6, "{:?}, not {want:?}", map * drawn_center);
+}
+
 #[test]
 fn replaying_a_distort_preserves_inferred_box_rounding() {
     let mut s = session();

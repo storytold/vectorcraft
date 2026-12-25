@@ -1887,6 +1887,138 @@ fn distort_of_a_blend_holding_an_image_is_not_refused() {
     assert!(!s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());
 }
 
+/// The box [`warp_about_art`] distorts from. The art of the objects it takes is centered in it.
+const WARP_FROM: Rect = Rect::new(0.0, 0.0, 200.0, 80.0);
+
+/// Where the center of [`WARP_FROM`] goes in [`warp_about_art`]: the point where the diagonals of the
+/// corners cross.
+const WARPED_CENTER: Point = Point::new(3160.0 / 31.0, 1580.0 / 31.0);
+
+/// Distorts `id` in perspective from [`WARP_FROM`].
+fn warp_about_art(s: &mut Session, id: NodeId) {
+    let r = WARP_FROM;
+    let p = json!({"ids": [id.0], "from": [r.x0, r.y0, r.x1, r.y1], "corners": [[0, 0], [200, 20], [180, 90], [10, 80]]});
+    s.execute("object.distort", &p).unwrap();
+}
+
+/// A session with the symbols "Art" (a rectangle at (200, 300)–(300, 340)), "Nested" (an instance of
+/// "Art", moved 1000 pt to the right) and "Empty" (a group without objects).
+fn symbol_session() -> Session {
+    let mut s = session();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let symbols = [
+        ("Art", Node::path(d.alloc_id(), shapes::rectangle(Rect::new(200.0, 300.0, 300.0, 340.0)), Appearance::default_art())),
+        ("Nested", symbol_instance(d, "Art", Vec2::new(1000.0, 0.0))),
+        ("Empty", Node::group(d.alloc_id(), vec![])),
+    ];
+    for (name, art) in symbols {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art) });
+    }
+    s
+}
+
+fn symbol_instance(d: &mut vectorcraft_doc::Document, symbol: &str, at: Vec2) -> Node {
+    let xf = craft_geom::Affine::translate(at);
+    Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+}
+
+/// Puts the object `make` builds on top of the first layer.
+fn add_node(s: &mut Session, make: impl FnOnce(&mut vectorcraft_doc::Document) -> Node) -> NodeId {
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    let n = make(d);
+    let id = n.id;
+    d.insert(Some(layer), usize::MAX, n).unwrap();
+    id
+}
+
+/// The box of `id` with its symbol instances measured by their symbols' art.
+fn art_bounds(s: &Session, id: NodeId) -> Rect {
+    let doc = &s.doc().unwrap().doc;
+    doc.node(id).unwrap().geometric_bounds_with(&doc.symbol_boxes()).unwrap()
+}
+
+fn stored_node(s: &Session, id: NodeId) -> Node {
+    s.doc().unwrap().doc.node(id).unwrap().clone()
+}
+
+/// A live object takes the warp's affine approximation at the center of the art it draws. A repeat
+/// or a blend of symbol instances goes where one of plain paths in the same place goes, in one undo
+/// step, and an instance of a missing or empty symbol counts as the 20 pt square that stands for it.
+#[test]
+fn distort_maps_a_repeat_or_blend_of_instances_about_their_symbols_art() {
+    let art = Rect::new(50.0, 20.0, 150.0, 60.0);
+    let square = Rect::new(90.0, 30.0, 110.0, 50.0);
+    let cases = [
+        ("Art", Vec2::new(-150.0, -280.0), art),
+        ("Nested", Vec2::new(-1150.0, -280.0), art),
+        ("Missing", Vec2::new(100.0, 40.0), square),
+        ("Empty", Vec2::new(100.0, 40.0), square),
+    ];
+    for (symbol, at, drawn) in cases {
+        for blend in [false, true] {
+            let what = format!("{symbol}, blend: {blend}");
+            let mut s = symbol_session();
+            let live = [true, false].map(|instances| {
+                // A blend's two keys lie 30 pt to each side.
+                let offsets: &[f64] = if blend { &[-30.0, 30.0] } else { &[0.0] };
+                let mut ids = vec![];
+                for dx in offsets {
+                    let by = Vec2::new(*dx, 0.0);
+                    ids.push(add_node(&mut s, |d| match instances {
+                        true => symbol_instance(d, symbol, at + by),
+                        false => Node::path(d.alloc_id(), shapes::rectangle(drawn + by), Appearance::default_art()),
+                    }));
+                }
+                let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+                let made = if blend {
+                    s.execute("object.blend.make", &json!({ "ids": ids }))
+                } else {
+                    s.execute("object.repeat.grid", &json!({"ids": ids, "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10}))
+                };
+                NodeId(made.unwrap()["id"].as_u64().unwrap())
+            });
+            let flat = live.map(|id| stored_node(&s, id));
+            let undo = undo_len(&s);
+            for id in live {
+                assert!(art_bounds(&s, id).center().distance(WARP_FROM.center()) < 1e-6, "{what}");
+                warp_about_art(&mut s, id);
+            }
+            assert_eq!(undo_len(&s), undo + 2, "{what}: one undo step each");
+            let [got, plain] = live.map(|id| art_bounds(&s, id));
+            assert!(close(got, plain), "{what}: {got:?}, not {plain:?}");
+            assert!(got.center().distance(WARPED_CENTER) < 1e-6, "{what}: {got:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(live.map(|id| stored_node(&s, id)), flat, "{what}: undone");
+        }
+    }
+}
+
+/// The bounding box of a symbol instance, and that of a group that holds one, turns as the warp
+/// turns the center of the instance's art: as the box of a path in the same place does.
+#[test]
+fn distort_turns_the_box_of_an_instance_with_the_warp_at_its_art() {
+    for grouped in [false, true] {
+        let mut s = symbol_session();
+        let [got, plain] = [true, false].map(|instance| {
+            let id = add_node(&mut s, |d| {
+                let n = match instance {
+                    true => symbol_instance(d, "Art", Vec2::new(-150.0, -280.0)),
+                    false => Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 60.0)), Appearance::default_art()),
+                };
+                if grouped { Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]) } else { n }
+            });
+            warp_about_art(&mut s, id);
+            id
+        });
+        assert!(close(art_bounds(&s, got), art_bounds(&s, plain)), "grouped: {grouped}");
+        let [got, plain] = [got, plain].map(|id| stored_node(&s, id).bbox_angle);
+        assert!((got - plain).abs() < 1e-6, "grouped: {grouped}: {got}, not {plain}");
+        assert!(plain.abs() > 1.0, "the warp turns the box: {plain}");
+    }
+}
+
 /// The Control bar's Mask clips a distorted image to the shape between its corners.
 #[test]
 fn mask_on_a_distorted_image_follows_its_corners() {

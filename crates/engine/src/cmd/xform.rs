@@ -9,7 +9,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
-use vectorcraft_tools::distort::project_node;
+use vectorcraft_tools::distort::{bounds_in_perspective, project_node};
 
 use super::edit::{outermost_once, selected_roots};
 use super::oncanvas::{holding, is_drawn, measured_doc};
@@ -154,9 +154,16 @@ impl Projective {
 /// scope around `n`); another unlinked one stays where it is. Each warped object's bounding-box
 /// angle follows the warp's affine approximation at that object's own center before the warp (as for
 /// the objects with no editable points); an object with no bounds keeps its angle, and a layer has
-/// none. Returns `n`'s geometric bounds before the warp ([`Node::geometric_bounds`]; none for a
-/// layer), gathered from its children's so that each subtree is measured once.
-fn warp_node(n: &mut Node, pr: &Projective, warp_child: &dyn Fn(&Node) -> bool, outer: MaskScope) -> Result<Option<Rect>> {
+/// none. Returns `n`'s geometric bounds before the warp (none for a layer), gathered from its
+/// children's so that each subtree is measured once. `measure` gives the bounds of the objects that
+/// can be or hold symbol instances: [`distort`] measures the art they draw.
+fn warp_node(
+    n: &mut Node,
+    pr: &Projective,
+    measure: &dyn Fn(&Node) -> Option<Rect>,
+    warp_child: &dyn Fn(&Node) -> bool,
+    outer: MaskScope,
+) -> Result<Option<Rect>> {
     let scope = outer.at(n);
     n.pin_gradients();
     // The children before these are left out of a group's or compound path's bounds.
@@ -177,12 +184,14 @@ fn warp_node(n: &mut Node, pr: &Projective, warp_child: &dyn Fn(&Node) -> bool, 
             b
         }
         NodeKind::Layer { children, .. } => {
-            warp_children(children, pr, warp_child, scope, |_| false)?;
+            warp_children(children, pr, measure, warp_child, scope, |_| false)?;
             None
         }
         // A clip group is bounded by its clip path.
-        NodeKind::Group { children, clip: true } => warp_children(children, pr, warp_child, scope, |i| i == 0)?,
-        NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => warp_children(children, pr, warp_child, scope, |i| i >= skip)?,
+        NodeKind::Group { children, clip: true } => warp_children(children, pr, measure, warp_child, scope, |i| i == 0)?,
+        NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
+            warp_children(children, pr, measure, warp_child, scope, |i| i >= skip)?
+        }
         // A replayed image can have a different frame from any of the selected objects.
         // Check the actual corners so a refusal rolls back the whole edit.
         NodeKind::Image(_) => {
@@ -197,13 +206,13 @@ fn warp_node(n: &mut Node, pr: &Projective, warp_child: &dyn Fn(&Node) -> bool, 
         // [`distort`] has checked that the projection stays finite and their corners in front of
         // the horizon.
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if pr.is_projective() => {
-            let b = n.geometric_bounds();
+            let b = measure(n);
             projected = project_node(n, &pr.homography());
             b
         }
         _ => {
             // No editable points: the affine approximation (which maps the gradients too).
-            let b = n.geometric_bounds();
+            let b = measure(n);
             if let Some(b) = b {
                 distort_whole(n, pr.affine_near(b.center()), warp_child, outer)?;
             }
@@ -214,7 +223,7 @@ fn warp_node(n: &mut Node, pr: &Projective, warp_child: &dyn Fn(&Node) -> bool, 
         n.bbox_angle = vectorcraft_doc::orient::transformed_angle(n.bbox_angle, pr.affine_near(b.center()));
     }
     if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| scope.moves(m)) {
-        warp_node(Arc::make_mut(&mut m.art), pr, &|_| true, scope.mask_art())?;
+        warp_node(Arc::make_mut(&mut m.art), pr, measure, &|_| true, scope.mask_art())?;
     }
     if !projected {
         n.appearance.warp_gradients(&|p| pr.affine_near(p));
@@ -223,10 +232,11 @@ fn warp_node(n: &mut Node, pr: &Projective, warp_child: &dyn Fn(&Node) -> bool, 
 }
 
 /// Replay an affine Free Distort on the peer's own anchors, meshes, and the mask art that follows it.
+/// An affine map is the same at every point, so symbol instances are not measured by their art.
 pub(super) fn warp_affine_node(n: &mut Node, xf: Affine, warp_child: &dyn Fn(&Node) -> bool) -> Result<()> {
     let [a, d, b, e, c, f] = xf.as_coeffs();
     let pr = Projective { m: [a, b, c, d, e, f, 0.0, 0.0], src: Rect::new(0.0, 0.0, 1.0, 1.0), pre: Affine::IDENTITY };
-    warp_node(n, &pr, warp_child, MaskScope::default())?;
+    warp_node(n, &pr, &Node::geometric_bounds, warp_child, MaskScope::default())?;
     Ok(())
 }
 
@@ -274,17 +284,18 @@ fn reaches_corners(src: OrientedBox, q: [Point; 4]) -> bool {
     side.is_finite() && side > 0.0 && src.corners().iter().zip(q).all(|(c, want)| pr.apply(*c).distance(want) <= tol)
 }
 
-/// Warps each of `children`, in `scope`, and returns the union of the pre-warp bounds of those
-/// `counts` picks by index.
+/// Warps each of `children`, in `scope`, and returns the union of the pre-warp bounds (`measure`, as
+/// in [`warp_node`]) of those `counts` picks by index.
 fn warp_children(
     children: &mut [Arc<Node>],
     pr: &Projective,
+    measure: &dyn Fn(&Node) -> Option<Rect>,
     warp_child: &dyn Fn(&Node) -> bool,
     scope: MaskScope,
     counts: impl Fn(usize) -> bool,
 ) -> Result<Option<Rect>> {
     children.iter_mut().enumerate().try_fold(None, |acc, (i, c)| {
-        let b = if warp_child(c) { warp_node(Arc::make_mut(c), pr, warp_child, scope)? } else { c.geometric_bounds() };
+        let b = if warp_child(c) { warp_node(Arc::make_mut(c), pr, measure, warp_child, scope)? } else { measure(c) };
         Ok(if counts(i) { craft_geom::union_opt(acc, b) } else { acc })
     })
 }
@@ -513,7 +524,7 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     let pr = Projective::from_box(src, [tl, tr, br, bl]);
     // The corners of an image, a type object or a symbol instance follow the handles exactly, so
     // they must stay a convex shape: nothing changes when one would not.
-    let doc = &s.doc()?.doc;
+    let doc = s.doc()?.doc.clone();
     // Corners that do not make a convex shape give no perspective map (the warp falls back to an
     // affine one), so such an object cannot follow them.
     if vectorcraft_doc::image_quad::check(&[tl, tr, br, bl]).is_err()
@@ -551,11 +562,14 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         }
         n.geometric_bounds().map(|b| (pr.affine_near(b.center()), Scaling::default()))
     };
+    // Instances count by their symbols' art, and a blend's own keys where it draws them, as in the
+    // source box.
+    let measure = |n: &Node| bounds_in_perspective(placed_within(n).as_ref().unwrap_or(n), &symbols);
     holding(s, ids.iter().copied().filter(|_| drawn), |s| {
         s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
             for (id, pr) in &warps {
                 if let Some(n) = d.node_mut(*id) {
-                    warp_node(n, pr, &|_| true, MaskScope::default())?;
+                    warp_node(n, pr, &measure, &|_| true, MaskScope::default())?;
                 }
             }
             Ok(())
