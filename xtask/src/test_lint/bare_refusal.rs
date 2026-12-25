@@ -20,7 +20,8 @@
 //! These are not reported:
 //!
 //! - A refusal whose error the test reads (`unwrap_err()`).
-//! - A call or a function of the file that adds the bad parameter to the ones of the row.
+//! - A call or a function of the file that adds the bad parameter to the ones of the row, and a function
+//!   that changes the parameters it gets before it runs the command.
 //! - A `json!` with only parameters that the rows have, or with none: a missing one can be the point of
 //!   the test.
 //! - Parameters that the rule cannot read, such as a local or a `json!` with a key from a local.
@@ -30,7 +31,10 @@ use std::collections::BTreeSet;
 use super::command_params::keys;
 use super::flow::{Callable, Source, Span, arguments, callables, called, receiver, source, unborrowed};
 use super::unheld_answer::asserted;
-use super::{File, Hit, Rule, calls_at, contains, in_regions, is_ident, matching, norm, skip_turbofish, skip_ws, split_args, words};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, is_assignment, is_ident, matching, norm, skip_turbofish, skip_ws, split_args,
+    words,
+};
 
 /// The methods and functions that run a command.
 const RUNS: &[&str] = &["execute", "run", "preview"];
@@ -62,7 +66,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                 let (id, params) = (&table.names[id], &table.names[params]);
                 let place = |args: &[Span], name: &str| args.iter().position(|&arg| is_name(m, arg, name));
                 let refused = |(at, name, method, args): &(usize, String, bool, Vec<Span>)| {
-                    place(args, id).is_some_and(|i| fails(m, *at) || !method && refuses(file, &all, name, *at, i))
+                    place(args, id).is_some_and(|i| fails(m, *at).is_some() || !method && refuses(file, &all, name, *at, i))
                 };
                 // `shows(&s, cmd, &want)` does not run the command with what the row expects of it.
                 let works = |call: &(usize, String, bool, Vec<Span>)| {
@@ -79,6 +83,10 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                     hit.last = file.lines.of(args.last().map_or(*at, |arg| arg.1));
                     // A row that gains a parameter makes an older check of a refusal prove nothing.
                     hit.gates.extend(file.lines.of(table.list.0)..=file.lines.of(table.list.1 - 1));
+                    // `.is_err()` can be on a line after the arguments.
+                    if let Some((from, to)) = fails(m, *at) {
+                        hit.gates.extend(file.lines.of(from)..=file.lines.of(to - 1));
+                    }
                     if hits.iter().all(|seen| (seen.line, &seen.note) != (hit.line, &hit.note)) {
                         hits.push(hit);
                     }
@@ -187,10 +195,10 @@ fn next_method(m: &[u8], at: usize) -> Option<(&[u8], usize)> {
     Some((&m[from..from + len], end + 1))
 }
 
-/// Whether an `assert!` asks only that the call at `at` fails.
-fn fails(m: &[u8], at: usize) -> bool {
-    let Some((name, end)) = next_method(m, at) else { return false };
-    name == b"is_err" && asserted(m, (receiver(m, at).0, end))
+/// The `assert!` that asks only that the call at `at` fails, to the end of its condition.
+fn fails(m: &[u8], at: usize) -> Option<Span> {
+    let (_, end) = next_method(m, at).filter(|(name, _)| name == b"is_err")?;
+    asserted(m, (receiver(m, at).0, end))
 }
 
 /// Whether the test asks if the call at `at` fails, or reads its error.
@@ -203,8 +211,9 @@ fn can_fail(m: &[u8], at: usize) -> bool {
 fn refuses(file: &File, all: &[Callable], name: &str, at: usize, id: usize) -> bool {
     let m = &file.m;
     let asks = |own: usize| {
-        let Callable { params, body, .. } = &all[own];
+        let Callable { params, body, span, .. } = &all[own];
         let Some(id) = params.get(id) else { return false };
+        let lent = |name: &str| is_mut_ref(m, name, (span.0, body.0));
         // An error in a local can be read, or given to the caller.
         let reads = [&b"unwrap_err"[..], b"expect_err", b"Err", b"err"].iter().any(|word| !words(m, word, body.0, body.1).is_empty());
         // `for p in bad`, `for p in bad.iter()`
@@ -214,10 +223,15 @@ fn refuses(file: &File, all: &[Callable], name: &str, at: usize, id: usize) -> b
                 let head = norm(&m[at..open]);
                 let list = head.strip_prefix("for").and_then(|head| head.trim_start_matches('&').strip_prefix(local)?.strip_prefix("in"));
                 let list = list.map(|list| list.trim_start_matches('&'));
-                list.is_some_and(|list| params.iter().any(|own| own == list.strip_suffix(".iter()").unwrap_or(list)))
+                let list = list.map(|list| list.strip_suffix(".iter()").unwrap_or(list));
+                list.filter(|list| params.iter().any(|own| own == list)).is_some_and(|list| {
+                    let around = matching(m, open).is_some_and(|close| close > run);
+                    around && !changes(m, list, lent(list), (body.0, at)) && !changes(m, local, lent(list), (open, run))
+                })
             })
         };
-        // `p`, `&p`, `p.clone()` or `&bad[0]` of a parameter, and not `with(&p, bad)`.
+        // `p`, `&p`, `p.clone()` or `&bad[0]` of a parameter that the function has not changed, and not
+        // `with(&p, bad)`.
         let given = |arg: Span| {
             let (from, to) = unborrowed(m, arg);
             let name = m[from..to].iter().take_while(|&&c| is_ident(c)).count();
@@ -226,7 +240,7 @@ fn refuses(file: &File, all: &[Callable], name: &str, at: usize, id: usize) -> b
             let whole = name > 0 && (rest.is_empty() || rest == b".clone()" || rest.starts_with(b"["));
             whole
                 && match source(m, all, local, from) {
-                    Some(Source::Param(..)) => true,
+                    Some(Source::Param(..)) => !changes(m, local, lent(local), (body.0, from)),
                     Some(Source::Let(_)) => false,
                     None => each(local, from),
                 }
@@ -236,9 +250,59 @@ fn refuses(file: &File, all: &[Callable], name: &str, at: usize, id: usize) -> b
             let after = args.iter().position(|&arg| is_name(m, arg, id)).map_or(args.len(), |i| i + 1);
             args[after..].iter().any(|&arg| given(arg))
         };
-        !reads && calls_at(m, body.0, body.1).into_iter().any(|(run, ..)| fails(m, run) && runs(run))
+        !reads && calls_at(m, body.0, body.1).into_iter().any(|(run, ..)| fails(m, run).is_some() && runs(run))
     };
     called(file, all, name, at).into_iter().any(asks)
+}
+
+/// Whether the parameter `name` in the list `span` of a function or closure is a `&mut`.
+fn is_mut_ref(m: &[u8], name: &str, (from, to): Span) -> bool {
+    words(m, name.as_bytes(), from, to).into_iter().any(|at| {
+        let after = norm(&m[at + name.len()..to]);
+        let kind = after.split([',', ')']).next().unwrap_or_default();
+        // `&'a mut [Value]`
+        kind.strip_prefix(":&").is_some_and(|kind| kind.starts_with("mut") || kind.starts_with('\'') && kind.contains("mut"))
+    })
+}
+
+/// Whether the code in `from..to` can change the parameters that the local `name` holds:
+/// `name["width"] = …`, `name.as_object_mut()`, `&mut name`, or `add_width(name)` of a `name` that is
+/// `lent` as a `&mut`.
+fn changes(m: &[u8], name: &str, lent: bool, (from, to): Span) -> bool {
+    words(m, name.as_bytes(), from, to).into_iter().any(|at| {
+        let head = m[..at].trim_ascii_end();
+        if head.ends_with(b".") {
+            return false;
+        }
+        if head.strip_suffix(b"*").unwrap_or(head).trim_ascii_end().ends_with(b"&mut") {
+            return true;
+        }
+        let mut next = skip_ws(m, at + name.len());
+        if lent && matches!(head.last(), Some(b'(' | b',')) && matches!(m.get(next), Some(b')' | b',')) {
+            // A macro only reads it, and so does a command.
+            let call = enclosing_open(m, at).filter(|&open| m[open] == b'(').map_or(&b""[..], |open| m[..open].trim_ascii_end());
+            let callee = &call[call.len() - call.iter().rev().take_while(|&&c| is_ident(c)).count()..];
+            return !callee.is_empty() && RUNS.iter().all(|run| run.as_bytes() != callee);
+        }
+        // Over the indexes and the fields to the assignment or to the first method.
+        loop {
+            match m.get(next) {
+                Some(b'[') => {
+                    let Some(close) = matching(m, next) else { return false };
+                    next = skip_ws(m, close + 1);
+                }
+                Some(b'.') => {
+                    let field = skip_ws(m, next + 1);
+                    let end = field + m[field..].iter().take_while(|&&c| is_ident(c)).count();
+                    next = skip_ws(m, end);
+                    if end == field || m.get(next) == Some(&b'(') {
+                        return m[field..end].ends_with(b"_mut");
+                    }
+                }
+                _ => return is_assignment(m, next),
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -326,8 +390,37 @@ mod tests {
             "fn refuses(s: &mut Session, cmd: &str, bad: &[Value]) {\nfor p in bad.iter().map(|b| with(&works(cmd), b)) {\nassert!(s.execute(cmd, &p).is_err());\n}\n}\n",
             "fn refuses(s: &mut Session, cmd: &str, bad: &[Value]) {\ns.execute(cmd, &bad[0]).unwrap();\n}\n",
             "fn refuses(s: &mut Session, cmd: &str, bad: &[Value]) {\nassert!(s.execute(\"arrange.sort\", &bad[0]).is_err());\nlog(cmd);\n}\n",
+            // The function writes the other parameter into the one that it gets.
+            "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nbad[0][\"width\"] = json!(30);\nassert!(s.execute(cmd, &bad[0]).is_err());\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nbad[0].as_object_mut().unwrap().insert(\"width\".into(), json!(30));\nassert!(s.execute(cmd, &bad[0]).is_err());\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nadd_width(&mut bad[0]);\nassert!(s.execute(cmd, &bad[0]).is_err());\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, bad: &mut [Value]) {\nfor p in bad {\np[\"width\"] = json!(30);\nassert!(s.execute(cmd, p).is_err());\n}\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nadd_width(&mut bad);\nfor p in &bad {\nassert!(s.execute(cmd, p).is_err());\n}\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, bad: &mut [Value]) {\nfor p in bad {\nadd_width(p);\nassert!(s.execute(cmd, p).is_err());\n}\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, bad: &mut Vec<Value>) {\nadd_width(bad);\nassert!(s.execute(cmd, &bad[0]).is_err());\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nfor p in &bad {\nlog(p);\n}\nadd_width(&mut bad);\nfor p in &bad {\nassert!(s.execute(cmd, p).is_err());\n}\n}\n",
         ] {
             assert!(hits("crates/x/src/tests.rs", &format!("{helper}{test}")).is_empty(), "{helper}");
+        }
+        // It reads the parameter, or changes it after the refusal.
+        for helper in [
+            "fn refuses(s: &mut Session, cmd: &str, bad: &[Value]) {\nassert!(bad[0][\"width\"] == Value::Null);\nlog(bad.len());\nassert!(s.execute(cmd, &bad[0]).is_err());\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nassert!(s.execute(cmd, &bad[0]).is_err());\nbad[0][\"width\"] = json!(30);\ns.execute(cmd, &bad[0]).unwrap();\n}\n",
+            "fn refuses(s: &mut Session, cmd: &str, mut bad: Vec<Value>) {\nbad.extend([Value::Null]);\nfor p in &bad {\nlog(p);\nassert!(s.execute(cmd, p).is_err());\n}\n}\n",
+        ] {
+            assert_eq!(hits("crates/x/src/tests.rs", &format!("{helper}{test}")).len(), 1, "{helper}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_any_line_of_the_condition_counts() {
+        let src = format!(
+            "#[test]\nfn t() {{\nfor (cmd, p) in {ROWS} {{\nassert!(\ns.execute(cmd, &json!({{\"patterns\": 0}}))\n.is_err(),\n\"{{cmd}}\"\n);\ns.execute(cmd, &p).unwrap();\n}}\n}}\n"
+        );
+        let found = hits("crates/x/src/tests.rs", &src);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [8]);
+        for (line, touched) in [(7, true), (8, true), (9, true), (10, false), (12, false)] {
+            assert_eq!(touches(&found[0], Some(&[line].into())), touched, "line {line}");
         }
     }
 

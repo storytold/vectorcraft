@@ -569,7 +569,7 @@ bad["patterns"] = json!("no");
 assert!(s.execute(cmd, &bad).is_err(), "{cmd}");
 ```
 
-The rule reads lists written in the test whose rows give the command's id and its parameters, and refusals that the test or a function of the file checks only with `assert!(….is_err())`. It does not report a test that reads the error with `unwrap_err()`, a call that also takes the parameters of the row, a function that adds the bad parameter to others, or a `json!` that has only parameters of the rows, which can be there to check a missing one. When every command of the list works without parameters, write `// test-lint: allow bare-refusal <reason>` on the line above the refusal.
+The rule reads lists written in the test whose rows give the command's id and its parameters, and refusals that the test or a function of the file checks only with `assert!(….is_err())`. It does not report a test that reads the error with `unwrap_err()`, a call that also takes the parameters of the row, a function that adds the bad parameter to others or changes the parameters it gets before it runs the command, or a `json!` that has only parameters of the rows, which can be there to check a missing one. When every command of the list works without parameters, write `// test-lint: allow bare-refusal <reason>` on the line above the refusal.
 
 ### Controls a test finds by name
 

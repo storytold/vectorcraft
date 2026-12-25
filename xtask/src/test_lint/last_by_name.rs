@@ -21,12 +21,14 @@
 //!   the function sorts or collects into a `BTreeMap`.
 //! - A function that goes from one control to its `children()`, and a loop that takes all of the items.
 //! - The last entry of another list, such as the undo history, the frames, or the children of one control.
-//! - A list whose length the test asserts to be 1.
+//! - A list whose length the test asserts to be 1, outside an `if` or a loop that ends before the pick,
+//!   and a pick in an `if` that asks for this length.
 //! - `find` and `next()`, which take the first node: they do not say that the test expects several.
 
 use super::flow::{Callable, Source, Span, callables, called, locals, path_start, receiver, source, unborrowed};
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, is_ident, matching, norm, skip_turbofish, skip_ws, statement_start, words,
+    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, matching, norm, skip_turbofish, skip_ws, split_args,
+    statement_start, words,
 };
 
 /// The methods that take the last item.
@@ -136,10 +138,9 @@ fn listed(file: &File, all: &[Callable], span: Span, steps: usize) -> Option<Lis
     }
     if let Some((_, name)) = own {
         let value = value.filter(|value| !ordered(m, (statement_start(m, 0, value.0), value.1)))?;
-        let between = norm(m.get(value.1..from)?);
-        let sorted = format!("{name}.sort");
-        let one = [format!("{name}.len(),1"), format!("1,{name}.len()"), format!("{name}.len()==1")];
-        if between.contains(&sorted) || one.iter().any(|one| between.contains(one)) {
+        let between = Some((value.1, from)).filter(|(end, from)| end <= from)?;
+        let sorts = |at: usize| norm(&m[at + name.len()..from]).starts_with(".sort");
+        if words(m, name.as_bytes(), between.0, between.1).into_iter().any(sorts) || has_one(m, &name, between) {
             return None;
         }
         let mut list = listed(file, all, value, steps + 1)?;
@@ -156,6 +157,37 @@ fn listed(file: &File, all: &[Callable], span: Span, steps: usize) -> Option<Lis
         (has("label") && !own_order && !words(m, b"nodes", body.0, body.1).is_empty()).then(|| compares_a_label(m, *body))
     })?;
     Some(Listed { code: vec![(from, to)], given: Some(given) })
+}
+
+/// Whether the test only gets from `from` to `to` when the list `name` has the length 1: after an
+/// `assert_eq!(name.len(), 1)` or an `assert!(name.len() == 1 && other)`, or in an `if name.len() == 1`.
+fn has_one(m: &[u8], name: &str, (from, to): Span) -> bool {
+    let len = format!("{name}.len()");
+    let one = |a: &str, b: &str| a == len && b == "1" || a == "1" && b == len;
+    let needs_one = |all: &str| !all.contains("||") && all.split("&&").any(|part| part.split_once("==").is_some_and(|(a, b)| one(a, b)));
+    // Whether the code before `end` is an `if` with the length, also as `let last = if …` and `_ if … =>`.
+    let after_if = |end: usize| {
+        let head = m[..end].trim_ascii_end();
+        let head = head.strip_suffix(b"=>").unwrap_or(head);
+        words(m, b"if", statement_start(m, 0, end), head.len()).last().is_some_and(|&at| needs_one(&norm(&head[at + "if".len()..])))
+    };
+    let mut blocks = std::iter::successors(enclosing_open(m, to), |&open| enclosing_open(m, open)).take_while(|&open| open > from);
+    // `if name.len() == 1 && name.last()…`, or the value of a `match` arm.
+    let before = m[..to].trim_ascii_end();
+    if (before.ends_with(b"&&") || before.ends_with(b"=>")) && after_if(to) || blocks.any(|open| m[open] == b'{' && after_if(open)) {
+        return true;
+    }
+    let asserts = calls_at(m, from, to).into_iter().filter(|(_, call, _)| matches!(call.as_str(), "assert!" | "assert_eq!"));
+    asserts.filter(|(at, ..)| block_close(m, *at) >= to).any(|(at, call, _)| {
+        let open = skip_ws(m, skip_ws(m, at + call.len() - 1) + 1);
+        let args = matching(m, open).map_or(vec![], |close| split_args(m, open + 1, close));
+        let args: Vec<_> = args.into_iter().map(|(from, to)| norm(&m[from..to])).collect();
+        match (call.as_str(), args.as_slice()) {
+            ("assert_eq!", [a, b, ..]) => one(a, b),
+            ("assert!", [all, ..]) => needs_one(all),
+            _ => false,
+        }
+    })
 }
 
 /// Whether the code puts the items in an order: `collect::<BTreeMap<_, _>>()`.
@@ -230,6 +262,16 @@ mod tests {
             "let nodes = &self.tree.as_ref().unwrap().nodes;\nlet found = nodes.iter().rfind(|(_, n)| n.label() == Some(name));",
             "let found = of(&nodes, \"Continue\").into_iter().last().unwrap();",
             "let found = of(&nodes, \"Continue\").pop().unwrap();",
+            // No assertion that there is one.
+            "let found = of(&nodes, name);\nassert_eq!(found.len(), 10);\nlet found = found.last();",
+            "let found = of(&nodes, name);\nassert!(found.len() == 12);\nlet found = found.last();",
+            "let found = of(&nodes, name);\nassert_eq!(11, found.len());\nlet found = found.last();",
+            "let found = of(&nodes, name);\nlet unique = found.len() == 1;\nlet found = found.last();",
+            "let found = of(&nodes, name);\nassert!(found.len() == 1 || covered);\nlet found = found.last();",
+            "let found = of(&nodes, name);\nif alone {\nassert_eq!(found.len(), 1);\n}\nlet found = found.last();",
+            "let found = of(&nodes, name);\nif found.len() == 1 {\nskip();\n} else {\ncheck(found.last());\n}",
+            "let found = of(&nodes, name);\nlet only = match place {\nPlace::Top if found.len() == 1 => None,\n_ => found.last(),\n};",
+            "let found = of(&nodes, name);\nassert_eq!(unfound.len(), 1);\nunfound.sort();\nlet found = found.last();",
         ] {
             assert_eq!(in_test(body), 1, "{body}");
         }
@@ -250,6 +292,13 @@ mod tests {
             "let found = under(&nodes, dialog).into_iter().rfind(|(label, _)| label == name);",
             // The only one.
             "let found = of(&nodes, name);\nassert_eq!(found.len(), 1);\nlet found = found.last();",
+            "let found = of(&nodes, name);\nassert_eq!(1, found.len(), \"{name}\");\nlet found = found.last();",
+            "let found = of(&nodes, name);\nassert!(shown && found.len() == 1, \"{name}\");\nif shown {\ncheck(found.last());\n}",
+            "let found = of(&nodes, name);\nif found.len() == 1 {\ncheck(found.last());\n}",
+            "let found = of(&nodes, name);\nlet only = if found.len() == 1 { found.last() } else { None };",
+            "let found = of(&nodes, name);\nif found.len() == 1 && found.last().unwrap().visible {\nskip();\n}",
+            "let found = of(&nodes, name);\nlet only = match place {\nPlace::Top => None,\n_ if found.len() == 1 => found.last(),\n_ => None,\n};",
+            "let found = of(&nodes, name);\nif covered {\nskip();\n} else if shown && found.len() == 1 {\ncheck(found.last());\n}",
             // All of them.
             "let mut stack: Vec<_> = nodes.iter().filter(|(_, n)| n.label() == Some(name)).collect();\nwhile let Some(id) = stack.pop() {\ncheck(id);\n}",
             "let found: Vec<_> = nodes.iter().rev().filter(|(_, n)| n.label() == Some(name)).collect();",
