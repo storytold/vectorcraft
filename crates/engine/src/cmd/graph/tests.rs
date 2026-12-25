@@ -1,6 +1,8 @@
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{CharStyle, ColumnDesign, ColumnType, Fractions, GraphKind, GraphSpec, NodeKind};
+use vectorcraft_doc::{
+    CharStyle, ColumnDesign, ColumnType, Dash, Fractions, GraphKind, GraphSpec, LineCap, LineJoin, NodeKind, SeriesPaint, SeriesStrokeStyle,
+};
 
 use crate::{NodeId, Session};
 
@@ -3697,6 +3699,42 @@ fn redefining_a_graphic_style_keeps_an_edited_mark_of_a_linked_series_group() {
     assert_eq!((&first.appearance, first.extras().graphic_style), (&edited, None), "the edited mark keeps its look, unlinked");
     assert!(marks[1..].iter().all(|m| d.node(*m).unwrap().appearance.fill_paint() == green));
     assert!(marks[1..].iter().all(|m| d.node(*m).unwrap().extras().graphic_style == Some(style.id)));
+}
+
+/// Redefine Graphic Style on a linked series group that a placement turned gives its paths the Transform effect of the
+/// style with the group's map of the placement. A path with its own link to the style keeps its own effect without one.
+#[test]
+fn redefining_a_graphic_style_keeps_the_placement_of_a_linked_series_group() {
+    let (mut s, id, _, marks) = column_marks();
+    let (group, _) = series_0_group(&s, id);
+    let (rect, _) = blue_style(&mut s, "Blue", false);
+    s.execute("effect.apply", &json!({"ids": [rect.0], "effect": "distort.transform", "item": null, "params": {"rotate": 30, "reference": 0}}))
+        .unwrap();
+    s.execute("graphicStyle.new", &json!({"id": rect.0, "name": "Turned"})).unwrap();
+    let style = s.doc().unwrap().doc.graphic_style("Turned").unwrap().clone();
+    let map = json!([0.8, 0.6, -0.6, 0.8]);
+    s.edit("Link", |d, _| {
+        let g = d.node_mut(group).unwrap();
+        g.appearance = style.appearance.clone().into();
+        g.appearance.effects[0].params["referenceMap"] = map.clone();
+        g.extras_mut().graphic_style = Some(style.id);
+        let m = d.node_mut(marks[0]).unwrap();
+        m.appearance = style.appearance.clone().into();
+        m.extras_mut().graphic_style = Some(style.id);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.setParams", &json!({"ids": [rect.0], "index": 0, "item": null, "params": {"rotate": 40}})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Turned", "id": rect.0})).unwrap();
+    assert!(series_0_group(&s, id).1, "the group has no rows of its own");
+    let d = &s.doc().unwrap().doc;
+    for (i, mark) in marks.iter().enumerate() {
+        let n = d.node(*mark).unwrap();
+        let found: Vec<_> = n.appearance.effects.iter().map(|e| (e.params["rotate"].as_f64(), e.params.get("referenceMap"))).collect();
+        let kept = (i > 0).then_some(&map);
+        assert_eq!(found, [(Some(40.0), kept)], "path {i} has the new effect and the map of its placement");
+        assert_eq!(n.extras().graphic_style, Some(style.id), "path {i} is linked");
+    }
 }
 
 /// A column graph whose series 0 group is linked to style "Blue" (as a file can hold it) and whose first path directly
@@ -9530,6 +9568,32 @@ fn the_eyedropper_on_a_label_is_kept_for_its_kind() {
     assert!(rows_of(&looks, "Q3").0.iter().any(|(fill, hex, _, _)| *fill && hex == "#abcdef"), "{looks:?}");
 }
 
+/// A stroke appended from behind the characters of type goes on top of a label's rows, so the graph keeps it for every
+/// label of the kind in place of the stroke the label had.
+#[test]
+fn a_stroke_appended_from_type_is_kept_over_a_labels_own_stroke() {
+    use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let c = text_id(&s, id, "Axes", "Q1");
+    s.execute("appearance.addStroke", &json!({"ids": [c.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [c.0], "index": 0, "color": "#0000ff", "weight": 2})).unwrap();
+    let src = NodeId(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "x", "size": 14})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Rows", |d, _| {
+        let n = d.node_mut(src).unwrap();
+        let green = Paint::solid(vectorcraft_color::Color::from_hex("#00ff00").unwrap());
+        n.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(green, 5.0))];
+        n.appearance.set_contents_at(1);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [c.0], "append": true})).unwrap();
+    let looks = redrawn_label_rows(&mut s, id);
+    let strokes: Vec<_> = rows_of(&looks, "Q3").0.into_iter().filter(|(fill, ..)| !fill).map(|(_, hex, _, width)| (hex, width)).collect();
+    assert_eq!(strokes, [("#00ff00".into(), 5.0)], "{looks:?}");
+}
+
 /// A label with a fill row of its own still takes the Eyedropper's paints on its characters, which its kind keeps.
 #[test]
 fn the_eyedropper_on_a_label_with_its_own_rows_paints_its_characters() {
@@ -11967,6 +12031,239 @@ fn a_drawn_graph_with_filled_lines_saved_as_ai_opens_with_them() {
             }
         }
     }
+}
+
+/// The caps, joins, miter limit and dashes [`dashed_columns`] sets.
+fn dashed_look() -> SeriesStrokeStyle {
+    let dash = Dash { pattern: vec![6.0, 3.0], offset: 0.0, align_corners: false };
+    SeriesStrokeStyle { cap: LineCap::Round, join: LineJoin::Round, miter_limit: 4.0, dash: Some(dash) }
+}
+
+/// Give `mark` a red 2 pt stroke with [`dashed_look`].
+fn dash_mark(s: &mut Session, mark: NodeId) {
+    s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": top_row(s, mark, false), "color": "#ff0000", "weight": 2})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [mark.0], "cap": "round", "join": "round", "miterLimit": 4, "dash": [6, 3]})).unwrap();
+}
+
+/// A column graph of three categories and two series, the first column of series 0 given [`dash_mark`]'s stroke.
+fn dashed_columns() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "column", ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6");
+    let mark = series_parts(&s, id, 0)[0].id;
+    dash_mark(&mut s, mark);
+    (s, id)
+}
+
+/// The caps, joins, miter limit and dashes of the stroke of each of `marks`, `None` for the default ones.
+fn looks<'a>(marks: impl IntoIterator<Item = &'a vectorcraft_doc::Node>) -> Vec<Option<SeriesStrokeStyle>> {
+    marks.into_iter().map(|m| m.appearance.stroke().and_then(SeriesStrokeStyle::of)).collect()
+}
+
+/// The caps, joins, miter limit and dashes set on one mark of a series are kept by the graph: every mark of that series,
+/// the legend swatch included, has them after a data change and after a type change, and the other series does not. One
+/// undo takes them back, and setting the default ones on a mark removes them from what the graph keeps.
+#[test]
+fn a_series_keeps_the_caps_joins_miter_limit_and_dashes_set_on_a_mark() {
+    let (mut s, id) = dashed_columns();
+    assert_eq!(spec(&s, id).series_paints[0].stroke_style, Some(dashed_look()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    let slot = spec(&s, id).series_paints[0].clone();
+    assert_eq!((slot.stroke_width, slot.stroke_style), (Some(2.0), None), "the undo leaves the weight of the edit before");
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    assert_eq!(looks(&series_parts(&s, id, 0)), vec![Some(dashed_look()); 4], "three columns and the swatch");
+    assert_eq!(looks(&series_parts(&s, id, 1)), vec![None; 4], "the other series");
+    s.execute("graph.setType", &json!({"id": id.0, "type": "line"})).unwrap();
+    let parts = series_parts(&s, id, 0);
+    let line = parts.iter().find(|m| m.appearance.fill_paint().is_none()).expect("a line");
+    assert_eq!((looks([line]), line.appearance.stroke_width()), (vec![Some(dashed_look())], 2.0));
+    s.execute("stroke.set", &json!({"ids": [line.id.0], "cap": "butt", "join": "miter", "miterLimit": 10, "dash": null})).unwrap();
+    let slot = spec(&s, id).series_paints[0].clone();
+    assert_eq!((slot.stroke_width, slot.stroke_style), (Some(2.0), None));
+}
+
+/// The graph's file keeps the series' caps, joins, miter limit and dashes, and a file without them opens with the default
+/// ones. A miter limit under 1 in a file is drawn as 1, and one that is not a finite number as the default of 10.
+#[test]
+fn a_native_file_keeps_a_series_stroke_style() {
+    let (s, id) = dashed_columns();
+    let kept = spec(&s, id);
+    let mut file = serde_json::to_value(&kept).unwrap();
+    assert_eq!(file["seriesPaints"][0]["strokeStyle"]["miterLimit"], json!(4.0));
+    assert_eq!(serde_json::from_value::<GraphSpec>(file.clone()).unwrap().series_paints, kept.series_paints);
+    file["seriesPaints"][0].as_object_mut().unwrap().remove("strokeStyle");
+    let older: GraphSpec = serde_json::from_value(file).unwrap();
+    assert_eq!((older.series_paints[0].stroke_width, &older.series_paints[0].stroke_style), (Some(2.0), &None));
+    let mut drawn = vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0);
+    SeriesStrokeStyle { miter_limit: 0.0, ..dashed_look() }.apply(&mut drawn);
+    assert_eq!((drawn.miter_limit, drawn.cap), (1.0, LineCap::Round));
+    for miter_limit in [f64::NAN, f64::INFINITY] {
+        SeriesStrokeStyle { miter_limit, ..dashed_look() }.apply(&mut drawn);
+        assert_eq!(drawn.miter_limit, 10.0, "a miter limit of {miter_limit}");
+    }
+}
+
+/// A series keeps at most 64 dash and gap lengths. Longer dashes in a file, or ones with an offset or a length that is not a
+/// number, are drawn on no mark, so the marks don't each hold a copy of them.
+#[test]
+fn a_series_keeps_at_most_64_dash_lengths() {
+    let dashes = |count: usize, offset: f64| Dash { pattern: vec![1.0; count], offset, align_corners: false };
+    let not_a_number = Dash { pattern: vec![f64::NAN, 1.0], offset: 0.0, align_corners: false };
+    let cases = [(dashes(64, 0.0), 64), (dashes(65, 0.0), 0), (dashes(100_000, 0.0), 0), (dashes(2, f64::INFINITY), 0), (not_a_number, 0)];
+    for (dash, kept) in cases {
+        let what = format!("{} lengths, offset {}", dash.pattern.len(), dash.offset);
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        stroke.dash = Some(dash.clone());
+        let style = SeriesStrokeStyle::of(&stroke);
+        assert_eq!(style.and_then(|s| s.dash).map_or(0, |d| d.pattern.len()), kept, "kept from a mark: {what}");
+
+        let (mut s, id) = dashed_columns();
+        s.edit("Store dashes", |d, _| {
+            let mut extras = d.node_mut(id).unwrap().extras_mut();
+            let slot = &mut extras.graph.as_deref_mut().unwrap().series_paints[0];
+            slot.stroke_style = Some(SeriesStrokeStyle { dash: Some(dash.clone()), ..SeriesStrokeStyle::default() });
+            Ok(())
+        })
+        .unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        let parts = series_parts(&s, id, 0);
+        let lengths: Vec<_> = parts.iter().map(|m| m.appearance.stroke().and_then(|st| st.dash.as_ref()).map_or(0, |d| d.pattern.len())).collect();
+        assert_eq!(lengths, [kept; 4], "drawn on the marks: {what}");
+    }
+}
+
+/// Draw Filled Lines draws its bands with the thin solid outline, and the drop shadows of a dashed series are dashed. The
+/// markers and the swatch have the series' dashes also when its stroke has the paint and weight of a band's outline.
+#[test]
+fn filled_line_bands_have_no_dashes_and_drop_shadows_have_their_marks_dashes() {
+    for (color, weight) in [("#ff0000", 2.0), ("#000000", 0.25)] {
+        let (mut s, id, _) = band_graph();
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": false})).unwrap();
+        let line = series_parts(&s, id, 0).into_iter().find(|m| m.appearance.fill_paint().is_none()).expect("a thin line").id;
+        dash_mark(&mut s, line);
+        let row = top_row(&s, line, false);
+        s.execute("appearance.setItem", &json!({"ids": [line.0], "index": row, "color": color, "weight": weight})).unwrap();
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": true, "dropShadow": true})).unwrap();
+        // The band runs across the plot; the markers and the swatch are at most 8 pt wide.
+        let (bands, others): (Vec<_>, Vec<_>) =
+            series_parts(&s, id, 0).into_iter().partition(|m| m.geometric_bounds().is_some_and(|b| b.width() > 20.0));
+        assert_eq!(looks(&bands), [None], "one band, {color}");
+        assert_eq!(looks(&others), vec![Some(dashed_look()); 4], "three markers and the swatch, {color}");
+        assert!(others.iter().all(|m| m.appearance.stroke_width() == weight), "{color}");
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        assert_eq!(looks(group(&n, "Drop Shadow").children().unwrap().iter().map(|c| &**c)), [None], "the band's shadow, {color}");
+    }
+
+    let (mut s, id) = dashed_columns();
+    s.execute("graph.setType", &json!({"id": id.0, "dropShadow": true})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let shadows = looks(group(&n, "Drop Shadow").children().unwrap().iter().map(|c| &**c));
+    assert_eq!(shadows.len(), 6);
+    assert_eq!(shadows.iter().filter(|look| **look == Some(dashed_look())).count(), 3, "the shadows of series 0's columns");
+    assert_eq!(shadows.iter().filter(|look| look.is_none()).count(), 3, "the shadows of series 1's columns");
+}
+
+/// A graph whose series has round caps and joins, a miter limit and dashes, saved as `.ai` in either form, opens as the
+/// same graph, and a data change draws the series with them again.
+#[test]
+fn a_dashed_series_saved_as_ai_is_dashed_after_a_data_change() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-dashes");
+    let (mut s, id) = dashed_columns();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+        let path = dir.join(name);
+        let mut p = json!({"path": path, "format": "ai"});
+        if let Some(v) = version {
+            p["aiVersion"] = json!(v);
+        }
+        let r = s.execute("file.saveAs", &p).unwrap();
+        let mut again = Session::new();
+        again.execute("document.open", &json!({"path": path})).unwrap();
+        let mut graphs = vec![];
+        again.doc().unwrap().doc.walk(|n| graphs.extend(n.extras().graph.as_deref().map(|g| (n.id, g.clone()))));
+        assert_eq!(graphs.len(), 1, "{name}: {r}");
+        let (gid, g) = &graphs[0];
+        assert_eq!(g.series_paints[0].stroke_style, Some(dashed_look()), "{name}");
+        assert_eq!(g.series_paints[1].stroke_style, None, "{name}");
+        again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
+        again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
+        assert_eq!(looks(&series_parts(&again, *gid, 0)), vec![Some(dashed_look()); 4], "{name}");
+    }
+}
+
+/// Store an empty stroke for every series of the graph, as a file whose marks have no outline opens.
+fn store_empty_strokes(s: &mut Session, id: NodeId) {
+    s.edit("Store empty strokes", |d, _| {
+        let mut extras = d.node_mut(id).unwrap().extras_mut();
+        let graph = extras.graph.as_deref_mut().unwrap();
+        graph.series_paints = vec![SeriesPaint { stroke: Some(Paint::None), ..SeriesPaint::default() }; graph.series.len()];
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A graph whose series keep an empty stroke, changed to a type with lines, draws the lines of a new graph of that type,
+/// for the whole graph and for the picked series alone. Changed back, it has no outline again, or the stroke set on its
+/// line. A series that had lines before keeps its empty stroke.
+#[test]
+fn a_series_without_an_outline_changed_to_a_type_with_lines_draws_its_line() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+    for from in ["column", "stackedColumn", "area", "pie"] {
+        for to in ["line", "scatter", "radar"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let new = make(&mut s, to, csv);
+            let id = make(&mut s, from, csv);
+            store_empty_strokes(&mut s, id);
+            s.execute("graph.setType", &json!({"id": id.0, "type": to})).unwrap();
+            let drawn = marks_of(&s, id, 0);
+            assert!(drawn.iter().any(|(fill, stroke, w)| fill.is_none() && !stroke.is_none() && *w == 1.0), "{from} to {to}: {drawn:?}");
+            assert_eq!(drawn, marks_of(&s, new, 0), "{from} to {to}");
+            s.execute("graph.setType", &json!({"id": id.0, "type": from})).unwrap();
+            let back = spec(&s, id).series_paints;
+            assert_eq!(back, vec![SeriesPaint { stroke: Some(Paint::None), ..SeriesPaint::default() }; 2], "{from} to {to} and back");
+        }
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "column", csv);
+    store_empty_strokes(&mut s, id);
+    s.execute("graph.setType", &json!({"id": id.0, "type": "line", "seriesIndexes": [0]})).unwrap();
+    let paints = spec(&s, id).series_paints;
+    assert_eq!((paints[0].stroke.as_ref(), paints[1].stroke.as_ref()), (None, Some(&Paint::None)), "series 1 stays columns");
+    let mark = series_parts(&s, id, 0).into_iter().find(|m| m.appearance.fill_paint().is_none()).expect("a line").id;
+    dash_mark(&mut s, mark);
+    s.execute("graph.setType", &json!({"id": id.0, "type": "column", "seriesIndexes": [0]})).unwrap();
+    let slot = spec(&s, id).series_paints[0].clone();
+    assert_eq!((slot.stroke_width, slot.stroke_style, slot.no_outline), (Some(2.0), Some(dashed_look()), false), "the line's stroke");
+    let line = make(&mut s, "line", csv);
+    store_empty_strokes(&mut s, line);
+    s.execute("graph.setType", &json!({"id": line.0, "type": "radar"})).unwrap();
+    assert_eq!(spec(&s, line).series_paints[0].stroke, Some(Paint::None), "a line series keeps its empty stroke");
+}
+
+/// A line given no stroke is still empty after the graph was a column graph in between. A stroke set on the columns and
+/// taken away again replaces that, so the line is then drawn.
+#[test]
+fn a_line_without_a_stroke_stays_empty_through_a_type_without_lines() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "line", ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6");
+    store_empty_strokes(&mut s, id);
+    for (kind, no_line) in [("column", true), ("line", false), ("column", true)] {
+        s.execute("graph.setType", &json!({"id": id.0, "type": kind})).unwrap();
+        let slot = SeriesPaint { stroke: Some(Paint::None), no_line, ..SeriesPaint::default() };
+        assert_eq!(spec(&s, id).series_paints, vec![slot; 2], "{kind}");
+    }
+    let mark = series_parts(&s, id, 0)[0].id;
+    dash_mark(&mut s, mark);
+    s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": top_row(&s, mark, false), "none": true})).unwrap();
+    let kept = spec(&s, id).series_paints;
+    assert_eq!((kept[0].stroke.as_ref(), kept[0].no_line, kept[1].no_line), (Some(&Paint::None), false, true));
+    s.execute("graph.setType", &json!({"id": id.0, "type": "line"})).unwrap();
+    let kept = spec(&s, id).series_paints;
+    assert_eq!((kept[0].stroke.as_ref(), kept[1].stroke.as_ref()), (None, Some(&Paint::None)));
 }
 
 /// A default legend swatch has the stroke paint and weight of its series' marks, beside the plot or across the top: the

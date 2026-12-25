@@ -653,6 +653,148 @@ fn a_clip_to_the_outside_keeps_its_art_when_something_lies_far_away() {
     assert!(shown_at(&back.document, 5.0 * mm, 5.0 * mm) && !shown_at(&back.document, 15.0 * mm, 15.0 * mm));
 }
 
+#[test]
+fn a_clip_to_the_outside_is_as_large_as_the_picture_and_the_art_it_clips() {
+    let hole = [(59, vec![]), (43, le(&[1000, 1000, 2000, 2000])), (60, vec![]), (67, le(&[4]))];
+    let mm = 72.0 / 25.4;
+    let bounds = |art: &[i32]| {
+        let back = import(&hand_emf(5000, 3000, &[hole.to_vec(), vec![(43, le(art))]].concat())).unwrap();
+        assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+        assert!(!shown_at(&back.document, 15.0 * mm, 15.0 * mm), "{art:?}");
+        (back.document.layers[0].children().unwrap()[0].geometric_bounds().unwrap(), back.document)
+    };
+    let picture = Rect::new(0.0, 0.0, 50.0 * mm, 30.0 * mm);
+    for art in [[0, 0, 5000, 3000], [500, 500, 2500, 2500]] {
+        // Half the width of the rectangle's outline is past the picture.
+        let (group, _) = bounds(&art);
+        assert!(near(group, picture, 0.5), "{group:?}");
+    }
+    // Art that runs 10 mm past the left of the picture still shows there.
+    let (group, d) = bounds(&[-1000, 0, 5000, 3000]);
+    assert!(near(group, Rect::new(-10.0 * mm, 0.0, 50.0 * mm, 30.0 * mm), 0.5), "{group:?}");
+    assert!(shown_at(&d, -9.9 * mm, 5.0 * mm));
+}
+
+#[test]
+fn clips_that_reach_far_away_keep_their_art() {
+    // Shapes that start 25 mm across, in the middle of the picture's height, and reach 1 to 2 km
+    // to the right: an ellipse and a triangle.
+    let far = 100_000_000;
+    let ellipse = (42, le(&[2500, 1500 - far, 2500 + 2 * far, 1500 + far]));
+    let mut triangle = le(&[0, 0, 0, 0, 3]);
+    triangle.extend(le(&[2500, 1500, far, 1500 - far, far, 1500 + far]));
+    let mm = 72.0 / 25.4;
+    let picture = Rect::new(0.0, 0.0, 50.0 * mm, 30.0 * mm);
+    for shape in [ellipse, (3, triangle)] {
+        // The outside of the shape (RGN_DIFF) and the shape itself (RGN_COPY), over the picture.
+        for (mode, want) in [(4, [true, false]), (5, [false, true])] {
+            let records = [(59, vec![]), shape.clone(), (60, vec![]), (67, le(&[mode])), (43, le(&[0, 0, 5000, 3000]))];
+            let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+            assert!(back.warnings.is_empty(), "mode {mode}: {:?}", back.warnings);
+            assert_eq!(paths(&back.document).len(), 1);
+            assert_eq!([15.0, 35.0].map(|x| shown_at(&back.document, x * mm, 15.0 * mm)), want, "mode {mode}");
+            let group = back.document.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
+            assert!(picture.inflate(0.5, 0.5).contains_rect(group), "mode {mode}: {group:?}");
+        }
+    }
+    // Art under a clip that lies far away as a whole shows nowhere.
+    let away = [(59, vec![]), (43, le(&[far, 0, 2 * far, 1000])), (60, vec![]), (67, le(&[5])), (43, le(&[0, 0, 5000, 3000]))];
+    let back = import(&hand_emf(5000, 3000, &away)).unwrap();
+    assert!(paths(&back.document).is_empty());
+    assert_eq!(back.warnings, vec!["objects far outside the picture were left out".to_string()]);
+}
+
+#[test]
+fn text_clipped_to_a_rectangle_that_reaches_far_away_is_kept() {
+    // EXTTEXTOUTW with ETO_CLIPPED and a rectangle from (9, 10) mm to 1 km away.
+    let mut text = vec![0; 16];
+    text.extend(le(&[1, 0, 0]));
+    text.extend(le(&[1000, 1500, 2, 76, 4, 900, 1000, 100_000_000, 100_000_000, 0]));
+    text.extend("Hi".encode_utf16().flat_map(u16::to_le_bytes));
+    let back = import(&hand_emf(5000, 3000, &[(18, le(&[1])), (82, arial()), (37, le(&[2])), (84, text)])).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
+    let mm = 72.0 / 25.4;
+    let own = children[0].geometric_bounds().unwrap();
+    assert!((own.x0 - 9.0 * mm).abs() < 0.01 && (own.y0 - 10.0 * mm).abs() < 0.01, "{own:?}");
+    assert!(matches!(children[1].kind, NodeKind::Text(_)));
+}
+
+#[test]
+fn far_rectangles_around_the_picture_still_clip_art_past_it() {
+    // A rectangle from 1 km away to (52, 32) mm holds the whole picture (50 × 30 mm). The art under
+    // it starts in the rectangle and runs past its right side: a box, and type.
+    let far = 100_000_000;
+    let art = (43, le(&[4000, 0, 7000, 3000]));
+    // The records of a clip region, a clip path and a text record's own rectangle.
+    let records = |kind: &str, [l, t, r, b]: [i32; 4]| match kind {
+        "region" => vec![(30, le(&[l, t, r, b])), art.clone()],
+        "path" => vec![(59, vec![]), (43, le(&[l, t, r, b])), (60, vec![]), (67, le(&[5])), art.clone()],
+        _ => {
+            let mut text = vec![0; 16];
+            text.extend(le(&[1, 0, 0]));
+            text.extend(le(&[5100, 1500, 2, 76, 4, l, t, r, b, 0]));
+            text.extend("HH".encode_utf16().flat_map(u16::to_le_bytes));
+            vec![(18, le(&[1])), (82, arial()), (37, le(&[2])), (84, text)]
+        }
+    };
+    let mm = 72.0 / 25.4;
+    for kind in ["region", "path", "text"] {
+        let back = import(&hand_emf(5000, 3000, &records(kind, [-far, -far, 5200, 3200]))).unwrap();
+        assert!(back.warnings.is_empty(), "{kind}: {:?}", back.warnings);
+        let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else {
+            panic!("{kind}: a clipping group")
+        };
+        let own = children[0].geometric_bounds().unwrap();
+        assert!((own.x1 - 52.0 * mm).abs() < 0.1, "{kind}: {own:?}");
+        // One that holds the art as well clips nothing, whether its right side is near or far.
+        for right in [10_000, far] {
+            let back = import(&hand_emf(5000, 3000, &records(kind, [-far, -far, right, far]))).unwrap();
+            assert!(back.warnings.is_empty(), "{kind}: {:?}", back.warnings);
+            let layer = back.document.layers[0].children().unwrap();
+            assert!(layer.len() == 1 && !matches!(layer[0].kind, NodeKind::Group { .. }), "{kind}, {right}: {:?}", layer[0].kind);
+        }
+    }
+}
+
+#[test]
+fn a_far_rectangle_a_little_off_upright_keeps_its_art() {
+    // SETWORLDTRANSFORM of 100,000 times with a slight skew, a clip path of a rectangle from 1e14
+    // units away to (52, 1e12) mm, whose right side leans by 0.04 mm, and the transform reset. Then a
+    // box from 40 to 70 mm.
+    let world = |m: [f32; 6]| (35, le_f32(&m));
+    let far = 1_000_000_000;
+    let mut rect = le(&[0, 0, 0, 0, 4]);
+    rect.extend(le(&[0, -far, 0, far, -far, far, -far, -far]));
+    let records = vec![
+        (59, vec![]),
+        world([1e5, 0.0, 2e-9, 1e5, 5200.0, 0.0]),
+        (3, rect),
+        world([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        (60, vec![]),
+        (67, le(&[5])),
+        (43, le(&[4000, 0, 7000, 3000])),
+    ];
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
+    let own = children[0].geometric_bounds().unwrap();
+    assert!((own.x1 - 52.0 * 72.0 / 25.4).abs() < 0.1, "{own:?}");
+}
+
+#[test]
+fn a_clip_far_past_every_side_keeps_strokes_joined() {
+    // A line, SELECTCLIPPATH (RGN_COPY) of a rectangle that reaches 1 km each way, and a line from
+    // where the first one ends, with the stock black pen.
+    let far = 100_000_000;
+    let clip = [(59, vec![]), (43, le(&[-far, -far, far, far])), (60, vec![]), (67, le(&[5]))];
+    let line = |from: [i32; 2], to: [i32; 2]| [(27, le(&from)), (54, le(&to))];
+    let records = [&line([500, 500], [1500, 500])[..], &clip, &line([1500, 500], [1500, 1500])].concat();
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    assert_eq!(paths(&back.document).len(), 1);
+}
+
 /// An EMR_BITBLT of the 100 × 100 box at the origin with `rop` and no source bitmap.
 fn bitblt(rop: u32) -> Vec<u8> {
     // Bounds; destination; the operation; the source origin, transform (identity) and background
@@ -1002,6 +1144,37 @@ fn a_clip_whose_box_holds_the_picture_still_clips() {
     }
     // Nothing shows inside two lines, so the rectangle is left out.
     assert!(clipped(edges).is_empty());
+}
+
+/// SETMITERLIMIT sets the miter limit of the strokes after it, at most the Stroke panel's 500.
+#[test]
+fn a_miter_limit_is_kept_in_range() {
+    for (limit, want) in [(7, 7.0), (500, 500.0), (4_000_000, 500.0)] {
+        let back = import(&hand_emf(5000, 3000, &[(58, le(&[limit])), (43, le(&[1000, 1000, 3000, 2000]))])).unwrap();
+        let limits: Vec<f64> = paths(&back.document).iter().filter_map(|n| n.appearance.stroke().map(|s| s.miter_limit)).collect();
+        assert_eq!(limits, [want], "{limit}");
+    }
+}
+
+/// A dash past the range a document takes is cut to it, and stays as the picture has it for a
+/// caller that scales the art. The dashed pen is 20,000 units wide, one unit to the inch: its
+/// dashes are 3 times its width, 4,320,000 points.
+#[test]
+fn long_dashes_are_kept_in_range_unless_the_art_is_to_be_scaled() {
+    let records =
+        [(0x02FA, [le16(&[1, 20_000, 0]), 0u32.to_le_bytes().to_vec()].concat()), (0x012D, le16(&[0])), (0x041B, le16(&[900, 900, 100, 100]))];
+    let mut wmf = hand_wmf(1000, 1000, &records);
+    // The units per inch of the placeable header.
+    wmf[14..16].copy_from_slice(&1u16.to_le_bytes());
+    let dashes = |d: &Document| -> Vec<Vec<f64>> {
+        paths(d).iter().filter_map(|n| n.appearance.stroke().and_then(|s| s.dash.clone())).map(|d| d.pattern).collect()
+    };
+    let kept = dashes(&import(&wmf).unwrap().document);
+    let [kept] = &kept[..] else { panic!("one dashed stroke: {kept:?}") };
+    assert!(kept[0] == vectorcraft_doc::MAX_COORD && (kept[1] - 1_440_000.0).abs() < 1.0, "{kept:?}");
+    let raw = dashes(&crate::import_to_scale(&wmf).unwrap().document);
+    let [raw] = &raw[..] else { panic!("one dashed stroke: {raw:?}") };
+    assert!((raw[0] - 4_320_000.0).abs() < 1.0 && (raw[1] - 1_440_000.0).abs() < 1.0, "{raw:?}");
 }
 
 #[test]

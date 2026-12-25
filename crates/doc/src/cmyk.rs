@@ -1074,6 +1074,18 @@ fn jpeg_source(bytes: &[u8]) -> Option<CmykSource> {
 /// above 0, and carrying `icc` as tag 34675 (ICCProfile, of type UNDEFINED); `None` when it can't be
 /// written.
 fn write_cmyk_tiff(width: u32, height: u32, samples: SampleSlice<'_>, ppi: Option<(f64, f64)>, icc: Option<&[u8]>) -> Option<Vec<u8>> {
+    write_described_cmyk_tiff(width, height, samples, ppi, icc, None)
+}
+
+/// [`write_cmyk_tiff`], with the ImageDescription `description`.
+fn write_described_cmyk_tiff(
+    width: u32,
+    height: u32,
+    samples: SampleSlice<'_>,
+    ppi: Option<(f64, f64)>,
+    icc: Option<&[u8]>,
+    description: Option<&str>,
+) -> Option<Vec<u8>> {
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, TiffCompression, encode};
     let mut img = match samples {
         SampleSlice::Eight(data) => Image::from_u8(width, height, ChannelLayout::Cmyk, data.to_vec()).ok()?,
@@ -1085,10 +1097,11 @@ fn write_cmyk_tiff(width: u32, height: u32, samples: SampleSlice<'_>, ppi: Optio
         .map(|(x, y)| (x as f32, y as f32))
         .filter(|(x, y)| *x > 0.0 && *y > 0.0);
     img.meta.dpi = dpi;
+    img.meta.text.extend(description.map(|text| ("Description".into(), text.into())));
     let opts = EncodeOptions {
         tiff_compression: TiffCompression::Deflate,
         embed_icc: icc.is_some(),
-        embed_metadata: dpi.is_some(),
+        embed_metadata: dpi.is_some() || description.is_some(),
         ..EncodeOptions::default()
     };
     encode(&img, Format::Tiff, &opts).ok()
@@ -1174,9 +1187,15 @@ impl ImageBlob {
     /// other images, and for a profile that isn't one of CMYK colors. Reads only the file's
     /// headers and tags.
     pub fn cmyk_icc_profile(&self) -> Option<Vec<u8>> {
+        cmyk_icc(self.icc_of_cmyk_image())
+    }
+
+    /// The ICC profile a CMYK image carries, as [`Self::cmyk_icc_profile`] reads it, also one that
+    /// isn't of CMYK colors.
+    pub fn icc_of_cmyk_image(&self) -> Option<Vec<u8>> {
         let bytes = self.bytes.as_slice();
         if jpeg_components(bytes) == Some(4) {
-            return cmyk_icc(jpeg_icc(bytes));
+            return jpeg_icc(bytes);
         }
         let mut d = tiff_decoder(bytes)?;
         match d.colortype() {
@@ -1189,7 +1208,7 @@ impl ImageBlob {
             }
             _ => return None,
         }
-        cmyk_icc(tiff_icc(&mut d))
+        tiff_icc(&mut d)
     }
 
     /// The ink amounts around pixel (`x`, `y`) of a CMYK image, in the pixel space of an image
@@ -1393,6 +1412,40 @@ pub fn turned_cmyk(bytes: &[u8], orientation: image::metadata::Orientation, ppi:
     };
     let tiff = write_cmyk_tiff(size.0, size.1, samples.as_slice(), ppi, icc.as_deref())?;
     Some((tiff, size))
+}
+
+/// CMYK JPEG or TIFF `bytes` written again as a CMYK TIFF without an ICC profile, each pixel's ink
+/// amounts (0..1) as `map` gives them, with the resolution `ppi` and the ImageDescription
+/// `description`. A TIFF keeps its 8 or 16 bits, a JPEG has 8. `None` when `map` gives `None`, for
+/// other images, for CMYK TIFFs with an extra sample named as alpha and for CMYK images whose inks
+/// [`ImageBlob::cmyk`] doesn't read.
+pub fn untagged_cmyk_tiff(
+    bytes: &[u8],
+    ppi: Option<(f64, f64)>,
+    description: Option<&str>,
+    mut map: impl FnMut([f32; 4]) -> Option<[f32; 4]>,
+) -> Option<Vec<u8>> {
+    let mut source = if bytes.starts_with(&[0xFF, 0xD8]) {
+        jpeg_source(bytes)?
+    } else if has_cmyk_alpha(bytes) {
+        return None;
+    } else {
+        tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes))?
+    };
+    // `as` limits an ink amount to the samples' range.
+    match &mut source.samples {
+        Samples::Eight(v) => {
+            for px in v.as_chunks_mut::<4>().0 {
+                *px = map(px.map(|v| f32::from(v) / 255.0))?.map(|v| (v * 255.0).round() as u8);
+            }
+        }
+        Samples::Sixteen(v) => {
+            for px in v.as_chunks_mut::<4>().0 {
+                *px = map(px.map(|v| f32::from(v) / 65_535.0))?.map(|v| (v * 65_535.0).round() as u16);
+            }
+        }
+    }
+    write_described_cmyk_tiff(source.width, source.height, source.samples.as_slice(), ppi, None, description)
 }
 
 /// A TIFF whose pixels have samples after their colour, which the image decoder doesn't read at
@@ -1923,6 +1976,16 @@ mod tests {
         let [[r0, g0, b0, a0], [r1, g1, b1, a1]] = img.as_raw().as_chunks::<4>().0 else { panic!("two recolored pixels") };
         assert_eq!([a0, a1], [&128, &255], "the original alpha survives recoloring");
         assert_eq!([r0, g0, b0], [r1, g1, b1], "both pixels have the new color");
+    }
+
+    /// A CMYK image with alpha is already CMYK, so a conversion to CMYK leaves it as it is.
+    #[test]
+    fn converting_an_alpha_cmyk_tiff_to_cmyk_leaves_it_as_it_is() {
+        use vectorcraft_color::cms;
+
+        let b = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[2, 0], &[0, 255, 0, 0, 128, 11]));
+        assert!(!b.is_cmyk(), "the color type names the alpha");
+        assert!(b.convert_to_cmyk(false, |c| c.in_model(cms::Model::Cmyk)).is_ok_and(|new| new.is_none()));
     }
 
     fn assert_alpha_cmyk_recolor_uses_enabled_profile<C: tiff::encoder::colortype::ColorType>(
@@ -2701,6 +2764,37 @@ mod tests {
 
     fn inks() -> Inks {
         Inks::new(3, 2, vec![0, 40, 100, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 12, 34, 56, 78]).unwrap()
+    }
+
+    #[test]
+    fn an_untagged_cmyk_tiff_keeps_the_depth_resolution_and_description_of_mapped_inks() {
+        let swap = |[c, m, y, k]: [f32; 4]| Some([m, c, y, k]);
+        let icc = |tiff: &[u8]| ImageBlob::new("image/tiff", tiff.to_vec()).cmyk_icc_profile();
+        // A CMYK profile header is enough for a file to be tagged with it.
+        let mut profile = vec![0u8; 132];
+        profile[..4].copy_from_slice(&132u32.to_be_bytes());
+        profile[16..20].copy_from_slice(b"CMYK");
+        let ppi = Some((300.0, 150.0));
+        let eight = write_cmyk_tiff(2, 1, SampleSlice::Eight(&[10, 20, 30, 40, 0, 255, 1, 2]), ppi, Some(&profile)).unwrap();
+        let sixteen = write_cmyk_tiff(2, 1, SampleSlice::Sixteen(&[1000, 2001, 3, 4, 0, 65_535, 1, 2]), ppi, Some(&profile)).unwrap();
+        let swapped = [Samples::Eight(vec![20, 10, 30, 40, 255, 0, 1, 2]), Samples::Sixteen(vec![2001, 1000, 3, 4, 65_535, 0, 1, 2])];
+        for (tiff, want) in [&eight, &sixteen].into_iter().zip(swapped) {
+            assert_eq!(icc(tiff).as_deref(), Some(&profile[..]));
+            let made = untagged_cmyk_tiff(tiff, ppi, Some("a note"), swap).unwrap();
+            assert_eq!(icc(&made), None);
+            assert_eq!(tiff_source(&made).unwrap().samples, want);
+            let (x, y) = crate::ppi::resolution(&made).unwrap();
+            assert!((x - 300.0).abs() < 0.1 && (y - 150.0).abs() < 0.1, "{x} × {y}");
+            let mut d = tiff_decoder(&made).unwrap();
+            assert_eq!(d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).unwrap(), "a note");
+            assert!(untagged_cmyk_tiff(tiff, ppi, None, |_| None).is_none(), "the map stops it");
+        }
+        assert!(untagged_cmyk_tiff(b"not an image", None, None, swap).is_none());
+        // An alpha after another extra sample would be lost with the four inks alone.
+        let pixel = [10, 20, 30, 40, 5, 128];
+        let alpha = tagged_extras_tiff::<Cmyk6x8>(&[0, 1], &pixel, Some(&profile));
+        assert!(ImageBlob::new("image/tiff", alpha.clone()).is_cmyk());
+        assert!(untagged_cmyk_tiff(&alpha, None, None, swap).is_none());
     }
 
     #[test]

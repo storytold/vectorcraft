@@ -300,6 +300,16 @@ fn a_freehand_extension_alone_does_not_displace_an_installed_importer() {
     assert_eq!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Import)).unwrap(), data);
     assert!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Place)).is_err());
     assert!(fileio::read_document_stream_for("bad.fh11", &b"AGD6....."[..], 8, Some(Mode::Import)).is_err());
+    // The FreeHand limit is higher than the importers', which still stops a file only one can read.
+    let limit = fileio::freehand_input_limit();
+    assert!(limit > MAX_INPUT_BYTES);
+    let endless = std::io::Read::chain(data.as_slice(), std::io::repeat(b' '));
+    let error = fileio::read_document_stream_for("other.fh11", endless, limit, Some(Mode::Place)).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
+    let mut big = data.to_vec();
+    big.resize(MAX_INPUT_BYTES + 3, b' ');
+    let error = place(&mut s, "other.fh11", &big, json!({})).unwrap_err();
+    assert!(error.to_string().contains(&format!("{MAX_INPUT_BYTES} bytes")), "{error}");
     let open = |s: &mut Session, name: &str, bytes: &[u8]| {
         s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}))
     };

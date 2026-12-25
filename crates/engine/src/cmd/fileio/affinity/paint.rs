@@ -240,6 +240,7 @@ impl Builder {
             align_corners: false,
         });
         l.profile = s.profile.as_ref().map(|p| WidthProfile { points: p.iter().map(|&(t, w)| (t, w, w)).collect() });
+        l.keep_in_range();
         Some(l)
     }
 
