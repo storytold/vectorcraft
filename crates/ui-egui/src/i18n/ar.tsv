@@ -4640,6 +4640,12 @@ file-filter	Flattener presets	الإعدادات المسبقة للمسطِّح
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	يحمل خط مثبّت خارج مخزن الخطوط هذا الاسم. أزِله بأدوات الخطوط في نظامك لتثبيت هذا الخط.
 	Sample Text	نص العينة
 @id	fontsBrowse.script	نظام الكتابة
+	Browse	تصفح
+	Category	الفئة
+@id	fontsBrowse.tabInstalled	المثبّتة
+@id	fontsPanel.display	خط العناوين
+@id	fontPicker.scriptFilter	نظام الكتابة
+@id	fontPicker.classScript	خط كتابي
 	Search fonts	البحث في الخطوط
 	Search installed fonts	البحث في الخطوط المثبّتة
 	Selected text	النص المحدد

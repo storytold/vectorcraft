@@ -3876,7 +3876,8 @@ mod tests {
     /// the art, which a guide is not part of: beside other art, the dots end at that art.
     #[test]
     fn inverted_halftone_dots_over_view_items_are_in_the_rasterize_box() {
-        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        // Gray, since inverted dots leave nothing of solid black art that Clip to Art clips them to.
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)), vectorcraft_color::Paint::None, 0.0);
         let doc = Document::new(600.0, 200.0);
         let symbols = doc.symbol_boxes();
         for (what, item, hidden) in far_view_items() {
@@ -4667,10 +4668,11 @@ mod tests {
     #[test]
     fn a_zoom_blur_in_an_envelope_is_measured_on_the_bent_art() {
         let blur = Effect { id: "blur.radial".into(), params: json!({"method": "zoom", "amount": 100}), visible: true };
-        let square = |id: u64| {
+        let square_at = |id: u64, at: Rect| {
             let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
-            Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), look)
+            Node::path(NodeId(id), shapes::rectangle(at), look)
         };
+        let square = |id: u64| square_at(id, Rect::new(20.0, 20.0, 40.0, 40.0));
         let blurred = |mut n: Node| {
             n.appearance.effects.push(blur.clone());
             n
@@ -4678,7 +4680,9 @@ mod tests {
         let mut filled = square(1);
         filled.appearance.items = vec![fill_with(vec![blur.clone()])];
         let mut doc = Document::new(200.0, 200.0);
-        doc.symbols.push(vectorcraft_doc::Symbol { name: "Blurred".into(), dynamic: false, art: Arc::new(blurred(square(1))) });
+        // An envelope maps an instance from the 20 pt square about its origin, which this art fills.
+        let art = blurred(square_at(1, Rect::new(-10.0, -10.0, 10.0, 10.0)));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Blurred".into(), dynamic: false, art: Arc::new(art) });
         let symbols = doc.symbol_boxes();
         let woven = Node::new(NodeId(3), NodeKind::Intertwine { children: vec![Arc::new(square(1)), Arc::new(square(2))] });
         let reach = 40.0 * std::f64::consts::SQRT_2;
@@ -4935,24 +4939,36 @@ mod tests {
         assert!(nested_made < made + 100, "three grids make {nested_made} objects, one makes {made}");
     }
 
-    /// The drop shadow of a copy that Flip Columns turns over falls to the same side as that of the
-    /// other copies, past the spikes that then point there.
+    /// The spikes of a copy that Flip Columns turns over point to its right, and the room of their
+    /// shadows is measured past them there as it is on the left of the other copies.
     #[test]
     fn a_turned_over_copy_of_a_grid_repeat_is_measured_with_its_shadow() {
         let doc = Document::new(200.0, 200.0);
         let symbols = doc.symbol_boxes();
-        // The spikes point left, away from the shadows.
-        let mut blend = spiked_blend();
-        blend.transform(Affine::rotate_about(-std::f64::consts::FRAC_PI_2, craft_geom::Point::new(100.0, 100.0)), false);
-        let plain = in_grid(blend);
-        let mut flipped = plain.clone();
-        let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { flip_cols, .. }, .. }) = &mut flipped.kind else { panic!("a grid") };
-        *flip_cols = true;
-        let reach = |live: &Node| steps_within(&symbols, live, MAX_MEASURED_ART).0;
-        let (one_way, both_ways) = (reach(&plain), reach(&flipped));
-        assert!((both_ways - one_way - 20.0).abs() < 0.5, "{one_way} without Flip Columns, {both_ways} with it");
-        let nested = reach(&in_grid(flipped));
-        assert!((nested - both_ways).abs() < 1e-6, "{nested} in a grid, {both_ways} alone");
+        // The spikes point left. A shadow 20 pt away takes that room on every side.
+        let grid = |flips: bool, shadows: bool| {
+            let mut blend = spiked_blend();
+            blend.transform(Affine::rotate_about(-std::f64::consts::FRAC_PI_2, craft_geom::Point::new(100.0, 100.0)), false);
+            if !shadows {
+                blend.children_mut().unwrap().iter_mut().for_each(|key| Arc::make_mut(key).appearance.effects.clear());
+            }
+            let mut grid = in_grid(blend);
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { flip_cols, .. }, .. }) = &mut grid.kind else { panic!("a grid") };
+            *flip_cols = flips;
+            grid
+        };
+        let sides = |live: &Node| {
+            let [left, _, right, _] = evaluated_reach(&symbols, live, TypeArt::Live).unwrap();
+            (left, right)
+        };
+        let (left, right) = sides(&grid(false, true));
+        assert!(left > right + 20.0, "one way, the grid reaches {left} to the left and {right} to the right");
+        let both = sides(&grid(true, true));
+        assert!((both.0 - left).abs() < 1e-6 && (both.1 - left).abs() < 1e-6, "both ways, it reaches {both:?}, not {left} on both sides");
+        let (_, bare) = sides(&grid(true, false));
+        assert!((both.1 - bare - 20.0).abs() < 1e-6, "{} to the right with the shadows, {bare} without", both.1);
+        let (nested, _) = steps_within(&symbols, &in_grid(grid(true, true)), MAX_MEASURED_ART);
+        assert!((nested - left).abs() < 1e-6, "{nested} in a grid, {left} alone");
     }
 
     /// A grid in a copy that Flip Columns turns over starts at that copy's right side and still runs

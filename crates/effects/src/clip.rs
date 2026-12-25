@@ -537,24 +537,26 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
         return Some(p);
     }
     let part = |fill: bool| {
-        let mut p = plain.clone();
-        for i in (0..p.appearance.items.len()).rev() {
-            if p.appearance.items[i].is_fill() != fill {
-                p.appearance.remove_item(i);
-            }
+        if !plain.appearance.items.iter().any(|i| i.is_fill() == fill) {
+            return None;
         }
+        let mut p = if fill { plain.only_fills() } else { plain.only_strokes() };
         // The group has the name, the visibility and the attributes.
         (p.name, p.visible, p.locked) = (None, true, false);
         let mut extras = p.extras_mut();
         (extras.attrs, extras.trace, extras.wrap) = (None, None, None);
         drop(extras);
-        (!p.appearance.items.is_empty()).then_some(p)
+        Some(p)
     };
     let mut children = vec![];
-    for p in [part(true), part(false)].into_iter().flatten() {
+    for (fill, p) in [true, false].into_iter().filter_map(|fill| Some((fill, part(fill)?))) {
         let art = if crate::has_transform_art(&p) { crate::reshape(None, &p, None)? } else { p };
         // The art keeps the other geometry effects of the fills and strokes live.
-        let art = clip_effects_applied(&art, true, || true).unwrap_or(art);
+        let mut art = clip_effects_applied(&art, true, || true).unwrap_or(art);
+        // The effects have taken the settings of the hidden strokes, which are no part of the region.
+        if fill {
+            keep_fill_pieces(&mut art);
+        }
         children.push(std::sync::Arc::new(art));
     }
     let mut group = n.clone();
@@ -565,6 +567,22 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
     group.kind = NodeKind::Group { children, clip: false };
     group.set_clipping_path(n.is_clipping_path());
     Some(group)
+}
+
+/// Take the strokes out of the paths and compound paths in `n`, and out of its groups the paths left
+/// without a fill. Returns whether `n` holds anything else.
+fn keep_fill_pieces(n: &mut Node) -> bool {
+    match &mut n.kind {
+        NodeKind::Group { children, clip: false } => {
+            children.retain_mut(|c| keep_fill_pieces(std::sync::Arc::make_mut(c)));
+            !children.is_empty()
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            n.appearance.items.retain(vectorcraft_doc::AppearanceItem::is_fill);
+            !n.appearance.items.is_empty()
+        }
+        _ => true,
+    }
 }
 
 /// The path or compound path that `n`'s own geometry effects make of it, with its fills and strokes
