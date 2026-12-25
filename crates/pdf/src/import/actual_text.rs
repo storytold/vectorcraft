@@ -174,6 +174,22 @@ impl ActualText {
         self.active() && self.kept && !self.mismatched && !self.continued && self.drawn < self.part_ink_end
     }
 
+    /// How many glyphs wait for the end of the owner's span.
+    pub(super) fn waiting_len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// Take the waiting glyphs aside while a nested reading runs ([`Builder::take_type`]), so that it
+    /// doesn't place them in its own art.
+    pub(super) fn take_waiting(&mut self) -> Vec<SpanGlyph> {
+        std::mem::take(&mut self.waiting)
+    }
+
+    /// Go on waiting with the `glyphs` taken aside ([`Self::take_waiting`]).
+    pub(super) fn give_back_waiting(&mut self, glyphs: Vec<SpanGlyph>) {
+        self.waiting = glyphs;
+    }
+
     /// The owner's span is ending while [`Self::undrawn`].
     pub(super) fn ends_undrawn(&self) -> bool {
         self.ending() && self.undrawn()
@@ -197,7 +213,7 @@ pub(super) struct ActualGlyph {
 }
 
 /// A glyph of a span, waiting to be placed.
-struct SpanGlyph {
+pub(super) struct SpanGlyph {
     font: u128,
     at: Placement,
     /// The glyphs one after another in the same look share it.
@@ -461,7 +477,8 @@ impl Builder<'_> {
 
     /// Place glyph `g` of a Type 3 font, which draws `spaces` ([`Self::place_span_glyph`]).
     fn place_span_type3(&mut self, g: &SpanGlyph, spaces: Option<usize>) {
-        self.flush_glyphs();
+        self.settle_strokes();
+        self.glyphs.close();
         self.flush_type3();
         if let (Some(stroke), Some(line)) = (&g.look.stroke, &mut self.text)
             && g.strokes()
@@ -487,6 +504,7 @@ impl Builder<'_> {
             && stroking
         {
             let o = &outline;
+            let drawn = g.paint().cloned().map(|paint| (paint, o.stroke.clone()));
             let h = HeldStroke {
                 font: g.font,
                 at: g.at,
@@ -494,7 +512,7 @@ impl Builder<'_> {
                 text: String::new(),
                 stroke: stroke.clone(),
                 overprint: g.look.overprint_stroke,
-                glyph: glyph_run(&o.glyph, o.m, g.paint().cloned().map(|paint| (paint, o.stroke.clone())), g.opacity, o.ctm, o.overprint),
+                glyph: glyph_run(&o.glyph, o.m, drawn, g.opacity, o.ctm, o.overprint, self.glyph_text(g.opacity)),
                 actual: true,
                 first: (0, 0),
             };
@@ -502,7 +520,8 @@ impl Builder<'_> {
                 return;
             }
         }
-        self.flush_glyphs();
+        self.settle_strokes();
+        self.glyphs.close();
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
         if stroking {
             self.end_fills();
