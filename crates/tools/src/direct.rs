@@ -578,6 +578,12 @@ impl DirectSelectionTool {
         if v.len() == cx.selection.objects.len() { v } else { vec![] }
     }
 
+    /// The params of a drag that moves the frame or type path anchors `items` by `d` on the canvas:
+    /// selected frame anchors carry the selected ruler guides along.
+    fn drag_frame_params(&self, cx: &ToolContext, items: &[(NodeId, Vec<AnchorRef>)], d: Vec2) -> Value {
+        if self.frame_anchors(cx).is_empty() { reshape_params(cx, items, d) } else { picked_frame_params(cx, items, d, d) }
+    }
+
     /// The move an arrow key nudges the selected frame anchors by (General › Keyboard Increment,
     /// ten times with Shift, along General › Constrain Angle's axes), with those anchors.
     fn frame_nudge(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Option<(FrameAnchors, Vec2)> {
@@ -1761,9 +1767,7 @@ impl Tool for DirectSelectionTool {
                 }
                 let d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
                 let cmd = if on_path { "text.reshapePath" } else { "text.reshapeArea" };
-                let picked = !self.frame_anchors(cx).is_empty();
-                let params = if picked { picked_frame_params(cx, &items, d, d) } else { reshape_params(cx, &items, d) };
-                out.push(Action::Preview(cmd.into(), params));
+                out.push(Action::Preview(cmd.into(), self.drag_frame_params(cx, &items, d)));
                 self.state = State::TypeArea { items, start, began: true, deselect };
                 out
             }
