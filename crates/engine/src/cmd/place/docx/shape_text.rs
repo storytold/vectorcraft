@@ -18,12 +18,14 @@
 //!   a font or a color that nothing gives is that of new type.
 //! - Line spacing and bullets are not read. A paragraph with a bullet doesn't hang its first line, which
 //!   has nothing to put there.
-//! - A table (`a:tbl`, §21.1.3.13) is read as one of WordprocessingML is: each row is a paragraph, whose
-//!   cells (`a:tc`) are separated by tabs, and which has the paragraph formatting of its last cell with a
-//!   paragraph. Of the cells merged into one, only the first has text, which is that of the merged
-//!   cell: [MS-OI29500] §2.1 says on §21.1.3.13 and §21.1.3.16 which these are. A cell that continues one to
-//!   its left (`hMerge`) is no cell, and one that continues one above it (`vMerge`) is a blank cell, as
-//!   they are in WordprocessingML. A bullet's paragraph has no margin and no indent at its start in a
+//! - A table (`a:tbl`, §21.1.3.13) has the rows and tabs of one of WordprocessingML: each row is a
+//!   paragraph, whose cells (`a:tc`) are separated by tabs, and which has the paragraph formatting of its
+//!   last cell with a paragraph. Of the cells merged into one, only the first has text, which is that of
+//!   the merged cell: [MS-OI29500] §2.1 says on §21.1.3.13 and §21.1.3.16 which these are. A cell that
+//!   continues one to its left (`hMerge`) is no cell, and one that continues one above it (`vMerge`) is a
+//!   blank cell without a paragraph. The rows and tabs are then those of a WordprocessingML table with
+//!   `w:gridSpan` and blank `w:vMerge` cells. The text that a `w:vMerge` cell does have is placed, unlike
+//!   that of a `vMerge` cell here. A bullet's paragraph has no margin and no indent at its start in a
 //!   table, where they would be those of the row. The table's style, fills and borders are not read.
 //!
 //! - <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.textshape>
