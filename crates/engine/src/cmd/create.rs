@@ -1,8 +1,11 @@
 //! Creating art: shapes, paths, text.
 
+use std::borrow::Cow;
+
 use craft_geom::curvature::{self, NoCircle};
 use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, Node, NodeKind, Selection, TextObject};
 
 use super::newart::NewArt;
@@ -182,7 +185,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Curvature Circle",
             [],
             None,
-            "{id, subpath?=0, segment, t: 0..1, convex?=false, constantRadius?=true, anchors?: \"standard\"|\"touch\" (default standard: a live ellipse with four anchors at 0°, 90°, 180° and 270°; touch: a path with an anchor where the circle touches the path and one every 90° from there), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, nominal}: a circle with the current paint that touches path `id` at `t` on the segment and bends as the path bends there (its circle of curvature), on the side the path bends toward, or on the other side with convex; with constantRadius, a segment that is the usual cubic of a circular arc of 90° or less gives a circle of that arc's own radius (nominal: true), on the concave side the arc's own circle, and with constantRadius false the cubic's own curvature at `t`; not pixel-aligned even while Align New Objects to Pixel Grid is on; a straight stretch, a cusp, a corner anchor (t 0 or 1 where two segments meet at an angle of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not marked smooth), a guide, or a circle reaching past the canvas is an error, and nothing is drawn",
+            "{id, subpath?=0, segment, t: 0..1, convex?=false, constantRadius?=true, anchors?: \"standard\"|\"touch\" (default standard: a live ellipse with four anchors at 0°, 90°, 180° and 270°; touch: a path with an anchor where the circle touches the path and one every 90° from there), drawn?: bool (false; true: the path is where the canvas shows it, which differs from where it is stored inside a blend key that the blend moves or turns along its spine), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, nominal}: a circle with the current paint that touches path `id` at `t` on the segment and bends as the path bends there (its circle of curvature), on the side the path bends toward, or on the other side with convex; with constantRadius, a segment that is the usual cubic of a circular arc of 90° or less gives a circle of that arc's own radius (nominal: true), on the concave side the arc's own circle, and with constantRadius false the cubic's own curvature at `t`; not pixel-aligned even while Align New Objects to Pixel Grid is on; a straight stretch, a cusp, a corner anchor (t 0 or 1 where two segments meet at an angle of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not marked smooth), a guide, or a circle reaching past the canvas is an error, and nothing is drawn",
             has_doc,
             curvature_circle
         ),
@@ -739,7 +742,9 @@ fn selected_anchor_points(s: &Session) -> Result<Option<Vec<Point>>> {
 
 /// A live ellipse that touches a path at a point with the path's curvature there
 /// ([`curvature::curvature_circle_on_with`]); with `anchors: "touch"`, a plain path with an anchor
-/// at the point it touches and one every 90° from there ([`shapes::circle_with_anchors_at`]). One undo step, named as an Ellipse tool drag is.
+/// at the point it touches and one every 90° from there ([`shapes::circle_with_anchors_at`]). With
+/// `drawn: true`, the path is where the canvas shows it ([`drawn_object`]). One undo step, named as an
+/// Ellipse tool drag is.
 fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.curvatureCircle";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -751,6 +756,7 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let convex = switch_or(p, "convex", false, C)?;
     let arcs = switch_or(p, "constantRadius", true, C)?;
+    let on_canvas = switch_or(p, "drawn", false, C)?;
     let key = "anchors";
     let at_touch = match p.get(key).map(Value::as_str) {
         None | Some(Some("standard")) => false,
@@ -758,8 +764,9 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, format!("`{key}` must be one of {}", "standard, touch"))),
     };
     let found = {
-        let st = s.doc()?;
-        let node = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let doc = &s.doc()?.doc;
+        let node = if on_canvas { drawn_object(doc, id) } else { doc.node(id).map(Cow::Borrowed) };
+        let node = node.ok_or(EngineError::NoNode(id))?;
         if node.is_guide() {
             return Err(bad(C, "a guide has no curvature circle"));
         }

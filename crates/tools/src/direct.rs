@@ -838,14 +838,19 @@ impl<'a, 'd> Masks<'a, 'd> {
     }
 
     /// The segment of `path`, the drawn path of object `id`, whose shown part comes nearest to `p`,
-    /// within `tol`, and the nearest point's place on it: (subpath, segment, t). Of segments at the
-    /// same distance, the first one wins.
-    pub(crate) fn nearest_segment(&self, id: NodeId, path: &PathData, p: Point, tol: f64) -> Option<(usize, usize, f64)> {
-        let (si, seg, t, ..) = path.nearest(p).filter(|(.., d)| *d <= tol)?;
-        let Some(masks) = self.around(id) else { return Some((si, seg, t)) };
+    /// within `tol`, with the nearest point's place on it and its distance from `p`: (subpath,
+    /// segment, t, distance). Of segments at the same distance, the first one wins.
+    pub(crate) fn nearest_segment(&self, id: NodeId, path: &PathData, p: Point, tol: f64) -> Option<(usize, usize, f64, f64)> {
+        let nearest @ (si, seg, t, _) = path.nearest(p).map(|(si, seg, t, _, d)| (si, seg, t, d)).filter(|(.., d)| *d <= tol)?;
+        let Some(masks) = self.around(id) else { return Some(nearest) };
+        // The nearest point of the whole path is the nearest shown one when its segment shows there.
+        let c = path.subpaths.get(si)?.segment(seg);
+        if masks.shown_ranges(&PathSeg::Cubic(c)).iter().any(|(from, to)| (*from..=*to).contains(&t)) {
+            return Some(nearest);
+        }
         let segments = path.subpaths.iter().enumerate().flat_map(|(si, sp)| (0..sp.segment_count()).map(move |seg| (si, seg, sp.segment(seg))));
         let shown = segments.filter_map(|(si, seg, c)| nearest_shown(Some(&masks), c, p, tol).map(|(t, d)| (si, seg, t, d)));
-        shown.min_by(|a, b| a.3.total_cmp(&b.3)).map(|(si, seg, t, _)| (si, seg, t))
+        shown.min_by(|a, b| a.3.total_cmp(&b.3))
     }
 }
 
@@ -1112,7 +1117,7 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
     let masks = Masks::new(cx);
     anchor_owners(cx, is_area_type).into_iter().find_map(|id| {
         let frame = drawn_editable_path(cx, id)?;
-        let (si, seg, _) = masks.nearest_segment(id, &frame, p, tol)?;
+        let (si, seg, ..) = masks.nearest_segment(id, &frame, p, tol)?;
         let n = frame.subpaths.get(si)?.anchors.len();
         (n > 0).then(|| (id, vec![(si, seg % n), (si, (seg + 1) % n)]))
     })

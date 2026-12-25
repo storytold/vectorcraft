@@ -41,7 +41,8 @@
 //! steps to the rulers' ticks without Alt, except where the second point snaps to something.
 //!
 //! With Tangent to Start Path on, a press on an editable path starts the circle at the nearest
-//! point on that path. The other end of the diameter follows the normal there, on either side.
+//! point on that path, where the path shows: not on a part that a clipping mask hides, and where a
+//! blend draws it. The other end of the diameter follows the normal there, on either side.
 //! A start away from a path behaves normally. From Center still places a center rather than an
 //! outline point, so it retains its usual behavior. Alt continues to round the diameter. A typed
 //! diameter stays exact. A typed angle chooses the side of the normal; an angle parallel to the
@@ -334,27 +335,19 @@ fn too_large(points: &[Point], centered: bool, standard_anchors: bool) -> bool {
     points.len() >= 2 && distinct && drawn_circle(points, centered, standard_anchors).is_none()
 }
 
-/// The closest editable path at the start, and its normal in document space. The same
-/// pickable paths and tolerance as the drawing tools keep hidden and locked art out.
+/// The closest editable path at the start, and its normal in document space, where the canvas draws
+/// the path. The same pickable paths and tolerance as the drawing tools keep hidden and locked art
+/// out, and the parts of a path that a clipping mask hides do not count
+/// ([`crate::draw2::nearest_segment`]). A path without a direction at its nearest point is passed over.
 fn start_path_normal(cx: &ToolContext, p: Point) -> Option<(Point, Vec2)> {
-    let tol = cx.pick_tol();
-    let mut best: Option<(Point, Vec2, f64)> = None;
-    for id in crate::draw2::candidate_paths(cx) {
-        let Some(path) = cx.doc.node(id).filter(|n| !n.is_guide()).and_then(|n| n.path_data()) else { continue };
-        let Some((sub, seg, t, at, distance)) = path.nearest(p) else { continue };
-        if distance > tol || best.is_some_and(|(_, _, d)| distance >= d) {
-            continue;
-        }
-        let segment = path.subpaths[sub].segment(seg);
+    let paths = crate::draw2::candidate_paths(cx).into_iter().filter(|id| cx.doc.node(*id).is_some_and(|n| !n.is_guide()));
+    let hit = crate::draw2::nearest_segment(cx, paths, p, cx.pick_tol(), |segment, t| {
         let derivative = segment.deriv().eval(t).to_vec2();
         let nearby = segment.eval((t + 0.01).min(1.0)) - segment.eval((t - 0.01).max(0.0));
-        if derivative.hypot() <= 1e-12 && nearby.hypot() <= 1e-12 {
-            continue;
-        }
-        let tangent = crate::distort::pathutil::tangent(&segment, t);
-        best = Some((at, crate::distort::pathutil::left_normal(tangent), distance));
-    }
-    best.map(|(at, normal, _)| (at, normal))
+        derivative.hypot() > 1e-12 || nearby.hypot() > 1e-12
+    })?;
+    let tangent = crate::distort::pathutil::tangent(&hit.curve, hit.t);
+    Some((hit.curve.eval(hit.t), crate::distort::pathutil::left_normal(tangent)))
 }
 
 impl CircleTool {

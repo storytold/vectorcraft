@@ -8,11 +8,14 @@ mod curvature;
 mod family;
 mod gesture;
 
-use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
+use std::collections::{HashMap, HashSet};
+
+use craft_geom::{Affine, Anchor, AnchorKind, BezPath, CubicBez, PathData, Point, Rect, SubPath, Vec2};
 use craft_pathops as po;
 use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
 use vectorcraft_brush::Variation;
+use vectorcraft_doc::hit::walk_drawn;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::direct::Masks;
@@ -573,8 +576,71 @@ pub(crate) fn segment_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>
     let masks = Masks::new(cx);
     ids.into_iter().find_map(|id| {
         let pd = drawn::anchor_path(cx.doc, id)?;
-        masks.nearest_segment(id, &pd, p, tol).map(|(si, seg, t)| (id, si, seg, t))
+        masks.nearest_segment(id, &pd, p, tol).map(|(si, seg, t, _)| (id, si, seg, t))
     })
+}
+
+/// A segment that [`nearest_segment`] found: its path, subpath and index, the place of the nearest
+/// point on it, and the segment where the canvas draws it.
+pub(crate) struct SegmentHit {
+    pub(crate) id: NodeId,
+    pub(crate) subpath: usize,
+    pub(crate) segment: usize,
+    pub(crate) t: f64,
+    pub(crate) curve: CubicBez,
+}
+
+/// The segment of any of the paths `ids` that passes nearest to `p`, within `tol`; of paths at the
+/// same distance, the first of `ids`. Each path is measured where the canvas draws it
+/// ([`crate::drawn`]), on the parts that no clipping mask hides ([`Masks`]). A path whose nearest
+/// point `usable`, given the segment and the point's place on it, turns down is passed over.
+pub(crate) fn nearest_segment(
+    cx: &ToolContext,
+    ids: impl IntoIterator<Item = NodeId>,
+    p: Point,
+    tol: f64,
+    usable: impl Fn(&CubicBez, f64) -> bool,
+) -> Option<SegmentHit> {
+    let masks = Masks::new(cx);
+    let ranks: HashMap<NodeId, usize> = ids.into_iter().enumerate().map(|(rank, id)| (id, rank)).collect();
+    // The nearest hit, with its distance and its path's place among `ids`.
+    let mut best: Option<(SegmentHit, f64, usize)> = None;
+    let mut measure = |id: NodeId, rank: usize, path: &PathData| {
+        // A path whose control points' box, with its edges, lies out of reach holds no point within
+        // reach.
+        let near = |b: Rect| p.x >= b.x0 - tol && p.x <= b.x1 + tol && p.y >= b.y0 - tol && p.y <= b.y1 + tol;
+        if !path.control_bounds().is_some_and(near) {
+            return;
+        }
+        let Some((subpath, segment, t, d)) = masks.nearest_segment(id, path, p, tol) else { return };
+        if best.as_ref().is_some_and(|(_, nearest, first)| (d, rank) >= (*nearest, *first)) {
+            return;
+        }
+        let Some(curve) = path.subpaths.get(subpath).map(|sp| sp.segment(segment)) else { return };
+        if usable(&curve, t) {
+            best = Some((SegmentHit { id, subpath, segment, t, curve }, d, rank));
+        }
+    };
+    // One walk places each blend once, however many of its keys are among `ids`.
+    let mut walked = HashSet::new();
+    walk_drawn(
+        cx.doc,
+        cx.isolation,
+        |n| ranks.contains_key(&n.id),
+        |n, at_drawn, _| {
+            walked.insert(n.id);
+            if let (Some(rank), Some(path)) = (ranks.get(&n.id), at_drawn.path_data()) {
+                measure(n.id, *rank, path);
+            }
+        },
+    );
+    // The walk leaves out a Shaper Group's original shapes, which can be selected.
+    for (id, rank) in ranks.iter().filter(|(id, _)| !walked.contains(*id)) {
+        if let Some(path) = drawn::path(cx.doc, *id) {
+            measure(*id, *rank, &path);
+        }
+    }
+    best.map(|(hit, ..)| hit)
 }
 
 /// Add an anchor where [`hit_segment`] or [`segment_in`] found a segment.

@@ -15188,7 +15188,7 @@ perspective grid shows with an active plane, a Shift-click opens the size dialog
 
 ## Curvature circle
 
-`shape.curvatureCircle {id, subpath?, segment, t, convex?, constantRadius?, anchors?}` draws the circle that touches
+`shape.curvatureCircle {id, subpath?, segment, t, convex?, constantRadius?, anchors?, drawn?}` draws the circle that touches
 path `id` at `t` (0 to 1) on segment `segment` of subpath `subpath` (0 when left out) and bends as the path bends there
 (its circle of curvature), as a live ellipse with the current paint, and selects it. The circle goes on the side the
 path bends toward; with `convex: true` it goes on the other side. A segment that is the usual cubic of a circular arc
@@ -15198,6 +15198,8 @@ circle itself. With `constantRadius: false` (true when left out), such a segment
 `t` instead. The circle's four anchors are at 0°, 90°, 180° and 270°; with `anchors: "touch"` (`"standard"` when left
 out) the circle is a plain path with an anchor where it touches the path and one every 90° from there. The result is
 `{id, cx, cy, radius, nominal}`, where `nominal` is true for such an arc, and one undo removes the circle.
+With `drawn: true` (false when left out) the circle touches the path where the canvas shows it, which differs from
+where it is stored when a blend moves or turns it along its spine. The Curvature Circle tool sends it for such a path.
 The circle is not pixel-aligned, even while [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid) is on.
 The command returns an error and draws nothing on a straight segment or the turning point of an S curve, at a cusp,
 at an anchor whose handle is drawn back onto it, at a corner anchor (`t` 0 or 1 where two segments meet at an angle
@@ -15221,8 +15223,9 @@ The Curvature Circle tool, available in the Circle tool's flyout in the shipped 
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
 screen points by default), or within Smart Guides › Snapping Tolerance when that is larger; with Snap with Smart
 Guides Off turned off, the reach while Smart Guides are off is no more than Selection & Anchor Display › Tolerance.
-The tool shows the circle that matches the path there as a dashed outline (solid
-once it is more than 50,000 screen points around), a small cross at its center, a line from the center to the point
+The parts of a path that a clipping mask hides do not pull the pointer, unless the path or a group inside the mask that
+holds it is selected, the mask's group is isolated or the view is Outline. The tool shows the circle that matches the
+path there as a dashed outline (solid once it is more than 50,000 screen points around), a small cross at its center, a line from the center to the point
 it touches and, with Measurement Labels on, its radius by the pointer, followed by an asterisk for an arc's own
 radius. A click draws the circle, and a press dragged 2 screen points or more, or canceled with Escape, draws nothing;
 Shift held at the press puts the circle on the other side of the path. On a straight segment, at a cusp, at a corner
