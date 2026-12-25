@@ -74,6 +74,38 @@ fn a_shown_palette_opens_on_the_dialog_host_and_closes_when_hidden() {
     assert!(with_palette(&app, id, |_| ()).is_some(), "showing it again opens it");
 }
 
+/// Closes the palette `id` as a panic of its dialog does.
+fn fail(app: &mut VectorcraftApp, id: u64) {
+    let dialog = script_palettes::palette_id(id);
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.close_failed_dialog(&ctx, dialog), "the palette was open");
+}
+
+/// A palette closed because it panicked stays closed while the session shows it, and opens when its script shows it
+/// anew: in a run after the one that hid it, or in the same run.
+#[test]
+fn a_palette_that_panicked_opens_only_when_its_script_shows_it_anew() {
+    let mut app = app();
+    let id = shown(&mut app, TOOLS);
+    for runs in [&[("p.hide();", false), ("p.show();", true)][..], &[("p.hide(); p.show();", true)]] {
+        fail(&mut app, id);
+        follow(&mut app);
+        assert!(with_palette(&app, id, |_| ()).is_none(), "the palette stays closed");
+        for (source, open) in runs {
+            start(&mut app, &format!("#targetengine tools\n{source}"));
+            run_to_end(&mut app);
+            follow(&mut app);
+            assert_eq!(with_palette(&app, id, |_| ()).is_some(), *open, "{source}");
+        }
+    }
+    // Shown anew while the dialog still draws the palette of the show before, which panics.
+    start(&mut app, "#targetengine tools\np.hide(); p.show();");
+    run_to_end(&mut app);
+    fail(&mut app, id);
+    follow(&mut app);
+    assert!(with_palette(&app, id, |_| ()).is_some(), "the later show opens it");
+}
+
 #[test]
 fn a_script_dialog_opens_while_a_palette_is_open() {
     let mut app = app();
@@ -104,6 +136,32 @@ fn a_message_told_while_a_palette_is_open_opens_beside_it() {
     out.textures_delta.clear();
     assert!(is_open::<crate::dialogs::confirm::Message>(&app), "the message opens beside the palette");
     assert!(is_open::<PaletteWindow>(&app), "the palette stays open");
+}
+
+/// An export that ends while a palette shows asks about replacing files in the next frame, and a close that waits for
+/// that export stays put off until the answer.
+#[test]
+fn a_waiting_close_follows_the_replace_question_asked_beside_a_palette() {
+    use crate::background::{Kind, Waits, queue};
+    use crate::dialogs::confirm::{ask_replace_files, open_replace_files};
+    let mut app = app();
+    shown(&mut app, TOOLS);
+    let uid = app.session.active().unwrap().uid;
+    let file = "/docs/Box.usda".to_string();
+    let export = move |app: &mut VectorcraftApp| {
+        ask_replace_files(app, uid, std::slice::from_ref(&file), &[], "edit.undo", json!({}));
+        Ok(json!({}))
+    };
+    queue(&mut app, Waits::All, Kind::Export, "Exporting docs".into(), export).unwrap();
+    assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": "saving"}));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let frames = |app: &mut VectorcraftApp| (0..2).for_each(|_| drop(crate::testing::app_frame(app, &ctx, egui::RawInput::default())));
+    frames(&mut app);
+    assert!(is_open::<PaletteWindow>(&app) && open_replace_files(&app).is_some(), "the question opens beside the palette");
+    assert_eq!(app.session.documents().len(), 1, "the document stays until the question is answered");
+    super::picks::answer_replace(&mut app, false);
+    frames(&mut app);
+    assert!(app.session.documents().is_empty(), "{}", app.ui.status);
 }
 
 #[test]

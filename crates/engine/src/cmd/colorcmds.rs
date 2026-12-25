@@ -1,4 +1,4 @@
-//! Edit → Edit Colors: invert, convert to CMYK/Grayscale/RGB, saturate, adjust colour balance and the
+//! Edit → Edit Colors: invert, convert to CMY/CMYK/Grayscale/RGB, saturate, adjust colour balance and the
 //! three Blend commands. They recolour the selected objects and everything inside them through the
 //! shared colour visitor [`Recolor`]: fills and strokes (solid colours, gradient stops and text
 //! runs), gradient meshes, embedded images and pattern fills. Colours linked to a global swatch are
@@ -7,22 +7,24 @@
 //! Convert to Indexed Color uses the same visitor for embedded images only, and stores each one as
 //! a palette PNG.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
-use vectorcraft_color::cms::Model;
+use vectorcraft_color::cms::{self, Model, ProfileKind};
 use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
 use vectorcraft_color::wcag::{self, Category};
-use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model};
+use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model, swatch};
+use vectorcraft_doc::cmyk::{TooLarge, extra_samples_tiff_inks, tiff_icc_profile};
+use vectorcraft_doc::color_mask::ColorMask;
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind, NotCmyk, source_icc};
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
 use vectorcraft_render::encode::quantize::{Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_to};
@@ -46,13 +48,22 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| recolor(s, p, "edit.colors.invert", "Invert Colors", &invert)
         ),
         cmd!(
+            "edit.colors.toCMY",
+            "Convert to CMY",
+            ["Edit", "Edit Colors"],
+            None,
+            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) store each color as a CMYK color with no black (K = 0) that looks as close to it as cyan, magenta and yellow can print in the document's CMYK space (a CMYK image shown with its embedded profile: in that profile); black and very dark colors come out lighter where that space's three inks print lighter than its black. A CMYK color without black keeps its inks and its swatch link; a color that changes loses its link, that of a spot swatch included; [Registration] stays. An opaque embedded image is stored as a CMYK image; one that can't be, such as an RGB image with transparent pixels or with pixels a color mask hides, stays as it is and is counted in the warning. Colors in effects, such as a shadow's, the art of brushes and symbols, and linked images stay → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is, warningDetails? (with images that stayed: the same warnings as separate strings)}",
+            has_selection,
+            to_cmy
+        ),
+        cmd!(
             "edit.colors.toCMYK",
             "Convert to CMYK",
             ["Edit", "Edit Colors"],
             None,
-            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) → {changed, notChanged, warning?}",
+            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert; an RGB image with transparent pixels, or with pixels a Color Mask hides, can't be stored as CMYK, stays as it is and is counted in the warning) → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is, warningDetails? (with images that stayed: the same warnings as separate strings)}",
             has_selection,
-            |s, p| recolor(s, p, "edit.colors.toCMYK", "Convert to CMYK", &to_cmyk)
+            |s, p| recolor_to_cmyk(s, p, "edit.colors.toCMYK", "Convert to CMYK", &to_cmyk)
         ),
         cmd!(
             "edit.colors.toGrayscale",
@@ -95,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Adjust Color Balance…",
             ["Edit", "Edit Colors"],
             None,
-            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
+            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
             has_selection,
             adjust_balance
         ),
@@ -158,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Contrast",
             [],
             None,
-            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; with `color` omitted or null, an active fill or stroke row of a targeted layer is measured at the layer's center, including when the layer has measurable bounds but no objects selected, with Contents and the layer's other rows classified by paint order; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs artwork to measure), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error, and so is art drawn after the topmost selected object (or after a measured layer row or a picked object in its instance's art) that draws where the background is read) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB (in a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws the document; sampled pixels convert to display colors before averaging): normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits (CMYK measures the display average before that rounding), so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level, or in a CMYK document, since the given background loses the individual pixels and is separated into inks again), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
+            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides, also in the fills, strokes and effects of the layers around a template sublayer; with `color` omitted or null, an active fill or stroke row of a targeted layer is measured at the layer's center (without its template sublayers, unless it holds nothing else), including when the layer has measurable bounds but no objects selected, with Contents and the layer's other rows classified by paint order; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs artwork to measure), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error, and so is art drawn after the topmost selected object (or after a measured layer row or a picked object in its instance's art) that draws where the background is read) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB (in a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws the document; sampled pixels convert to display colors before averaging): normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits (CMYK measures the display average before that rounding), so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level, or in a CMYK document, since the given background loses the individual pixels and is separated into inks again), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
             always,
             contrast
         ),
@@ -214,6 +225,39 @@ pub(crate) fn to_cmyk(c: Color) -> Color {
     c.in_model(Model::Cmyk)
 }
 
+/// Edit › Edit Colors › Convert to CMY: [`recolor`] into CMYK colors with no black
+/// ([`cms::Cms::without_black`]). [Registration] keeps printing on every plate.
+fn to_cmy(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "edit.colors.toCMY";
+    let color = |c: Color| {
+        let cms = cms::active();
+        cms.without_black(&c, cms.settings().intent)
+    };
+    let paint = |c: &mut Color, link: &mut Option<String>, _: &mut f32| {
+        let new = color(*c);
+        if new == *c || link.as_deref() == Some(swatch::REGISTRATION) {
+            return false;
+        }
+        (*c, *link) = (new, None);
+        true
+    };
+    // An image can carry the profile its own inks are read through, so the table follows the
+    // settings active while the image is converted.
+    let table: RefCell<Option<cms::NoBlackTable>> = RefCell::new(None);
+    let pixel = |c: Color| {
+        let cms = cms::active();
+        let mut table = table.borrow_mut();
+        if table.as_ref().is_none_or(|t| !t.is_for(&cms)) {
+            *table = Some(cms::NoBlackTable::new(cms));
+        }
+        table.as_mut().map_or(c, |t| t.convert(&c))
+    };
+    let kept = Cell::new(0);
+    let images = InkImages { pixel: &pixel, kept: Some(&kept) };
+    let out = run_pass(s, p, C, "Convert to CMY", Recolor { ink_images: Some(images), ..Recolor::with_links(Scope::of(p, C)?, &color, &paint) })?;
+    Ok(with_kept_images(out, kept.get()))
+}
+
 pub(crate) fn to_gray(c: Color) -> Color {
     c.in_model(Model::Gray)
 }
@@ -233,6 +277,56 @@ pub(crate) type LinkMap<'a> = dyn Fn(&mut Color, &mut Option<String>, &mut f32) 
 
 /// What a pass that remakes whole images makes of one: its new copy, `None` when it stays as it is.
 type Remake<'a> = dyn Fn(&ImageBlob) -> Option<ImageBlob> + 'a;
+
+/// How a pass stores images only as CMYK images.
+#[derive(Clone, Copy)]
+struct InkImages<'a> {
+    /// Maps a pixel to a CMYK color, in place of the pass's color map.
+    pixel: &'a dyn Fn(Color) -> Color,
+    /// Counts the images that stay as they are because they can't be stored as CMYK (`None`: not
+    /// counted).
+    kept: Option<&'a Cell<usize>>,
+}
+
+impl InkImages<'_> {
+    /// The CMYK copy of `blob`, `Ok(None)` when it prints no black already and [`NotCmyk`] when it
+    /// stays as it is because it can't be stored without black. [`TooLarge`] when there isn't enough
+    /// memory for its inks.
+    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<std::result::Result<Option<ImageBlob>, NotCmyk>, TooLarge> {
+        // A CMYK file whose inks can't be read is taken by the colors it shows, to drop its black.
+        let new = if blob.is_cmyk() {
+            blob.try_map_colors(use_embedded_profile, self.pixel)?
+        } else {
+            match blob.try_convert_to_cmyk(use_embedded_profile, self.pixel)? {
+                Ok(new) => new,
+                Err(e) => return Ok(Err(e)),
+            }
+        };
+        Ok(match new {
+            Some(new) if new.is_cmyk() => Ok(Some(new)),
+            // The transparent pixels of a CMYK image made it an RGB copy.
+            Some(_) => Err(NotCmyk),
+            None if blob.has_black() == Some(false) => Ok(None),
+            None => Self::without_faint_black(blob).map(Some).ok_or(NotCmyk),
+        })
+    }
+
+    /// The copy of an opaque CMYK image whose black is too faint for 8-bit inks, which have none of
+    /// it. It keeps the image's CMYK profile and the resolution its file declares. `None` for other
+    /// images.
+    fn without_faint_black(blob: &ImageBlob) -> Option<ImageBlob> {
+        let inks = match extra_samples_tiff_inks(&blob.bytes).ok()? {
+            Some((inks, alpha)) => alpha.iter().all(|&a| a == 255).then_some(inks),
+            None => blob.cmyk(),
+        }?;
+        if inks.data.as_chunks::<4>().0.iter().any(|px| px[3] > 0) {
+            return None;
+        }
+        // `cmyk_icc_profile` reads none from a TIFF of 32-bit samples.
+        let icc = blob.cmyk_icc_profile().or_else(|| tiff_icc_profile(&blob.bytes));
+        ImageBlob::cmyk_tiff_with_icc_at(&inks, icc.as_deref(), vectorcraft_doc::ppi::resolution(&blob.bytes))
+    }
+}
 
 /// The objects a pass recolors, and the locked and hidden objects the selection left out, each
 /// with whether it is hidden ([`pass_targets`]).
@@ -282,10 +376,22 @@ pub(crate) struct Recolor<'a> {
     scope: Scope,
     /// Recolored images are stored with one gray channel ([`ImageBlob::map_gray`]).
     gray_images: bool,
+    /// `f` only converts colors to CMYK: an image that can't be stored as a CMYK image keeps its
+    /// pixels ([`ImageBlob::convert_to_cmyk`]), so running the pass again changes nothing, and is
+    /// counted here, except in a [`Self::trial`] pass.
+    to_cmyk: Option<&'a Cell<usize>>,
     /// Makes each embedded image's new copy in place of `f` (`None`: it stays as it is).
     remake: Option<&'a Remake<'a>>,
-    /// Image key and embedded-profile policy → the key of its recolored copy (`None`: unchanged).
-    images: HashMap<(String, bool), Option<String>>,
+    /// Stores embedded images only as CMYK images, mapped in place of `f`.
+    ink_images: Option<InkImages<'a>>,
+    /// Image key, embedded-profile policy and whether a color mask hides pixels → the key of its
+    /// recolored copy (`None`: unchanged, [`NotCmyk`]: unchanged and counted in `to_cmyk` or by
+    /// `ink_images`).
+    images: HashMap<(String, bool, bool), std::result::Result<Option<String>, NotCmyk>>,
+    /// Key of a recolored image and the color mask its original had (as text) → its new color mask.
+    masks: HashMap<(String, String), ColorMask>,
+    /// The pass only finds out what it would change ([`Self::would_change`]): color masks stay.
+    trial: bool,
     /// Pattern name → the name of its recoloured copy (`None`: unchanged, or being recoloured).
     patterns: HashMap<String, Option<String>>,
     new_images: Vec<(String, ImageBlob)>,
@@ -293,6 +399,8 @@ pub(crate) struct Recolor<'a> {
     /// Objects inside the recolored ones that keep their colors, with everything inside them.
     skip: HashSet<NodeId>,
     changed: usize,
+    /// There wasn't enough memory for the inks of one of the images: [`Self::run`] refuses.
+    too_large: Option<TooLarge>,
 }
 
 impl<'a> Recolor<'a> {
@@ -302,13 +410,18 @@ impl<'a> Recolor<'a> {
             links: None,
             scope,
             gray_images: false,
+            to_cmyk: None,
             remake: None,
+            ink_images: None,
             images: HashMap::new(),
+            masks: HashMap::new(),
+            trial: false,
             patterns: HashMap::new(),
             new_images: vec![],
             new_patterns: vec![],
             skip: HashSet::new(),
             changed: 0,
+            too_large: None,
         }
     }
 
@@ -324,14 +437,23 @@ impl<'a> Recolor<'a> {
         Self { links: Some(links), ..Self::new(scope, f) }
     }
 
-    /// A pass that maps colors as this one does, with nothing recolored yet.
+    /// A pass that maps colors as this one does, with nothing recolored yet. It counts no kept images.
     fn again(&self) -> Self {
-        Self { links: self.links, gray_images: self.gray_images, remake: self.remake, skip: self.skip.clone(), ..Self::new(self.scope, self.f) }
+        Self {
+            links: self.links,
+            gray_images: self.gray_images,
+            to_cmyk: self.to_cmyk,
+            remake: self.remake,
+            ink_images: self.ink_images.map(|i| InkImages { kept: None, ..i }),
+            skip: self.skip.clone(),
+            ..Self::new(self.scope, self.f)
+        }
     }
 
     /// The entries of `objects` (ids, each with a flag) whose object this pass would change, other
     /// than by swatch links alone, its patterns' tiles included. The document stays as it is.
     pub(crate) fn would_change<T: Copy>(mut self, d: &Document, objects: &[(NodeId, T)]) -> Vec<(NodeId, T)> {
+        self.trial = true;
         let tried: Vec<(&Node, Node, T)> =
             objects.iter().filter_map(|&(id, flag)| d.node(id).and_then(|n| Some((n, self.subtree(d, n)?, flag)))).collect();
         let same = self.link_only_copies(d);
@@ -367,10 +489,14 @@ impl<'a> Recolor<'a> {
     }
 
     /// Recolour the objects `ids` and everything inside them (each once), add the new images and
-    /// pattern swatches, and return the number of paints, meshes and images changed.
-    pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> usize {
+    /// pattern swatches, and return the number of paints, meshes and images changed. An error, the
+    /// document left as it is, when there isn't enough memory for the inks of one of the images.
+    pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> Result<usize> {
         let targets: HashSet<NodeId> = ids.iter().copied().collect();
         let layers: Vec<(usize, Node)> = d.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.find(d, l, &targets)?))).collect();
+        if let Some(e) = self.too_large {
+            return Err(EngineError::Other(e.to_string()));
+        }
         for (i, l) in layers {
             d.layers[i] = Arc::new(l);
         }
@@ -381,7 +507,7 @@ impl<'a> Recolor<'a> {
             def.art = def.art.iter().map(|n| Arc::new(d.reid(n))).collect();
             super::patterncmds::add_pattern(d, def);
         }
-        self.changed
+        Ok(self.changed)
     }
 
     /// `n` with the targets inside it recoloured, or `None` when nothing changed.
@@ -409,6 +535,17 @@ impl<'a> Recolor<'a> {
 
     /// Recolour one paint: true when it changed.
     fn paint(&mut self, d: &Document, p: &mut Paint) -> bool {
+        if self.ink_images.is_some()
+            && let Paint::Gradient(g) = p
+        {
+            // Black printed beside a spot ink goes with the link: the stop keeps the color it shows,
+            // which `links` then maps.
+            for s in &mut g.gradient.stops {
+                if s.swatch.as_deref() != Some(swatch::REGISTRATION) && s.plates.is_some_and(|[_, _, _, k]| k > 0.0) {
+                    s.swatch = None;
+                }
+            }
+        }
         match p {
             Paint::Pattern { pattern, .. } if self.scope.patterns => self.pattern(d, pattern).map(|new| *pattern = new).is_some(),
             _ => match self.links {
@@ -418,30 +555,133 @@ impl<'a> Recolor<'a> {
         }
     }
 
-    /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes.
-    fn image(&mut self, d: &Document, key: &str, embedded_profile: bool) -> Option<String> {
+    /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes. An image
+    /// with pixels a color mask hides (`masked`) isn't stored as CMYK, which can't be masked.
+    fn image(&mut self, d: &Document, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
         let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
-        let cache_key = (key.to_owned(), use_embedded_profile);
-        if let Some(done) = self.images.get(&cache_key) {
-            return done.clone();
+        let cache_key = (key.to_owned(), use_embedded_profile, masked);
+        let new = if let Some(done) = self.images.get(&cache_key) {
+            done.clone()
+        } else {
+            let blob = d.images.get(key)?;
+            let new = if masked && (self.ink_images.is_some() || self.to_cmyk.is_some()) {
+                Ok(Err(NotCmyk))
+            } else if let Some(images) = self.ink_images {
+                images.convert(blob, use_embedded_profile)
+            } else if self.to_cmyk.is_some() {
+                blob.try_convert_to_cmyk(use_embedded_profile, self.f)
+            } else {
+                self.recoloured(blob, use_embedded_profile, masked).map(Ok)
+            };
+            let new = new.unwrap_or_else(|e| {
+                self.too_large = Some(e);
+                Ok(None)
+            });
+            let new = new.map(|copy| {
+                copy.map(|blob| {
+                    let k = blob.content_key();
+                    self.new_images.push((k.clone(), blob));
+                    k
+                })
+            });
+            self.images.insert(cache_key, new.clone());
+            new
+        };
+        if new.is_err()
+            && !self.trial
+            && let Some(kept) = self.to_cmyk.or_else(|| self.ink_images.and_then(|i| i.kept))
+        {
+            kept.set(kept.get() + 1);
         }
-        let f = self.f;
-        let blob = d.images.get(key)?;
-        let new = if let Some(remake) = self.remake {
-            remake(blob)
+        new.unwrap_or_default()
+    }
+
+    /// Image `blob` recoloured, `None` when no pixel changes (`masked`: see [`Self::image`]). An
+    /// image that isn't stored as CMYK shows its new inks in RGB. A pass with `ink_images` converts
+    /// whole images there ([`InkImages::convert`]), and only the key colors of color masks here.
+    /// [`TooLarge`] when there isn't enough memory for the inks of a CMYK image.
+    fn recoloured(&self, blob: &ImageBlob, use_embedded_profile: bool, masked: bool) -> std::result::Result<Option<ImageBlob>, TooLarge> {
+        let f = self.ink_images.map_or(self.f, |images| images.pixel);
+        if let Some(remake) = self.remake {
+            Ok(remake(blob))
         } else if self.gray_images {
             // The pass makes grays, so it takes each pixel as the gray of the display color it is.
-            blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
+            Ok(blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0]))
         } else {
-            blob.map_colors(use_embedded_profile, f)
+            blob.try_map_colors(use_embedded_profile, |c| match f(c) {
+                ink @ Color::Cmyk { .. } if masked => ink.in_model(Model::Rgb),
+                new => new,
+            })
+        }
+    }
+
+    /// Bring color mask `mask` along when its image's pixels were recoloured from image `own` into
+    /// image `new` (each mask once per pass): it hides the same pixels of the new image
+    /// ([`super::recolored_color_mask`]), and its key colors are recoloured, for the next time it is
+    /// made. A mask whose masked pixels are missing or can't be made, and one that hides nothing
+    /// because the image was CMYK, is left for [`super::refresh_color_masks`] to make from the new
+    /// pixels.
+    fn color_mask(&mut self, d: &Document, mask: &mut ColorMask, own: &str, new: &str) {
+        // The image's new key already tells a trial pass that the object changes.
+        if self.trial {
+            return;
+        }
+        let at = (new.to_owned(), format!("{mask:?}"));
+        if let Some(done) = self.masks.get(&at) {
+            *mask = done.clone();
+            return;
+        }
+        let Some(source) = d.images.get(own) else { return };
+        let recolor = |colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool| self.mask_colors(colors, icc, gray);
+        let made = if mask.key == own {
+            None
+        } else {
+            let copy = self.new_images.iter().find(|(k, _)| k == new).map(|(_, copy)| copy);
+            d.images.get(&mask.key).zip(copy).and_then(|(shown, copy)| super::recolored_color_mask(mask, &recolor, [source, shown, copy]))
         };
-        let new = new.map(|blob| {
-            let k = blob.content_key();
-            self.new_images.push((k.clone(), blob));
-            k
-        });
-        self.images.insert(cache_key, new.clone());
-        new
+        if let Some((colors, shown)) = made {
+            mask.colors = colors;
+            mask.from = new.to_owned();
+            mask.key = shown.content_key();
+            self.new_images.push((mask.key.clone(), shown));
+        } else {
+            if super::hides_its_colors(mask) {
+                let (icc, gray) = source.sample_pixels_with_profile(&[]).map_or((None, false), |(_, icc, kind)| (icc, kind == ProfileKind::Gray));
+                mask.colors = self.mask_colors(&mask.colors, icc.as_deref(), gray);
+            }
+            if mask.key == own && !source.is_cmyk() {
+                (mask.key, mask.from) = (new.to_owned(), new.to_owned());
+            }
+        }
+        self.masks.insert(at, mask.clone());
+    }
+
+    /// Key colors `colors` of a color mask, recoloured as pixels in those colors are of an image
+    /// with ICC profile `icc`, `gray` or not.
+    fn mask_colors(&self, colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool) -> Vec<[u8; 3]> {
+        // Every pass reads the image's pixels through its profile ([`ImageBlob::map_colors`],
+        // [`ImageBlob::map_gray`], [`ImageBlob::rgba`]).
+        let profile = source_icc::source_profile(icc, !gray);
+        let mut colors = colors.to_vec();
+        for c in &mut colors {
+            if let Some(p) = &profile {
+                let gray = p.kind == ProfileKind::Gray;
+                let mut px = [[c[0], c[1], c[2], 255]];
+                // A gray profile converts only grays.
+                if (!gray || (c[0] == c[1] && c[1] == c[2]))
+                    && source_icc::rgba_in_srgb(&mut px, p, gray, &mut source_icc::Scratch::default()).is_some()
+                {
+                    let [[r, g, b, _]] = px;
+                    *c = [r, g, b];
+                }
+            }
+            // One pixel is an RGB image, which no recoloring refuses for want of memory.
+            let new = one_pixel(*c).and_then(|px| self.recoloured(&px, false, true).ok().flatten()).and_then(|new| new.rgba());
+            if let Some([r, g, b, ..]) = new.as_ref().map(|(_, _, px)| px.as_slice()) {
+                *c = [*r, *g, *b];
+            }
+        }
+        colors
     }
 
     /// The name of pattern `name` recoloured (one copy per pass), `None` when its colours stay.
@@ -471,6 +711,13 @@ impl<'a> Recolor<'a> {
         self.patterns.insert(name.to_string(), Some(new.clone()));
         Some(new)
     }
+}
+
+/// A PNG of one opaque pixel of color `c`.
+fn one_pixel(c: [u8; 3]) -> Option<ImageBlob> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let image = Image::from_raw(1, 1, ChannelLayout::Rgb, SampleType::U8, c.to_vec()).ok()?;
+    Some(ImageBlob::png(encode(&image, Format::Png, &EncodeOptions::default()).ok()?))
 }
 
 /// `n` with the swatch links of its paints and its children's removed, each color kept as it
@@ -512,8 +759,15 @@ impl ColorVisitor for Visit<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         (self.pass.f)(c)
     }
-    fn image(&mut self, key: &str, embedded_profile: bool) -> Option<String> {
-        self.pass.image(self.d, key, embedded_profile)
+    fn image(&mut self, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
+        self.pass.image(self.d, key, embedded_profile, masked)
+    }
+    fn color_mask(&mut self, mask: &mut ColorMask, own: &str, new: &str) {
+        self.pass.color_mask(self.d, mask, own, new);
+    }
+    /// Only the pass that takes out the black reaches them.
+    fn type_paths(&self) -> bool {
+        self.pass.ink_images.is_some()
     }
     fn enters(&mut self, n: &Node) -> bool {
         !self.pass.skip.contains(&n.id)
@@ -532,6 +786,29 @@ pub(crate) fn recolor_except(s: &mut Session, p: &Value, cmd: &str, label: &str,
 /// [`recolor`] where `f` gives gray colors, so embedded images are stored with one gray channel.
 fn recolor_gray(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(Color) -> Color) -> Result<Value> {
     run_pass(s, p, cmd, label, Recolor { gray_images: true, ..Recolor::new(Scope::of(p, cmd)?, f) })
+}
+
+/// [`recolor`] where `f` only converts colors to CMYK, so an embedded image that can't be stored as
+/// a CMYK image stays as it is and is counted in the reply ([`with_kept_images`]).
+fn recolor_to_cmyk(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(Color) -> Color) -> Result<Value> {
+    let kept = Cell::new(0);
+    let out = run_pass(s, p, cmd, label, Recolor { to_cmyk: Some(&kept), ..Recolor::new(Scope::of(p, cmd)?, f) })?;
+    Ok(with_kept_images(out, kept.get()))
+}
+
+/// The reply `out` of a pass that left `kept` images as they are because they can't be stored as
+/// CMYK images: its `warning` counts them, and its `warningDetails` then lists each warning on its
+/// own.
+fn with_kept_images(mut out: Value, kept: usize) -> Value {
+    let images = match kept {
+        0 => return out,
+        1 => "1 image that can't be stored as CMYK, such as one with transparent pixels, was left unchanged".to_string(),
+        n => format!("{n} images that can't be stored as CMYK, such as ones with transparent pixels, were left unchanged"),
+    };
+    let warnings: Vec<String> = out.get("warning").and_then(Value::as_str).map(str::to_string).into_iter().chain([images]).collect();
+    out["warning"] = json!(warnings.join(". "));
+    out["warningDetails"] = json!(warnings);
+    out
 }
 
 /// [`recolor`] with solid colours and gradient stops mapped through `links`, with their swatch
@@ -557,7 +834,7 @@ fn run_pass(s: &mut Session, p: &Value, cmd: &str, label: &str, pass: Recolor) -
     let (n, not_changed) = edit_if_changed(s, label, |_, d| {
         let not_changed = NotChanged::of(pass.again().would_change(d, &left).into_iter().map(|(_, hidden)| hidden));
         let n = keeping_series_paint(d, &ids, |d| {
-            let n = pass.run(d, &ids);
+            let n = pass.run(d, &ids)?;
             super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(cmd, e))?;
             Ok(n)
         })?;
@@ -728,7 +1005,7 @@ fn to_indexed(s: &mut Session, p: &Value) -> Result<Value> {
         let not_changed = NotChanged::of(
             Recolor { remake: Some(&would), ..Recolor::new(images, &same) }.would_change(now, &left).into_iter().map(|(_, hidden)| hidden),
         );
-        let n = pass.run(doc, &ids);
+        let n = pass.run(doc, &ids)?;
         if let Some((w, h)) = indexing.too_large.get() {
             return Err(bad(C, format!("an image of {w} × {h} pixels is too large to convert (at most {} pixels)", Indexing::MAX_PIXELS)));
         }
@@ -947,7 +1224,12 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         let out = adjust(c);
         if convert { out } else { keep_model(c, out) }
     };
-    if convert && mode == "gray" { recolor_gray(s, p, C, "Adjust Colors", &f) } else { recolor(s, p, C, "Adjust Colors", &f) }
+    match mode.as_str() {
+        "gray" if convert => recolor_gray(s, p, C, "Adjust Colors", &f),
+        // With no ink moved, only the conversion is left.
+        "cmyk" if convert && ["c", "m", "y", "k"].iter().all(|k| g(k) == 0.0) => recolor_to_cmyk(s, p, C, "Adjust Colors", &f),
+        _ => recolor(s, p, C, "Adjust Colors", &f),
+    }
 }
 
 enum BlendOrder {
@@ -1046,7 +1328,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
                 }
                 _ => Box::new(move |_| c),
             };
-            changed += Recolor::new(fills, &*f).run(d, &[*id]);
+            changed += Recolor::new(fills, &*f).run(d, &[*id])?;
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(label, e))?;
         Ok(changed)
@@ -2092,13 +2374,17 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
         return Err("the active fill is a colorized image's color, which each pixel draws as strongly as it is dark: give `color`".into());
     }
     let center = st.doc.bounds_of(&st.selection.objects, false).ok_or("nothing selected")?.center();
-    // Only the image draws, fully opaque in Normal mode, with the objects around it likewise.
+    // Only the image draws, fully opaque in Normal mode, with the objects around it likewise and
+    // without the fills and strokes of their own, which paint the shapes of hidden members too.
     let on_way = st.doc.ancestry(n.id).unwrap_or_default();
     let mut doc = Document::clone(&st.doc);
     for id in &on_way {
         if let Some(a) = doc.node_mut(*id) {
             a.opacity = 1.0;
             a.blend = BlendMode::Normal;
+            if *id != n.id {
+                (0..a.appearance.items.len()).for_each(|row| hide_row(a, row));
+            }
         }
     }
     let mut hidden = HashSet::new();
@@ -2109,7 +2395,7 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     let opts = vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, skip_templates: true, ..Default::default() };
-    let img = vectorcraft_render::Renderer::new().render_region_with(&doc, region, BELOW_SCALE, &opts);
+    let img = vectorcraft_render::Renderer::new().render_region_with(&doc.without_template_sublayers(), region, BELOW_SCALE, &opts);
     let px = img.pixels.as_chunks::<4>().0;
     if px.is_empty() {
         return Ok(0.0);
@@ -2347,12 +2633,13 @@ fn color_below(
     }
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
-    // Template layers and guides are aids to drawing, not artwork: left out as exports leave them.
+    // Template layers and guides are aids to drawing, not artwork: left out as exports leave them,
+    // also of the fills, strokes and effects of the layers around them.
     let opts =
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
-    let doc = copy.as_ref().unwrap_or(&st.doc);
-    let sample = renderer.render_region_sample(doc, region, BELOW_SCALE, &opts);
+    let doc = copy.as_ref().unwrap_or(&st.doc).without_template_sublayers();
+    let sample = renderer.render_region_sample(&doc, region, BELOW_SCALE, &opts);
     let (img, inks, coverage_px) = (sample.display, sample.inks, sample.black_coverage);
     let px = img.pixels.as_chunks::<4>().0;
     let ink_px = inks.as_deref().map(|i| i.as_chunks::<4>().0);
@@ -2423,8 +2710,8 @@ struct Sample {
     uniform: bool,
 }
 
-/// The point [`color_below`] reads: the center of the selection's bounds, of the measured row's layer,
-/// or of a picked symbol object. The pick is shortened to its outermost compound owner.
+/// The point [`color_below`] reads: the center of the selection's bounds, of the measured row's layer
+/// without its template sublayers, or of a picked symbol object. The pick is shortened to its outermost compound owner.
 fn read_point(
     doc: &Document,
     selection: &vectorcraft_doc::Selection,
@@ -2451,8 +2738,13 @@ fn read_point(
     match picked {
         Some((sp, center)) => Ok((center, Some(sp))),
         None => {
-            let ids = layer_row.as_ref().map_or(selection.objects.as_slice(), |row| std::slice::from_ref(&row.layer));
-            Ok((doc.bounds_of(ids, false).ok_or("nothing selected")?.center(), None))
+            let bounds = match layer_row {
+                // The row does not paint the layer's template sublayers. A layer that holds
+                // nothing else is measured with them.
+                Some(row) => doc.without_template_sublayers().bounds_of(&[row.layer], false).or_else(|| doc.bounds_of(&[row.layer], false)),
+                None => doc.bounds_of(&selection.objects, false),
+            };
+            Ok((bounds.ok_or("nothing selected")?.center(), None))
         }
     }
 }
@@ -2738,7 +3030,8 @@ fn covered(
     let opts =
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
-    let img = renderer.render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
+    let doc = copy.as_ref().unwrap_or(&st.doc).without_template_sublayers();
+    let img = renderer.render_region_with(&doc, region, BELOW_SCALE, &opts);
     Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
 }
 

@@ -1,7 +1,10 @@
-use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, Node, PathData, Point, XNode, roxmltree};
+use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, HashSet, Node, PathData, Point, XNode, roxmltree};
 use craft_geom::path::{Anchor, AnchorKind, SubPath};
 use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
+
+use super::budget::svg_name;
+use super::prepass::UNCLIPPED;
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
@@ -69,18 +72,45 @@ pub(super) fn gradient_stops(g: &usvg::BaseGradient, marks: Option<&[Option<f32>
     out
 }
 
-/// The options [`crate::export::MASK_FLAGS`] records on exported `<mask>` elements, by mask id:
-/// (clip, invert).
-pub(super) fn mask_flags(xml: &roxmltree::Document) -> HashMap<String, (bool, bool)> {
+/// What [`crate::export::MASK_FLAGS`] records on an exported `<mask>`.
+#[derive(Clone, Copy)]
+pub(super) struct MaskFlags {
+    pub(super) clip: bool,
+    pub(super) invert: bool,
+    /// The mask hides one or more elements of a knockout group below the elements above them.
+    pub(super) knockout: bool,
+}
+
+/// The options of the exported `<mask>` elements, by mask id. `intact`: the file is as export wrote
+/// it ([`crate::export::knockouts_intact`]); in another, `knockout` masks count as any mask.
+pub(super) fn mask_flags(xml: &roxmltree::Document, intact: bool) -> HashMap<String, MaskFlags> {
     let attr = crate::export::MASK_FLAGS;
     if !xml.input_text().contains(attr) {
         return HashMap::new();
     }
     let flags = |n: roxmltree::Node| {
         let has = |f: &str| n.attribute(attr).is_some_and(|v| v.split_whitespace().any(|x| x == f));
-        Some((n.attribute("id")?.to_string(), (!has("noclip"), has("invert"))))
+        Some((n.attribute("id")?.to_string(), MaskFlags { clip: !has("noclip"), invert: has("invert"), knockout: intact && has("knockout") }))
     };
     xml.descendants().filter(|n| n.tag_name().name() == "mask" && n.has_attribute(attr)).filter_map(flags).collect()
+}
+
+/// The ids of the `<clipPath>` elements usvg reads: it may give the id of another one to a clip path it
+/// makes.
+pub(super) fn clip_path_ids(xml: &roxmltree::Document) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    // The elements left in one usvg doesn't read.
+    let mut unread = 0;
+    for n in xml.descendants().filter(XNode::is_element) {
+        if unread > 0 {
+            unread -= 1;
+        } else if svg_name(n).is_none() {
+            unread = n.descendants().skip(1).filter(XNode::is_element).count();
+        } else if svg_name(n) == Some("clipPath") {
+            ids.extend(n.attribute("id").map(str::to_string));
+        }
+    }
+    ids
 }
 
 /// Prefix of the ids [`prepass`] gives the elements it has to find again that have none.
@@ -98,10 +128,6 @@ pub(crate) fn href<'a>(a: XNode<'a, '_>) -> Option<&'a str> {
 
 pub(super) fn aff(t: usvg::Transform) -> Affine {
     Affine::new([t.sx as f64, t.ky as f64, t.kx as f64, t.sy as f64, t.tx as f64, t.ty as f64])
-}
-
-pub(super) fn is_plain(g: &usvg::Group) -> bool {
-    g.clip_path().is_none() && only_clips(g)
 }
 
 /// Does group `g` leave its art as it is, but for a clip path (no mask, filter, opacity or blend)?
@@ -221,7 +247,7 @@ fn clip_shapes_depth(cp: &usvg::ClipPath, ts: Affine, depth: usize, reads: &mut 
             match c {
                 usvg::Node::Group(g) => {
                     let m_child = m * aff(g.transform());
-                    if let Some(child_cp) = g.clip_path() {
+                    if let Some(child_cp) = g.clip_path().filter(|cp| cp.id() != UNCLIPPED) {
                         let mut child_shapes = Vec::new();
                         collect(g, m_child, depth + 1, reads, text, &mut child_shapes);
                         if !child_shapes.is_empty() {

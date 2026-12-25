@@ -6,6 +6,7 @@
 # running app (2026-11-15), and the rows added on 2026-11-22 the same day.
 # The 167 rows added on 2026-12-08 for strings the European catalogs gained were reviewed by a native
 # speaker the same day, and so were the 13 rows main's translation tests asked for.
+# The 31 Language Packs rows (25 added on 2026-12-08, 6 on 2026-12-19) were reviewed by a native speaker.
 # Product names, file extensions, keyboard keys, units, placeholders, command ids and parameter names stay unchanged.
 # Tamil integer plurals: 1 uses one, everything else other (craft-i18n's plural rule for `ta`).
 # @plural and @msgplural translations have two forms separated by |.
@@ -924,7 +925,7 @@ arrowhead	Feather	இறகு
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK நிறம்
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK நிறங்கள் அவற்றின் சொந்த மதிப்புகளுடன் அச்சிடப்படும்; முடக்கினால், அவையும் வண்ண அமைப்புகள் வழியாகச் செல்லும்.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK நிறங்கள் அவற்றின் சொந்த மதிப்புகளுடன் அச்சிடப்படும்; முடக்கினால், அவையும் வண்ண அமைப்புகள் வழியாகச் செல்லும்.
 	CMYK Equivalents	CMYK இணையானவை
 	CMYK Images	CMYK படங்கள்
 	CMYK profile in effect	செயலில் உள்ள CMYK சுயவிவரம்
@@ -1080,7 +1081,7 @@ arrowhead	Feather	இறகு
 	Complete	முழுமை
 	Complexity:	சிக்கலின் அளவு:
 	Composite	கூட்டு
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	கூட்டு நிறங்கள் இதற்கு மாற்றப்படும்; இது ஒரு CMYK சுயவிவரமாக இருக்கும்போது பிரிப்புகள் இதனுடன் பிரியும்.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	கூட்டு நிறங்கள் இதற்கு மாற்றப்படும்; இது ஒரு CMYK சுயவிவரமாக இருக்கும்போது பிரிப்புகள் இதனுடன் பிரியும்.
 	Compound	கூட்டு
 	Compound 2	கூட்டு 2
 	Compound Path	கூட்டுப் பாதை
@@ -2183,6 +2184,176 @@ arrowhead	Feather	இறகு
 	Font Technology	எழுத்துருத் தொழில்நுட்பம்
 	Font:	எழுத்துரு:
 	Fonts	எழுத்துருக்கள்
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	{style} பாணியைப் பயன்படுத்து
+	Available to all apps	எல்லாச் செயலிகளுக்கும் கிடைக்கும்
+	Cancel the download	பதிவிறக்கத்தை ரத்துசெய்
+	Cancel the download of {style}	{style} பாணியின் பதிவிறக்கத்தை ரத்துசெய்
+	Couldn't save where this family should be available: {error}	இந்தக் குடும்பம் எங்கு கிடைக்க வேண்டும் என்பதைச் சேமிக்க இயலவில்லை: {error}
+	Left in your system's fonts folder because the copies changed: {files}	நகல்கள் மாறியிருப்பதால் உங்கள் கணினியின் எழுத்துருக் கோப்புறையிலேயே விடப்பட்டவை: {files}
+	Couldn't copy to your system's fonts folder: {error}	உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கு நகலெடுக்க இயலவில்லை: {error}
+	Not copied to your system's fonts folder: {file} is in the way	உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கு நகலெடுக்கப்படவில்லை: {file} என்ற கோப்பு ஏற்கனவே அங்கு உள்ளது
+	Not copied to your system's fonts folder: {file} already has the font name {name}	உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கு நகலெடுக்கப்படவில்லை: {file} கோப்பில் {name} என்ற எழுத்துருப் பெயர் ஏற்கனவே உள்ளது
+	Couldn't download	பதிவிறக்க இயலவில்லை
+	Couldn't install	நிறுவ இயலவில்லை
+	Couldn't remove	அகற்ற இயலவில்லை
+	Couldn't update system fonts	கணினி எழுத்துருக்களைப் புதுப்பிக்க இயலவில்லை
+	Designed by {designer}	வடிவமைப்பு: {designer}
+	Downloading	பதிவிறக்குகிறது
+	Install All	அனைத்தையும் நிறுவு
+	Install for All Apps	எல்லாச் செயலிகளுக்கும் நிறுவு
+	More Install All options	“அனைத்தையும் நிறுவு” என்பதன் மேலும் விருப்பங்கள்
+	Install for Craft Apps Only	Craft செயலிகளுக்கு மட்டும் நிறுவு
+	Install {style}	{style} பாணியை நிறுவு
+	Installed on this system	இந்தக் கணினியில் நிறுவப்பட்டுள்ளது
+	Installing	நிறுவுகிறது
+	Keep in Craft apps only	Craft செயலிகளில் மட்டும் வைத்திரு
+	Kept in Craft apps only	Craft செயலிகளில் மட்டும் வைக்கப்பட்டுள்ளது
+	Languages · {n}	மொழிகள் · {n}
+	{list} and {n} more	{list} மற்றும் மேலும் {n}
+	License	உரிமம்
+	License text	உரிம உரை
+	Loading…	ஏற்றுகிறது…
+	Make available to all apps	எல்லாச் செயலிகளுக்கும் கிடைக்கச் செய்
+	No styles	பாணிகள் இல்லை
+	Not curated	மதிப்பாய்வு செய்யப்படாதது
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	இந்தக் குடும்பம் நீங்கள் சேர்த்த மூலத்திலிருந்து ({url}) வருகிறது. அதன் எழுத்துருக்களையோ அவற்றின் உரிமங்களையோ Craft மதிப்பாய்வு செய்வதில்லை.
+	Select a font to see its styles.	பாணிகளைப் பார்க்க ஓர் எழுத்துருவைத் தேர்ந்தெடுக்கவும்.
+	Notice	சட்ட அறிவிப்பு
+	Only in Craft apps: {reason}	Craft செயலிகளில் மட்டும்: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	முன்காட்சி இந்த எழுத்துருவை ({size}) நிறுவாமல் இந்த அமர்வுக்காகப் பதிவிறக்கும்.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	அனைத்தையும் அகற்று
+	Remove {style}	{style} பாணியை அகற்று
+	Removing	அகற்றுகிறது
+	Retry	மீண்டும் முயல்
+	Show License Text	உரிம உரையைக் காட்டு
+	Show Notice	சட்ட அறிவிப்பைக் காட்டு
+@plural	{n} style|{n} styles	{n} பாணி|{n} பாணிகள்
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} பாணி நிறுவப்பட்டுள்ளது|{n} பாணிகள் நிறுவப்பட்டுள்ளன
+	Some styles haven't been copied to your system's fonts folder yet	சில பாணிகள் உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கு இன்னும் நகலெடுக்கப்படவில்லை
+	System fonts are removed with your system's own font tools.	கணினி எழுத்துருக்கள் உங்கள் கணினியின் சொந்த எழுத்துருக் கருவிகளால் அகற்றப்படும்.
+	Remove it with your system's font tools	உங்கள் கணினியின் எழுத்துருக் கருவிகளால் இதை அகற்றவும்
+	Updating system fonts	கணினி எழுத்துருக்களைப் புதுப்பிக்கிறது
+	Upstream: {url}	மூலத் திட்டம்: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	உங்கள் கணினியின் எழுத்துருக் கோப்புறையிலிருந்து நகல்களை அகற்ற இயலவில்லை: {error}
+	Preview of {family} unavailable	{family} முன்காட்சி கிடைக்கவில்லை
+	Unavailable	கிடைக்கவில்லை
+	Add a source	மூலத்தைச் சேர்
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	நீங்கள் சேர்க்கும் மூலம் மதிப்பாய்வு செய்யப்படுவதில்லை: நீங்கள் நம்பும் அட்டவணைகளை மட்டும் சேர்க்கவும். எனினும் ஒவ்வொரு எழுத்துருவும் பயன்படுத்தப்படும் முன் அதன் அட்டவணையுடன் சரிபார்க்கப்படும்.
+	Added. It downloads once downloads are allowed.	மூலம் சேர்க்கப்பட்டது. பதிவிறக்கங்கள் அனுமதிக்கப்பட்டதும் அது பதிவிறக்கப்படும்.
+	Allow downloads to update	புதுப்பிக்க, பதிவிறக்கங்களை அனுமதிக்கவும்
+	Changed since added	சேர்த்த பிறகு மாறியுள்ளது
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	இந்த முகவரியில் உள்ள அட்டவணை, இங்கிருந்து முதலில் பதிவிறக்கப்பட்ட அட்டவணை அல்ல. இந்த மூலத்திலிருந்து நிறுவும் முன் அதைச் சரிபார்க்கவும்.
+	The source couldn't be added: {error}	மூலத்தைச் சேர்க்க இயலவில்லை: {error}
+	The source couldn't be removed: {error}	மூலத்தை அகற்ற இயலவில்லை: {error}
+	Downloading the sources…	மூலங்களைப் பதிவிறக்குகிறது…
+@plural	{n} family|{n} families	{n} குடும்பம்|{n} குடும்பங்கள்
+	Index address	அட்டவணை முகவரி
+	Font list from {date}	{date} தேதியிட்ட எழுத்துருப் பட்டியல்
+	Remove {source}	{source} மூலத்தை அகற்று
+	Font sources	எழுத்துரு மூலங்கள்
+	Update sources	மூலங்களைப் புதுப்பி
+	All categories	எல்லா வகைகளும்
+	All sources	எல்லா மூலங்களும்
+	Allow Downloads	பதிவிறக்கங்களை அனுமதி
+	Allow font downloads	எழுத்துருப் பதிவிறக்கங்களை அனுமதி
+	Alphabet	அகரவரிசை எழுத்துகள்
+	Answer the question about downloads first.	முதலில் பதிவிறக்கங்கள் பற்றிய கேள்விக்குப் பதிலளிக்கவும்.
+	Any language	எந்த மொழியும்
+	Any script	எந்த எழுத்துமுறையும்
+	Apply {family}	{family} எழுத்துருவைப் பயன்படுத்து
+	Cancel the download of {family}	{family} பதிவிறக்கத்தை ரத்துசெய்
+	Families	குடும்பங்கள்
+	Clear Filters	வடிகட்டிகளை அழி
+	Clear Search	தேடலை அழி
+	Keep fonts in Craft apps only	எழுத்துருக்களை Craft செயலிகளில் மட்டும் வைத்திரு
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	முடக்கப்பட்டிருந்தால்: “நிறுவு” எல்லாச் செயலிகளுக்காகவும் எழுத்துருக்களை உங்கள் கணினியின் எழுத்துருக் கோப்புறைக்கும் நகலெடுக்கும். ஏற்கனவே நிறுவப்பட்ட எழுத்துருக்கள் தங்கள் அமைப்பையே வைத்திருக்கும்.
+	From each font's source, only when you install or preview a font.	ஒவ்வொரு எழுத்துருவின் மூலத்திலிருந்து, நீங்கள் ஓர் எழுத்துருவை நிறுவும்போது அல்லது முன்காட்சி பார்க்கும்போது மட்டும்.
+	Downloads are off	பதிவிறக்கங்கள் முடக்கப்பட்டுள்ளன
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	நிறுவப்படாத எழுத்துருக்களின் மாதிரி, நீங்கள் அவற்றை முன்காட்சி பார்த்த பிறகு காட்டப்படும். நீங்கள் அனுமதிக்கும் வரை எதுவும் பதிவிறக்கப்படாது.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	வடிகட்டிகளால் பட்டியல் சுருங்கியுள்ளது. எல்லா எழுத்துருக்களிலும் தேட அவற்றை அழிக்கவும்.
+@plural	Filters: {n} on|Filters: {n} on	வடிகட்டிகள்: {n} இயக்கத்தில்|வடிகட்டிகள்: {n} இயக்கத்தில்
+	Hide installed fonts	நிறுவப்பட்ட எழுத்துருக்களை மறை
+	The font indexes can't be read: {error}	எழுத்துரு அட்டவணைகளைப் படிக்க இயலவில்லை: {error}
+	Install {family}	{family} எழுத்துருவை நிறுவு
+	Fonts you install from Browse go here, for every Craft app.	“உலாவு” தாவலிலிருந்து நீங்கள் நிறுவும் எழுத்துருக்கள், எல்லா Craft செயலிகளுக்காகவும் இங்கே இடம்பெறும்.
+	Installed from {source}	{source} மூலத்திலிருந்து நிறுவப்பட்டது
+	The {source} family of this name is installed. Install offers to replace it.	இந்தப் பெயர் கொண்ட {source} குடும்பம் நிறுவப்பட்டுள்ளது. “நிறுவு” அதை மாற்ற வாய்ப்பளிக்கும்.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	எல்லா Craft செயலிகளும் எழுத்துருச் சேமிப்பகத்தில் உள்ள எழுத்துருக்களைப் பயன்படுத்துகின்றன. கணினி எழுத்துருக்கள் உங்கள் கணினியின் சொந்த எழுத்துருக் கருவிகளால் சேர்க்கப்பட்டு அகற்றப்படும்.
+	Nothing is installed until you allow downloads.	நீங்கள் பதிவிறக்கங்களை அனுமதிக்கும் வரை எதுவும் நிறுவப்படாது.
+	Can't open the font list	எழுத்துருப் பட்டியலைத் திறக்க இயலவில்லை
+	The list on this computer is damaged. Your installed fonts still work.	இந்தக் கணினியில் உள்ள பட்டியல் சேதமடைந்துள்ளது. நீங்கள் நிறுவிய எழுத்துருக்கள் தொடர்ந்து இயங்கும்.
+	A newer font list couldn't be used in full, so the list in use stays.	புதிய எழுத்துருப் பட்டியலை முழுமையாகப் பயன்படுத்த இயலவில்லை, எனவே தற்போதைய பட்டியலே தொடரும்.
+	A newer font list needs an app update.	புதிய எழுத்துருப் பட்டியலுக்குச் செயலியைப் புதுப்பிக்க வேண்டும்.
+	A newer font list failed its check, so it wasn't used.	புதிய எழுத்துருப் பட்டியல் சரிபார்ப்பில் தோல்வியடைந்தது, எனவே அது பயன்படுத்தப்படவில்லை.
+	The font list offered is older than the one in use, so it wasn't used.	வழங்கப்பட்ட எழுத்துருப் பட்டியல் தற்போதைய பட்டியலைவிடப் பழையது, எனவே அது பயன்படுத்தப்படவில்லை.
+	Couldn't check for a newer font list. Showing the built-in list.	புதிய எழுத்துருப் பட்டியல் உள்ளதா எனப் பார்க்க இயலவில்லை. செயலியுடன் வந்த பட்டியல் காட்டப்படுகிறது.
+	Couldn't check for a newer font list. Showing the list from {date}.	புதிய எழுத்துருப் பட்டியல் உள்ளதா எனப் பார்க்க இயலவில்லை. {date} தேதியிட்ட பட்டியல் காட்டப்படுகிறது.
+	Loading fonts…	எழுத்துருக்களை ஏற்றுகிறது…
+	Looking for installed fonts…	நிறுவப்பட்ட எழுத்துருக்களைத் தேடுகிறது…
+	More options for {family}	{family} எழுத்துருவுக்கான மேலும் விருப்பங்கள்
+	{shown} of {total} families	குடும்பங்கள்: {total} இல் {shown}
+	No installed fonts match	நிறுவப்பட்ட எழுத்துருக்கள் எதுவும் பொருந்தவில்லை
+	No fonts match	எழுத்துருக்கள் எதுவும் பொருந்தவில்லை
+	No fonts match “{text}”	“{text}” உடன் எந்த எழுத்துருவும் பொருந்தவில்லை
+	This family comes from a source you added. Craft doesn't review it.	இந்தக் குடும்பம் நீங்கள் சேர்த்த மூலத்திலிருந்து வருகிறது. Craft இதை மதிப்பாய்வு செய்வதில்லை.
+	You're offline	இணைய இணைப்பு இல்லை
+	Samples load when you reconnect.	மீண்டும் இணைந்ததும் மாதிரிகள் ஏற்றப்படும்.
+	Font previews are unavailable	எழுத்துரு முன்காட்சிகள் கிடைக்கவில்லை
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	{server} முன்காட்சிச் சேவையகத்தை அணுக இயலவில்லை: {error}. அமைப்புகள் → மேம்பட்டவை பகுதியில் முகவரியைச் சரிபார்க்கவும்.
+	{what} {percent} %	{what} {percent}%
+	{what}, {percent}% of {size}	{what}, {size} இல் {percent}%
+	Remove…	அகற்று…
+	Try {family} again	{family} எழுத்துருவுக்கு மீண்டும் முயல்
+	Same name installed	இதே பெயரில் எழுத்துரு நிறுவப்பட்டுள்ளது
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	எழுத்துருச் சேமிப்பகத்திற்கு வெளியே நிறுவப்பட்ட ஓர் எழுத்துருவுக்கு இதே பெயர் உள்ளது. இந்த எழுத்துருவை நிறுவ, அதை உங்கள் கணினியின் எழுத்துருக் கருவிகளால் அகற்றவும்.
+	Sample Text	மாதிரி உரை
+@id	fontsBrowse.script	எழுத்துமுறை
+	Search fonts	எழுத்துருக்களைத் தேடு
+	Search installed fonts	நிறுவப்பட்ட எழுத்துருக்களைத் தேடு
+	Selected text	தேர்ந்தெடுத்த உரை
+	Sentence	வாக்கியம்
+	Show Details	விவரங்களைக் காட்டு
+	Show Installed	நிறுவப்பட்டவற்றைக் காட்டு
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} எழுத்துரு மூலத்தை ஏற்ற இயலவில்லை|{n} எழுத்துரு மூலங்களை ஏற்ற இயலவில்லை
+	Try Again	மீண்டும் முயல்
+	Try another name.	வேறு பெயரை முயன்று பார்க்கவும்.
+	Your text	உங்கள் உரை
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{source} மூலத்திலிருந்து வரும் {family} எழுத்துருவின் அளவு {size}. உங்கள் பதில் எல்லா ArtCraft செயலிகளுக்கும் பொருந்தும்.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	நீங்கள் சேர்த்த மூலமான {source} இன் சேவையகம் {host} இலிருந்து வரும் {family} எழுத்துருவின் அளவு {size}. உங்கள் பதில் எல்லா ArtCraft செயலிகளுக்கும் பொருந்தும்.
+	Allow font downloads?	எழுத்துருப் பதிவிறக்கங்களை அனுமதிக்கவா?
+	Downloads stay allowed until you turn them off.	நீங்கள் முடக்கும் வரை பதிவிறக்கங்கள் அனுமதிக்கப்பட்டிருக்கும்.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager {source} மூலத்திலிருந்து {family} ({size}) எழுத்துருவைப் பதிவிறக்கி, பயன்படுத்தும் முன் ஒவ்வொரு கோப்பையும் சரிபார்க்கும்.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager, நீங்கள் சேர்த்த மூலமான {source} இன் சேவையகம் {host} இலிருந்து {family} ({size}) எழுத்துருவைப் பதிவிறக்கி, பயன்படுத்தும் முன் ஒவ்வொரு கோப்பையும் சரிபார்க்கும்.
+	Download from {source}?	{source} மூலத்திலிருந்து பதிவிறக்கவா?
+	The Craft apps only setting couldn't be applied: {error}	“Craft செயலிகள் மட்டும்” அமைப்பைப் பயன்படுத்த இயலவில்லை: {error}
+	Download canceled.	பதிவிறக்கம் ரத்துசெய்யப்பட்டது.
+	{family} is installed.	{family} நிறுவப்பட்டது.
+	Font store	எழுத்துருச் சேமிப்பகம்
+	Handwriting	கையெழுத்து
+	Monospace	சம அகல எழுத்துகள்
+	There are no font files to remove.	அகற்றுவதற்கு எழுத்துருக் கோப்புகள் எதுவும் இல்லை.
+	Not Now	இப்போது வேண்டாம்
+	Only you can make this change, with your own click or key press. An automation client can't.	இந்த மாற்றத்தை நீங்கள் மட்டுமே, உங்கள் சொந்தச் சொடுக்கு அல்லது விசை அழுத்தத்தால் செய்ய முடியும். தானியக்க நிரலால் செய்ய முடியாது.
+	{family} couldn't be removed: {error}	{family} எழுத்துருவை அகற்ற இயலவில்லை: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft செயலிகள் இந்த எழுத்துருவைப் பயன்படுத்துவதை நிறுத்தும். இதைப் பயன்படுத்தும் ஆவணங்களில் இதற்குப் பதிலாக வேறு எழுத்துரு காட்டப்படும்.
+	Remove {family}?	{family} எழுத்துருவை அகற்றவா?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} ஏற்கனவே {installed} மூலத்திலிருந்து நிறுவப்பட்டுள்ளது. அதை {source} பதிப்பால் மாற்றவா?
+	Replace {family}?	{family} எழுத்துருவை மாற்றவா?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{installed} மூலத்திலிருந்து {family} நிறுவப்படுகிறது. அது முடிந்ததும், அதை {source} பதிப்பால் மாற்றலாம்.
+	A font from {installed} is being removed. Try again when that finishes.	{installed} மூலத்தின் ஓர் எழுத்துரு அகற்றப்படுகிறது. அது முடிந்ததும் மீண்டும் முயலவும்.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	எழுத்துருச் சேமிப்பகத்திற்கு வெளியே நிறுவப்பட்ட ஓர் எழுத்துருவுக்கு ஏற்கனவே {family} அல்லது அதன் பாணிகளில் ஒன்றின் பெயர் உள்ளது, அதை எழுத்துருச் சேமிப்பகத்தால் மாற்ற முடியாது. {source} பதிப்பை நிறுவ, முதலில் அந்த எழுத்துருவை உங்கள் கணினியின் எழுத்துருக் கருவிகளால் அகற்றவும்.
+	{family} can't be installed	{family} எழுத்துருவை நிறுவ முடியாது
+	Sans serif	சான்ஸ் செரிஃப்
+	Serif	செரிஃப்
+	The download setting couldn't be saved: {error}	பதிவிறக்க அமைப்பைச் சேமிக்க இயலவில்லை: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	உங்கள் கணினியின் எழுத்துருக் கோப்புறையில் {families} எழுத்துருக்களைப் புதுப்பிக்க இயலவில்லை. காரணத்தை அறிய ஒரு குடும்பத்தைத் திறக்கவும்.
+	Your system's fonts folder couldn't be updated: {error}	உங்கள் கணினியின் எழுத்துருக் கோப்புறையைப் புதுப்பிக்க இயலவில்லை: {error}
 	Fonts in Document	ஆவணத்தில் உள்ள எழுத்துருக்கள்
 	Fonts in Document: {count}	ஆவணத்தில் உள்ள எழுத்துருக்கள்: {count}
 	fonts not copied: {fonts}	நகலெடுக்கப்படாத எழுத்துருக்கள்: {fonts}
@@ -2260,6 +2431,7 @@ arrowhead	Feather	இறகு
 	German: Swiss	ஜெர்மன்: சுவிஸ்
 	Get Preferences	விருப்பத்தேர்வுகளைப் பெறு
 	Get Text Range	உரை வரம்பைப் பெறு
+	Getting the list of languages…	மொழிகளின் பட்டியலைப் பெறுகிறது…
 	GIF, 128 colours	GIF, 128 நிறங்கள்
 	Glass	கண்ணாடி
 	Glass…	கண்ணாடி…
@@ -2537,7 +2709,7 @@ arrowhead	Feather	இறகு
 	Horizontal Scale	கிடைமட்ட அளவீடு
 	Horizontal Scale %	கிடைமட்ட அளவு %
 	Horizontal:	கிடைமட்டம்:
-	How colours outside the press's gamut are separated.	அச்சகத்தின் வரம்புக்கு வெளியே உள்ள நிறங்கள் எவ்வாறு பிரிக்கப்படுகின்றன.
+	How colors outside the press's gamut are separated.	அச்சகத்தின் வரம்புக்கு வெளியே உள்ள நிறங்கள் எவ்வாறு பிரிக்கப்படுகின்றன.
 	HTML and Images	HTML மற்றும் படங்கள்
 	Hue	சாயல்
 	Hue Shift	சாயல் மாற்றம்
@@ -2652,6 +2824,8 @@ arrowhead	Feather	இறகு
 	Inspect Document	ஆவணத்தை ஆய்வுசெய்
 	Inspect Object	பொருளை ஆய்வு செய்
 	Inspect Plug-in	செருகுநிரலை ஆய்வு செய்
+	Install	நிறுவு
+	Install Language Pack	மொழித் தொகுப்பை நிறுவு
 	Install “{name}”, which asks for a heavy budget?	அதிக வள ஒதுக்கீட்டைக் கோரும் “{name}” ஐ நிறுவவா?
 	Install Plug-in	செருகுநிரலை நிறுவு
 	Install Plug-in…	செருகுநிரலை நிறுவு…
@@ -2747,8 +2921,8 @@ arrowhead	Feather	இறகு
 	Knife	கத்தி
 	Knockout Group	நாக்அவுட் குழு
 	Lab	Lab
-	OKLCH Sliders	OKLCH வழுக்கிகள்
-	HSL Sliders	HSL வழுக்கிகள்
+	OKLCH Sliders	OKLCH நகர்த்திகள்
+	HSL Sliders	HSL நகர்த்திகள்
 	Chroma	குரோமா
 	The largest chroma sRGB holds at this lightness and hue	இந்த வெளிர்த்தன்மையிலும் சாயலிலும் sRGB கொள்ளக்கூடிய அதிகபட்சக் குரோமா
 	OKLCH needs sRGB as the working RGB space	OKLCH-க்கு பணி RGB நிறவெளியாக sRGB தேவை
@@ -2761,6 +2935,10 @@ arrowhead	Feather	இறகு
 	Language Level 2	மொழி நிலை 2
 	Language Level 3	மொழி நிலை 3
 	Language Options	மொழி விருப்பங்கள்
+	Language Packs	மொழித் தொகுப்புகள்
+	Language packs add spelling and hyphenation for languages other than English. They are shared with the other Craft apps.	மொழித் தொகுப்புகள் ஆங்கிலம் அல்லாத மொழிகளுக்கு எழுத்துக்கூட்டல் சரிபார்ப்பையும் சொல் பிரிப்பையும் சேர்க்கின்றன. அவை மற்ற Craft செயலிகளுடன் பகிரப்படுகின்றன.
+	Language packs aren't available: there is no font store folder for this user.	மொழித் தொகுப்புகள் கிடைக்கவில்லை: இந்தப் பயனருக்கு எழுத்துருச் சேமிப்பகக் கோப்புறை இல்லை.
+	Language packs can't be installed in the browser yet: only English is spell-checked here.	உலாவியில் இன்னும் மொழித் தொகுப்புகளை நிறுவ முடியாது: இங்கே ஆங்கில எழுத்துக்கூட்டல் மட்டுமே சரிபார்க்கப்படும்.
 	Language:	மொழி:
 	Large	பெரிய
 	Large Gaps	பெரிய இடைவெளிகள்
@@ -4193,6 +4371,7 @@ arrowhead	Feather	இறகு
 	Reflect…	பிரதிபலி…
 	Refresh	மீள்புதுப்பி
 	Refresh Font List	எழுத்துருப் பட்டியலைப் புதுப்பி
+	Refresh List	பட்டியலைப் புதுப்பி
 	Registered Trademark Symbol	பதிவுசெய்யப்பட்ட வணிகக் குறி
 	Registration marks	பதிவுக் குறிகள்
 	Registration:	பதிவு:
@@ -4257,6 +4436,7 @@ arrowhead	Feather	இறகு
 	Remove Guide	வழிகாட்டியை அகற்று
 	Remove Item	உருப்படியை அகற்று
 	Remove JavaScript File	JavaScript கோப்பை அகற்று
+	Remove Language Pack	மொழித் தொகுப்பை நீக்கு
 	Remove Line Breaks	வரி முறிவுகளை அகற்று
 	Remove Paragraph Breaks	பத்தி முறிவுகளை அகற்று
 	Remove Plug-in	செருகுநிரலை அகற்று
@@ -5363,6 +5543,8 @@ arrowhead	Feather	இறகு
 	Spectrum Gradients	நிறமாலை சாய்வுகள்
 	Speech Bubble	பேச்சுக் குமிழி
 	Spelling	எழுத்துக்கூட்டல்
+	Spelling and hyphenation	எழுத்துக்கூட்டலும் சொல் பிரிப்பும்
+	spelling dictionary hyphenation language download install remove	எழுத்துக்கூட்டல் அகராதி சொல் பிரிப்பு மொழி பதிவிறக்கு நிறுவு நீக்கு
 	Spike	காகிதக் குத்தி
 	Spin	சுழற்சி
 	Spiral	சுருள்
@@ -6330,6 +6512,7 @@ arrowhead	Feather	இறகு
 @msg	a color component	ஒரு நிறக் கூறு
 @msg	a plate	ஒரு தகடு
 	Install “{name}”, which asks for these permissions?	இந்த அனுமதிகளைக் கோரும் “{name}” ஐ நிறுவவா?
+	Installed	நிறுவப்பட்டது
 	ID: {id}	அடையாளம்: {id}
 	Version: {version}	பதிப்பு: {version}
 	Install “{name}” in place of the plug-in with the same ID?	அதே அடையாளம் கொண்ட செருகுநிரலுக்குப் பதிலாக “{name}” ஐ நிறுவவா?
@@ -6524,6 +6707,7 @@ arrowhead	Feather	இறகு
 @msg	a line or other open path that encloses no area does not change the result's shape; to include it, apply Object › Path › Outline Stroke to it first	எந்தப் பரப்பையும் மூடாத நேர்கோடு அல்லது பிற திறந்த பாதை முடிவின் வடிவத்தை மாற்றாது; அதைச் சேர்க்க, முதலில் அதற்குப் பொருள் › பாதை › தீற்றை வெளிரேகையாக்கு என்பதைப் பயன்படுத்தவும்
 @msg	{label} produced an empty result: a line or other open path encloses no area; to include it, apply Object › Path › Outline Stroke to it first	{label} வெற்று முடிவைத் தந்தது: நேர்கோடு அல்லது பிற திறந்த பாதை எந்தப் பரப்பையும் மூடுவதில்லை; அதைச் சேர்க்க, முதலில் அதற்குப் பொருள் › பாதை › தீற்றை வெளிரேகையாக்கு என்பதைப் பயன்படுத்தவும்
 @msg	{label}…	{label}…
+	{language} spelling and hyphenation need a Language pack.	{language} எழுத்துக்கூட்டலுக்கும் சொல் பிரிப்புக்கும் ஒரு மொழித் தொகுப்பு தேவை.
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} ஸ்கிரிப்ட் பலகை நிகழ்வுகள் ஏற்கெனவே காத்திருக்கின்றன; இது வைக்கப்படவில்லை
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} உள்ளமைந்தது, அதை நீக்க முடியாது
@@ -7256,6 +7440,7 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	`with` moves points, not a handle	`with` புள்ளிகளை நகர்த்தும், கைப்பிடியை அல்ல
 @msg	`link` and `independent` cannot both be true	`link`, `independent` இரண்டும் true ஆக இருக்க முடியாது
 @msg	`link` places a handle: give `handle`	`link` ஒரு கைப்பிடியை வைக்கும்: `handle` ஐக் கொடுக்கவும்
+@msg	`locale` (a language tag like nl) is required	`locale` (nl போன்ற ஒரு மொழிக் குறிச்சொல்) தேவை
 @msg	`with` must be a list of at most 10000 spine point indexes	`with` அதிகபட்சம் 10000 முதுகெலும்புப் புள்ளிச் சுட்டெண்களின் பட்டியலாக இருக்க வேண்டும்
 @msg	`writes` lists `{shown}` twice	`writes` `{shown}`-ஐ இருமுறை பட்டியலிடுகிறது
 @msg	`writes` lists `{shown}`, which `inputs` doesn't list	`writes` `{shown}`-ஐப் பட்டியலிடுகிறது, ஆனால் `inputs` அதைப் பட்டியலிடவில்லை
@@ -7454,7 +7639,9 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	automation filesystem access is not granted: read authority is absent: {path}	தானியக்கத்திற்கு கோப்பு முறைமை அணுகல் வழங்கப்படவில்லை: படிக்கும் அனுமதி இல்லை: {path}
 @msg	automation filesystem access is not granted: write authority is absent: {path}	தானியக்கத்திற்கு கோப்பு முறைமை அணுகல் வழங்கப்படவில்லை: எழுதும் அனுமதி இல்லை: {path}
 @msg	automation path rejected: {_1} isn't valid text	தானியக்கக் கோப்புப் பாதை நிராகரிக்கப்பட்டது: {_1} சரியான உரை அல்ல
+@msg	automation path rejected: {command} writes the Language packs into the font store the Craft apps share, outside the automation roots	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: Craft செயலிகள் அனைத்தும் பகிர்ந்துகொள்ளும் எழுத்துருச் சேமிப்பகத்தில் மொழித் தொகுப்புகளை {command} எழுதுகிறது. இது தானியக்கத்திற்காக அனுமதிக்கப்பட்ட அடைவுகளுக்கு வெளியே உள்ளது
 @msg	automation path rejected: {why}: {path}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: {why}: {path}
+	Available	கிடைக்கிறது
 @msg	automation path rejected: a link that leads nowhere: {path}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: எங்கும் செல்லாத இணைப்பு: {path}
 @msg	automation path rejected: cannot resolve {path}: {e}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: {path} ஐத் தீர்க்க முடியவில்லை: {e}
 @msg	automation path rejected: outside the read root {root}: {path}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: படிக்கும் மூல அடைவு {root}-க்கு வெளியே: {path}
@@ -7815,10 +8002,13 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	corners must be 4 [x, y] points (TL, TR, BR, BL)	corners என்பது 4 [x, y] புள்ளிகளாக இருக்க வேண்டும் (TL, TR, BR, BL)
 @msg	could not decode image: {0}	படத்தை டிகோட் செய்ய முடியவில்லை: {0}
 @msg	Couldn't copy to the system clipboard: {e}	கணினி கிளிப்போர்டுக்கு நகலெடுக்க முடியவில்லை: {e}
+	Couldn't get the list of Language packs: {error}	மொழித் தொகுப்புகளின் பட்டியலைப் பெற முடியவில்லை: {error}
+	Couldn't install the {language} Language pack: {error}	{language} மொழித் தொகுப்பை நிறுவ முடியவில்லை: {error}
 @msg	Couldn't open {name}: {e}	{name}-ஐத் திறக்க முடியவில்லை: {e}
 @msg	Couldn't paste from the clipboard: {e}	கிளிப்போர்டிலிருந்து ஒட்ட முடியவில்லை: {e}
 @msg	Couldn't paste: the document it was pasted in was closed	ஒட்ட முடியவில்லை: ஒட்டப்பட்ட ஆவணம் மூடப்பட்டுவிட்டது
 @msg	Couldn't place {name}: {e}	{name} ஐ வைக்க முடியவில்லை: {e}
+	Couldn't remove the {language} Language pack: {error}	{language} மொழித் தொகுப்பை நீக்க முடியவில்லை: {error}
 @msg	Couldn't place {name}: the document it was dropped on was closed	{name} ஐ வைக்க முடியவில்லை: அது விடப்பட்ட ஆவணம் மூடப்பட்டது
 @msg	Couldn't place {name}: the document it was placed in was closed	{name} ஐ இட முடியவில்லை: அது இடப்பட்ட ஆவணம் மூடப்பட்டுவிட்டது
 @msg	Couldn't place {name}: the document it was dropped on was reverted	{name} ஐ வைக்க முடியவில்லை: அது விடப்பட்ட ஆவணம் முந்தைய நிலைக்குத் திருப்பப்பட்டது
@@ -7883,6 +8073,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	Divide Objects Below: select exactly one path	கீழுள்ள பொருட்களைப் பிரி: சரியாக ஒரு பாதையைத் தேர்ந்தெடுக்கவும்
 @msg	docking action contains an unknown panel or an excessive split path	பொருத்தும் செயலில் அறியப்படாத பலகம் அல்லது அதிக அளவிலான பிரிப்புப் பாதை உள்ளது
 @msg	Downloaded {what}	{what} பதிவிறக்கப்பட்டது
+	Downloading is off. Install or Refresh List turns it on, for every Craft app.	பதிவிறக்கம் முடக்கப்பட்டுள்ளது. நிறுவு அல்லது பட்டியலைப் புதுப்பி என்பதைத் தேர்ந்தெடுத்தால், அனைத்து Craft செயலிகளுக்கும் பதிவிறக்கம் இயக்கப்படும்.
 @msg	Draw Inside needs exactly one selected path, compound path or text	உள்ளே வரை பயன்முறைக்கு, தேர்ந்தெடுக்கப்பட்ட சரியாக ஒரு பாதை, கூட்டுப் பாதை அல்லது உரை தேவை
 @msg	dx and dy give the arrow's direction	அம்புக்குறி விசையின் திசையை dx, dy குறிக்க வேண்டும்
 @msg	dx and dy must be numbers	dx, dy எண்களாக இருக்க வேண்டும்
@@ -8121,6 +8312,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	index out of range	சுட்டெண் வரம்பிற்கு வெளியே உள்ளது
 @msg	Installed plug-in {_1}	செருகுநிரல் {_1} நிறுவப்பட்டது
 @msg	installing from a path is not available on the web; pass the module as `dataBase64`	இணையத்தில் ஒரு பாதையிலிருந்து நிறுவ முடியாது; தொகுதியை `dataBase64` ஆக அனுப்பவும்
+	Installing… {percent}%	நிறுவுகிறது… {percent}%
 @msg	instances must be 1..1000	instances 1..1000 வரம்பில் இருக்க வேண்டும்
 @msg	instruction budget	அறிவுறுத்தல் ஒதுக்கீடு
 @msg	internal error in `{cmd}`: {msg} (the document was left as it was before; please report this bug)	`{cmd}` இல் உள் பிழை: {msg} (ஆவணம் முன்பு இருந்தபடியே விடப்பட்டது; இந்தப் பிழையைத் தெரிவிக்கவும்)
@@ -8489,6 +8681,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no item at index {from}	குறியீடு {from} இல் உருப்படி இல்லை
 @msg	no item at one of the indices {idx}	சுட்டெண்கள் {idx} இல் ஒன்றில் உருப்படி இல்லை
 @msg	no key object	முக்கியப் பொருள் இல்லை
+	No Language packs are installed.	மொழித் தொகுப்புகள் எதுவும் நிறுவப்படவில்லை.
 @msg	Align to Key Object isn't available with the Artboard tool	கலைப்பலகைக் கருவியுடன் முக்கியப் பொருளுக்கு ஏற்ப சீரமை என்பது கிடைக்காது
 @msg	no layer	அடுக்கு இல்லை
 @msg	no layer {id} (see layer.list)	{id} என்ற அடுக்கு இல்லை (layer.list ஐப் பார்க்கவும்)
@@ -8799,6 +8992,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	overlapping edits	மேற்பொருந்தும் திருத்தங்கள்
 @msg	overlapping Shaper paths must be in the same layer or group	ஒன்றன்மேல் ஒன்று படியும் Shaper பாதைகள் ஒரே அடுக்கில் அல்லது குழுவில் இருக்க வேண்டும்
 @msg	Packaging {_1}	{_1} தொகுப்பாக்கப்படுகிறது
+	Packs come from a test list: {source}	தொகுப்புகள் ஒரு சோதனைப் பட்டியலிலிருந்து வருகின்றன: {source}
 @msg	page {0} does not exist (the PDF has {1})	பக்கம் {0} இல்லை (PDF இல் {1} உள்ளது)
 @msg	page {page} of the PDF has no objects	PDF இன் பக்கம் {page} இல் பொருட்கள் எதுவும் இல்லை
 @msg	page {page}: `{file}` has {n} {artboards}	பக்கம் {page}: `{file}` இல் {n} {artboards} உள்ளன
@@ -9000,6 +9194,8 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	`{key}` must be from 0 to 100	`{key}` 0 முதல் 100 வரை இருக்க வேண்டும்
 @msg	`colors` must list 1 to 16 colors, each hex (#rrggbb or #rgb) or black, white, red, green or blue	`colors` 1 முதல் 16 நிறங்களைப் பட்டியலிட வேண்டும்; ஒவ்வொன்றும் hex (#rrggbb அல்லது #rgb) ஆகவோ black, white, red, green அல்லது blue ஆகவோ இருக்க வேண்டும்
 @msg	the linked image shows its preview: embed or relink it first	இணைக்கப்பட்ட படம் அதன் முன்காட்சியைக் காட்டுகிறது: முதலில் அதை உட்பொதிக்கவும் அல்லது மீண்டும் இணைக்கவும்
+@msg	the list of Language packs hasn't been fetched	மொழித் தொகுப்புகளின் பட்டியல் பெறப்படவில்லை
+	The list of Language packs hasn't been fetched yet: Refresh List gets it.	மொழித் தொகுப்புகளின் பட்டியல் இன்னும் பெறப்படவில்லை: பட்டியலைப் புதுப்பி என்பதைத் தேர்ந்தெடுத்தால், பட்டியல் பெறப்படும்.
 @msg	The list's items changed before the choice was taken	தேர்வு எடுக்கப்படுவதற்கு முன் பட்டியலின் உருப்படிகள் மாறிவிட்டன
 @msg	a CMYK image has no transparency to set	CMYK படத்தில் அமைக்கக்கூடிய வெளிப்படைத்தன்மை இல்லை
 @msg	every pixel matches the background: no image would be left	ஒவ்வொரு பிக்சலும் பின்னணியுடன் பொருந்துகிறது: படம் எதுவும் மிஞ்சாது
@@ -9548,9 +9744,9 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	the shape is not an editable original shape of that Shaper Group	அந்த வடிவம் அந்த Shaper குழுவின் திருத்தக்கூடிய அசல் வடிவம் அல்ல
 @msg	The shape is too complex for a 3D effect	வடிவம் 3D விளைவுக்கு மிகவும் சிக்கலானது
 @msg	the shape's numbers are out of range	வடிவத்தின் எண்கள் வரம்பிற்கு வெளியே உள்ளன
-@msg	the Simplify slider is not open	எளிமையாக்கு வழுக்கி திறந்திருக்கவில்லை
+@msg	the Simplify slider is not open	எளிமையாக்கு நகர்த்தி திறந்திருக்கவில்லை
 @msg	the slice would leave the canvas	துண்டு வரைபரப்புக்கு வெளியே செல்லும்
-@msg	the Smooth slider is not open	மென்மையாக்கு வழுக்கி திறந்திருக்கவில்லை
+@msg	the Smooth slider is not open	மென்மையாக்கு நகர்த்தி திறந்திருக்கவில்லை
 @msg	the spine has no segments	முதுகெலும்பில் பகுதிகள் இல்லை
 @msg	the spot colour couldn't be added	புள்ளி நிறத்தைச் சேர்க்க முடியவில்லை
 @msg	the stroke has no weight	தீற்றுக்கு எடை இல்லை
@@ -9612,6 +9808,8 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	there is already a toolbar named `{to}`	`{to}` என்ற பெயரில் ஒரு கருவிப்பட்டி ஏற்கனவே உள்ளது
 @msg	there is no clock here	இங்கே கடிகாரம் இல்லை
 @msg	there is no clock here: give `time` (Unix seconds)	இங்கே கடிகாரம் இல்லை: `time` ஐக் கொடுக்கவும் (Unix வினாடிகள்)
+	There is no Language pack for {language} yet.	{language} மொழிக்கு இன்னும் மொழித் தொகுப்பு இல்லை.
+@msg	there is no Language pack for {locale}	{locale} க்கு மொழித் தொகுப்பு இல்லை
 @msg	there is no library: create one first	நூலகம் எதுவும் இல்லை: முதலில் ஒன்றை உருவாக்கவும்
 @msg	these paths are too degenerate for Shaper	இந்தப் பாதைகள் Shaper க்கு மிகவும் சிதைவுற்றவை
 @msg	thickness must be from 0.01 to 5000 pt	thickness 0.01 முதல் 5000 pt வரை இருக்க வேண்டும்
@@ -11004,6 +11202,9 @@ theme	Appearance	தோற்றப்பாணி
 @msg	the weeding lines pass too close to too many outline segments to measure; use fewer lines or a smaller gap	களைநீக்கக் கோடுகள் அளவிட முடியாத அளவுக்கு அதிகமான வெளிரேகைப் பகுதிகளுக்கு மிக அருகில் செல்கின்றன; குறைவான கோடுகளையோ சிறிய இடைவெளியையோ பயன்படுத்தவும்
 @msg	the weeding lines would be more than {max_pieces} pieces	களைநீக்கக் கோடுகள் {max_pieces} க்கும் மேற்பட்ட துண்டுகளாக ஆகிவிடும்
 @msg	the {_1} plate lies outside the file	{_1} தகடு கோப்புக்கு வெளியே உள்ளது
+	The {language} Language pack is installed.	{language} மொழித் தொகுப்பு நிறுவப்பட்டது.
+	The {language} Language pack is removed.	{language} மொழித் தொகுப்பு நீக்கப்பட்டது.
+@msg	the {locale} pack is still installing	{locale} தொகுப்பு இன்னும் நிறுவப்படுகிறது
 @msg	this is a binary DXF file, which can't be read: save it from the CAD app as an ASCII DXF and open that	இது பைனரி DXF கோப்பு, இதைப் படிக்க முடியாது: CAD செயலியிலிருந்து ASCII DXF ஆகச் சேமித்து அதைத் திறக்கவும்
 @msg	this warp's points can't be edited: use Reset with Mesh first	இந்தச் சிதைவின் புள்ளிகளைத் திருத்த முடியாது: முதலில் வலையுடன் மீட்டமை என்பதைப் பயன்படுத்தவும்
 @msg	toExponential() digits must be between 0 and 20	toExponential() இலக்கங்கள் 0 முதல் 20 வரை இருக்க வேண்டும்
@@ -11035,6 +11236,7 @@ theme	Appearance	தோற்றப்பாணி
 @msg	xpath needs the expression as a string	xpath க்குக் கோவை ஓர் உரைச்சரமாகத் தேவை
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, மேலும் அதன் அமைப்புகளையும் தற்காலிகச் சேமிப்பையும் {_1} இலிருந்து {_2} க்குத் திரும்ப நகர்த்த முடியவில்லை: {e}
 @msg	{_1} is not a folder: {e}	{_1} ஒரு கோப்புறை அல்ல: {e}
+@msg	{_1} is not a language tag like nl or pt-br	{_1} என்பது nl அல்லது pt-br போன்ற மொழிக் குறிச்சொல் அல்ல
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2}, {_3} ஆகியவை தடையாக உள்ளன
 @msg	{at} gives two options the same label	{at} இரண்டு விருப்பங்களுக்கு ஒரே பெயரைக் கொடுக்கிறது
 @msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} `de` அல்லது `pt-BR` போன்ற மொழிக் குறியீடு அல்ல, அல்லது முன்பே கொடுக்கப்பட்ட ஒன்றை மீண்டும் தருகிறது

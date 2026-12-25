@@ -2,12 +2,17 @@
 //! defaults in `data-vectorcraft-mask`, and import restores them and the original mask art (without
 //! the backdrop rectangle and inverting filter that draw the options in SVG).
 
-use craft_geom::{Point, Rect, shapes};
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, shapes};
 use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, OpacityMask, TextKind, TextObject};
-use vectorcraft_svg::{ExportOptions, export, import_with_report};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, Effect, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeAlign,
+    Symbol, TextKind, TextObject,
+};
+use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, editing, export, export_full, import_with_report};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
 /// A red square masked by white art over its left half.
@@ -189,6 +194,643 @@ fn foreign_masks_keep_their_art() {
     let [m] = &masks(&d)[..] else { panic!("one mask") };
     assert!(m.clip && !m.invert);
     assert_eq!(m.art.children().map(|c| c.len()), Some(2));
+}
+
+/// The options an SVG image inside the file gives its masks are its own: a mask of the outer file
+/// with the same id says nothing about them.
+#[test]
+fn a_mask_in_an_svg_image_keeps_its_own_options() {
+    let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><rect width="100" height="100" fill="white"/><rect width="50" height="100" fill="black"/></mask>
+      <g mask="url(#m)"><rect width="100" height="100" fill="red"/></g></svg>"#;
+    let data = vectorcraft_svg::base64_encode(inner.as_bytes());
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+      <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100" data-vectorcraft-mask="noclip"><rect width="100" height="100" fill="white"/></mask>
+      <image href="data:image/svg+xml;base64,{data}" width="100" height="100"/></svg>"#
+    );
+    let (d, _) = import_with_report(&svg).unwrap();
+    let [m] = &masks(&d)[..] else { panic!("one mask") };
+    assert!(m.clip && !m.invert);
+    assert_eq!(m.art.children().map(|c| c.len()), Some(2));
+}
+
+/// A translucent rectangle, `inset` in from the edges of (10, 10)–(90, 90).
+fn glass(d: &mut Document, inset: f64, rgb: [u8; 3]) -> Node {
+    let r = Rect::new(10.0 + inset, 10.0 + inset, 90.0 - inset, 90.0 - inset);
+    let look = Appearance::basic(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2])), Paint::None, 0.0);
+    let mut n = Node::path(d.alloc_id(), shapes::rectangle(r), look);
+    n.opacity = 0.5;
+    n
+}
+
+fn knockout_group(d: &mut Document, children: Vec<Node>) -> Node {
+    let mut g = Node::group(d.alloc_id(), children.into_iter().map(Into::into).collect());
+    g.knockout = Knockout::On;
+    g
+}
+
+/// A page with an opaque yellow backdrop and `art` over it.
+fn page(mut d: Document, art: Node) -> Document {
+    let mut backdrop = glass(&mut d, -10.0, [230, 200, 50]);
+    backdrop.opacity = 1.0;
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, backdrop).unwrap();
+    d.insert(Some(l), usize::MAX, art).unwrap();
+    d
+}
+
+/// The groups and objects in `n`: `On[…]` a knockout group, `Off[…]` or `Neutral[…]` another
+/// group, `o` anything else, with `m` in front of what has an opacity mask.
+fn outline(n: &Node) -> String {
+    let m = if n.extras().mask.is_some() { "m" } else { "" };
+    match n.children() {
+        Some(ch) => format!("{m}{:?}[{}]", n.knockout, ch.iter().map(|c| outline(c)).collect::<Vec<_>>().join(" ")),
+        None => format!("{m}o"),
+    }
+}
+
+/// `d` exported and imported again: the file and the document.
+fn round_trip(d: &Document) -> (String, Document) {
+    let svg = export(d, &ExportOptions::default());
+    let (back, warnings) = import_with_report(&svg).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    (svg, back)
+}
+
+fn assert_same_picture(d: &Document, back: &Document, svg: &str) {
+    let (want, got) = (render_artboard(d), render_artboard(back));
+    for (x, y) in [(5, 5), (12, 50), (17, 50), (22, 50), (27, 50), (32, 50), (50, 50)] {
+        let (w, g) = (want.over_white(x, y), got.over_white(x, y));
+        assert!(w.iter().zip(g).all(|(w, g)| w.abs_diff(g) <= 3), "({x},{y}): {g:?}, want {w:?}: {svg}");
+    }
+}
+
+/// A knockout group exported through masks comes back as a knockout group without them, also
+/// inside others: the import has as many objects as the document, where a mask converted for each
+/// element holds the art above it, and that of the masks in it, again at every level.
+#[test]
+fn nested_knockout_groups_come_back_without_masks() {
+    for levels in [1, 2, 6] {
+        let mut d = Document::new(100.0, 100.0);
+        let (below, above) = (glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255]));
+        let mut group = knockout_group(&mut d, vec![below, above]);
+        for level in 1..levels {
+            let below = glass(&mut d, 0.0, [0, 200, 0]);
+            let above = glass(&mut d, 15.0 + f64::from(level), [255, 0, 255]);
+            group = knockout_group(&mut d, vec![below, group, above]);
+        }
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert!(svg.contains("data-vectorcraft-mask=\"knockout\""), "{svg}");
+        assert_eq!(outline(&back.layers[0]), outline(&d.layers[0]));
+        assert_eq!(back.node_count(), d.node_count());
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A group among the elements of a knockout group is one element: its members don't knock out when
+/// it comes back, unless they did because it took the setting of the group around it.
+#[test]
+fn a_group_in_a_knockout_group_comes_back_as_one_element() {
+    for (knockout, want) in [(Knockout::Off, "Neutral[o On[o Off[o o]]]"), (Knockout::Neutral, "Neutral[o On[o On[o o]]]")] {
+        let mut d = Document::new(100.0, 100.0);
+        let below = glass(&mut d, 0.0, [255, 0, 0]);
+        let mut members = [glass(&mut d, 5.0, [0, 200, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+        members.iter_mut().for_each(|m| m.opacity = 1.0);
+        let mut pair = Node::group(d.alloc_id(), members.into_iter().map(Into::into).collect());
+        pair.opacity = 0.5;
+        pair.knockout = knockout;
+        let group = knockout_group(&mut d, vec![below, pair]);
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), want, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A knockout group whose elements all paint as their knockout shapes is written without masks,
+/// and comes back as one, also with a single element. On the page, layers that aren't in masks
+/// come back as layers instead, unless one blends and is written in an isolated group.
+#[test]
+fn a_knockout_group_without_masks_comes_back() {
+    for (elements, want) in [(2, "Neutral[o On[o o]]"), (1, "Neutral[o On[o]]")] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+        children[1].opacity = 1.0;
+        children.truncate(elements);
+        let group = knockout_group(&mut d, children);
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert!(!svg.contains("<mask"), "{svg}");
+        assert_eq!(outline(&back.layers[0]), want, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+
+    for (blend, want) in [(BlendMode::Normal, &["Neutral[o]", "Neutral[o]"][..]), (BlendMode::Multiply, &["Neutral[On[Off[o] Off[o]]]"])] {
+        let mut d = Document::new(100.0, 100.0);
+        d.page_knockout = true;
+        let above = Node::layer(d.alloc_id(), "Above", LayerColor::Preset(1));
+        d.insert(None, usize::MAX, above).unwrap();
+        for (i, rgb) in [(0, [255, 0, 0]), (1, [0, 200, 200])] {
+            let mut n = glass(&mut d, 15.0 * i as f64, rgb);
+            n.opacity = 1.0;
+            if i == 1 {
+                n.blend = blend;
+            }
+            let l = d.layers[i].id;
+            d.insert(Some(l), 0, n).unwrap();
+            Arc::make_mut(&mut d.layers[i]).knockout = Knockout::Off;
+        }
+        let (svg, back) = round_trip(&d);
+        assert!(!svg.contains("<mask"), "{svg}");
+        assert_eq!(back.layers.iter().map(|l| outline(l)).collect::<Vec<_>>(), want, "{svg}");
+        let names = [Some("Layer 1"), Some("Above")];
+        assert_eq!(back.layers.iter().map(|l| l.name.as_deref()).collect::<Vec<_>>(), names[..want.len()], "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// Translucent elements that don't overlap need no masks either: the mark alone tells import that
+/// their group is a knockout group.
+#[test]
+fn a_knockout_group_of_separate_translucent_elements_comes_back() {
+    let mut d = Document::new(100.0, 100.0);
+    let children = [(10.0, 0.5), (55.0, 0.6)].map(|(x, opacity)| {
+        let mut n = glass(&mut d, 0.0, [255, 0, 0]);
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            *path = shapes::rectangle(Rect::new(x, 10.0, x + 35.0, 90.0));
+        }
+        n.opacity = opacity;
+        n
+    });
+    let group = knockout_group(&mut d, children.into());
+    let d = page(d, group);
+    let (svg, back) = round_trip(&d);
+    assert!(!svg.contains("<mask"), "{svg}");
+    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o o]]", "{svg}");
+    assert_same_picture(&d, &back, &svg);
+}
+
+/// Hidden translucent art that the file keeps inside the elements comes back in them, hidden. The
+/// elements come back with the setting they had, or took from the group around them.
+#[test]
+fn a_knockout_group_whose_elements_hold_hidden_art_comes_back() {
+    for (knockout, want) in [(Knockout::Off, "Neutral[o On[o Off[o o] Off[o o]]]"), (Knockout::Neutral, "Neutral[o On[o On[o o] On[o o]]]")] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0])];
+        for (inset, opacity) in [(10.0, 0.6), (20.0, 0.4)] {
+            let mut shown = glass(&mut d, inset, [0, 0, 255]);
+            shown.opacity = 1.0;
+            let mut hidden = glass(&mut d, inset, [0, 200, 0]);
+            hidden.visible = false;
+            let mut element = Node::group(d.alloc_id(), vec![shown.into(), hidden.into()]);
+            element.opacity = opacity;
+            element.knockout = knockout;
+            children.push(element);
+        }
+        let group = knockout_group(&mut d, children);
+        let d = page(d, group);
+        let svg = export(&d, &ExportOptions { hidden_layers: true, ..Default::default() });
+        let (back, _) = import_with_report(&svg).unwrap();
+        assert!(svg.contains("<mask"), "{svg}");
+        assert_eq!(outline(&back.layers[0]), want, "{svg}");
+        let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        for element in &group.children().unwrap()[1..] {
+            assert_eq!(element.children().unwrap().iter().map(|n| n.visible).collect::<Vec<_>>(), [true, false], "{svg}");
+        }
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A mask around several lower elements at once leaves no group and no opacity mask behind.
+/// Hidden members among them come back hidden, in their place.
+#[test]
+fn elements_that_share_a_mask_come_back_in_one_knockout_group() {
+    for hidden in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 10.0, [0, 200, 0]), glass(&mut d, 20.0, [0, 0, 255])];
+        // Partly transparent shapes drawn at two opacities: the top one gets a mask of its own
+        // around both of the others.
+        for (n, opacity) in children.iter_mut().skip(1).zip([0.6, 0.4]) {
+            n.opacity = opacity;
+            n.appearance.fill_mut().unwrap().opacity = 0.5;
+        }
+        if hidden {
+            for at in [2, 1] {
+                let mut n = glass(&mut d, 5.0, [0, 0, 0]);
+                n.visible = false;
+                children.insert(at, n);
+            }
+        }
+        let shown: Vec<bool> = children.iter().map(|n| n.visible).collect();
+        let group = knockout_group(&mut d, children);
+        let d = page(d, group);
+        let svg = export(&d, &ExportOptions { hidden_layers: true, ..Default::default() });
+        let (back, _) = import_with_report(&svg).unwrap();
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let shared = xml.descendants().filter(|n| n.has_attribute("mask")).any(|n| n.children().filter(|c| c.is_element()).count() > 1);
+        assert!(shared, "{svg}");
+        let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        assert_eq!((group.knockout, masks(&back).len()), (Knockout::On, 0), "{svg}");
+        assert_eq!(group.children().unwrap().iter().map(|n| n.visible).collect::<Vec<_>>(), shown, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// Two elements, the upper one opaque and set to Multiply.
+fn blending_pair(d: &mut Document) -> Vec<Node> {
+    let mut children = vec![glass(d, 0.0, [255, 0, 0]), glass(d, 15.0, [0, 200, 200])];
+    children[1].opacity = 1.0;
+    children[1].blend = BlendMode::Multiply;
+    children
+}
+
+/// An element that blends is written in an isolated group, which is gone when it comes back. The
+/// knockout group comes back with its own setting to isolate blending, which says whether the
+/// element blends with the art below the group.
+#[test]
+fn a_blending_element_of_a_knockout_group_comes_back_as_itself() {
+    for isolate in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let children = blending_pair(&mut d);
+        let mut group = knockout_group(&mut d, children);
+        group.isolate = isolate;
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), "Neutral[o On[o o]]", "{svg}");
+        let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        assert_eq!(group.isolate, isolate, "{svg}");
+        let above = group.children().and_then(|c| c.last()).unwrap();
+        assert_eq!((above.blend, above.isolate), (BlendMode::Multiply, false), "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// SVG isolates a translucent knockout group, and a translucent group around it, for their opacity
+/// too. The lowest element, which is in no group of its own, blends with what is below the groups:
+/// each comes back with the setting it had.
+#[test]
+fn a_translucent_knockout_group_keeps_its_isolation_setting() {
+    for (inner, outer) in [(false, false), (true, false), (false, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = blending_pair(&mut d);
+        children[0].blend = BlendMode::Multiply;
+        let mut group = knockout_group(&mut d, children);
+        (group.opacity, group.isolate) = (0.8, inner);
+        let beside = glass(&mut d, 30.0, [0, 200, 0]);
+        let mut around = Node::group(d.alloc_id(), vec![group.into(), beside.into()]);
+        (around.opacity, around.isolate) = (0.9, outer);
+        let d = page(d, around);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), "Neutral[o Neutral[On[o o] o]]", "{svg}");
+        let around = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        let group = around.children().and_then(|c| c.first()).unwrap();
+        assert_eq!((group.isolate, around.isolate), (inner, outer), "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// The mask and the effects of a knockout group are written on groups around it, which SVG isolates
+/// too: nothing comes back isolated unless the group was.
+#[test]
+fn a_masked_or_shadowed_knockout_group_keeps_its_isolation_setting() {
+    fn settings(n: &Node, out: &mut Vec<(Knockout, bool)>) {
+        let Some(children) = n.children() else { return };
+        out.push((n.knockout, n.isolate));
+        children.iter().for_each(|c| settings(c, out));
+    }
+    for (masked, isolate) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = blending_pair(&mut d);
+        children[0].blend = BlendMode::Multiply;
+        let mut group = knockout_group(&mut d, children);
+        group.isolate = isolate;
+        if masked {
+            let art = glass(&mut d, 5.0, [255, 255, 255]);
+            group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        } else {
+            group.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        }
+        let svg = export(&page(d, group), &ExportOptions::default());
+        let (back, _) = import_with_report(&svg).unwrap();
+        let mut found = vec![];
+        settings(back.layers[0].children().and_then(|c| c.last()).unwrap(), &mut found);
+        assert!(found.contains(&(Knockout::On, isolate)), "masked {masked}: {found:?} {svg}");
+        assert!(isolate || found.iter().all(|(_, isolate)| !isolate), "masked {masked}: {found:?} {svg}");
+    }
+}
+
+/// The same for a clip group whose clipping path has a stroke, which is written in two groups, and
+/// for the art of a symbol.
+#[test]
+fn blending_elements_come_back_in_clip_groups_and_symbols() {
+    for isolate in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = blending_pair(&mut d);
+        let mut clip = glass(&mut d, 8.0, [0, 0, 0]);
+        clip.opacity = 1.0;
+        clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 2.0).into();
+        children.insert(0, clip);
+        let mut clipped = knockout_group(&mut d, children);
+        clipped.set_clips(true);
+        clipped.isolate = isolate;
+        let d = page(d, clipped);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), "Neutral[o Neutral[On[o o o] o]]", "{svg}");
+        let wrapper = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        assert_eq!(wrapper.isolate, isolate, "{svg}");
+        assert_eq!(wrapper.children().unwrap()[0].isolate, isolate, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+
+        let mut d = Document::new(100.0, 100.0);
+        let children = blending_pair(&mut d);
+        let mut art = knockout_group(&mut d, children);
+        art.isolate = isolate;
+        d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: art.into() });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+        let d = page(d, instance);
+        let (svg, back) = round_trip(&d);
+        let [symbol] = &back.symbols[..] else { panic!("one symbol: {svg}") };
+        assert_eq!((outline(&symbol.art).as_str(), symbol.art.isolate), ("On[o o]", isolate), "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A knockout group that is a clip group or a symbol's art comes back as one too.
+#[test]
+fn knockout_groups_come_back_in_clip_groups_and_symbols() {
+    let pair = |d: &mut Document| vec![glass(d, 0.0, [255, 0, 0]), glass(d, 15.0, [0, 0, 255])];
+
+    // The stroke of a clipping path is written over the clipped group, outside it.
+    for (stroke, want) in [(Paint::None, "Neutral[o On[o o o]]"), (Paint::solid(Color::rgb8(0, 0, 0)), "Neutral[o Neutral[On[o o o] o]]")] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = pair(&mut d);
+        let mut clip = glass(&mut d, 8.0, [0, 0, 0]);
+        clip.opacity = 1.0;
+        clip.appearance = Appearance::basic(Paint::None, stroke, 2.0).into();
+        children.insert(0, clip);
+        let mut clipped = knockout_group(&mut d, children);
+        clipped.set_clips(true);
+        let d = page(d, clipped);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), want, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+
+    // With an opaque element on top, the file has no masks. A plain group in the symbol keeps its
+    // knockout group too.
+    for (opacity, nested, want) in [(0.5, false, "On[o o]"), (1.0, false, "On[o o]"), (0.5, true, "Neutral[o On[o o]]")] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = pair(&mut d);
+        children[1].opacity = opacity;
+        let mut art = knockout_group(&mut d, children);
+        if nested {
+            let below = glass(&mut d, 5.0, [0, 200, 0]);
+            art = Node::group(d.alloc_id(), vec![below.into(), art.into()]);
+        }
+        d.symbols.push(Symbol { dynamic: false, name: "Pair".into(), art: art.into() });
+        let mut group = Node::group(d.alloc_id(), vec![]);
+        for x in [0.0, 5.0] {
+            let xf = Affine::translate((x, 0.0));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf });
+            group.children_mut().unwrap().push(instance.into());
+        }
+        let d = page(d, group);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(svg.contains("<mask"), opacity < 1.0, "{svg}");
+        assert_eq!(outline(&back.layers[0]), "Neutral[o Neutral[o o]]", "{svg}");
+        assert_eq!(back.symbols.iter().map(|s| outline(&s.art)).collect::<Vec<_>>(), [want], "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A knockout layer comes back as one. The objects of a page knockout group come back in one
+/// knockout group.
+#[test]
+fn knockout_layers_and_page_knockout_groups_come_back() {
+    for (page_knockout, isolate, want) in
+        [(false, false, "On[o o]"), (false, true, "On[o o]"), (true, false, "Neutral[On[o o]]"), (true, true, "Neutral[On[o o]]")]
+    {
+        let mut d = Document::new(100.0, 100.0);
+        let l = d.layers[0].id;
+        for n in [glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])] {
+            d.insert(Some(l), usize::MAX, n).unwrap();
+        }
+        d.page_knockout = page_knockout;
+        if page_knockout {
+            d.page_isolate = isolate;
+        } else {
+            let l = Arc::make_mut(&mut d.layers[0]);
+            (l.knockout, l.isolate) = (Knockout::On, isolate);
+        }
+        let (svg, back) = round_trip(&d);
+        assert_eq!(back.layers.iter().map(|l| outline(l)).collect::<Vec<_>>(), [want], "{svg}");
+        let mut group = back.layers[0].as_ref();
+        if page_knockout {
+            group = &group.children().unwrap()[0];
+        }
+        assert_eq!(group.isolate, isolate, "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// A translucent sublayer is an element of the knockout layer around it; with its own knockout
+/// off, its members come back as they are. A guide paints nothing, and comes back in the sublayer
+/// that holds it alone.
+#[test]
+fn guides_in_a_knockout_layer_come_back_in_their_sublayer() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let mut sublayer = Node::layer(d.alloc_id(), "Glass", LayerColor::Preset(0));
+    sublayer.opacity = 0.5;
+    sublayer.knockout = Knockout::Off;
+    let sublayer = d.insert(Some(l), usize::MAX, sublayer).unwrap();
+    let mut below = glass(&mut d, 0.0, [255, 0, 0]);
+    below.opacity = 1.0;
+    d.insert(Some(sublayer), usize::MAX, below).unwrap();
+    let guides = Node::layer(d.alloc_id(), "Guides", LayerColor::Preset(0));
+    let guides = d.insert(Some(sublayer), usize::MAX, guides).unwrap();
+    let above = glass(&mut d, 15.0, [0, 0, 255]);
+    d.insert(Some(l), usize::MAX, above).unwrap();
+    d.add_ruler_guide(&Guide { layer: Some(guides), ..Guide::new(true, 20.0) });
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+
+    let svg = export(&d, &ExportOptions { preserve_editing: true, ..Default::default() });
+    let (back, _) = import_with_report(&svg).unwrap();
+    assert_eq!(outline(&back.layers[0]), "On[Off[o Neutral[o]] o]", "{svg}");
+    let [guide] = &back.ruler_guides()[..] else { panic!("one guide: {svg}") };
+    let holder = guide.layer.and_then(|id| back.node(id)).unwrap();
+    assert_eq!(holder.name.as_deref(), Some("Guides"), "{svg}");
+    assert_same_picture(&d, &back, &svg);
+}
+
+/// Where the elements alone don't say what they knock out, the masks come back as opacity masks:
+/// an element whose opacity defines its knockout shape, one with an opacity mask of its own, a
+/// generated stroke mask, filled clipping path, inner opacity that can fold into an object, and
+/// a file another app changed.
+#[test]
+fn knockout_masks_stay_where_the_elements_are_not_enough() {
+    let on = |d: &Document| {
+        let mut on = 0;
+        d.walk(|n| on += usize::from(n.knockout == Knockout::On));
+        on
+    };
+    let marked = "data-vectorcraft-mask=\"knockout\"";
+    for (what, count) in [
+        ("knockout shape", 1),
+        ("knockout shape on top", 0),
+        ("invisible element", 1),
+        ("nearly invisible element", 1),
+        ("opacity mask", 2),
+        ("filled clipping path", 1),
+        ("single translucent member", 1),
+        ("too narrow member", 1),
+        ("separate translucent members", 2),
+        ("SVG image", 1),
+        ("translucent rasterized fill", 1),
+        ("outside stroke", 2),
+    ] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+        match what {
+            "knockout shape" => children[0].knockout_shape = true,
+            "knockout shape on top" => children[1].knockout_shape = true,
+            "invisible element" => children[1].opacity = 0.0,
+            "nearly invisible element" => children[1].opacity = 0.0001,
+            "opacity mask" => {
+                let mut art = glass(&mut d, 5.0, [255, 255, 255]);
+                art.opacity = 1.0;
+                children[0].extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            }
+            "single translucent member" | "too narrow member" => {
+                let member = children.pop().unwrap();
+                let mut members = vec![member.into()];
+                if what == "too narrow member" {
+                    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    let narrow = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(25.0, 25.0, 25.0001, 75.0)), look);
+                    members.push(narrow.into());
+                }
+                let mut group = Node::group(d.alloc_id(), members);
+                group.isolate = true;
+                group.opacity = 0.5;
+                children.push(group);
+            }
+            "separate translucent members" => {
+                // The group takes the setting of the group around it, which its members, side by
+                // side, need no masks for. The mask of the lower element keeps that one from coming back.
+                let mut art = glass(&mut d, 5.0, [255, 255, 255]);
+                art.opacity = 1.0;
+                children[0].extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                let members = [25.0, 55.0].map(|x| {
+                    let mut n = glass(&mut d, 0.0, [0, 0, 255]);
+                    if let NodeKind::Path { path, .. } = &mut n.kind {
+                        *path = shapes::rectangle(Rect::new(x, 25.0, x + 20.0, 75.0));
+                    }
+                    n.into()
+                });
+                children[1] = Node::group(d.alloc_id(), members.into());
+                (children[1].isolate, children[1].opacity) = (true, 0.5);
+            }
+            "SVG image" => {
+                let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+                  <rect width="50" height="50" opacity=".5"/></svg>"#;
+                d.images.insert("svg".into(), ImageBlob::new("image/svg+xml", inner.as_bytes().to_vec()));
+                let im = ImageObject {
+                    key: "svg".into(),
+                    width: 50,
+                    height: 50,
+                    xf: Affine::translate((25.0, 25.0)),
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                children[1] = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+                children[1].opacity = 0.5;
+            }
+            "translucent rasterized fill" => {
+                let gradient = Gradient { dither: true, ..Gradient::default() };
+                let fill = children[1].appearance.fill_mut().unwrap();
+                fill.paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+                fill.opacity = 0.5;
+            }
+            "outside stroke" => {
+                // Import keeps the lower element's knockout mask and the upper element's stroke mask.
+                children[1].appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+                children[1].appearance.stroke_mut().unwrap().align = StrokeAlign::Outside;
+            }
+            _ => {
+                let mut clip = glass(&mut d, 8.0, [0, 200, 0]);
+                clip.opacity = 1.0;
+                children.insert(0, clip);
+            }
+        }
+        let clips = children.len() == 3;
+        let mut group = knockout_group(&mut d, children);
+        group.set_clips(clips);
+        let (svg, back) = round_trip(&page(d, group));
+        assert!(!svg.contains(marked) && !svg.contains("data-vc-knockout"), "{what}: {svg}");
+        assert_eq!((on(&back), masks(&back).len()), (0, count), "{what}: {svg}");
+    }
+
+    let mut d = Document::new(100.0, 100.0);
+    let children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+    let group = knockout_group(&mut d, children);
+    let (svg, back) = round_trip(&page(d, group));
+    assert_eq!((on(&back), masks(&back).len()), (1, 0), "{svg}");
+    // Other line endings are no change; one more element is.
+    for ending in ["\r\n", "\r"] {
+        let (back, _) = import_with_report(&svg.replace('\n', ending)).unwrap();
+        assert_eq!((on(&back), masks(&back).len()), (1, 0), "{ending:?}: {svg}");
+    }
+    let edited = svg.replace("</svg>", "<rect width=\"9\" height=\"9\"/></svg>");
+    assert!(edited != svg && edited.contains(marked), "{svg}");
+    let (back, _) = import_with_report(&edited).unwrap();
+    assert_eq!((on(&back), masks(&back).len()), (0, 1), "{edited}");
+    // Metadata is no change either, however its element is written; a style sheet there applies to
+    // the art, so it is one, and so is art between comments that hold metadata tags.
+    for (added, want) in [
+        ("<metadata><note>Proofed</note></metadata>", (1, 0)),
+        ("<metadata id=\"proof\"><note>Proofed</note></metadata>", (1, 0)),
+        ("<metadata><![CDATA[</metadata>]]><note>Proofed</note></metadata>", (1, 0)),
+        ("<metadata/><metadata>Proofed</metadata>", (1, 0)),
+        ("<metadata><style>.proof{opacity:1}</style></metadata>", (0, 1)),
+        ("<!--<metadata>--><rect width=\"9\" height=\"9\"/><!--</metadata>-->", (0, 1)),
+    ] {
+        let edited = svg.replace("</svg>", &format!("{added}</svg>"));
+        assert!(edited != svg && edited.contains(marked), "{svg}");
+        let (back, _) = import_with_report(&edited).unwrap();
+        assert_eq!((on(&back), masks(&back).len()), want, "{edited}");
+    }
+}
+
+#[test]
+fn object_knockout_data_attribute_survives_export() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut n = glass(&mut d, 0.0, [255, 0, 0]);
+    n.edit_attrs(|a| a.data.push(("vectorcraft-knockouts".into(), "mine".into())));
+    let d = page(d, n);
+    let svg = export(&d, &ExportOptions::default());
+    assert!(svg.contains(r#"data-vectorcraft-knockouts="mine""#), "{svg}");
+}
+
+/// The hash that tells an unchanged file apart covers the ids and the markup as they are written
+/// last, and the hash of the editing data covers it in turn.
+#[test]
+fn knockout_groups_come_back_with_unique_ids_and_editing_data() {
+    let mut d = Document::new(100.0, 100.0);
+    let children = vec![glass(&mut d, 0.0, [255, 0, 0]), glass(&mut d, 15.0, [0, 0, 255])];
+    let group = knockout_group(&mut d, children);
+    let d = page(d, group);
+    for object_ids in [ObjectIds::Unique, ObjectIds::default()] {
+        for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
+            let opts = ExportOptions { object_ids, styling, metadata: true, preserve_editing: true, ..Default::default() };
+            let svg = export_full(&d, &opts, Some(b"native")).svg;
+            assert!(editing(&svg).is_some_and(|e| e.intact), "{svg}");
+            let (back, _) = import_with_report(&svg).unwrap();
+            assert_eq!(outline(&back.layers[0]), "Neutral[o On[o o]]", "{svg}");
+        }
+    }
 }
 
 /// `svg` drawn by resvg, `w`×`h` on white.

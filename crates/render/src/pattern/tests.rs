@@ -384,6 +384,99 @@ fn bitmap_live_and_coverage_draws_make_the_same_choice_for_a_tile_painted_earlie
     }
 }
 
+/// The live and coverage draws of a transparent Bitmap make the same choice for each tile when they
+/// hold another transparent Bitmap, which draws its content live in the coverage draw too.
+#[test]
+fn bitmap_live_and_coverage_draws_make_the_same_choice_around_a_nested_bitmap() {
+    // The objects in the outer Bitmap, bottom first: the pattern, and the resolution of the nested
+    // Bitmap that holds it. A tile takes about 112,000 pixels, so 250,000 hold two and 150,000 one.
+    // The outer Bitmap's image needs about 640,000, so it always falls back and both draws run.
+    type Objects<'a> = &'a [(&'a str, Option<u32>)];
+    let cases: [(&str, Objects, u64, u64); 6] = [
+        ("tile before the nested Bitmap", &[("Checks", None), ("Checks", Some(72)), ("Other", None)], 250_000, 1),
+        ("tile after the nested Bitmap", &[("Checks", Some(72)), ("Other", None), ("Checks", None)], 250_000, 1),
+        // The coverage tile of "Outer" repeats the live "Checks" tile inside the nested Bitmap.
+        ("nested tile after the nested Bitmap", &[("Checks", Some(72)), ("Outer", None), ("Other", None)], 250_000, 1),
+        // "Other" falls back in both draws.
+        ("room for one tile", &[("Checks", None), ("Checks", Some(72)), ("Other", None)], 150_000, 3),
+        // The nested image needs more than 1,000,000 pixels, so it falls back in both draws, and in
+        // the coverage draw it has a live and a coverage draw of its own.
+        ("nested Bitmap at the drawing's resolution", &[("Checks", Some(576)), ("Other", None)], 250_000, 3),
+        // Both of those draws reuse the tile painted below the nested Bitmap.
+        ("tile before a nested Bitmap at the drawing's resolution", &[("Checks", None), ("Checks", Some(576))], 150_000, 3),
+    ];
+    for (name, objects, budget, expected) in cases {
+        let width = 200.0 / objects.len() as f64;
+        let column = |i: usize| Rect::new(i as f64 * width, 0.0, (i + 1) as f64 * width, 200.0);
+        let fills: Vec<_> = objects.iter().enumerate().map(|(i, (pattern, _))| (*pattern, column(i))).collect();
+        let mut d = doc_with_two_rasterized_patterns(&fills);
+        if objects.iter().any(|(pattern, _)| *pattern == "Outer") {
+            add_outer_pattern(&mut d);
+        }
+        for (i, (_, nested)) in objects.iter().enumerate() {
+            if let Some(resolution) = nested {
+                put_in_transparent_bitmap(&mut d, i, column(i), *resolution, vec![]);
+            }
+        }
+        let layer = Some(d.layers[0].id);
+        let children = std::mem::take(d.children_mut(layer).unwrap());
+        let mut outer = Node::group(d.alloc_id(), children);
+        let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 288});
+        outer.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(layer, 0, outer).unwrap();
+
+        let (_, fallbacks) = with_band_budgets(budget, |opts| {
+            let opts = RenderOptions { coverage_opacity: true, ..opts.clone() };
+            Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+        });
+        assert_eq!(fallbacks, expected, "{name}: apart from the outer Bitmap, each image falls back in both draws or in neither");
+
+        // Flatten Transparency draws the art after its coverage, with the coverage's plan for bands.
+        let (drawn, fallbacks) =
+            with_band_budgets(budget, |opts| Renderer::new().render_region_and_coverage(&d, &d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, opts, true));
+        assert!(drawn.coverage_bands, "{name}: the outer Bitmap falls back in the coverage");
+        assert_eq!(fallbacks, 2 * expected, "{name}: the same images fall back in a region's art and in its coverage");
+    }
+}
+
+/// The live and coverage draws of a transparent Bitmap make the same choice for a tile when the tile
+/// cache dropped the tiles of an effect raster that the renderer still keeps.
+#[test]
+fn bitmap_draws_make_the_same_choice_after_the_tile_cache_drops_the_tiles_of_a_kept_raster() {
+    let fills = [
+        ("Checks", Rect::new(0.0, 0.0, 60.0, 200.0)),
+        ("Checks", Rect::new(70.0, 0.0, 130.0, 200.0)),
+        ("Other", Rect::new(140.0, 0.0, 200.0, 200.0)),
+    ];
+    let mut d = doc_with_two_rasterized_patterns(&fills);
+    put_in_transparent_bitmap(&mut d, 1, fills[1].1, 72, vec![]);
+    let layer = Some(d.layers[0].id);
+    let children = std::mem::take(d.children_mut(layer).unwrap());
+    let mut outer = Node::group(d.alloc_id(), children);
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 288});
+    outer.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(layer, 0, outer).unwrap();
+
+    // The outer Bitmap's image needs about 640,000 pixels, so it falls back and both draws run. A tile
+    // takes about 112,000.
+    let mut r = Renderer::new();
+    let mut render = || {
+        let (_, fallbacks) = with_band_budgets(250_000, |opts| {
+            let opts = RenderOptions { coverage_opacity: true, ..opts.clone() };
+            r.render(&d, 200, 200, Affine::IDENTITY, &opts)
+        });
+        fallbacks
+    };
+    let cold = render();
+    CACHE.with(|c| c.borrow_mut().tiles.iter_mut().for_each(FrameCache::clear));
+    let drawn = DRAWN.get();
+    let warm = render();
+
+    assert_eq!(cold, 1, "only the outer Bitmap falls back while the nested one shares the tile");
+    assert!(DRAWN.get() > drawn, "the second render draws the tiles again");
+    assert_eq!(warm % 2, 1, "apart from the outer Bitmap, the last tile falls back in both draws or in neither");
+}
+
 /// A region's art and coverage make the same choice for a tile after a pattern that is painted both
 /// directly and in a transparent Bitmap on its own grid, which the coverage draws as two tiles.
 #[test]
@@ -615,9 +708,9 @@ fn frame(r: &mut Renderer, d: &Document, scale: f64) -> Rendered {
     r.render(d, px, px, Affine::scale(scale), &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() })
 }
 
-/// The tiles rasterized on this thread so far: the tile renderer counts a frame for each.
+/// The tiles rasterized for renders on this thread so far: the tile renderer counts a frame for each.
 fn tiles_rasterized() -> u64 {
-    CACHE.with(|c| c.borrow().renderer.as_ref().map_or(0, |r| r.stamp))
+    CACHE.with(|c| c.borrow().page.renderer.as_ref().map_or(0, |r| r.stamp))
 }
 
 #[test]
@@ -639,6 +732,129 @@ fn objects_at_two_pattern_scales_keep_their_tiles_between_frames() {
         let zoomed = tiles_rasterized();
         assert!(frame(&mut r, &d, 1.0).pixels == first, "tiles scaled by {s}");
         assert_eq!(tiles_rasterized(), zoomed, "tiles scaled by {s}: back at 100%");
+    }
+}
+
+/// How many objects the renderer of swatches (when `swatch`) or of the tiles of renders keeps bounds
+/// and paths for, and whether `n` is one of them.
+fn tile_geometry(swatch: bool, n: &Arc<Node>) -> (usize, bool) {
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let r = c.kept(swatch).renderer.as_ref().expect("a tile was drawn");
+        (r.geom.len(), r.geom.contains_key(&(Arc::as_ptr(n) as usize)))
+    })
+}
+
+/// Give the pattern of `d` new art, as an edit does, and return the art it had.
+fn move_tile_art(d: &mut Document) -> std::sync::Weak<Node> {
+    let mut art = (*d.patterns[0].art[0]).clone();
+    art.transform(Affine::translate((0.25, 0.0)), false);
+    let old = std::mem::replace(&mut d.patterns[0].art, vec![Arc::new(art)]);
+    Arc::downgrade(&old[0])
+}
+
+/// The tile renderer lets go of the versions of a pattern's art that it no longer draws, whether the
+/// tiles are drawn for a page or a swatch, in one pass or in a pass for each ink plane.
+#[test]
+fn edits_of_a_pattern_do_not_pile_up_in_the_tile_renderer() {
+    type Draw = fn(&mut Renderer, &Document);
+    let page: Draw = |r, d| drop(frame(r, d, 1.0));
+    let swatch: Draw = |_, d| drop(render_pattern_swatch(d, "Checks", 20));
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for (name, draw) in [("page", page), ("swatch", swatch)] {
+            let mut d = doc_with_pattern(TileType::Grid);
+            d.color_mode = mode;
+            let mut r = Renderer::new();
+            draw(&mut r, &d);
+            let oldest = move_tile_art(&mut d);
+            for _ in 0..12 {
+                draw(&mut r, &d);
+                move_tile_art(&mut d);
+            }
+            draw(&mut r, &d);
+            let (kept, newest) = tile_geometry(name == "swatch", &d.patterns[0].art[0]);
+            assert!(newest, "{mode:?} {name}: the art drawn last stays");
+            assert!(kept <= 4, "{mode:?} {name}: {kept} versions kept");
+            assert!(oldest.upgrade().is_none(), "{mode:?} {name}: nothing keeps the art drawn first");
+        }
+    }
+}
+
+/// What the tiles of one render made stays after it, however many tiles it draws: later renders that
+/// draw from those tiles leave it alone, and so do three that draw one of the patterns again, and any
+/// number of swatches.
+#[test]
+fn a_render_keeps_what_all_its_tiles_used() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let l = d.layers[0].id;
+    for i in 0..8u8 {
+        let mut def = d.patterns[0].clone();
+        def.name = format!("Checks {i}");
+        def.art = vec![Arc::new((*def.art[0]).clone())];
+        let at = f64::from(i) * 20.0;
+        let square = shapes::rectangle(Rect::new(at, 0.0, at + 20.0, 20.0));
+        let n = Node::path(d.alloc_id(), square, Appearance::basic(pattern_paint(&def.name), Paint::None, 0.0));
+        d.patterns.push(def);
+        d.insert(Some(l), usize::MAX, n).unwrap();
+    }
+    let mut r = Renderer::new();
+    let start = tiles_rasterized();
+    for _ in 0..6 {
+        frame(&mut r, &d, 1.0);
+        assert_eq!(tiles_rasterized() - start, 9, "each tile is drawn once");
+        for p in &d.patterns {
+            render_pattern_swatch(&d, &p.name, 20).unwrap();
+        }
+        for p in &d.patterns {
+            assert!(tile_geometry(false, &p.art[0]).1, "the art of {} stays", p.name);
+        }
+    }
+    let edits = 3;
+    for edit in 1..=edits {
+        move_tile_art(&mut d);
+        frame(&mut r, &d, 1.0);
+        assert_eq!(tiles_rasterized() - start, 9 + edit, "only the edited pattern's tile is drawn again");
+        for p in &d.patterns {
+            assert!(tile_geometry(false, &p.art[0]).1, "edit {edit}: the art of {} stays", p.name);
+        }
+    }
+    // The next edit is the fourth render since the first one, whose other art is let go.
+    move_tile_art(&mut d);
+    frame(&mut r, &d, 1.0);
+    let (kept, newest) = tile_geometry(false, &d.patterns[0].art[0]);
+    assert!(newest && kept <= 4, "{kept} objects kept");
+}
+
+/// A panic while a tile is drawn drops the kept renderer. The one made in its place keeps what the
+/// tiles of a render used as long as the first one did, also when the same render goes on with it.
+#[test]
+fn a_tile_renderer_made_after_a_panic_keeps_the_last_renders_too() {
+    type Draw = fn(&mut Renderer, &Document);
+    let page: Draw = |r, d| drop(frame(r, d, 1.0));
+    let swatch: Draw = |_, d| drop(render_pattern_swatch(d, "Checks", 20));
+    for (name, draw) in [("page", page), ("swatch", swatch)] {
+        let is_swatch = name == "swatch";
+        let mut d = doc_with_pattern(TileType::Grid);
+        let mut r = Renderer::new();
+        for _ in 0..8 {
+            draw(&mut r, &d);
+            move_tile_art(&mut d);
+        }
+        // The page's tiles are drawn inside a render, swatches outside one.
+        let render = (!is_swatch).then(TileFrame::begin);
+        assert!(std::panic::catch_unwind(|| with_tile_renderer(|_| panic!("tile boom"))).is_err());
+        let first = d.patterns[0].art[0].clone();
+        draw(&mut r, &d);
+        drop(render);
+        for later in 1..=3 {
+            move_tile_art(&mut d);
+            draw(&mut r, &d);
+            assert!(tile_geometry(is_swatch, &first).1, "{name}: the first art stays after {later} later renders");
+        }
+        move_tile_art(&mut d);
+        draw(&mut r, &d);
+        let (kept, stays) = tile_geometry(is_swatch, &first);
+        assert!(!stays && kept <= 4, "{name}: the fourth later render lets the first art go, {kept} objects kept");
     }
 }
 
@@ -872,6 +1088,124 @@ fn tiles_smooth_their_images_when_the_frame_does() {
     assert_eq!(greys(false), 0, "not smoothed: black, then white");
     assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
+}
+
+/// The template layers and guides in a pattern's tile, and in the tile of a pattern that fills its
+/// art, are drawn when the frame draws them, and left out when an export or the view leaves them
+/// out. A layer with Preview off is an outline on screen only. Tiles drawn each way are kept apart.
+#[test]
+fn tiles_leave_out_the_templates_and_guides_the_frame_does() {
+    use vectorcraft_doc::LayerColor;
+    let square = |id: u64, r: Rect, c: Color| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0));
+    let layer = |id: u64, held: Node, set: &dyn Fn(&mut NodeKind)| {
+        let mut n = Node::layer(NodeId(id), "Sublayer", LayerColor::Preset(1));
+        n.children_mut().unwrap().push(Arc::new(held));
+        set(&mut n.kind);
+        Arc::new(n)
+    };
+    let notes = layer(910, square(911, Rect::new(10.0, 0.0, 20.0, 10.0), Color::rgb(0.0, 0.0, 1.0)), &|k| {
+        if let NodeKind::Layer { template, .. } = k {
+            *template = true;
+        }
+    });
+    let outlined = layer(920, square(921, Rect::new(0.0, 10.0, 10.0, 20.0), Color::rgb(0.0, 1.0, 0.0)), &|k| {
+        if let NodeKind::Layer { preview, .. } = k {
+            *preview = false;
+        }
+    });
+    let mut guide = square(930, Rect::new(12.0, 12.0, 18.0, 18.0), Color::BLACK);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let guide = Arc::new(guide);
+    let tile = |added: &[&Arc<Node>], nested: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.patterns[0].art.extend(added.iter().map(|n| (*n).clone()));
+        if nested {
+            let mut cover = square(940, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+            cover.appearance = Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0).into();
+            d.patterns.push(PatternDef::new("Outer", vec![Arc::new(cover)]));
+            let filled = d.layers[0].children().unwrap()[0].id;
+            d.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
+        }
+        d
+    };
+    let screen = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let export = RenderOptions { skip_templates: true, ..screen.clone() };
+    let no_templates = RenderOptions { hide_templates: true, ..screen.clone() };
+    let no_guides = RenderOptions { hide_guides: true, ..screen.clone() };
+    let mut r = Renderer::new();
+    let mut draw = |d: &Document, opts: &RenderOptions| r.render(d, 80, 80, Affine::scale(2.0), opts);
+    for nested in [false, true] {
+        let all = tile(&[&notes, &outlined, &guide], nested);
+        let shown = draw(&all, &screen);
+        assert_eq!(shown.pixel(30, 10), [0, 0, 255, 255], "nested {nested}: the canvas shows the template");
+        assert_eq!(shown.pixel(10, 30), [255; 4], "nested {nested}: Preview is off");
+        let exported = draw(&all, &export);
+        assert_eq!(exported.pixel(10, 30), [0, 255, 0, 255], "nested {nested}: an export ignores Preview");
+        assert!(exported.pixels == draw(&tile(&[&outlined], nested), &export).pixels, "nested {nested}: an export leaves out both");
+        assert!(draw(&all, &no_templates).pixels == draw(&tile(&[&outlined, &guide], nested), &screen).pixels, "nested {nested}: Hide Template");
+        let without_guide = draw(&tile(&[&notes, &outlined], nested), &screen);
+        assert!(shown.pixels != without_guide.pixels, "nested {nested}: the canvas shows the guide");
+        assert!(draw(&all, &no_guides).pixels == without_guide.pixels, "nested {nested}: Hide Guides");
+        assert!(draw(&all, &screen).pixels == shown.pixels, "nested {nested}: the canvas shows both again");
+    }
+}
+
+/// The tiles of patterns whose art holds nothing that a view or an export leaves out are drawn once
+/// for all of them. A template layer in the art of a symbol that the inner pattern shows makes each
+/// view that leaves it out draw its own tiles, which are kept as well.
+#[test]
+fn a_tile_that_leaving_templates_out_does_not_change_serves_every_view() {
+    use vectorcraft_doc::{LayerColor, Symbol};
+    // `repeated`: the color a Repeater gives a symbol instance paints the inner pattern.
+    let doc = |template: bool, repeated: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        let mut layer = Node::layer(NodeId(950), "Art", LayerColor::Preset(1));
+        if let NodeKind::Layer { template: is, children, .. } = &mut layer.kind {
+            *is = template;
+            children.append(&mut d.patterns[0].art);
+        }
+        d.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(Node::group(NodeId(951), vec![Arc::new(layer)])), dynamic: false });
+        let shown = Node::new(NodeId(952), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        d.patterns[0].art = vec![Arc::new(shown)];
+        let fill = if repeated { Paint::solid(Color::BLACK) } else { pattern_paint("Checks") };
+        let mut cover = Node::path(NodeId(953), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(fill, Paint::None, 0.0));
+        if repeated {
+            d.symbols.push(Symbol { name: "Cover".into(), art: Arc::new(cover), dynamic: false });
+            cover = Node::new(NodeId(954), NodeKind::SymbolInstance { symbol: "Cover".into(), xf: Affine::IDENTITY });
+            cover.extras_mut().repeater_color = Some(Box::new(pattern_paint("Checks")));
+        }
+        d.patterns.push(PatternDef::new("Outer", vec![Arc::new(cover)]));
+        let filled = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
+        d
+    };
+    let screen = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let views = [
+        screen.clone(),
+        RenderOptions { skip_templates: true, ..screen.clone() },
+        RenderOptions { hide_templates: true, ..screen.clone() },
+        RenderOptions { hide_guides: true, ..screen },
+    ];
+    for (template, repeated) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (d, mut r) = (doc(template, repeated), Renderer::new());
+        let mut draws = || {
+            views.each_ref().map(|opts| {
+                let drawn = DRAWN.get();
+                let red = is_red(r.render(&d, 80, 80, Affine::scale(2.0), opts).pixel(5, 5));
+                (red, DRAWN.get() - drawn)
+            })
+        };
+        let first = draws();
+        let shown = first.map(|(red, _)| red);
+        let case = format!("template {template}, by a Repeater's color {repeated}");
+        assert_eq!(shown, if template { [true, false, false, true] } else { [true; 4] }, "{case}");
+        let drawn = first.map(|(_, drawn)| drawn);
+        assert_eq!(drawn, if template { [2; 4] } else { [2, 0, 0, 0] }, "{case}: the outer and the inner tile");
+        let again = draws();
+        assert_eq!(again, shown.map(|red| (red, 0)), "{case}: every tile is kept");
+    }
 }
 
 /// A black-and-white colorized image (a 1-bit image mask) in a pattern's tile is drawn as the
@@ -1587,6 +1921,32 @@ fn tile_renderer_depth_survives_caught_panics() {
         assert!(r.is_err());
     }
     assert!(with_tile_renderer(|_| ()).is_some(), "depth leaked after caught panics");
+}
+
+/// A missing pattern draws its gray in a document and nothing on a separation's plate, where gray is
+/// ink. Mask art has no inks, so a missing pattern in an opacity mask masks alike on both.
+#[test]
+fn a_missing_pattern_draws_nothing_on_a_plate() {
+    let mut filled = doc_with_pattern(TileType::Grid);
+    filled.patterns.clear();
+    let mut masked = filled.clone();
+    let layer = Some(masked.layers[0].id);
+    let mask = Arc::unwrap_or_clone(masked.children_mut(layer).unwrap().remove(0));
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), black)
+        .with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    masked.insert(layer, 0, square).unwrap();
+    let on_plate = |d: &Document| {
+        let mut plate = d.clone();
+        plate.brush_plate = Some(vectorcraft_doc::BrushPlate::new(|_| {}, None));
+        plate
+    };
+    let at = |d: &Document| render(d, 1.0).pixel(100, 100);
+    assert_eq!(at(&filled), [128, 128, 128, 255]);
+    assert_eq!(at(&on_plate(&filled)), [255; 4]);
+    let half = at(&masked);
+    assert!(half[0] > 0 && half[0] < 255, "the mask's gray shows part of the square: {half:?}");
+    assert_eq!(at(&on_plate(&masked)), half);
 }
 
 #[test]

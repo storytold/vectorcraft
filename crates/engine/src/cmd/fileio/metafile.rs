@@ -71,9 +71,11 @@ pub(super) fn encode_flattening(
     let outs = if trims_inner_lobes() { with_raster_lobe_fallbacks(write) } else { write() }.map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
     // The writer makes the dots of the whole document too.
-    enc.warnings.extend(super::export::uncut_strokes_warning_over(doc, &rects, false, uncut_before).map(str::to_owned));
+    let hidden = super::export::HiddenArtwork::Omitted;
+    enc.warnings.extend(super::export::uncut_strokes_warning_over(doc, &rects, hidden, uncut_before).map(str::to_owned));
     for (b, out) in boards.into_iter().zip(outs) {
         enc.files.push((Some(b), out.bytes));
+        enc.metafile_changes_look |= out.changes_look;
         for w in out.warnings {
             if !enc.warnings.contains(&w) {
                 enc.warnings.push(w);

@@ -4,14 +4,18 @@
 //! Transitional and Strict namespaces.
 //!
 //! - The package is a ZIP archive ([`fileio::zip`]). `_rels/.rels` names the main document part
-//!   (else `word/document.xml`), and that part's relationships name its styles and theme parts
-//!   (else `styles.xml` and `theme/theme1.xml` next to it).
+//!   (else `word/document.xml`), and that part's relationships name its styles, numbering and theme
+//!   parts (else `styles.xml`, `numbering.xml` and `theme/theme1.xml` next to it).
 //! - Text: each paragraph (`w:p`) is a paragraph, and so is each table row, whose cells are
 //!   separated by tabs. A text-wrapping break (`w:br`) and a carriage return (`w:cr`) start a new
 //!   paragraph; page and column breaks are skipped. `w:tab` and `w:ptab` are tabs, and
 //!   `w:noBreakHyphen` and `w:softHyphen` are their hyphens. Text in insertions, moves, hyperlinks,
 //!   smart tags, content controls, custom XML and simple fields is read, and of a complex field,
 //!   its result.
+//! - Merged cells ([`merged`]): the text of cells merged into one is that of the first. A cell that
+//!   continues one to its left has no tab, and one that continues one above it is blank. What a covered
+//!   cell holds is left out as deleted text is: its pictures, text boxes, tables and notes with it, and
+//!   its paragraphs don't count in lists. The complex fields that begin or end in it still do.
 //! - Character formatting: the font (`w:rFonts`: `w:asciiTheme`, `w:ascii`, `w:hAnsiTheme`, then
 //!   `w:hAnsi`; a theme font is the theme's major or minor Latin font), the size, bold, italic,
 //!   underline (every style but `none`), strikethrough and double strikethrough, all caps, small
@@ -27,24 +31,62 @@
 //!   character style) and the styles it is based on, then direct formatting. Bold, italic, caps,
 //!   small caps, strikethrough and hidden text are toggle properties (§17.7.3): a style that turns
 //!   one on reverses the state the levels before it give, and direct formatting sets it.
+//! - Lists (§17.9, [`lists`]): a paragraph whose `w:numPr`, or whose style's, names a list gets the
+//!   list level's paragraph formatting and its number or bullet: as a paragraph of a VectorCraft
+//!   list when that draws the same marker, else as text. In a table the marker is always text, with
+//!   a space after it, since a row is one paragraph. The marker goes before the paragraph's first
+//!   character, so a paragraph without text has none outside a table, but is counted. A picture
+//!   bullet is an inline graphic for each character it replaces, or those characters when the picture
+//!   can't be placed, with a warning.
+//! - Pictures ([`pictures`]): each one, inline or anchored, is an inline graphic where it is in the
+//!   text, or where its anchor is. An embedded object is its preview picture.
+//! - Text boxes (`w:txbxContent`, of a DrawingML or a VML shape, in groups and drawing canvases
+//!   too): their text is placed after the main text, box after box in the order of their anchors,
+//!   each from a new paragraph and without blank paragraphs at its end. A text box inside another
+//!   comes right after it. This order is VectorCraft's own. The text of a shape in a locked canvas,
+//!   and that of a DrawingML table ([`shape_text`]), is that of a text box too.
+//! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
+//!   boxes, and their automatic marks are text, at the reference and in the note.
+//! - Headers and footers ([`headers`]): the text of each one that a section's pages show is placed
+//!   once, after the notes, and a page number in it is the result its field holds.
 //!
-//! Hidden text (`w:vanish`), deleted text, field instructions, drawings, pictures, objects, symbol
-//! characters (`w:sym`), note and comment references, headers, footers, notes, comments and list
-//! numbers are left out. A package with more than [`MAX_FILES`] files, a part that unpacks to more
-//! than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`] deep, and a document with
-//! more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
-//! [`text::MAX_TEXT`] bytes of text are refused. Tables, content controls and other containers
-//! nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
+//! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
+//! pictures and text boxes anchored in them and the notes referred to only in them, hidden shapes,
+//! the shapes themselves, charts, objects without a preview picture, symbol characters (`w:sym`),
+//! comments and their references are left out, and so are headers and footers that no page shows and
+//! the page background ([`background`]), with a warning. A package with more than [`MAX_FILES`]
+//! files, an XML part that unpacks to more than [`MAX_PART`] bytes or nests elements more than
+//! [`MAX_NESTING`] deep, and a document with more than [`MAX_BOXES`] text boxes, or whose main text,
+//! text boxes, notes, headers and footers together have more than [`MAX_PARAGRAPHS`] paragraphs,
+//! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as
+//! text and note marks included; a marker that a list draws is not text) are refused. A document is
+//! placed without its lists, notes, headers or footers when their parts can't be read, with a
+//! warning. The main part, the footnotes, the endnotes, the settings, the headers and footers, and the
+//! relationships of the theme and the numbering part that name their pictures share [`MAX_PART`] bytes
+//! unpacked ([`Room`]), in that order, and a part that doesn't fit in what the ones before it leave
+//! can't be read. Settings that only the page background asks for come after the headers and footers,
+//! whose text is placed. A document whose package lacks the numbering, styles or theme part that a
+//! relationship names is placed without what that part holds, with a warning. Tables, content controls
+//! and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested
+//! deeper.
 
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
-use vectorcraft_doc::text::Kashida;
-use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
+use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
+
+mod background;
+mod headers;
+mod lists;
+mod merged;
+mod notes;
+pub(super) mod pictures;
+mod shape_text;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -85,10 +127,27 @@ const MAX_STYLE_ID: usize = 256;
 const MAX_PARAGRAPHS: usize = 100_000;
 /// The most runs of one character formatting placed type takes from one Word document.
 const MAX_RUNS: usize = 100_000;
+/// The most text boxes placed type takes from one Word document, blank ones included.
+const MAX_BOXES: usize = 10_000;
 
 /// WordprocessingML's namespaces: Transitional, then Strict.
 const W: [&str; 2] = ["http://schemas.openxmlformats.org/wordprocessingml/2006/main", "http://purl.oclc.org/ooxml/wordprocessingml/main"];
-const DOCX_NS: Canonical<'static> = Canonical::new(&[("w", W[0]), ("w", W[1])]);
+/// The namespaces read: WordprocessingML's, and those of the drawings in it, each Transitional,
+/// then Strict.
+const DOCX_NS: Canonical<'static> = Canonical::new(&[
+    ("w", W[0]),
+    ("w", W[1]),
+    ("wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
+    ("wp", "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing"),
+    ("a", "http://schemas.openxmlformats.org/drawingml/2006/main"),
+    ("a", "http://purl.oclc.org/ooxml/drawingml/main"),
+    ("pic", "http://schemas.openxmlformats.org/drawingml/2006/picture"),
+    ("pic", "http://purl.oclc.org/ooxml/drawingml/picture"),
+    ("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
+    ("r", "http://purl.oclc.org/ooxml/officeDocument/relationships"),
+    ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+    ("v", "urn:schemas-microsoft-com:vml"),
+]);
 
 /// Is the file `name` with `bytes` a Word document: a ZIP archive named `.docx`, or one that holds
 /// `word/document.xml`?
@@ -99,8 +158,13 @@ pub(super) fn is_docx(name: &str, bytes: &[u8]) -> bool {
 }
 
 /// The text of a Word document's `bytes` (a ZIP package) with its character and paragraph
-/// formatting.
-pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
+/// formatting and its pictures, and warnings about what it changed.
+pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
+    import_within(bytes, pictures::Limits::default(), cmd)
+}
+
+/// [`import`], with its pictures within `limits`.
+fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(Story, Vec<String>)> {
     let zip = Archive::open(bytes, MAX_FILES).map_err(|e| package_error(cmd, e))?;
     let main = relationship(&zip, "", "officeDocument", cmd)?.unwrap_or_else(|| "word/document.xml".into());
     let Some(xml) = part(&zip, &main, cmd)? else { return Err(bad(cmd, "not a Word document: its package has no main document part")) };
@@ -109,19 +173,79 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
         return Err(bad(cmd, "not a Word document: its main part is not a WordprocessingML document"));
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let mut r = Reader::default();
-    let theme = relationship(&zip, &main, "theme", cmd)?.unwrap_or_else(|| format!("{folder}theme/theme1.xml"));
+    let (notes, headers);
+    // The theme and the numbering part, whose drawings the reader refers to.
+    let (mut theme_doc, mut numbering_doc) = (None, None);
+    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
+    // What is left out because the package lacks a part that a relationship names.
+    let mut missing = vec![];
+    let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
+        let Some(name) = relationship(&zip, &main, kind, cmd)? else { return Ok(format!("{folder}{default}")) };
+        if !zip.contains(&name) {
+            // The name is kept as short as a font's.
+            missing.push(format!("the Word document's {what} were left out: its package has no `{}`", font_name(&name)));
+        }
+        Ok(name)
+    };
+    let theme = named("theme", "theme/theme1.xml", "theme fonts")?;
+    let mut theme_drawings = None;
     if let Some(xml) = part(&zip, &theme, cmd)? {
-        r.theme_fonts(&parse(&xml, &theme, cmd)?);
+        let doc = &*theme_doc.insert(parse(&xml, &theme, cmd)?);
+        r.theme_fonts(doc);
+        theme_drawings = Some(doc);
     }
-    let styles = relationship(&zip, &main, "styles", cmd)?.unwrap_or_else(|| format!("{folder}styles.xml"));
+    // Read before the styles, which name its lists. A document whose numbering part can't be read
+    // is placed without its lists.
+    let lists = "list numbers, bullets and list indents";
+    let numbering = named("numbering", "numbering.xml", lists)?;
+    let (mut numbering_drawings, mut unread) = (None, None);
+    match part(&zip, &numbering, cmd).and_then(|xml| xml.map(|xml| parse(&xml, &numbering, cmd)).transpose()) {
+        Ok(Some(doc)) => {
+            let doc = &*numbering_doc.insert(doc);
+            r.numbering(doc);
+            numbering_drawings = Some(doc);
+        }
+        Ok(None) => {}
+        Err(e) => unread = Some(format!("the Word document's {lists} were left out: {}", reason(e))),
+    }
+    let styles = named("styles", "styles.xml", "styles")?;
     if let Some(xml) = part(&zip, &styles, cmd)? {
         r.styles(&parse(&xml, &styles, cmd)?);
     }
-    if let Some(body) = child(&doc, "body") {
-        r.block(body, 0);
+    let mut headers_placed = false;
+    let body = child(&doc, "body");
+    let mut room = Room::after(&zip, &main, MAX_PART);
+    // The styles tell which references are in hidden text.
+    notes = notes::read(&zip, &main, body.map(|body| r.refers(body)).unwrap_or_default(), &mut room, cmd);
+    headers = headers::read(&zip, (&main, &doc), &r.pictures, &mut room, cmd);
+    let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
+    // The pictures of the theme and the picture bullets take what the text leaves.
+    if let Some(doc) = theme_drawings {
+        r.pictures.theme(doc, &theme, &mut room, cmd);
     }
-    r.finish(cmd)
+    if let Some(doc) = numbering_drawings {
+        r.pictures.bullets(doc, &numbering, &mut room, cmd);
+    }
+    if let Some(body) = body {
+        r.notes = notes::Notes::new(&notes);
+        r.pictures.define(body);
+        r.block(body, 0);
+        r.text_boxes();
+        r.place_notes(cmd);
+        headers_placed = r.place_headers(&headers, cmd);
+    }
+    // Pictures aren't read after Cancel.
+    vectorcraft_doc::cancel::check()?;
+    let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
+    let after = r.notes.warnings().into_iter().chain(headers.warnings(headers_placed));
+    let changed = r.lists.warnings().into_iter().chain(boxes).chain(after).chain(r.pictures.warnings());
+    let warnings = missing.into_iter().chain(unread).chain(changed).chain(background).collect();
+    Ok((r.finish(cmd)?, warnings))
+}
+
+/// Why a part can't be read.
+fn reason(e: EngineError) -> String {
+    if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() }
 }
 
 /// The error for a package (or a part of it) the ZIP reader can't read.
@@ -144,7 +268,23 @@ fn package_error(cmd: &str, e: ReadError) -> EngineError {
 /// The part `name` of the package as text (UTF-8, or UTF-16 with a byte-order mark); None: the
 /// package has no such part.
 fn part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
-    let Some(bytes) = zip.read(name, MAX_PART).map_err(|e| package_error(cmd, e))? else { return Ok(None) };
+    text_of(zip.read(name, MAX_PART), name, cmd)
+}
+
+/// [`part`], unpacked no further than the size the package gives it: one that unpacks to more is
+/// damaged.
+fn sized_part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
+    let size = zip.size(name).unwrap_or_default().min(MAX_PART);
+    let bytes = zip.read(name, size).map_err(|e| match e {
+        ReadError::TooLarge(name) if size < MAX_PART => ReadError::Damaged(name),
+        e => e,
+    });
+    text_of(bytes, name, cmd)
+}
+
+/// The text of the part `name`, whose bytes the package gives as `read`.
+fn text_of(read: std::result::Result<Option<Vec<u8>>, ReadError>, name: &str, cmd: &str) -> Result<Option<String>> {
+    let Some(bytes) = read.map_err(|e| package_error(cmd, e))? else { return Ok(None) };
     let utf16 = |rest: &[u8], le: bool| -> String {
         let units = rest.as_chunks::<2>().0.iter().map(|&c| if le { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) });
         char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
@@ -156,6 +296,84 @@ fn part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
         _ => std::str::from_utf8(&bytes).map(str::to_string),
     };
     text.map(Some).map_err(|_| bad(cmd, format!("`{name}` in the Word document is not UTF-8 or UTF-16 text")))
+}
+
+/// What the settings part (§17.15.1.78) says of how the document's pages look.
+#[derive(Clone, Copy, Default)]
+struct Settings {
+    /// Even pages have headers and footers of their own (`w:evenAndOddHeaders`, §17.10.1).
+    even_and_odd: bool,
+    /// The pages show the document's background (`w:displayBackgroundShape`, §17.15.1.25).
+    background: bool,
+}
+
+/// How much the parts that hold a document's text can unpack to together.
+struct Room {
+    /// The bytes for all of them, and the ones left.
+    most: usize,
+    left: usize,
+    /// The settings, or why they can't be read, once they have been asked for.
+    settings: Option<std::result::Result<Settings, String>>,
+}
+
+impl Room {
+    /// What the main part `main` leaves of `most` bytes.
+    fn after(zip: &Archive, main: &str, most: usize) -> Self {
+        Self { most, left: most.saturating_sub(zip.size(main).unwrap_or_default()), settings: None }
+    }
+
+    /// Takes the bytes of the relationships of the part `source`; false when they don't fit.
+    fn take_rels(&mut self, zip: &Archive, source: &str) -> bool {
+        let size = zip.work(&rels_part(source).1).unwrap_or_default();
+        self.left.checked_sub(size).map(|left| self.left = left).is_some()
+    }
+
+    /// The settings of the document whose main part is `main`, read the first time they are asked
+    /// for. An error is why they can't be read.
+    fn settings(&mut self, zip: &Archive, main: &str, cmd: &str) -> std::result::Result<Settings, String> {
+        if let Some(settings) = &self.settings {
+            return settings.clone();
+        }
+        let settings = self.read_settings(zip, main, cmd);
+        self.settings = Some(settings.clone());
+        settings
+    }
+
+    fn read_settings(&mut self, zip: &Archive, main: &str, cmd: &str) -> std::result::Result<Settings, String> {
+        let name = match relationship(zip, main, "settings", cmd).map_err(reason)? {
+            Some(name) => name,
+            None => {
+                let name = format!("{}settings.xml", rels_part(main).0);
+                if !zip.contains(&name) {
+                    return Ok(Settings::default());
+                }
+                name
+            }
+        };
+        let settings = self.read(zip, &name, &["settings"], "the document's settings", cmd)?;
+        let is_on = |name: &str| child(&settings, name).is_some_and(on);
+        Ok(Settings { even_and_odd: is_on("evenAndOddHeaders"), background: is_on("displayBackgroundShape") })
+    }
+
+    /// The XML of the part `name`, which holds `what` when its root is one of the WordprocessingML
+    /// elements `roots`. It takes the bytes of the part and of its relationships. An error is why the
+    /// part can't be read.
+    fn read(&mut self, zip: &Archive, name: &str, roots: &[&str], what: &str, cmd: &str) -> std::result::Result<El, String> {
+        // The name is kept as short as a font's.
+        let shown = font_name(name);
+        let Some(size) = zip.work(name) else { return Err(format!("its package has no `{shown}`")) };
+        let size = size.saturating_add(zip.work(&rels_part(name).1).unwrap_or_default());
+        let Some(left) = self.left.checked_sub(size) else {
+            return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", self.most >> 20));
+        };
+        self.left = left;
+        let xml = sized_part(zip, name, cmd).map_err(reason)?.unwrap_or_default();
+        let doc = parse(&xml, name, cmd).map_err(reason)?;
+        if !local(&doc).is_some_and(|root| roots.contains(&root)) {
+            return Err(format!("`{shown}` doesn't hold {what}"));
+        }
+        Ok(doc)
+    }
 }
 
 /// The XML of the part `name`.
@@ -178,8 +396,7 @@ fn parse(xml: &str, name: &str, cmd: &str) -> Result<El> {
 /// `/{kind}` points to; None when the package has no relationships part for `source` or it names
 /// no such part.
 fn relationship(zip: &Archive, source: &str, kind: &str, cmd: &str) -> Result<Option<String>> {
-    let (folder, file) = source.rfind('/').map_or(("", source), |i| (source.get(..=i).unwrap_or_default(), source.get(i + 1..).unwrap_or_default()));
-    let rels = format!("{folder}_rels/{file}.rels");
+    let (folder, rels) = rels_part(source);
     let Some(xml) = part(zip, &rels, cmd)? else { return Ok(None) };
     let doc = parse(&xml, &rels, cmd)?;
     let target = doc
@@ -188,6 +405,12 @@ fn relationship(zip: &Archive, source: &str, kind: &str, cmd: &str) -> Result<Op
         .find(|n| n.attr("Type").is_some_and(|t| t.rsplit('/').next() == Some(kind)))
         .and_then(|n| n.attr("Target"));
     Ok(target.map(|t| resolve(folder, t)))
+}
+
+/// The folder of part `source` (`""` or ending in `/`), and the name of its relationships part.
+fn rels_part(source: &str) -> (&str, String) {
+    let (folder, file) = source.rfind('/').map_or(("", source), |i| (source.get(..=i).unwrap_or_default(), source.get(i + 1..).unwrap_or_default()));
+    (folder, format!("{folder}_rels/{file}.rels"))
 }
 
 /// The part name `target` gives, relative to the folder `folder` (`""` or ending in `/`).
@@ -246,6 +469,16 @@ fn twips(n: &El, name: &str) -> Option<f64> {
     attr(n, name).and_then(|v| measure(v, 20.0))
 }
 
+/// The red, green and blue of a color written as six hexadecimal digits.
+fn hex(v: &str) -> Option<[u8; 3]> {
+    let v = v.trim();
+    if v.len() != 6 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| v.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
 /// Half points.
 fn half_points(n: &El) -> Option<f64> {
     attr(n, "val").and_then(|v| measure(v, 2.0))
@@ -297,6 +530,10 @@ struct Chars {
     script: Script,
     shift: f64,
     color: Option<[u8; 3]>,
+    /// The number of the picture that the one character with this formatting is.
+    picture: Option<usize>,
+    /// That picture is the marker of a list.
+    marker: bool,
 }
 
 impl Chars {
@@ -339,6 +576,15 @@ enum Align {
     End,
 }
 
+/// The list one level of the style hierarchy puts a paragraph in (`w:numPr`).
+#[derive(Clone, Copy, Debug, Default)]
+struct NumProps {
+    /// The list instance's number in [`lists::Lists`]. Some(None): no list.
+    num: Option<Option<usize>>,
+    /// The paragraph's level in its list, 0 to 8.
+    level: Option<usize>,
+}
+
 /// The paragraph properties one level of the style hierarchy sets; lengths in twips.
 #[derive(Clone, Copy, Debug, Default)]
 struct ParaProps {
@@ -351,6 +597,7 @@ struct ParaProps {
     before: Option<f64>,
     after: Option<f64>,
     bidi: Option<bool>,
+    numbering: NumProps,
 }
 
 /// Paragraph formatting; lengths in twips.
@@ -363,9 +610,22 @@ struct Para {
     before: f64,
     after: f64,
     rtl: Option<bool>,
+    /// The list that draws the paragraph's marker; a numbered one starts at the paragraph's number.
+    list: Option<ParaList>,
+    /// The paragraph starts with a marker placed as text and a tab, which goes to its start indent.
+    marker_tab: bool,
+    /// The paragraph's marker ends where the first line starts and a tab goes after it, so
+    /// [`text::area_text`] starts the line further out by the marker's width.
+    right_marker: bool,
 }
 
 impl Para {
+    /// This formatting for the text after a line break in a paragraph with a list marker: without
+    /// the marker, and starting at the start indent like the paragraph's other lines.
+    fn after_break(self) -> Self {
+        Self { first: 0.0, list: None, marker_tab: false, right_marker: false, ..self }
+    }
+
     fn apply(&mut self, p: &ParaProps) {
         self.align = p.align.unwrap_or(self.align);
         self.start = p.start.unwrap_or(self.start);
@@ -378,19 +638,49 @@ impl Para {
 }
 
 /// A style of the styles part.
+#[derive(Clone)]
 struct Style {
     based_on: Option<String>,
     run: RunProps,
     para: ParaProps,
 }
 
+/// Where a story (the main text, a text box, a note, a header or a footer) starts in what a
+/// [`Reader`] has read.
+#[derive(Clone, Copy, Default)]
+struct StoryStart {
+    /// The bytes of text and the ended paragraphs before it.
+    len: usize,
+    paras: usize,
+    /// The paragraph before it, whose break is not yet written.
+    pending: Option<(Para, Chars)>,
+}
+
+/// What a [`Reader`] has read and dropped again: the blank ends of stories. It counts towards the
+/// limits as what is kept does.
 #[derive(Default)]
-struct Reader {
+struct Dropped {
+    /// The bytes of text.
+    len: usize,
+    /// The ended paragraphs.
+    paras: usize,
+    /// The runs of one character formatting.
+    runs: usize,
+    /// The formatting of the last paragraph mark dropped with no text before it. `runs` counts its
+    /// run, in which the next text can go on.
+    mark: Option<Chars>,
+}
+
+#[derive(Default)]
+struct Reader<'a> {
     /// The theme's major and minor Latin fonts.
     theme: [Option<String>; 2],
     fonts: Vec<String>,
     font_numbers: HashMap<String, usize>,
     styles: HashMap<String, Style>,
+    lists: lists::Lists,
+    pictures: pictures::Drawings<'a>,
+    notes: notes::Notes<'a>,
     default_run: RunProps,
     default_para: ParaProps,
     /// The default paragraph style's id.
@@ -401,9 +691,19 @@ struct Reader {
     /// and direct formatting.
     para: Para,
     base: Chars,
+    /// Its mark's formatting, which its list marker takes.
+    mark: Chars,
+    /// Its list instance and level, until its marker is placed.
+    numbered: Option<(usize, usize)>,
+    /// Its marker has been placed.
+    marked: bool,
+    /// How many tables the paragraph is in.
+    tables: usize,
     /// A paragraph that has ended (its formatting and its mark's): its break goes before the
     /// next text.
     pending: Option<(Para, Chars)>,
+    /// A paragraph that goes on in the next one, since its mark is hidden or deleted.
+    joined: Option<(Para, Chars)>,
     /// The last cell's paragraph, which its row's break ends.
     cell_end: Option<(Para, Chars)>,
     /// A cell just ended: a tab goes before the next character of its row.
@@ -418,11 +718,21 @@ struct Reader {
     len: usize,
     /// The formatting of each paragraph that has ended.
     paras: Vec<Para>,
-    /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`] or [`text::MAX_TEXT`].
+    /// What is no longer in `spans` and `paras`.
+    dropped: Dropped,
+    /// The story being read.
+    story: StoryStart,
+    /// The text boxes found in the story being read, in the order of their anchors.
+    boxes: Vec<&'a El>,
+    /// How many text boxes have been found.
+    box_count: usize,
+    /// A text box with text or a picture has been placed.
+    boxes_placed: bool,
+    /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`], [`MAX_BOXES`] or [`text::MAX_TEXT`].
     full: bool,
 }
 
-impl Reader {
+impl<'a> Reader<'a> {
     /// The major and minor fonts of a theme part's font scheme.
     fn theme_fonts(&mut self, doc: &El) {
         for (slot, scheme) in self.theme.iter_mut().zip(["majorFont", "minorFont"]) {
@@ -446,7 +756,7 @@ impl Reader {
                         self.default_run = self.run_props(rpr);
                     }
                     if let Some(ppr) = props("pPrDefault", "pPr") {
-                        self.default_para = para_props(ppr);
+                        self.default_para = self.para_props(ppr, None);
                     }
                 }
                 Some("style") if self.styles.len() < MAX_STYLES => {
@@ -460,7 +770,7 @@ impl Reader {
                         default.get_or_insert_with(|| id.to_string());
                     }
                     let run = child(n, "rPr").map(|r| self.run_props(r)).unwrap_or_default();
-                    let para = child(n, "pPr").map(para_props).unwrap_or_default();
+                    let para = child(n, "pPr").map(|p| self.para_props(p, Some(id))).unwrap_or_default();
                     let based_on = child(n, "basedOn").and_then(|b| attr(b, "val")).filter(|v| v.len() <= MAX_STYLE_ID).map(str::to_string);
                     self.styles.entry(id.to_string()).or_insert(Style { based_on, run, para });
                 }
@@ -496,6 +806,11 @@ impl Reader {
             .or_else(|| attr(n, "hAnsiTheme").and_then(theme))
             .or_else(|| attr(n, "hAnsi"))
             .map(font_name)?;
+        self.font_number(name)
+    }
+
+    /// The number of the font `name`. None: it has no name, or is past [`MAX_FONTS`].
+    fn font_number(&mut self, name: String) -> Option<usize> {
         if name.is_empty() {
             return None;
         }
@@ -535,14 +850,6 @@ impl Reader {
                 Some("position") => p.shift = half_points(n).or(p.shift),
                 Some("sz") => p.half_points = half_points(n).filter(|v| *v > 0.0).or(p.half_points),
                 Some("color") => {
-                    let hex = |v: &str| -> Option<[u8; 3]> {
-                        let v = v.trim();
-                        if v.len() != 6 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return None;
-                        }
-                        let byte = |i: usize| v.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
-                        Some([byte(0)?, byte(2)?, byte(4)?])
-                    };
                     p.color = match attr(n, "val") {
                         Some("auto") => Some(None),
                         Some(v) => hex(v).map(Some).or(p.color),
@@ -555,8 +862,13 @@ impl Reader {
         p
     }
 
+    /// The paragraph properties of a `w:pPr` element (`style`: the id of the style it is in).
+    fn para_props(&self, ppr: &El, style: Option<&str>) -> ParaProps {
+        ParaProps { numbering: self.num_props(ppr, style), ..para_props(ppr) }
+    }
+
     /// The paragraphs, tables and containers of them that are `n`'s children.
-    fn block(&mut self, n: &El, depth: usize) {
+    fn block(&mut self, n: &'a El, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
@@ -579,13 +891,63 @@ impl Reader {
     }
 
     /// A table: each row a paragraph, its cells separated by tabs.
-    fn table(&mut self, tbl: &El, depth: usize) {
-        for row in items(tbl, "tr", depth) {
-            for cell in items(row, "tc", depth) {
+    fn table(&mut self, tbl: &'a El, depth: usize) {
+        let rows = merged::word_rows(tbl, depth);
+        if rows.is_empty() {
+            return;
+        }
+        // A paragraph with a hidden or deleted mark doesn't go on in a table.
+        let joined = self.joined.take();
+        if self.in_line() {
+            self.pending = self.pending.or(joined);
+        }
+        let blank = self.default_paragraph();
+        self.rows(rows, blank, |r, cell| r.block(cell, depth + 1));
+    }
+
+    /// The formatting of an empty paragraph in the default paragraph style, and of its mark.
+    fn default_paragraph(&self) -> (Para, Chars) {
+        let (mut para, mut mark) = (Para::default(), Chars::default());
+        para.apply(&self.default_para);
+        mark.apply(&self.default_run, true);
+        for s in self.chain(self.default_style.as_deref()) {
+            para.apply(&s.para);
+            mark.apply(&s.run, true);
+        }
+        (para, mark)
+    }
+
+    /// The rows of a table, each a paragraph whose cells, which `read` reads, are separated by tabs. A
+    /// covered cell takes the formatting of the cell before it in its row, and `blank` has that of the
+    /// first one.
+    fn rows<'e>(&mut self, rows: merged::Rows<'e>, blank: (Para, Chars), read: impl Fn(&mut Self, &'e El)) {
+        for row in rows {
+            for merged::Place { cell, covered } in row {
+                if self.full {
+                    return;
+                }
                 self.flush();
-                self.block(cell, depth + 1);
-                // The cell's last paragraph goes on in the next cell, after a tab.
-                let end = self.pending.take();
+                self.tables += 1;
+                match cell {
+                    Some(cell) => read(self, cell),
+                    None => {
+                        // No line is drawn along the tab to a blank cell.
+                        let (para, mark) = self.cell_end.unwrap_or(blank);
+                        self.pending = Some((para, Chars { underline: false, strike: false, dstrike: false, ..mark }));
+                    }
+                }
+                for cell in covered {
+                    self.field_characters(cell, 0);
+                }
+                // The cell's last paragraph goes on in the next cell, after a tab, whether or not
+                // its mark is hidden.
+                let joined = self.joined.take();
+                if joined.is_some() {
+                    self.flush();
+                    self.marker(true);
+                }
+                self.tables -= 1;
+                let end = self.pending.take().or(joined);
                 if self.cell_tab
                     && let Some((_, mark)) = end
                 {
@@ -600,8 +962,9 @@ impl Reader {
     }
 
     /// A paragraph.
-    fn paragraph(&mut self, p: &El, depth: usize) {
+    fn paragraph(&mut self, p: &'a El, depth: usize) {
         self.flush();
+        let joined = self.joined.take().is_some();
         let ppr = child(p, "pPr");
         let style = ppr
             .and_then(|n| child(n, "pStyle"))
@@ -609,35 +972,171 @@ impl Reader {
             .filter(|v| v.len() <= MAX_STYLE_ID)
             .map(str::to_string)
             .or_else(|| self.default_style.clone());
-        let mut para = Para::default();
-        para.apply(&self.default_para);
         let mut base = Chars::default();
         base.apply(&self.default_run, true);
+        let mut levels = vec![self.default_para];
         for s in self.chain(style.as_deref()) {
-            para.apply(&s.para);
+            levels.push(s.para);
             base.apply(&s.run, true);
         }
-        if let Some(n) = ppr {
-            para.apply(&para_props(n));
+        levels.extend(ppr.map(|n| self.para_props(n, None)));
+        // The list's level formats the paragraph before the level of the hierarchy that puts the
+        // paragraph in the list does. `w:numId` and `w:ilvl` are inherited apart (§17.7.2): a
+        // paragraph that names only another list keeps its style's level, or is at that list's first
+        // level when the list doesn't have the style's.
+        let (mut num, mut list_level, mut set_by) = (None, 0, None);
+        for (i, props) in levels.iter().enumerate() {
+            let NumProps { num: n, level } = props.numbering;
+            if n.is_some() || level.is_some() {
+                num = n.unwrap_or(num);
+                let missing = num.is_some_and(|n| self.lists.para(n, list_level).is_none());
+                list_level = level.unwrap_or(if missing { 0 } else { list_level });
+                set_by = Some(i);
+            }
         }
-        (self.para, self.base) = (para, base);
-        self.inline(p, depth + 1);
+        let mut para = Para::default();
+        for (i, props) in levels.iter().enumerate() {
+            // A table row has one paragraph for all its cells, which no cell's list indents.
+            if set_by == Some(i)
+                && self.tables == 0
+                && let Some(p) = num.and_then(|n| self.lists.para(n, list_level))
+            {
+                para.apply(p);
+            }
+            para.apply(props);
+        }
         // The paragraph mark's run properties are direct formatting over the paragraph style's.
         let mut mark = base;
         if let Some(rpr) = ppr.and_then(|n| child(n, "rPr")) {
             let props = self.run_props(rpr);
             mark.apply(&props, false);
+            // A paragraph whose mark was deleted or moved away with Track Changes goes on in the
+            // next one, as one whose mark is hidden does.
+            mark.hidden |= ["del", "moveFrom"].into_iter().any(|name| child(rpr, name).is_some());
         }
+        // Text that goes on after a hidden paragraph mark keeps the marker its line starts with, or
+        // none after a line break, and the indents that go with it.
+        if self.marked && joined {
+            let line = self.para;
+            (para.list, para.marker_tab, para.rtl) = (line.list, line.marker_tab, line.rtl.or(para.rtl));
+            (para.start, para.end, para.first, para.right_marker) = (line.start, line.end, line.first, line.right_marker);
+            self.numbered = None;
+        } else {
+            self.numbered = num.map(|n| (n, list_level));
+            self.marked = false;
+        }
+        (self.para, self.base, self.mark) = (para, base, mark);
+        self.inline(p, depth + 1);
         // A line break at the paragraph's end is written before the paragraph ends, and a hidden
         // paragraph mark joins the paragraph to the next.
         if !mark.hidden {
             self.flush();
-            self.pending = Some((para, mark));
+            self.marker(true);
+            self.pending = Some((self.para, mark));
+        } else {
+            self.joined = Some((self.para, mark));
+        }
+    }
+
+    /// Has the paragraph or cell being written got text on its line?
+    fn in_line(&self) -> bool {
+        !self.cell_tab && self.spans.last().is_some_and(|(s, _)| !s.ends_with('\n'))
+    }
+
+    /// Places the marker of the paragraph being read, if it is in a list and its marker isn't
+    /// placed yet, before its first character (`empty`: at the end of a paragraph without text). A
+    /// marker that would be text in the middle of a line, after a hidden paragraph mark, is left out.
+    fn marker(&mut self, empty: bool) {
+        let Some((num, level)) = self.numbered.take() else { return };
+        let Some(mut m) = self.lists.marker(num, level, self.mark.font, &self.fonts) else { return };
+        let in_table = self.tables > 0;
+        self.marked = true;
+        let mut picture = None;
+        if let Some((bullet, characters)) = m.picture {
+            if self.in_line() || (empty && !in_table) {
+                // The marker isn't placed, and no list draws one like it.
+                m.list = None;
+            } else {
+                picture = self.pictures.bullet(bullet, characters);
+                if picture.is_none() {
+                    // The characters are placed after all.
+                    self.lists.tell(m.changed);
+                }
+            }
+            if picture.is_some() {
+                // How wide a picture is isn't known here, so its marker starts where the first line
+                // does, whichever side of that its level puts it on.
+                (m.list, m.right) = (None, false);
+                m.text = std::iter::repeat_n(INLINE_CHAR, characters).collect();
+            }
+        }
+        if m.text.is_empty() {
+            // The tab after a blank marker takes the first line's text to the start indent.
+            if !in_table && m.suffix == "\t" {
+                self.para.first = self.para.first.max(0.0);
+            }
+            return;
+        }
+        // A paragraph with a marker is left to right unless it says otherwise, whatever script its
+        // text starts in, so that its marker is on that side.
+        let direction = self.para.rtl.or(Some(false));
+        if !in_table && m.list.is_some() {
+            self.para.rtl = direction;
+            self.para.list = m.list;
+            self.para.right_marker = m.right;
+            return;
+        }
+        if self.in_line() {
+            // The line has no marker to hang before the start indent.
+            if !in_table {
+                self.para.first = self.para.first.max(0.0);
+            }
+            return;
+        }
+        if !in_table {
+            if empty {
+                return;
+            }
+            self.para.rtl = direction;
+        }
+        let rtl = self.para.rtl == Some(true);
+        // In right-aligned type a tab would leave the marker at the left edge, away from its text,
+        // and in a right-to-left paragraph its width would follow the length of the text.
+        let spaced = in_table || rtl || matches!(self.para.align, Align::Right | Align::End);
+        if !in_table {
+            self.para.marker_tab = m.suffix == "\t" && !spaced;
+            self.para.right_marker = m.right && self.para.marker_tab;
+            // Only a list's first line hangs at the right of a right-to-left paragraph.
+            if rtl {
+                self.para.first = self.para.first.max(0.0);
+            }
+        }
+        let mut chars = self.mark;
+        if m.not_in_mark_font {
+            let symbol = |i: &usize| self.fonts.get(*i).is_some_and(|f| lists::symbol_font(f).is_some());
+            chars.font = self.base.font.filter(|i| !symbol(i));
+        }
+        chars.apply(&m.run, false);
+        // The marker isn't underlined or hidden like the paragraph's mark.
+        (chars.underline, chars.hidden) = (m.run.underline.unwrap_or_default(), false);
+        if std::mem::take(&mut self.cell_tab) {
+            self.push('\t', chars);
+        }
+        let suffix = match m.suffix {
+            _ if empty => "",
+            "\t" if spaced => " ",
+            s => s,
+        };
+        for c in m.text.chars() {
+            self.push(c, Chars { picture, marker: picture.is_some(), ..chars });
+        }
+        for c in suffix.chars() {
+            self.push(c, chars);
         }
     }
 
     /// The runs of a paragraph, and the containers of runs in it.
-    fn inline(&mut self, n: &El, depth: usize) {
+    fn inline(&mut self, n: &'a El, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
@@ -656,7 +1155,7 @@ impl Reader {
     }
 
     /// A run.
-    fn run(&mut self, r: &El) {
+    fn run(&mut self, r: &'a El) {
         let rpr = child(r, "rPr");
         let mut chars = self.base;
         let style = rpr
@@ -674,8 +1173,9 @@ impl Reader {
         for c in r.elements() {
             match local(c) {
                 Some("t") => {
+                    // A line end in the XML is a space: only `w:br` and `w:cr` break the line.
                     for ch in c.text().chars() {
-                        self.put(ch, chars);
+                        self.put(if matches!(ch, '\n' | '\r') { ' ' } else { ch }, chars);
                     }
                 }
                 Some("tab" | "ptab") => self.put('\t', chars),
@@ -683,23 +1183,177 @@ impl Reader {
                 Some("softHyphen") => self.put('\u{AD}', chars),
                 Some("br") if matches!(attr(c, "type"), None | Some("textWrapping")) => self.line_break(chars),
                 Some("cr") => self.line_break(chars),
-                Some("fldChar") => match attr(c, "fldCharType") {
-                    Some("begin") if self.fields.len() < MAX_DEPTH => self.fields.push(true),
-                    Some("begin") => self.field_overflow += 1,
-                    Some("separate") if self.field_overflow == 0 => {
-                        if let Some(instructions) = self.fields.last_mut() {
-                            *instructions = false;
-                        }
+                Some("fldChar") => self.field_character(c),
+                Some("footnoteReference" | "endnoteReference" | "footnoteRef" | "endnoteRef") if !self.skipped(&chars) => {
+                    for ch in self.notes.number(c).unwrap_or_default().chars() {
+                        self.put(ch, chars);
                     }
-                    Some("end") if self.field_overflow > 0 => self.field_overflow -= 1,
-                    Some("end") => {
-                        self.fields.pop();
+                }
+                // A hidden picture's file isn't read.
+                Some("drawing" | "pict" | "object") | None if !self.skipped(&chars) => {
+                    let found = self.pictures.read(c);
+                    for picture in found.pictures {
+                        self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
                     }
-                    _ => {}
-                },
+                    self.box_count += found.boxes.len();
+                    self.full |= self.box_count > MAX_BOXES;
+                    self.boxes.extend(found.boxes);
+                }
                 _ => {}
             }
         }
+    }
+
+    /// The field character `n` (`w:fldChar`) begins a field, ends its instructions or ends it.
+    fn field_character(&mut self, n: &El) {
+        match attr(n, "fldCharType") {
+            Some("begin") if self.fields.len() < MAX_DEPTH => self.fields.push(true),
+            Some("begin") => self.field_overflow += 1,
+            Some("separate") if self.field_overflow == 0 => {
+                if let Some(instructions) = self.fields.last_mut() {
+                    *instructions = false;
+                }
+            }
+            Some("end") if self.field_overflow > 0 => self.field_overflow -= 1,
+            Some("end") => {
+                self.fields.pop();
+            }
+            _ => {}
+        }
+    }
+
+    /// The field characters in `n`, a covered cell or a part of one, whose text isn't read: a field can
+    /// begin in one cell and end in another. The ones in deleted text and in drawings aren't read, as in
+    /// a cell that is.
+    fn field_characters(&mut self, n: &El, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for c in n.elements() {
+            match local(c) {
+                Some("fldChar") => self.field_character(c),
+                Some("r") => self.field_characters(c, depth),
+                Some("p" | "hyperlink" | "ins" | "moveTo" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo") => {
+                    self.field_characters(c, depth + 1);
+                }
+                Some("sdt") => {
+                    if let Some(content) = child(c, "sdtContent") {
+                        self.field_characters(content, depth + 1);
+                    }
+                }
+                Some("tbl") => {
+                    for merged::Place { cell, covered } in merged::word_rows(c, depth).into_iter().flatten() {
+                        for cell in cell.into_iter().chain(covered) {
+                            self.field_characters(cell, depth + 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Ends the story being read and reads the text boxes found in it, each followed by the ones
+    /// anchored in its own text.
+    fn text_boxes(&mut self) {
+        if self.boxes.is_empty() {
+            return;
+        }
+        self.end_story();
+        // The next text box is the last one.
+        let mut boxes: Vec<&'a El> = self.boxes.drain(..).rev().collect();
+        while !self.full
+            && let Some(content) = boxes.pop()
+        {
+            match content.name.as_str() {
+                "a:txBody" => self.shape_text(content),
+                "a:tbl" => self.shape_table(content),
+                _ => self.block(content, 0),
+            }
+            self.boxes_placed |= self.end_story();
+            boxes.extend(self.boxes.drain(..).rev());
+        }
+    }
+
+    /// Ends the story being read: its open fields end with it, the blank paragraphs at its end are
+    /// dropped, and the next story starts a paragraph. Does the story have text or a picture?
+    fn end_story(&mut self) -> bool {
+        // Past a limit nothing is placed, and `len` counts text that isn't in `spans`.
+        if self.full {
+            return false;
+        }
+        self.fields.clear();
+        self.field_overflow = 0;
+        // The paragraph a hidden mark ends doesn't go on in the next story.
+        let joined = self.joined.take().map(|(_, mark)| (self.para, mark));
+        let last = self.pending.take().or(joined);
+        let from = self.story;
+        // The first of the breaks after the story's last text: its place, its formatting, and the
+        // number of breaks from it on.
+        let mut cut: Option<(usize, Chars, usize)> = None;
+        let (mut breaks, mut blank, mut end) = (0, true, self.len);
+        'story: for (s, chars) in self.spans.iter().rev() {
+            for c in s.chars().rev() {
+                if end <= from.len {
+                    break 'story;
+                }
+                end -= c.len_utf8();
+                if c == '\n' {
+                    breaks += 1;
+                    cut = Some((end, *chars, breaks));
+                } else if !c.is_whitespace() {
+                    blank = false;
+                    break 'story;
+                }
+            }
+        }
+        if blank {
+            // Nothing of the story is kept.
+            if from.pending.is_none() {
+                // No text is before the story, so no paragraph break is written again before the
+                // next text. The story's last paragraph and its break count here, and so do its first
+                // run and the break's, unless the break goes on in the run before it.
+                let run = self.spans.last().map(|(_, chars)| *chars).or(self.dropped.mark);
+                self.dropped.runs += usize::from(!self.spans.is_empty());
+                if let Some((_, mark)) = last {
+                    self.dropped.paras += 1;
+                    self.dropped.len += 1;
+                    self.dropped.runs += usize::from(run != Some(mark));
+                    self.dropped.mark = Some(mark);
+                }
+            }
+            self.keep(from.len, from.paras);
+            self.full |= self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS;
+            self.pending = from.pending;
+        } else if let Some((len, mark, breaks)) = cut {
+            let paras = self.paras.len().saturating_sub(breaks);
+            self.pending = self.paras.get(paras).map(|para| (*para, mark));
+            self.keep(len, paras);
+        } else {
+            self.pending = Some(last.unwrap_or((self.para, self.mark)));
+        }
+        self.story = StoryStart { len: self.len, paras: self.paras.len(), pending: self.pending };
+        !blank
+    }
+
+    /// Drops what was read after the first `len` bytes of text and the first `paras` paragraphs. It
+    /// still counts towards the limits.
+    fn keep(&mut self, len: usize, paras: usize) {
+        self.dropped.len += self.len.saturating_sub(len);
+        self.dropped.paras += self.paras.len().saturating_sub(paras);
+        while self.len > len
+            && let Some((s, _)) = self.spans.last_mut()
+        {
+            let kept = s.len().saturating_sub(self.len - len);
+            self.len -= s.len() - kept;
+            s.truncate(kept);
+            // The run at `len` starts with the paragraph break that is written again before the next
+            // text, and counts then. [`Self::end_story`] counts one that no break starts.
+            if self.spans.pop_if(|(s, _)| s.is_empty()).is_some() && self.len > len {
+                self.dropped.runs += 1;
+            }
+        }
+        self.paras.truncate(paras);
     }
 
     /// Text is not read: hidden, or a field's instructions.
@@ -713,25 +1367,30 @@ impl Reader {
             return;
         }
         self.flush();
+        self.marker(false);
         if std::mem::take(&mut self.cell_tab) {
-            self.push('\t', chars);
+            self.push('\t', Chars { picture: None, ..chars });
         }
         self.push(c, chars);
     }
 
-    /// A line break: the rest of the paragraph is a new paragraph in the same formatting.
+    /// A line break: the rest of the paragraph is a new paragraph in the same formatting, without
+    /// the paragraph's list marker.
     fn line_break(&mut self, chars: Chars) {
         if self.skipped(&chars) {
             return;
         }
         self.flush();
         self.pending = Some((self.para, chars));
+        if self.marked {
+            self.para = self.para.after_break();
+        }
     }
 
     /// Writes the break of the paragraph that has ended.
     fn flush(&mut self) {
         let Some((para, mark)) = self.pending.take() else { return };
-        if self.paras.len() >= MAX_PARAGRAPHS {
+        if self.paras.len() + self.dropped.paras >= MAX_PARAGRAPHS {
             self.full = true;
             return;
         }
@@ -746,13 +1405,18 @@ impl Reader {
     /// Adds `c` to the text in formatting `chars`.
     fn push(&mut self, c: char, chars: Chars) {
         self.len += c.len_utf8();
-        if self.len > text::MAX_TEXT {
+        if self.len + self.dropped.len > text::MAX_TEXT {
             self.full = true;
             return;
         }
-        let runs = self.spans.len();
+        let runs = self.spans.len() + self.dropped.runs;
         match self.spans.last_mut() {
-            Some((s, f)) if *f == chars => s.push(c),
+            Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
+            // It goes on in the run of the dropped break before it, which is counted in `spans` now.
+            None if self.dropped.mark == Some(chars) && runs <= MAX_RUNS => {
+                self.dropped.runs = self.dropped.runs.saturating_sub(1);
+                self.spans.push((c.to_string(), chars));
+            }
             _ if runs >= MAX_RUNS => self.full = true,
             _ => self.spans.push((c.to_string(), chars)),
         }
@@ -793,17 +1457,26 @@ impl Reader {
 
     /// The text read, without blank paragraphs at its end, and each paragraph's attributes.
     fn finish(mut self, cmd: &str) -> Result<Story> {
-        if self.full {
-            return Err(bad(
+        let too_much = || {
+            bad(
                 cmd,
                 format!(
-                    "the Word document has too much text or formatting to place as type (at most {MAX_PARAGRAPHS} paragraphs, {MAX_RUNS} runs and {} MB of text)",
+                    "the Word document has too much text or formatting to place as type (at most {MAX_PARAGRAPHS} paragraphs, {MAX_RUNS} runs, {MAX_BOXES} text boxes and {} MB of text)",
                     text::MAX_TEXT >> 20
                 ),
-            ));
+            )
+        };
+        if self.full {
+            return Err(too_much());
         }
-        let last = self.pending.take().map_or(self.para, |(para, _)| para);
-        self.paras.push(last);
+        let last = self.pending.take();
+        // Where all of the text was blank, [`Self::end_story`] has counted its last paragraph.
+        let counted = usize::from(last.is_none() && self.dropped.paras > 0);
+        self.paras.push(last.map_or(self.para, |(para, _)| para));
+        // [`Self::flush`] doesn't count the last paragraph, which no text follows.
+        if self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS + counted {
+            return Err(too_much());
+        }
         let mut all: String = self.spans.iter().map(|(s, _)| s.as_str()).collect();
         while self.paras.len() > 1
             && let Some(at) = all.rfind('\n')
@@ -812,6 +1485,39 @@ impl Reader {
             all.truncate(at);
             self.paras.pop();
         }
+        // Each right-aligned marker's paragraph, characters and formatting: its first character's.
+        let mut right: Vec<(usize, String, Chars)> = vec![];
+        let mut spans = self
+            .spans
+            .iter()
+            .scan(0, |end, (s, chars)| {
+                *end += s.len();
+                Some((*end, *chars))
+            })
+            .peekable();
+        // A numbered paragraph is given its number only where the list counts to another one.
+        let (mut counts, mut lines, mut at) = (ListCounts::default(), all.split('\n'), 0);
+        for (i, para) in self.paras.iter_mut().enumerate() {
+            let line = lines.next().unwrap_or_default();
+            let empty = line.is_empty();
+            if let Some(list) = &mut para.list {
+                let mut next = counts;
+                ParaList::next_marker(Some(list.starting_at(None)), empty, &mut next);
+                if empty || next.0.get(list.depth() - 1).copied() == list.start {
+                    list.start = None;
+                }
+            }
+            let marker = ParaList::next_marker(para.list, empty, &mut counts);
+            if para.right_marker {
+                while spans.next_if(|&(end, _)| end <= at).is_some() {}
+                // A marker placed as text ends at the paragraph's first tab.
+                let text = marker.or_else(|| line.split('\t').next().filter(|_| para.marker_tab).map(str::to_string));
+                right.push((i, text.unwrap_or_default(), spans.peek().map(|&(_, chars)| chars).unwrap_or_default()));
+            }
+            at += line.len() + 1;
+        }
+        let right_markers = right.into_iter().map(|(i, text, chars)| (i, TextRun::new(text, self.style(&chars)))).collect();
+        let mut pictures = std::mem::take(&mut self.pictures.found);
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
         for (s, chars) in &self.spans {
@@ -821,8 +1527,16 @@ impl Reader {
                 continue;
             }
             let style = self.style(chars);
+            if let Some(picture) = chars.picture {
+                runs.push(super::pictures::run(style));
+                if chars.marker {
+                    pictures.markers.insert(pictures.shown.len());
+                }
+                pictures.shown.push(picture);
+                continue;
+            }
             match runs.last_mut() {
-                Some(r) if r.style == style => r.text.push_str(piece),
+                Some(r) if r.style == style && r.inline.is_none() => r.text.push_str(piece),
                 _ => runs.push(TextRun::new(piece, style)),
             }
         }
@@ -832,8 +1546,20 @@ impl Reader {
             .iter()
             .map(|p| {
                 let rtl = p.rtl == Some(true);
-                let (left, right) = if rtl { (p.end, p.start) } else { (p.start, p.end) };
+                // A right-to-left list paragraph measures its left indent from the right.
+                let (left, right) = if rtl && p.list.is_none() { (p.end, p.start) } else { (p.start, p.end) };
+                // The layout adds the indent of the paragraph's list level to its left indent.
+                let left = left - p.list.map_or(0.0, |l| 20.0 * l.level_indent());
+                // No tab stop is before the frame's edge, where a negative start indent is.
+                let marker_stop = (p.marker_tab && p.first < 0.0).then(|| TabStop {
+                    position: points(left.max(0.0)),
+                    align: TabAlign::Left,
+                    leader: String::new(),
+                    align_on: '.',
+                });
                 ParaStyle {
+                    list: p.list,
+                    tabs: marker_stop.into_iter().collect(),
                     justify: match p.align {
                         Align::Left => Justify::Left,
                         Align::Center => Justify::Center,
@@ -856,7 +1582,7 @@ impl Reader {
                 }
             })
             .collect();
-        Ok(Story { runs, paras })
+        Ok(Story { runs, paras, right_markers, pictures })
     }
 }
 
@@ -946,5 +1672,102 @@ mod tests {
         assert_eq!(resolve("word/", "styles.xml"), "word/styles.xml");
         assert_eq!(resolve("word/", "../customXml/item1.xml"), "customXml/item1.xml");
         assert_eq!(resolve("word/", "/word/theme/./theme1.xml"), "word/theme/theme1.xml");
+    }
+
+    /// The paragraph break before a blank text box is written again for the next one, so it is one
+    /// run however many text boxes are blank. Each blank text box's paragraph and text still count,
+    /// and as much when no text is before them. The run of the breaks is dropped with them then.
+    #[test]
+    fn blank_text_boxes_count_the_break_before_them_as_one_run() {
+        let story =
+            |inside: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}"><w:p>{inside}</w:p></w:txbxContent>"#, W[0]), "box", "test").unwrap();
+        let empty = story("");
+        let blank = story("<w:r><w:rPr><w:b/></w:rPr><w:t>\u{A0}</w:t></w:r><w:r><w:t>\u{A0}</w:t></w:r>");
+        let dropped = |text: &str, boxes: Vec<&El>| {
+            let mut r = Reader { boxes, ..Reader::default() };
+            text.chars().for_each(|c| r.push(c, Chars { bold: true, ..Chars::default() }));
+            r.text_boxes();
+            assert_eq!((r.len, r.spans.len(), r.full), (text.len(), text.len(), false));
+            (r.dropped.len, r.dropped.paras, r.dropped.runs)
+        };
+        for (text, breaks) in [("a", 0), ("", 1)] {
+            assert_eq!(dropped(text, vec![&empty; 3]), (3, 3, breaks), "{text:?}");
+            assert_eq!(dropped(text, vec![&empty, &blank]), (6, 2, 2 + breaks), "{text:?}");
+        }
+        // Blank text boxes in the formatting of their marks are one run: the one the break written
+        // again starts, or the first text box's.
+        let plain = story("<w:r><w:t>\u{A0}</w:t></w:r>");
+        assert_eq!(dropped("a", vec![&plain; 3]), (9, 3, 0));
+        assert_eq!(dropped("", vec![&plain; 3]), (9, 3, 1));
+    }
+
+    /// The last paragraph counts towards the most paragraphs, after text and after blank text boxes,
+    /// and that of blank text boxes without text around them counts once.
+    #[test]
+    fn the_last_paragraph_counts_towards_the_most_paragraphs() {
+        let places = |n: usize| {
+            let mut r = Reader::default();
+            for _ in 0..n {
+                r.flush();
+                r.push('a', Chars::default());
+                r.pending = Some((Para::default(), Chars::default()));
+            }
+            r.finish("test").is_ok()
+        };
+        assert!(places(MAX_PARAGRAPHS));
+        assert!(!places(MAX_PARAGRAPHS + 1));
+        let story = |paragraphs: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}">{paragraphs}</w:txbxContent>"#, W[0]), "box", "test").unwrap();
+        let blank = |n: usize| story(&"<w:p/>".repeat(n));
+        let half = MAX_PARAGRAPHS / 2;
+        let (first, text) = (blank(half), story("<w:p><w:r><w:t>Box</w:t></w:r></w:p>"));
+        let boxes_place = |second: usize, last: Option<&El>| {
+            let second = blank(second);
+            let mut r = Reader { boxes: [&first, &second].into_iter().chain(last).collect(), ..Reader::default() };
+            r.text_boxes();
+            r.finish("test").is_ok()
+        };
+        assert!(boxes_place(half - 1, Some(&text)));
+        assert!(!boxes_place(half, Some(&text)));
+        assert!(boxes_place(half, None));
+        assert!(!boxes_place(half + 1, None));
+    }
+
+    /// Text after blank text that has the most runs goes on in the last of them where it has the
+    /// formatting of the break between them. In another formatting it is one run more, and so is a
+    /// break in a formatting of its own.
+    #[test]
+    fn text_goes_on_in_the_last_run_of_the_blank_text_before_it() {
+        let story = |inside: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}">{inside}</w:txbxContent>"#, W[0]), "box", "test").unwrap();
+        let (bold, mark) = ("<w:rPr><w:b/></w:rPr>", "<w:pPr><w:rPr><w:b/></w:rPr></w:pPr>");
+        let pair = format!("<w:r>{bold}<w:t>\u{A0}</w:t></w:r><w:r><w:t>\u{A0}</w:t></w:r>");
+        // As many runs as are placed, and one fewer: the last one is in regular type.
+        let most = pair.repeat(MAX_RUNS / 2);
+        let fewer = most.strip_prefix(&format!("<w:r>{bold}<w:t>\u{A0}</w:t></w:r>")).unwrap();
+        let text = |props: &str| story(&format!("<w:p><w:r>{props}<w:t>Box</w:t></w:r></w:p>"));
+        // The blank text is a text box's, or the main text's.
+        let place = |blank: &str, text: &El| {
+            let blank = story(&format!("<w:p>{blank}</w:p>"));
+            let results = [true, false].map(|boxed| {
+                let mut r = Reader::default();
+                if boxed {
+                    r.boxes.push(&blank);
+                } else {
+                    r.block(&blank, 0);
+                }
+                r.boxes.push(text);
+                r.text_boxes();
+                let runs = r.spans.len() + r.dropped.runs;
+                r.finish("test").is_ok().then_some(runs)
+            });
+            assert_eq!(results[0], results[1]);
+            results[0]
+        };
+        let (regular_box, bold_box) = (text(""), text(bold));
+        assert_eq!(place(&most, &regular_box), Some(MAX_RUNS));
+        assert_eq!(place(&most, &bold_box), None);
+        assert_eq!(place(fewer, &bold_box), Some(MAX_RUNS));
+        assert_eq!(place(&format!("{mark}{fewer}"), &bold_box), Some(MAX_RUNS));
+        assert_eq!(place(&format!("{mark}{fewer}"), &regular_box), None);
+        assert_eq!(place(&format!("{mark}{most}"), &bold_box), None);
     }
 }

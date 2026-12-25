@@ -334,6 +334,31 @@ fn new_ruler_guide_follows_the_while_moving_option() {
     }
 }
 
+/// With Snap to Pixel on, a guide dragged out of a ruler goes to a whole pixel, and Smart Guides
+/// label the art or artboard it lies on there, but not one between pixels.
+#[test]
+fn a_new_guide_on_a_whole_pixel_is_labeled_with_what_it_lies_on() {
+    let (mut d, _) = doc_with_rect();
+    let mut board = d.artboards[0].clone();
+    board.rect = Rect::new(600.0, 0.0, 700.4, 200.0);
+    d.artboards.push(board);
+    let (s, p) = (Selection::default(), paint());
+    let on = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let drag = |c: &ToolContext, x: f64| {
+        let mut g = NewGuide::new(c, true, None);
+        let a = g.pointer(c, &ev(PointerKind::Drag, x, 50.0, Mods::default()), true);
+        let Some(Action::Preview(_, p)) = a.last() else { panic!("{a:?}") };
+        let label = g.overlays(c).iter().find_map(|o| if let Overlay::Label { text, .. } = o { Some(text.clone()) } else { None });
+        (p["pos"].as_f64().unwrap(), label)
+    };
+    assert_eq!(drag(&on, 149.7), (150.0, Some("center".into())));
+    assert_eq!(drag(&on, 500.2), (500.0, Some("artboard".into())));
+    assert_eq!(drag(&on, 497.0), (497.0, None), "3 pt away does not pull or show");
+    assert_eq!(drag(&on, 700.3), (700.0, None), "the edge at 700.4 is between pixels");
+    let off = ToolContext { smart_guides: false, ..on };
+    assert_eq!(drag(&off, 500.2), (500.0, None));
+}
+
 /// With Smart Guides off, Snap to Point pulls a dragged guide onto the anchors (within its
 /// distance), not the edges' midpoints.
 #[test]
@@ -407,6 +432,34 @@ fn shift_click_toggles_and_alt_drag_copies() {
     assert_eq!(a[1], Action::Preview("guide.move".into(), json!({"dx": 0.0, "dy": 20.0, "copy": true})));
 }
 
+/// A release at another position than the last move, or with another Shift or Alt, places the guide
+/// for the release before it is committed.
+#[test]
+fn a_release_moves_the_guide_to_its_own_position_and_modifiers() {
+    let d = guides_doc();
+    let mut s = Selection::default();
+    s.set_guides([gid(&d, 0)]);
+    let p = paint();
+    let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let plain = Mods::default();
+    let (shift, alt) = (Mods { shift: true, ..plain }, Mods { alt: true, ..plain });
+    // Shift lands on the ruler's ticks, 5 pt apart.
+    for (held, x, released, dx, copy) in [
+        (plain, 337.0, plain, 37.0, false),
+        (plain, 323.0, shift, 25.0, false),
+        (shift, 323.0, plain, 23.0, false),
+        (plain, 323.0, alt, 23.0, true),
+        (alt, 323.0, plain, 23.0, false),
+    ] {
+        let mut g = GuideEdit::default();
+        g.press(&c, &ev(PointerKind::Down, 300.0, 50.0, plain));
+        g.pointer(&c, &ev(PointerKind::Drag, 323.0, 50.0, held)).unwrap();
+        let moved = Action::Preview("guide.move".into(), json!({"dx": dx, "dy": 0.0, "copy": copy}));
+        assert_eq!(g.pointer(&c, &ev(PointerKind::Up, x, 50.0, released)), Some(vec![moved, Action::Commit]), "{held:?}, {released:?} at {x}");
+        assert!(!g.busy() && g.overlays(&c).is_empty());
+    }
+}
+
 /// #2143: a click on a guide selected with objects makes it the key; on the key guide again,
 /// no key. Alone (no objects), with Shift, or dragged, it doesn't.
 #[test]
@@ -470,6 +523,35 @@ fn dropped_on_its_ruler_the_guide_is_deleted() {
     g.press(&c, &ev(PointerKind::Down, 50.0, 400.0, m));
     g.pointer(&c, &ev(PointerKind::Drag, 50.0, -6.0, m));
     assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 50.0, -6.0, m)), Some(vec![Action::Commit]));
+}
+
+/// Alt let go before the mouse button turns a guide's copy back into a move, unless
+/// [`ToolContext::alt_drag_keeps_copy`] is on: the copy stays one then, and dropping it on its
+/// ruler leaves the guide itself in place.
+#[test]
+fn a_guide_keeps_its_copy_with_the_preference_on() {
+    let d = guides_doc();
+    let p = paint();
+    let mut s = Selection::default();
+    s.set_guides([gid(&d, 1)]);
+    let screen = ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0), bars: (0.0, 0.0) };
+    let (none, alt) = (Mods::default(), Mods { alt: true, ..Default::default() });
+    for keeps in [false, true] {
+        let c = ToolContext { screen: Some(screen), alt_drag_keeps_copy: keeps, ..cx(&d, &s, &p) };
+        let mut g = GuideEdit::default();
+        g.press(&c, &ev(PointerKind::Down, 50.0, 400.0, none));
+        g.pointer(&c, &ev(PointerKind::Drag, 50.0, 380.0, alt));
+        let out = g.pointer(&c, &ev(PointerKind::Drag, 50.0, -6.0, none)).unwrap();
+        assert!(matches!(out.as_slice(), [Action::Preview(c, v)] if c == "guide.move" && v["copy"] == keeps), "{keeps}: {out:?}");
+        let mut want = vec![Action::Cancel];
+        if !keeps {
+            want.push(Action::Exec("guide.remove".into(), json!({"index": 1})));
+        }
+        assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 50.0, -6.0, none)), Some(want), "{keeps}");
+        g.press(&c, &ev(PointerKind::Down, 50.0, 400.0, none));
+        let out = g.pointer(&c, &ev(PointerKind::Drag, 50.0, 420.0, none)).unwrap();
+        assert_eq!(out[0], Action::Begin("Move Guide".into()), "{keeps}: the next drag");
+    }
 }
 
 // Tick positions are explicit fixtures in each unit, independent of the snap implementation.
@@ -746,7 +828,9 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     let a = g.pointer(&c, &ev(PointerKind::Drag, 410.0, 210.0, m)).unwrap();
     assert_eq!(a[1], Action::Preview("guide.move".into(), json!({"dx": 10.0, "dy": 10.0, "copy": false})));
     assert!(g.overlays(&c).is_empty(), "no X or Y readout for an angled guide");
-    assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 410.0, 210.0, m)), Some(vec![Action::Commit]));
+    // Released farther on with Alt, it is copied there.
+    let copied = Action::Preview("guide.move".into(), json!({"dx": 20.0, "dy": 20.0, "copy": true}));
+    assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 420.0, 220.0, Mods { alt: true, ..m })), Some(vec![copied, Action::Commit]));
     // Snap to Point lands a point near the line on it.
     let t = Targets::snap_to_point(&ToolContext { smart_guides: false, ..cx(&d, &s, &p) }, &[]).unwrap();
     let (q, _) = t.snap_point(Point::new(401.0, 201.0), 2.0);

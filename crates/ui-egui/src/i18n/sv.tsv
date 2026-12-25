@@ -546,7 +546,7 @@ font-technology	Variable	Variabla
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK-färg
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-färger skrivs ut med sina egna värden; om det är av går de också genom färginställningarna.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-färger skrivs ut med sina egna värden; om det är av går de också genom färginställningarna.
 	Collapse Panels to Icons	Komprimera paneler till ikoner
 	Collapse to Icons	Komprimera till ikoner
 	Collate	Sortera kopior
@@ -628,7 +628,7 @@ font-technology	Variable	Variabla
 	Compatible Gradient and Gradient Mesh Printing	Kompatibel utskrift av gradienter och gradientnät
 	Complement	Komplement
 	Complexity:	Komplexitet:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Sammansatta färger konverteras till den; separationer separeras med den när den är en CMYK-profil.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Sammansatta färger konverteras till den; separationer separeras med den när den är en CMYK-profil.
 	Compound Path	Sammansatt bana
 	Compound Shape	Sammansatt form
 	Compress (RLE)	Komprimera (RLE)
@@ -1458,6 +1458,176 @@ font-technology	Variable	Variabla
 	Variable Font	Variabelt typsnitt
 	Font:	Typsnitt:
 	Fonts	Typsnitt
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Använd {style}
+	Available to all apps	Tillgänglig för alla appar
+	Cancel the download	Avbryt hämtningen
+	Cancel the download of {style}	Avbryt hämtningen av {style}
+	Couldn't save where this family should be available: {error}	Kunde inte spara var den här familjen ska vara tillgänglig: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Lämnades kvar i systemets typsnittsmapp eftersom kopiorna har ändrats: {files}
+	Couldn't copy to your system's fonts folder: {error}	Kunde inte kopiera till systemets typsnittsmapp: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Kopierades inte till systemets typsnittsmapp: {file} finns redan där
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Kopierades inte till systemets typsnittsmapp: {file} har redan typsnittsnamnet {name}
+	Couldn't download	Kunde inte hämta
+	Couldn't install	Kunde inte installera
+	Couldn't remove	Kunde inte ta bort
+	Couldn't update system fonts	Kunde inte uppdatera systemtypsnitt
+	Designed by {designer}	Formgivning: {designer}
+	Downloading	Hämtar
+	Install All	Installera alla
+	Install for All Apps	Installera för alla appar
+	More Install All options	Fler alternativ för ”Installera alla”
+	Install for Craft Apps Only	Installera bara för Craft-appar
+	Install {style}	Installera {style}
+	Installed on this system	Installerat på det här systemet
+	Installing	Installerar
+	Keep in Craft apps only	Behåll bara i Craft-appar
+	Kept in Craft apps only	Finns bara i Craft-appar
+	Languages · {n}	Språk · {n}
+	{list} and {n} more	{list} och {n} till
+	License	Licens
+	License text	Licenstext
+	Loading…	Läser in…
+	Make available to all apps	Gör tillgänglig för alla appar
+	No styles	Inga stilar
+	Not curated	Inte granskad
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Den här familjen kommer från en källa som du har lagt till ({url}). Craft granskar inte källans typsnitt eller deras licenser.
+	Select a font to see its styles.	Markera ett typsnitt för att se dess stilar.
+	Notice	Juridiskt meddelande
+	Only in Craft apps: {reason}	Bara i Craft-appar: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	”Förhandsgranskning” hämtar det här typsnittet ({size}) för den här sessionen utan att installera det.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Ta bort alla
+	Remove {style}	Ta bort {style}
+	Removing	Tar bort
+	Retry	Försök igen
+	Show License Text	Visa licenstext
+	Show Notice	Visa juridiskt meddelande
+@plural	{n} style|{n} styles	{n} stil|{n} stilar
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	{n} stil installerad|{n} stilar installerade
+	Some styles haven't been copied to your system's fonts folder yet	Vissa stilar har inte kopierats till systemets typsnittsmapp än
+	System fonts are removed with your system's own font tools.	Systemtypsnitt tas bort med systemets egna typsnittsverktyg.
+	Remove it with your system's font tools	Ta bort det med systemets typsnittsverktyg
+	Updating system fonts	Uppdaterar systemtypsnitt
+	Upstream: {url}	Ursprungsprojekt: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Kunde inte ta bort kopior från systemets typsnittsmapp: {error}
+	Preview of {family} unavailable	Förhandsgranskning av {family} är inte tillgänglig
+	Unavailable	Inte tillgänglig
+	Add a source	Lägg till en källa
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	En källa som du lägger till är inte granskad: lägg bara till index som du litar på. Varje typsnitt kontrolleras ändå mot sitt index innan det används.
+	Added. It downloads once downloads are allowed.	Tillagd. Källan hämtas när hämtningar har tillåtits.
+	Allow downloads to update	Tillåt hämtningar för att uppdatera
+	Changed since added	Ändrad sedan den lades till
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Indexet på den här adressen är inte det som först hämtades därifrån. Kontrollera källan innan du installerar från den.
+	The source couldn't be added: {error}	Kunde inte lägga till källan: {error}
+	The source couldn't be removed: {error}	Kunde inte ta bort källan: {error}
+	Downloading the sources…	Hämtar källorna…
+@plural	{n} family|{n} families	{n} familj|{n} familjer
+	Index address	Indexadress
+	Font list from {date}	Typsnittslista från {date}
+	Remove {source}	Ta bort {source}
+	Font sources	Typsnittskällor
+	Update sources	Uppdatera källor
+	All categories	Alla kategorier
+	All sources	Alla källor
+	Allow Downloads	Tillåt hämtningar
+	Allow font downloads	Tillåt hämtning av typsnitt
+	Alphabet	Alfabet
+	Answer the question about downloads first.	Svara först på frågan om hämtningar.
+	Any language	Alla språk
+	Any script	Alla skriftsystem
+	Apply {family}	Använd {family}
+	Cancel the download of {family}	Avbryt hämtningen av {family}
+	Families	Typsnittsfamiljer
+	Clear Filters	Rensa filter
+	Clear Search	Rensa sökning
+	Keep fonts in Craft apps only	Behåll typsnitt bara i Craft-appar
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Av: ”Installera” kopierar även typsnitt till systemets typsnittsmapp, för alla appar. Typsnitt som redan är installerade behåller sin egen inställning.
+	From each font's source, only when you install or preview a font.	Från varje typsnitts källa, och bara när du installerar eller förhandsgranskar ett typsnitt.
+	Downloads are off	Hämtningar är avstängda
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Typsnitt som inte är installerade visar ett prov när du har förhandsgranskat dem. Inget hämtas förrän du tillåter det.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Filter begränsar listan. Rensa dem för att söka bland alla typsnitt.
+@plural	Filters: {n} on|Filters: {n} on	Filter: {n} på|Filter: {n} på
+	Hide installed fonts	Dölj installerade typsnitt
+	The font indexes can't be read: {error}	Typsnittsindexen kan inte läsas: {error}
+	Install {family}	Installera {family}
+	Fonts you install from Browse go here, for every Craft app.	Typsnitt som du installerar från ”Bläddra” hamnar här, för alla Craft-appar.
+	Installed from {source}	Installerad från {source}
+	The {source} family of this name is installed. Install offers to replace it.	Familjen med det här namnet från {source} är installerad. ”Installera” ger dig möjlighet att ersätta den.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Alla Craft-appar använder typsnitten i typsnittslagret. Systemtypsnitt läggs till och tas bort med systemets egna typsnittsverktyg.
+	Nothing is installed until you allow downloads.	Inget installeras förrän du tillåter hämtningar.
+	Can't open the font list	Kan inte öppna typsnittslistan
+	The list on this computer is damaged. Your installed fonts still work.	Listan på den här datorn är skadad. Dina installerade typsnitt fungerar fortfarande.
+	A newer font list couldn't be used in full, so the list in use stays.	En nyare typsnittslista kunde inte användas fullt ut, så den nuvarande listan behålls.
+	A newer font list needs an app update.	En nyare typsnittslista kräver en uppdatering av appen.
+	A newer font list failed its check, so it wasn't used.	En nyare typsnittslista klarade inte kontrollen och användes därför inte.
+	The font list offered is older than the one in use, so it wasn't used.	Den erbjudna typsnittslistan är äldre än den som används och togs därför inte i bruk.
+	Couldn't check for a newer font list. Showing the built-in list.	Kunde inte söka efter en nyare typsnittslista. Den inbyggda listan visas.
+	Couldn't check for a newer font list. Showing the list from {date}.	Kunde inte söka efter en nyare typsnittslista. Listan från {date} visas.
+	Loading fonts…	Läser in typsnitt…
+	Looking for installed fonts…	Letar efter installerade typsnitt…
+	More options for {family}	Fler alternativ för {family}
+	{shown} of {total} families	{shown} av {total} familjer
+	No installed fonts match	Inga installerade typsnitt matchar
+	No fonts match	Inga typsnitt matchar
+	No fonts match “{text}”	Inga typsnitt matchar ”{text}”
+	This family comes from a source you added. Craft doesn't review it.	Den här familjen kommer från en källa som du har lagt till. Craft granskar den inte.
+	You're offline	Du är offline
+	Samples load when you reconnect.	Proven läses in när du är ansluten igen.
+	Font previews are unavailable	Förhandsgranskning av typsnitt är inte tillgänglig
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Kan inte nå förhandsgranskningsservern {server}: {error}. Kontrollera adressen i Inställningar → Avancerat.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent} % av {size}
+	Remove…	Ta bort…
+	Try {family} again	Försök igen med {family}
+	Same name installed	Samma namn är installerat
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Ett typsnitt som är installerat utanför typsnittslagret har det här namnet. Ta bort det med systemets typsnittsverktyg för att installera det här.
+	Sample Text	Provtext
+@id	fontsBrowse.script	Skriftsystem
+	Search fonts	Sök typsnitt
+	Search installed fonts	Sök bland installerade typsnitt
+	Selected text	Markerad text
+	Sentence	Mening
+	Show Details	Visa detaljer
+	Show Installed	Visa installerade
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	{n} typsnittskälla kunde inte läsas in|{n} typsnittskällor kunde inte läsas in
+	Try Again	Försök igen
+	Try another name.	Prova ett annat namn.
+	Your text	Din text
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	{family} är {size} och kommer från {source}. Ditt svar gäller för alla ArtCraft-appar.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	{family} är {size} och kommer från {host}, servern för {source}, en källa som du har lagt till. Ditt svar gäller för alla ArtCraft-appar.
+	Allow font downloads?	Vill du tillåta hämtning av typsnitt?
+	Downloads stay allowed until you turn them off.	Hämtningar är tillåtna tills du stänger av dem.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager hämtar {family} ({size}) från {source} och kontrollerar varje fil innan den används.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager hämtar {family} ({size}) från {host}, servern för {source}, en källa som du har lagt till, och kontrollerar varje fil innan den används.
+	Download from {source}?	Vill du hämta från {source}?
+	The Craft apps only setting couldn't be applied: {error}	Kunde inte använda inställningen ”Bara i Craft-appar”: {error}
+	Download canceled.	Hämtningen avbröts.
+	{family} is installed.	{family} har installerats.
+	Font store	Typsnittslager
+	Handwriting	Handstil
+	Monospace	Fast teckenbredd
+	There are no font files to remove.	Det finns inga typsnittsfiler att ta bort.
+	Not Now	Inte nu
+	Only you can make this change, with your own click or key press. An automation client can't.	Bara du kan göra den här ändringen, med ett eget klick eller en egen tangenttryckning. En automatiseringsklient kan inte göra det.
+	{family} couldn't be removed: {error}	Kunde inte ta bort {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Craft-appar slutar använda det här typsnittet. Dokument som använder det visar ett annat typsnitt i stället.
+	Remove {family}?	Vill du ta bort {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	{family} är redan installerat från {installed}. Vill du ersätta typsnittet med versionen från {source}?
+	Replace {family}?	Vill du ersätta {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	{family} från {installed} håller på att installeras. När det är klart kan du ersätta typsnittet med versionen från {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Ett typsnitt från {installed} håller på att tas bort. Försök igen när det är klart.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Ett typsnitt som är installerat utanför typsnittslagret har redan samma namn som {family} eller någon av familjens stilar, och typsnittslagret kan inte ersätta det. Om du vill installera versionen från {source} måste du först ta bort det andra typsnittet med systemets typsnittsverktyg.
+	{family} can't be installed	{family} kan inte installeras
+	Sans serif	Sans serif
+	Serif	Serif
+	The download setting couldn't be saved: {error}	Kunde inte spara hämtningsinställningen: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Typsnitten för {families} kunde inte uppdateras i systemets typsnittsmapp. Öppna en familj för att se varför.
+	Your system's fonts folder couldn't be updated: {error}	Kunde inte uppdatera systemets typsnittsmapp: {error}
 	Fonts in Document	Typsnitt i dokumentet
 	Fonts in Document: {count}	Typsnitt i dokumentet: {count}
 	Fonts whose licence doesn't allow embedding are not copied.	Typsnitt vars licens inte tillåter inbäddning kopieras inte.
@@ -1837,7 +2007,7 @@ font-technology	Variable	Variabla
 	Horizontal Plane	Horisontellt plan
 	Horizontal Scale %	Horisontell skala %
 	Horizontal:	Horisontellt:
-	How colours outside the press's gamut are separated.	Hur färger utanför tryckpressens färgomfång separeras.
+	How colors outside the press's gamut are separated.	Hur färger utanför tryckpressens färgomfång separeras.
 	Hue	Nyans
 	Hue/Saturation…	Nyans/mättnad…
 	Hyphenate	Avstava

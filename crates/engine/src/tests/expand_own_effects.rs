@@ -108,6 +108,52 @@ fn envelope_expand_keeps_the_envelopes_own_effects() {
     check_expand_keeps_effects("envelope", "object.envelope.expand", &json!({}), 1);
 }
 
+/// Each 3D effect draws a gradient mesh as the solids of its pieces, and Expand Gradient Mesh, which
+/// leaves the effect on a group of them, leaves the drawing as it was.
+#[test]
+fn expand_keeps_the_solids_of_a_gradient_mesh() {
+    for effect in ["threeD.extrude", "threeD.classicExtrude", "threeD.inflate", "threeD.rotate", "threeD.classicRotate", "threeD.revolve"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let id = rect(&mut s, 30, 30, 30, 20);
+        s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#2060c0"})).unwrap();
+        select(&mut s, &[id]);
+        s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+        let flat = render(&s);
+        s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap_or_else(|e| panic!("{effect}: {e}"));
+        let before = render(&s);
+        assert!(apart(&flat, &before) > 20, "{effect} draws solids");
+        s.execute("object.mesh.expand", &json!({})).unwrap();
+        let group = node(&s, id);
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "{effect}: {:?}", group.kind);
+        assert!(group.appearance.effects.iter().any(|e| e.id == effect), "the group keeps {effect}");
+        let off = apart(&before, &render(&s));
+        assert!(off <= 1, "expanding the mesh changes {effect} by {off}");
+    }
+}
+
+/// Each 3D effect draws the solid of the art that a Repeat or an envelope shows, and Expand, which
+/// leaves the effect on a group of that art, leaves the drawing as it was.
+#[test]
+fn expand_keeps_the_solid_of_a_repeat_or_an_envelope() {
+    for kind in REPEATS.into_iter().chain(["envelope"]) {
+        let command = if kind == "envelope" { "object.envelope.expand" } else { "object.repeat.expand" };
+        for effect in ["threeD.extrude", "threeD.classicExtrude", "threeD.inflate", "threeD.rotate", "threeD.classicRotate", "threeD.revolve"] {
+            let (mut s, id) = live(kind);
+            let flat = render(&s);
+            s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap_or_else(|e| panic!("{effect} on the {kind}: {e}"));
+            let before = render(&s);
+            assert!(apart(&flat, &before) > 20, "{kind}: {effect} draws its solid");
+            s.execute(command, &json!({})).unwrap();
+            let group = node(&s, id);
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{kind}: {command} makes a group");
+            assert!(group.appearance.effects.iter().any(|e| e.id == effect), "{kind}: the group keeps {effect}");
+            let off = apart(&before, &render(&s));
+            assert!(off <= 1, "{kind}: {command} changes {effect} by {off}");
+        }
+    }
+}
+
 /// A Repeat in a Repeat: Object › Expand expands both, and the effects of the inner one stay with
 /// its copies.
 #[test]
@@ -201,7 +247,7 @@ fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 340, "height": 290})).unwrap();
     s.execute("text.create", &json!({"x": 25, "y": 65, "text": "Hi", "size": 38})).unwrap();
-    s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#d03020"})).unwrap();
     s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 16, "vSpacing": 12})).unwrap();
     s.execute("object.group", &json!({})).unwrap();
     let outer = id_of(&s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 35})).unwrap());
