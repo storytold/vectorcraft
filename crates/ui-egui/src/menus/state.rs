@@ -82,6 +82,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::shown_align_to(app) == v,
         "window.control" => app.ui.control_bar,
         "window.helpBar" => app.ui.help_bar,
+        "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
         "view.statusBarShow" => p.get("show").and_then(Value::as_str) == Some(app.ui.status_bar_show.param()),
         "window.control.dock" => p.get("edge").and_then(Value::as_str) == Some(crate::chrome::control_bar_placement(&app.ui)),
         "window.control.options" => p
@@ -214,7 +215,7 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
-        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
+        && !super::snapping_presets::is_status(id, p)
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
             || p.get("nest").and_then(Value::as_bool) != Some(true)

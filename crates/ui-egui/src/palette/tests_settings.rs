@@ -369,7 +369,7 @@ fn brightness_contrast_lists_its_brightness_slider() {
 fn a_3d_effect_lists_the_settings_of_every_page() {
     let built = built_for(&listing());
     let has = |id: &str| built.entries.iter().any(|e| id_of(e) == id);
-    for setting in ["Bevel Shape", "Perspective", "Ambient Light", "Shadows", "Intensity", "Color"] {
+    for setting in ["Bevel Shape", "Perspective", "Ambient Light", "Environment", "Shadows", "Intensity", "Color"] {
         assert!(has(&format!("effect:threeD.extrude#{setting}")), "{setting}");
     }
     assert!(!has("effect:threeD.extrude#Bevel"), "a heading is no setting");

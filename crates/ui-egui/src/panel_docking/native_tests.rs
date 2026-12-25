@@ -1813,6 +1813,78 @@ fn a_native_attributes_windows_image_map_list_stays_open_while_the_focus_settles
     assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::Rectangle), "the pick sets the object's image map");
 }
 
+/// In a floating Layers panel's OS window, which has no canvas, Down after a click on a selection square nudges the
+/// art, and with the preference on Delete after a click on a name deletes that row and leaves the selected art.
+#[test]
+fn a_native_layers_windows_keys_act_on_what_was_clicked_last() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let [a, b] = [("A", 10), ("B", 80)].map(|(name, x)| {
+        let id = h.app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        h.app.run("layer.setProps", json!({"ids": [id], "name": name})).unwrap();
+        vectorcraft_doc::NodeId(id)
+    });
+    h.app.run("select.none", json!({})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let click = |h: &mut Harness, role: Role, name: &str| {
+        let at = h.control(viewport, role, name).center();
+        frame_in(h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+        frame_in(h, viewport, vec![button(at, false)]);
+        h.frames(2);
+    };
+    let top = |h: &Harness| h.app.session.active().unwrap().doc.node(a).unwrap().geometric_bounds().unwrap().y0;
+
+    click(&mut h, Role::Button, "Select art of A");
+    let from = top(&h);
+    h.key_in(viewport, Key::ArrowDown);
+    let step = h.app.session.prefs.keyboard_increment;
+    assert!((top(&h) - from - step).abs() < 1e-6, "Down moves A by one increment, from {from} to {}", top(&h));
+
+    click(&mut h, Role::TreeItem, "B");
+    h.key_in(viewport, Key::Delete);
+    let doc = &h.app.session.active().unwrap().doc;
+    assert!(doc.node(b).is_none(), "Delete deletes the row clicked last");
+    assert!(doc.node(a).is_some(), "Delete leaves the selected art");
+
+    // A press in the document's own OS window is a press outside the panel.
+    let document = h.float_document();
+    click(&mut h, Role::TreeItem, "A");
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    let at = SCREEN.min + vec2(200.0, 200.0);
+    frame_in(&mut h, document, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, document, vec![button(at, false)]);
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "Delete is the canvas's again");
+}
+
+/// The window a Layers panel leaves keeps no keys of the last click in it: with the preference on, a panel docked by a
+/// command after a click on a name lets go of Delete.
+#[test]
+fn a_layers_panel_moved_to_another_window_lets_go_of_the_last_clicks_keys() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let id = h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].clone();
+    h.app.run("layer.setProps", json!({"ids": [id], "name": "A"})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let at = h.control(viewport, Role::TreeItem, "A").center();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(2);
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    h.app.run("window.panel.dock", json!({"panel": "layers"})).unwrap();
+    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    h.frames(3);
+    assert!(panel_body_shown(&h.app, "layers"), "the dock shows the panel");
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "the docked panel has none of the old window's keys");
+}
+
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.
 #[test]
 fn a_hidden_palette_window_does_not_cover_the_canvas() {

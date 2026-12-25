@@ -1322,13 +1322,15 @@ fn flattening_for_a_color_conversion_rasterizes_a_process_colorized_image_under_
 /// colors without the profile.
 #[test]
 fn printing_to_an_rgb_profile_rasterizes_a_process_colorized_image_under_other_art() {
+    use crate::cmd::printadvanced::JobFormat;
+
     let mut s = session();
     let id = overprinting_image(&mut s);
     s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
     let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     s.execute("paint.setFill", &json!({"ids": [square], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
-    let print = |s: &Session, profile: &str, colors: Option<vectorcraft_pdf::DocumentColors>| {
+    let print = |s: &Session, profile: &str, format: JobFormat| {
         let set: vectorcraft_pdf::PrintSettings =
             serde_json::from_value(json!({"advanced": {"flattenerPreset": "low"}, "color": {"profile": profile}})).unwrap();
         let doc = &s.doc().unwrap().doc;
@@ -1339,17 +1341,18 @@ fn printing_to_an_rgb_profile_rasterizes_a_process_colorized_image_under_other_a
             &set,
             &saved,
             false,
-            colors,
+            format,
             &mut crate::cmd::printadvanced::PreparedNotes::default(),
         )
         .unwrap()
         .unwrap();
         colorized_images(&flat)
     };
-    let pdf = Some(vectorcraft_pdf::DocumentColors::Profile);
+    let pdf = JobFormat::Pdf(vectorcraft_pdf::DocumentColors::Profile);
+    let postscript = JobFormat::PostScript(vectorcraft_eps::Level::Three);
     assert_eq!(print(&s, "", pdf), [(id, true, true)], "cyan kept over black without a printer profile");
     assert_eq!(print(&s, vectorcraft_color::cms::SRGB, pdf), [], "rasterized for an RGB printer profile");
-    assert_eq!(print(&s, vectorcraft_color::cms::SRGB, None), [(id, true, true)], "kept when PostScript prints the document's colors");
+    assert_eq!(print(&s, vectorcraft_color::cms::SRGB, postscript), [(id, true, true)], "kept when PostScript prints the document's colors");
 }
 
 /// Separations that convert a spot ink to process count an image colorized with that ink as

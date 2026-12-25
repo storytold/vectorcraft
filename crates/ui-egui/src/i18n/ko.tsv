@@ -1336,7 +1336,7 @@ antiAlias	Sharp	날카롭게
 	Built-in presets don't change: New… starts an editable copy.	기본 제공 프리셋은 변경되지 않습니다. 새로 만들기…를 누르면 편집 가능한 복사본이 만들어집니다.
 	Butt Cap	버트 캡
 	Byte Order:	바이트 순서:
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK 색상은 자체 값으로 인쇄되며, 끄면 색상 설정도 거칩니다.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK 색상은 자체 값으로 인쇄되며, 끄면 색상 설정도 거칩니다.
 	Can't print these settings: see the Summary	이 설정으로는 인쇄할 수 없습니다. 요약을 확인하세요
 	Cancel	취소
 	Cancel Key Object	키 개체 취소
@@ -1501,7 +1501,7 @@ antiAlias	Sharp	날카롭게
 	Compatible Gradient and Gradient Mesh Printing	호환 그레이디언트 및 그레이디언트 메시 인쇄
 	Complement	보색
 	Complexity:	복잡도:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	합성 색상은 이 프로필로 변환되며, CMYK 프로필이면 분판에도 사용됩니다.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	합성 색상은 이 프로필로 변환되며, CMYK 프로필이면 분판에도 사용됩니다.
 	Compress (RLE)	압축(RLE)
 	Compress text and line art	텍스트와 선화 압축
 	Compression:	압축:
@@ -2275,7 +2275,7 @@ antiAlias	Sharp	날카롭게
 	Horizontal Plane	수평면
 	Horizontal Scale %	가로 비율 %
 	Horizontal:	가로:
-	How colours outside the press's gamut are separated.	프레스의 색상 영역을 벗어난 색상을 분리하는 방식입니다.
+	How colors outside the press's gamut are separated.	프레스의 색상 영역을 벗어난 색상을 분리하는 방식입니다.
 	Hue	색조
 	Hyphenate	하이픈 넣기
 	Hyphenation	하이픈 넣기
