@@ -47,7 +47,7 @@ pub struct TileWriter {
     /// An opaque gradient mesh as one shading.
     pub shaded_meshes: bool,
     /// Symbols in symbols as deep as a document draws them, in place of the 8 levels the other
-    /// writers follow.
+    /// writers follow. Those in an inline graphic count that deep for every writer that draws it.
     pub deep_symbols: bool,
     /// How many wedges a turn of a conic gradient is written as; 0 for a writer that draws it whole.
     pub conic_wedges: usize,
@@ -380,7 +380,9 @@ impl Measure<'_> {
 
     /// `measure` the art of a symbol, one level deeper; `true` where the writer stops following them.
     fn nested(&mut self, measure: impl FnOnce(&mut Self) -> bool) -> bool {
-        let deepest = if self.writer.deep_symbols { MAX_DRAWN_DEPTH as u32 } else { MAX_NEST };
+        // An inline graphic can be drawn as the art its symbols make, however deep they are
+        // ([`crate::outline_text_with_graphics`]).
+        let deepest = if self.writer.deep_symbols || self.inlines > 0 { MAX_DRAWN_DEPTH as u32 } else { MAX_NEST };
         if self.nest >= deepest {
             return true;
         }

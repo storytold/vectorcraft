@@ -177,7 +177,7 @@ fn a_tile_counts_its_objects_and_the_points_of_each_paint() {
 }
 
 /// Live objects inside one another are followed all the way down, and symbols inside symbols as deep
-/// as the writer follows them.
+/// as the writer follows them: all the way in an inline graphic.
 #[test]
 fn a_tile_counts_art_nested_in_live_objects_and_symbols() {
     let mut doc = Document::new(100.0, 100.0);
@@ -198,6 +198,11 @@ fn a_tile_counts_art_nested_in_live_objects_and_symbols() {
     let (eight, all) =
         (size(&doc, instance(9), TileWriter::default()), size(&doc, instance(9), TileWriter { deep_symbols: true, ..TileWriter::default() }));
     assert!(all >= eight + 8, "the points of the innermost symbol: {eight}, {all}");
+    // Each level of an inline graphic adds as much as the one before it.
+    let inline = |i: usize| size(&doc, marked(&format!("S{i}")), TileWriter { inline_depth: 1, ..TileWriter::default() });
+    let (first, second) = (inline(1), inline(2));
+    assert!(second > first);
+    assert_eq!(inline(9), first + 8 * (second - first), "the innermost symbol of an inline graphic");
 }
 
 #[test]
