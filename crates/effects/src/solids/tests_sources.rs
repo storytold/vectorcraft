@@ -1206,6 +1206,11 @@ fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves(
     assert_eq!(counted(shaper_group(36, vec![square(37), square(38)], vec![square(39)])), 1);
     assert_eq!(counted(mesh(50, 2, 3, |_| 0.5)), 6, "a piece for each patch");
     assert_eq!(counted(intertwine(50)), 2, "the members, without the raised part");
+    let mut compound = Node::group(NodeId(60), vec![Arc::new(square(61)), Arc::new(square(62))]);
+    compound.extras_mut().compound_shape = true;
+    assert_eq!(counted(compound.clone()), 2, "a compound shape without paint: its members");
+    compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    assert_eq!(counted(compound), 0, "a painted compound shape, whose members may leave no area");
 }
 
 /// The solids of a live object or a symbol instance that an envelope with Distort Appearance bends
@@ -1413,6 +1418,65 @@ fn a_symbol_holding_more_objects_than_the_work_limit_is_refused_before_its_art_i
     assert!(err.contains("hold too many objects"), "{err}");
     let work = source::WORK.with(std::cell::Cell::get);
     assert!(work <= 2, "refused before the symbol's art is placed and listed: {work}");
+}
+
+/// A compound shape of `members` with a black fill of its own.
+fn painted_compound_shape(members: Vec<Node>) -> Node {
+    let mut shape = Node::group(NodeId(0), members.into_iter().map(Arc::new).collect());
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    shape
+}
+
+/// The members that compound shapes combine count toward the work limit, and so does the art of a
+/// symbol among them, though each shape builds one solid.
+#[test]
+fn compound_shapes_combining_more_members_than_the_work_limit_are_refused() {
+    // Hidden members count without the time it takes to combine them.
+    let mut members = vec![rect(0, 0.0, 0.0, 10.0, 10.0, 0.0); 1024];
+    for m in members.iter_mut().skip(1) {
+        m.visible = false;
+    }
+    let mut d = document();
+    let art = Node::group(NodeId(0), members.iter().cloned().map(Arc::new).collect());
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(art) });
+    let bars = instance(0, "Bars", Affine::IDENTITY);
+    for (what, shape) in [("paths", painted_compound_shape(members)), ("a symbol instance", painted_compound_shape(vec![bars]))] {
+        let shape = Arc::new(shape);
+        let group = |shapes: usize| with(Node::group(NodeId(0), vec![shape.clone(); shapes]), ROTATE, front());
+        let refused = |n: &Node| validate_three_d_in(Some(&d), n, ROTATE, &json!({}));
+        assert_eq!(refused(&group(2)), Ok(()), "{what}");
+        let err = refused(&group(source::MAX_WORK / 1024)).unwrap_err();
+        assert!(err.contains("hold too many objects") || err.contains("too complex to combine"), "{what}: {err}");
+    }
+}
+
+/// A 3D effect on a compound shape whose members can't be combined is refused with the reason: the
+/// members would build solids the shape does not draw, and leaving the shape out would hide it.
+/// One whose members leave no area builds nothing beside other art.
+#[test]
+fn a_compound_shape_whose_members_cannot_be_combined_is_refused() {
+    let square = |x: f64| rect(0, x, 0.0, x + 100.0, 100.0, 0.0);
+    let overlapping: Vec<Node> = (0..200).map(|i| square(f64::from(i) * 0.25)).collect();
+    // Too far from the origin for the path operations to tell its sides apart.
+    let far = rect(0, 1e14, 1e14, 1e14 + 100.0, 1e14 + 100.0, 0.0);
+    let mut cutter = square(0.0);
+    cutter.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let validated = |members: Vec<Node>| {
+        let n = with(Node::group(NodeId(0), vec![Arc::new(square(500.0)), Arc::new(painted_compound_shape(members))]), EXTRUDE, json!({}));
+        validate_three_d_in(None, &n, EXTRUDE, &json!({}))
+    };
+    for (what, members) in [("too many overlaps", overlapping), ("refused by the path operations", vec![far])] {
+        let err = validated(members).unwrap_err();
+        assert!(err.contains("too complex to combine"), "{what}: {err}");
+    }
+    assert_eq!(validated(vec![square(0.0), cutter]), Ok(()));
+    // A visible instance of a symbol the document does not hold, also inside a group, can't take part.
+    let mut gone = instance(0, "Gone", Affine::IDENTITY);
+    let err = validated(vec![square(0.0), Node::group(NodeId(0), vec![Arc::new(gone.clone())])]).unwrap_err();
+    assert!(err.contains("instance of symbol \"Gone\""), "{err}");
+    gone.visible = false;
+    assert_eq!(validated(vec![square(0.0), gone]), Ok(()));
 }
 
 /// Every 3D effect builds from an instance of a symbol whose art's root is hidden, as from one

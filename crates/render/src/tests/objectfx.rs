@@ -165,6 +165,39 @@ fn solid_effects_on_a_group_draw_as_exported_within_their_drawn_bounds() {
     }
 }
 
+/// A 3D effect on a compound shape, or on a group holding one, builds from the area the shape's
+/// members make, in the shape's own fill: a Subtract member cuts a hole and builds no solid.
+#[test]
+fn solid_effects_on_a_compound_shape_build_its_area_in_its_own_paint() {
+    let (green, red, blue) = (Color::rgb(0.1, 0.8, 0.2), Color::rgb(0.9, 0.1, 0.1), Color::rgb(0.1, 0.1, 0.9));
+    let square = |id: u64, from: f64, to: f64, c: Color| {
+        Node::path(NodeId(id), shapes::rectangle(craft_geom::Rect::new(from, from, to, to)), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+    };
+    for (effect, params) in [
+        ("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+        ("threeD.rotate", json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+    ] {
+        for grouped in [false, true] {
+            let mut cutter = square(11, 35.0, 65.0, blue);
+            cutter.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+            let mut n = Node::group(NodeId(12), vec![Arc::new(square(10, 20.0, 80.0, red)), Arc::new(cutter)]);
+            n.extras_mut().compound_shape = true;
+            n.appearance = Appearance::basic(Paint::solid(green), Paint::None, 0.0).into();
+            if grouped {
+                n = Node::group(NodeId(13), vec![Arc::new(n)]);
+            }
+            n.appearance.effects.push(fx(effect, params.clone()));
+            let d = doc_with(Document::new(100.0, 100.0), n);
+            let live = render(&d);
+            let at = |x: usize, y: usize| live.pixels.as_chunks::<4>().0[y * 100 + x];
+            let ring = at(27, 50);
+            assert!(ring[1] > ring[0].max(ring[2]), "{effect}, grouped {grouped}: the ring takes the shape's fill, not {ring:?}");
+            assert_eq!(at(50, 50), at(5, 5), "{effect}, grouped {grouped}: the page shows through the hole");
+            assert_eq!(live.pixels, render(&vectorcraft_effects::bake_document(&d).unwrap()).pixels, "{effect}, grouped {grouped}: as exported");
+        }
+    }
+}
+
 #[test]
 fn smooth_revolve_reduces_banding_without_changing_radial_resolution() {
     let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M70 20 L70 80").unwrap());
