@@ -875,6 +875,67 @@ fn assigning_an_automatic_layer_name_makes_it_authored() {
     assert_eq!(undo_steps(&s), before);
 }
 
+/// A layer's `blendingMode` and `artworkKnockout` read and set the layer's own blend mode and
+/// Knockout Group state, and the value the layer already has adds no undo step.
+#[test]
+fn a_layers_blending_mode_and_artwork_knockout_are_the_layers_own() {
+    let (mut s, a, _) = doc();
+    let lid = s.active().unwrap().doc.layer_containing(a).unwrap();
+    let state = |s: &Session, id: NodeId| {
+        let d = &s.active().unwrap().doc;
+        let n = d.node(id).unwrap();
+        (n.blend.label().to_string(), n.knockout.label().to_string())
+    };
+    let pair = |blend: &str, knockout: &str| (blend.to_string(), knockout.to_string());
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var l = app.activeDocument.layers[0]; vc.log([l.blendingMode, l.artworkKnockout]);\
+         l.blendingMode = BlendModes.MULTIPLY; l.artworkKnockout = KnockoutState.ENABLED; vc.log([l.blendingMode, l.artworkKnockout]);",
+    );
+    assert_eq!(out, [json!(["BlendModes.NORMAL", "KnockoutState.INHERITED"]), json!(["BlendModes.MULTIPLY", "KnockoutState.ENABLED"])]);
+    assert_eq!(state(&s, lid), pair("Multiply", "on"));
+    assert_eq!(state(&s, a), pair("Normal", "neutral"), "the art in the layer keeps its own");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    log(&mut s, "var l = app.activeDocument.layers[0]; l.blendingMode = BlendModes.MULTIPLY; l.artworkKnockout = l.artworkKnockout;");
+    assert_eq!(undo_steps(&s), steps + 1, "the values the layer has add no step");
+    for (value, stored) in [("DISABLED", "off"), ("INHERITED", "neutral")] {
+        let out =
+            log(&mut s, &format!("var l = app.activeDocument.layers[0]; l.artworkKnockout = KnockoutState.{value}; vc.log(l.artworkKnockout);"));
+        assert_eq!(out, [json!(format!("KnockoutState.{value}"))]);
+        assert_eq!(state(&s, lid), pair("Multiply", stored), "{value}");
+    }
+}
+
+/// A value that names no blend mode or no Knockout Group state throws and leaves the layer as it
+/// was, `KnockoutState.Unknown` included.
+#[test]
+fn a_layer_refuses_other_blending_modes_and_knockout_states() {
+    let (mut s, ..) = doc();
+    log(&mut s, "var l = app.activeDocument.layers[0]; l.blendingMode = BlendModes.SCREEN; l.artworkKnockout = KnockoutState.DISABLED;");
+    let steps = undo_steps(&s);
+    for (assign, says) in [
+        ("l.artworkKnockout = KnockoutState.Unknown", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.artworkKnockout = 'ENABLED'", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.artworkKnockout = true", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.blendingMode = 'BlendModes.NOPE'", "blendingMode needs a BlendModes value"),
+        ("l.blendingMode = 5", "blendingMode needs a BlendModes value"),
+    ] {
+        // The error is caught in the script, so the run does not roll back and the values read
+        // after it are the ones the setter left.
+        let out = log(
+            &mut s,
+            &format!(
+                "var l = app.activeDocument.layers[0], e = ''; try {{ {assign}; }} catch (x) {{ e = String(x); }}\
+                 vc.log(e); vc.log([l.blendingMode, l.artworkKnockout]);"
+            ),
+        );
+        assert!(out[0].as_str().is_some_and(|e| e.contains(says)), "{assign}: {out:?}");
+        assert_eq!(out[1], json!(["BlendModes.SCREEN", "KnockoutState.DISABLED"]), "{assign}");
+        assert_eq!(undo_steps(&s), steps, "{assign}");
+    }
+}
+
 /// A layer opacity near the one the layer has, but not the one it reports, is set.
 #[test]
 fn a_layer_opacity_close_to_the_current_one_is_set() {

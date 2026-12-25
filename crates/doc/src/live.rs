@@ -45,7 +45,7 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
+pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds};
 mod expand;
 mod mesh;
 mod outline;
@@ -76,6 +76,7 @@ pub(crate) use expand::{
     expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
     placement_counts_anchors, placement_size, warp_image_pieces,
 };
+pub use expand::{fits_generation, fits_placement_work};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
@@ -1487,6 +1488,23 @@ mod tests {
         assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
     }
 
+    /// A limit that the pieces fit gives them all, and one below their number, or below the number
+    /// of patches, gives none.
+    #[test]
+    fn mesh_pieces_within_a_limit_are_all_of_them_or_none() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].color = Color::rgb(0.0, 0.0, 1.0);
+        let all = m.pieces(8);
+        assert!(all.len() > 2, "one patch keeps its quads");
+        assert_eq!(m.pieces_within(8, all.len()), Some(all.clone()));
+        for most in [all.len() - 1, 2, 1, 0] {
+            assert_eq!(m.pieces_within(8, most), None, "{most}");
+        }
+        m.points.pop();
+        assert_eq!(m.pieces_within(8, 0), Some(vec![]), "a damaged mesh has no pieces");
+    }
+
     #[test]
     fn opaque_mesh_pieces_overlap_across_patches_without_changing_paint() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -1731,7 +1749,7 @@ mod tests {
         n.set_image_corners([(0.0, 0.0), (400.0, 30.0), (380.0, 300.0), (20.0, 200.0)].map(Point::from)).unwrap();
         // With 4 cells the overlap is less than 2% of a side.
         for cells in [4_usize, 8, 32] {
-            let g = warp_image_pieces(&n, &im, &|p| p, cells, (false, false), Some(0.5), None);
+            let g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), Some(0.5), None);
             let pieces = g.children().unwrap();
             assert_eq!(pieces.len(), 2 * cells * cells);
             for (at, piece) in pieces.iter().enumerate() {

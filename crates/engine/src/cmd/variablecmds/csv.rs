@@ -5,8 +5,7 @@ use super::{
 use crate::cmd::place::text::windows_1252;
 use crate::cmd::{MAX_GRAPH_DATA_FILE, text_param};
 
-/// Cap on a graph variable's CSV (MCP and files are untrusted).
-pub(super) const MAX_GRAPH_CSV: usize = 256 * 1024;
+pub(super) use vectorcraft_doc::graph::MAX_GRAPH_CSV;
 
 /// Caps on a datasets CSV (paths and MCP payloads are untrusted).
 const MAX_CSV_BYTES: usize = 1_048_576;
