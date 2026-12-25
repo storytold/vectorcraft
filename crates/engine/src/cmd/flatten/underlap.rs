@@ -78,7 +78,9 @@ fn underlap_within(regions: &mut Regions, mut work: usize) {
 /// The area `rect` of an image under `regions`, and the outline it is clipped to if `clip` clips it,
 /// extended under the opaque ones. An image without a clip grows only when all of them are opaque.
 /// Both stop `px`, the size of the image's pixels, inside the outer edge of the regions if that is
-/// more than [`INSIDE`]: the image and its clip are drawn that much larger.
+/// more than [`INSIDE`]: the image and its clip are drawn that much larger. The image starts a whole
+/// number of its pixels before `rect`, so growing it moves none of them: art whose edges lie between
+/// two pixels keeps its sharp edges.
 pub(super) fn image_underlap(rect: Rect, clip: Option<PathData>, regions: &Regions, px: f64) -> (Rect, Option<PathData>) {
     if clip.is_none() && !regions.iter().all(|(_, fill)| fill.covers()) {
         return (rect, None);
@@ -101,7 +103,12 @@ fn extended_image(rect: Rect, clip: Option<&PathData>, regions: &Regions, px: f6
     let over = regions.iter().filter(|(_, fill)| fill.covers()).map(|(path, _)| path);
     let mut areas = Areas::new([&own].into_iter().chain(over).map(|path| (path, 0)), 1, INSIDE.max(px));
     let wide = areas.extended(0, &own, &mut { MAX_WORK })?;
-    let rect = wide.bounds().map_or(rect, |b| rect.union(b));
+    // Rounded down to whole pixels: the image is drawn a pixel larger, which covers the rest.
+    let start = |own: f64, wide: f64| own - ((own - wide) / px + 1e-6).floor() * px;
+    let rect = wide.bounds().map_or(rect, |b| {
+        let b = rect.union(b);
+        Rect::new(start(rect.x0, b.x0), start(rect.y0, b.y0), b.x1, b.y1)
+    });
     Some((rect, if clip.is_some() { Some(resolved(&wide)?) } else { None }))
 }
 
@@ -818,5 +825,24 @@ mod tests {
         let thin = vec![(rect(50.0, 0.0, 50.75, 40.0), fill())];
         let (_, clip) = image_underlap(area, Some(outline), &thin, 0.5);
         assert!(is(&clip.unwrap(), [0.0, 0.0, 50.25, 40.0], 2000.0 + 0.25 * 39.0));
+    }
+
+    /// An image that grows under regions to its left and above it starts whole pixels before its own
+    /// area, no further than its outline reaches, so its pixels stay where they are. Pixels wider
+    /// than the reach leave the start in place.
+    #[test]
+    fn an_image_that_reaches_under_regions_keeps_its_pixels_in_place() {
+        let area = Rect::new(40.0, 40.0, 160.0, 100.0);
+        let regions = vec![(rect(0.0, 40.0, 40.0, 100.0), fill()), (rect(40.0, 0.0, 160.0, 40.0), fill())];
+        // The pixels at 150, 300 and 36 ppi, and how many of them fit in the reach.
+        for (px, pixels) in [(0.48, 2.0), (0.24, 4.0), (2.0, 0.0)] {
+            for clip in [None, Some(shapes::rectangle(area))] {
+                let clipped = clip.is_some();
+                let (r, _) = image_underlap(area, clip, &regions, px);
+                for grown in [area.x0 - r.x0, area.y0 - r.y0] {
+                    assert!((grown / px - pixels).abs() < 1e-6, "{px} pt pixels, clipped {clipped}: {r:?}");
+                }
+            }
+        }
     }
 }

@@ -476,6 +476,40 @@ fn the_shadow_of_an_intertwine_group_is_measured_where_it_is_painted() {
     }
 }
 
+/// The shadow of a group, a clip group or an instance with a 3D effect is measured where it is painted,
+/// around the solids, whichever of the two effects is listed first. The edges of the solids are off
+/// the pixel grid.
+#[test]
+fn a_shadow_of_solids_is_measured_where_it_is_painted() {
+    let solid = effect("threeD.extrude", json!({"depth": 60, "rotationX": 0, "rotationY": 45, "rotationZ": 0}));
+    for what in ["a group", "a clip group", "an instance"] {
+        for (x, solid_first) in [(120.0, true), (120.0, false), (-120.0, true), (-120.0, false)] {
+            let mut d = doc();
+            // The member's own shadow is not drawn with the solids.
+            let member = with(square(&mut d, 170.0, 170.0, 40.0), &[shadow(0.0, 100.0)]);
+            let n = match what {
+                "a group" => group(&mut d, vec![member]),
+                "a clip group" => {
+                    let clip = path(&mut d, shapes::rectangle(Rect::new(150.0, 150.0, 250.0, 250.0)), Appearance::default());
+                    let mut g = group(&mut d, vec![clip, member]);
+                    g.set_clips(true);
+                    g
+                }
+                _ => instance(&mut d, member, Affine::IDENTITY),
+            };
+            let mut fx = vec![solid.clone(), shadow(x, 60.0)];
+            if !solid_first {
+                fx.reverse();
+            }
+            let what = format!("{what}, a shadow at {x}, the solid first {solid_first}");
+            let measured = assert_measured_as_painted(d, with(n, &fx), 1.5, &what);
+            // The front and the side are 40 and 60 pt wide, turned 45 degrees.
+            let width = 100.0 * std::f64::consts::FRAC_1_SQRT_2 + 120.0;
+            assert!((measured.width() - width).abs() < 1.5, "{what}: {measured:?}");
+        }
+    }
+}
+
 /// Crop Marks draw an Intertwine group with its shadow, and it is measured with its shadow. The marks
 /// count only in an image, as for any other object: outside one they are around the measured art.
 #[test]
