@@ -183,10 +183,12 @@ thread_local! {
 /// Whether a Scissors click at `p` cuts at `p` itself, through the same snap-and-target
 /// calculation a press makes (on a fresh snap, so the live hover state is untouched),
 /// rather than at an anchor it picks instead of `p` (which may refuse the cut), or nowhere.
+/// While Snap to Pixel rounds the press, Smart Guides do not move it, so none are gathered.
 fn click_cuts_at(cx: &ToolContext, p: Point) -> bool {
     #[cfg(test)]
     CLICK_CUTS_AT_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let snapped = DrawSnap::default().press(cx, p, &[], None);
+    let unguided = ToolContext { smart_guides: cx.smart_guides && !cx.snaps_to_pixel(PixelOp::Drawing), ..*cx };
+    let snapped = DrawSnap::default().press(&unguided, p, &[], None);
     let (_, cut, _) = AnchorTool::scissors_target(cx, p, snapped);
     cut.and_then(|cut| cut.point(cx)).is_some_and(|q| q.distance(p) < 1e-6)
 }

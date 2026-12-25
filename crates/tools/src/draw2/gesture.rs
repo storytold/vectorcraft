@@ -988,9 +988,17 @@ impl GestureTool {
         self.straight && self.unconstrained && (self.grid_snaps(cx) || self.knife_snaps(cx))
     }
 
+    /// `cx` for snapping the stroke's ends: the Pencil shows no Smart Guides, so an end on a whole
+    /// pixel looks for none.
+    fn ends_context<'a>(&self, cx: &ToolContext<'a>) -> ToolContext<'a> {
+        let unguided = self.id == "pencil" && cx.snaps_to_pixel(crate::PixelOp::Drawing);
+        ToolContext { smart_guides: cx.smart_guides && !unguided, ..*cx }
+    }
+
     /// Where a stroke or straight line released at `p` ends: where it snaps when its end snaps.
     fn release_end(&mut self, cx: &ToolContext, p: Point) -> Point {
-        if (self.freehand_snaps(cx) && !self.smoothing && !self.straight) || self.line_end_snaps(cx) { self.snap.drag(cx, p, None) } else { p }
+        let snaps = (self.freehand_snaps(cx) && !self.smoothing && !self.straight) || self.line_end_snaps(cx);
+        if snaps { self.snap.drag(&self.ends_context(cx), p, None) } else { p }
     }
 
     /// Is a straight line with its end at `end` back at its press point (within a pixel), so that
@@ -1895,7 +1903,7 @@ impl Tool for GestureTool {
                     && self.extend.is_none()
                     && self.redraw.is_none()
                 {
-                    self.snap.press(cx, p, &[], None)
+                    self.snap.press(&self.ends_context(cx), p, &[], None)
                 } else if self.knife_snaps(cx) {
                     // A straight Knife cut, its overlay and Shift's 45° steps start from the snapped point.
                     self.snap.press_on_paths(cx, p)
@@ -1921,12 +1929,12 @@ impl Tool for GestureTool {
                 let mut end = p;
                 if self.freehand_snaps(cx) && !self.smoothing && !self.straight {
                     // Where the stroke would end on a pixel: taken on release.
-                    end = self.snap.drag(cx, p, None);
+                    end = self.snap.drag(&self.ends_context(cx), p, None);
                 }
                 let p = if self.line_end_snaps(cx) {
                     // Alt's line ends on the grid or a pixel when they snap, and a Knife cut on the
                     // anchors and paths its press snaps to: shown, taken on release.
-                    self.snap.drag(cx, p, None)
+                    self.snap.drag(&self.ends_context(cx), p, None)
                 } else {
                     p
                 };
