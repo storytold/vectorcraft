@@ -507,14 +507,23 @@ pub(crate) enum Reads {
     SharedWork,
 }
 
+/// What boxes depend on outside the document: the inputs of the regions that clipping paths with live
+/// effects or member overlap clip to ([`crate::hit::set_clip_region`]), and the number that changes
+/// with what envelopes measure type by ([`crate::live::set_type_ink`]).
+pub(crate) type OutsideInputs = ((u64, bool), Option<u64>);
+
+/// The [`OutsideInputs`] now.
+pub(crate) fn outside_inputs() -> OutsideInputs {
+    (crate::hit::clip_region_inputs(), crate::live::type_ink_inputs())
+}
+
 /// What the art boxes and nesting depths of a document's symbols depend on: each symbol's name and
-/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), the
-/// inputs of the live geometry effects of clipping paths ([`crate::hit::set_clip_region`]), and the
-/// symbols' natural sizes (how far the strokes of inline graphics reach,
-/// [`SymbolBoxes::inline_outset`]). Each symbol's art is held by a weak pointer. While a weak
-/// pointer to an art's allocation is held, nothing else can be at that address, and the art can't be
-/// changed in place (`Arc::make_mut` moves it), so art changed in any way no longer matches, as in
-/// the cache of `Document::inline_cycles`.
+/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), what
+/// boxes depend on outside the document ([`OutsideInputs`]), and the symbols' natural sizes (how far
+/// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]). Each symbol's art is held
+/// by a weak pointer. While a weak pointer to an art's allocation is held, nothing else can be at
+/// that address, and the art can't be changed in place (`Arc::make_mut` moves it), so art changed in
+/// any way no longer matches, as in the cache of `Document::inline_cycles`.
 #[derive(Clone)]
 pub(crate) struct KeptKey {
     symbols: Vec<(String, std::sync::Weak<Node>)>,
@@ -522,14 +531,14 @@ pub(crate) struct KeptKey {
     placed_guides: Arc<BTreeMap<String, crate::SymbolNineSlice>>,
     sizes: Option<serde_json::Value>,
     placed_sizes: Arc<BTreeMap<String, serde_json::Value>>,
-    inputs: (u64, bool),
+    inputs: OutsideInputs,
 }
 
 impl KeptKey {
     /// The key of the document's 9-slice guides.
     const GUIDES: &str = crate::symbol_nine_slice::SYMBOL_NINE_SLICE;
 
-    pub(crate) fn of(doc: &Document, inputs: (u64, bool)) -> Self {
+    pub(crate) fn of(doc: &Document, inputs: OutsideInputs) -> Self {
         KeptKey {
             symbols: doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect(),
             guides: doc.unknown.get(Self::GUIDES).cloned(),
@@ -541,7 +550,7 @@ impl KeptKey {
     }
 
     /// Does this describe `doc`'s symbols as they are now, with inputs `inputs`?
-    pub(crate) fn is_of(&self, doc: &Document, inputs: (u64, bool)) -> bool {
+    pub(crate) fn is_of(&self, doc: &Document, inputs: OutsideInputs) -> bool {
         self.inputs == inputs
             && self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)) && *name == s.name)
@@ -734,8 +743,9 @@ impl Document {
     /// [`Self::symbol_boxes`] that start with the art boxes, nesting depths and name index measured
     /// by the last such boxes made on this thread for the same symbols, and keep theirs for the next
     /// ones when dropped. The measurements are made again when a symbol's name or art, the symbols'
-    /// 9-slice guides or natural sizes, or the inputs of the live geometry effects of clipping paths
-    /// have changed since. Measurements for the last [`KEPT_SETS`] sets of symbols are kept.
+    /// 9-slice guides or natural sizes, the inputs of the live geometry effects of clipping paths, or
+    /// what envelopes measure type by have changed since. Measurements for the last [`KEPT_SETS`] sets
+    /// of symbols are kept.
     pub(crate) fn kept_symbol_boxes(&self) -> KeptBoxes<'_> {
         self.kept_boxes(false)
     }
@@ -751,7 +761,7 @@ impl Document {
     /// [`Self::kept_symbol_boxes`], taking the kept measurements, or with `copy` copying them.
     fn kept_boxes(&self, copy: bool) -> KeptBoxes<'_> {
         let mut boxes = self.symbol_boxes();
-        let inputs = crate::hit::clip_region_inputs();
+        let inputs = outside_inputs();
         let found = KEPT
             .try_with(|k| {
                 let mut k = k.try_borrow_mut().ok()?;
@@ -5068,10 +5078,21 @@ mod tests {
     #[test]
     fn kept_measurements_depend_on_the_inputs_of_clipping_path_effects() {
         let d = ten_symbols();
-        let key = KeptKey::of(&d, (0, false));
-        assert!(key.is_of(&d, (0, false)));
-        assert!(!key.is_of(&d, (1, false)), "live inputs changed");
-        assert!(!key.is_of(&d, (0, true)), "a clip region registered");
+        let key = KeptKey::of(&d, ((0, false), None));
+        assert!(key.is_of(&d, ((0, false), None)));
+        assert!(!key.is_of(&d, ((1, false), None)), "live inputs changed");
+        assert!(!key.is_of(&d, ((0, true), None)), "a clip region registered");
+    }
+
+    #[test]
+    fn kept_measurements_depend_on_what_envelopes_measure_type_by() {
+        let d = ten_symbols();
+        let key = KeptKey::of(&d, ((0, false), None));
+        assert!(!key.is_of(&d, ((0, false), Some(0))), "a type measure registered");
+        let key = KeptKey::of(&d, ((0, false), Some(0)));
+        assert!(key.is_of(&d, ((0, false), Some(0))));
+        assert!(!key.is_of(&d, ((0, false), Some(1))), "the fonts changed");
+        assert!(!key.same(&KeptKey::of(&d, ((0, false), Some(1)))));
     }
 
     /// Strokes on objects keep their weight where a symbol's natural size shrinks its art, and reach
@@ -5395,13 +5416,14 @@ mod tests {
     #[test]
     fn kept_measurements_depend_on_the_natural_sizes_of_symbols() {
         let mut d = ten_symbols();
-        let key = KeptKey::of(&d, (0, false));
+        let inputs = ((0, false), None);
+        let key = KeptKey::of(&d, inputs);
         d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "S 0": [4.0, 4.0] }));
-        assert!(!key.is_of(&d, (0, false)), "a natural size was recorded");
-        let key = KeptKey::of(&d, (0, false));
-        assert!(key.is_of(&d, (0, false)));
+        assert!(!key.is_of(&d, inputs), "a natural size was recorded");
+        let key = KeptKey::of(&d, inputs);
+        assert!(key.is_of(&d, inputs));
         d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "S 0": [8.0, 8.0] }));
-        assert!(!key.is_of(&d, (0, false)), "the natural size changed");
+        assert!(!key.is_of(&d, inputs), "the natural size changed");
     }
 
     #[test]
