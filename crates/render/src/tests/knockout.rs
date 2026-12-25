@@ -515,6 +515,33 @@ fn nested_knockout_groups_draw_in_proportion_to_their_depth() {
     assert_eq!(c - b, b - a, "blending: {a}, {b}, {c} objects drawn");
 }
 
+/// The same for Multiply elements that aren't isolated, each with a half-opaque group whose Multiply
+/// square blends with the gray square below it in the element: an element with its own blend mode is
+/// drawn once at each deeper level too.
+#[test]
+fn nested_multiply_elements_draw_in_proportion_to_their_depth() {
+    let drawn = |levels| {
+        draw_new(|d| {
+            let cell = Rect::new(10.0, 46.0, 20.0, 54.0);
+            let mut n = square(d, cell, [0.0, 0.0, 1.0]);
+            for _ in 0..levels {
+                let (gray, mut violet) = (square(d, cell, [0.9; 3]), square(d, cell, VIOLET));
+                violet.blend = Blend::Multiply;
+                let mut half = group_of(d, Knockout::Off, vec![violet]);
+                half.opacity = 0.5;
+                let mut element = group_of(d, Knockout::Off, vec![gray, half, n]);
+                element.blend = Blend::Multiply;
+                n = group_of(d, Knockout::On, vec![element]);
+            }
+            n
+        })
+        .1
+    };
+    let [a, b, c] = [8, 10, 12].map(drawn);
+    assert!(a < b, "{a}, {b}");
+    assert_eq!(c - b, b - a, "{a}, {b}, {c} objects drawn");
+}
+
 #[test]
 fn deeply_nested_translucent_knockouts_release_offscreen_pixels() {
     let mut d = Document::new(100.0, 100.0);
@@ -729,6 +756,187 @@ fn a_mask_that_defines_the_knockout_shape_keeps_the_blend_mode() {
     let want = [0, 1, 2].map(|i| ((red[i] + ORANGE[i] * VIOLET[i]) / 2.0 * 255.0).round() as i32);
     let px = r.pixel(50, 50);
     assert_eq!(channels_near(px, want), 3, "{px:?}, want {want:?}");
+}
+
+/// Violet objects around (50, 50) that hold a blend mode without having one of their own: Multiply on
+/// the fill, on the stroke and on the member of a group.
+const BLENDING_INSIDE: [(&str, fn(&mut Document) -> Node); 3] = [
+    ("fill", |d| {
+        let mut n = square(d, Rect::new(40.0, 40.0, 60.0, 60.0), VIOLET);
+        n.appearance.fill_mut().unwrap().blend = Blend::Multiply;
+        n
+    }),
+    ("stroke", |d| {
+        let mut n = square(d, Rect::new(50.0, 30.0, 80.0, 70.0), VIOLET);
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(VIOLET[0], VIOLET[1], VIOLET[2])), 12.0).into();
+        n.appearance.stroke_mut().unwrap().blend = Blend::Multiply;
+        n
+    }),
+    ("member", |d| {
+        let mut violet = square(d, Rect::new(40.0, 40.0, 60.0, 60.0), VIOLET);
+        violet.blend = Blend::Multiply;
+        group_of(d, Knockout::Off, vec![violet])
+    }),
+];
+
+/// What makes an object a group of its own, and how much of the object it shows.
+const GROUPED: [(&str, Tweak, f32); 4] = [
+    ("plain", |_, _| {}, 1.0),
+    (
+        "white mask",
+        |d, n| {
+            let white = square(d, Rect::new(0.0, 0.0, 100.0, 100.0), [1.0; 3]);
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+        },
+        1.0,
+    ),
+    ("half mask", half_mask, 0.5),
+    ("half opaque", |_, n| n.opacity = 0.5, 0.5),
+];
+
+/// `shown` of color `over` mixed with `under`, in 0 to 255.
+fn mixed(under: [f32; 3], over: [f32; 3], shown: f32) -> [i32; 3] {
+    [0, 1, 2].map(|i| ((under[i] * (1.0 - shown) + over[i] * shown) * 255.0).round() as i32)
+}
+
+/// A Multiply fill, stroke or member of an object one or two groups deep in an element of a knockout
+/// group multiplies with the art below the knockout group, and not with the red element below it,
+/// when the object has an opacity mask or is half opaque as when it has neither. The mask or the
+/// opacity of the object lessens the knockout shape of the element, so half of it leaves half of the
+/// red. ISO 32000-1, 11.4.5 and 11.4.6.
+#[test]
+fn nested_masked_objects_blend_with_the_art_below_the_knockout_group() {
+    let multiplied = [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]);
+    for (what, object) in BLENDING_INSIDE {
+        for (how, tweak, shown) in GROUPED {
+            for depth in [1, 2] {
+                let (r, _) = draw_new(|d| {
+                    let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
+                    let (orange, red) = (square(d, cell, ORANGE), square(d, cell, [1.0, 0.0, 0.0]));
+                    let mut element = object(d);
+                    tweak(d, &mut element);
+                    for _ in 0..depth {
+                        element = group_of(d, Knockout::Off, vec![element]);
+                    }
+                    let knockout = group_of(d, Knockout::On, vec![red, element]);
+                    group_of(d, Knockout::Off, vec![orange, knockout])
+                });
+                let (px, want) = (r.pixel(50, 50), mixed([1.0, 0.0, 0.0], multiplied, shown));
+                assert_eq!(channels_near(px, want), 3, "{what}, {how}, {depth} deep: {px:?}, want {want:?}");
+            }
+        }
+    }
+}
+
+/// In an element of an isolated knockout group, on its own and inside seven more knockout groups,
+/// the same objects multiply with the orange square below them in the element.
+#[test]
+fn nested_masked_objects_blend_inside_an_element_without_a_backdrop() {
+    let multiplied = [0, 1, 2].map(|i| ORANGE[i] * VIOLET[i]);
+    for (what, object) in BLENDING_INSIDE {
+        for (how, tweak, shown) in GROUPED {
+            let draw = |levels| {
+                draw_new(|d| {
+                    let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
+                    let (red, orange) = (square(d, cell, [1.0, 0.0, 0.0]), square(d, cell, ORANGE));
+                    let mut top = object(d);
+                    tweak(d, &mut top);
+                    let element = group_of(d, Knockout::Off, vec![orange, top]);
+                    let mut knockout = group_of(d, Knockout::On, vec![red, element]);
+                    knockout.isolate = true;
+                    in_knockout_groups(d, knockout, levels, |_, _| {})
+                })
+            };
+            for levels in [0, 7] {
+                let (px, want) = (draw(levels).0.pixel(50, 50), mixed(ORANGE, multiplied, shown));
+                assert_eq!(channels_near(px, want), 3, "{what}, {how}, {levels} around: {px:?}, want {want:?}");
+            }
+            let [a, b, c] = [6, 9, 12].map(|levels| draw(levels).1);
+            assert!(a < b, "{what}, {how}: {a}, {b}");
+            assert_eq!(c - b, b - a, "{what}, {how}: {a}, {b}, {c} objects drawn");
+        }
+    }
+}
+
+/// Between the object and the knockout group, an isolated group keeps the object from the art below,
+/// and a knockout group gives it the backdrop of that group: the green square below it in the same
+/// element, or the art below the outer knockout group when it is an element itself.
+#[test]
+fn groups_between_choose_what_a_nested_masked_object_blends_with() {
+    const GREEN: [f32; 3] = [0.4, 0.9, 0.7];
+    let multiplied = |under: [f32; 3]| [0, 1, 2].map(|i| under[i] * VIOLET[i]);
+    for (what, object) in BLENDING_INSIDE {
+        for (how, tweak, shown) in GROUPED.into_iter().filter(|(.., shown)| *shown == 1.0) {
+            for (between, want) in [("isolated", VIOLET), ("knockout member", multiplied(GREEN)), ("knockout element", multiplied(ORANGE))] {
+                let (r, _) = draw_new(|d| {
+                    let cell = Rect::new(40.0, 40.0, 60.0, 60.0);
+                    let (orange, red) = (square(d, cell, ORANGE), square(d, cell, [1.0, 0.0, 0.0]));
+                    let mut top = object(d);
+                    tweak(d, &mut top);
+                    let mut element = group_of(d, Knockout::Off, vec![top]);
+                    if between == "isolated" {
+                        element.isolate = true;
+                        element = group_of(d, Knockout::Off, vec![element]);
+                    } else {
+                        let blue = square(d, cell, [0.0, 0.0, 1.0]);
+                        element = group_of(d, Knockout::On, vec![blue, element]);
+                    }
+                    if between == "knockout member" {
+                        let green = square(d, cell, GREEN);
+                        element = group_of(d, Knockout::Off, vec![green, element]);
+                    }
+                    let knockout = group_of(d, Knockout::On, vec![red, element]);
+                    group_of(d, Knockout::Off, vec![orange, knockout])
+                });
+                let (px, want) = (r.pixel(50, 50), mixed([0.0; 3], want, shown));
+                assert_eq!(channels_near(px, want), 3, "{what}, {how}, {between}: {px:?}, want {want:?}");
+            }
+        }
+    }
+}
+
+/// Five masked squares of one element copy their backdrop once each when a blend mode is inside them,
+/// besides the copy that the knockout group takes. A blend mode on the masked squares themselves needs
+/// no copy of their own there, and nothing is copied when every blend mode is Normal. Outside a
+/// knockout group each masked square with a blend mode copies its backdrop. No offscreen pixels stay
+/// charged.
+#[test]
+fn nested_masked_objects_copy_only_the_backdrops_they_blend_with() {
+    let normal: Tweak = |_, _| {};
+    let own: Tweak = |_, n| n.blend = Blend::Multiply;
+    let fill: Tweak = |_, n| n.appearance.fill_mut().unwrap().blend = Blend::Multiply;
+    let copied = || crate::group::BACKDROPS_COPIED.with(std::cell::Cell::get);
+    for (what, tweak, masked, knockout, want) in [
+        ("Normal", normal, true, Knockout::On, 0),
+        ("Multiply objects", own, true, Knockout::On, 1),
+        ("Multiply fills", fill, true, Knockout::On, 6),
+        ("Multiply fills without a mask", fill, false, Knockout::On, 1),
+        ("Multiply objects, no knockout group", own, true, Knockout::Off, 5),
+        ("Multiply fills, no knockout group", fill, true, Knockout::Off, 5),
+    ] {
+        let mut d = Document::new(100.0, 100.0);
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let (orange, red) = (square(&mut d, page, ORANGE), square(&mut d, Rect::new(0.0, 40.0, 100.0, 60.0), [1.0, 0.0, 0.0]));
+        let mut squares = Vec::new();
+        for i in 0..5 {
+            let x = 5.0 + 20.0 * f64::from(i);
+            let mut violet = square(&mut d, Rect::new(x, 45.0, x + 10.0, 55.0), VIOLET);
+            tweak(&mut d, &mut violet);
+            if masked {
+                half_mask(&mut d, &mut violet);
+            }
+            squares.push(violet);
+        }
+        let element = group_of(&mut d, Knockout::Off, squares);
+        let group = group_of(&mut d, knockout, vec![red, element]);
+        let art = group_of(&mut d, Knockout::Off, vec![orange, group]);
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        let mut r = Renderer::new();
+        let before = copied();
+        r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!(copied() - before, want, "{what}");
+        assert_eq!(r.offscreen_live, 0, "{what}");
+    }
 }
 
 /// A masked Multiply member of a group multiplies with the member below it, and as strongly when an
