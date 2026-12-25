@@ -207,9 +207,12 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
             edit::replace_text(t, 0, len, "", None);
             refresh_bounds(t);
         }
-        // The last paragraph goes on in the next frame of the story, unless its text goes.
-        let next = if clear.is_empty() { d.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
-        let continues = next.is_some_and(|f| matches!(d.node(f).map(|n| &n.kind), Some(NodeKind::Text(t)) if t.first_para_continues));
+        // The last paragraph goes on in the later frames of the story, unless their text went.
+        let later = d.story_of(id).into_iter().skip_while(|f| *f != id).skip(1).filter_map(|f| match &d.node(f)?.kind {
+            NodeKind::Text(t) => Some(&**t),
+            _ => None,
+        });
+        let continues = vectorcraft_text::thread::joins_later(later);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         let near = if a == b { a.saturating_sub(1) } else { a };
         let copied = t.fragment_from_document_at(copied, near);
