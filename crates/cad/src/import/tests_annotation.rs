@@ -336,12 +336,15 @@ fn a_leader_without_the_width_of_its_text_takes_it_from_the_text() {
     // A leader that points to no text of the drawing, or to one that can't be measured: it shows
     // nothing, holds a tab (which reaches as far at every type size), or is too long.
     let long: &'static str = "x".repeat(5 << 10).leak();
+    // Codes that show nothing count too.
+    let codes: &'static str = "\\H7;".repeat(5 << 8).leak();
     for (to, height, more) in [
         ("B8", "7", vec![(42, "50")]),
         ("0", "7", vec![(42, "50")]),
         ("B7", "0", vec![]),
         ("B7", "7", vec![(3, "1^I")]),
         ("B7", "7", vec![(3, long)]),
+        ("B7", "7", vec![(3, codes)]),
     ] {
         let mut p = leader_to_text(to, "0", &more);
         p.entities.iter_mut().filter(|t| t.0 == 40).for_each(|t| t.1 = height);
@@ -839,6 +842,25 @@ fn attributes_the_block_does_not_show_stay_the_inserts() {
 }
 
 #[test]
+fn one_shown_constant_attribute_of_several_alike_is_enough() {
+    // Two constant attributes with one tag and text, the first or the second on a layer that is off:
+    // the block shows the other, so an insert that repeats the text adds nothing.
+    let (tables, blocks) = tag_block(2);
+    let off = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
+    let tables: OwnedTags = tables.into_iter().chain(off.map(|(c, v)| (c, v.to_string()))).collect();
+    let constant = with_flags(&with_flags(&blocks, "2"), "2");
+    let definitions: Vec<usize> = (0..constant.len()).filter(|i| constant[*i].1 == "ATTDEF").collect();
+    assert_eq!(definitions.len(), 2);
+    for at in definitions {
+        let mut blocks = constant.clone();
+        blocks[at + 1].1 = "Off".to_string();
+        let r = owned_drawing(&tables, &blocks, &tag_insert("default"));
+        assert_eq!(symbol_words(&r), ["default"]);
+        assert!(texts(&r.document).is_empty(), "a copy with the definition at {at} off");
+    }
+}
+
+#[test]
 fn multiline_attributes_keep_their_lines() {
     let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (1, "LINE A\\PLINE B")];
     let embedded = embedded.map(|(c, v)| (c, v.to_string()));
@@ -1086,6 +1108,18 @@ fn the_names_multilines_copy_are_limited() {
     assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (1, false));
     let r = owned_drawing(&[], &[], &[one.clone(), one].concat());
     assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (1, true));
+}
+
+#[test]
+fn the_names_multilines_copy_count_in_upper_case() {
+    // A linetype of 1,024 bytes that takes 1,536 in upper case, as the parts keep it: up to 5 parts
+    // of a multiline copy it, so 8 of the 10 multilines fit in the 64 KB that tests allow.
+    let long: &'static str = "\u{149}".repeat(512).leak();
+    let mut p = Parts::entities(&wall(false, "1").repeat(10));
+    p.objects = wall_style("0");
+    p.objects.iter_mut().filter(|t| t.0 == 6).for_each(|t| t.1 = long);
+    let r = p.open();
+    assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (8, true));
 }
 
 // ---------- the rest ----------

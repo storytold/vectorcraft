@@ -620,8 +620,8 @@ impl Converter {
                 // An insert may repeat multiline text on one line, with its codes.
                 let coded = super::text::mtext(&r.groups().s(1).unwrap_or_default()).0;
                 let repeats = [t.text.clone(), coded].into_iter().any(|text| {
-                    let layer = constants.get(&(a.tag.to_uppercase(), text));
-                    layer.is_some_and(|l| self.shows_in_block(l))
+                    let layers = constants.get(&(a.tag.to_uppercase(), text));
+                    layers.is_some_and(|l| l.show(|layer| self.shows_in_block(layer)))
                 });
                 if repeats {
                     continue;

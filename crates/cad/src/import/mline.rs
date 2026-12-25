@@ -52,7 +52,7 @@ impl Converter {
         let refs = self.refs.clone();
         let style = refs.mline(m);
         // Its fill, lines, joints and caps are at most twice the lines and one more.
-        let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.trim()).filter(|t| !t.is_empty());
+        let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.as_str()).filter(|t| !t.is_empty());
         let names = linetypes.fold(self.name_bytes(&own.layer, &own.linetype), |n, t| n.max(self.name_bytes(&own.layer, t)));
         let names = self.mline_names.saturating_add(names.saturating_mul(2 * count + 1));
         if names > MAX_NAME_BYTES {
@@ -128,9 +128,8 @@ fn element_props(style: Option<&MLineStyle>, i: usize, own: &Props) -> Props {
     let mut props = own.clone();
     if let Some(e) = style.and_then(|s| s.elements.get(i)) {
         props.color = part_color(own, e.color);
-        let linetype = e.linetype.trim().to_uppercase();
-        if !matches!(linetype.as_str(), "" | "BYLAYER" | "BYBLOCK") {
-            props.linetype = linetype;
+        if !matches!(e.linetype.as_str(), "" | "BYLAYER" | "BYBLOCK") {
+            props.linetype.clone_from(&e.linetype);
         }
     }
     props
