@@ -1054,8 +1054,9 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
-/// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
-pub use layer::{can_toggle_layer_clip, locked_within};
+/// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
+/// its menus' entries off where the command would refuse.
+pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 #[cfg(test)]

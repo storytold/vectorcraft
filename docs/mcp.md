@@ -12535,8 +12535,8 @@ and `layerRows`, the rows highlighted in the panel.
   layer, group or Intertwine group (on top of its contents), keeping their stacking order; `copy` (Alt-drag) moves
   copies. Layers go only in layers or at the top level and objects in layers, groups and Intertwine groups (see
   Intertwine for the members an Intertwine group takes; an object placed beside a top-level layer goes
-  inside it); a row never goes into itself or a row inside it, and a locked layer or group takes nothing. With `copy`,
-  the target may be one of the rows copied: the copies go above or below it, as an Alt-drag onto a row's own row (or a
+  inside it); a row never goes into itself or a row inside it, and a locked layer or group takes nothing. The sources
+  group of a Live Paint group or a Shaper Group stays in the group. With `copy`, the target may be one of the rows copied: the copies go above or below it, as an Alt-drag onto a row's own row (or a
   bottom layer's into the empty space under the list) places them, unless objects are copied with a top-level layer
   that is the target, which would put them inside it (#8237). An object
   row dropped in the panel on a top-level layer's row goes into that layer (#10580): it runs with `place: inside` on the
@@ -12584,7 +12584,11 @@ and `layerRows`, the rows highlighted in the panel.
   and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
   stacking order), `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted,
-  templates stay), `layer.collectInNew {ids?}`, `layer.releaseToLayers {id?, build?}` and
+  templates stay), `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for the
+  sources group of a Live Paint group or a Shaper Group, for the last path such a group can be drawn from while shown
+  ones with no size stay, for a Shaper Group's last shown path while hidden ones stay, and while an opacity mask is
+  edited; a Live Paint group left with only hidden paths has no faces or edges, as after `layer.move`; in isolation
+  mode both menus turn it off when the new layer would go outside the isolated art), `layer.releaseToLayers {id?, build?}` and
   `layer.releaseToLayersBuild` (each object of a layer or group in a sublayer of its own; Build adds up copies),
   `layer.reverse {ids?}`, `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,
   `layer.outlineOthers` / `layer.previewAll` (Ctrl/Cmd+Alt-clicking an eye runs Outline Others for the row's layer, or

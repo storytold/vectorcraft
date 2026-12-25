@@ -7703,6 +7703,78 @@ fn layers_drag_out_of_a_live_paint_group_makes_its_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1);
 }
 
+/// Collect in New Layer makes a Live Paint group's faces again when one of its paths leaves, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[held.id]));
+    assert!(s.execute("layer.collectInNew", &json!({"ids": [held.id.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let r = s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]).map(|p| json!(p.0)), Some(r["id"].clone()));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+}
+
+/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
+/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
+/// offer it there.
+#[test]
+fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
+    use craft_geom::{Anchor, SubPath};
+    use vectorcraft_tools::builder::sources;
+    let mut s = session();
+    let g = live(&mut s);
+    let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
+    let lone = [0.0, 10.0].map(|x| SubPath::new(vec![Anchor::corner(Point::new(x, 0.0))], false)).to_vec();
+    for left in [sizeless, lone] {
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        *doc.node_mut(paths[0]).unwrap().path_data_mut().unwrap() = PathData::new(left);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+/// Collect in New Layer takes a Live Paint group's last shown path while a hidden one stays. The group
+/// keeps the hidden path and has no faces or edges, as after a row drag, and Undo brings them back.
+#[test]
+fn collecting_live_paints_last_shown_path_leaves_no_faces() {
+    use vectorcraft_tools::builder::{edges, faces, is_live_paint, sources};
+    for (command, params) in [("layer.collectInNew", json!({})), ("layer.move", json!({"place": "above"}))] {
+        let mut s = session();
+        let g = live(&mut s);
+        let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        s.execute("layer.setProps", &json!({"ids": [paths[0].0], "visible": false})).unwrap();
+        let before = faces(&node(&s, g)).len();
+        assert!(before > 0);
+        assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        let mut params = params;
+        params["ids"] = json!([paths[1].0]);
+        if command == "layer.move" {
+            params["target"] = json!(g.0);
+        }
+        s.execute(command, &params).unwrap();
+        let n = node(&s, g);
+        assert!(is_live_paint(&n), "{command}");
+        assert_eq!(sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [paths[0]], "{command}");
+        assert!(faces(&n).is_empty() && edges(&n).is_empty(), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(faces(&node(&s, g)).len(), before, "{command}");
+    }
+}
+
 /// A path dragged from a Live Paint group's sources into the group itself stays among its paths,
 /// and the faces it bounds keep their paint, also when it is the group's only path.
 #[test]

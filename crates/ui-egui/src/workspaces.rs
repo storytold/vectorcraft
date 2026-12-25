@@ -610,7 +610,8 @@ fn savable(set: &WorkspaceSet<String>, name: &str) -> Result<(String, Option<Str
 pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     let (name, existing, _) = savable(&ui.workspaces.set, name)?;
     // The workspace left keeps its toolbars, its units and its Document Bar setting, which the one saved starts with a
-    // copy of.    if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
+    // copy of.
+    if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
         keep_toolbars_units_and_document_bar(ui);
     }
     // A bar that shows because the workspace left is Touch stays on in the one saved from it.
