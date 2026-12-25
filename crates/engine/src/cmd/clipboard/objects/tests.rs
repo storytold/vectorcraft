@@ -1311,6 +1311,80 @@ fn the_art_of_a_nested_clip_group_keeps_its_fallback() {
     assert!(painted > 0, "the clipped art lost its paint: {mask:?}");
 }
 
+/// A document whose 3 pt. Round brush has a `size` pt nib for each point of stroke weight, and a
+/// black stroke `weight` pt wide drawn with it.
+fn nib(size: f64, weight: f64) -> (vectorcraft_doc::Document, AppearanceItem) {
+    let mut doc = vectorcraft_doc::Document::new(900.0, 900.0);
+    let mut lib = vectorcraft_brush::library(&doc);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = size;
+    vectorcraft_brush::store(&mut doc, &lib);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), weight);
+    stroke.brush = Some("3 pt. Round".into());
+    (doc, AppearanceItem::Stroke(stroke))
+}
+
+/// `n` with an opacity mask that shows all of it. Neither the format nor Object › Expand carries
+/// opacity masks as objects, so the fallback of `n` is a picture.
+fn masked(mut n: Node) -> Node {
+    let white = path(90, shapes::rectangle(Rect::new(0.0, 0.0, 900.0, 900.0)), vec![fill(Paint::solid(Color::WHITE))]);
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+    n
+}
+
+/// Masked art clipped by the square from (340, 340) to (360, 360), whose outline is painted with
+/// `stroke`.
+fn clipped_by_stroked_square(stroke: AppearanceItem) -> Node {
+    let mut square = path(1, shapes::rectangle(Rect::new(340.0, 340.0, 360.0, 360.0)), vec![stroke]);
+    square.set_clipping_path(true);
+    let art = path(2, shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))]);
+    clip_group(3, square, masked(art))
+}
+
+/// What `n` of `doc` pastes as in another app: the box of the picture, and of the pixels painted in it.
+fn pasted_picture(name: &str, doc: &vectorcraft_doc::Document, n: Node) -> (Rect, Rect) {
+    let (back, _) = round_trip(&Clipboard::gather(doc, vec![n]));
+    assert_eq!(back.nodes.len(), 1, "{name}");
+    let NodeKind::Image(img) = &back.nodes[0].kind else { panic!("{name}: {:?}", back.nodes[0].kind) };
+    let pixels = image::load_from_memory(&back.images[&img.key].bytes).unwrap().to_rgba8();
+    let painted = pixels
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p.0[3] > 0)
+        .map(|(x, y, _)| Rect::new(f64::from(x), f64::from(y), f64::from(x) + 1.0, f64::from(y) + 1.0))
+        .reduce(|a, b| a.union(b))
+        .unwrap_or_else(|| panic!("{name}: an empty picture"));
+    (back.nodes[0].geometric_bounds().unwrap(), img.xf.transform_rect_bbox(painted))
+}
+
+/// The picture an object pastes as holds its brush art where a geometry effect moves the brushed
+/// path and where a clipping path is brushed, and shows it where it was.
+#[test]
+fn the_picture_an_object_pastes_as_holds_its_brush_art() {
+    // A 20 pt nib paints 10 pt past the path on each side.
+    let (doc, stroke) = nib(20.0, 1.0);
+    let mut moved = path(1, line((350.0, 340.0), (350.0, 360.0)), vec![stroke.clone()]);
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({ "moveH": 100 }), visible: true });
+    for (name, n, want) in [
+        ("a path moved by an effect", masked(moved), Rect::new(440.0, 330.0, 460.0, 370.0)),
+        ("a clipping path", clipped_by_stroked_square(stroke), Rect::new(330.0, 330.0, 370.0, 370.0)),
+    ] {
+        let (_, painted) = pasted_picture(name, &doc, n);
+        let off = [painted.x0 - want.x0, painted.y0 - want.y0, painted.x1 - want.x1, painted.y1 - want.y1];
+        assert!(off.iter().fold(0.0, |a: f64, d| a.max(d.abs())) < 1.0, "{name}: {painted:?} painted, {want:?} expected");
+    }
+}
+
+/// Brush art too large for a picture of all of it leaves the picture the size of the strokes.
+#[test]
+fn an_object_with_brush_art_too_large_for_a_picture_pastes_at_the_size_of_its_strokes() {
+    // 1296 × 400 pt wide, which the smallest scale brings to more than 4096 pixels.
+    let (doc, stroke) = nib(1296.0, 400.0);
+    let (picture, _) = pasted_picture("a huge nib", &doc, clipped_by_stroked_square(stroke));
+    assert_bounds_near(picture, Rect::new(140.0, 140.0, 560.0, 560.0), 0.5);
+}
+
 /// An image's `file:` link reads as RFC 8089 spells it: any letter case in the scheme and
 /// `localhost`, the one-slash form, the fragment left out.
 #[cfg(not(windows))]

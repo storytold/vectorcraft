@@ -771,18 +771,21 @@ impl<'a> Writer<'a> {
     }
 
     /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point on the page
-    /// (`unit`: the points one unit of `n`'s space covers).
+    /// (`unit`: the points one unit of `n`'s space covers). It covers all the node draws, its brush
+    /// art and the reach of its effects included. When that is too large for a PNG, it covers the
+    /// node's [`vectorcraft_render::drawn_bounds`].
     fn rendered(&mut self, n: Node, unit: f64) -> Option<Fallback> {
         if self.over_offer_limit() {
             return None;
         }
-        // The PNG covers all the node draws, its effects' reach included.
-        let b = vectorcraft_render::drawn_bounds(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+        let sized = |b: Option<Rect>| {
+            let b = b.filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+            let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
+            (scale >= MIN_FALLBACK_SCALE).then_some((b, scale))
+        };
+        let (b, scale) = sized(vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &n))
+            .or_else(|| sized(vectorcraft_render::drawn_bounds(&self.doc, &n)))?;
         let one = Clipboard { nodes: vec![n], ..self.clip.clone() };
-        let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
-        if scale < MIN_FALLBACK_SCALE {
-            return None;
-        }
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
         let asset = self.store_image("image/png".into(), png)?;
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })

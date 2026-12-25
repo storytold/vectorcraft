@@ -350,6 +350,15 @@ pub fn effect_source_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     fx::drawn_bounds(symbols, n)
 }
 
+/// [`drawn_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
+/// objects, symbol instances and placed documents in it, as [`output_bounds`] takes it in: what a
+/// picture of `n` alone covers. Without brush art it is [`drawn_bounds`], which leaves less room
+/// around some live objects and type than [`output_bounds`].
+pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
+    let symbols = doc.symbol_boxes();
+    craft_geom::union_opt(drawn_bounds_with(&symbols, n), fx::brush_art_bounds(&symbols, n))
+}
+
 /// For a path or compound path whose own Rasterize effect is followed by Transform effects that
 /// move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform effects
 /// hidden, which the image is made of, and the maps they place the image by, the lowest first

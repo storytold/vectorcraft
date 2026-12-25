@@ -520,8 +520,8 @@ mod text_geom;
 mod threads;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds,
-    output_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
+    drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
+    effect_source_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
 };
 pub use frame::FrameStats;
 use frame::{
