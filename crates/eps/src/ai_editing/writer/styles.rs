@@ -1444,7 +1444,7 @@ impl Writer<'_> {
         for orig in thread.iter().filter_map(|id| own.get(id)) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            if type_of(orig).is_some_and(|t| !self.texts.loses(t))
+            if type_of(orig).is_some_and(|t| !self.texts.loses_in_story(t))
                 && let Some(name) = self.object_style(orig, orig)
             {
                 styled.insert(orig.id, name);

@@ -379,7 +379,7 @@ private editing data. VectorCraft:
   the layers is written as type. Threaded type in opacity masks and type there with attributes the text document does
   not hold, type in the opacity masks of symbols' art, type in pattern tiles, the symbols of a large canvas and art cut to a
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
-  type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, type of only white space, threads of
+  type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint, type painted
   with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that

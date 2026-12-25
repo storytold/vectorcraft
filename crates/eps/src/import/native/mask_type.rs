@@ -145,6 +145,20 @@ pub(super) fn masks_show_type(n: &Node) -> bool {
     n.visible && (n.extras().mask.as_deref().is_some_and(masked) || n.children().into_iter().flatten().any(|c| masks_show_type(c)))
 }
 
+/// The text slots that [`masks_show_type`] looks for in `n`.
+pub(super) fn shown_mask_slots(n: &Node, out: &mut Vec<SlotInfo>) {
+    if !n.visible {
+        return;
+    }
+    if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+        collect_slots(std::slice::from_ref(&mask.art), true, out);
+        for art in mask_arts([&*mask.art], &HashSet::new()) {
+            collect_slots(std::slice::from_ref(art), true, out);
+        }
+    }
+    n.children().into_iter().flatten().for_each(|c| shown_mask_slots(c, out));
+}
+
 /// Is the type of every slot in the masks of `layers` made, with story sizes and frame path elements of
 /// no more than `budget`, as [`take_mask_type`] counts them? The masks in the objects `own_art`, the own
 /// art of blends that wait for their type, aren't looked at: such a blend keeps its drawn steps.

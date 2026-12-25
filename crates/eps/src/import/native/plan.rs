@@ -697,8 +697,8 @@ pub(super) struct FlowedRegion {
 /// the type of the copies that looks draw, see [`fill_look_slots`], and type no made type takes).
 /// Shown made type with none of the page's type where it draws is weighed against the page (see
 /// `prune_unseen`). The page's shown type that no made type takes goes by painting order
-/// into the shown slots of blank stories, so that it still shows; with no such slot it is left out
-/// with a note in `warn`. The page's type that made type takes never goes into a blank story's slot:
+/// into the shown slots of blank stories, so that it still shows; with no such slot, or without
+/// `blanks_open`, it is left out with a note in `warn`. The page's type that made type takes never goes into a blank story's slot:
 /// it would be there twice, over the art above the made type (#13834). [`fill_hidden`] puts hidden
 /// page type into hidden slots whose type isn't made, by painting order (`pages`: the page's text
 /// objects that show and that don't).
@@ -707,6 +707,7 @@ pub(super) fn made_only(
     stories: &[Option<Arc<Story>>],
     made: Vec<Option<Made>>,
     pages: [&[Vec<Arc<Node>>]; 2],
+    blanks_open: bool,
     warn: &mut Vec<String>,
 ) -> (Vec<Content>, FlowedPathMatches) {
     let [shown, hidden] = pages;
@@ -755,7 +756,7 @@ pub(super) fn made_only(
         .iter()
         .zip(&content)
         .enumerate()
-        .filter(|(k, (i, c))| i.shown && i.look.is_none() && matches!(c, Content::Empty) && blank_slot(stories, *k))
+        .filter(|(k, (i, c))| blanks_open && i.shown && i.look.is_none() && matches!(c, Content::Empty) && blank_slot(stories, *k))
         .map(|(k, _)| k)
         .collect();
     let mut unchecked = comparison.unchecked;
@@ -3987,7 +3988,7 @@ mod tests {
         pages: [&[Vec<Arc<Node>>]; 2],
         warn: &mut Vec<String>,
     ) -> Vec<Content> {
-        super::made_only(infos, stories, made, pages, warn).0
+        super::made_only(infos, stories, made, pages, true, warn).0
     }
 
     thread_local! {

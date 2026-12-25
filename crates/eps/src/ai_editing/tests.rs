@@ -9247,6 +9247,268 @@ fn only_text(doc: &Document) -> vectorcraft_doc::TextObject {
     (**t).clone()
 }
 
+/// Type of `text` at 17 points in centered paragraphs with space before them: area type, or type on
+/// a path with `on_path`.
+fn blank_type(text: &str, on_path: bool) -> vectorcraft_doc::TextObject {
+    use vectorcraft_doc::{Justify, ParaStyle, TextKind, TextObject};
+    let mut t = TextObject::point(craft_geom::Point::ZERO, text, style(17.0, Color::BLACK));
+    t.kind = if on_path {
+        TextKind::OnPath { path: shapes::line(craft_geom::Point::new(10.0, 20.0), craft_geom::Point::new(90.0, 30.0)), start: 0.0, end: None }
+    } else {
+        TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, 14.0, 62.0, 48.0)) }
+    };
+    t.xf = Affine::IDENTITY;
+    t.set_all_paras(ParaStyle { justify: Justify::Center, space_before: 3.0, ..ParaStyle::default() });
+    t
+}
+
+/// Whether `t` is on a path, the box of its frame or path, its characters, its first run's size, and
+/// each paragraph's alignment and space before.
+fn blank_settings(t: &vectorcraft_doc::TextObject) -> String {
+    use vectorcraft_doc::TextKind;
+    let (on_path, path) = match &t.kind {
+        TextKind::Area { frame } => (false, frame),
+        TextKind::OnPath { path, .. } => (true, path),
+        TextKind::Point => panic!("point type"),
+    };
+    let b = path.transformed(t.xf).to_bezpath().bounding_box();
+    let paras: Vec<_> = t.paragraph_styles().iter().map(|p| (p.justify, r3(p.space_before))).collect();
+    let (frame, size) = ([b.x0, b.y0, b.x1, b.y1].map(r3), r3(t.runs[0].style.size));
+    format!("on a path: {on_path}, {frame:?}, {:?}, {size}, {paras:?}", t.plain_text())
+}
+
+/// The type in `n`, in painting order.
+fn text_objects(n: &Node) -> Vec<vectorcraft_doc::TextObject> {
+    let mut out = vec![];
+    n.walk(&mut |m| {
+        if let NodeKind::Text(t) = &m.kind {
+            out.push((**t).clone());
+        }
+    });
+    out
+}
+
+/// Area type and type on a path without characters, of spaces and of paragraph ends come back as
+/// type with their frame or path, size and paragraph settings, on a layer, in an opacity mask and in
+/// a symbol's art, with nothing reported.
+#[test]
+fn blank_frames_and_paths_come_back_as_type() {
+    for on_path in [false, true] {
+        for text in ["", "  ", " \n", "\n"] {
+            let t = blank_type(text, on_path);
+            let what = format!("{text:?}, on a path: {on_path}");
+            let check = |doc: &Document, back: &[vectorcraft_doc::TextObject], place: &str| {
+                let warnings = export_ai_editing(doc, &opts()).unwrap().warnings;
+                assert!(warnings.is_empty(), "{what}, {place}: {warnings:?}");
+                let [back] = back else { panic!("{what}, {place}: one text object: {back:?}") };
+                assert_eq!(blank_settings(back), blank_settings(&t), "{what}, {place}");
+            };
+
+            let doc = one_text(t.clone());
+            check(&doc, &text_objects(&read_back(&doc).layers[0]), "a layer");
+
+            let mut doc = Document::new(300.0, 200.0);
+            let art = text_node(&mut doc, t.clone());
+            let masked = masked_square(&mut doc, art);
+            put(&mut doc, masked);
+            let art = mask_art_in(&read_back(&doc).layers[0]).unwrap_or_else(|| panic!("{what}: a mask"));
+            check(&doc, &text_objects(&art), "a mask");
+
+            let mut doc = Document::new(300.0, 200.0);
+            let (n, s) = (text_node(&mut doc, t.clone()), square(&mut doc, Rect::new(0.0, 0.0, 90.0, 60.0), Color::gray(0.5)));
+            let art = group(&mut doc, vec![s, n], false);
+            doc.symbols.push(Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+            let used = instance(&mut doc, "Card", Affine::IDENTITY);
+            put(&mut doc, used);
+            let back = read_back(&doc);
+            let card = back.symbols.iter().find(|s| s.name == "Card").unwrap_or_else(|| panic!("{what}: the symbol"));
+            // The definition holds its art about its own middle, so the frame is elsewhere in it.
+            let [t] = text_objects(&card.art).try_into().unwrap_or_else(|t| panic!("{what}, a symbol: one text object: {t:?}"));
+            assert_eq!((t.plain_text().as_str(), r3(t.runs[0].style.size)), (text, r3(17.0)), "{what}, a symbol");
+            assert_eq!(t.para.justify, vectorcraft_doc::Justify::Center, "{what}, a symbol");
+            let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+            assert!(warnings.is_empty(), "{what}, a symbol: {warnings:?}");
+        }
+    }
+}
+
+/// Threaded frames without characters, or of spaces alone, come back as one thread of the same
+/// frames.
+#[test]
+fn a_blank_thread_comes_back_as_a_thread() {
+    for slices in [["", ""], ["  ", ""], [" ", " "]] {
+        let (doc, ids) = threaded_slices(&slices);
+        assert_thread_kept(&doc, &ids, &[], &format!("{slices:?}"));
+    }
+}
+
+/// White space that draws something and point type of white space are written as their outlines,
+/// with the note on such type: underlined and struck spaces, a list marker, a tab leader, a painted
+/// frame. A list draws no marker without characters, an underline no line and a tab stop no leader
+/// without a tab, so those come back as type.
+#[test]
+fn white_space_that_draws_something_is_written_as_its_outlines() {
+    use vectorcraft_doc::text::{Bullet, ParaList};
+    use vectorcraft_doc::{ParaStyle, TabAlign, TabStop, TextObject};
+    let made = |text: &str, change: &dyn Fn(&mut TextObject)| {
+        let mut t = blank_type(text, false);
+        change(&mut t);
+        t
+    };
+    let underline = |t: &mut TextObject| t.runs[0].style.underline = true;
+    let strike = |t: &mut TextObject| t.runs[0].style.strikethrough = true;
+    let listed = |t: &mut TextObject| {
+        let mut para = t.para.clone();
+        para.list = Some(ParaList::bulleted(Bullet::Square));
+        t.set_all_paras(para);
+    };
+    let leader = |t: &mut TextObject| {
+        let stop = TabStop { position: 30.0, align: TabAlign::Left, leader: "_".into(), align_on: '.' };
+        let para = ParaStyle { tabs: vec![stop], ..t.para.clone() };
+        t.set_all_paras(para);
+    };
+    let painted = |t: &mut TextObject| t.type_path_paint = Some(Box::new(Appearance::basic(solid(LEAF), Paint::None, 0.0)));
+    let point = TextObject::point(craft_geom::Point::new(20.0, 40.0), "  ", style(17.0, Color::BLACK));
+    for (what, t, kept) in [
+        ("underlined", made("  ", &underline), 0),
+        ("struck", made("  ", &strike), 0),
+        ("in a list", made("  ", &listed), 0),
+        ("a tab with a leader", made("\t", &leader), 0),
+        ("a tab stop with a leader and no tab", made("  ", &leader), 1),
+        ("with a painted frame", made("", &painted), 0),
+        ("point type", point, 0),
+        ("an underline without characters", made("", &underline), 1),
+        ("a list without characters", made("", &listed), 1),
+    ] {
+        let doc = one_text(t);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), kept == 0, "{what}: {warnings:?}");
+        assert_eq!(text_objects(&read_back(&doc).layers[0]).len(), kept, "{what}");
+    }
+}
+
+/// Manual kerning of type without characters is reported: the text document holds it on characters.
+#[test]
+fn kerning_of_an_empty_frame_is_reported() {
+    for (text, kerning, reported) in [("", None, false), ("", Some(-40.0), true), ("  ", Some(-40.0), false)] {
+        let mut t = blank_type(text, false);
+        t.runs[0].style.kerning = kerning;
+        let warnings = export_ai_editing(&one_text(t), &opts()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), reported, "{text:?} {kerning:?}: {warnings:?}");
+    }
+}
+
+/// An empty frame beside type written as its outlines keeps its place, shown and hidden, when the
+/// file has a page: the page's type, whose outlines are on the layers, doesn't go into it.
+#[test]
+fn type_of_the_page_stays_out_of_an_empty_frame() {
+    for shown in [true, false] {
+        let made = |with_blank: bool| {
+            let mut doc = one_swatch_document(200.0, 100.0);
+            let kept = vectorcraft_doc::TextObject::point(craft_geom::Point::new(110.0, 90.0), "Kept", style(12.0, Color::BLACK));
+            let kept = text_node(&mut doc, kept);
+            put(&mut doc, kept);
+            if with_blank {
+                let mut blank = text_node(&mut doc, blank_type(" ", false));
+                blank.visible = shown;
+                put(&mut doc, blank);
+            }
+            let mut mirrored = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Word", style(12.0, Color::BLACK));
+            mirrored.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 180.0, 40.0]);
+            let mut mirrored = text_node(&mut doc, mirrored);
+            mirrored.visible = shown;
+            put(&mut doc, mirrored);
+            doc
+        };
+        for (form, back) in read_every_way(&made(true), made(false)) {
+            let words: Vec<String> = back.layers.iter().flat_map(|l| text_objects(l)).map(|t| t.plain_text()).collect();
+            assert_eq!(words, ["Kept", " "], "{form}, shown: {shown}");
+        }
+        let (p, _) = private_data(&made(true), &opts()).unwrap();
+        let alone = crate::ai_layers_alone(&p.data, &[(200.0, 100.0)], 1.0, crate::NameEncoding::default(), Default::default());
+        let Ok((back, _)) = alone else { panic!("shown: {shown}: the layers wait on the page") };
+        assert_eq!(back.layers.iter().flat_map(|l| text_objects(l)).count(), 2, "alone, shown: {shown}");
+    }
+}
+
+/// The type of a symbol that the page draws in another color is weighed as type laid out again, beside
+/// an empty frame on the layer as without one: the layers open.
+#[test]
+fn an_empty_frame_leaves_a_symbols_type_weighed_as_type() {
+    let words = |doc: &mut Document, color: Color| {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 95.0), "MMMM", style(50.0, color));
+        text_node(doc, t)
+    };
+    let mut page = one_swatch_document(200.0, 100.0);
+    let drawn = words(&mut page, Color::Rgb { r: 0.8, g: 0.8, b: 0.8 });
+    put(&mut page, drawn);
+    for frames in 0..2 {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let label = words(&mut doc, Color::BLACK);
+        doc.symbols.push(Symbol { dynamic: false, name: "Card".into(), art: Arc::new(label) });
+        let used = instance(&mut doc, "Card", Affine::IDENTITY);
+        put(&mut doc, used);
+        for _ in 0..frames {
+            let empty = text_node(&mut doc, blank_type("", false));
+            put(&mut doc, empty);
+        }
+        let (p, _) = private_data(&doc, &opts()).unwrap();
+        let (back, notes, layers) = crate::layered_ai(&p.data, page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(layers, "{frames} empty frames: {notes:?}");
+        assert_eq!(back.layers.iter().flat_map(|l| text_objects(l)).count(), frames, "{notes:?}");
+    }
+}
+
+/// With type asked for as outlines, empty frames on a layer, in an opacity mask and in a symbol's art
+/// don't keep the layers from opening; type with words does.
+#[test]
+fn empty_frames_have_no_outlines_to_wait_for() {
+    for place in ["a layer", "a mask", "a symbol"] {
+        for (text, layers_open) in [(Some(" "), true), (Some("Word"), false)] {
+            let made = |text: Option<&str>| {
+                let mut doc = one_swatch_document(200.0, 100.0);
+                let t = text.map(|text| text_node(&mut doc, blank_type(text, false)));
+                let mut sq = square(&mut doc, Rect::new(10.0, 10.0, 70.0, 50.0), LEAF);
+                match (place, t) {
+                    ("a layer", Some(t)) => {
+                        put(&mut doc, sq);
+                        put(&mut doc, t);
+                    }
+                    ("a mask", t) => {
+                        if let Some(t) = t {
+                            sq = with_mask(sq, t);
+                        }
+                        put(&mut doc, sq);
+                    }
+                    ("a symbol", t) => {
+                        let art = group(&mut doc, std::iter::once(sq).chain(t).collect(), false);
+                        doc.symbols.push(Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+                        let used = instance(&mut doc, "Card", Affine::IDENTITY);
+                        put(&mut doc, used);
+                    }
+                    _ => put(&mut doc, sq),
+                }
+                doc
+            };
+            let (p, _) = private_data(&made(text), &opts()).unwrap();
+            let (_, notes, layers) = crate::layered_ai(&p.data, made(None), vec![], true, false, 1.0).unwrap();
+            assert_eq!(layers, layers_open, "{place}, {text:?}: {notes:?}");
+        }
+    }
+}
+
+/// A thread whose second frame has a fill of its own and holds no text stays type when that frame's
+/// characters have manual kerning.
+#[test]
+fn an_empty_frame_with_kerning_leaves_its_thread_type() {
+    let (mut doc, ids) = threaded_slices(&["Words", ""]);
+    let last = doc.node_mut(ids[1]).unwrap();
+    last.appearance = sky_over_type().into();
+    let NodeKind::Text(t) = &mut last.kind else { panic!("type") };
+    t.runs[0].style.kerning = Some(-40.0);
+    assert_thread_kept(&doc, &ids, &[], "a kerned empty frame");
+}
+
 /// Manual kerning comes back on the characters it is on, across style runs, a forced line break and
 /// a paragraph end, with nothing reported: key 8 of the story's text holds it as runs of characters,
 /// neighbors of one value together, empty where there is none, the last one with the story's last
@@ -21516,7 +21778,7 @@ fn bindings_and_values_the_reader_cant_take_are_left_out() {
     use vectorcraft_doc::{DataValue, VariableKind};
     let mut doc = variables_doc();
     let layer = doc.layers[0].id;
-    // Type of only white space is written as its outlines.
+    // Point type of only white space is written as its outlines.
     let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 90.0), "   ", style(18.0, Color::BLACK));
     let t = text_node(&mut doc, t);
     let text_id = t.id;
@@ -24622,7 +24884,7 @@ fn wrap_bounds_of_live_art_fit_the_object_limit_and_leave_area_type_in_the_art_u
             wrapped(named(n, "Thing"), 4.5, false)
         }
     };
-    // Type of spaces alone is written as its outlines, which are not type.
+    // Area type of spaces alone is type too.
     for (what, shown, words, in_hidden) in
         [("shown", true, "leaf", false), ("hidden", false, "leaf", false), ("in a hidden group", true, "leaf", true), ("spaces", true, "   ", false)]
     {
@@ -24647,9 +24909,8 @@ fn wrap_bounds_of_live_art_fit_the_object_limit_and_leave_area_type_in_the_art_u
             }
         });
         let want: &[(bool, bool, usize)] = match what {
-            "shown" | "in a hidden group" => &[(true, true, 0)],
             "hidden" => &[(true, false, 0)],
-            _ => &[],
+            _ => &[(true, true, 0)],
         };
         assert_eq!(inner, want, "{what}: {text_out}");
     }
