@@ -214,6 +214,12 @@ fn onset_pair(a: char, b: char) -> bool {
     )
 }
 
+/// Whether text in `language` (as in [`language_has_patterns`]) breaks at the hyphenation patterns
+/// of an installed Language pack. In a language where this is false, a pack adds no break points.
+pub fn language_reads_pack_patterns(language: Option<&str>) -> bool {
+    matches!(Language::from_tag(language), Language::Proof(index) if proof::reads_pack_patterns(usize::from(index)))
+}
+
 /// Whether text in `language` (a [`vectorcraft_doc::CharStyle::language`]: a BCP 47 tag, `None` for
 /// the default, English: USA) has break points of its own.
 pub fn language_has_patterns(language: Option<&str>) -> bool {
@@ -725,6 +731,18 @@ mod tests {
         with_exceptions("किकिकिकि", || {
             assert!(hyphen_points_for_language("किकिकिकि", &opts, Some("hi")).is_empty());
         });
+    }
+
+    /// Only the languages set from TeX patterns take break points from an installed pack's patterns:
+    /// not the languages with rules or patterns bundled in VectorCraft, nor any other language.
+    #[test]
+    fn only_the_pattern_languages_read_a_packs_patterns() {
+        for tag in ["de", "de-CH", "PL-pl", "pt", "pt-PT", "it"] {
+            assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+        for tag in [None, Some("en-US"), Some("hi"), Some("bg"), Some("tr-TR"), Some("ru"), Some("kok"), Some("x-none"), Some("")] {
+            assert!(!language_reads_pack_patterns(tag), "{tag:?}");
+        }
     }
 
     /// Sanskrit stays selectable but has no automatic rules until allowlisted patterns exist.
