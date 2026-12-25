@@ -211,7 +211,7 @@ impl BatchDocs {
             }
             _ if id.starts_with("file.open")
                 || id.starts_with("recovery.")
-                || matches!(id, "document.open" | "document.compare" | "library.editGraphic" | "stroke.arrowheads.edit") =>
+                || matches!(id, "document.open" | "document.compare" | "library.editGraphic" | "library.editText" | "stroke.arrowheads.edit") =>
             {
                 match (opened, self.len) {
                     (Some(i), Some(n)) if i <= n => (self.active, self.len) = (Some(i), Some(n.max(i + 1))),
