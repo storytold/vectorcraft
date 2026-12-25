@@ -10724,8 +10724,9 @@ bound in one story apply in the order they are defined, and the one defined last
 When no object is bound to a variable that the data set has a value for, for example after `dataset.import` defines
 new variables without binding them, `dataset.select`, `dataset.next` and `dataset.prev` apply nothing and add
 `warning`, which the app's status bar shows: "nothing in data set A was applied: no object is bound to a variable it
-has a value for". A data set with a value for a bound variable gives no warning even when every object bound to it is
-locked; `skipped` counts those objects.
+has a value for". A data set with a value for a bound variable doesn't give that `warning` even when every object bound
+to it is locked; `skipped` counts those objects. In an RGB document with `cmykPolicy` `preserveEmbedded`, `warnings`
+names each CMYK image file whose embedded profile can't be used.
 
 A `dataset.import` error about a value says why it was refused: a visibility value other than true, false, 1, 0, yes
 or no, or a graph value longer than 262,144 bytes.

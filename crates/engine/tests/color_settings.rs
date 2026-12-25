@@ -2515,6 +2515,13 @@ fn a_cmyk_profile_that_cant_show_the_inks_is_reported_once() {
         assert_eq!(said(&r), 1, "{name}, relinked: {r}");
         let r = exec(&mut s, "links.embed", json!({"ids": ids}));
         assert_eq!(said(&r), 1, "{name}, embedded: {r}");
+        // A data set's file, shown by both images.
+        exec(&mut s, "variable.define", json!({"name": "Photo", "kind": "image"}));
+        exec(&mut s, "variable.bind", json!({"variable": "Photo", "ids": ids}));
+        exec(&mut s, "dataset.new", json!({"name": "Row", "values": {"Photo": path}}));
+        let r = exec(&mut s, "dataset.select", json!({"name": "Row"}));
+        assert_eq!((&r["applied"], said(&r)), (&json!(2), 1), "{name}, from a data set: {r}");
+        assert!(r["warnings"][0].as_str().unwrap().starts_with(name), "{r}");
         assert_eq!(shown_through_own(&s), [false; 2], "{name}");
 
         exec(&mut s, "links.relink", json!({"ids": ids, "path": path}));
@@ -2637,6 +2644,41 @@ fn an_image_taken_into_a_cmyk_document_keeps_showing_through_the_documents_profi
             assert_eq!(shown_through_own(&s), [false], "{what}");
             exec(&mut s, "file.documentColorMode", json!({"mode": "rgb"}));
             assert_eq!(shown_through_own(&s), [false], "{what}, in RGB");
+        }
+    }
+}
+
+/// An image file opened in CMYK mode is an image in a CMYK document, so opening it chooses no
+/// profile and warns of none, also when Color Settings change after the file is read.
+#[test]
+fn a_cmyk_image_opened_in_cmyk_mode_keeps_showing_through_the_documents_profile() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open};
+    let _g = settings();
+    let dir = fresh_dir("embedded-cmyk-opened-in-cmyk");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for icc in [cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec(), unusable_cmyk_profile()] {
+        for (name, bytes) in magenta_cmyk_files(&icc) {
+            let what = format!("{name}, profile of {} bytes", icc.len());
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let path = path.to_str().unwrap();
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+            let r = exec(&mut s, "document.open", json!({"path": path, "colorMode": "cmyk"}));
+            assert_eq!(s.doc().unwrap().doc.color_mode, vectorcraft_doc::ColorMode::Cmyk, "{what}");
+            assert!(!r.to_string().contains("so its inks show through"), "{what}: {r}");
+            assert_eq!(shown_through_own(&s), [false], "{what}");
+            exec(&mut s, "file.documentColorMode", json!({"mode": "rgb"}));
+            assert_eq!(shown_through_own(&s), [false], "{what}, in RGB");
+
+            // Read under one policy and opened under the other.
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveNumbers"}));
+            let read = read_for_open(path, &bytes, Some(path.into()), &json!({"colorMode": "cmyk"}), false, false).unwrap();
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "preserveEmbedded"}));
+            assert!(read.read_left(), "{what}: its images are taken in again");
+            let r = open_read(&mut s, read).unwrap();
+            assert!(!r.to_string().contains("so its inks show through"), "{what}, read ahead: {r}");
+            assert_eq!(shown_through_own(&s), [false], "{what}, read ahead");
         }
     }
 }

@@ -2039,7 +2039,8 @@ impl ReadFile {
         let mut doc = taken.doc.clone();
         // The kept document shows its images as the CMYK policy it was read with says.
         doc.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
-        let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut doc);
+        let mode = doc.color_mode;
+        let mut notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, mode, &mut doc);
         let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out)?;
         notes.extend(images);
         self.loaded.doc = doc;
@@ -2083,7 +2084,9 @@ impl ReadFile {
         self.answered = answered;
         self.loaded.warnings.extend(notes);
         self.policy_changed = changed;
-        let shown_notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut self.loaded.doc);
+        // The mode the document opens in, which it is converted to below.
+        let mode = rest.color_mode.unwrap_or(self.loaded.doc.color_mode);
+        let shown_notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, mode, &mut self.loaded.doc);
         self.loaded.warnings.extend(shown_notes.iter().cloned());
         if let Some(mode) = rest.color_mode.filter(|m| *m != self.loaded.doc.color_mode) {
             let doc = &mut self.loaded.doc;
@@ -2100,15 +2103,22 @@ impl ReadFile {
     }
 }
 
-/// When `d` was read from a raster image file (of format `format`) and Color Settings' CMYK policy
-/// is `policy` Preserve Embedded Profiles (File › Open and File › New from Template): its CMYK
-/// images set to show their inks through the CMYK profile their file embeds
+/// When `d` was read from a raster image file (of format `format`), opens in the RGB `mode` and
+/// Color Settings' CMYK policy is `policy` Preserve Embedded Profiles (File › Open and File › New
+/// from Template): its CMYK images set to show their inks through the CMYK profile their file embeds
 /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]); their inks and profile stay as the file
 /// has them, and the document is not assigned the profile. An image whose embedded profile can't
 /// convert keeps showing its inks through the working CMYK profile, with a note saying so → the
-/// notes, each once. Other formats and policies are left as they are.
-fn show_embedded_cmyk_profiles(format: &str, policy: vectorcraft_color::cms::Policy, d: &mut Document) -> Vec<String> {
-    if policy != vectorcraft_color::cms::Policy::PreserveEmbedded || !super::format(format).is_some_and(|f| f.raster) {
+/// notes, each once. Other formats and policies are left as they are, and so is a document that
+/// opens in CMYK mode, which shows every image's inks through its own profile.
+fn show_embedded_cmyk_profiles(
+    format: &str,
+    policy: vectorcraft_color::cms::Policy,
+    mode: vectorcraft_doc::ColorMode,
+    d: &mut Document,
+) -> Vec<String> {
+    let preserved = policy == vectorcraft_color::cms::Policy::PreserveEmbedded && mode != vectorcraft_doc::ColorMode::Cmyk;
+    if !preserved || !super::format(format).is_some_and(|f| f.raster) {
         return Vec::new();
     }
     let (keys, notes) = super::imagepolicy::shown_through_own_profile("working CMYK profile", &d.images);

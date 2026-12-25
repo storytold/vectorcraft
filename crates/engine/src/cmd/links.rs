@@ -2430,16 +2430,18 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
 
 /// Replace image `id` with the raster at `path`, keeping the object's bounds (what an image
 /// variable does on `dataset.select`). The file is linked; a missing or unreadable path is an
-/// error so the dataset application can skip that binding.
-pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_path: Option<&str>) -> Result<()> {
+/// error so the dataset application can skip that binding → the file's name and the note for an
+/// embedded CMYK profile that can't be used ([`fileio::ImagePolicies::choose_shown_profile`]).
+pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_path: Option<&str>) -> Result<Option<String>> {
     // A path stored in the document (a data set's value) is followed as its other stored paths
     // are: on this computer or the document's own share only, so choosing a data set can't make
     // the app connect to another computer.
     let path = fileio::document_path(path, doc_path).map_err(|r| EngineError::Other(format!("the image `{path}` isn't followed: {r}")))?;
     let bytes = read_file(&path)?;
     let mut img = linked_image(&bytes, Some(&path))?;
-    fileio::ImagePolicies::of(d).choose_shown_profile(&mut img);
-    install(d, &[id], (link_info(&path, &bytes), img), Some(Preserve::Bounds), None)
+    let note = fileio::ImagePolicies::of(d).choose_shown_profile(&mut img);
+    install(d, &[id], (link_info(&path, &bytes), img), Some(Preserve::Bounds), None)?;
+    Ok(note.map(|note| format!("{}: {note}", fileio::file_name(&path))))
 }
 
 /// The browser's Replace Image uses embedded bytes and the same Fit installer as a path-based replacement.
