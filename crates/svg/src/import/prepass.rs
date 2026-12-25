@@ -324,12 +324,7 @@ pub(super) fn prepass<'s>(
         }
     }
     if markers.contains(crate::export::SHARED_IMAGE) {
-        let images: HashSet<&str> = elements()
-            .filter(|n| n.tag_name().name() == "image" && n.has_attribute(crate::export::SHARED_IMAGE))
-            .filter_map(|n| n.attribute("id"))
-            .collect();
-        let shared = |u: &XNode| u.tag_name().name() == "use" && href(*u).and_then(|h| h.strip_prefix('#')).is_some_and(|h| images.contains(h));
-        found.shared_images = elements().filter(shared).filter_map(|u| u.attribute("id")).map(str::to_string).collect();
+        found.shared_images = shared_images(xml);
     }
     let (display, non_scaling) = (markers.contains("display"), markers.contains(vector_effect::NON_SCALING));
     if display || non_scaling || not {
@@ -363,6 +358,17 @@ pub(super) fn prepass<'s>(
         id_styles::preserve_matches(svg, xml, &mut edits, &mut found.warnings)?;
     }
     Ok((edits.apply(svg), found))
+}
+
+/// The ids of the `<use>` elements that show an image our export wrote once for several objects.
+fn shared_images(xml: &roxmltree::Document) -> HashSet<String> {
+    let images: HashSet<&str> = xml
+        .descendants()
+        .filter(|n| n.tag_name().name() == "image" && n.has_attribute(crate::export::SHARED_IMAGE))
+        .filter_map(|n| n.attribute("id"))
+        .collect();
+    let shared = |u: &XNode| u.tag_name().name() == "use" && href(*u).and_then(|h| h.strip_prefix('#')).is_some_and(|h| images.contains(h));
+    xml.descendants().filter(shared).filter_map(|u| u.attribute("id")).map(str::to_string).collect()
 }
 
 /// The marks our export left on the parts of knockout groups, by the id of the element or, in a

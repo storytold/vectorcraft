@@ -771,7 +771,7 @@ impl<'a> Scene<'a> {
             self.note_overlapping_images(st.opacity, first);
             return;
         }
-        if self.nest >= MAX_NEST && self.brush(st).is_some() {
+        if self.nest >= MAX_NEST && self.brushes.stroke(self.doc, st).is_some() {
             self.warn(NESTED);
         }
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
