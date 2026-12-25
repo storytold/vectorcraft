@@ -1686,6 +1686,28 @@ fn a_height_typed_for_a_flat_line_is_reported() {
     assert_eq!(undo_depth(&app), depth);
 }
 
+/// The length typed for a line that lies along an axis, whose box has no other side, is the line's new length. The field
+/// of the side it does not have shows 0.
+#[test]
+fn a_length_typed_for_a_flat_line_is_its_new_length() {
+    for (place, draw) in [("Transform", show as Draw), ("Control bar", bar)] {
+        for (typed, other, end) in [("Width", "Height", [200, 100]), ("Height", "Width", [100, 200])] {
+            let case = format!("{place}, {typed}");
+            let mut app = new_app();
+            app.run("shape.line", json!({"x1": 100, "y1": 100, "x2": end[0], "y2": end[1]})).unwrap();
+            set_pref(&mut app, "usePreviewBounds", false);
+            set_pref(&mut app, "constrainProportions", false);
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(1600.0, 900.0));
+            p.type_into(typed, "150");
+            let after = p.app().selection_page_box().unwrap().rect;
+            let (long, short) = if typed == "Width" { (after.width(), after.height()) } else { (after.height(), after.width()) };
+            assert!((long - 150.0).abs() < 1e-6 && short.abs() < 1e-9, "{case}: {after:?}");
+            assert_eq!(p.value(other), Some(pt(0.0)), "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_size_preview_keeps_its_reference_only_for_its_own_interaction() {
     let mut app = new_app();
