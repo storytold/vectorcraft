@@ -5,6 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Vec2};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
@@ -46,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of its runs, letters and bars together, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout; type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of its runs, letters and bars together, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout (refused, left editable, when the live object makes too many objects); type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -55,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Vertical type, type on a path, area type with an inset and type with inline graphics take the vertical scale into their sizes and keep any uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -109,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Type Area",
             [],
             None,
-            "{id, anchors: [[subpath, anchor]…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} or {items: [{id, anchors}…], dx, dy, drawn?} move anchors of area type's frame (the type area) by dx, dy points, with their handles; the text reflows at its size, through its thread too (what Direct Selection does dragging a frame corner or edge, or the frame anchors its marquee selected, and the arrow keys nudging those); with items, every listed frame moves in one step; no undo step when no frame changes (dx and dy both 0)",
+            "{id, anchors: [[subpath, anchor]…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors), guides?: [dx, dy] (the selected ruler guides move by this offset on the canvas too, in the same step; without it they stay)} or {items: [{id, anchors}…], dx, dy, drawn?, guides?} move anchors of area type's frame (the type area) by dx, dy points, with their handles; the text reflows at its size, through its thread too (what Direct Selection does dragging a frame corner or edge, or the frame anchors its marquee selected, and the arrow keys nudging those); with items, every listed frame moves in one step; no undo step when no frame or guide changes (every offset 0)",
             has_doc,
             reshape_area
         ),
@@ -145,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character",
             [],
             None,
-            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\", keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em, justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", keepPosition?: bool = false (with justify, true: point type moves so the longest of all its lines stays where it is, instead of staying on its anchor; the other attributes of the call change the type about its anchor first; area type and type on a path are only aligned; the keepPointTypeInPlace preference is not read here), fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
+            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\", keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em, justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", keepPosition?: bool = false (with justify, true: point type moves so the longest of all its lines stays where it is, instead of staying on its anchor; the other attributes of the call change the type about its anchor first; area type and type on a path are only aligned; the keepPointTypeInPlace preference is not read here), fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), fontChanged?: bool (with font: whether any characters, or empty text, took that family; false when they had it already, whatever their style, or when Missing Glyph Protection kept some in their earlier font and the new font draws none of the others), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
             has_doc,
             set_style
         ),
@@ -675,10 +676,12 @@ fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result
 
 const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable";
 const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
+const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path makes too many objects; text was left editable";
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
-    matches!(error, EngineError::Other(message) if message == RUBY_LAYOUT_OMITTED || message == INCOMPLETE_PLANE_OUTLINES || message == INCOMPLETE_CLIPPING_OUTLINES)
+    const REFUSALS: [&str; 4] = [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS];
+    matches!(error, EngineError::Other(message) if REFUSALS.contains(&message.as_str()))
 }
 
 /// Text objects among `ids` and their descendants.
@@ -747,7 +750,8 @@ fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if n == 0 {
-            let reason = skipped.first().map_or("Scale Text Attributes: selected type has no scale to bake", |(_, reason)| *reason);
+            let reason =
+                skipped.first().map_or("Scale Text Attributes: selected type has no scale that its attributes can take", |(_, reason)| *reason);
             return Err(EngineError::Other(reason.into()));
         }
         Ok((n, skipped))
@@ -806,19 +810,20 @@ fn complete_plane_strokes<T>(prepare: impl FnOnce() -> T) -> Result<T> {
 /// ([`vectorcraft_render::effects::reshape_type_checked`]). Its inline graphics stay symbol
 /// instances while the type's geometry effects are all Transform effects, which place an instance
 /// as they move its letters; any other geometry effect bends them, so they become their art
-/// reshaped with the letters, as the canvas draws them. Type in a clipping path has no graphics in
-/// `outlines` ([`outline_children`]), so only its glyphs give the clipping region.
+/// reshaped with the letters, as the canvas draws them. Type in a clipping path (`clipping`) has no
+/// graphics in `outlines` ([`outline_children`]), and its color glyphs give their outlines in place
+/// of their art, so only its glyphs give the clipping region.
 /// The group keeps the type's name, transparency, opacity mask, raster effects and plane
 /// attachment. Returns an error when reshaping fails, its geometry effects cannot be applied in
 /// full, or a limit leaves the art of an inline graphic out.
-fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node> {
+fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node, clipping: bool) -> Result<Node> {
     use vectorcraft_render::effects;
 
     let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
     let has_instances = outlines.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
     let reshape_inline_art = has_instances && bends_inline_graphics(n);
-    let runs =
-        if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(|| effects::outline_text(n))? } else { None };
+    let flat = || if clipping { effects::clipping_text_runs(n) } else { effects::outline_text(n) };
+    let runs = if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(flat)? } else { None };
     let mut g = if reshape_inline_art {
         effects::reshape_type_with_inline_art_checked(d, n).ok_or_else(incomplete)?
     } else if let Some(mut runs) = runs {
@@ -832,7 +837,13 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
             let at = children.len() - usize::from(upper);
             children.splice(at..at, instances);
             let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
-            take_instances(&mut letters, &placed);
+            if letters.geometric_bounds().is_none() && effects::outer_effects(n).len() != n.appearance.effects.len() {
+                // Without letters, only the graphics have copies, which carry raster effects of
+                // their own.
+                letters = placed;
+            } else {
+                take_instances(&mut letters, &placed);
+            }
         }
         letters
     } else {
@@ -1057,15 +1068,17 @@ fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
 /// Replace live object `live`, in a clipping path that holds type `tid`, by the region it clips to,
 /// since outlines would lay out its copies anew. An error when the geometry effects of type on a
 /// perspective plane that shapes that region cannot be applied in full, and `None` when the live
-/// object gives no region. An omitted ruby layout also prevents replacing the live object.
-/// Otherwise this returns the id of the region.
-fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId) -> Result<Option<NodeId>> {
+/// object gives no region. An omitted ruby layout, or more objects than live evaluation makes, also
+/// prevents replacing the live object; `work` is what the edit may still evaluate. Otherwise this
+/// returns the id of the region.
+fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId, work: &mut super::flatten::LiveClipWork) -> Result<Option<NodeId>> {
     for id in text_ids_where(d, &[live], |t| !t.ruby.is_empty()) {
         let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { continue };
         require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))?;
     }
     validate_live_clip_plane_outlines(d, live)?;
-    Ok(super::flatten::outline_text_in_place(d, tid, &|_| {}).map(|region| region.id))
+    let region = super::flatten::outline_text_in_place(d, tid, work, &|_| {}).map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
+    Ok(region.map(|region| region.id))
 }
 
 /// Replace clipping type `n`, which its own geometry effects do not reshape, by its run paths,
@@ -1148,8 +1161,8 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
                     break 'glyph;
                 }
                 let id = d.alloc_id();
-                let xf = t.xf * ig.xf * d.symbol_natural_xf(&art.symbol);
-                children.push(Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf })));
+                let placement = d.inline_placement(&art.symbol, t.xf * ig.xf);
+                children.push(Arc::new(d.inline_instance(id, &art.symbol, placement)));
                 break 'glyph;
             }
             // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels
@@ -1244,6 +1257,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
         let mut selected: HashSet<NodeId> = roots.iter().copied().collect();
         let mut pieces: HashSet<NodeId> = HashSet::new();
         let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
+        let mut live_clips = super::flatten::LiveClipWork::default();
         while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
@@ -1254,8 +1268,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let clips = super::flatten::clips_by(d, tid);
             // Outlines would lay out the copies of a live object in a clipping path anew: the
             // region it clips to takes its place.
-            if let Clips::Part { live: Some(live) } = clips
-                && let Some(region) = outline_live_clip(d, tid, live)?
+            if let Clips::Part { live: Some(live), .. } = clips
+                && let Some(region) = outline_live_clip(d, tid, live, &mut live_clips)?
             {
                 let kept = new_sel.len();
                 new_sel.retain(|id| d.node(*id).is_some());
@@ -1354,7 +1368,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             } else if on_plane {
                 // The separated paint still uses the original type's id for random effects.
                 n.id = seed;
-                outlines_on_plane(d, &n, &g)?
+                outlines_on_plane(d, &n, &g, clipping)?
             } else {
                 super::flatten::carry(&n, g)
             };
@@ -1600,6 +1614,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     let protect = s.prefs.missing_glyph_protection && (font.is_some() || style.is_some());
     // The fonts the styled characters are set in, for the warning.
     let mut set = std::collections::BTreeSet::new();
+    let mut taken = super::textedit::FamilyTaken::default();
     // Attributes the characters already have are no undo step.
     edit_if_nodes_changed(s, "Character", &ids, |d| {
         for id in &ids {
@@ -1608,7 +1623,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             let leading = leading.map(|v| v.map(|v| local_type_value(t, v, (0.1, 5000.0), false, C)).transpose()).transpose()?;
             // The stroke weight is in document points, as stroke.set gives it; the character stroke is drawn in text space.
             let k = stroke_weight.char_scale(t, C)?;
-            let before = protect.then(|| t.as_ref().clone());
+            let before = (font.is_some() || style.is_some()).then(|| t.as_ref().clone());
             style_chars(t, range, |st| {
                 change_font(st, font.as_deref(), style.as_deref());
                 if let Some(v) = size {
@@ -1640,8 +1655,9 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                     st.features = super::textedit::change_features(&st.features, c);
                 }
             });
-            let kept = before.map(|before| super::textedit::protect_missing_glyphs(&before, t)).unwrap_or_default();
-            if font.is_some() || style.is_some() {
+            if let Some(before) = before {
+                let kept = if protect { super::textedit::protect_missing_glyphs(&before, t) } else { Vec::new() };
+                taken.add(&before.runs, t, &kept);
                 // All the text: every run, the one run of empty text included. Characters that kept their font aren't the
                 // command's.
                 let styled = match range {
@@ -1725,6 +1741,9 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(((), labels_changed))
     })?;
     let mut out = with_overflow(s, &ids, json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
+    if font.is_some() {
+        out["fontChanged"] = json!(taken.any());
+    }
     if let Some(w) = super::fonts::set_font_warning(set) {
         out["warning"] = json!(w);
     }
@@ -2048,18 +2067,29 @@ fn reshape_area(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
     let drawn = switch_or(p, "drawn", false, C)?;
-    // Anchors moved by no distance are no undo step.
+    let (guides, by_guides) = match p.get("guides") {
+        Some(v) => {
+            let [dx, dy] = <[f64; 2]>::deserialize(v).map_err(|_| bad(C, "`guides` must be an offset [dx, dy]"))?;
+            (s.doc()?.selection.guides.clone(), Vec2::new(dx, dy))
+        }
+        None => (vec![], Vec2::ZERO),
+    };
+    // Anchors and guides moved by no distance are no undo step.
     let ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
+    let moved: Vec<NodeId> = ids.iter().chain(&guides).copied().collect();
     let doc = &s.doc()?.doc;
     // The move as each frame is stored.
     let offsets: Vec<Vec2> = ids.iter().map(|id| if drawn { stored_offset(doc, *id, d) } else { d }).collect();
     let edit = |s: &mut Session| {
-        edit_if_nodes_changed(s, "Reshape Type Area", &ids, |doc| {
+        edit_if_nodes_changed(s, "Reshape Type Area", &moved, |doc| {
             for ((id, refs), by) in items.iter().zip(&offsets) {
                 let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(*id)) };
                 if !reshape_area_with(t, |t| t.move_area_anchors(refs, *by)) {
                     return Err(bad(C, "no such frame anchor, or the frame would reach past the canvas"));
                 }
+            }
+            for &guide in &guides {
+                doc.edit_ruler_guide(guide, |g| *g = g.moved(by_guides));
             }
             Ok(((), false))
         })

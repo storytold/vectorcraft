@@ -7,8 +7,8 @@ use craft::pdf::syntax::Pdf;
 use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK, Intent};
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_doc::{Appearance, ColorMode, Document, Node};
 
 use crate::*;
 
@@ -121,6 +121,315 @@ fn a_cmyk_printer_profile_writes_device_cmyk_with_the_intent() {
     let d = doc(&[(Color::cmyk(0.1, 0.2, 0.3, 0.4), false)]);
     let c = colours(&job(&d, json!({"color": {"profile": DEVICE_CMYK, "preserveNumbers": true}})).bytes, 0);
     assert!(c[0].0 == "k" && close(&c[0].1, &[0.1, 0.2, 0.3, 0.4]), "{c:?}");
+}
+
+/// `d` as a CMYK document.
+fn in_cmyk(mut d: Document) -> Document {
+    d.color_mode = ColorMode::Cmyk;
+    d
+}
+
+/// The job's text, content streams left readable, with the colors of a CMYK document as `colors`
+/// says.
+fn job_text(d: &Document, colors: DocumentColors, rich_black: bool, v: Value) -> String {
+    let opts = PrintOptions { settings: settings(v), created: Some(1_791_200_000), uncompressed: true, colors, rich_black, ..Default::default() };
+    let r = print(d, &opts).unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    String::from_utf8_lossy(&r.bytes).into_owned()
+}
+
+/// The job's fill colors, as [`colours`] lists them.
+fn job_colours(d: &Document, colors: DocumentColors, rich_black: bool, v: Value) -> Vec<(String, Vec<f32>)> {
+    let opts = PrintOptions { settings: settings(v), created: Some(1_791_200_000), uncompressed: true, colors, rich_black, ..Default::default() };
+    colours(&print(d, &opts).unwrap().bytes, 0)
+}
+
+#[test]
+fn a_cmyk_document_prints_its_ink_numbers_tagged_with_its_profile() {
+    let numbers = [0.29, 1.0, 0.98, 0.4];
+    let d = in_cmyk(doc(&[(Color::cmyk(0.29, 1.0, 0.98, 0.4), false)]));
+    let fills = |colors| job_colours(&d, colors, false, json!({}));
+    let tagged = fills(DocumentColors::Profile);
+    assert!(tagged.len() == 1 && tagged[0].0 == "scn" && close(&tagged[0].1, &numbers), "{tagged:?}");
+    assert!(job_text(&d, DocumentColors::Profile, false, json!({})).contains("[/ICCBased "), "the numbers carry the document's profile");
+    // A printer that interprets the PDF itself gets them untagged.
+    let device = fills(DocumentColors::Device);
+    assert!(device.len() == 1 && device[0].0 == "k" && close(&device[0].1, &numbers), "{device:?}");
+    let device = job_text(&d, DocumentColors::Device, false, json!({}));
+    assert!(!device.contains("/ICCBased") && !device.contains("/OutputIntents"), "device CMYK has no profile");
+}
+
+#[test]
+fn overprints_stay_device_cmyk_with_the_document_profile_as_the_output_intent() {
+    let d = in_cmyk(overprinted());
+    let kept = job_text(&d, DocumentColors::Profile, false, json!({}));
+    assert!(kept.contains("/OPM 1") && kept.contains("/OutputIntents") && !kept.contains("/ICCBased"));
+    let fills = job_colours(&d, DocumentColors::Profile, false, json!({}));
+    assert_eq!(fills, [("k".to_string(), vec![1.0, 0.0, 0.0, 0.0])], "the page draws the cyan square");
+    assert!(kept.contains("0 0 1 0 k"), "the form of the overprinting square draws its yellow");
+    // Discarded overprints leave nothing to overprint: the numbers are tagged.
+    let discarded = job_text(&d, DocumentColors::Profile, false, json!({"advanced": {"overprints": "discard"}}));
+    assert!(discarded.contains("/ICCBased") && !discarded.contains("/OPM"));
+}
+
+/// Only overprints that print keep a job in device CMYK: one in a symbol that isn't placed doesn't,
+/// one in the art of a brush does.
+#[test]
+fn the_overprints_that_print_keep_a_job_in_device_cmyk() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, store};
+    let art = overprinted().layers[0].children().unwrap()[1].clone();
+    let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+    assert!(!d.has_overprint());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Over".into(), art: art.clone() });
+    d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Over", vec![art.clone()]));
+    // Flattening asks before anything is drawn, and has to get the answer of the job that prints.
+    let device = |d: &Document| prints_process_numbers(d, &settings(json!({})), Some(DocumentColors::Profile));
+    assert!(!d.has_overprint() && !device(&d), "neither is used");
+    let unused = job_text(&d, DocumentColors::Profile, false, json!({}));
+    assert!(unused.contains("/ICCBased") && !unused.contains("/OutputIntents") && !unused.contains("/OPM"));
+    let instance = |symbol: &str| {
+        Node::new(vectorcraft_doc::NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY })
+    };
+    let tiled = Appearance::basic(Paint::Pattern { pattern: "Over".into(), xf: craft_geom::Affine::IDENTITY }, Paint::None, 0.0);
+    let tiled = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), tiled);
+    // A symbol that holds the overprinting one.
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(instance("Over")) });
+    for (how, mut n) in [("symbol", instance("Over")), ("nested symbol", instance("Outer")), ("pattern", tiled)] {
+        let mut d = d.clone();
+        n.id = d.alloc_id();
+        d.insert(d.default_layer(), 1, n).unwrap();
+        assert!(d.has_overprint() && device(&d), "{how}");
+    }
+
+    let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+    let art = Node::clone(&art);
+    store(&mut d, &[Brush { name: "Over".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Over".into());
+    let n = Node::path(d.alloc_id(), shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), look);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 1, n).unwrap();
+    assert!(!d.has_overprint(), "the art of brushes isn't looked at");
+    let brushed = job_text(&d, DocumentColors::Profile, false, json!({}));
+    assert!(brushed.contains("/OPM 1") && brushed.contains("/OutputIntents") && !brushed.contains("/ICCBased"));
+}
+
+#[test]
+fn a_lab_spot_ink_prints_with_its_lab_alternate_in_tagged_and_device_cmyk() {
+    let lab = Color::Lab { l: 60.0, a: 40.0, b: 50.0 };
+    let mut d = in_cmyk(doc(&[(lab, false), (Color::cmyk(0.0, 1.0, 1.0, 0.0), false)]));
+    d.swatches.push(Swatch { name: "Lab Ink".into(), paint: Paint::solid(lab), global: true, spot: true });
+    let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+    *Arc::make_mut(n).appearance.items[0].paint_mut() = Paint::Solid { color: lab, swatch: Some("Lab Ink".into()), tint: 1.0 };
+    for colors in [DocumentColors::Profile, DocumentColors::Device] {
+        let text = job_text(&d, colors, false, json!({}));
+        assert!(text.contains("[/Separation/Lab#20Ink[/Lab<<"), "{colors:?}");
+    }
+}
+
+#[test]
+fn a_route_that_draws_in_rgb_gets_every_color_in_srgb() {
+    let ink = |c: &Color, intent| match *c {
+        Color::Cmyk { c, m, y, k } => cms::active().cmyk_to_rgb([c, m, y, k], intent),
+        c => panic!("{c:?}"),
+    };
+    let (red, black) = (Color::cmyk(0.29, 1.0, 0.98, 0.4), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let mut d = in_cmyk(doc(&[(red, false), (black, false), (gold, false), (Color::cmyk(1.0, 1.0, 1.0, 1.0), true), (gold, false)]));
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+    let spot_stop = |offset, tint, color| GradientStop { swatch: Some("Gold".into()), tint, ..GradientStop::new(offset, color) };
+    let fade = Gradient::new(GradientKind::Linear, vec![spot_stop(0.0, 1.0, gold), spot_stop(1.0, 0.5, Color::cmyk(0.0, 0.1, 0.4, 0.05))]);
+    let linked = [
+        Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 },
+        Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 },
+        Paint::Gradient(Box::new(GradientPaint::new(fade))),
+    ];
+    for (n, paint) in Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().iter_mut().skip(2).zip(linked) {
+        *Arc::make_mut(n).appearance.items[0].paint_mut() = paint;
+    }
+    let marked = json!({"marks": {"trim": true, "colorBars": true}});
+    let text = job_text(&d, DocumentColors::Srgb, false, marked.clone());
+    for space in ["/DeviceCMYK", "/Separation", "/DeviceN", "/ICCBased", "/OP"] {
+        assert!(!text.contains(space), "{space}");
+    }
+    let fills = job_colours(&d, DocumentColors::Srgb, false, marked);
+    assert!(fills.iter().all(|(op, _)| op != "k"), "{fills:?}");
+    // Without a printer profile the job's intent has nothing to convert to: the canvas's is used.
+    let intent = cms::active_settings().intent;
+    let other = if intent == Intent::Saturation { Intent::Perceptual } else { Intent::Saturation };
+    assert_eq!(
+        job_colours(&d, DocumentColors::Srgb, false, json!({"color": {"intent": other}})),
+        job_colours(&d, DocumentColors::Srgb, false, json!({}))
+    );
+    let shows = |fills: &[(String, Vec<f32>)], rgb: [f32; 3]| {
+        // The writer stores 8 bits a component.
+        fills.iter().any(|(op, v)| op == "rg" && v.len() == 3 && v.iter().zip(rgb).all(|(a, b)| (a - b).abs() < 0.003))
+    };
+    for c in [red, black, gold] {
+        assert!(shows(&fills, ink(&c, intent)), "{c:?} as the document's profile shows it: {fills:?}");
+    }
+    // Output All Blacks as Rich Black: black ink alone at 100% is RGB black.
+    let mut plain = in_cmyk(doc(&[(black, false), (Color::cmyk(0.0, 0.0, 0.0, 0.99), false)]));
+    let rich = job_colours(&plain, DocumentColors::Srgb, true, json!({}));
+    assert_eq!(rich[0], ("rg".to_string(), vec![0.0; 3]));
+    assert!(shows(&rich[1..], ink(&Color::cmyk(0.0, 0.0, 0.0, 0.99), intent)), "a tint keeps its color: {rich:?}");
+    // The option is for this route: the numbers stay where they are kept.
+    let kept = job_colours(&plain, DocumentColors::Device, true, json!({}));
+    assert_eq!(kept[0], ("k".to_string(), vec![0.0, 0.0, 0.0, 1.0]));
+    plain.color_mode = ColorMode::Rgb;
+    assert_eq!(job_colours(&plain, DocumentColors::Srgb, true, json!({})), kept, "an RGB document's colors print as they are");
+}
+
+/// RGB and gray colors of a CMYK document print like the inks the canvas separates them into: a
+/// gray is black ink.
+#[test]
+fn rgb_and_gray_colors_of_a_cmyk_document_print_as_their_inks() {
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let d = in_cmyk(doc(&[(green, false), (Color::gray(0.5), false)]));
+    for (colors, intent) in [(DocumentColors::Profile, Intent::default()), (DocumentColors::Srgb, cms::active_settings().intent)] {
+        let [c, m, y, k] = cms::active().to_cmyk(&green, intent);
+        let inks = in_cmyk(doc(&[(Color::cmyk(c, m, y, k), false), (Color::cmyk(0.0, 0.0, 0.0, 0.5), false)]));
+        let set = json!({"color": {"intent": intent}});
+        let (got, want) = (job_colours(&d, colors, false, set.clone()), job_colours(&inks, colors, false, set));
+        assert_eq!((got.len(), got == want), (2, true), "{colors:?}: {got:?} vs {want:?}");
+    }
+    // Rich black takes the same inks: a full gray is black ink alone.
+    let full = in_cmyk(doc(&[(Color::gray(1.0), false)]));
+    assert_eq!(job_colours(&full, DocumentColors::Srgb, true, json!({})), [("rg".to_string(), vec![0.0; 3])]);
+}
+
+/// The pixels of a gradient written as an image mix the inks of its RGB and gray stops too.
+#[test]
+fn gradients_drawn_as_pixels_print_rgb_and_gray_stops_as_their_inks() {
+    let (green, gray) = (Color::rgb(0.0, 1.0, 0.0), Color::gray(0.6));
+    for (colors, intent) in [(DocumentColors::Profile, Intent::default()), (DocumentColors::Srgb, cms::active_settings().intent)] {
+        let filled = |kind, stops: [Color; 2]| {
+            let stops = vec![GradientStop::new(0.0, stops[0]), GradientStop::new(1.0, stops[1])];
+            GradientPaint::new(Gradient { dither: true, ..Gradient::new(kind, stops) })
+        };
+        let printed = |g: GradientPaint| {
+            let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+            d.raster_effects_ppi = 72.0;
+            let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+            *Arc::make_mut(n).appearance.items[0].paint_mut() = Paint::Gradient(Box::new(g));
+            let settings = settings(json!({"color": {"intent": intent}}));
+            let opts = PrintOptions { settings, created: Some(1_791_200_000), uncompressed: true, colors, ..Default::default() };
+            print(&d, &opts).unwrap().bytes
+        };
+        let ink = |c: &Color| {
+            let [c, m, y, k] = cms::active().to_cmyk(c, intent);
+            Color::cmyk(c, m, y, k)
+        };
+        for kind in [GradientKind::Linear, GradientKind::Conic, GradientKind::Freeform, GradientKind::Contour] {
+            for stops in [[green, gray], [green, Color::rgb(1.0, 0.0, 0.0)], [gray, Color::gray(0.0)]] {
+                let own = filled(kind, stops);
+                let mut inks = filled(kind, stops.map(|c| ink(&c)));
+                if kind == GradientKind::Freeform {
+                    // Its points are placed, and mixed from the stops, before they are separated.
+                    let mut points = own.freeform_on(Rect::new(10.0, 10.0, 60.0, 60.0)).into_owned();
+                    points.points.iter_mut().for_each(|p| p.color = ink(&p.color));
+                    inks.freeform = Some(points);
+                }
+                let got = printed(own);
+                assert!(String::from_utf8_lossy(&got).contains("/Subtype/Image"), "{colors:?} {kind:?} is written as pixels");
+                assert!(got == printed(inks), "{colors:?} {kind:?} {stops:?}");
+            }
+        }
+    }
+}
+
+/// An opacity mask hides by the brightness of its art on the canvas, where a gray or RGB black is
+/// black: the job doesn't write it as black ink, which is lighter.
+#[test]
+fn black_opacity_mask_art_hides_all_of_the_object_in_print() {
+    use craft::pdf::syntax::object::{Name, Object};
+    let cases =
+        [(DocumentColors::Profile, Color::gray(1.0)), (DocumentColors::Srgb, Color::gray(1.0)), (DocumentColors::Srgb, Color::rgb(0.0, 0.0, 0.0))];
+    for (colors, black) in cases {
+        let mut d = in_cmyk(doc(&[(Color::cmyk(0.0, 1.0, 0.0, 0.0), false)]));
+        let half = shapes::rectangle(Rect::new(10.0, 10.0, 35.0, 60.0));
+        let art = Node::path(d.alloc_id(), half, Appearance::basic(Paint::solid(black), Paint::None, 0.0));
+        let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        Arc::make_mut(n).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        let opts = PrintOptions { created: Some(1_791_200_000), uncompressed: true, colors, ..Default::default() };
+        let file = Pdf::new(Arc::new(print(&d, &opts).unwrap().bytes)).unwrap();
+        // The fill colors set in the job's forms, the mask's among them.
+        let mut fills: Vec<Vec<f32>> = vec![];
+        for o in file.objects() {
+            let Object::Stream(s) = o else { continue };
+            if s.dict().get::<Name<'_>>(b"Subtype").is_none_or(|n| n.as_ref() != b"Form") {
+                continue;
+            }
+            let mut nums = vec![];
+            for t in String::from_utf8_lossy(&s.decoded().unwrap()).split_whitespace() {
+                match t.parse::<f32>() {
+                    Ok(v) => nums.push(v),
+                    Err(_) if ["rg", "k", "g", "scn"].contains(&t) => fills.push(std::mem::take(&mut nums)),
+                    Err(_) => nums.clear(),
+                }
+            }
+        }
+        // One lightness, or three RGB components.
+        assert!(fills.iter().any(|v| matches!(v.len(), 1 | 3) && v.iter().all(|v| *v == 0.0)), "{colors:?} {black:?}: {fills:?}");
+    }
+}
+
+/// A gradient in an sRGB job holds the colors the canvas mixes in inks, on both sides of a moved
+/// midpoint, and two spot inks side by side are printed over each other.
+#[test]
+fn gradients_in_srgb_hold_the_colors_the_canvas_shows() {
+    let filled = |g: Gradient| {
+        let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+        for (name, m) in [("Cyan A", 0.0), ("Cyan B", 0.5)] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(1.0, m, 0.0, 0.0)), global: true, spot: true });
+        }
+        let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        *Arc::make_mut(n).appearance.items[0].paint_mut() = Paint::Gradient(Box::new(GradientPaint::new(g)));
+        d
+    };
+    let job = |g: Gradient, colors| job_text(&filled(g), colors, false, json!({}));
+    let mut stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))];
+    stops[0].midpoint = 0.3;
+    let moved = Gradient::new(GradientKind::Linear, stops);
+    let steps = |text: &str| text.matches("/FunctionType 2").count();
+    assert!(steps(&job(moved.clone(), DocumentColors::Srgb)) >= 16, "8 steps on each side of the midpoint");
+    assert!(steps(&job(moved, DocumentColors::Profile)) < 8, "a viewer mixes the inks of the stops itself");
+
+    let linked = |offset, name: &str, m| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, Color::cmyk(1.0, m, 0.0, 0.0)) };
+    let spots = Gradient::new(GradientKind::Linear, vec![linked(0.0, "Cyan A", 0.0), linked(1.0, "Cyan B", 0.5)]);
+    let unlinked = |mut g: Gradient| {
+        for s in &mut g.stops {
+            (s.swatch, s.tint, s.plates) = (None, 1.0, None);
+        }
+        g
+    };
+    let shown = vectorcraft_doc::inks::shown_gradient(&filled(spots.clone()), &spots).expect("two inks printed over each other");
+    let printed = job(spots.clone(), DocumentColors::Srgb);
+    assert!(printed == job(unlinked(shown), DocumentColors::Srgb), "the gradient the canvas shows");
+    assert!(printed != job(unlinked(spots), DocumentColors::Srgb), "not the mix of the two stop colors");
+}
+
+/// The bytes of jobs whose colors [`DocumentColors`] leaves alone are the same with each choice.
+#[test]
+fn document_colors_leave_other_jobs_alone() {
+    let cmyk = in_cmyk(overprinted());
+    let cases = [
+        ("an RGB document", overprinted(), json!({})),
+        ("a CMYK printer profile", cmyk.clone(), json!({"color": {"profile": GENERIC_CMYK}})),
+        ("a printer profile that converts the numbers", cmyk.clone(), json!({"color": {"profile": GENERIC_CMYK, "preserveNumbers": false}})),
+        ("an RGB printer profile", cmyk.clone(), json!({"color": {"profile": cms::SRGB}})),
+        ("separations", cmyk, json!({"output": {"mode": "separations"}})),
+    ];
+    for (name, d, set) in cases {
+        let bytes = |colors| {
+            let opts = PrintOptions { settings: settings(set.clone()), created: Some(1_791_200_000), colors, ..Default::default() };
+            print(&d, &opts).unwrap().bytes
+        };
+        let device = bytes(DocumentColors::Device);
+        for colors in [DocumentColors::Profile, DocumentColors::Srgb] {
+            assert!(bytes(colors) == device, "{name}: {colors:?}");
+        }
+    }
 }
 
 #[test]

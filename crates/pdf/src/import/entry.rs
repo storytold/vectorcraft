@@ -241,6 +241,9 @@ pub const OFF_ARTBOARD_NOTE: &str =
 /// Warning: art reaching past the page box was clipped to it.
 pub const PAST_PAGE_NOTE: &str = "art reaching past the page was clipped to it, as PDF viewers show it";
 
+/// How far past its page box, in points, a page's art may reach and still import unclipped.
+pub const PAGE_EDGE_TOLERANCE: f64 = 0.01;
+
 /// Warning: glyphs were kept as outlines rather than read as type.
 pub const OUTLINED_TEXT_NOTE: &str = "text was converted to outlines";
 
@@ -447,6 +450,7 @@ fn read_opened(
     doc.layers.clear();
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
+    b.strokes_in_range = opts.strokes_in_range;
     // The art of a group that is off (drawn as `all_on` turned it on) or doesn't print mustn't
     // show or print on its page's layer.
     b.unsure = route && ocgs.list.iter().any(|g| (all_on && !g.on) || !g.print);
@@ -493,9 +497,11 @@ fn read_opened(
         }
         // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
         let ai = crate::pages::has_private_data(page);
-        let view = b.place_page(ab, ai.then(|| crate::pages::boxes(page, xf)));
+        let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
+        let view = b.place_page(ab, shown, ai.then(|| crate::pages::boxes(page, xf)));
         // The first id of this page's art.
         let first_id = b.next;
+        b.pages.starts.push(vectorcraft_doc::NodeId(first_id));
         #[cfg(any(test, feature = "read-count"))]
         crate::import_scan::FORM_CONTENT_WALKED.set(0);
         let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
@@ -551,8 +557,7 @@ fn read_opened(
         // The crop box is what viewers show, whichever box the artboard takes. Not in a
         // PDF-compatible `.ai`: its PDF part stands in for the editable document, whose art
         // crossing the artboard edge isn't clipped, so it opens whole (#646).
-        let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
-        let page_box = shown.inflate(0.01, 0.01);
+        let page_box = shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE);
         if !ai && clip_past_page(&mut parts, &mut b, shown, page_box) {
             b.warn(PAST_PAGE_NOTE);
         }
@@ -571,11 +576,8 @@ fn read_opened(
         only_text &= ai && is_only_text(&children);
         art_boxes |= crate::pages::states_art(page);
         let mut right = ab.x1;
-        // A clip group with an empty box shows none of its art.
-        let empty = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. }) && n.geometric_bounds().is_some_and(|b| b.area() <= 0.0);
-        let shown = || children.iter().filter(|n| !empty(n)).cloned().collect::<Vec<_>>();
         if opts.crop == CropTo::Bounding
-            && let Some(art) = vectorcraft_doc::live::nodes_bounds(&shown())
+            && let Some(art) = shown_bounds(&children)
         {
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
@@ -650,7 +652,7 @@ fn read_opened(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines);
+            crate::import_lines::rebuild(art, &b.lines, &b.pages);
         }
         doc.layers.push(Arc::new(layer));
     }
@@ -737,6 +739,17 @@ fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) 
             parts.remove(0);
         }
     }
+}
+
+/// Union of the geometric bounds of `nodes`, without the clip groups in them whose clip has no area,
+/// which show none of their art.
+fn shown_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
+    let bounds = nodes.iter().filter_map(|n| match &n.kind {
+        NodeKind::Group { children, clip: false } => shown_bounds(children),
+        NodeKind::Group { clip: true, .. } => n.geometric_bounds().filter(|b| b.area() > 0.0),
+        _ => n.geometric_bounds(),
+    });
+    bounds.reduce(|a, b| a.union(b))
 }
 
 /// Is this art text and nothing else (in groups and clips), with some text?
@@ -865,6 +878,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if n.visual_bounds().is_some_and(|r| !contains(page_box, r)) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
+                b.pages.clips.insert(n.id);
                 clipped = true;
             }
         }

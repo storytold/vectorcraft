@@ -308,17 +308,17 @@ fn read(bytes: &[u8]) -> Option<Val> {
 
 /// Most character styles read of a text document, and most styles a run's style is followed
 /// through to the ones they are based on.
-const MAX_SHEETS: usize = 4096;
+pub(crate) const MAX_SHEETS: usize = 4096;
 const MAX_SHEETS_BASED_ON: usize = 16;
-const MAX_STYLE_NAME_BYTES: usize = 256;
+pub(crate) const MAX_STYLE_NAME_BYTES: usize = 256;
 /// The catalog stores tabs as JSON objects, unlike the story's compact tab vectors.
 const MAX_PARA_STYLE_TABS: usize = 1 << 16;
-const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
-const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
+pub(crate) const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
+pub(crate) const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
 /// Most runs of manual kerning read of one story; the characters past them keep their style's
 /// kerning.
-const MAX_KERN_RUNS: usize = 1 << 16;
+pub(crate) const MAX_KERN_RUNS: usize = 1 << 16;
 
 /// Most frames read of one story, and most path segments of a frame.
 pub(crate) const MAX_FRAMES: usize = 4096;
@@ -627,14 +627,17 @@ fn mojikumi_sets(doc: &Val) -> Vec<Option<Mojikumi>> {
         "GyomatsuYakumonoHankaku" => Some(Mojikumi::GyomatsuYakumonoHankaku),
         "GyomatsuYakumonoZenkaku" => Some(Mojikumi::GyomatsuYakumonoZenkaku),
         "YakumonoZenkaku" => Some(Mojikumi::YakumonoZenkaku),
+        "GyomatsuYakumonoZenkakuOrHankaku" => Some(Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+        "TsumeGumi" => Some(Mojikumi::TsumeGumi),
+        "BetaGumi" => Some(Mojikumi::BetaGumi),
         _ => None,
     })
 }
 
 /// Most tab stops read for one paragraph.
-const MAX_TABS: usize = 1024;
+pub(crate) const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (in the text document's units), as `text.tabs.set` takes it.
-const MAX_TAB_POSITION: f64 = 100_000.0;
+pub(crate) const MAX_TAB_POSITION: f64 = 100_000.0;
 /// Most tab stops a story's paragraphs take in all: a paragraph style's stops are copied into
 /// every paragraph that has them. The paragraphs past it take the default stops, with a warning.
 const MAX_STORY_TABS: usize = 1 << 20;
@@ -784,6 +787,18 @@ fn dictionary_language(code: f64) -> Option<&'static str> {
         58.0 => "ml",
         _ => return None,
     })
+}
+
+/// The number of dictionary language `tag` (a BCP 47 tag as [`dictionary_language`] gives it), the
+/// lowest where several numbers give one tag. `None` for a tag no number gives.
+pub(crate) fn dictionary_language_code(tag: &str) -> Option<u8> {
+    (0..=u8::MAX).find(|code| dictionary_language(f64::from(*code)) == Some(tag))
+}
+
+/// Share `share` of a justification option (1.0 is 100%) in percent, to four decimals, so the
+/// file's 1.2 is the default 120% exactly.
+pub(crate) fn justification_percent(share: f64) -> f64 {
+    (share * 1e6).round() / 1e4
 }
 
 /// The automatic kerning of a character style (its key 11).
@@ -978,9 +993,9 @@ impl Texts {
         self
     }
 
-    /// The named character sheets with core formatting and inherited values.
-    /// Other attributes remain on the effective runs.
-    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+    /// The named character sheets with core formatting and inherited values, at the scales
+    /// [`Self::paragraph_style_defs`] takes. Other attributes remain on the effective runs.
+    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -988,7 +1003,7 @@ impl Texts {
                 let name = name.as_ref()?;
                 let c = char_style(
                     &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
-                    scale * own_scales.get(name).copied().unwrap_or(1.0),
+                    scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked),
                     Affine::IDENTITY,
                 );
                 let values = serde_json::to_value(&c).ok()?;
@@ -1025,15 +1040,14 @@ impl Texts {
 
     /// The unique named paragraph styles, with inherited attributes flattened at the same scale
     /// used for the text's effective paragraph styles: `scale` (the document's art scale) times the
-    /// own scale `own_scales` gives the style's name ([`linked_own_scales`]), 1 for a name it
-    /// leaves out. A duplicate name is not safely applicable.
-    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+    /// style's own ([`style_scale`]). A duplicate name is not safely applicable.
+    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let style = para_style(&self.para(Some(sheet)), scale * own_scales.get(name).copied().unwrap_or(1.0));
+                let style = para_style(&self.para(Some(sheet)), scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked));
                 Some(TextStyleDef { name: name.clone(), attrs: style.style_attrs() })
             })
             .collect()
@@ -2492,11 +2506,12 @@ impl Story {
 
     /// Area type of one frame that the file lays more lines out in than fit here: in the fallback
     /// font, or a last line whose descent the file lets pass the frame's bottom. The frame is made
-    /// taller from its bottom (`vectorcraft_text::fit_source_lines`) so the file's lines show.
-    /// Whether it was.
+    /// taller from its bottom (`vectorcraft_text::fit_lines`) so the file's lines show: by their
+    /// deepest descent, or, when that isn't enough (each line a little taller here, as in a paragraph
+    /// of CJK type in a fallback font, #2769), by the least that lays them out. Whether it was.
     pub(super) fn fit_last_lines(&self, t: &mut TextObject) -> bool {
         matches!(self.frames.as_slice(), [FrameKind::Area(..)])
-            && vectorcraft_text::fit_source_lines(vectorcraft_text::FontDb::global(), t, self.lines.len())
+            && vectorcraft_text::fit_lines(vectorcraft_text::FontDb::global(), t, self.lines.len())
     }
 
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text
@@ -2676,14 +2691,12 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         style_name: p.style_name.clone(),
         justification: {
             let d = JustificationOptions::default();
-            // Rounded, so the file's 1.2 is the default 120% exactly.
-            let pct = |share: f64| (share * 1e6).round() / 1e4;
             let [word, letter, glyph] = p.spacing;
             let mut j = JustificationOptions {
-                word_spacing: word.map_or(d.word_spacing, |v| v.map(pct)),
-                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(pct)),
-                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(pct)),
-                auto_leading: p.auto_leading.map_or(d.auto_leading, pct),
+                word_spacing: word.map_or(d.word_spacing, |v| v.map(justification_percent)),
+                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(justification_percent)),
+                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(justification_percent)),
+                auto_leading: p.auto_leading.map_or(d.auto_leading, justification_percent),
                 ..d
             };
             // Out of range or out of order, as `text.setFormat` would refuse them.
@@ -2719,7 +2732,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
     // Type without a stroke keeps the stroke's defaults, as its weight is 0.
     let (stroke_cap, stroke_join, stroke_miter_limit) =
         if s.stroke.is_some() { (s.stroke_cap, s.stroke_join, s.stroke_miter_limit) } else { (LineCap::Butt, LineJoin::Miter, 10.0) };
-    CharStyle {
+    let mut style = CharStyle {
         style_name: s.style_name.clone(),
         font_family: family,
         font_style: style,
@@ -2755,7 +2768,9 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         aki_left: s.aki_left,
         aki_right: s.aki_right,
         ..CharStyle::default()
-    }
+    };
+    style.keep_stroke_in_range();
+    style
 }
 
 /// How many document points one unit of the art is: `to_doc`'s scale, which carries the art's
@@ -2783,12 +2798,21 @@ fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
     (n >= 0.0 && n < sheets.len() as f64 && n.fract() == 0.0).then_some(n as usize)
 }
 
+/// The own scale the text style `name` is defined at: the one `own_scales` gives it
+/// ([`linked_own_scales`]), or else `unlinked`. Where `unlinked` isn't 1, type keeps the lengths of
+/// the data and is drawn larger by its matrix; the Normal style `normal` of the catalog `name` is in,
+/// which new type starts in, is at the document's size there whatever type is in it.
+fn style_scale(name: &str, normal: &str, own_scales: &HashMap<String, f64>, unlinked: f64) -> f64 {
+    let starts = unlinked != 1.0 && name == normal;
+    own_scales.get(name).copied().filter(|_| !starts).unwrap_or(unlinked)
+}
+
 /// The own scale ([`Story::own_scale`]) each named text style is flattened at, for the text
 /// objects the document keeps, each given with the own scale it was made at. A style whose linked
 /// type shares one scale is defined at that scale so its text matches it. Where the linked type has several scales, the one the
 /// most text objects have wins; a tie goes to the scale nearest 1. A style no text object links is
-/// left out (it is defined at scale 1).
-pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>, character: bool) -> HashMap<String, f64> {
+/// left out ([`style_scale`] says what it is defined at).
+pub(crate) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>, character: bool) -> HashMap<String, f64> {
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
     let mut tally: HashMap<&'a str, Vec<(f64, usize)>> = HashMap::new();
     for (scale, t) in objects {
@@ -2824,6 +2848,19 @@ mod tests {
     fn normal_character_style_uses_the_scale_of_implicitly_linked_text() {
         let text = TextObject::point(Point::ZERO, "Body", CharStyle { size: 20.0, ..CharStyle::default() });
         assert_eq!(linked_own_scales([(2.0, &text)], true).get(NORMAL_CHAR_STYLE), Some(&2.0));
+    }
+
+    /// Where type keeps the lengths of the data, only the Normal style of a style's own catalog is at
+    /// the document's size whatever type is in it: a style that has the other catalog's Normal name is
+    /// at the scale of the type in it, as any other is.
+    #[test]
+    fn a_style_with_the_other_catalogs_normal_name_takes_its_types_scale() {
+        for (normal, other) in [(NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE), (NORMAL_PARA_STYLE, NORMAL_CHAR_STYLE)] {
+            let linked = HashMap::from([(normal.to_string(), 1.0), (other.to_string(), 1.0)]);
+            assert_eq!(style_scale(normal, normal, &linked, 10.0), 10.0);
+            assert_eq!(style_scale(other, normal, &linked, 10.0), 1.0);
+            assert_eq!(style_scale(other, normal, &HashMap::new(), 10.0), 10.0);
+        }
     }
 
     /// The records of a text document's font list that name one font share the widths the file's
@@ -2990,7 +3027,8 @@ mod tests {
         let doc = read(
             b"/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> << /0 << /0 (GyomatsuYakumonoHankaku) >> >> \
               << /0 << /0 (GyomatsuYakumonoZenkaku) >> >> << /0 << /0 (YakumonoZenkaku) >> >> \
-              << /0 << /0 (TsumeGumi) >> >> << /0 << >> >> ] >> >>",
+              << /0 << /0 (GyomatsuYakumonoZenkakuOrHankaku) >> >> << /0 << /0 (TsumeGumi) >> >> << /0 << /0 (BetaGumi) >> >> \
+              << /0 << /0 (Editorial) >> >> << /0 << >> >> ] >> >>",
         )
         .unwrap();
         assert_eq!(
@@ -3000,6 +3038,9 @@ mod tests {
                 Some(Mojikumi::GyomatsuYakumonoHankaku),
                 Some(Mojikumi::GyomatsuYakumonoZenkaku),
                 Some(Mojikumi::YakumonoZenkaku),
+                Some(Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+                Some(Mojikumi::TsumeGumi),
+                Some(Mojikumi::BetaGumi),
                 None,
                 None
             ]
@@ -3214,7 +3255,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new());
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -3224,7 +3265,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new()).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
@@ -5175,6 +5216,53 @@ mod tests {
         let mut t = area(third.baseline - 20.0 + third.descent / 2.0);
         s.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
         assert!(!s.fit_last_lines(&mut t));
+    }
+
+    /// #2769: the file sets three lines in a frame that is more than a descent too short for them
+    /// here (each line a little taller, as CJK type in a fallback font is): the frame grows from its
+    /// bottom until they all show, and no further.
+    #[test]
+    fn a_frame_more_than_a_descent_too_short_for_the_file_s_lines_is_made_taller() {
+        let text = "one\rtwo\rthree\r";
+        let db = vectorcraft_text::FontDb::global();
+        let area = |height: f64| {
+            let mut t = TextObject::point(Point::ZERO, "one\ntwo\nthree", CharStyle { size: 13.0, ..CharStyle::default() });
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 210.0, 20.0 + height)) };
+            t
+        };
+        let height = |t: &TextObject| if let TextKind::Area { frame } = &t.kind { frame.bounds().map(|b| (b.y0, b.height())) } else { None };
+        let lines = |t: &TextObject| vectorcraft_text::layout(db, t).lines.len();
+        let one_frame = |ys: &[f64]| {
+            let mut s = story(text, ys, &Para::default());
+            s.frames = vec![FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX)];
+            s
+        };
+        let s = one_frame(&[0.0, 15.6, 31.2]);
+        // The least frame height (to a quarter point) that holds all three lines here, and the
+        // third line's descent: the frame is short by more than that.
+        let full = (1..400).map(|i| i as f64 * 0.25).find(|h| lines(&area(*h)) == 3).unwrap();
+        let descent = vectorcraft_text::layout(db, &area(400.0)).lines[2].descent;
+        let short = full - descent - 1.0;
+        let mut t = area(short);
+        assert_eq!(lines(&t), 2, "the last line is cut off");
+        assert!(s.fit_last_lines(&mut t));
+        let (y0, h) = height(&t).unwrap();
+        assert_eq!(lines(&t), 3, "every line shows");
+        assert!(y0 == 20.0 && h > full - 0.25 && h < full + 0.5, "taller from its bottom, by what the last line needs: {h} (fits at {full})");
+        // A frame the file lays out only two lines in keeps its third line overset, as the file has it.
+        let mut t = area(short);
+        assert!(!one_frame(&[0.0, 15.6]).fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
+        // A frame that holds every line stays as it is.
+        let mut t = area(full + 5.0);
+        assert!(!s.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(full + 5.0).kind);
+        // So does the first frame of a story threaded through two: its lines are both frames'.
+        let mut threaded = one_frame(&[0.0, 15.6, 31.2]);
+        threaded.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
+        let mut t = area(short);
+        assert!(!threaded.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
     }
 
     #[test]

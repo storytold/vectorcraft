@@ -133,9 +133,10 @@ pub(super) fn punct_half(g: &SGlyph, kind: Punct, vertical: bool) -> Option<f64>
 
 /// A quarter em of `g`'s size when it is a full-width Japanese middle dot (・, its advance an em,
 /// give or take a tenth): the space on each side of the dot that a Mojikumi set can take off, in
-/// the em [`punct_half`] takes in `vertical` type.
+/// the em [`punct_half`] takes in `vertical` type. Not inside a tate-chu-yoko or warichu block, as
+/// there.
 pub(super) fn dot_quarter(g: &SGlyph, vertical: bool) -> Option<f64> {
-    if g.ch != '・' || g.tcy.is_some() || g.proportional {
+    if g.ch != '・' || g.tcy.is_some() || g.wari.is_some() || g.proportional {
         return None;
     }
     let em = g.face.units_per_em();
@@ -151,10 +152,12 @@ pub(super) fn em_along(g: &SGlyph, vertical: bool) -> f64 {
     g.face.units_per_em() * if down_the_column { g.sy } else { g.sx }
 }
 
-/// What a paragraph's Mojikumi set does to its characters. The five predefined sets other than
-/// Line-end Punctuation Half Width follow VectorCraft's own spacing rules, built on the help
-/// page's one-line description of each set
+/// What a paragraph's Mojikumi set does to its characters. None, YakumonoHankaku,
+/// GyomatsuYakumonoHankaku, GyomatsuYakumonoZenkaku and YakumonoZenkaku follow VectorCraft's own
+/// spacing rules, built on the help page's one-line description of each set
 /// (<https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/use-mojikumi-for-japanese-text-composition.html>).
+/// GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi also space the pairs of characters
+/// inside a line ([`Mojikumi::pair_spacing`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct MojikumiRules {
     /// Consecutive punctuation shares one half-em space ([`compress_punctuation`]).
@@ -166,6 +169,8 @@ pub(super) struct MojikumiRules {
     pub flush_start: bool,
     /// A closing bracket, comma or full stop ending a line is set half width.
     pub half_end: bool,
+    /// With `half_end`, the mark keeps its full width on a line that has room for it.
+    pub full_end: bool,
     /// A middle dot ending a line loses the quarter em after it.
     pub dot_end: bool,
     /// Whether the space between Japanese and Latin text can be removed at a line's end.
@@ -178,10 +183,17 @@ impl MojikumiRules {
         match set {
             Mojikumi::None | Mojikumi::YakumonoZenkaku => none,
             Mojikumi::LineEndHalf => Self { share: true, flush_start: true, half_end: true, ..none },
-            Mojikumi::YakumonoHankaku => Self { half: true, ..none },
+            Mojikumi::YakumonoHankaku | Mojikumi::TsumeGumi => Self { half: true, ..none },
             Mojikumi::GyomatsuYakumonoHankaku => Self { flush_start: true, half_end: true, dot_end: true, ..none },
             Mojikumi::GyomatsuYakumonoZenkaku => none,
+            Mojikumi::GyomatsuYakumonoZenkakuOrHankaku | Mojikumi::BetaGumi => Self { flush_start: true, half_end: true, full_end: true, ..none },
         }
+    }
+
+    /// The rules of a line with room for its last mark at full width; `None` when the set has one
+    /// width for a mark ending a line.
+    pub(super) fn with_full_end(self) -> Option<Self> {
+        (self.half_end && self.full_end).then_some(Self { half_end: false, ..self })
     }
 
     /// The rules a line's end follows: a right-to-left line keeps its punctuation's width there
@@ -196,10 +208,10 @@ impl MojikumiRules {
     }
 }
 
-/// YakumonoHankaku: every full-width opening bracket loses the half-em space before it, every
-/// closing bracket, comma and full stop the half-em space after it, and every middle dot a quarter
-/// em on each side. Returns which glyphs lost the space after them (a line ending in one takes
-/// nothing more off). `vertical`: the type is vertical ([`punct_half`]).
+/// YakumonoHankaku and TsumeGumi: every full-width opening bracket loses the half-em space before
+/// it, every closing bracket, comma and full stop the half-em space after it, and every middle dot
+/// a quarter em on each side. Returns which glyphs lost the space after them (a line ending in one
+/// takes nothing more off). `vertical`: the type is vertical ([`punct_half`]).
 pub(super) fn halve_punctuation(sg: &mut [SGlyph], vertical: bool) -> Vec<bool> {
     let mut lost_after = vec![false; sg.len()];
     for (g, lost) in sg.iter_mut().zip(lost_after.iter_mut()) {
@@ -248,7 +260,7 @@ pub(super) fn compress_punctuation(sg: &mut [SGlyph], vertical: bool) -> Vec<boo
 /// A Japanese character for the space next to Latin text: kana and kanji (and full-width
 /// letters, and the iteration and abbreviation marks 々 〆 〇), not punctuation or symbols, nor
 /// Hangul (Korean sets a word space instead).
-fn is_japanese_letter(c: char) -> bool {
+pub(super) fn is_japanese_letter(c: char) -> bool {
     if matches!(c, '々' | '〆' | '〇') {
         return true;
     }
@@ -277,9 +289,11 @@ fn is_latin_letter(c: char) -> bool {
     c.is_alphanumeric() && !is_cjk(c)
 }
 
-/// Add the paragraph's Mojikumi spacing at Japanese–Latin boundaries. Return the advance
+/// Add paragraph `para`'s Mojikumi spacing at Japanese–Latin boundaries. Return the advance
 /// added after each glyph so a line break can remove the gap.
-pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph], before_roman: u16, after_roman: u16) -> Vec<f64> {
+pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph], para: &vectorcraft_doc::ParaStyle) -> Vec<f64> {
+    let (letter, digit) = (para.mojikumi_roman_spacing(), para.mojikumi_digit_spacing());
+    let latin_spacing = |c: char| if c.is_numeric() { digit } else { letter };
     let mut added = vec![0.0; sg.len()];
     for j in 1..sg.len() {
         let (before, after) = sg.split_at_mut(j);
@@ -288,9 +302,9 @@ pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph], before_roman: u16, aft
             continue;
         }
         let (japanese, spacing) = if is_japanese_letter(a.ch) && is_latin_letter(b.ch) {
-            (&*a, before_roman)
+            (&*a, latin_spacing(b.ch).0)
         } else if is_latin_letter(a.ch) && is_japanese_letter(b.ch) {
-            (b, after_roman)
+            (b, latin_spacing(a.ch).1)
         } else {
             continue;
         };

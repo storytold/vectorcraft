@@ -5,13 +5,17 @@ use vectorcraft_doc::Effect;
 use super::*;
 
 mod clipfx;
+mod envelopefx;
 mod imageoutline;
 mod loneanchor;
+mod maskart;
 mod painted;
+mod placedfx;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
 mod transformfx;
+mod typereach;
 mod typestroke;
 
 fn fx(id: &str, params: Value) -> Effect {
@@ -52,6 +56,30 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 
 fn all_finite(p: &PathData) -> bool {
     p.subpaths.iter().flat_map(|s| &s.anchors).all(|a| a.p.x.is_finite() && a.p.y.is_finite() && a.h_in.x.is_finite() && a.h_out.y.is_finite())
+}
+
+/// Plug-in, 3D, Pathfinder and Vector Halftone effects can draw another shape for another paint;
+/// raster effects, color adjustments, Crop Marks and the built-in geometry effects do not.
+#[test]
+fn effects_shaped_by_the_paint_they_are_given() {
+    let with = |on_fill: bool, e: Effect| {
+        let mut n = Node::path(vectorcraft_doc::NodeId(1), square(), vectorcraft_doc::Appearance::default_art());
+        if on_fill {
+            n.appearance.items[0].effects_mut().push(e);
+        } else {
+            n.appearance.effects.push(e);
+        }
+        n
+    };
+    for on_fill in [false, true] {
+        for id in ["plugin.test.not-installed", EXTRUDE, REVOLVE, ROTATE, "pathfinder.add", addons::halftone::HALFTONE] {
+            assert!(has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, Effect { visible: false, ..fx(id, json!({})) })), "hidden {id}");
+        }
+        for id in ["stylize.dropShadow", "blur.gaussian", RASTERIZE, "stylize.roundCorners", "distort.transform", CROP_MARKS] {
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+        }
+    }
 }
 
 /// Every geometry effect with non-trivial parameters.
@@ -467,12 +495,17 @@ fn projected_type_for_warp() -> Node {
 /// Supplied bitmap glyphs can all fit as Transform copies yet exceed the mesh-warp budget.
 #[test]
 fn checked_type_outlines_refuse_warped_bitmap_copies_over_budget() {
-    let mut type_node = projected_type_for_warp();
-    let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
-    type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
-    assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "the copies alone fit");
-    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
-    assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "the mesh pieces do not fit");
+    // With a shadow before the Transform effect, each copy carries it.
+    for before in [vec![], vec![fx("stylize.dropShadow", json!({}))]] {
+        let shadows = before.len();
+        let mut type_node = projected_type_for_warp();
+        let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
+        type_node.appearance.effects = before;
+        type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "{shadows} shadows: the copies alone fit");
+        type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+        assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "{shadows} shadows: the mesh pieces do not fit");
+    }
 }
 
 /// A Warp refused because a supplied image has a linked mask is incomplete too.
@@ -1566,14 +1599,32 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 
 #[test]
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
-    let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
-    let a = bloat.subpaths[0].anchors[0].p;
-    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
-    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
-    let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
-    let a = pucker.subpaths[0].anchors[0].p;
-    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
+    // The corner (0, 0) of the square around (50, 50), whose handles lie on it.
+    let corner = |amount: f64| {
+        let out = run("distort.puckerBloat", json!({"amount": amount}), &square());
+        assert_eq!(out.subpaths[0].anchors.len(), 4, "{amount}: no anchors are added");
+        out.subpaths[0].anchors[0]
+    };
+    let near = |p: Point, x: f64, y: f64| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+    // Where the anchor goes, on both axes; its handles go as far the other way.
+    for (amount, anchor) in [(50.0, 25.0), (-50.0, -25.0), (100.0, 50.0), (200.0, 100.0), (-200.0, -100.0)] {
+        let (a, handle) = (corner(amount), -anchor);
+        assert!(near(a.p, anchor, anchor), "{amount}: the anchor {a:?}");
+        assert!(near(a.h_in, handle, handle) && near(a.h_out, handle, handle), "{amount}: the handles {a:?}");
+    }
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
+}
+
+#[test]
+fn pucker_bloat_moves_a_curves_own_handles() {
+    use craft_geom::Anchor;
+    let (p, q) = (Point::new(0.0, 0.0), Point::new(100.0, 100.0));
+    let anchors = vec![Anchor::with_handles(p, p, Point::new(40.0, 0.0)), Anchor::with_handles(q, Point::new(100.0, 60.0), q)];
+    let path = PathData::single(SubPath::new(anchors, false));
+    let out = crate::distort::pucker_bloat(&path, Rect::new(0.0, 0.0, 100.0, 100.0), -50.0);
+    let [a, z] = [out.subpaths[0].anchors[0], out.subpaths[0].anchors[1]];
+    assert_eq!((a.p, a.h_out), (Point::new(-25.0, -25.0), Point::new(45.0, 25.0)));
+    assert_eq!((z.p, z.h_in), (Point::new(125.0, 125.0), Point::new(75.0, 55.0)));
 }
 
 #[test]
@@ -1778,6 +1829,7 @@ fn zigzag_on_a_circle_is_regular() {
         assert!(close(turn, turn.round(), 0.02), "point {i} at {turn} sixteenths");
         radii.push(q.to_vec2().hypot().round());
     }
+    // test-lint: allow all-unguarded radii holds one for each of the 16 points asserted above
     assert!(radii.iter().all(|r| *r == 60.0 || *r == 40.0) && (0..16).all(|i| radii[i] != radii[(i + 1) % 16]), "{radii:?}");
 }
 
@@ -2350,8 +2402,8 @@ fn raster_effects_parse_and_outset() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(r[2], RasterFx::InnerGlow { center: true, .. }));
-    assert!(close(outset(&list, craft_geom::Rect::ZERO), 10.0 + 9.0, 1e-9));
-    assert_eq!(outset(&[], craft_geom::Rect::ZERO), 0.0);
+    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), 10.0 + 9.0, 1e-9));
+    assert_eq!(outset(&[], craft_geom::Rect::ZERO, 1), 0.0);
 }
 
 #[test]
@@ -2617,10 +2669,45 @@ fn a_repeat_of_a_symbol_whose_art_is_a_repeat_shares_the_instance_budget() {
 #[test]
 fn a_distance_parameters_range_comes_from_its_documentation() {
     assert_eq!(length_range("stylize.glowingEdges", "edgeWidth"), Some(1.0..=14.0));
+    // The width of a painted stroke is a distance too.
+    assert_eq!(length_range("artistic.coloredPencil", "pencilWidth"), Some(1.0..=24.0));
+    assert_eq!(length_range("artistic.paintDaubs", "brushSize"), Some(1.0..=50.0));
+    assert_eq!(length_range("artistic.paletteKnife", "strokeSize"), Some(1.0..=50.0));
     // A distance documented without a range, and unknown effects and parameters, have none.
     assert_eq!(length_range("path.offsetPath", "offset"), None);
     assert_eq!(length_range("stylize.glowingEdges", "edgeBrightness"), None);
     assert_eq!(length_range("no.such", "edgeWidth"), None);
+}
+
+/// A number documented with a range and no unit has that range, and Radial Blur draws an amount past an end as that end.
+#[test]
+fn a_number_parameters_range_comes_from_its_documentation() {
+    assert_eq!(number_range("blur.radial", "amount"), Some(1.0..=100.0));
+    for (past, end) in [(0.0, 1.0), (250.0, 100.0)] {
+        let drawn = |amount: f64| crate::pixel::parse("blur.radial", &json!({"amount": amount}));
+        assert_eq!(drawn(past), drawn(end), "{past}");
+    }
+    // Distances, raster pixels, numbers without a range, and unknown effects and parameters have none.
+    assert_eq!(number_range("stylize.glowingEdges", "edgeWidth"), None);
+    assert_eq!(number_range("pixelate.colorHalftone", "maxRadius"), None);
+    assert_eq!(number_range("blur.gaussian", "radius"), None);
+    assert_eq!(number_range("blur.radial", "method"), None);
+    assert_eq!(number_range("no.such", "amount"), None);
+}
+
+/// Smart Blur's Threshold is documented in levels, and the effect draws one past an end as that end.
+#[test]
+fn a_level_parameters_range_comes_from_its_documentation() {
+    assert_eq!(level_range("blur.smart", "threshold"), Some(0.1..=100.0));
+    for (past, end) in [(0.0, 0.1), (250.0, 100.0)] {
+        let drawn = |threshold: f64| crate::pixel::parse("blur.smart", &json!({"threshold": threshold}));
+        assert_eq!(drawn(past), drawn(end), "{past}");
+    }
+    // Distances, plain numbers, and unknown effects and parameters have none.
+    assert_eq!(level_range("blur.smart", "radius"), None);
+    assert_eq!(level_range("blur.radial", "amount"), None);
+    assert_eq!(level_range("blur.smart", "amount"), None);
+    assert_eq!(level_range("no.such", "threshold"), None);
 }
 
 /// The effects that draw a texture surface have the range they keep its scaling and relief within.
@@ -2742,4 +2829,61 @@ fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
     assert_eq!(charged.get(), 200);
     let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
     assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
+}
+
+/// A Repeat with an effect of its own in a linked mask is charged as one without, and generating
+/// it stops at the first refusal, as the mask's art itself and in a group in it.
+#[test]
+fn projecting_a_linked_mask_charges_a_repeat_with_effects_while_it_is_made() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    // The calls that charge objects, as (count, accepted), when `allowed` objects fit.
+    let charges = |effects: bool, grouped: bool, allowed: usize| {
+        let tile = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+        let kind = vectorcraft_doc::RepeatKind::Grid {
+            h_spacing: 2.0,
+            v_spacing: 2.0,
+            rows: 10,
+            cols: 10,
+            grid_type: vectorcraft_doc::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let mut mask = Node::new(NodeId(2), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(tile)] }));
+        if effects {
+            mask.appearance.effects.push(fx("path.offsetPath", json!({ "offset": 0.25 })));
+        }
+        if grouped {
+            mask = Node::group(NodeId(5), vec![Arc::new(mask)]);
+        }
+        let mut masked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let mut art = Node::group(NodeId(4), vec![Arc::new(masked)]);
+        let (left, calls) = (std::cell::Cell::new(allowed), std::cell::RefCell::new(vec![]));
+        let reserve = |nodes: usize| {
+            let rest = left.get().checked_sub(nodes);
+            if nodes > 0 {
+                calls.borrow_mut().push((nodes, rest.is_some()));
+            }
+            left.set(rest.unwrap_or(left.get()));
+            rest.is_some()
+        };
+        let complete = project_leaves_reserving(&mut art, &h, None, &reserve);
+        (complete, calls.into_inner())
+    };
+    for grouped in [false, true] {
+        let (complete, plain) = charges(false, grouped, 250);
+        assert!(complete, "in a group: {grouped}");
+        let total: usize = plain.iter().map(|(nodes, _)| nodes).sum();
+        assert_eq!(charges(true, grouped, 250), (true, plain), "in a group: {grouped}");
+        // One object too few: the call that refuses is the one the Repeat makes, not a charge for
+        // all of its finished art.
+        let short = charges(false, grouped, total - 1);
+        assert!(!short.0, "in a group: {grouped}");
+        assert_eq!(charges(true, grouped, total - 1), short, "in a group: {grouped}");
+        assert_eq!(short.1.iter().filter(|(_, accepted)| !accepted).count(), 1, "in a group: {grouped}");
+    }
 }

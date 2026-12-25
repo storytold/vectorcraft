@@ -1093,6 +1093,7 @@ impl Renderer {
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
+                    let outer_piece = std::mem::replace(&mut self.in_warp_piece, n.extras().warp_piece);
                     // An image inside its own frame painted straight into the clipping path, without
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
@@ -1104,6 +1105,7 @@ impl Renderer {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
                         self.draw_image_in(ctx, f, &im, Some(&region), images::frame_image_tint(f, image), image.extras());
+                        self.in_warp_piece = outer_piece;
                         self.stats.drawn += 1;
                         return;
                     }
@@ -1116,6 +1118,7 @@ impl Renderer {
                         }
                         r.draw_children(c, fr, rest, knockout)
                     });
+                    self.in_warp_piece = outer_piece;
                     if let Some(stroke) = &stroke {
                         self.draw_clip_part(ctx, f, stroke, &mut shared);
                     }
@@ -1171,7 +1174,7 @@ impl Renderer {
                         None => {
                             let count = sym.art.count() as u64;
                             let placed =
-                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count));
+                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, None, Some(n)), count));
                             if placed.is_some() {
                                 self.note_symbols_admitted(count);
                             }
