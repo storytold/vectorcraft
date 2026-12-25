@@ -4418,9 +4418,10 @@ fn outline_kept(
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step {
+            let shows = regions.is_none() && live_clips.shows(d, id);
             let out = match outline_text_in_place(d, id, live_clips, &finish) {
                 // Output draws such type live.
-                Ok(out) if regions.is_none() && live_clips.graphics_stay(d, id, out.as_ref()) => {
+                Ok(out) if shows && live_clips.graphics_stay(d, id, out.as_ref()) => {
                     return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
                 }
                 Ok(out) => out,
