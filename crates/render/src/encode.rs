@@ -279,7 +279,7 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 }
 
 /// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
-/// that hold them read: what a file that writes template layers draws.
+/// that hold them read: for a caller that has emptied them, or that draws `doc` as it is.
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = doc.with_open_fills_hidden();
     let symbols = drawn.symbol_boxes();

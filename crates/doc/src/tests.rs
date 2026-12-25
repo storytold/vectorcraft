@@ -1085,6 +1085,28 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!(out.node(plain).unwrap().children().unwrap()[0].id, notes, "it keeps its place");
     assert_eq!(held(&d, notes), 1, "the document is not changed");
     assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
+    // A hidden template layer without art still loses its appearance and its opacity mask.
+    for masked in [false, true] {
+        let mut hidden = out.clone();
+        let shape = Node::path(hidden.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let layer = hidden.node_mut(notes).unwrap();
+        if masked {
+            layer.extras_mut().mask = Some(Box::new(OpacityMask::new(shape, true)));
+        } else {
+            layer.appearance.effects = out.node(art).unwrap().appearance.effects.clone();
+        }
+        let out = hidden.without_template_sublayers();
+        let bare = out.node(notes).unwrap();
+        assert!(bare.appearance.effects.is_empty() && bare.extras().mask.is_none(), "masked: {masked}");
+    }
+    // The layer with the effect is a template itself.
+    let mut nested = d.clone();
+    if let NodeKind::Layer { template, .. } = &mut nested.node_mut(art).unwrap().kind {
+        *template = true;
+    }
+    let out = nested.without_template_sublayers().into_owned();
+    assert_eq!((held(&out, art), held(&out, plain), held(&out, notes)), (held(&d, art), 2, 0));
+    assert!(out.node(art).unwrap().visible && !out.node(notes).unwrap().visible);
     // Every template layer, with or without an appearance around it.
     let effects = std::mem::take(&mut d.node_mut(art).unwrap().appearance.effects);
     let out = d.without_template_layers().into_owned();

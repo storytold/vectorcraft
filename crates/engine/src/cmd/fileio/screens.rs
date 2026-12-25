@@ -9,7 +9,7 @@
 //! by item, or by item and format (`folders`).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
@@ -414,6 +414,8 @@ struct Item {
     every_artboard: Option<Arc<Document>>,
     /// Does `doc` hold the art of an asset, a layer or the selection alone ([`isolated`])?
     alone: bool,
+    /// Where the effects in `doc` draw, shared by its artboards ([`board_document`]).
+    drawn: Arc<OnceLock<super::save::DrawnBoxes>>,
 }
 
 impl ScreenParams {
@@ -1238,7 +1240,7 @@ fn names_scripts(item: &Item, r: &Row, single: Option<&[usize]>) -> bool {
 fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, grown: bool) -> std::borrow::Cow<'a, Document> {
     match (&item.every_artboard, r.format.id, single) {
         (Some(all), "pdf", None) => std::borrow::Cow::Borrowed(&**all),
-        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, item.region, grown)),
+        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, grown)),
         _ => std::borrow::Cow::Borrowed(&*item.doc),
     }
 }
@@ -1247,17 +1249,17 @@ fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, grown
 /// its background color and the art on it, as Save's separateArtboards writes it (#3868). When
 /// Include Bleed grew the artboard (`grown`), the artboard already holds the bleed, so the document
 /// is written with a bleed of 0: opened again, its pages are not grown by the bleed a second time.
-/// `region`: the artboard's rectangle. An asset, a layer, a selection or Full Document keeps all
-/// the art it holds, its template sublayers included.
-fn board_document(item: &Item, region: Rect, grown: bool) -> Document {
-    let mut d = single_artboard(&item.doc, region, &item.name);
+/// An asset, a layer, a selection or Full Document keeps all the art it holds, its template
+/// sublayers included. The writer of a legacy `.ai` file leaves out what is off the page.
+fn board_document(item: &Item, grown: bool) -> Document {
+    let mut d = single_artboard(&item.doc, item.region, &item.name);
     if let (Some(a), Some(from)) = (d.artboards.first_mut(), item.doc.artboards.get(item.artboard.unwrap_or(0))) {
         a.color = from.color;
     }
     if item.alone || item.every_artboard.is_some() {
         (d.last_view, d.layers_open) = (None, None);
     } else {
-        super::save::keep_art_on(&mut d, region);
+        super::save::keep_art_on(&mut d, item.region, item.drawn.get_or_init(|| super::save::DrawnBoxes::of(&item.doc)));
     }
     if grown && item.every_artboard.is_none() {
         d.setup.bleed = [0.0; 4];
@@ -1450,6 +1452,7 @@ impl<'a> FileNamer<'a> {
             region: item.region,
             every_artboard: None,
             alone: item.alone,
+            drawn: Default::default(),
         });
         let (sub, file) = naming.file(document.as_ref().unwrap_or(item), index, self.files, r);
         let name = sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}"));
@@ -1704,18 +1707,10 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 write(pdf_doc.unwrap_or(all), "pdf", &options)?
             } else if r.whole_document() && item.artboard.is_some() {
                 let b = item.artboard.unwrap_or(0);
-                let legacy = super::save::legacy_file(C, r.format, &r.options);
-                let d = if legacy && item.every_artboard.is_some() {
-                    // The file draws the template layers, so its page holds what the effects of the
-                    // layers around them make of them.
-                    let region = vectorcraft_render::encode::art_bounds_as_held(&item.doc).unwrap_or(item.region);
-                    Arc::new(board_document(item, region, pdf_doc.is_some()))
-                } else {
-                    board_docs
-                        .entry((Arc::as_ptr(&item.doc) as usize, b))
-                        .or_insert_with(|| Arc::new(board_document(item, item.region, pdf_doc.is_some())))
-                        .clone()
-                };
+                let d = board_docs
+                    .entry((Arc::as_ptr(&item.doc) as usize, b))
+                    .or_insert_with(|| Arc::new(board_document(item, pdf_doc.is_some())))
+                    .clone();
                 let d = item.alone.then(|| super::export::for_format(C, r.format, &r.options, &d)).flatten().map_or(d, Arc::new);
                 let mut options = r.options_for(item.region, None)?;
                 // An EPS page is the artboard, not its art's bounds: an artboard without art still writes.
@@ -1812,6 +1807,7 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         region: item.region,
         every_artboard: None,
         alone: item.alone,
+        drawn: Default::default(),
     });
     let (sub, file) = naming.file(document.as_ref().unwrap_or(item), 0, 0, r);
     Ok(sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}")))
@@ -1856,7 +1852,7 @@ pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
 
 /// What `o` exports a file of per row ([`Item`]): the whole document, the assets, the layers, the
 /// selection (one item, or one per object), else the chosen artboards.
-/// `rows`: the formats, which decide whether and how the Full Document's art is measured. `art`:
+/// `rows`: the formats, which decide whether the Full Document's art is measured. `art`:
 /// each asset, layer and selected object is cut out of the document; without it, only the items'
 /// names are made, every item holds the whole document, and none is left out for drawing nothing.
 fn items(
@@ -1883,30 +1879,27 @@ fn items(
         pieces
             .into_iter()
             .zip(stems)
-            .map(|((name, doc, artboard, region), stem)| Item { name, stem, doc, artboard, region, every_artboard: None, alone: true })
+            .map(|((name, doc, artboard, region), stem)| {
+                let drawn = Default::default();
+                Item { name, stem, doc, artboard, region, every_artboard: None, alone: true, drawn }
+            })
             .collect()
     };
     if o.full_document {
         // The bounds of all visible art, as the one artboard of the files that aren't PDFs (a PDF
         // row writes every artboard of the document itself). It is named after the document: an
         // SVG of one artboard takes the artboard's name as its title (#3544), and this one stands
-        // for the whole document. When every row that isn't a PDF writes a legacy `.ai` file, which
-        // draws template sublayers, the bounds hold what the effects of the layers around them
-        // make of them.
+        // for the whole document.
         let (whole, region) = if art && rows.iter().any(|r| r.format.id != "pdf") {
-            let bounds = if rows.iter().all(|r| r.format.id == "pdf" || super::save::legacy_file(C, r.format, &r.options)) {
-                vectorcraft_render::encode::art_bounds_as_held(doc)
-            } else {
-                vectorcraft_render::encode::art_bounds(doc)
-            }
-            .ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
+            let bounds = vectorcraft_render::encode::art_bounds(doc).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
             (Arc::new(single_artboard(doc, bounds, &doc.title)), bounds)
         } else {
             (doc.clone(), Rect::ZERO)
         };
         let name = filename.to_string();
         let stem = safe_file_name(&name);
-        return Ok(vec![Item { name, stem, doc: whole, artboard: Some(0), region, every_artboard: Some(doc.clone()), alone: false }]);
+        let drawn = Default::default();
+        return Ok(vec![Item { name, stem, doc: whole, artboard: Some(0), region, every_artboard: Some(doc.clone()), alone: false, drawn }]);
     }
     if let Some(ids) = &o.assets {
         let mut pieces = vec![];
@@ -1964,13 +1957,15 @@ fn items(
         return Err(bad(C, "the document has no artboard"));
     }
     let stems = safe(artboard_file_names_keeping_dots(doc, &boards));
+    let drawn = Arc::<OnceLock<_>>::default();
     Ok(boards
         .into_iter()
         .zip(stems)
         .map(|(b, stem)| {
             let a = doc.artboards.get(b);
             let name = a.map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| stem.clone());
-            Item { name, stem, doc: doc.clone(), artboard: Some(b), region: a.map_or(Rect::ZERO, |a| a.rect), every_artboard: None, alone: false }
+            let (region, drawn) = (a.map_or(Rect::ZERO, |a| a.rect), drawn.clone());
+            Item { name, stem, doc: doc.clone(), artboard: Some(b), region, every_artboard: None, alone: false, drawn }
         })
         .collect())
 }

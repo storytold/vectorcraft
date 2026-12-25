@@ -512,15 +512,17 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
 /// other visible art is refused. `objects` says whether `left_out` can pick more than layers. A
-/// format that draws no template sublayers passes `doc` without them
-/// ([`Document::without_template_sublayers`]).
+/// layer's own appearance is measured without its template sublayers
+/// ([`Document::without_template_sublayers`]). The document returned keeps their art, on the page or
+/// off it.
 pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, objects: bool, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
     if use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
     let doc = &*doc.with_open_fills_hidden();
-    let bounds = bounds_without(doc, objects, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    let bounds = bounds_without(&doc.without_template_sublayers(), objects, &left_out)
+        .ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
         o.remove("useArtboards");

@@ -143,7 +143,8 @@ impl Document {
     /// ([`crate::NodeExtras::layout_box`]). A symbol without guides keeps its template layers for the
     /// instances that no appearance reads when the box of one of them places other art
     /// ([`Self::with_read_symbols_apart`]). The emptied layers stay in their places. Borrowed when there
-    /// are none; other template layers stay as they are.
+    /// are none. Other template layers keep their art, and one with an appearance of its own has the
+    /// template layers inside it emptied in the same way.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
         use std::borrow::Cow;
         match self.with_read_symbols_apart() {
@@ -873,7 +874,8 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
     };
     // A template layer that nothing around it reads keeps its art, but a layer in it can read others.
     if n.is_template() && (read || all) {
-        if !n.visible && children.is_empty() {
+        let bare = n.appearance.items.is_empty() && n.appearance.effects.is_empty() && n.extras().mask.is_none();
+        if !n.visible && children.is_empty() && bare {
             return None;
         }
         let mut guide = None;
