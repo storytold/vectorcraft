@@ -162,7 +162,8 @@ fn paths(on: bool, p: Value) -> usize {
     s.doc().unwrap().doc.node(id).unwrap().children().unwrap().len()
 }
 
-/// #14001: the flat square is one path with the preference `wireframesTraceStrokesAsLines` on, and `singleLineStrokes` overrides the preference either way.
+/// #14001: the flat square is one path with the preference `wireframesTraceStrokesAsLines` on, and
+/// `singleLineStrokes` overrides the preference either way.
 #[test]
 fn a_stroked_plane_is_one_path_with_the_preference_or_the_param() {
     assert!(!crate::Prefs::default().wireframes_trace_strokes_as_lines);
