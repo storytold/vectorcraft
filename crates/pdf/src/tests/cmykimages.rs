@@ -689,6 +689,87 @@ fn an_in_rip_pdf_page_separates_an_untagged_cmyk_image_as_it_does_a_fill() {
     assert_eq!(printed(dcs, false, "relativeColorimetric"), flat(ink, 2), "its file's plates");
 }
 
+/// A CMYK image prints on the plates of Separations the inks it has on the composite PDF page of
+/// In-RIP Separations: its own amounts with Preserve CMYK Numbers, those separated again without,
+/// and those converted from another CMYK profile that it carries.
+#[test]
+fn a_cmyk_image_prints_its_ink_amounts_on_the_plates_of_separations() {
+    let ink = [200u8, 30, 90, 40];
+    let settings = |mode: &str, preserve: bool| -> PrintSettings {
+        serde_json::from_value(json!({"color": {"profile": GENERIC_CMYK, "preserveNumbers": preserve}, "output": {"mode": mode}})).unwrap()
+    };
+    let plate = |d: &Document, preserve: bool, name: &str| {
+        let d = plate_document(d, &settings("separations", preserve), name);
+        let gray = image::load_from_memory(&d.images["img"].bytes).unwrap().into_luma8().into_raw();
+        assert_eq!((gray.len(), gray[0]), (2, gray[1]), "{name}: two pixels alike");
+        255 - gray[0]
+    };
+    let plates = |d: &Document, preserve: bool| cms::PROCESS_PLATES.map(|name| plate(d, preserve, name)).repeat(2);
+    let page = |d: &Document, preserve: bool| {
+        let report = print(d, &PrintOptions { settings: settings("inRipSeparations", preserve), ..Default::default() }).unwrap();
+        all_images(&import(&report.bytes).unwrap())[0].cmyk().unwrap().data
+    };
+    let untagged = image_doc(ImageBlob::cmyk_tiff(&Inks::new(2, 1, flat(ink, 2)).unwrap()).unwrap(), 2, 1);
+    assert_eq!(plates(&untagged, true), flat(ink, 2), "the amounts are kept");
+    assert_eq!(plate(&untagged, true, "Gold"), 0, "no other ink prints it");
+    let other = image_doc(cmyk_tiff_with(ink, 2, 1, &cms::icc_bytes(cms::FOGRA52_CMYK).unwrap()), 2, 1);
+    for (what, d, preserve) in [("separated again", &untagged, false), ("converted", &other, true), ("converted once", &other, false)] {
+        let (got, want) = (plates(d, preserve), page(d, preserve));
+        assert_ne!(got, flat(ink, 2), "{what}");
+        assert!(close(&got, &want, 1), "{what}: {got:?} vs {want:?}");
+    }
+    // A profile that can't be used keeps the amounts, with one warning for the plates.
+    let mut broken = image_doc(cmyk_tiff_with(ink, 2, 1, &cmyk_profile(|_| {})), 2, 1);
+    assert_eq!(plates(&broken, false), plates(&broken, true));
+    let warnings = |d: &Document| {
+        let warnings = plan(d, &PrintOptions { settings: settings("separations", true), ..Default::default() }).unwrap().warnings;
+        warnings.iter().filter(|w| *w == crate::output::CMYK_PROFILE_UNUSED).count()
+    };
+    assert_eq!(warnings(&broken), 1);
+    Arc::make_mut(&mut broken.layers[0]).visible = false;
+    assert_eq!(warnings(&broken), 0, "the image's layer doesn't print");
+}
+
+/// A one-row TIFF of `pixels`: CMYK, an unspecified extra sample and an associated alpha, 8 bits each.
+fn cmyk_tiff_with_late_alpha(pixels: &[[u8; 6]]) -> ImageBlob {
+    let entries = 10u32;
+    let depths = 8 + 2 + entries * 12 + 4;
+    let data: Vec<u8> = pixels.concat();
+    let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
+    bytes.extend((entries as u16).to_le_bytes());
+    for (tag, kind, count, value) in [
+        (256u16, 4u16, 1u32, pixels.len() as u32),
+        (257, 4, 1, 1),
+        (258, 3, 6, depths),
+        (259, 3, 1, 1),
+        (262, 3, 1, 5),
+        (273, 4, 1, depths + 12),
+        (277, 3, 1, 6),
+        (278, 4, 1, 1),
+        (279, 4, 1, data.len() as u32),
+        (338, 3, 2, 1 << 16), // ExtraSamples 0, then 1.
+    ] {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(count.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(0u32.to_le_bytes());
+    bytes.extend([8, 0].repeat(6));
+    bytes.extend(data);
+    ImageBlob::new("image/tiff", bytes)
+}
+
+#[test]
+fn a_cmyk_image_with_alpha_stays_clear_on_the_plates_of_separations() {
+    let blob = cmyk_tiff_with_late_alpha(&[[0, 0, 0, 255, 9, 255], [0, 0, 0, 0, 9, 0]]);
+    assert!(blob.is_cmyk() && blob.cmyk().is_some(), "its inks are read without the alpha");
+    let settings: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    let plate = plate_document(&image_doc(blob, 2, 1), &settings, "Black");
+    let pixels = image::load_from_memory(&plate.images["img"].bytes).unwrap().into_rgba8();
+    assert_eq!((pixels.get_pixel(0, 0)[3], pixels.get_pixel(1, 0)[3]), (255, 0));
+}
+
 /// The CMYK images of an opacity mask keep their ink amounts on the composite PDF page of In-RIP
 /// Separations, although the same image on the page is separated again: other amounts would hide
 /// other parts of the masked object.

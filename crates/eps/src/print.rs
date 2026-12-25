@@ -62,6 +62,9 @@ pub struct PrintJob {
     /// spot inks, and each asks the device for these separations. Empty: the pages print as they
     /// are.
     pub device_inks: Vec<DeviceInk>,
+    /// With [`Self::device_inks`], separate CMYK images again as CMYK colors are without Preserve
+    /// CMYK Numbers, instead of keeping their ink amounts.
+    pub separate_cmyk_images: bool,
 }
 
 /// An ink of [`PrintJob::device_inks`].
@@ -213,7 +216,8 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     // A plate has its separation already.
     let inks = if p.ink.is_none() { job.device_inks.as_slice() } else { &[] };
     let in_rip = !inks.is_empty();
-    let art = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).in_rip(in_rip).with_fonts(fonts).run();
+    let scene = Scene::new(p.doc, &art_opts).on_plate(p.ink.is_some()).in_rip(in_rip);
+    let art = scene.separating_cmyk_images(job.separate_cmyk_images).with_fonts(fonts).run();
     // The marks' area: the drawing space the page shows (within the tile).
     let paper = Rect::new(0.0, 0.0, w, h);
     let shown = if p.view.determinant().abs() > 1e-12 { p.view.inverse().transform_rect_bbox(paper) } else { paper };

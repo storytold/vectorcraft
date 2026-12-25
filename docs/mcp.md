@@ -18664,7 +18664,10 @@ documents every field:
 - `output: {mode: composite|separations|inRipSeparations, emulsion: up|down, image: positive|negative, spotsToProcess,
   overprintBlack, inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in
   the gray of its coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on
-  every plate; emulsion down mirrors the page and a negative inverts it.
+  every plate; emulsion down mirrors the page and a negative inverts it. A CMYK image without transparency prints its
+  own ink amounts in `separations` and `inRipSeparations`. One that carries another CMYK profile is converted from it,
+  and without `color.preserveNumbers` the others, but not a placed DCS file, are separated again as CMYK colors are. An
+  image whose profile can't be used keeps its amounts, with a warning.
 - `output.mode: "inRipSeparations"` leaves the plates to the output device, as Mode's In-RIP Separations does in
   [Print color separations](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/print-color-separations.html),
   and needs a PostScript device or file. Each sheet is one composite page in CMYK and the spot inks that print as spot
@@ -18672,9 +18675,10 @@ documents every field:
   the spot inks and lists the inks to make plates of (`Separations`, `ProcessColorModel`, `SeparationColorNames` and
   `SeparationOrder` in the
   [PostScript Language Reference](https://web.archive.org/web/20161222092741/http://www.adobe.com/products/postscript/pdfs/PLRM.pdf),
-  section 6.2.5), and sets each ink's `frequency` and `angle` in one halftone dictionary (section 7.4.6), under the names
-  in `SeparationColorNames`. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that
-  dictionary, is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
+  section 6.2.5), and sets each ink's `frequency` and `angle` in one halftone dictionary (section 7.4.6): the process inks
+  under `/Cyan`, `/Magenta`, `/Yellow` and `/Black`, and each spot ink under its name in `SeparationColorNames`, which
+  lists spot inks only. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that dictionary,
+  is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
   written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
   kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
   ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
@@ -18683,10 +18687,8 @@ documents every field:
   VectorCraft's own rule. The
   request's entries other than `Separations` are from LanguageLevel 3 and a Level 2 device can lack them, so at Level 2 a
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
-  composite page, with a note, and converts brush art as it does the other art. Without `color.preserveNumbers` it
-  separates CMYK images that carry no profile, or the page's own, again too. A placed DCS file keeps the amounts of its
-  plates, the images of an opacity mask keep their colors, and an image that carries another CMYK profile is converted
-  from it with or without `preserveNumbers`. A freeform or contour gradient set to overprint knocks out the process inks
+  composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
+  colors. A freeform or contour gradient set to overprint knocks out the process inks
   below it, and the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The

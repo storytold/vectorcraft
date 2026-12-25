@@ -1162,8 +1162,10 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
         .collect();
     let order = job.order(set);
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    let mut warnings = job.warnings;
+    warnings.extend(sep.image_warning.get().map(str::to_owned));
     let doc = in_rip.map_or(job.doc, Cow::Owned);
-    Ok(PrintPlan { plates, device_inks, sheets, order, title, created, warnings: job.warnings, setting_notes: job.setting_notes, doc })
+    Ok(PrintPlan { plates, device_inks, sheets, order, title, created, warnings, setting_notes: job.setting_notes, doc })
 }
 
 /// Landscape sheet `s` upright on the paper ([`PrintOptions::for_printer`]): a page wider than

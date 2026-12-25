@@ -2,7 +2,7 @@
 //! space (the page's first operator maps it onto PostScript's y-up space). Mirrors the PDF
 //! writer's walk, without transparency.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use vectorcraft_doc::{
     TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
+use vectorcraft_pdf::CmykImages;
 
 use crate::print::HALFTONE_KEYS;
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
@@ -387,6 +388,10 @@ pub(crate) struct Scene<'a> {
     plate: bool,
     /// The output device separates the page into inks ([`Self::in_rip`]).
     in_rip: bool,
+    /// That page's CMYK images are separated again ([`Self::separating_cmyk_images`]).
+    separates_cmyk_images: bool,
+    /// The ink amounts of that page's CMYK images, made for the first one.
+    cmyk_images: OnceCell<CmykImages>,
     /// The job was canceled while the plates of an image were read: nothing more is drawn, and
     /// [`crate::print::print`] discards the page.
     canceled: bool,
@@ -442,6 +447,8 @@ impl<'a> Scene<'a> {
             undistorted_groups: false,
             plate: false,
             in_rip: false,
+            separates_cmyk_images: false,
+            cmyk_images: OnceCell::new(),
             canceled: false,
             keep_below: false,
             overprinting: false,
@@ -474,6 +481,13 @@ impl<'a> Scene<'a> {
     pub fn in_rip(mut self, in_rip: bool) -> Self {
         self.in_rip = in_rip;
         self.cmyk |= in_rip;
+        self
+    }
+
+    /// This scene separating CMYK images again when `separate` is true, on a page that the output
+    /// device separates ([`crate::print::PrintJob::separate_cmyk_images`]).
+    pub fn separating_cmyk_images(mut self, separate: bool) -> Self {
+        self.separates_cmyk_images = separate;
         self
     }
 
@@ -2381,9 +2395,11 @@ impl<'a> Scene<'a> {
                     self.canceled = true;
                     return;
                 };
-                let code = match plates {
-                    Some(plates) => self.encode_plates(&plates),
-                    None => self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height())),
+                let inks = if plates.is_none() { blob.and_then(|b| self.cmyk_samples(b)) } else { None };
+                let code = match (plates, inks) {
+                    (Some(plates), _) => self.encode_plates(&plates),
+                    (None, Some((samples, w, h))) => self.encode_inks(&samples, w, h),
+                    (None, None) => self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height())),
                 };
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
@@ -2401,6 +2417,23 @@ impl<'a> Scene<'a> {
         if let Some(i) = encoded {
             self.place_image(i, place);
         }
+    }
+
+    /// CMYK image `blob` on a page that the output device separates, as the pixels of
+    /// [`Self::encode_inks`] with their width and height. `None` on other pages, and for images that
+    /// hold no ink amounts or are too large, which [`Self::decode_image`] reads or reports.
+    fn cmyk_samples(&mut self, blob: &ImageBlob) -> Option<(Vec<u8>, u32, u32)> {
+        let (w, h) = if self.in_rip { blob.header_size()? } else { return None };
+        if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+            return None;
+        }
+        let images = self.cmyk_images.get_or_init(|| CmykImages::new(self.cms.clone(), self.cms.settings().intent, self.separates_cmyk_images));
+        let (inks, warning) = images.read(blob)?;
+        if let Some(w) = warning {
+            self.warn(w);
+        }
+        let samples = inks.data.as_chunks::<4>().0.iter().flat_map(|[c, m, y, k]| [*c, *m, *y, *k, 255]).collect();
+        Some((samples, inks.width, inks.height))
     }
 
     /// The plates of a placed DCS file as one CMYK image: its process plates as they are, over them

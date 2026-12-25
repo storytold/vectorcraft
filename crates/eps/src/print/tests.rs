@@ -1452,6 +1452,50 @@ fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
     assert_eq!(cmyk_pixels(&out), [[0, 0, 0, 64], [255, 0, 0, 192]]);
 }
 
+/// Without Preserve CMYK Numbers the image is separated again into the inks of a fill of its color.
+#[test]
+fn a_cmyk_image_on_an_in_rip_page_keeps_its_ink_amounts() {
+    use vectorcraft_doc::cmyk::Inks;
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let ink = [200u8, 30, 90, 40];
+    let color = ink.map(|v| f32::from(v) / 255.0);
+    let fill = Appearance::basic(Paint::solid(Color::cmyk(color[0], color[1], color[2], color[3])), Paint::None, 0.0);
+    let mut d = over(None, &[Node::path(NodeId(0), shapes::rectangle(Rect::new(100.0, 10.0, 120.0, 20.0)), fill)]);
+    let fill = d.layers[0].children().unwrap()[0].id;
+    let samples = [ink, [0, 0, 0, 255]].concat();
+    d.images.insert("photo".into(), ImageBlob::cmyk_tiff(&Inks::new(2, 1, samples).unwrap()).unwrap());
+    let im = ImageObject {
+        key: "photo".into(),
+        width: 2,
+        height: 1,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+
+    let written = |preserve: bool| {
+        let color = serde_json::json!({"profile": vectorcraft_color::cms::GENERIC_CMYK, "preserveNumbers": preserve});
+        let settings: vectorcraft_pdf::PrintSettings =
+            serde_json::from_value(serde_json::json!({"color": color, "output": {"mode": "inRipSeparations"}})).unwrap();
+        let options = vectorcraft_pdf::PrintOptions { settings: settings.clone(), postscript: true, ..Default::default() };
+        let plan = vectorcraft_pdf::plan(&d, &options).unwrap();
+        let Some(Color::Cmyk { c, m, y, k }) = plan.doc.node(fill).unwrap().appearance.fill_paint().color() else { panic!("a CMYK fill") };
+        let black = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
+        let job = PrintJob { device_inks: vec![black], separate_cmyk_images: !preserve, ..PrintJob::default() };
+        let out = vectorcraft_pdf::in_separation_spaces(&plan.doc, &settings, || print(&[page(&plan.doc, None)], &[0], &job)).unwrap();
+        (cmyk_pixels(&out), [c, m, y, k].map(|v| (v * 255.0).round() as u8))
+    };
+    assert_eq!(written(true), (vec![ink, [0, 0, 0, 255]], ink));
+    let (pixels, fill) = written(false);
+    assert_ne!(fill, ink, "the fill is separated again");
+    // The image is converted through a table.
+    assert!(pixels[0].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{pixels:?} vs {fill:?}");
+}
+
 #[test]
 fn a_registration_gradient_stop_on_an_in_rip_page_prints_on_every_plate() {
     let registration = GradientStop {

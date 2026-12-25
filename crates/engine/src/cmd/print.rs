@@ -1021,7 +1021,8 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         |i: &vectorcraft_pdf::PrintInk| DeviceInk { name: i.name.clone(), spot: i.spot, print: i.print, frequency: i.frequency, angle: i.angle };
     let device_inks: Vec<DeviceInk> = plan.device_inks.iter().map(device_ink).collect();
     let in_rip = !device_inks.is_empty();
-    let job = PrintJob { level, title: plan.title.clone(), created: plan.created, flatness, fonts, data, device_inks };
+    let separate_cmyk_images = !options.settings.color.preserve_numbers;
+    let job = PrintJob { level, title: plan.title.clone(), created: plan.created, flatness, fonts, data, device_inks, separate_cmyk_images };
     let write = || vectorcraft_eps::print(&pages, &plan.order, &job);
     // Colors made while the page is written (images, brushes) convert as those of plates do.
     let out = if in_rip { vectorcraft_pdf::in_separation_spaces(&plan.doc, &options.settings, write) } else { write() };
