@@ -1742,6 +1742,16 @@ pub(crate) fn readable_and_kept(blob: ImageBlob, unread: bool, linked: bool) -> 
     Ok(blob)
 }
 
+/// Keeps the pixels of `blob`, an image Color Settings' policies wrote again, in the renderers'
+/// image store as [`readable_and_kept`] does. The store takes no CMYK image, so one is not decoded.
+pub(crate) fn keep_pixels(blob: &ImageBlob) {
+    if !blob.is_cmyk()
+        && let Some((_, Some(pixels))) = blob.clone().checked_with_pixels(false)
+    {
+        vectorcraft_render::keep_decoded_image(blob, pixels);
+    }
+}
+
 /// The linked image file `bytes` (read from `path`, when there is one), read with its preview: a
 /// DCS file's plates, else its image ([`super::place::dcs::raster`]); an error when its pixels
 /// can't be read ([`readable`]). A PNG or TIFF that Unembed wrote from a PSD or PSB file's image
@@ -4506,8 +4516,8 @@ impl EmbedJob {
 }
 
 impl EmbedRead {
-    /// Reads and converts what `shown` holds, each image as `policies` take it into a document. A file
-    /// read among `earlier_files` is not read again, and an image among `earlier`, made for the same
+    /// Reads and converts what `shown` holds, each image as `policies` take it into a document, with
+    /// the converted pixels kept for the first frame that draws them ([`keep_pixels`]). A file read among `earlier_files` is not read again, and an image among `earlier`, made for the same
     /// policies, is not converted again. Whatever else those two hold is dropped.
     fn make(
         links: EmbedLinks,
@@ -4534,7 +4544,13 @@ impl EmbedRead {
             if made_of(&made, &img).is_none() {
                 let embedded = match made_of(&earlier, &img) {
                     Some(embedded) => embedded,
-                    None => policies.embedded(img.clone())?,
+                    None => {
+                        let (converted, note) = policies.embedded(img.clone())?;
+                        if converted.key != img.key {
+                            keep_pixels(&converted.blob);
+                        }
+                        (converted, note)
+                    }
                 };
                 made.entry(img.key.clone()).or_default().push((img, embedded));
             }

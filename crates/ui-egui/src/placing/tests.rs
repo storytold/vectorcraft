@@ -533,13 +533,14 @@ fn selected_fill(app: &VectorcraftApp) -> Option<vectorcraft_color::Color> {
     st.doc.node(st.selection.objects[0]).unwrap().appearance.fill_paint().color()
 }
 
-/// Waits for the one paste being read and runs it, after its copy is decoded again when it has to be.
+/// Waits for the one paste or embed being read and runs it, after its copy or images are made again
+/// when they have to be.
 fn settled(app: &mut VectorcraftApp) {
     for _ in 0..2 {
         wait(app);
         poll(app);
     }
-    assert!(app.placing.pending.is_empty(), "the paste runs: {}", app.ui.status);
+    assert!(app.placing.pending.is_empty(), "the paste or embed runs: {}", app.ui.status);
 }
 
 /// A PNG with a wide-gamut RGB profile, which the default working space is not.
@@ -708,7 +709,8 @@ fn an_image_updated_while_it_converts_is_embedded_as_its_file_is_now() {
     crate::panels::links::embed_images(&mut app, vec![id, second]);
     saved("embed-updated", "second.png", &picture(craft_image_codecs::Format::Png, 30, 30));
     assert_eq!(app.run("links.update", json!({"ids": [second]})).unwrap()["updated"], json!([second]));
-    placed(&mut app);
+    // The updated image is read again after the first read.
+    settled(&mut app);
     assert!(app.ui.status.starts_with("Embedded 2 images"), "{}", app.ui.status);
     let image = |id| match &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
         vectorcraft_doc::NodeKind::Image(im) => (im.link.is_none(), im.width, im.height),

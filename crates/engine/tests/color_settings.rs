@@ -4162,6 +4162,39 @@ fn pasted_and_replaced_images_follow_the_rgb_policy() {
     assert!(blob.bytes.windows(path.len()).any(|w| w == path.as_bytes()), "the PNG keeps its clipping path");
 }
 
+/// The pixels of an image that a paste, or an embed read ahead of its command, converts again are in
+/// the renderers' image store before a frame draws them.
+#[test]
+fn converted_images_are_kept_before_they_are_drawn() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    // Colors no other test has, since every test shares the store.
+    let png = |color: [u8; 3]| tagged_png(&image::RgbImage::from_pixel(41, 23, image::Rgb(color)).into(), &icc);
+
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    exec(&mut s, "clipboard.importImage", json!({"dataBase64": b64(&png([37, 141, 113]))}));
+    exec(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    exec(&mut s, "edit.paste", json!({}));
+    let (blob, _, kept) = only_image(&s);
+    assert_eq!(kept.as_deref(), Some(&*cms::icc_bytes(cms::DISPLAY_P3).unwrap()), "converted for this document");
+    assert!(vectorcraft_render::image_cached(&blob), "pasted");
+
+    let dir = fresh_dir("policy-embed-kept");
+    let path = dir.join("wide.png");
+    std::fs::write(&path, png([113, 141, 37])).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    let read = s.prepare_embed(&json!({})).unwrap().read().unwrap();
+    s.hand_in_embed(Some(read));
+    exec(&mut s, "links.embed", json!({}));
+    let (blob, _, kept) = only_image(&s);
+    assert_eq!(kept, None, "converted into the working space");
+    assert!(vectorcraft_render::image_cached(&blob), "embedded");
+}
+
 /// The dimension options a test draws with: red lines, blue extension lines and a green label.
 fn dimension_options(precision: u32, line: [u8; 3]) -> serde_json::Value {
     json!({"precision": precision, "lineColor": line, "extensionColor": [0, 0, 255], "textColor": [0, 160, 0]})
