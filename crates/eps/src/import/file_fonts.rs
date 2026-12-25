@@ -449,6 +449,7 @@ pub(crate) fn remeasure(t: &mut TextObject) {
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
     t.cached_ink = Some((lay.bounds, ink));
+    t.cache_fit(lay.fit_scale);
 }
 
 /// The art of `doc`: its layers, and the art of its symbols, graph designs and patterns.

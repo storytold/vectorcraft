@@ -320,6 +320,7 @@ fn canon(dst: &Document, n: &Node) -> Node {
             text.cached_bounds = None;
             text.cached_baselines.clear();
             text.cached_ink = None;
+            text.cached_fit = None;
         }
     });
     canonical

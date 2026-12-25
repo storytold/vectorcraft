@@ -765,6 +765,7 @@ fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>) {
             t.cached_bounds = Some(lay.bounds);
             t.cached_baselines = lay.baselines();
             t.cached_ink = Some((lay.bounds, ink));
+            t.cache_fit(lay.fit_scale);
         }
     }
     doc.images = images;

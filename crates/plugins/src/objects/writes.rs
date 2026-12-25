@@ -364,6 +364,7 @@ fn set_text(doc: &Document, t: &mut TextObject, threaded: bool, runs: Option<&Va
     t.cached_bounds = None;
     t.cached_baselines.clear();
     t.cached_ink = None;
+    t.cached_fit = None;
     Ok(())
 }
 

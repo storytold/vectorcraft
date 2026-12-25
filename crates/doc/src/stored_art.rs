@@ -213,6 +213,7 @@ fn settle(n: &mut Node) {
         t.cached_bounds = None;
         t.cached_baselines.clear();
         t.cached_ink = None;
+        t.cached_fit = None;
     }
     if let Some(e) = n.extras_if_any() {
         e.mesh_ink_sources = None;

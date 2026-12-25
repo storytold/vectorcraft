@@ -757,6 +757,7 @@ impl ObjectStyle {
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
+            cached_fit: None,
         }
     }
 }

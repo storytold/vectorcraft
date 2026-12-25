@@ -322,6 +322,7 @@ fn resolve_runs(t: &mut TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bo
         t.cached_bounds = None;
         t.cached_baselines.clear();
         t.cached_ink = None;
+        t.cached_fit = None;
     }
     changed
 }

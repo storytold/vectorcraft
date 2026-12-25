@@ -904,6 +904,7 @@ impl Document {
             t.cached_bounds = None;
             t.cached_baselines.clear();
             t.cached_ink = None;
+            t.cached_fit = None;
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {

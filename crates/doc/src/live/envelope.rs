@@ -268,6 +268,7 @@ impl TypeInks {
         text.cached_bounds = None;
         text.cached_baselines.clear();
         text.cached_ink = None;
+        text.cached_fit = None;
         let content = content_hash(&text).map(|hash| (hash, by_node.1, inputs));
         match content.and_then(|key| self.content.get(&key)) {
             Some(ink) => {

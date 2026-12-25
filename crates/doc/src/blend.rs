@@ -5679,6 +5679,7 @@ fn same_point_type(x: &TextObject, y: &TextObject) -> bool {
         text.cached_bounds = None;
         text.cached_baselines.clear();
         text.cached_ink = None;
+        text.cached_fit = None;
         for run in &mut text.runs {
             let s = &mut run.style;
             s.size = 0.0;
@@ -5784,6 +5785,10 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
         (&mut o.kind, &x.kind, &y.kind)
     {
         *f = lerp_path(fx, fy, t);
+        // Shrink Text to Fit draws the type at another size in another frame.
+        if fx != fy {
+            o.cached_fit = None;
+        }
     }
     if let Some(from) = from
         && let Some(to) = frame(o)
@@ -5863,6 +5868,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
         o.cached_bounds = None;
         o.cached_baselines.clear();
         o.cached_ink = None;
+        o.cached_fit = None;
     }
 }
 
@@ -8023,6 +8029,28 @@ mod tests {
         let shown = frames(steps_from_hidden(&keys, &spec));
         assert_eq!(shown.len(), 9);
         assert_eq!(shown, frames(blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0)).collect()));
+    }
+
+    /// Shrink Text to Fit draws each step's type at the size its own frame needs, so a step between
+    /// frames of two sizes does not keep the nearer key's fit. Steps between equal frames do.
+    #[test]
+    fn steps_of_shrunk_area_type_keep_a_fit_only_in_the_frame_it_was_measured_for() {
+        let key = |id, width: f64, fit| {
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", crate::CharStyle::default());
+            t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0)) };
+            t.area.fit = crate::AreaFit::ShrinkText { min_percent: 10.0 };
+            t.cached_bounds = Some(Rect::new(0.0, 0.0, width, 20.0));
+            t.cache_fit(fit);
+            t.xf = Affine::translate((0.0, 50.0 * id as f64));
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let fits = |keys: [Arc<Node>; 2]| -> Vec<f64> {
+            let steps = blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0));
+            steps.map(|s| if let NodeKind::Text(t) = &s.kind { t.fit_scale() } else { panic!("a type step") }).collect()
+        };
+        assert_eq!(fits([key(1, 60.0, 0.75), key(2, 20.0, 0.25)]), [1.0; 3]);
+        assert_eq!(fits([key(1, 60.0, 0.75), key(2, 60.0, 0.75)]), [0.75; 3]);
     }
 
     #[test]

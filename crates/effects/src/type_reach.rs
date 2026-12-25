@@ -20,7 +20,15 @@ pub type ProjectedBounds = fn(&SymbolBoxes, &Node) -> Option<Rect>;
 /// ends, in an area they can hang past its frame, where its own box ([`Node::visual_bounds_with`])
 /// doesn't.
 pub fn glyphs_box(symbols: &SymbolBoxes, t: &TextObject, outset: f64) -> Option<Rect> {
-    let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(FontDb::global(), t).bounds);
+    let laid = t.cached_bounds.is_none().then(|| {
+        let layout = vectorcraft_text::layout(FontDb::global(), t);
+        let mut laid = t.clone();
+        laid.cached_bounds = Some(layout.bounds);
+        laid.cache_fit(layout.fit_scale);
+        laid
+    });
+    let t = laid.as_ref().unwrap_or(t);
+    let b = t.cached_bounds?;
     let o = outset.max(t.char_paint_reach()).max(symbols.inline_outset(t));
     (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
 }

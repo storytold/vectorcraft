@@ -1,0 +1,1 @@
+The painted box of type that Dynamic Text or Shrink Text to Fit scales holds the strokes of its inline graphics at the size they are drawn at. The strokes were measured at the stored type size, so Dynamic Text that grew to fill its path could reach past its box. The box also holds the strokes of an inline graphic whose nested symbols hold more than 100,000 objects.

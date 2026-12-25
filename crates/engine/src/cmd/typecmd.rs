@@ -394,6 +394,7 @@ fn refresh_fitted(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
     t.cached_ink = Some((lay.bounds, ink));
+    t.cache_fit(lay.fit_scale);
     let lay = Arc::new(lay);
     vectorcraft_text::share_layout(t, stamp, &lay);
     lay
@@ -440,6 +441,7 @@ pub(crate) fn refresh_bounds_for_first_frame(t: &mut TextObject) {
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
     t.cached_ink = Some((lay.bounds, ink));
+    t.cache_fit(lay.fit_scale);
     vectorcraft_text::keep_layout(t, stamp, lay);
 }
 
@@ -738,6 +740,7 @@ fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
                 let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
                 t.cached_bounds = Some(lay.bounds);
                 t.cached_ink = Some((lay.bounds, ink));
+                t.cache_fit(lay.fit_scale);
             }
             match t.try_scale_text_attributes() {
                 Ok(true) => {
