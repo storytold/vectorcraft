@@ -6657,7 +6657,9 @@ fn pattern_swatches_read_back_with_their_own_placements() {
         placed_swatch("Turned bricks", "Brick", turned),
     ];
     swatches_plus(&mut doc, placed.to_vec());
-    let grouped = placed_swatch("Grouped", "Dots", Affine::rotate(-45f64.to_radians()));
+    // Tiles are drawn at the next power of two of the placement's scale: 1.5 is well between two,
+    // where a plain turn's 1 could be drawn at 2 once its written numbers are rounded.
+    let grouped = placed_swatch("Grouped", "Dots", Affine::rotate(-45f64.to_radians()) * Affine::scale(1.5));
     doc.swatch_groups = vec![SwatchGroup { name: "Placed".into(), swatches: vec![grouped.clone()] }].into();
     for (canvas, doc) in [("a canvas", doc.clone()), ("a large canvas", on_large_canvas(doc))] {
         let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -6676,12 +6678,17 @@ fn pattern_swatches_read_back_with_their_own_placements() {
     }
 }
 
-/// A pattern swatch whose placement flattens its pattern to a line, or has a number that can't be
-/// written, is written unplaced, and the placement is reported left out.
+/// A pattern swatch whose placement flattens its pattern to a line, or has numbers that can't be
+/// written or are too large or too small, is written unplaced, and the placement is reported left out.
 #[test]
 fn a_pattern_swatch_that_places_nothing_is_reported_left_out() {
-    let flat = Affine::scale_non_uniform(1.0, 0.0);
-    for (what, xf) in [("flat", flat), ("not a number", Affine::translate((f64::NAN, 0.0))), ("too large", Affine::scale(1e200))] {
+    let odd = [
+        ("flat", Affine::scale_non_uniform(1.0, 0.0)),
+        ("not a number", Affine::translate((f64::NAN, 0.0))),
+        ("too large", Affine::scale(1e200)),
+        ("too small", Affine::scale(1e-7)),
+    ];
+    for (what, xf) in odd {
         let mut doc = gradients_and_patterns();
         swatches_plus(&mut doc, vec![placed_swatch("Odd Dots", "Dots", xf)]);
         let out = export_ai_editing(&doc, &opts()).unwrap();
