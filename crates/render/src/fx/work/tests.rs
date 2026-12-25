@@ -273,6 +273,46 @@ fn a_raster_moved_with_its_object_charges_its_symbols_once() {
     }
 }
 
+/// The places of an image share the images in it that charge nothing. One that charges symbols is
+/// made again for the next place, whose rasters then hold its charge, and so is one drawn in a
+/// Rasterize band, which can be discarded.
+#[test]
+fn places_share_the_images_in_them_that_charge_nothing() {
+    use crate::fx::PlacedImages;
+    use std::rc::Rc;
+
+    let colors = (crate::ink::Ink::default(), false, false);
+    let images = PlacedImages::default();
+    let free = images.drawn_in(colors).0;
+    images.drop_unshared(colors, false);
+    assert!(Rc::ptr_eq(&images.drawn_in(colors).0, &free), "an image without charges is shared");
+
+    free.charge(false).set(Some(super::ImageCharge { start: Default::default(), left_out: false, grid: true, band_draw: None }));
+    images.drop_unshared((colors.0, true, false), false);
+    assert!(Rc::ptr_eq(&images.drawn_in(colors).0, &free), "the images in other colors stay");
+    images.drop_unshared(colors, false);
+    let next = images.drawn_in(colors).0;
+    assert!(!Rc::ptr_eq(&next, &free), "a charged image is made again");
+    images.drop_unshared(colors, true);
+    assert!(!Rc::ptr_eq(&images.drawn_in(colors).0, &next), "so is one drawn in a band");
+}
+
+/// A draw of a kept image that was made from moved rasters counts as moved, so the raster around it
+/// is drawn again once nothing moves.
+#[test]
+fn a_kept_image_made_from_moved_rasters_counts_as_moved() {
+    use crate::fx::{Kept, TileId};
+
+    let mut r = Renderer::new();
+    for moved in [1, 0] {
+        let kept = Kept::for_placements();
+        r.stats.moved = 0;
+        r.charge_image_once(Some(&kept), TileId { art: 1, coverage: false }, |r| r.stats.moved += moved);
+        r.charge_kept_image(&kept, false);
+        assert_eq!(r.stats.moved, 2 * moved);
+    }
+}
+
 /// An instance with effects of its own that is placed through 9-slice guides is charged by the most
 /// objects placing its art can make, not by the symbol's own objects, whether its reshaped art is
 /// new or kept. At its natural size, or with its art recolored so that no part of it is clipped,
