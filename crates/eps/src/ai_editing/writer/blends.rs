@@ -33,7 +33,7 @@ use vectorcraft_doc::blend::{blend_matches, blend_spine, blend_steps, blend_step
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject};
 
-use super::{MAX_NEST, Writer, Xy, clip_path, hide, texts};
+use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
 use crate::import::{
     BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, texts_in, type_as_read, wrapped_around,
 };
@@ -179,11 +179,15 @@ impl Writer<'_> {
         }
         let ids: Vec<String> = IDS.iter().take(keys.len()).map(|c| char::from(*c).to_string()).collect();
         let record = self.record(keys, &written)?;
-        let steps: Vec<Arc<Node>> = vectorcraft_effects::expand_live_deep(Some(self.doc), n).children().cloned().unwrap_or_default();
+        let mut steps: Vec<Arc<Node>> = vectorcraft_effects::expand_live_deep(Some(self.doc), n).children().cloned().unwrap_or_default();
         // Between a group and an object it doesn't blend with member by member (a clipping group and
-        // a path), a step can be a copy of the group painted with fills and strokes of its own. A
-        // group is written without them, so the steps drawn would lack that paint.
-        if steps.iter().any(|s| holds_painted_group(s)) {
+        // a path), a step can be a copy of the group painted with fills and strokes of its own. They
+        // are written as art among the members of the group, so the reader compares the steps with
+        // that art: it looks for a fill of a step on the group itself, and keeps the drawn steps of
+        // a blend with one there.
+        let paint = steps.iter().map(|s| paint_objects_in(self.doc, s)).fold(0, usize::saturating_add);
+        let mut painted = || steps.iter_mut().all(|s| vectorcraft_effects::paint_groups(Some(self.doc), Arc::make_mut(s)));
+        if paint > 0 && !(self.has_room(paint) && painted()) {
             return None;
         }
         let drawn: Vec<Node> = steps.iter().map(|s| (**s).clone()).collect();
@@ -445,13 +449,6 @@ fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
         tally(k, false, &mut art, &mut clips);
     }
     art.iter().chain(&clips).any(|seen| *seen == [true, true])
-}
-
-/// Is `n`, or an object in it, a group that paints its members with fills or strokes of its own?
-fn holds_painted_group(n: &Node) -> bool {
-    n.children().is_some_and(|c| {
-        (matches!(n.kind, NodeKind::Group { .. }) && !c.is_empty() && n.appearance.paints_members()) || c.iter().any(|c| holds_painted_group(c))
-    })
 }
 
 /// Can `k` be a key object written live, as the reader reads it back: type (when
