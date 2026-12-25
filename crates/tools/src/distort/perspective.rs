@@ -16,6 +16,7 @@
 //! - 3-point: as 2-point, but verticals converge to `vpVertical`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -791,43 +792,109 @@ pub fn release(n: &mut Node) {
     }
 }
 
-/// The bounds of `n` mapped by `hi`: paths by their mapped curves, symbol instances by the corners
-/// of the box their art is drawn in ([`Node::projected_corners`]), or of [`Node::geometric_bounds`]
-/// when their projection puts part of that box behind the viewer, other objects by their boxes'
-/// corners. `None` when part of it maps beyond the horizon.
+/// The bounds of what `n` draws, mapped by `hi`: paths by their mapped curves, symbol instances by
+/// the corners of the box their art is drawn in ([`Node::projected_corners`]), or of
+/// [`Node::geometric_bounds`] when their projection puts part of that box behind the viewer, clip
+/// groups by their clipping path, other objects by the corners of [`super::bounds_in_perspective`].
+/// When its clip groups and layers show none of it, those are measured by all of their members
+/// instead, so that it can still be moved. `None` when part of it maps beyond the horizon.
 fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
-    let mut acc: Option<Rect> = None;
-    let mut ok = true;
-    n.walk(&mut |c| match &c.kind {
-        NodeKind::Path { path, .. } => {
-            let mut path = path.clone();
-            for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
-                for q in [&mut a.p, &mut a.h_in, &mut a.h_out] {
-                    match hi.apply(*q) {
-                        Some(v) => *q = v,
-                        None => ok = false,
-                    }
+    let mut mapped = MappedBounds { hi, symbols, shown: true, bounds: None };
+    mapped.add(n)?;
+    if mapped.bounds.is_none() {
+        mapped.shown = false;
+        mapped.add(n)?;
+    }
+    mapped.bounds
+}
+
+/// The box [`mapped_bounds`] gathers. Each method returns `None` when part of what it adds maps
+/// beyond the horizon.
+struct MappedBounds<'a, 'd> {
+    hi: &'a Homography,
+    symbols: &'a SymbolBoxes<'d>,
+    /// Whether groups and layers are measured by what they show, else by all of their members.
+    shown: bool,
+    bounds: Option<Rect>,
+}
+
+impl MappedBounds<'_, '_> {
+    fn add(&mut self, n: &Node) -> Option<()> {
+        match &n.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if !self.shown => {
+                return children.iter().try_for_each(|c| self.add(c));
+            }
+            // The steps lie along this line, which can reach past the key objects.
+            NodeKind::Blend { children, spec } => {
+                if let Some(line) = vectorcraft_doc::live::blend_layout_line(children, spec) {
+                    self.add_path(&line)?;
                 }
             }
-            acc = craft_geom::union_opt(acc, path.bounds());
+            _ => {}
         }
-        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
-        NodeKind::SymbolInstance { .. } => {
-            let square = || c.geometric_bounds().map(|b| [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from));
-            for q in c.projected_corners(symbols).or_else(square).into_iter().flatten() {
-                match hi.apply(q) {
-                    Some(v) => acc = craft_geom::union_opt(acc, Some(Rect::from_points(v, v))),
-                    None => ok = false,
-                }
+        if let Some(mut members) = super::drawn_members(n) {
+            return members.try_for_each(|c| self.add(c));
+        }
+        match &n.kind {
+            NodeKind::Path { path, .. } => self.add_path(path),
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.first().map_or(Some(()), |clip| self.add_clip(clip)),
+            NodeKind::SymbolInstance { .. } => {
+                let square = || n.geometric_bounds().map(super::rect_corners);
+                self.add_corners(n.projected_corners(self.symbols).or_else(square))
+            }
+            _ => self.add_corners(super::bounds_in_perspective(n, self.symbols).map(super::rect_corners)),
+        }
+    }
+
+    /// The region clipping path `clip` clips to: its paths and compound paths by their mapped
+    /// curves, other objects by the corners of [`Node::clip_box`]. A group that clips by its members'
+    /// overlap adds the box that the mapped boxes of all of them and of [`Node::clip_box`] share.
+    fn add_clip(&mut self, clip: &Arc<Node>) -> Option<()> {
+        if let NodeKind::Group { children, clip: true } = &clip.kind {
+            return children.first().map_or(Some(()), |c| self.add_clip(c));
+        }
+        if clip.clips_by_overlap() {
+            let Some(overlap) = clip.clip_box(Some(self.symbols)) else { return Some(()) };
+            let mut shared = self.hi.map_rect_bbox(overlap);
+            for c in clip.children().into_iter().flatten().filter(|c| c.visible) {
+                let mut member = MappedBounds { bounds: None, ..*self };
+                member.add_clip(c)?;
+                let Some(b) = member.bounds else { return Some(()) };
+                let a = shared.unwrap_or(b);
+                let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
+                shared = Some(Rect::new(x0, y0, a.x1.min(b.x1).max(x0), a.y1.min(b.y1).max(y0)));
+            }
+            self.bounds = craft_geom::union_opt(self.bounds, shared);
+            return Some(());
+        }
+        for c in clip.clip_objects() {
+            if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                self.add(c)?;
+            } else {
+                self.add_corners(c.clip_box(Some(self.symbols)).map(super::rect_corners))?;
             }
         }
-        _ => match super::bounds_in_perspective(c, symbols).map(|b| hi.map_rect_bbox(b)) {
-            Some(Some(b)) => acc = craft_geom::union_opt(acc, Some(b)),
-            Some(None) => ok = false,
-            None => {}
-        },
-    });
-    if ok { acc } else { None }
+        Some(())
+    }
+
+    fn add_path(&mut self, path: &craft_geom::PathData) -> Option<()> {
+        let mut path = path.clone();
+        for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
+            for q in [&mut a.p, &mut a.h_in, &mut a.h_out] {
+                *q = self.hi.apply(*q)?;
+            }
+        }
+        self.bounds = craft_geom::union_opt(self.bounds, path.bounds());
+        Some(())
+    }
+
+    fn add_corners(&mut self, corners: Option<[Point; 4]>) -> Option<()> {
+        for q in corners.into_iter().flatten() {
+            let v = self.hi.apply(q)?;
+            self.bounds = craft_geom::union_opt(self.bounds, Some(Rect::from_points(v, v)));
+        }
+        Some(())
+    }
 }
 
 /// Is `p` inside the convex quad `q` (either winding; a point on an edge is inside)?
@@ -1496,6 +1563,109 @@ mod tests {
             for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
                 assert!((a - b).abs() < 1e-6, "{xf:?}: {got:?}, not {want:?}");
             }
+        }
+    }
+
+    /// The perspective box of an envelope is that of its surface, whatever size its content has, and a
+    /// clip group's is that of its clipping path. Both are the box of a path that lies where they draw.
+    #[test]
+    fn plane_bounds_measure_what_an_envelope_and_a_clip_group_draw() {
+        let (mut d, path) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let place = Rect::new(100.0, 100.0, 200.0, 200.0);
+        let boxed = |d: &mut Document, r: Rect| {
+            Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art()))
+        };
+        let large = Rect::new(60.0, 60.0, 300.0, 300.0);
+        let points = vec![Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(100.0, 200.0), Point::new(200.0, 200.0)];
+        let envelope = NodeKind::Envelope {
+            content: vec![boxed(&mut d, large)],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+            fidelity: 50.0,
+            editing: false,
+            options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let clip = NodeKind::Group { children: vec![boxed(&mut d, place), boxed(&mut d, large)], clip: true };
+        // The two halves of the place clip together.
+        let halves = vec![boxed(&mut d, Rect::new(100.0, 100.0, 200.0, 150.0)), boxed(&mut d, Rect::new(100.0, 150.0, 200.0, 200.0))];
+        let halves = Arc::new(Node::group(d.alloc_id(), halves));
+        let clip_by_group = NodeKind::Group { children: vec![halves, boxed(&mut d, large)], clip: true };
+        // These two overlap in the place, and the group clips to their overlap.
+        let wide = vec![boxed(&mut d, Rect::new(80.0, 100.0, 200.0, 220.0)), boxed(&mut d, Rect::new(100.0, 90.0, 230.0, 200.0))];
+        let mut wide = Node::group(d.alloc_id(), wide);
+        wide.extras_mut().clip_intersect = true;
+        let clip_by_overlap = NodeKind::Group { children: vec![Arc::new(wide), boxed(&mut d, large)], clip: true };
+        grid(2).store(&mut d);
+        set_attachment(d.node_mut(path).unwrap(), Plane::Left, 0.0);
+        let g = PerspectiveGrid::current(&d);
+        let want = g.plane_bounds(&d, &[path]).unwrap().2;
+        let objects = [
+            ("envelope", envelope),
+            ("clip group", clip),
+            ("clip group with a group of paths", clip_by_group),
+            ("clip group with overlapping paths", clip_by_overlap),
+        ];
+        for (what, kind) in objects {
+            let id = d.alloc_id();
+            let mut n = Node::new(id, kind);
+            set_attachment(&mut n, Plane::Left, 0.0);
+            d.insert(Some(layer), 0, n).unwrap();
+            let got = g.plane_bounds(&d, &[id]).unwrap().2;
+            for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+                assert!((a - b).abs() < 1e-6, "{what}: {got:?}, not {want:?}");
+            }
+        }
+    }
+
+    /// A layer on a plane keeps its perspective box when all of its objects are hidden, and a hidden
+    /// object beside a shown one does not count.
+    #[test]
+    fn plane_bounds_of_a_layer_measure_its_shown_objects_first() {
+        let (mut d, shown) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        let large = craft_geom::shapes::rectangle(Rect::new(60.0, 60.0, 300.0, 300.0));
+        let mut hidden = Node::path(id, large, vectorcraft_doc::Appearance::default_art());
+        hidden.visible = false;
+        d.insert(Some(layer), 0, hidden).unwrap();
+        grid(2).store(&mut d);
+        for id in [layer, shown] {
+            set_attachment(d.node_mut(id).unwrap(), Plane::Left, 0.0);
+        }
+        let g = PerspectiveGrid::current(&d);
+        let path = g.plane_bounds(&d, &[shown]).unwrap().2;
+        assert_eq!(g.plane_bounds(&d, &[layer]).unwrap().2, path);
+        d.node_mut(shown).unwrap().visible = false;
+        let all = g.plane_bounds(&d, &[layer]).unwrap().2;
+        assert!(all.width() > path.width() && all.height() > path.height(), "{all:?} holds more than {path:?}");
+    }
+
+    /// A blend's own spine goes onto the plane with its key objects, and its points are among those
+    /// that have to be in front of the viewer.
+    #[test]
+    fn projecting_a_blend_projects_its_spine() {
+        let mut d = Document::new(800.0, 600.0);
+        let ends = [Point::new(460.0, 380.0), Point::new(540.0, 366.0)];
+        let keys = ends.map(|p| {
+            let key = craft_geom::shapes::rectangle(Rect::from_center_size(p, (20.0, 12.0)));
+            std::sync::Arc::new(Node::path(d.alloc_id(), key, vectorcraft_doc::Appearance::default_art()))
+        });
+        let spine = craft_geom::PathData::single(craft_geom::SubPath::polyline(&ends, false));
+        let spec = vectorcraft_doc::BlendSpec { spine: Some(spine), ..Default::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+        let mut points = vec![];
+        super::super::collect_points_with(&n, &d.symbol_boxes(), &mut points);
+        assert!(ends.iter().all(|p| points.contains(p)), "{points:?} hold the ends of the spine");
+        let h = grid(2).keep_shape_homography(Plane::Right, Rect::new(450.0, 360.0, 550.0, 400.0)).unwrap();
+        assert!(super::super::project_node(&mut n, &h));
+        let NodeKind::Blend { spec, .. } = &n.kind else { panic!("a blend") };
+        let anchors = &spec.spine.as_ref().unwrap().subpaths[0].anchors;
+        assert_eq!(anchors.len(), 2);
+        for (a, p) in anchors.iter().zip(ends) {
+            let on_plane = h.apply(p).unwrap();
+            assert!(a.p.distance(on_plane) < 1e-9, "{:?}, not {on_plane:?}", a.p);
+            assert!(on_plane.distance(p) > 1.0, "{p:?} moves");
         }
     }
 

@@ -77,6 +77,15 @@ impl Node {
         self.project_corners(self.flat_corners(symbols)?)
     }
 
+    /// The box an envelope draws in, without strokes: its surface, or where it draws the art of the
+    /// symbol instances in it (measured from `symbols`) when that art reaches past the surface, which
+    /// [`Node::geometric_bounds_with`] leaves out. `None` for other objects and for an envelope
+    /// without a box.
+    pub fn envelope_drawn_box(&self, symbols: &SymbolBoxes) -> Option<Rect> {
+        let NodeKind::Envelope { content, kind, frame, options, .. } = &self.kind else { return None };
+        crate::live::envelope_drawn_bounds(content, kind, **frame, *options, symbols)
+    }
+
     /// The corners of [`Node::drawn_corners`] before the projection.
     fn flat_corners(&self, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
         match &self.kind {

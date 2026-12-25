@@ -162,7 +162,7 @@ pub(super) fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, id: NodeId, h: &Homography) -> Result<()> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     let mut pts = vec![];
-    collect_points_with(n, Some(symbols), &mut pts);
+    collect_points_with(n, symbols, &mut pts);
     if pts.iter().any(|q| h.apply(*q).is_none()) || !project_node_with(n, h, Some(symbols)) {
         return Err(EngineError::Other("the object would cross the horizon of the perspective plane".into()));
     }
