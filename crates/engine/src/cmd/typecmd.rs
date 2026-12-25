@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Type on a path, area type with an inset and type with inline graphics keep an uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Vertical type, type on a path, area type with an inset and type with inline graphics take the vertical scale into their sizes and keep any uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -1135,13 +1135,6 @@ fn clear_paint(n: &mut Node) {
     }
 }
 
-/// Whether `art` holds a symbol instance, the art of its opacity masks included.
-fn holds_instances(art: &Node) -> bool {
-    matches!(art.kind, NodeKind::SymbolInstance { .. })
-        || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
-        || art.children().into_iter().flatten().any(|c| holds_instances(c))
-}
-
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
 /// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
 /// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
@@ -1167,14 +1160,7 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
                 }
                 let id = d.alloc_id();
                 let placement = d.inline_placement(&art.symbol, t.xf * ig.xf);
-                let mut inst = Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
-                // The strokes keep the weight they have in the type. The type scales the art's own
-                // strokes and not those of the instances in it, which the instance would scale too,
-                // so art that holds instances keeps the symbol's weights.
-                if d.symbols.iter().find(|s| s.name == art.symbol).is_some_and(|s| !holds_instances(&s.art)) {
-                    inst.scale_art_strokes(placement.stroke_scale);
-                }
-                children.push(Arc::new(inst));
+                children.push(Arc::new(d.inline_instance(id, &art.symbol, placement)));
                 break 'glyph;
             }
             // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels

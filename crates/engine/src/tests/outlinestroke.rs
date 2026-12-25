@@ -227,7 +227,7 @@ fn outlined_art_keeps_the_hidden_locked_and_knockout_shape_states() {
     assert_eq!(ch.len(), 2);
     let (sq, ln) = (&ch[0], &ch[1]);
     assert!(!sq.visible && !sq.locked, "the square's art stays hidden: {sq:?}");
-    assert_eq!(sq.children().map(|c| c.len()), Some(2), "a fill copy and the outline");
+    assert_eq!(sq.children().unwrap().len(), 2, "a fill copy and the outline");
     assert!(sq.children().unwrap().iter().all(|c| c.visible && !c.locked), "showing it shows all of it: {sq:?}");
     assert!(ln.visible && ln.locked && ln.knockout_shape, "the line's outline stays locked: {ln:?}");
 }
