@@ -3263,6 +3263,40 @@ fn an_answered_cmyk_file_opens_after_its_assigned_profile_is_removed() {
     }
 }
 
+/// The assigned profile can also be removed after the file was decoded again through it and before its
+/// answer is applied again: the file goes back to the colors it had, with one warning, and opens.
+#[test]
+fn an_answered_cmyk_file_opens_when_its_profile_is_removed_as_it_is_decoded_again() {
+    use crate::cmd::colormgmt::ProfileChoice;
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::an_answered_cmyk_file_opens_when_its_profile_is_removed_as_it_is_decoded_again") {
+        return;
+    }
+    const ASSIGNED: &str = "Test CMYK Removed While Decoding";
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let pixels = |d: &vectorcraft_doc::Document| {
+        let layer = d.layers.iter().find(|l| name(l) == "Faded").unwrap();
+        cmyk_blob(d, &layer.children().unwrap()[0]).bytes.clone()
+    };
+    cms::register_icc(&cms::icc_bytes(cms::FOGRA51_CMYK).unwrap(), Some(ASSIGNED.into())).unwrap();
+    cms::set_active(&cms::ColorSettings { cmyk: cms::GENERIC_CMYK.into(), ask_missing_open: true, ..Default::default() }).unwrap();
+    let mut read = read_for_open_asking("layers.psd", &f, None, &json!({}), false, false, true).unwrap();
+    let first = pixels(read.document());
+    assert!(read.ask().is_some(), "the file has no profile");
+    read.answer(ProfileChoice::Assign(ASSIGNED.into())).unwrap();
+    load::DECODES.set(0);
+    load::AFTER_DECODE_AGAIN.set(Some(|| assert!(cms::unregister_icc(ASSIGNED))));
+    read.finish_read().unwrap();
+    assert!(load::AFTER_DECODE_AGAIN.take().is_none(), "the profile was removed");
+    assert_eq!(load::DECODES.get(), 1, "decoded again once");
+    assert!(!read.read_left(), "it isn't tried again");
+    assert!(pixels(read.document()) == first, "the colors it had");
+    let r = open_read(&mut Session::new(), read).unwrap();
+    assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count(), 1, "{r}");
+    assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "cmyk", "choice": "assign"}), "{r}");
+}
+
 /// A 16-bit CMYK file's opaque layers keep their 16-bit inks, high and low bytes alike.
 #[test]
 fn sixteen_bit_cmyk_layers_keep_their_inks() {

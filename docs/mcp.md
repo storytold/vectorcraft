@@ -4051,7 +4051,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
-  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). `warnings` say whether the image's RGB
+  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). A CMYK PSD or PSB file
+  read with its layers can hold both kinds: when an opaque layer keeps its inks, the choice is about the file's CMYK
+  profile, and a CMYK profile that it assigns also converts the inks of the layers with transparency. `warnings` say whether the image's RGB
   or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
   changes when its image changed. When Color Settings change while
   the desktop app reads such a file, or a document tagged with a profile, for the user, the policies are applied again

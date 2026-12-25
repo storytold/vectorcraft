@@ -1002,6 +1002,9 @@ pub(super) fn own_fonts_only() -> vectorcraft_text::LentCompositeFonts<'static> 
 std::thread_local! {
     /// How many times this thread decoded the image or the layers of a file ([`noting_inks`]).
     pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What to run once this thread has decoded a file again, before its answer is applied again
+    /// ([`ReadFile::decode_again`]).
+    pub(crate) static AFTER_DECODE_AGAIN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `decode`, which reads the image or the layers of a file, with `through` as the color settings
@@ -1608,6 +1611,20 @@ impl InkFile {
     }
 }
 
+/// What a [`ReadFile`] with its answer applied held before it was decoded again, to put back when the
+/// answer can't be applied any more ([`ReadFile::decode_again`]).
+struct Applied {
+    loaded: Loaded,
+    links: Resolved,
+    policy_changed: bool,
+    left: Option<Left>,
+    type_left: bool,
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
+    taken: Option<Box<TakenImages>>,
+    tagged: Option<Box<TaggedDocument>>,
+    decoded: Option<Box<DecodedImages>>,
+}
+
 /// The color settings that turn the inks of `doc`, read from a raster image file, into RGB where they
 /// can't be kept: with the CMYK profile an answer assigned the document, as its other inks show
 /// through it, else the working ones. Also whether that profile, if any, is the one they hold: the
@@ -2085,9 +2102,7 @@ impl ReadFile {
         self.decode_again()?;
         self.apply_answer()?;
         // An answer that assigns the document a CMYK profile changes what its inks go through.
-        if self.decode_again()? {
-            self.apply_answer()?;
-        }
+        self.decode_again()?;
         self.finish_left()?;
         self.take_images_again()?;
         self.finish_type()?;
@@ -2105,37 +2120,66 @@ impl ReadFile {
     }
 
     /// Decode a raster image file again when the color settings its inks went through changed, and
-    /// leave the rest to do as after the first time → whether it did. The answer to its profile
-    /// question stays the answer to the question it was given to. A cancel, an error, leaves the file
-    /// as it was. When the file can't be decoded again, such as for lack of memory, or the profile its
-    /// answer assigned is no longer loaded, it keeps the colors it was decoded in, with a note
-    /// ([`OLD_INK_COLORS`]).
-    fn decode_again(&mut self) -> Result<bool> {
-        let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_mut()) else { return Ok(false) };
+    /// leave the rest to do as after the first time. Policies and an answer that were applied to it
+    /// ([`Self::apply_answer`]) are applied again, the answer to the question it was given to. A
+    /// cancel, an error, leaves the file as it was. When the file can't be decoded again, such as for
+    /// lack of memory, or the profile its answer assigned is no longer loaded, before the decoding or
+    /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]).
+    fn decode_again(&mut self) -> Result<()> {
+        let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_ref()) else { return Ok(()) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
         let bytes = source.bytes.as_ref().filter(|_| assigned);
         let loaded = bytes.map(|bytes| load_through(&source.name, bytes, &opts, &through));
+        let rest = source.rest;
+        #[cfg(test)]
+        if let Some(run) = AFTER_DECODE_AGAIN.take() {
+            run();
+        }
         vectorcraft_doc::cancel::check()?;
         let Some(Ok(loaded)) = loaded else {
-            self.source = None;
-            self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
-            if let Some(decoded) = &mut self.decoded {
-                decoded.warnings.push(OLD_INK_COLORS.to_owned());
-            }
-            return Ok(false);
+            self.keep_ink_colors();
+            return Ok(());
         };
-        self.rest = Some(source.rest);
-        match &loaded.inks {
-            Some(inks) => source.inks = inks.clone(),
-            None => self.source = None,
+        let inks = loaded.inks.clone();
+        let applied = self.rest.replace(rest).is_none();
+        let before = Applied {
+            loaded: std::mem::replace(&mut self.loaded, loaded),
+            links: std::mem::take(&mut self.links),
+            policy_changed: std::mem::take(&mut self.policy_changed),
+            left: self.left.take(),
+            type_left: std::mem::take(&mut self.type_left),
+            document_fonts: self.document_fonts.take(),
+            taken: self.taken.take(),
+            tagged: self.tagged.take(),
+            decoded: self.decoded.take(),
+        };
+        if applied && self.apply_answer().is_err() {
+            self.put_back(before);
+            vectorcraft_doc::cancel::check()?;
+            self.keep_ink_colors();
+            return Ok(());
         }
-        self.loaded = loaded;
-        self.links = Resolved::default();
-        self.policy_changed = false;
-        self.type_left = false;
-        self.document_fonts = None;
-        (self.left, self.taken, self.tagged, self.decoded) = (None, None, None, None);
-        Ok(true)
+        self.source = self.source.take().zip(inks).map(|(source, inks)| InkFile { inks, ..source });
+        Ok(())
+    }
+
+    /// Put the file back as it was `before` it was decoded again, with its answer applied.
+    fn put_back(&mut self, before: Applied) {
+        let Applied { loaded, links, policy_changed, left, type_left, document_fonts, taken, tagged, decoded } = before;
+        self.rest = None;
+        (self.loaded, self.links, self.policy_changed) = (loaded, links, policy_changed);
+        (self.left, self.type_left, self.document_fonts) = (left, type_left, document_fonts);
+        (self.taken, self.tagged, self.decoded) = (taken, tagged, decoded);
+    }
+
+    /// Leave a raster image file in the colors it was decoded in, with a note, and don't decode it
+    /// again.
+    fn keep_ink_colors(&mut self) {
+        self.source = None;
+        self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
+        if let Some(decoded) = &mut self.decoded {
+            decoded.warnings.push(OLD_INK_COLORS.to_owned());
+        }
     }
 
     /// Lay out the type, once, after the linked files are read. A cancellation during the search for
