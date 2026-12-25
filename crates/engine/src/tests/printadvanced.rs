@@ -2339,6 +2339,40 @@ fn simulated_character_outlines_project_the_live_objects_beside_the_type() {
     }
 }
 
+/// A blend of symbol instances beside that type is on the plane with its steps, and so is a gradient mesh
+/// beside the blend, which stays a mesh.
+#[test]
+fn simulated_character_outlines_project_the_instances_of_a_blend_and_a_mesh_beside_the_type() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, GradientMesh};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let dot = patch(&mut doc, "Dot", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+    define(&mut doc, "Dot", dot);
+    let keys = [20.0, 120.0].map(|x| Arc::new(instance(&mut doc, "Key", "Dot", Affine::translate((x, 40.0)))));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+    let point = |u: f64, v: f64| Point::new(40.0 + 20.0 * u, 60.0 + 20.0 * v);
+    let shades = |u: f64, _: f64| Color::rgb(u as f32, 0.5, 0.5);
+    let mesh = Node::new(doc.alloc_id(), NodeKind::Mesh(GradientMesh::from_surface(2, 2, &point, &shades)));
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(blend), Arc::new(mesh)]);
+    define(&mut doc, "Artwork", art);
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+    insert(&mut doc, placed);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+    let (mut dots, mut meshes) = (vec![], vec![]);
+    doc.layers[0].walk(&mut |n| match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } if symbol == "Dot" => dots.push(n.projection().is_some()),
+        NodeKind::Mesh(mesh) => meshes.push(mesh.bounds().unwrap().x1),
+        _ => {}
+    });
+    assert_eq!(dots, [true; 3], "the two keys and the step");
+    // The plane takes the right side to 60 / 1.3.
+    assert!(matches!(meshes[..], [right] if (right - 60.0 / 1.3).abs() < 0.05), "{meshes:?}");
+}
+
 /// The copies that print makes of a Repeat to project it count toward the artwork limit.
 #[test]
 fn simulated_character_outlines_charge_the_live_objects_they_project() {

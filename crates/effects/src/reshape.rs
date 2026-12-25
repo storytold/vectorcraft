@@ -3039,7 +3039,8 @@ pub(crate) fn flat_art_drawn(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// stay fitted ([`FittedGradients`]). All of them share `nodes`, the objects that one evaluation may
 /// make ([`vectorcraft_doc::live::MAX_GENERATED`]) and the placement limit running here. Flat art that
 /// one of these has no room for is empty, and so is the flat art after it. Art left out so adds to the
-/// [`vectorcraft_doc::live::generation_refusals`].
+/// [`vectorcraft_doc::live::generation_refusals`], and fails an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]).
 fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
     fn draw_members(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes, fits: &mut bool) {
         for c in n.children_mut().into_iter().flatten() {
@@ -3068,6 +3069,8 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
             }
             if !fits {
                 vectorcraft_doc::live::note_generation_refusal();
+                // An edit that keeps the art, such as Expand, fails instead of losing it.
+                crate::note_incomplete_effect();
             }
         });
     }
@@ -5320,9 +5323,10 @@ fn project_instances(n: &mut Node, h: &craft_geom::Homography, projected: &dyn F
     }
 }
 
-/// [`project_leaves`] for print artwork, whose live objects other than gradient meshes are evaluated
-/// first, as a projection reaches only the paths, images and meshes in groups and layers. The art that
-/// this and evaluating and outlining linked masks make is charged to `reserve`, live art while it is
+/// [`project_leaves`] for print artwork, whose live objects are evaluated first, as a projection reaches
+/// only the paths, images and meshes in groups and layers. The symbol instances left in what they make
+/// are drawn through `h` too. The images and gradient meshes beside them stay whole. The art that this
+/// and evaluating and outlining linked masks make is charged to `reserve`, live art while it is
 /// generated. `false` once `reserve` refuses, and `art` is then incomplete.
 pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: &dyn Fn(usize) -> bool) -> bool {
     let refused = Cell::new(false);
@@ -5331,14 +5335,54 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
         refused.set(!accepted);
         accepted
     };
-    let mut holds_live = false;
-    art.walk(&mut |c| holds_live |= vectorcraft_doc::live::is_live(c) && !matches!(c.kind, NodeKind::Mesh(_)));
+    let (mut holds_live, mut used) = (false, HashSet::new());
+    art.walk(&mut |c| {
+        holds_live |= vectorcraft_doc::live::is_live(c) && !matches!(c.kind, NodeKind::Mesh(_));
+        used.insert(c.id);
+    });
     if holds_live && charge(0) {
+        let mut placed = HashMap::new();
+        if !vectorcraft_doc::live::is_live(art) {
+            let mut free = (0..=u64::MAX).rev().map(NodeId).filter(|id| !used.contains(id));
+            set_placed_aside(art, &mut free, &mut placed);
+        }
         *art = outlined_painted_art(doc, art, Some(&charge));
+        put_placed_back(art, &mut placed);
     }
     let outlined = |m: &Node| if charge(0) { outlined_mask_art(doc, m, Some(&charge)) } else { m.clone() };
     linking_design_masks(art, Some(h), &outlined, |art| project_art(art, h, false, Some(&charge)));
+    project_instances(art, h, &|_| {});
     !refused.get()
+}
+
+/// Move the images and gradient meshes in the groups and layers of `art`, which [`project_images`]
+/// reaches as they are, to `placed`. An empty group with one of the `free` ids, which nothing in the art
+/// has, takes the place of each.
+fn set_placed_aside(art: &mut Node, free: &mut dyn Iterator<Item = NodeId>, placed: &mut HashMap<NodeId, Arc<Node>>) {
+    for c in art.children_mut().into_iter().flatten() {
+        match c.kind {
+            NodeKind::Image(_) | NodeKind::Mesh(_) => {
+                let Some(id) = free.next() else { return };
+                placed.insert(id, std::mem::replace(c, Arc::new(Node::group(id, vec![]))));
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => set_placed_aside(Arc::make_mut(c), free, placed),
+            _ => {}
+        }
+    }
+}
+
+/// Put the objects that [`set_placed_aside`] moved to `placed` back in `art`.
+fn put_placed_back(art: &mut Node, placed: &mut HashMap<NodeId, Arc<Node>>) {
+    for c in art.children_mut().into_iter().flatten() {
+        if placed.is_empty() {
+            return;
+        }
+        if let Some(object) = placed.remove(&c.id) {
+            *c = object;
+        } else if c.children().is_some() {
+            put_placed_back(Arc::make_mut(c), placed);
+        }
+    }
 }
 
 /// [`project_leaves`] of `art` whose linked masks have outlined art ([`linking_design_masks`]), the
