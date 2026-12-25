@@ -453,6 +453,8 @@ impl CanvasTool for SessionTool<'_> {
         }
         if sampler || !intercepted {
             dispatch(&mut app, &ev, self.view);
+            // An Alt-press that sizes the brush, and a press a running script refused, began no stroke.
+            app.canvas.brush_press = app.session.tool_wants_ticks() && !app.session.script_running();
         }
         if let Some(pick) = tabs_pick {
             pick.apply_if_shown(&mut app);
@@ -1156,14 +1158,17 @@ const REST_SLOP: f64 = 2.0;
 
 /// Works on with a tool that keeps working while the button is held (Twirl, Pucker, Bloat), after the host's pass, and
 /// asks for the next pass. Only the press the canvas gave the tool counts: a pan, or a press an agent sent the session,
-/// does not. `pointer` is the pointer in this pass, before the pass scrolls the view.
+/// also while the button is down on the canvas, does not. `pointer` is the pointer in this pass, before the pass
+/// scrolls the view.
 ///
 /// The brush works on once the pointer has rested at one point of the document for [`HOLD_EVERY`], so a click whose
-/// pointer slips stays one application. A pass in which the pointer or the view moved gives no time: how long the
-/// pointer rested in it is not known. The time is the pass clock's, so a frame's later passes add none.
+/// pointer slips stays one application. A pass in which the pointer or the view moved gives no time, also when the
+/// pointer came back within it: how long the pointer rested in it is not known. The hold starts over then. The time is
+/// the pass clock's, so a frame's later passes add none.
 fn work_held_brush(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, view: ViewInfo, pointer: Option<PointerEvent>) {
     let last = app.canvas.brush_rest.take();
-    if !app.session.tool_wants_ticks() || app.canvas.grab.is_none() || !ToolHost::in_gesture(ui.ctx(), pass.id) {
+    let pressed = app.canvas.brush_press && app.canvas.grab.is_some() && ToolHost::in_gesture(ui.ctx(), pass.id);
+    if !pressed || !app.session.tool_wants_ticks() {
         return;
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
@@ -1171,24 +1176,30 @@ fn work_held_brush(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, view: Vie
     if app.session.script_running() || app.session.plugin_calls_open() {
         return;
     }
-    let Some(pointer) = pointer else { return };
-    let Some((at, rested)) = last.filter(|(at, _)| at.distance(pointer.pos) * view.zoom < REST_SLOP) else {
-        app.canvas.brush_rest = Some((pointer.pos, 0.0));
+    let (Some(pointer), Some(space)) = (pointer, pass.space) else { return };
+    let shown = super::ViewKey::of(&space.view);
+    let rests = |at: Point| {
+        let near = |pos: Point| at.distance(pos) * view.zoom < REST_SLOP;
+        near(pointer.pos)
+            && ui.input(|i| i.events.iter().all(|event| !matches!(event, egui::Event::PointerMoved(pos) if !near(space.view.to_doc(*pos)))))
+    };
+    let Some((at, _, rested)) = last.filter(|(at, seen, _)| *seen == shown && rests(*at)) else {
+        app.canvas.brush_rest = Some((pointer.pos, shown, 0.0));
         return;
     };
-    let elapsed = craft::ui::runtime::frame::pass_elapsed(ui.ctx()).min(MAX_HELD_SECS);
-    let total = rested + elapsed;
-    app.canvas.brush_rest = Some((at, total));
-    // A hair under the period, as the tool counts it.
-    let settled = HOLD_EVERY - 1e-9;
-    if total < settled {
+    let total = rested + craft::ui::runtime::frame::pass_elapsed(ui.ctx()).min(MAX_HELD_SECS);
+    app.canvas.brush_rest = Some((at, shown, total));
+    // The tool gets whole periods only, so it keeps no part of one when the hold starts over. A hair over, as the tool
+    // counts them.
+    let periods = |secs: f64| ((secs + 1e-9) / HOLD_EVERY).floor();
+    let due = periods(total) - periods(rested);
+    if due < 1.0 {
         return;
     }
     // The host gives no drag while the pointer rests or stays within the click distance: the tool gets the point where
     // the pointer rests and the pressure the pen has now.
     dispatch(app, &PointerEvent { kind: PointerKind::Drag, ..pointer }, view);
-    let held = if rested < settled { total } else { elapsed };
-    let r = app.session.tool_tick(held, view);
+    let r = app.session.tool_tick(due * HOLD_EVERY, view);
     apply_requests(app, r);
 }
 
@@ -1349,6 +1360,11 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     }
     let before = (ev.kind == PointerKind::Down).then(|| app.session.active().map(|d| (d.uid, d.selection.objects.clone()))).flatten();
     let r = app.session.pointer(ev, view);
+    // This press began a stroke that takes the time held; the canvas marks its own after this. The stroke before goes on
+    // when a running script refused the press or its Alt sizes the brush.
+    if ev.kind == PointerKind::Down && app.session.tool_wants_ticks() && !app.session.script_running() {
+        app.canvas.brush_press = false;
+    }
     sync_artboard(app);
     match ev.kind {
         PointerKind::Down => {

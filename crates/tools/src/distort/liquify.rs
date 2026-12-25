@@ -929,6 +929,7 @@ impl Tool for LiquifyTool {
                 vec![]
             }
             PointerKind::Down => {
+                self.sizing = None;
                 self.points = vec![sample];
                 self.pressure = sample.1;
                 self.active = true;
@@ -1080,8 +1081,9 @@ impl Tool for LiquifyTool {
         self.points.extend(std::iter::repeat_n((at, self.pressure), (n as usize).min(room)));
         self.preview(cx)
     }
+    /// Not while an Alt-drag sizes the brush, also when it began during a stroke.
     fn wants_ticks(&self) -> bool {
-        self.active && self.params.kind.holds()
+        self.active && self.sizing.is_none() && self.params.kind.holds()
     }
 }
 
@@ -1325,6 +1327,32 @@ mod tests {
             t.pointer(&c, &ev(PointerKind::Drag, 200.0, 200.0, alt));
             assert!(t.pointer(&c, &ev(PointerKind::Up, 200.0, 200.0, alt)).is_empty(), "{tool}");
             assert_eq!((t.params.width, t.params.height), size, "{tool}");
+        }
+    }
+
+    /// An Alt-press during a stroke, as another source of input can send one, sizes the brush: the stroke takes no time
+    /// held until the sizing ends.
+    #[test]
+    fn a_stroke_takes_no_held_time_while_alt_sizes_the_brush() {
+        use crate::testutil::{cx, doc_with_rect, paint};
+        let (d, id) = doc_with_rect();
+        let s = vectorcraft_doc::Selection { objects: vec![id], ..Default::default() };
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let alt = Mods { alt: true, ..Default::default() };
+        for tool in ["twirl", "pucker", "bloat"] {
+            let mut t = LiquifyTool::new(tool);
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 190.0, 150.0));
+            assert!(t.wants_ticks(), "{tool}: a stroke");
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(alt));
+            assert!(!t.wants_ticks() && t.tick(&c, 1.0).is_empty(), "{tool}: Alt sizes the brush");
+            t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 150.0).with_mods(alt));
+            assert!(t.busy() && t.wants_ticks(), "{tool}: the stroke goes on");
+            // A press without Alt begins a stroke, also when the sizing had no release.
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(alt));
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 190.0, 150.0));
+            assert!(t.wants_ticks(), "{tool}: a stroke after a sizing with no release");
+            assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 190.0, 150.0)), vec![Action::Commit], "{tool}: its release ends it");
         }
     }
 }

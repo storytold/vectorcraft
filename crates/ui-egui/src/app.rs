@@ -191,6 +191,7 @@ impl VectorcraftApp {
                 carry_target: None,
                 last_drag: None,
                 brush_rest: None,
+                brush_press: false,
                 escaped_press: false,
                 press_selection: None,
                 pressed_at: None,
