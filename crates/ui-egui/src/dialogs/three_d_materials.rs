@@ -217,7 +217,7 @@ fn library(ui: &mut Ui, data: &Data, apply: bool) -> Option<Action> {
     let mut action = None;
     let Some(doc) = data.doc.clone() else { return action };
     let source_drawing = data.document;
-    let names: Vec<String> = doc.symbols.iter().map(|s| s.name.clone()).collect();
+    let names: Vec<String> = doc.listed_symbols().map(|s| s.name.clone()).collect();
     let keys = crate::panels::symbols::document_symbols(&doc, data.revision);
     let source = keyed(&names[..], |name: &String| name.clone()).with_text(|name| Cow::Borrowed(name.as_str()));
     let drop_art = DropAction::<PanelDrag>::new(move |drag| source_drawing.is_some_and(|(uid, reverts)| drag.artwork_for(uid, reverts).is_some()));

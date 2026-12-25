@@ -21,8 +21,10 @@ use vectorcraft_doc::{
 };
 
 use super::blends::LiveBlend;
+use super::copies::long_text;
 use super::envelopes::Record;
 use super::meshes::StyledMesh;
+use super::on_path::OnPathMark;
 use super::{Writer, Xy, blend_code, clip_path, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
@@ -1332,12 +1334,12 @@ impl Writer<'_> {
     /// for the whole group. Its opacity mask is such a part, because the pieces alone may leave room
     /// for it. Groups in one another's masks aren't each tried again.
     fn with_applied_style(&mut self, n: &Node, applied: &Node, name: &str) -> bool {
-        let left_out = self.left_out;
+        let charges = self.charges();
         if self.styled_object(n, applied, name, None, None) {
             return true;
         }
         // Without room for its two groups, nothing was written.
-        self.left_out = left_out;
+        self.forget_left_out(charges);
         self.applied_groups.remove(&n.id);
         false
     }
@@ -1536,13 +1538,13 @@ impl Writer<'_> {
             self.warn(super::OBJECT_LIMIT);
             return false;
         }
-        let left_out = self.left_out;
+        let charges = self.charges();
         self.objects += STYLED_INSTANCE;
         let live = self.live_instance(orig, symbol, xf);
         self.objects -= STYLED_INSTANCE;
         if !live {
             // A definition that doesn't fit is tried again when the instance is written without a style.
-            self.left_out = left_out;
+            self.forget_left_out(charges);
         }
         live
     }
@@ -1605,18 +1607,18 @@ impl Writer<'_> {
     /// a placed file with its path, folder and preview; type as the text object of its story,
     /// `typed`; a gradient mesh, blend or envelope live, as `live` holds it, without the state block
     /// that would end what follows it), its name, opacity mask and variables ([`Self::own_level`]);
-    /// then `1 (name) XW`. A
+    /// then `1 (name) XW`. The look of a group with Pathfinder effects is its [`pieces`]. A
     /// group, symbol instance, gradient mesh, blend or envelope whose look, object and mask don't all
-    /// fit within the object limit, or whose mask has a gradient without room for it
+    /// fit within the limits, or whose mask has a gradient without room for it
     /// ([`Self::gradients_flat`]), and a group holding a member that isn't written as itself
     /// ([`Self::member_lost`]), is taken out again ([`Self::undo_style`]; false), to be written without
     /// a style.
-    /// The look's group and the object itself are counted first ([`Self::take_objects`]), and an
-    /// image written before is checked against the limit on image data after writing: without room
-    /// for the objects or for all the image's pixels, the object is left out (false; with `live`, or
-    /// when it is a group that holds type, it is written without a style), and
-    /// counts neither as written with its graphic style nor as written with a brush on its stroke.
-    /// An image written as an image takes one of the reader's checks ([`Self::check_left`]).
+    /// The look's group, the object itself and in a copy of art the style's name are counted first
+    /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
+    /// after writing: without room for the objects, the name or all the image's pixels, the object is
+    /// left out (false; with `live`, or when it is a group that holds type, it is written without a
+    /// style), and counts neither as written with its graphic style nor as written with a brush on its
+    /// stroke. An image written as an image takes one of the reader's checks ([`Self::check_left`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>, live: Option<&LiveArt>) -> bool {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1636,13 +1638,13 @@ impl Writer<'_> {
         // the object is written.
         let typed_art = twice && holds_type(orig);
         if typed_art {
-            let left_out = self.left_out;
+            let charges = self.charges();
             vectorcraft_doc::swatches::walk_with_masks(orig, &mut |m| {
                 if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
                     self.define_symbol(symbol);
                 }
             });
-            self.left_out = left_out;
+            self.forget_left_out(charges);
         }
         let start = twice.then(|| self.style_start());
         let copied = if let NodeKind::Image(im) = &orig.kind {
@@ -1653,7 +1655,7 @@ impl Writer<'_> {
             false
         };
         let charges = self.charges();
-        if !self.take_objects(1 + own) {
+        if !self.take_art(1 + own, long_text(name.len())) {
             // One object, such as a mesh, may still fit without its look, and so may a group whose
             // symbols took room.
             if let Some(start) = start.filter(|_| live.is_some() || typed_art) {
@@ -1810,7 +1812,7 @@ impl Writer<'_> {
             self.root_entries = root_entries.flatten();
             self.instance_entries = instance_entries.flatten();
             self.blend_role = blend_role.flatten();
-            self.left_out = charges.left_out + 1;
+            (self.left_out, self.left_out_anchors) = (charges.left_out + 1, charges.left_out_anchors);
             self.warn(super::images::IMAGE_DATA);
             return false;
         }
@@ -1898,11 +1900,11 @@ impl Writer<'_> {
             texts: self.texts.written(),
             state: (self.state, self.gs),
             blends: self.blend_budget,
-            gradients: (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat, self.gradients_limited),
+            on_path: self.on_path_mark(),
             brushed: self.brush_set.live_written,
+            gradients: (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat, self.gradients_limited),
             taken_out: self.taken_out.len(),
             warned: FITS_ONCE.map(|note| self.warnings.iter().any(|w| w == note)),
-            on_path: self.on_path_mark(),
         }
     }
 
@@ -1926,7 +1928,7 @@ impl Writer<'_> {
         }
         self.on_path_back(start.on_path, defines);
         self.give_back(start.charges, &lines);
-        self.left_out = start.charges.left_out;
+        self.forget_left_out(start.charges);
         self.bound.truncate(bound);
         self.assets_back(assets);
         // A definition written since may name some of the stories and hold brushed strokes; none holds a
@@ -2061,21 +2063,21 @@ struct StyleStart {
     state: (Option<(bool, bool)>, Option<Xy>),
     /// What was left of the reader's budget for blends.
     blends: usize,
+    /// The Objects on Path groups ([`super::on_path`]).
+    on_path: OnPathMark,
+    /// How many objects were written with a brush on a stroke held by an art style.
+    brushed: usize,
     /// Whether gradients had been written as art of their own, freeform ones among them, and how many
     /// as their average color ([`Writer::gradients_flat`], [`Writer::gradients_limited`]).
     gradients: (bool, bool, usize, usize),
-    /// How many objects were written with a brush on a stroke held by an art style.
-    brushed: usize,
     /// How many members had been taken out ([`Writer::taken_out`]).
     taken_out: usize,
     /// Which of the warnings [`FITS_ONCE`] had been given.
     warned: [bool; FITS_ONCE.len()],
-    /// The Objects on Path groups ([`super::on_path`]).
-    on_path: super::on_path::OnPathMark,
 }
 
-/// What a gradient mesh, blend or envelope is written live with ([`Writer::live_art`]): the mesh
-/// with its record, or the blend or envelope without its effects and what its data holds.
+/// What a gradient mesh, blend or envelope is written live with ([`Writer::live_art`]): the mesh with
+/// its record, or the blend or envelope without its effects and what its data holds.
 enum LiveArt {
     Mesh(StyledMesh),
     Blend(Node, LiveBlend),

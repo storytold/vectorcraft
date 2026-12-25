@@ -13,12 +13,12 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vectorcraft_doc::{Artboard, CanvasKind, Guide, NodeId, TypeFragment, Unit};
+use vectorcraft_doc::{Artboard, CanvasKind, Guide, NodeId, SymbolVariant, TypeFragment, Unit};
 
 #[cfg(feature = "craft-objects")]
 use craft_objects::Report;
 
-use super::{Clipboard, SourceLayer, SymbolOptions};
+use super::{Clipboard, NormalType, SourceLayer, SymbolOptions};
 #[cfg(feature = "craft-objects")]
 use super::{OBJECTS, objects};
 use crate::cmd::{Result, bad};
@@ -44,6 +44,9 @@ const CMD: &str = "clipboard.private";
 struct Side {
     /// The symbols whose Symbol Options the document keeps.
     symbol_options: Vec<String>,
+    /// Which symbols are variants of a dynamic symbol; missing from a copy that holds none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    symbol_variants: BTreeMap<String, SymbolVariant>,
     source_artboard: Option<Rect>,
     source_layers: Vec<Option<(Vec<NodeId>, Vec<String>)>>,
     /// The process [`Self::source_doc`] belongs to ([`process_tag`](super::process_tag)).
@@ -56,6 +59,9 @@ struct Side {
     colors_converted: bool,
     units: Unit,
     type_range: Option<TypeFragment>,
+    /// Left out by versions that do not write it.
+    #[serde(default)]
+    normal_type: NormalType,
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
@@ -111,6 +117,7 @@ impl Clipboard {
         }
         let side = Side {
             symbol_options: self.symbol_options.keys().cloned().collect(),
+            symbol_variants: self.symbol_variants.clone(),
             source_artboard: self.source_artboard,
             source_layers: self.source_layers.iter().map(|l| l.as_ref().map(|l| (l.ids.clone(), l.names.clone()))).collect(),
             process,
@@ -122,6 +129,7 @@ impl Clipboard {
             colors_converted: self.colors_converted,
             units: self.units,
             type_range: self.type_range.as_deref().cloned(),
+            normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
         };
         let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
@@ -185,6 +193,7 @@ impl Clipboard {
         let here = Clipboard {
             images: d.images.clone(),
             symbol_options,
+            symbol_variants: side.symbol_variants,
             source_artboard: side.source_artboard,
             source_layers: side.source_layers.into_iter().map(|l| l.map(|(ids, names)| SourceLayer { ids, names })).collect(),
             source_doc: side.source_doc.filter(|_| side.process == super::process_tag()),
@@ -196,6 +205,7 @@ impl Clipboard {
             units: side.units,
             dont_fill_open_paths: d.setup.dont_fill_open_paths,
             type_range: side.type_range.map(Arc::new),
+            normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),
             source_canvas: side.source_canvas,
             ..Clipboard::default()
@@ -276,6 +286,13 @@ mod tests {
             source_artboard: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
             source_layers: vec![Some(SourceLayer { ids: vec![NodeId(7)], names: vec!["Art".into()] }), None],
             source_doc: Some(3),
+            symbol_variants: BTreeMap::from([(
+                "Card [0: Star]".to_string(),
+                SymbolVariant {
+                    of: "Card".into(),
+                    swaps: vec![vectorcraft_doc::SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [0.5, 2.0] }],
+                },
+            )]),
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
