@@ -12,8 +12,8 @@ use crate::solids::graphics::map_art::{MapSource, MeshMaps};
 use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
-    Build, Profile, Scope, is_container, members, object_profile, object_shapes, own_shape, past_effect, profile, reshape_members, resolve_for,
-    solid_members, solid_paints, solid_shapes, union_bounds, without_instance_pathfinder,
+    Build, Profile, Scope, built_group, is_container, members, object_profile, object_shapes, own_shape, past_effect, profile, reshape_members,
+    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_instance_pathfinder,
 };
 use crate::util::{flag, num, text};
 use crate::{GeomContext, is_geometry, merged_params};
@@ -1652,22 +1652,13 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
         return None;
     }
     if let Some(image) = image {
-        let mut art = n.clone();
-        // The first piece of the art is drawn, unlike a Shaper group's first member.
-        art.extras_mut().shaper = None;
-        art.kind = NodeKind::Group { children: vec![image], clip: false };
-        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index, n.id.0), ..Default::default() }.into();
-        return Some(art);
+        return Some(built_group(n, index, vec![image]));
     }
     if crate::solids::renders_wireframe(fx) {
         // In wireframe mode the edges of every member's faces, with no shadow.
         let paths =
             shapes.iter().filter(|s| surface_item(&s.items).is_some() && !s.scopes.iter().any(|s| s.exclude_effect_paint)).map(|s| (&s.path, s.rule));
-        let mut art = n.clone();
-        art.extras_mut().shaper = None;
-        art.kind = NodeKind::Group { children: vec![wire_art(n.id, paths, b, fx, options)?], clip: false };
-        art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index, n.id.0), ..Default::default() }.into();
-        return Some(art);
+        return Some(built_group(n, index, vec![wire_art(n.id, paths, b, fx, options)?]));
     }
     let expand = expand && !n.appearance.effects.iter().skip(index + 1).any(|e| e.visible && is_geometry(&e.id));
     let mut copies = Copies::default();
@@ -1849,12 +1840,7 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
     // One shadow for every member's surface, behind them all.
     let mut children = children;
     children.splice(0..0, group_shadow(n.id, fx, shapes, b, options, kept).ok()?);
-    let remaining = past_effect(&n.appearance.effects, index, n.id.0);
-    let mut art = n.clone();
-    art.extras_mut().shaper = None;
-    art.kind = NodeKind::Group { children, clip: false };
-    art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
-    Some(art)
+    Some(built_group(n, index, children))
 }
 
 #[cfg(test)]

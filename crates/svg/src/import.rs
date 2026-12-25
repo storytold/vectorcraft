@@ -19,8 +19,8 @@ use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, fn
 use css::XNode;
 use text::TextSlots;
 
-pub use depth::MAX_ELEMENT_DEPTH;
 pub(crate) use depth::xml_too_deep;
+pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
 pub(crate) use fx::BLEND;
@@ -50,7 +50,7 @@ pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
-use prepass::{Extras, Label, labels, prepass};
+use prepass::{Extras, Label, MAX_STYLES, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
@@ -64,6 +64,7 @@ mod foreign_object;
 mod fx;
 mod linear_rgb;
 mod nesting;
+mod scan;
 mod server_transform;
 mod symbol_units;
 mod text;
@@ -138,8 +139,9 @@ impl<'t> Source<'t> {
                 }
             }
         }
-        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml);
-        let Some(variables::Resolved { svg, warnings, unread }) = resolved else { return Ok(source) };
+        let mut room = MAX_STYLES;
+        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
+        let Some(variables::Resolved { svg, warnings, unread, .. }) = resolved else { return Ok(source) };
         Ok(match Source::of(svg) {
             Ok(resolved) => {
                 source.unread.extend(unread);
@@ -199,8 +201,8 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 }
 
 /// The SVG filters of SVG text `svg` ([`vectorcraft_effects::svg_filter::filters_of`]), read with
-/// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
-/// out the names `taken` says.
+/// the limits on depth, entities, elements and styles that [`import`] reads documents with: up to
+/// `room`, leaving out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
     let mut texts = Texts::default();
     let Source { svg, xml, .. } = Source::read(svg, &mut texts)?;
