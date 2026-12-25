@@ -1232,13 +1232,18 @@ impl Writer<'_> {
             let any = n.appearance.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal);
             return BlendsInside { any, sole: if any { self.sole_blend(n) } else { None }, knockout: false, masked: false };
         }
-        let any = n.blends_through_with(&mut |c| self.blends_of(c).any);
+        // The guides in it are not written. A clipping path can be one, and can paint.
+        let clips = n.clips();
+        let written = |(i, c): &(usize, &Arc<Node>)| !c.is_guide() || (clips && *i == 0);
+        let members: Vec<Arc<Node>> = n.children().into_iter().flatten().enumerate().filter(written).map(|(_, c)| c.clone()).collect();
+        let mut inside = |c: &Arc<Node>| self.blends_of(c).any;
+        let any = if n.children().is_some() { Node::children_blend(&members, &mut inside) } else { n.blends_through_with(&mut inside) };
         let mut found = BlendsInside { any, sole: None, knockout: false, masked: false };
         if !any {
             return found;
         }
         found.sole = self.sole_blend(n);
-        for c in n.children().into_iter().flatten().filter(|c| c.visible && !c.isolate) {
+        for c in members.iter().filter(|c| c.visible && !c.isolate) {
             let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
             if masked || c.is_container() {
                 let inner = self.blends_of(c);
@@ -1307,37 +1312,48 @@ impl Writer<'_> {
     /// Gives warning `w` about the blend modes of the art being written, unless that is hidden. In a
     /// shared definition, the objects that show it give it ([`Self::shared_art`]).
     fn warn_blends(&mut self, w: &'static str) {
+        self.warn_blends_of(w, self.lowest);
+    }
+
+    /// [`Self::warn_blends`] for art that is the lowest in the shared definition being written, or not
+    /// ([`Writer::lowest`]).
+    fn warn_blends_of(&mut self, w: &'static str, lowest: bool) {
         if self.hidden {
             return;
         }
         match &mut self.definition_blends {
-            Some(found) if found.contains(&w) => {}
-            Some(found) => found.push(w),
+            Some(found) if found.contains(&(w, lowest)) => {}
+            Some(found) => found.push((w, lowest)),
             None => self.warn(w),
         }
     }
 
     /// Writes the art of shared definition `id`, a symbol or a pattern, for the object being written.
     /// The art is written once, for a hidden object or a visible one, so the warnings about its blend
-    /// modes are kept for every object that shows it ([`Self::warn_shared_blends`]).
-    pub(super) fn shared_art<T>(&mut self, id: &str, write: impl FnOnce(&mut Self) -> T) -> T {
+    /// modes are kept for every object that shows it ([`Self::warn_shared_blends`], which takes
+    /// `isolated`).
+    pub(super) fn shared_art<T>(&mut self, id: &str, isolated: bool, write: impl FnOnce(&mut Self) -> T) -> T {
         let hidden = std::mem::take(&mut self.hidden);
+        let lowest = std::mem::replace(&mut self.lowest, true);
         let enclosing = self.definition_blends.replace(vec![]);
         let art = write(self);
-        self.hidden = hidden;
+        (self.hidden, self.lowest) = (hidden, lowest);
         let found = std::mem::replace(&mut self.definition_blends, enclosing).unwrap_or_default();
         if !found.is_empty() {
             self.shared_blends.insert(id.to_string(), found);
-            self.warn_shared_blends(id);
+            self.warn_shared_blends(id, isolated);
         }
         art
     }
 
     /// Gives the warnings about the blend modes in shared definition `id` for the object being
-    /// written, which shows it.
-    pub(super) fn warn_shared_blends(&mut self, id: &str) {
-        for w in self.shared_blends.get(id).cloned().unwrap_or_default() {
-            self.warn_blends(w);
+    /// written, which shows it. With nothing below it there (`isolated`), those of the lowest art are
+    /// left out.
+    pub(super) fn warn_shared_blends(&mut self, id: &str, isolated: bool) {
+        for (w, lowest) in self.shared_blends.get(id).cloned().unwrap_or_default() {
+            if !(lowest && isolated) {
+                self.warn_blends_of(w, lowest && self.lowest);
+            }
         }
     }
 
@@ -1775,7 +1791,7 @@ impl Writer<'_> {
         // What `blends_of` finds needs no other search, and an element without any holds no other
         // group that blends: the art of each is searched for symbols, brushes and inline art once.
         let inside = |c: &Arc<Node>| !c.isolate && (self.blends_of(c).any || self.holds_blend(&[c]));
-        let blends: Vec<bool> = elements.iter().map(|c| c.blend != BlendMode::Normal || inside(c)).collect();
+        let blends: Vec<bool> = elements.iter().map(|c| !c.is_guide() && (c.blend != BlendMode::Normal || inside(c))).collect();
         let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let plan = self.knockout_plan(&all, &blends)?;
         let enclosing = std::mem::replace(&mut self.knockout, true);
@@ -2331,8 +2347,8 @@ impl Writer<'_> {
         // Hidden art and guides beside the one member a group paints leave `wrapped` to that one
         // ([`sole_member`]).
         let kept = (!n.visible || n.is_guide()).then_some(self.wrapped);
-        let hidden = self.hidden;
-        self.hidden |= !n.visible;
+        let (hidden, lowest) = (self.hidden, self.lowest);
+        self.hidden |= !n.visible || n.is_guide();
         let layer = usize::from(n.is_layer());
         self.layer_nest += layer;
         match n.url().filter(|_| n.visible && !self.anonymous) {
@@ -2349,7 +2365,7 @@ impl Writer<'_> {
             None => self.node_body(n),
         }
         self.layer_nest -= layer;
-        self.hidden = hidden;
+        (self.hidden, self.lowest) = (hidden, lowest);
         if let Some(kept) = kept {
             self.wrapped = kept;
         }
@@ -2369,6 +2385,8 @@ impl Writer<'_> {
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
         self.wrapped = member_over_nothing(n, isolated);
+        // The elements of a knockout group don't blend with each other.
+        self.lowest &= blending.is_some() || sole_member(n).is_some();
         self.group_children(n, children, blending.as_ref());
         self.wrapped = false;
         self.depth -= 1;
@@ -2392,6 +2410,8 @@ impl Writer<'_> {
         if has_raster(&n.appearance.effects) {
             return self.filtered(n, isolated);
         }
+        // Brush art and inline graphics can be over the object's other paint.
+        self.lowest &= !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
         match &n.kind {
             NodeKind::Layer { template: true, .. } => {}
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
@@ -2412,6 +2432,7 @@ impl Writer<'_> {
                 let id = self.id_attr(n);
                 let a = self.attrs(&self.group_props(n));
                 self.warn_lost_blends(n, isolated);
+                self.lowest &= sole_member(n).is_some();
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
@@ -2547,6 +2568,9 @@ impl Writer<'_> {
                 if self.symbol_nest > MAX_SYMBOL_NEST {
                     return;
                 }
+                // Whether the symbol's art has nothing below it. The canvas looks for no blend modes in
+                // the art of an instance, so it isolates the instances that SVG isolates.
+                let isolated = isolated || n.isolate || svg_isolates(n) || self.over_nothing();
                 'instance_art: {
                     let id = self.id_attr(n);
                     let a = self.attrs(&css::transparency(n));
@@ -2572,7 +2596,9 @@ impl Writer<'_> {
                         self.depth += 1;
                         let knockout = std::mem::take(&mut self.knockout);
                         self.symbol_nest += 1;
+                        self.wrapped = isolated;
                         self.node(&art);
+                        self.wrapped = false;
                         self.symbol_nest -= 1;
                         self.knockout = knockout;
                         self.depth -= 1;
@@ -2584,7 +2610,7 @@ impl Writer<'_> {
                     let stroke_xf = self.stroke_instance_xf * *xf;
                     // The type inside the instances around it is sized by them too.
                     let inline = inline.map(|scale| scale * self.stroke_instance_xf.determinant().abs().sqrt());
-                    if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline) {
+                    if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline, isolated) {
                         let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
                         self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
                         break 'instance_art;
@@ -2627,7 +2653,9 @@ impl Writer<'_> {
                     // The symbol's art is the instance's own picture, outside any knockout around it.
                     let knockout = std::mem::take(&mut self.knockout);
                     self.symbol_nest += 1;
+                    self.wrapped = isolated;
                     self.node(&art);
+                    self.wrapped = false;
                     self.symbol_nest -= 1;
                     self.knockout = knockout;
                     self.depth -= 1;
@@ -2661,8 +2689,17 @@ impl Writer<'_> {
     /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
     /// art. When trimming, check stroke placement even when writing into a transformed definition.
     /// `inline` is what the strokes in the art of an inline graphic scale by: art with strokes of its
-    /// own is shared only where the `<use>` scales them by as much.
-    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: Option<f64>) -> Option<String> {
+    /// own is shared only where the `<use>` scales them by as much. `isolated`: the instance's art has
+    /// nothing below it.
+    fn symbol_use(
+        &mut self,
+        sym: &vectorcraft_doc::Symbol,
+        inst: &Node,
+        xf: Affine,
+        stroke_xf: Affine,
+        inline: Option<f64>,
+        isolated: bool,
+    ) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() {
             return None;
@@ -2723,7 +2760,7 @@ impl Writer<'_> {
             }
             self.pattern_reach = self.pattern_reach.max(self.pattern_nest + written.nesting.levels);
             let id = written.id.clone();
-            self.warn_shared_blends(&id);
+            self.warn_shared_blends(&id, isolated);
             return Some(id);
         }
         // The art in symbol space, as its own picture: no knockout or knockout masks around it,
@@ -2747,7 +2784,7 @@ impl Writer<'_> {
         let masks = std::mem::take(&mut self.masks);
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
         let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
-        let art = self.shared_art(&id, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
+        let art = self.shared_art(&id, isolated, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
         let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
         self.pattern_reach = self.pattern_reach.max(reach);
         self.masks = masks;

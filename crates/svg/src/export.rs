@@ -249,6 +249,7 @@ fn write(
         knockout_through: false,
         wrapped: false,
         hidden: false,
+        lowest: false,
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
@@ -585,14 +586,18 @@ struct Writer<'a> {
     /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
     /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
     wrapped: bool,
-    /// Whether the object being written is hidden or in a hidden one. The art of a shared definition
-    /// starts as visible ([`Writer::shared_art`]).
+    /// Whether the object being written is hidden or a guide, or in one that is. The art of a shared
+    /// definition starts as visible ([`Writer::shared_art`]).
     hidden: bool,
+    /// While the art of a shared definition is written: whether the definition paints nothing below
+    /// the object being written, so that it blends only with what is below a use of the definition.
+    lowest: bool,
     /// While the art of a shared definition is written: the warnings of [`Writer::warn_blends`]
-    /// about it, which each visible use of the definition gives.
-    definition_blends: Option<Vec<&'static str>>,
+    /// about it, each with [`Writer::lowest`]. The visible uses of the definition give them, but
+    /// those of the lowest art only where something is below the use.
+    definition_blends: Option<Vec<(&'static str, bool)>>,
     /// Those warnings by the id of the definition, for the ones that have any.
-    shared_blends: HashMap<String, Vec<&'static str>>,
+    shared_blends: HashMap<String, Vec<(&'static str, bool)>>,
     /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
     /// kept with it, so no other one takes the address.
     blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,

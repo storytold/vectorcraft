@@ -405,7 +405,7 @@ impl Writer<'_> {
         if let Some((id, nesting)) = self.patterns.get(&key).and_then(|defs| defs.iter().find(|(_, nesting)| nesting.serves(nest))) {
             self.pattern_reach = self.pattern_reach.max(nest + nesting.levels);
             let id = id.clone();
-            self.warn_shared_blends(&id);
+            self.warn_shared_blends(&id, true);
             return Some(id);
         }
         // Only a pattern that paints nothing gets here this deep.
@@ -434,8 +434,11 @@ impl Writer<'_> {
         self.pattern_nest += 1;
         // The tile is its own picture: no knockout mask is around its art.
         let saved_levels = std::mem::take(&mut self.knockout_levels);
-        self.shared_art(&id, |w| {
-            for o in def.offsets_covering(Rect::new(0.0, 0.0, pw, ph)) {
+        self.shared_art(&id, true, |w| {
+            let offsets = def.offsets_covering(Rect::new(0.0, 0.0, pw, ph));
+            // Another object or copy in the tile can be below the art.
+            w.lowest = offsets.len() == 1 && def.art.iter().filter(|a| a.visible && !a.is_guide()).count() == 1;
+            for o in offsets {
                 w.xf = def.instance_xf(o);
                 for a in &def.art {
                     w.node(a);
