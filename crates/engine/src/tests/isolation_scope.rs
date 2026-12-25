@@ -212,33 +212,55 @@ fn knife_cuts_the_isolated_member_of_a_compound_path() {
     assert!(node(&s, b) == kept, "the other path changed");
 }
 
+/// Makes a compound path of `paths` with fill rule `rule`, with every contour running the way it is
+/// given. Returns the compound path and its members.
+fn compound_as_drawn<const N: usize>(s: &mut Session, paths: [&str; N], rule: craft_geom::FillRule) -> (NodeId, [NodeId; N]) {
+    use vectorcraft_doc::NodeKind;
+    let ids = paths.map(|d| id_of(&run(s, "path.create", json!({ "d": d }))));
+    let drawn = ids.map(|id| node(s, id).unwrap().path_data().unwrap().clone());
+    run(s, "select.set", json!({"ids": ids.map(|id| id.0).as_slice()}));
+    let g = id_of(&run(s, "object.compoundPath.make", json!({})));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Compound { rule: r, .. } = &mut doc.node_mut(g).unwrap().kind else { panic!("not a compound path") };
+    *r = rule;
+    for (id, outline) in ids.into_iter().zip(drawn) {
+        let NodeKind::Path { path, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("not a path") };
+        *path = outline;
+    }
+    (g, ids)
+}
+
+/// Compound path `g` of paths `a` and `b` ([`compound_as_drawn`]), with `a` isolated. Returns `g` and `b`.
+fn compound_with_isolated_member(s: &mut Session, a: &str, b: &str, rule: craft_geom::FillRule) -> (NodeId, NodeId) {
+    let (g, [a, b]) = compound_as_drawn(s, [a, b], rule);
+    run(s, "object.isolate", json!({"id": a.0}));
+    (g, b)
+}
+
+/// Whether compound path `g` fills each of `points` under `rule`.
+fn compound_fills<const N: usize>(s: &Session, g: NodeId, rule: craft_geom::FillRule, points: [(f64, f64); N]) -> [bool; N] {
+    let whole = node(s, g).unwrap();
+    let subpaths = whole.children().unwrap().iter().flat_map(|n| n.path_data().unwrap().subpaths.clone()).collect();
+    let outline = craft_geom::PathData::new(subpaths).to_bezpath();
+    points.map(|(x, y)| craft_geom::hit::fill_contains(&outline, rule, craft_geom::Point::new(x, y)))
+}
+
 /// Cutting the isolated outer path of a compound path leaves the hole its other member makes empty,
-/// whichever way the outer path runs, and a cut through that hole changes nothing.
+/// whichever way the outer path runs, also when it has a larger square beside it that runs the
+/// other way. A cut through that hole changes nothing.
 #[test]
 fn knife_keeps_the_hole_of_a_compound_path() {
     use craft_geom::FillRule;
-    for outer in ["M100 100H200V200H100Z", "M100 100V200H200V100Z"] {
+    // The hole runs the other way than the square around it, so it is one under both rules.
+    for (outer, hole, pieces) in [
+        ("M100 100H200V200H100Z", "M130 130V170H170V130Z", 2),
+        ("M100 100V200H200V100Z", "M130 130H170V170H130Z", 2),
+        ("M100 100H200V200H100Z M300 100V300H500V100Z", "M130 130V170H170V130Z", 3),
+    ] {
         for fill_rule in [FillRule::EvenOdd, FillRule::NonZero] {
             let mut s = session();
-            let a = id_of(&run(&mut s, "path.create", json!({ "d": outer })));
-            // The hole runs the other way than the outer path, so it is one under both rules.
-            let hole = if outer.contains("100H200V200") { "M130 130V170H170V130Z" } else { "M130 130H170V170H130Z" };
-            let b = id_of(&run(&mut s, "path.create", json!({ "d": hole })));
-            let g = compound(&mut s, a, b);
-            if let vectorcraft_doc::NodeKind::Compound { rule, .. } =
-                &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap().kind
-            {
-                *rule = fill_rule;
-            }
-            run(&mut s, "object.isolate", json!({"id": a.0}));
-            let filled = |s: &Session| {
-                let whole = node(s, g).unwrap();
-                let outline =
-                    craft_geom::PathData::new(whole.children().unwrap().iter().flat_map(|n| n.path_data().unwrap().subpaths.clone()).collect())
-                        .to_bezpath();
-                [(110.0, 110.0), (190.0, 190.0), (145.0, 145.0), (155.0, 155.0)]
-                    .map(|(x, y)| craft_geom::hit::fill_contains(&outline, fill_rule, craft_geom::Point::new(x, y)))
-            };
+            let (g, b) = compound_with_isolated_member(&mut s, outer, hole, fill_rule);
+            let filled = |s: &Session| compound_fills(s, g, fill_rule, [(110.0, 110.0), (190.0, 190.0), (145.0, 145.0), (155.0, 155.0)]);
             assert_eq!(filled(&s), [true, true, false, false], "{outer} {fill_rule:?}: before");
             let kept = node(&s, b);
             // Straight through the hole, where the compound path's stroke would show the cut.
@@ -246,7 +268,7 @@ fn knife_keeps_the_hole_of_a_compound_path() {
             assert_eq!(node(&s, g).unwrap().children().unwrap().len(), 2, "{outer} {fill_rule:?}: cut through the hole");
             // Beside the hole.
             run(&mut s, "path.knife", json!({"points": [[80, 115], [220, 115]]}));
-            assert_eq!(node(&s, g).unwrap().children().unwrap().len(), 3, "{outer} {fill_rule:?}: the outer path is two pieces");
+            assert_eq!(node(&s, g).unwrap().children().unwrap().len(), pieces + 1, "{outer} {fill_rule:?}: the pieces and the hole");
             assert_eq!(filled(&s), [true, true, false, false], "{outer} {fill_rule:?}: after");
             assert_eq!(node(&s, b), kept, "{outer} {fill_rule:?}: the hole");
         }
@@ -268,6 +290,80 @@ fn knife_cuts_the_squares_of_a_member_beside_a_hole() {
     let mut heights: Vec<f64> = pieces.map(|n| n.path_data().unwrap().bounds().unwrap().height().round()).collect();
     heights.sort_by(f64::total_cmp);
     assert_eq!(heights, [50.0, 50.0, 100.0], "two halves of the first square and the second one");
+}
+
+/// Two contours of the isolated member share an edge and run opposite ways, so they fill one area.
+/// A hole in the larger one stays empty, in either piece.
+#[test]
+fn knife_keeps_a_hole_beside_a_contour_that_runs_the_other_way() {
+    use craft_geom::FillRule::NonZero;
+    for (hole, inside) in [("M130 120V160H170V120Z", (150.0, 140.0)), ("M130 300V350H170V300Z", (150.0, 325.0))] {
+        let mut s = session();
+        let (g, _) = compound_with_isolated_member(&mut s, "M100 100H200V400H100Z M200 100V200H350V100Z", hole, NonZero);
+        let points = [(110.0, 110.0), (300.0, 150.0), (150.0, 280.0), inside];
+        assert_eq!(compound_fills(&s, g, NonZero, points), [true, true, true, false], "{hole}: before");
+        run(&mut s, "path.knife", json!({"points": [[80, 250], [220, 250]]}));
+        assert_eq!(node(&s, g).unwrap().children().unwrap().len(), 3, "{hole}: two pieces and the hole");
+        assert_eq!(compound_fills(&s, g, NonZero, points), [true, true, true, false], "{hole}: after");
+    }
+}
+
+/// One drag across two members of a compound path, which cross the same place twice one way and
+/// three times the other way. Cutting both would empty it, so the Knife cuts one and warns.
+#[test]
+fn knife_keeps_the_fill_where_it_cuts_two_members_of_a_compound_path() {
+    use craft_geom::FillRule::NonZero;
+    let mut s = session();
+    // The open member keeps the compound path from being cut as one shape.
+    let (twice, thrice) = ("M100 100H200V200H100Z".repeat(2), "M100 100V200H200V100Z".repeat(3));
+    let (g, _) = compound_as_drawn(&mut s, [&twice, &thrice, "M300 100H400V200"], NonZero);
+    run(&mut s, "select.set", json!({"ids": []}));
+    let points = [(150.0, 120.0), (150.0, 180.0)];
+    assert_eq!(compound_fills(&s, g, NonZero, points), [true, true], "before");
+    let cut = run(&mut s, "path.knife", json!({"points": [[80, 150], [220, 150]]}));
+    assert!(cut["warning"].as_str().unwrap().contains("the cut would change what the compound path fills"), "{cut}");
+    assert_eq!(cut["ids"].as_array().unwrap().len(), 2, "{cut}");
+    assert_eq!(compound_fills(&s, g, NonZero, points), [true, true], "after");
+}
+
+/// One piece goes around each point once and all one way. Where the compound path would then fill
+/// another area, the Knife returns an error and changes nothing.
+#[test]
+fn knife_refuses_a_cut_that_changes_the_fill_of_a_compound_path() {
+    use craft_geom::FillRule::NonZero;
+    for (member, other, points) in [
+        // The upper piece has a part that runs each way, with a hole in each.
+        ("M100 100H200V400H100Z M200 100V200H350V100Z", "M130 120V160H170V120Z M230 120H270V160H230Z", [[80, 250], [220, 250]]),
+        // Two outlines on the same spot keep the area filled that the other member goes around the other way.
+        ("M100 100H200V200H100Z M100 100H200V200H100Z", "M130 130V170H170V130Z", [[80, 115], [220, 115]]),
+        // The same with a place that is small beside the outline.
+        ("M100 100H1100V1100H100Z M100 100H1100V1100H100Z", "M130 130V138H138V130Z", [[80, 115], [1120, 115]]),
+    ] {
+        let mut s = session();
+        let (g, _) = compound_with_isolated_member(&mut s, member, other, NonZero);
+        let (before, undo) = (node(&s, g), s.doc().unwrap().history.undo.len());
+        let err = s.execute("path.knife", &json!({ "points": points })).unwrap_err().to_string();
+        assert!(err.contains("the cut would change what the compound path fills"), "{member}: {err}");
+        assert!(node(&s, g) == before, "{member}: the compound path changed");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{member}");
+    }
+}
+
+/// The other member is too complex to tell which holes it makes in the isolated square. The Knife
+/// returns an error and changes nothing.
+#[test]
+fn knife_refuses_a_member_whose_holes_cannot_be_told() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    // 1,500 squares on the same spot: more pairs of overlapping segments than a boolean takes.
+    let b = id_of(&run(&mut s, "path.create", json!({"d": "M300 100H400V200H300Z".repeat(1500)})));
+    let g = compound(&mut s, a, b);
+    run(&mut s, "object.isolate", json!({"id": a.0}));
+    let (before, undo) = (node(&s, g), s.doc().unwrap().history.undo.len());
+    let err = s.execute("path.knife", &json!({"points": [[80, 150], [220, 150]]})).unwrap_err().to_string();
+    assert!(err.contains("the cut cannot be made on this art"), "{err}");
+    assert!(node(&s, g) == before, "the compound path changed");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
 /// A scribble over the art in an isolated group makes the Shaper Group there and stays in isolation
