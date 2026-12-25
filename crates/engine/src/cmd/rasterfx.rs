@@ -691,7 +691,7 @@ pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) 
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
         let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
             let b = b.inflate(r.add_around, r.add_around);
-            ((b.width() * scale).ceil().max(1.0), (b.height() * scale).ceil().max(1.0))
+            (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale))
         });
         // Past Object › Rasterize's limits that image is not made, and the effect's image is.
         if let Some((w, h)) = size
@@ -841,14 +841,12 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
             // color.
             e.image_quad = None;
             (e.colorize, e.colorize_overprint) = (None, false);
-            if matches!(image.kind, NodeKind::Group { .. }) {
-                // A group of images is none of the kinds of group `v` may have been.
-                (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
-                (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
-                (e.compound_shape, e.type_outlines) = (false, false);
-                // Nor does it clip by its members' overlap or come apart on Release.
-                (e.clip_intersect, e.clip_wrapper) = (false, false);
-            }
+            // An image or a group of images is none of the kinds of group `v` may have been.
+            (e.graph, e.shaper, e.dimension, e.flare, e.trace) = (None, None, None, None, None);
+            (e.live_paint_gaps, e.objects_on_path, e.generated) = (None, None, None);
+            (e.compound_shape, e.type_outlines) = (false, false);
+            // Nor does it clip by its members' overlap or come apart on Release.
+            (e.clip_intersect, e.clip_wrapper) = (false, false);
         }
         if matches!(image.kind, NodeKind::Group { .. }) {
             // Its images don't knock each other out.
@@ -1182,7 +1180,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         return Some(prepared);
     }
     if n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
@@ -1274,7 +1272,7 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     }
     if n.visible
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.

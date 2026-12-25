@@ -811,7 +811,7 @@ pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document
     let ids = artwork_of(st);
     let doc = &st.doc;
     let (mut d, bounds) = if page_uses_paths(format) {
-        isolated_with_measure(doc, &ids, "Selection", vectorcraft_render::effect_bounds)
+        isolated_with_measure(doc, &ids, "Selection", vectorcraft_render::export_bounds)
     } else {
         isolated(doc, &ids, "Selection")
     }
@@ -844,12 +844,14 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 
 /// The crop of an export of objects `ids` of `doc` alone ([`isolated`]): the bounds the renderer
 /// measures for what it draws for them, their effects and brush art included
-/// ([`vectorcraft_render::output_bounds`]; symbol instances are measured by their art), with what
-/// the layers and groups that hold them apply (a clipping group or layer is measured by its clip)
-/// and without the template sublayers in them ([`Document::without_template_sublayers`]), `None`
-/// when they have none. An instance of a symbol whose only art is in template layers has none in any
-/// format: like an object on a template layer ([`selected_artwork`]), it is a guide, also for a
-/// legacy version 7 `.ai` file. A clipping path in `ids` has the box of the region it clips to.
+/// ([`vectorcraft_render::output_bounds`]; symbol instances are measured by their art, and type by its
+/// letters and their strokes), with what the layers and groups that hold them apply (a clipping group
+/// or layer is measured by its clip) and without the template sublayers in them
+/// ([`Document::without_template_sublayers`]), `None` when they have none. Objects that are only blank
+/// type have the crop of their layout boxes. An instance of a symbol whose only art is in template
+/// layers has none in any format: like an object on a template layer ([`selected_artwork`]), it is a
+/// guide, also for a legacy version 7 `.ai` file. A clipping path in `ids` has the box of the region it
+/// clips to.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids, vectorcraft_render::output_bounds).1
 }
@@ -887,16 +889,19 @@ impl<'a> ObjectCrops<'a> {
         }
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
-        let crop = vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)?;
+        let crop = vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)
+            .or_else(|| vectorcraft_render::effect_bounds(&self.symbols.unmeasured(), &part))?;
         let plain = if art { vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, &part) } else { None };
         Some((crop, plain.unwrap_or(crop)))
     }
 }
 
-/// The layers of [`isolated`] and their crop according to `measure`. A template layer that holds one
-/// of `ids` shows it, so the crop empties template sublayers once the objects are in their layers. An
-/// instance whose art an appearance reads is measured by the copy of its symbol that the file draws
-/// ([`Document::with_read_symbols_apart`]).
+/// The layers of [`isolated`] and their crop according to `measure`, or by layout boxes when `measure`
+/// finds nothing, as for blank type. A template layer that holds one of `ids` shows it, so the crop
+/// empties template sublayers once the objects are in their layers. An instance whose art an appearance
+/// reads is measured by the copy of its symbol that the file draws
+/// ([`Document::with_read_symbols_apart`]). The file holds only these layers, so the objects that are
+/// left out decide nothing about the symbols that the exported ones show.
 fn isolated_art(
     doc: &Document,
     ids: &[NodeId],
@@ -904,8 +909,10 @@ fn isolated_art(
 ) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
-    let apart = doc.with_read_symbols_apart();
-    let mut drawn = if matches!(apart, Cow::Owned(_)) { enclosed(&apart, &keep, true) } else { layers.clone() };
+    let mut alone = doc.clone();
+    alone.layers.clone_from(&layers);
+    let apart = alone.with_read_symbols_apart();
+    let mut drawn = apart.layers.clone();
     Document::empty_template_sublayers(&mut drawn);
     let held = drawn.clone();
     apart.without_template_layers().empty_artless_objects(&mut drawn);
@@ -915,7 +922,8 @@ fn isolated_art(
     let filtered = apart.without_template_sublayers();
     let symbols = filtered.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b));
-    (layers, bounds)
+    let layout = || drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
+    (layers, bounds.or_else(layout))
 }
 
 /// Puts back into `n`, which is `held` with its artless objects emptied, the clipping groups and layers

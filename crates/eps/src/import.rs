@@ -96,6 +96,7 @@ use graphics::{GState, Out};
 use interp::{Fault, Interp};
 use obj::PsError;
 
+pub(crate) use ai::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::blend_work;
 #[cfg(test)]
