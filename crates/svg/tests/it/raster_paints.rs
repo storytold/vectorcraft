@@ -294,6 +294,37 @@ fn shapes_with_the_same_gradient_pixels_share_one_image() {
     }
 }
 
+/// The image of a dithered or contour gradient between two spot inks shows them printed over each
+/// other, as the canvas draws it; with a process color at one end the two mix evenly.
+#[test]
+fn an_image_of_a_gradient_between_two_spot_inks_prints_them_over_each_other() {
+    use vectorcraft_color::{ContourGradient, GradientStop, Swatch};
+    let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
+    let halfway = |kind: GradientKind, spot: bool| {
+        let stops = colors.iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some((*name).into()), ..GradientStop::new(at, *c) });
+        let mut g = GradientPaint::new(Gradient { dither: kind == GradientKind::Linear, ..Gradient::new(kind, stops.collect()) });
+        g.contour = (kind == GradientKind::Contour).then_some(ContourGradient { distance: 40.0, ..Default::default() });
+        let shape = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut d = doc_with(Node::path(NodeId(0), shape, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0)));
+        d.raster_effects_ppi = 72.0;
+        for (name, color) in colors {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: spot || name == "Warm" });
+        }
+        let png = png_of(&export_full(&d, &ExportOptions::default(), None).svg);
+        // Halfway across, or halfway from the edge to the contour's 40 points.
+        let x = if kind == GradientKind::Contour { png.width() / 5 } else { png.width() / 2 };
+        png.get_pixel(x, png.height() / 2).0
+    };
+    let near = |got: [u8; 4], want: [u8; 4]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 8);
+    for kind in [GradientKind::Linear, GradientKind::Contour] {
+        // Half of each ink lets half of the red through, 0.65 × 0.5 of the green and 0.5 × 0.5 of
+        // the blue.
+        let (over, even) = (halfway(kind, true), halfway(kind, false));
+        assert!(near(over, [128, 83, 64, 255]), "{kind:?} between spot inks: {over:?}");
+        assert!(near(even, [128, 38, 0, 255]), "{kind:?} to a process color: {even:?}");
+    }
+}
+
 /// SVG gradients mix linearly: a fill and a stroke mixed around the hue wheel are written as
 /// images of the gradient, as the canvas mixes them. Red to blue passes through green one way
 /// around the wheel and through magenta the other way.

@@ -46,7 +46,7 @@ fn the_width_tool_edits_a_compound_paths_stroke() {
 #[test]
 fn the_width_tool_says_why_it_leaves_a_brushed_compound_path_alone() {
     let (mut s, c, _) = compound();
-    s.execute("brush.apply", &json!({"ids": [c.0], "name": "3 pt. Round"})).unwrap();
+    s.execute("brush.apply", &json!({"ids": [c.0], "name": "Bristle Round"})).unwrap();
     let steps = s.journal.len();
     let v = ViewInfo::default();
     s.select_tool("width", v).unwrap();
@@ -57,6 +57,39 @@ fn the_width_tool_says_why_it_leaves_a_brushed_compound_path_alone() {
     }
     assert_eq!(profile(&s, c), None);
     assert_eq!(s.journal.len(), steps, "no command ran");
+}
+
+/// A drag of the Width tool on a stroke with a Calligraphic brush widens what the brush draws there,
+/// with the brush and the path kept, as one undo step; the brush's own size can be taken back.
+#[test]
+fn the_width_tool_widens_a_calligraphic_stroke() {
+    let (mut s, c, _) = compound();
+    s.execute("brush.apply", &json!({"ids": [c.0], "name": "3 pt. Round"})).unwrap();
+    // How tall the upper line's brush art is.
+    let height = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let st = doc.node(c).unwrap().appearance.stroke().unwrap();
+        let brush = vectorcraft_brush::find(doc, st.brush.as_deref().unwrap()).unwrap();
+        let line = craft_geom::shapes::line((100.0, 200.0).into(), (300.0, 200.0).into()).to_bezpath();
+        vectorcraft_brush::stroke_pieces(doc, &brush, &line, st)[0].geometric_bounds().unwrap().height()
+    };
+    let (plain, path) = (height(&s), s.doc().unwrap().doc.node(c).unwrap().kind.clone());
+    let v = ViewInfo::default();
+    s.select_tool("width", v).unwrap();
+    for (k, y) in [(PointerKind::Down, 201.0), (PointerKind::Drag, 210.0), (PointerKind::Drag, 220.0), (PointerKind::Up, 220.0)] {
+        s.pointer(&PointerEvent::new(k, 200.0, y), v).unwrap();
+    }
+    let widened = height(&s);
+    assert!(widened > 1.5 * plain, "{widened} from {plain}");
+    let node = s.doc().unwrap().doc.node(c).unwrap();
+    assert_eq!(node.appearance.stroke().unwrap().brush.as_deref(), Some("3 pt. Round"));
+    assert_eq!(node.kind, path, "the path stays as it was");
+    s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": false})).unwrap();
+    assert_eq!(height(&s), plain, "the brush's own size again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(height(&s), widened);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((height(&s), profile(&s, c)), (plain, None), "one undo step takes the drag back");
 }
 
 #[test]
@@ -1133,6 +1166,28 @@ fn art_brush_size_source_follows_an_explicit_width_edit() {
         s.execute("stroke.setAdvanced", &json!({"ids": [c.0], "flipProfile": way})).unwrap();
         let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
         assert_eq!(options["useWidthProfile"], follows, "a flip {way} that changes the points uses them, and another leaves the size source");
+    }
+    // 1 - 0.9 is not quite 0.1, so this profile flips to within a rounding error of itself.
+    s.execute("stroke.widthProfile.set", &json!({"ids": [c.0], "points": [[0, 1, 1], [0.1, 2, 2], [0.9, 2, 2], [1, 1, 1]]})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": false})).unwrap();
+    let points = profile(&s, c);
+    s.execute("stroke.setAdvanced", &json!({"ids": [c.0], "flipProfile": "along"})).unwrap();
+    let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
+    assert_eq!(options["useWidthProfile"], false, "a symmetric profile flipped along leaves the size source");
+    assert_eq!(profile(&s, c), points, "and its points");
+    // Points that a flip changes by less than 1e-9, and a point that adds nothing to an even profile.
+    for (way, points) in [
+        ("across", json!([[0, 1, 1.0000000005], [1, 1, 1.0000000005]])),
+        ("along", json!([[0, 1, 1], [0.2500000005, 2, 2], [0.75, 2, 2], [1, 1, 1]])),
+        ("along", json!([[0, 1, 1], [0.25, 1, 1], [1, 1, 1]])),
+    ] {
+        s.execute("stroke.widthProfile.set", &json!({"ids": [c.0], "points": points})).unwrap();
+        s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": false})).unwrap();
+        let before = profile(&s, c);
+        s.execute("stroke.setAdvanced", &json!({"ids": [c.0], "flipProfile": way})).unwrap();
+        let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
+        assert_eq!(options["useWidthProfile"], true, "a flip {way} of {points} uses the profile");
+        assert_ne!(profile(&s, c), before, "a flip {way} of {points} changes its points");
     }
     let line = s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 0})).unwrap()["id"].clone();
     let ids = json!([line, c.0]);

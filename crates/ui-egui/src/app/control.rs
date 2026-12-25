@@ -1,5 +1,6 @@
 use craft::automation::ControlChannel;
 use craft::automation::screenshot::{DocumentId, Finished, settle_ms};
+use craft::ui::dialog::{DialogId, HeldOk};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::json;
 use vectorcraft_engine::file_access::AutomationRoots;
@@ -25,6 +26,57 @@ fn write_automation_file(
         };
         written.map_err(|error| hiding.hide_error(&error, &json!({"path": path})))
     })
+}
+
+/// Whether the `ui.dialog.*` request `req`, answered with `answer`, may have left something for the next dialog pump. A
+/// refused one changed no dialog, except a `ui.dialog.set` whose `action` is `confirm` or `cancel`: its fields may be set
+/// before its answer is refused. Any other `action` is refused before a field is set. A request that stopped with a panic
+/// may have changed any dialog.
+fn leaves_dialog_work(req: &craft::automation::ControlRequest, answer: &Result<craft::automation::Reply, String>) -> bool {
+    match answer {
+        Ok(craft::automation::Reply::Done(reply)) if reply["ok"] == false => {
+            reply["error"].as_str().is_some_and(|error| error.starts_with(control::INTERNAL_ERROR))
+                || (req.method == "ui.dialog.set" && matches!(req.params["action"].as_str(), Some("confirm" | "cancel")))
+        }
+        _ => true,
+    }
+}
+
+/// The work that control requests left to the dialog pumps ([`VectorcraftApp::with_dialog_origin`]).
+#[derive(Default)]
+pub(crate) struct DialogWork {
+    /// A `ui.dialog.*` request changed a dialog and no pump has taken what it left there yet.
+    due: bool,
+    /// A dialog pump, or what one left for later, runs as a control request, with no request waiting for what it tells.
+    pumping: bool,
+    /// The openings whose held OK automation gave, until the app has refused it or closed the dialog.
+    automated: Vec<HeldOpening>,
+    /// The openings whose held OK the person gave, likewise.
+    person: Vec<HeldOpening>,
+}
+
+/// A dialog's opening: the tag of its egui context, whose host numbers its own openings, the dialog and its serial.
+type HeldOpening = (u64, DialogId, u64);
+
+impl DialogWork {
+    /// Whether the dialogs hold an answer that a control request gave.
+    fn is_automated(&self) -> bool {
+        self.due || !self.automated.is_empty()
+    }
+
+    /// Whether what runs now goes on for a control request that may have been answered already.
+    pub(crate) fn after_reply(&self) -> bool {
+        self.pumping
+    }
+
+    /// Files each opening of `held` that is new since the last pump under who gave its OK, and drops those that are
+    /// no longer held.
+    fn note(&mut self, held: Vec<HeldOpening>, automated: bool) {
+        self.automated.retain(|opening| held.contains(opening));
+        self.person.retain(|opening| held.contains(opening));
+        let new = held.into_iter().filter(|opening| !self.automated.contains(opening) && !self.person.contains(opening)).collect::<Vec<_>>();
+        if automated { self.automated.extend(new) } else { self.person.extend(new) }
+    }
 }
 
 impl VectorcraftApp {
@@ -84,14 +136,23 @@ impl VectorcraftApp {
                 ctx.request_repaint();
                 break;
             }
+            let on_dialog = req.method.starts_with("ui.dialog.");
+            if on_dialog {
+                let automated = self.automation_is_acting();
+                self.note_held_oks(automated);
+            }
             // Guarded per request: a panic must not stop the requests behind it.
             let answer = self.with_control_origin(|app| control::handle(app, ctx, &req));
             handled += 1;
+            if on_dialog {
+                self.dialog_work.due |= leaves_dialog_work(&req, &answer);
+                self.note_held_oks(true);
+            }
             let reply = match answer {
                 Ok(reply) => reply,
                 Err(msg) => {
                     self.session.set_replaying(false);
-                    control::err(format!("internal error: {msg} (please report this bug)"))
+                    control::panicked(&msg)
                 }
             };
             let document = self.document_identity();
@@ -149,9 +210,78 @@ impl VectorcraftApp {
     pub(crate) fn with_control_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
         let roots = self.automation_roots.clone();
         let answering_control = std::mem::replace(&mut self.ui.answering_control, true);
+        let pumping = std::mem::take(&mut self.dialog_work.pumping);
         let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| run(self)));
+        self.dialog_work.pumping = pumping;
         self.ui.answering_control = answering_control;
         answer
+    }
+
+    /// Runs the dialog `pump` of a pass. The pumps do the work of a dialog's OK after the request that gave it has
+    /// returned, so the first pump after a `ui.dialog.*` request runs as that request ([`Self::with_control_origin`]), and
+    /// so does each pump while an OK that automation gave is held. The person's own OK has the app's usual access.
+    pub(crate) fn with_dialog_origin(&mut self, pump: impl FnOnce(&mut Self)) {
+        // The OKs of the requests are filed already: one first seen here came from the pass.
+        let automated = self.automation_is_acting();
+        self.note_held_oks(automated);
+        let pumped = if !self.dialog_work.is_automated() {
+            pump(self);
+            Ok(())
+        } else {
+            self.with_control_origin(|app| {
+                app.dialog_work.pumping = true;
+                pump(app);
+            })
+        };
+        // The rest of a pump that stopped with a panic did not run: the next one still finds what the request left, also
+        // when the pump ran for a held OK and had already closed its dialog. Only a pump run as a request's gives `Err`.
+        self.dialog_work.due = pumped.is_err();
+        self.note_held_oks(automated);
+        if let Err(message) = pumped {
+            self.caught_panic(&message);
+        }
+    }
+
+    /// Files the held OKs of the dialogs that were given since the last call under automation or the person.
+    fn note_held_oks(&mut self, automated: bool) {
+        let context = self.ui_ctx.as_ref().map_or(0, crate::graphics::context_tag);
+        let held = self.dialogs().map_or_else(Vec::new, |dialogs| {
+            let openings = dialogs.with(|host| host.openings());
+            let held = openings.into_iter().filter(|opening| matches!(opening.held, Some(HeldOk::Waiting | HeldOk::Accepted)));
+            held.map(|opening| (context, opening.id, opening.serial)).collect()
+        });
+        self.dialog_work.note(held, automated);
+    }
+
+    /// The file-access scope and automation flag of the caller that gave a dialog's answer, for work that takes the answer
+    /// ahead of the pass's dialog pump, or in it ([`Self::with_dialog_origin`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn answered_access(&self) -> (file_access::ScopeHandle, bool) {
+        use file_access::ScopeHandle;
+        if !self.dialog_work.is_automated() {
+            return (ScopeHandle::capture(), self.automation_asked());
+        }
+        (file_access::confine(self.automation_roots.as_ref(), ScopeHandle::capture), true)
+    }
+
+    /// Runs `f` as automation's when a request gave the answer it goes on from (`automated`), and tells the user of what
+    /// fails ([`Self::reply_tells`]).
+    pub(crate) fn after_reply<T>(&mut self, automated: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        if !automated {
+            return f(self);
+        }
+        let before = (self.ui.answering_control, self.dialog_work.pumping);
+        (self.ui.answering_control, self.dialog_work.pumping) = (true, true);
+        // A panic caught further up (the tick's guard) still turns the flags back.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        (self.ui.answering_control, self.dialog_work.pumping) = before;
+        r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// Whether a control request runs whose reply says why its work failed. What a dialog pump runs for a request that
+    /// may have been answered already tells the user instead.
+    pub(crate) fn reply_tells(&self) -> bool {
+        self.ui.answering_control && !self.dialog_work.pumping
     }
 
     /// Hands the reply to `req` to the control channel ([`ControlChannel::settle_at`]). The app holds the reply of a

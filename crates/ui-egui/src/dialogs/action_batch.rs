@@ -2,12 +2,15 @@
 //! folder, or on every data set of the open document (`action.batch`).
 //!
 //! Fields: `set` and `action` (the action's place), `actionName`, `source` (`folder` or
-//! `datasets`), `datasetFileNaming`, `folder`, `includeSubdirs`, `destination` (`none`,
+//! `datasets`), `datasetFileNaming`, `folder`, `includeSubdirs`, `placeInSameDocument` (with a
+//! Folder source, it takes the place of the destination), `destination` (`none`,
 //! `saveAndClose` or `folder`), `destinationFolder`, `overrideOpen`, `overrideSave`,
-//! `overrideExport` and `stopOnError`. OK plays the action; a source or destination folder left
-//! empty, or Data Sets without a document, is an error and the dialog stays open. After the batch
-//! the status bar gives the counts, and when a file or data set failed, a message lists each one
-//! with its error.
+//! `overrideExport`, `stopOnError`, `logErrors` and `errorLogPath` (the file the errors are logged to
+//! with `logErrors`). OK plays the action; a source or destination folder or an error log left
+//! empty, or Data Sets or Place Object in Same Document without a document, is an error and the
+//! dialog stays open. After the batch the status bar gives the counts, and when a file or data set
+//! failed, a file to place gave warnings or the log could not be written, a message lists each failed
+//! one with its error, why the log was not written, and the warnings of the files to place.
 
 use std::hash::Hash;
 use std::sync::Arc;
@@ -86,6 +89,8 @@ pub struct BatchFields {
     pub folder: String,
     /// Whether the source folder's subfolders play too.
     pub include_subdirs: bool,
+    /// Whether the files of a folder all go into the open document, in place of `destination`.
+    pub place_in_same_document: bool,
     /// What happens to each file or data set afterwards.
     pub destination: BatchDestination,
     /// The destination folder.
@@ -98,6 +103,10 @@ pub struct BatchFields {
     pub override_export: bool,
     /// Whether an error ends the batch.
     pub stop_on_error: bool,
+    /// Whether the errors are logged to `error_log_path`.
+    pub log_errors: bool,
+    /// The file the errors are logged to.
+    pub error_log_path: String,
 }
 
 impl Default for BatchFields {
@@ -107,13 +116,28 @@ impl Default for BatchFields {
             dataset_file_naming: DatasetNaming::default(),
             folder: String::new(),
             include_subdirs: false,
+            place_in_same_document: false,
             destination: BatchDestination::default(),
             destination_folder: String::new(),
             override_open: true,
             override_save: true,
             override_export: true,
             stop_on_error: true,
+            log_errors: false,
+            error_log_path: String::new(),
         }
+    }
+}
+
+impl BatchFields {
+    /// Whether the batch places its files in the open document: the choice counts for a Folder source.
+    fn places(&self) -> bool {
+        self.source == BatchSource::Folder && self.place_in_same_document
+    }
+
+    /// The destination the batch runs with: None while it places its files in the open document.
+    fn destination_in_use(&self) -> BatchDestination {
+        if self.places() { BatchDestination::None } else { self.destination }
     }
 }
 
@@ -122,13 +146,15 @@ fn check(_: &BatchFields) -> Option<Label> {
     None
 }
 
-/// A folder row of the dialog.
+/// A path row of the dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Folder {
+pub(crate) enum BatchPath {
     /// The source folder.
     Source,
     /// The destination folder.
     Destination,
+    /// The file the errors are logged to.
+    ErrorLog,
 }
 
 /// The Batch dialog on the dialog host.
@@ -146,7 +172,7 @@ pub struct BatchDialog {
     /// steps and gives the answer.
     pub(crate) warn: bool,
     /// The Browse presses the pump has not filed yet.
-    asked: Vec<Folder>,
+    asked: Vec<BatchPath>,
 }
 
 impl BatchDialog {
@@ -156,15 +182,16 @@ impl BatchDialog {
     }
 
     /// The Browse presses since the last call and the opening that made them.
-    pub(crate) fn take_asked(&mut self) -> (Arc<()>, Vec<Folder>) {
+    pub(crate) fn take_asked(&mut self) -> (Arc<()>, Vec<BatchPath>) {
         (self.folder_owner.clone(), std::mem::take(&mut self.asked))
     }
 
-    /// Writes the folder the picker answered into its row.
-    fn set_folder(&mut self, which: Folder, path: String) {
+    /// Writes the path the picker answered into its row.
+    fn set_path(&mut self, which: BatchPath, path: String) {
         match which {
-            Folder::Source => self.form.values.folder = path,
-            Folder::Destination => self.form.values.destination_folder = path,
+            BatchPath::Source => self.form.values.folder = path,
+            BatchPath::Destination => self.form.values.destination_folder = path,
+            BatchPath::ErrorLog => self.form.values.error_log_path = path,
         }
     }
 }
@@ -215,18 +242,23 @@ pub(crate) fn overwrites_one_file(app: &VectorcraftApp, set: usize, action: usiz
 
 /// Files the request for `which`; the answer goes to the row of the Batch dialog that asked.
 // PLAN: PathRow shows Browse whether or not the host offers pickers; `file_asks::ask` says so when it cannot ask.
-pub(crate) fn ask_folder(app: &mut VectorcraftApp, owner: Arc<()>, which: Folder) {
-    let title = match which {
-        Folder::Source => crate::i18n::t("Source Folder"),
-        Folder::Destination => crate::i18n::t("Destination Folder"),
+pub(crate) fn ask_path(app: &mut VectorcraftApp, owner: Arc<()>, which: BatchPath) {
+    let request = match which {
+        BatchPath::Source => PickRequest::folder("batch").title(crate::i18n::t("Source Folder")),
+        BatchPath::Destination => PickRequest::folder("batch").title(crate::i18n::t("Destination Folder")),
+        BatchPath::ErrorLog => PickRequest::save("batch error log")
+            .title(crate::i18n::t("Error Log"))
+            .file_name("batch-errors.txt")
+            .suggested_extension("txt")
+            .filter(crate::i18n::t("Text File"), &["txt"]),
     };
-    file_asks::ask(app, PickRequest::folder("batch").title(title), Owner::Free, move |app, picked| {
+    file_asks::ask(app, request, Owner::Free, move |app, picked| {
         if let Some(path) = picked.paths().first()
             && let Some(dialogs) = app.dialogs()
         {
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut::<BatchDialog>().filter(|d| Arc::ptr_eq(&d.folder_owner, &owner)) {
-                    dialog.set_folder(which, path.to_string_lossy().into_owned());
+                    dialog.set_path(which, path.to_string_lossy().into_owned());
                 }
             });
         }
@@ -234,14 +266,15 @@ pub(crate) fn ask_folder(app: &mut VectorcraftApp, owner: Arc<()>, which: Folder
     });
 }
 
-/// The params of `action.batch` for the choices made: the folder, the file naming and the
-/// destination folder only where the choices use them.
+/// The params of `action.batch` for the choices made: the folder, the file naming, the
+/// destination folder and the error log only where the choices use them.
 fn params(fields: &BatchFields, action_name: &str, commands: Vec<Value>) -> Value {
+    let destination = fields.destination_in_use();
     let mut params = json!({
         "commands": commands,
         "label": action_name,
         "source": fields.source,
-        "destination": fields.destination,
+        "destination": destination,
         "overrideOpen": fields.override_open,
         "overrideSave": fields.override_save,
         "overrideExport": fields.override_export,
@@ -250,12 +283,16 @@ fn params(fields: &BatchFields, action_name: &str, commands: Vec<Value>) -> Valu
     });
     if fields.source == BatchSource::Folder {
         params["folder"] = json!(fields.folder);
+        params["placeInSameDocument"] = json!(fields.place_in_same_document);
     }
     if names_data_set_files(fields) {
         params["datasetFileNaming"] = json!(fields.dataset_file_naming);
     }
-    if fields.destination == BatchDestination::Folder {
+    if destination == BatchDestination::Folder {
         params["destinationFolder"] = json!(fields.destination_folder);
+    }
+    if fields.log_errors {
+        params["errorLogPath"] = json!(fields.error_log_path);
     }
     params
 }
@@ -288,8 +325,14 @@ impl ActionDialog for BatchDialog {
         if fields.source == BatchSource::Folder && fields.folder.trim().is_empty() {
             return Err("choose a source folder".into());
         }
-        if fields.destination == BatchDestination::Folder && fields.destination_folder.trim().is_empty() {
+        if fields.destination_in_use() == BatchDestination::Folder && fields.destination_folder.trim().is_empty() {
             return Err("choose a destination folder".into());
+        }
+        if fields.log_errors && fields.error_log_path.trim().is_empty() {
+            return Err("choose an error log file".into());
+        }
+        if fields.places() && app.session.active().is_none() {
+            return Err("open a document to place the files in".into());
         }
         if fields.source == BatchSource::DataSets && app.session.active().is_none() {
             return Err("open a document with data sets".into());
@@ -308,23 +351,56 @@ const LISTED_FAILURES: usize = 10;
 const ERROR_CHARS: usize = 300;
 
 /// Says in the status bar how many files or data sets the batch `result` processed and how many
-/// failed. When any failed, a message lists each failed one with its error ([`failure_lines`]).
+/// failed. When any failed, a file to place gave warnings, or the error log could not be written, a
+/// message lists each failed one with its error ([`failure_lines`]) and then the warnings
+/// ([`warning_lines`]).
 fn report(app: &mut VectorcraftApp, result: &Value) {
     let count = result["count"].as_u64().unwrap_or(0);
     let failed = result["failed"].as_u64().unwrap_or(0);
-    if failed == 0 {
-        app.status(format!("Batch: {count} processed"));
-        return;
-    }
-    let summary = format!("Batch: {count} processed, {failed} failed");
+    let summary = if failed == 0 { format!("Batch: {count} processed") } else { format!("Batch: {count} processed, {failed} failed") };
     app.status(summary.clone());
-    super::confirm::tell(app, &crate::i18n::msg(&summary), &failure_lines(result).join("\n"));
+    let lines = [failure_lines(result), warning_lines(result)].concat();
+    if !lines.is_empty() {
+        super::confirm::tell(app, &crate::i18n::msg(&summary), &lines.join("\n"));
+    }
+}
+
+/// One line for each warning of a file that the batch `result` placed in the open document, or
+/// failed to: the file's path and the warning in the interface language. A warning that the line
+/// with the file's error shows is left out; an error past the first [`LISTED_FAILURES`] has no line
+/// ([`failure_lines`]). The first [`LISTED_FAILURES`] warnings are listed and a line counts the rest.
+fn warning_lines(result: &Value) -> Vec<String> {
+    let rows = result["processed"].as_array().into_iter().flatten();
+    let mut failures = 0;
+    let warnings: Vec<(&str, &str)> = rows
+        .flat_map(|row| {
+            let path = row["path"].as_str().unwrap_or_default();
+            let error = row["error"].as_str();
+            failures += usize::from(error.is_some());
+            let error = shortened(error.filter(|_| failures <= LISTED_FAILURES).unwrap_or_default());
+            let given = row["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            given.filter(move |warning| !error.contains(warning)).map(move |warning| (path, warning))
+        })
+        .collect();
+    listed(&warnings)
+}
+
+/// A line for each of the first [`LISTED_FAILURES`] of `messages`, each a source and what is said
+/// about it, and a line that counts the rest.
+fn listed(messages: &[(&str, &str)]) -> Vec<String> {
+    let mut lines: Vec<String> =
+        messages.iter().take(LISTED_FAILURES).map(|(source, text)| format!("{source}: {}", shortened(&crate::i18n::msg(text)))).collect();
+    let more = messages.len().saturating_sub(LISTED_FAILURES);
+    if more > 0 {
+        lines.push(crate::i18n::tn(more as u64, "and {n} more", "and {n} more"));
+    }
+    lines
 }
 
 /// One line for each failed file or data set of the batch `result`, in the order the batch ran
 /// them: its path or data set name, as it is, and its error in the interface language. The first
 /// [`LISTED_FAILURES`] are listed and a line counts the rest; a line says when Stop on Errors
-/// ended the batch.
+/// ended the batch, and one why the error log could not be written.
 fn failure_lines(result: &Value) -> Vec<String> {
     let failures: Vec<(&str, &str)> = result["processed"]
         .as_array()
@@ -335,14 +411,12 @@ fn failure_lines(result: &Value) -> Vec<String> {
             Some((row["path"].as_str().or_else(|| row["dataset"].as_str()).unwrap_or_default(), error))
         })
         .collect();
-    let mut lines: Vec<String> =
-        failures.iter().take(LISTED_FAILURES).map(|(source, error)| format!("{source}: {}", shortened(&crate::i18n::msg(error)))).collect();
-    let more = failures.len().saturating_sub(LISTED_FAILURES);
-    if more > 0 {
-        lines.push(crate::i18n::tn(more as u64, "and {n} more", "and {n} more"));
-    }
+    let mut lines = listed(&failures);
     if result["stopped"] == true {
         lines.push(crate::i18n::t("Stop on Errors ended the batch at this error.").to_owned());
+    }
+    if let Some(error) = result["errorLogError"].as_str() {
+        lines.push(crate::i18n::msg(&format!("The error log was not written: {error}")));
     }
     lines
 }
@@ -363,7 +437,7 @@ fn select_row<T: Copy + Eq + Hash + std::fmt::Debug + Send + Sync + 'static>(ui:
 }
 
 /// A row with a path field and its Browse button; `asked` takes the press.
-fn folder_row(ui: &mut Ui, name: &str, value: &mut String, which: Folder, asked: &mut Vec<Folder>) {
+fn path_row(ui: &mut Ui, name: &str, value: &mut String, which: BatchPath, asked: &mut Vec<BatchPath>) {
     Field::new(label(name)).show(ui, |ui, _| {
         if PathRow::new(label(name), Bind::bound(value)).show(ui).browse {
             asked.push(which);
@@ -401,14 +475,17 @@ impl StackDialog for BatchDialog {
                 Text::new(Label::from(name.clone())).show(ui);
                 select_row(ui, tl_later!("Play:"), &mut fields.source, &sources);
                 if fields.source == BatchSource::Folder {
-                    folder_row(ui, tl_later!("Source Folder:"), &mut fields.folder, Folder::Source, &mut asked);
+                    path_row(ui, tl_later!("Source Folder:"), &mut fields.folder, BatchPath::Source, &mut asked);
                     Checkbox::new(Bind::bound(&mut fields.include_subdirs)).label(label(tl_later!("Include All Subdirectories"))).show(ui);
+                    Checkbox::new(Bind::bound(&mut fields.place_in_same_document)).label(label(tl_later!("Place Object in Same Document"))).show(ui);
                 } else {
                     Text::new(label("Uses every data set of the open document.")).shade(Shade::Muted).show(ui);
                 }
-                select_row(ui, tl_later!("Destination:"), &mut fields.destination, &destinations);
-                if fields.destination == BatchDestination::Folder {
-                    folder_row(ui, tl_later!("Destination Folder:"), &mut fields.destination_folder, Folder::Destination, &mut asked);
+                if !fields.places() {
+                    select_row(ui, tl_later!("Destination:"), &mut fields.destination, &destinations);
+                }
+                if fields.destination_in_use() == BatchDestination::Folder {
+                    path_row(ui, tl_later!("Destination Folder:"), &mut fields.destination_folder, BatchPath::Destination, &mut asked);
                 }
                 if names_data_set_files(fields) {
                     select_row(ui, "File Name:", &mut fields.dataset_file_naming, &namings);
@@ -419,6 +496,10 @@ impl StackDialog for BatchDialog {
                 Checkbox::new(Bind::bound(&mut fields.override_save)).label(label(tl_later!("Override Action \"Save\" Commands"))).show(ui);
                 Checkbox::new(Bind::bound(&mut fields.override_export)).label(label(tl_later!("Override Action \"Export\" Commands"))).show(ui);
                 Checkbox::new(Bind::bound(&mut fields.stop_on_error)).label(label(tl_later!("Stop on Errors"))).show(ui);
+                Checkbox::new(Bind::bound(&mut fields.log_errors)).label(label(tl_later!("Log Errors to File"))).show(ui);
+                if fields.log_errors {
+                    path_row(ui, tl_later!("Error Log:"), &mut fields.error_log_path, BatchPath::ErrorLog, &mut asked);
+                }
             });
             if warn {
                 Text::new(label("Each data set saves over the same file, which keeps only the last data set.")).shade(Shade::Muted).show(ui);
@@ -500,7 +581,7 @@ mod tests {
         let ctx = app.ui_ctx.clone().unwrap();
         let dialogs = app.dialogs().unwrap();
         let request_folders = |app: &mut VectorcraftApp| {
-            dialogs.with(|host| host.get_mut::<BatchDialog>().unwrap().asked.extend([Folder::Source, Folder::Destination]));
+            dialogs.with(|host| host.get_mut::<BatchDialog>().unwrap().asked.extend([BatchPath::Source, BatchPath::Destination]));
             pump(app, &ctx);
         };
         let folders = || {
@@ -643,6 +724,96 @@ mod tests {
         assert!(panel.texts().iter().any(|(text, _)| text.contains(&lines[0])), "the message shows the line");
     }
 
+    /// Place Object in Same Document shows for a Folder source and takes the place of Destination,
+    /// whose choice is kept.
+    #[test]
+    fn place_in_same_document_replaces_the_destination() {
+        const PLACE: &str = "Place Object in Same Document";
+        let app = with_data_sets(vec![failing_align()], &["Alpha".to_string()]);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        open(&mut panel.app(), 0, 0).unwrap();
+        set_fields(&panel.app(), &[("source", json!("folder")), ("destination", json!("folder")), ("destinationFolder", json!("/out"))]);
+        panel.frame();
+        let fields = |panel: &Panel| panel.app().dialogs().unwrap().with(|host| host.get::<BatchDialog>().unwrap().fields().clone());
+        assert!(panel.shows_role("Destination", Role::COMBO_BOX));
+        assert_eq!(params(&fields(&panel), "Draw", vec![])["placeInSameDocument"], false);
+        panel.click(PLACE);
+        panel.frame();
+        assert!(fields(&panel).place_in_same_document);
+        assert!(!panel.shows_role("Destination", Role::COMBO_BOX));
+        assert!(panel.painted("Destination Folder:").is_empty());
+        let sent = params(&fields(&panel), "Draw", vec![]);
+        assert_eq!((&sent["placeInSameDocument"], &sent["destination"]), (&json!(true), &json!("none")));
+        assert!(sent.get("destinationFolder").is_none(), "{sent}");
+
+        set_fields(&panel.app(), &[("source", json!("datasets"))]);
+        panel.frame();
+        assert!(!panel.shows_role(PLACE, Role::CHECK_BOX));
+        assert!(panel.shows_role("Destination", Role::COMBO_BOX));
+        let sent = params(&fields(&panel), "Draw", vec![]);
+        assert!(sent.get("placeInSameDocument").is_none(), "{sent}");
+        assert_eq!((&sent["destination"], &sent["destinationFolder"]), (&json!("folder"), &json!("/out")));
+    }
+
+    #[test]
+    fn place_in_same_document_puts_the_files_in_the_open_document() {
+        let folder = vectorcraft_testkit::TempDir::new("ui-batch-place");
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect x="10" y="10" width="40" height="30"/></svg>"#;
+        for name in ["a.svg", "b.svg"] {
+            std::fs::write(folder.join(name), svg).unwrap();
+        }
+        let step = || ActionStep::new("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        let fields = [("folder", json!(folder.to_string_lossy())), ("placeInSameDocument", json!(true))];
+        let panel = batch_in_panel(with_data_sets(vec![step()], &[]), &fields);
+        assert_eq!(panel.app().ui.status, "Batch: 2 processed");
+        assert_eq!(panel.app().session.documents().len(), 1);
+        assert_eq!(panel.app().session.active().unwrap().doc.layers[0].children().unwrap().len(), 2);
+
+        assert!(told(&panel).is_none());
+
+        let linked = svg.replace("</svg>", r#"<image href="gone.png" x="60" width="20" height="20"/></svg>"#);
+        std::fs::write(folder.join("b.svg"), linked).unwrap();
+        let panel = batch_in_panel(with_data_sets(vec![step()], &[]), &fields);
+        let (message, lines) = told(&panel).expect("a message gives the warnings of the placed file");
+        assert_eq!(message, "Batch: 2 processed");
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(line.contains("b.svg: "), "{lines:?}");
+        }
+        assert!(lines.iter().any(|line| line.contains("gone.png")), "{lines:?}");
+
+        let mut panel = Panel::new(app_with(vec![step()]), crate::tests::picks::dialogs);
+        open(&mut panel.app(), 0, 0).unwrap();
+        set_fields(&panel.app(), &fields);
+        panel.frame();
+        panel.click("OK");
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let is_open = panel.app().dialogs().unwrap().with(|host| host.is_open::<BatchDialog>());
+        assert!(is_open, "without a document the dialog stays open");
+        assert!(panel.app().session.active().is_none());
+    }
+
+    /// The warnings of a file that failed are listed, without those its error gives.
+    #[test]
+    fn the_warnings_of_a_failed_file_are_listed_once() {
+        let row = json!({"path": "a.dxf", "error": "`a.dxf` has no art to place: no reference", "warnings": ["no reference", "no font"]});
+        assert_eq!(warning_lines(&json!({"processed": [row]})), ["a.dxf: no font"]);
+    }
+
+    /// A warning is left out for the error that gives it only when the message lists that error.
+    #[test]
+    fn the_warnings_of_a_failure_that_is_only_counted_are_listed() {
+        let row = |n: usize| json!({"path": format!("{n}.dxf"), "error": "no art to place: no reference", "warnings": ["no reference"]});
+        let placed = json!({"path": "placed.svg", "result": {}});
+        let rows: Vec<Value> = std::iter::once(placed).chain((1..=LISTED_FAILURES + 1).map(row)).collect();
+        let result = json!({"processed": rows});
+        let last = LISTED_FAILURES + 1;
+        assert!(!failure_lines(&result).iter().any(|line| line.starts_with(&format!("{last}.dxf"))));
+        assert_eq!(warning_lines(&result), [format!("{last}.dxf: no reference")]);
+    }
+
     #[test]
     fn a_data_set_that_fails_is_listed_with_its_step_error() {
         let names = ["Alpha".to_string(), "Beta".to_string()];
@@ -682,6 +853,68 @@ mod tests {
         assert_eq!(panel.app().ui.status, "Batch: 1 processed");
         assert!(told(&panel).is_none());
         assert!(!panel.app().any_dialog_open());
+    }
+
+    /// Log Errors to File shows the Error Log row, whose Browse… asks where to save the log; OK
+    /// without a file keeps the dialog open.
+    #[test]
+    fn the_dialog_logs_errors_to_the_chosen_file() {
+        let folder = std::env::temp_dir().join(format!("vc-ui-batch-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = folder.join("errors.txt");
+        let mut app = with_data_sets(vec![failing_align()], &["Alpha".to_string()]);
+        let picker = crate::tests::picks::scripted(&mut app);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        open(&mut panel.app(), 0, 0).unwrap();
+        set_fields(&panel.app(), &[("source", json!("datasets")), ("destination", json!("none"))]);
+        panel.frame();
+        let is_open = |panel: &Panel| panel.app().dialogs().unwrap().with(|host| host.is_open::<BatchDialog>());
+        let browses = |panel: &Panel| panel.texts().iter().filter(|(text, _)| text == "Browse…").count();
+        assert_eq!(browses(&panel), 0, "the row waits for the checkbox");
+        panel.click_role("Log Errors to File", Role::CHECK_BOX);
+        assert_eq!(browses(&panel), 1);
+        panel.click("OK");
+        panel.frame();
+        assert!(is_open(&panel), "a log needs a file");
+        assert!(told(&panel).is_none(), "nothing played");
+
+        panel.click("Browse…");
+        panel.frame();
+        let requests = picker.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].kind, craft::host::PickKind::Save);
+        picker.answer_saved(&log.to_string_lossy(), None);
+        file_asks::poll(&mut panel.app());
+        panel.frame();
+        panel.click("OK");
+        for _ in 0..4 {
+            panel.frame();
+        }
+        assert!(!is_open(&panel));
+        let text = std::fs::read_to_string(&log);
+        let _ = std::fs::remove_dir_all(&folder);
+        let text = text.unwrap();
+        assert!(text.starts_with("Batch: Draw\nAlpha: action step 1 (`object.align`) failed: "), "{text}");
+    }
+
+    #[test]
+    fn the_error_log_is_sent_only_with_its_checkbox() {
+        let mut fields = BatchFields { error_log_path: "/x/errors.txt".into(), ..BatchFields::default() };
+        assert!(params(&fields, "Test", vec![]).get("errorLogPath").is_none());
+        fields.log_errors = true;
+        assert_eq!(params(&fields, "Test", vec![])["errorLogPath"], "/x/errors.txt");
+    }
+
+    /// A log that could not be written is told even when every file played.
+    #[test]
+    fn a_log_that_was_not_written_is_told() {
+        let mut app = app_with(vec![failing_align()]);
+        let result = json!({"processed": [{"dataset": "Alpha"}], "count": 1, "failed": 0, "stopped": false, "errorLogError": "/x/errors.txt: full"});
+        report(&mut app, &result);
+        assert_eq!(app.ui.status, "Batch: 1 processed");
+        let (message, detail) = app.told.0.last().expect("a message tells about the log");
+        assert_eq!((message.as_str(), detail.as_str()), ("Batch: 1 processed", "The error log was not written: /x/errors.txt: full"));
     }
 
     #[test]

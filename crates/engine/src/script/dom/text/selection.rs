@@ -95,7 +95,7 @@ fn reach(h: &Host, w: &Whole, start: usize, end: usize) -> std::result::Result<O
     if start == end && !w.story {
         return Ok(start.checked_sub(w.before).map(|at| Reach::Frame { frame: w.item.id, start: at, end: at }));
     }
-    let spans = with_doc(h, w.item.doc, |_, st| threads::frame_spans(st, &w.frames));
+    let spans = with_doc(h, w.item.doc, |_, st| threads::spans_of(st, &w.frames));
     let found = if start == end {
         spans.iter().find(|(_, x, y)| *x < start && start <= *y).or(spans.first())
     } else {

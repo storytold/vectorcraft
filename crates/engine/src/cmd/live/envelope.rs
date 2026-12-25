@@ -66,13 +66,14 @@ pub(super) fn rows_cols(p: &Value, cmd: &str, default: (u32, u32)) -> Result<(u3
 }
 
 pub(super) fn env_make_warp(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = warp_kind(p, "object.envelope.makeWithWarp", None)?;
+    const C: &str = "object.envelope.makeWithWarp";
+    let kind = warp_kind(p, C, None)?;
     let roots = roots_param(s, p)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
     let defaults = envelope_defaults(s);
-    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, |id, content| envelope(id, content, kind, defaults)))?;
+    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, C, |id, content| envelope(id, content, kind, defaults)))?;
     Ok(json!({ "id": id.0 }))
 }
 
@@ -95,7 +96,7 @@ pub(super) fn env_make_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let src = live::envelope_content_bounds(&nodes).ok_or_else(|| bad(C, "selection has no bounds"))?;
     let kind = EnvelopeKind::Mesh { rows, cols, points: live::grid_points(src, rows, cols), handles: vec![] };
     let defaults = envelope_defaults(s);
-    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, |id, content| envelope(id, content, kind, defaults)))?;
+    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, C, |id, content| envelope(id, content, kind, defaults)))?;
     Ok(json!({ "id": id.0 }))
 }
 
@@ -122,7 +123,7 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let defaults = envelope_defaults(s);
     let id = s.edit("Make Envelope", |d, sel| {
         d.keep_template_sources(&roots, |d| {
-            let id = wrap(d, sel, &content, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
             d.remove(top)?;
             Ok(id)
         })
@@ -348,19 +349,32 @@ pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope:
 /// The error for an envelope whose content has a geometry effect that could not be applied in full.
 pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect could not be applied in full";
 
-/// Replace envelope `id` by a group of its distorted content (type outlined) with its id, name,
-/// transparency, opacity mask, object effects and object attributes ([`keep_own_look`]); the
-/// generated pieces get ids of their own. An error, with the envelope unchanged, when Distort
+/// Replace envelope `id` by the group of its distorted content ([`envelope_art`]). An error leaves
+/// the envelope unchanged. In a clipping path, symbol instances add nothing to the region and stay
+/// undistorted instances, and the art of each placed document is clipped to its bent frame, so the
+/// path clips to the same region.
+fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
+    use vectorcraft_render::effects::{expanded_clipping_live_group, expanded_live_group};
+    let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let clips = crate::cmd::brushsym::InstanceClip::of(d, id).adds_nothing;
+    let framed = d.stored_in_clipping_path(id);
+    let g = envelope_art(d, &n, |doc, n| Ok(if clips { expanded_clipping_live_group(doc, n, framed) } else { expanded_live_group(Some(doc), n) }))?;
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+    Ok(())
+}
+
+/// Envelope `n` as a group of its distorted content (type outlined), which `expand` makes, with its
+/// id, name, transparency, opacity mask, object effects and object attributes ([`keep_own_look`]);
+/// the generated pieces get ids of their own. An error when `expand` gives one, when Distort
 /// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
 /// effect that the distorted content replaces could not be applied in full.
-fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
-    use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
-    let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+pub(in super::super) fn envelope_art(d: &mut Document, n: &Node, expand: impl FnOnce(&Document, &Node) -> Result<Node>) -> Result<Node> {
+    use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
     let doc = &*d;
-    let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
+    let mut g = try_live_outlines(|| try_whole_effects(|| expand(doc, n)))
         .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
-        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;
-    keep_own_look(&n, &mut g);
+        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))??;
+    keep_own_look(n, &mut g);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
         g.extras_mut().envelope_edit_margin = None;
@@ -370,8 +384,7 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     d.adopt_pixels(&mut g);
     // Outlined type repeats its object's id on its pieces.
     vectorcraft_render::effects::fresh_ids(d, &mut g, &mut Default::default());
-    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
-    Ok(())
+    Ok(g)
 }
 
 /// Object → Expand: every envelope in `root`'s subtree (itself included) expanded

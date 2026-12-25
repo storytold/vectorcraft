@@ -19,8 +19,10 @@
 //! - The paragraph after the place, and the one after the text a move takes away, keep their own
 //!   attributes.
 //! - Moving a range to its own start or end changes nothing, and a place inside it is refused.
-//! - A text frame that would change and is hidden, locked or on a locked artboard is refused. A
-//!   story's range edits every frame of the story it reaches, as its `contents` does.
+//! - A call on the text of a text frame is refused when a frame it edits is hidden, locked or on a
+//!   locked artboard, and one on a story's text when such a frame holds some of the text whose case
+//!   changes or that moves, or takes the text put into the story. The story flows through its other
+//!   frames even when they are protected, as after its `contents` is set.
 
 use std::rc::Rc;
 
@@ -32,7 +34,7 @@ use vectorcraft_text::edit;
 use super::super::{
     Answer, CROSS_DOCUMENT, Described, Host, Item, Link, arg, command, edit_item_with, handle_of, item_of, method, named, returns, with_doc,
 };
-use super::threads::{self, charged_frames, frame_spans, story_text};
+use super::threads::{self, charged_frames, spans_of, story_text};
 use super::{How, Index, STALE_RANGE, range_ref, refuse_protected, text_of, text_placement};
 use crate::NodeId;
 
@@ -62,7 +64,7 @@ pub(super) fn whole(h: &Host, item: Item, story: bool) -> std::result::Result<Wh
     with_doc(h, item.doc, |_, st| {
         let (index, stamp) = if story { threads::observe(h, st, item.id)? } else { super::observe(h, st, item.id)? };
         let frames = charged_frames(h, st, item.id)?;
-        let before = if story { 0 } else { frame_spans(st, &frames).iter().find(|(f, ..)| *f == item.id).map_or(0, |(_, x, _)| *x) };
+        let before = if story { 0 } else { spans_of(st, &frames).iter().find(|(f, ..)| *f == item.id).map_or(0, |(_, x, _)| *x) };
         Ok(Whole { item, story, frames, index, stamp, before })
     })
 }
@@ -101,9 +103,25 @@ fn units(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// Throws `Cannot edit` when `w` is the text of a frame that is hidden, locked or on a locked artboard.
-fn check(h: &Host, w: &Whole) -> std::result::Result<(), HostError> {
-    if w.story { Ok(()) } else { refuse_protected(h, w.item, "TextFrame") }
+/// Throws `Cannot edit` when a frame that holds some of bytes `a..b` of the story's text, or, when `a`
+/// is `b`, the frame that [`insert`] puts text into there, is hidden, locked or on a locked artboard.
+/// The text of one frame `w` is checked as that frame.
+fn check(h: &Host, w: &Whole, a: usize, b: usize) -> std::result::Result<(), HostError> {
+    if !w.story {
+        return refuse_protected(h, w.item, "TextFrame");
+    }
+    let spans = with_doc(h, w.item.doc, |_, st| spans_of(st, &w.frames));
+    let target = if a == b { frame_before(&spans, a).map(|(f, ..)| *f) } else { None };
+    for &(id, _, _) in spans.iter().filter(|&&(f, x, y)| target == Some(f) || (x < y && x < b && a < y && a < b)) {
+        refuse_protected(h, Item { doc: w.item.doc, id }, "TextFrame")?;
+    }
+    Ok(())
+}
+
+/// The frame of `spans` that holds the character before byte `at` of the story's text, or the first
+/// frame at the start of the text.
+fn frame_before(spans: &[(NodeId, usize, usize)], at: usize) -> Option<&(NodeId, usize, usize)> {
+    spans.iter().find(|(_, x, y)| *x < at && at <= *y).or(spans.first())
 }
 
 /// Runs `f`, whose commands edit `item`'s document, as one change and one undo step.
@@ -156,7 +174,7 @@ fn change_case(h: &Host, a: &[Data]) -> Answer {
         return Ok(Data::Undefined);
     }
     let w = &p.whole;
-    check(h, w)?;
+    check(h, w, p.start, p.end)?;
     let story = |h: &Host| with_doc(h, w.item.doc, |_, st| story_text(st, &w.frames));
     let was = story(h);
     h.charge_call(was.len() as u64)?;
@@ -165,7 +183,7 @@ fn change_case(h: &Host, a: &[Data]) -> Answer {
         // `end` stay in place while the frames flow again.
         let mut end = p.end;
         while end > p.start {
-            let spans = with_doc(h, w.item.doc, |_, st| Ok::<_, HostError>(frame_spans(st, &charged_frames(h, st, w.item.id)?)))?;
+            let spans = with_doc(h, w.item.doc, |_, st| Ok::<_, HostError>(spans_of(st, &charged_frames(h, st, w.item.id)?)))?;
             let Some(&(f, x, _)) = spans.iter().find(|(_, x, y)| *x < end && end <= *y) else { return Err(HostError::Error(STALE_RANGE.into())) };
             let from = p.start.max(x);
             command(h, "type.changeCase", &json!({"case": case, "id": f.0, "start": from - x, "end": end - x}))?;
@@ -213,7 +231,7 @@ fn resized(old: &str, mut new: &str) -> Option<Vec<(usize, usize, usize)>> {
 fn copied(h: &Host, p: &Place) -> TypeFragment {
     with_doc(h, p.whole.item.doc, |_, st| {
         let mut all = TypeFragment::default();
-        for (f, x, y) in frame_spans(st, &p.whole.frames) {
+        for (f, x, y) in spans_of(st, &p.whole.frames) {
             let (a, b) = (p.start.max(x), p.end.min(y));
             if a < b
                 && let Some(t) = text_of(st, f)
@@ -230,9 +248,9 @@ fn copied(h: &Host, p: &Place) -> TypeFragment {
 /// paragraphs join the text around it as those of type pasted there do.
 fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
-        let spans = frame_spans(st, &w.frames);
+        let spans = spans_of(st, &w.frames);
         let target = if w.story {
-            spans.iter().find(|(_, x, y)| *x < at && at <= *y).or(spans.first())
+            frame_before(&spans, at)
         } else {
             spans.iter().find(|(id, ..)| *id == w.item.id)
         };
@@ -260,7 +278,7 @@ fn kept_style(h: &Host, w: &Whole, from: usize, at: usize, keeps: impl FnOnce(&s
         if !starts || !keeps(text.get(from..at)?, next) {
             return None;
         }
-        let (f, x, _) = frame_spans(st, &w.frames).into_iter().find(|(_, x, y)| *x <= at && at < *y)?;
+        let (f, x, _) = spans_of(st, &w.frames).into_iter().find(|(_, x, y)| *x <= at && at < *y)?;
         let t = text_of(st, f)?;
         let i = t.paragraphs_in(at - x, at - x).start;
         let own = TypeFragment { paras: vec![t.para_at(i).clone()], ..TypeFragment::default() };
@@ -273,7 +291,7 @@ fn kept_style(h: &Host, w: &Whole, from: usize, at: usize, keeps: impl FnOnce(&s
 fn keep_style(h: &Host, w: &Whole, at: usize, style: Option<ParaStyle>) -> std::result::Result<(), HostError> {
     let Some(style) = style else { return Ok(()) };
     let params = with_doc(h, w.item.doc, |_, st| {
-        let (f, x, _) = frame_spans(st, &w.frames).into_iter().find(|(_, x, y)| *x <= at && at < *y)?;
+        let (f, x, _) = spans_of(st, &w.frames).into_iter().find(|(_, x, y)| *x <= at && at < *y)?;
         let (t, at) = (text_of(st, f)?, at - x);
         let own = t.para_at(t.paragraphs_in(at, at).start);
         let paras = t.fragment_from_document_at(TypeFragment { paras: vec![style], ..TypeFragment::default() }, at).paras;
@@ -315,9 +333,9 @@ fn transfer(h: &Host, a: &[Data], moves: bool) -> Answer {
     if length == 0 {
         return range_at(h, to_text, at, at);
     }
-    check(h, to_text)?;
+    check(h, to_text, at, at)?;
     if moves {
-        check(h, from_text)?;
+        check(h, from_text, from.start, from.end)?;
     }
     h.charge_call((length + to_text.index.text.len()) as u64)?;
     let fragment = copied(h, &from);
@@ -331,7 +349,7 @@ fn transfer(h: &Host, a: &[Data], moves: bool) -> Answer {
             let start = if same_story && at <= from.start { from.start + inserted.len() } else { from.start };
             let now = whole(h, from_text.item, from_text.story)?;
             let style = kept_style(h, &now, start, start + length, |gone, _| gone.contains('\n'));
-            threads::replace(h, from_text.item, start, start + length, "")?;
+            threads::take_out(h, from_text.item, start, start + length)?;
             keep_style(h, &now, start, style)?;
             note(h, &now, start, length, "", How::Replaced)?;
         }

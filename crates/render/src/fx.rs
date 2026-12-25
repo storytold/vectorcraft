@@ -52,7 +52,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, BezPath, FillRule, PathEl, Point, Rect, Shape, Size, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, SymbolBoxes};
-use vectorcraft_effects::pixel::{Channels, PixelFx};
+use vectorcraft_effects::pixel::{Channels, PixelFx, SmartBlurMode};
 use vectorcraft_effects::{self as effects, GeomContext, RasterFx};
 use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
 use vello_cpu::RenderContext;
@@ -76,8 +76,9 @@ pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
-    brushed_cull_bounds, cull_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, measuring_left_out, painted_brush_width,
-    painted_cull_bounds, painted_reach, path_cull_bounds, plain_cull_bounds, rasterize_stage, three_d_art_bounds, with_own_raster_reach,
+    brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, measuring_left_out, painted_brush_width,
+    painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without, path_cull_bounds, plain_cull_bounds, rasterize_stage,
+    three_d_art_bounds, with_own_raster_reach,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
@@ -87,15 +88,15 @@ pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
 pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects};
 pub(crate) use raster::{
-    BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, add_rasterize_band_fallbacks, band_work_fallbacks, draws_in_bands, linear_key,
-    note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
+    BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,
+    draws_in_bands, linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
 };
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 #[cfg(test)]
 pub(crate) use raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED};
 pub use raster::{
-    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, give_band_fallbacks, holds_band_fallback,
+    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, effect_pixel, give_band_fallbacks, holds_band_fallback,
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
     without_rasterize_band_fallbacks,
 };
