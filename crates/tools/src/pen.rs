@@ -824,7 +824,7 @@ impl Tool for PenTool {
                 && let Some((end, _)) = segment
                 && last.distance(end) > 1e-9
             {
-                o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(last, end) });
+                o.push(Overlay::Measure { p: past_mark(cx, raw), text: cx.segment_measure_label(last, end) });
             }
         }
         if !self.busy()

@@ -17,6 +17,8 @@ pub struct MeasureTool {
     dragging: bool,
     /// The line measured before the drag under way, which Escape puts back.
     before: Option<(Point, Point)>,
+    /// Where the pointer is during a drag, which snapping and Shift can move the end away from.
+    raw: Point,
     /// Snapping for both ends, its targets kept while nothing they depend on changes.
     snap: DrawSnap,
 }
@@ -75,6 +77,7 @@ impl Tool for MeasureTool {
                 self.dragging = true;
             }
             PointerKind::Drag | PointerKind::Up if self.dragging => {
+                self.raw = ev.pos;
                 if let Some((a, _)) = self.line {
                     self.line = Some((a, end_point(cx, &mut self.snap, a, ev.pos, ev.mods.shift)));
                 }
@@ -100,7 +103,9 @@ impl Tool for MeasureTool {
         // Measurement Labels decides the readout; the line the tool draws stays.
         if cx.measurement_labels {
             let (dist, ang, dx, dy) = measure(a, b);
-            out.push(Overlay::Measure { p: past_mark(cx, b), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
+            // By the pointer during the drag, by the end of the line after it.
+            let at = if self.dragging { self.raw } else { b };
+            out.push(Overlay::Measure { p: past_mark(cx, at), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
         }
         out.extend(guides);
         out

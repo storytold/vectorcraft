@@ -669,7 +669,7 @@ impl Tool for TransformTool {
                 (d.pulled, d.backquote) = (hit, ev.backquote);
                 self.drag = Some(d);
                 self.guide = self.guide_end(angle, d.origin, drag, a);
-                self.measure = Some((p, self.label(angle, a, b)));
+                self.measure = Some((ev.pos, self.label(angle, a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
                 out.push(preview(cx, self.kind, m, copy, ev.backquote));
                 out

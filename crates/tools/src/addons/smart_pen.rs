@@ -55,6 +55,8 @@ pub struct SmartPenTool {
     /// The press under way.
     press: Option<Press>,
     hover: Option<Point>,
+    /// The pointer at the last hover before snapping: the next segment's label shows beside it.
+    hover_raw: Point,
     /// A visible direction handle under the raw pointer, with the document and view it was hit in.
     handle_hover: Option<crate::guides::HandleHover>,
     /// The pointer at the last press or drag (Space moves an anchor being placed by its moves).
@@ -555,6 +557,7 @@ impl Tool for SmartPenTool {
         match ev.kind {
             PointerKind::Move => {
                 self.hover = Some(self.snap.hover(cx, ev.pos, path.as_slice(), from.as_ref()));
+                self.hover_raw = ev.pos;
                 self.label_anchor(cx, ev.pos);
                 self.update_handle_hover(cx, ev.pos, active.as_ref());
                 vec![]
@@ -642,7 +645,7 @@ impl Tool for SmartPenTool {
                 && cx.measurement_labels
                 && last.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(last, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, self.hover_raw), text: cx.segment_measure_label(last, h) });
             }
         }
         if !self.busy()

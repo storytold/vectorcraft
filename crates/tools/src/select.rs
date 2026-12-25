@@ -1626,8 +1626,8 @@ pub(crate) fn screen_offset(cx: &ToolContext, d: Vec2) -> (f64, f64) {
 const PAST_MARK_PX: f64 = 12.0;
 
 /// Where the label beside `p` goes: [`PAST_MARK_PX`] right and down on screen, also in a turned view.
-/// For a tool whose cursor has a mark beside the crosshair, `p` is where the pointer is, not the
-/// point it snapped to, so that the mark does not cover the label.
+/// For a label that belongs to the pointer, `p` is where the pointer is, not the point that snapping
+/// or Shift moved it to, so that the pointer and the mark beside its crosshair do not cover the label.
 pub(crate) fn past_mark(cx: &ToolContext, p: Point) -> Point {
     match cx.screen {
         Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => p + (s.right + s.down) * PAST_MARK_PX,
@@ -1637,19 +1637,19 @@ pub(crate) fn past_mark(cx: &ToolContext, p: Point) -> Point {
 
 /// Where the label of box `r` goes: [`past_mark`] of the corner that shows farthest right and down on
 /// screen, so the label stays outside the box in a turned view too. In a view that is not turned
-/// that is the box's bottom-right corner. Where two corners show equally far, in a view turned 135°,
-/// the label keeps to the same one while the box changes size.
+/// that is the box's bottom-right corner. The view alone picks the corner, so the label keeps to it
+/// while the box changes size, also where two corners show equally far, in a view turned 135°.
 pub(crate) fn past_box(cx: &ToolContext, r: Rect) -> Point {
-    /// How much farther (screen points) a corner shows before it takes the label: more than the
-    /// rounding of two equal reaches.
-    const FARTHER_PX: f64 = 0.01;
-    let reach = |c: Point| {
-        let (x, y) = screen_offset(cx, c - r.center());
-        x + y
+    /// How far right and down a side must lead, as a part of its screen length, to count: more than
+    /// the rounding of a side that leads neither way.
+    const LEADS: f64 = 1e-9;
+    let leads = |side: Vec2| {
+        let (x, y) = screen_offset(cx, side);
+        (x + y) / x.hypot(y)
     };
-    let corners = [Point::new(r.x0, r.y1), Point::new(r.x0, r.y0), Point::new(r.x1, r.y0)];
-    let corner = corners.into_iter().fold(Point::new(r.x1, r.y1), |best, c| if reach(c) > reach(best) + FARTHER_PX { c } else { best });
-    past_mark(cx, corner)
+    let x = if leads(Vec2::new(1.0, 0.0)) > LEADS { r.max_x() } else { r.min_x() };
+    let y = if leads(Vec2::new(0.0, 1.0)) < -LEADS { r.min_y() } else { r.max_y() };
+    past_mark(cx, Point::new(x, y))
 }
 
 /// The handle of box `b` whose centre is within `reach` screen points of `p` along each screen

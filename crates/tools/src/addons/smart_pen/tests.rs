@@ -434,17 +434,21 @@ fn rubber_band_matches_the_last_segment_of_the_extended_path() {
     }
 }
 
-/// The next segment's label stays right of and below the pointer in a view turned with Rotate View.
+/// The next segment's label stays right of and below the pointer in a view turned with Rotate View,
+/// also where the grid moves the segment's end away from the pointer.
 #[test]
 fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
     let (d, _, s) = doc(line());
     let p = paint();
     let to = Point::new(300.0, 160.0);
-    crate::testutil::check_label_beside_point("smartPen", &plain(&d, &s, &p), |c| {
-        let mut t = drawing(c, Point::new(200.0, 100.0));
-        t.pointer(c, &ev(PointerKind::Move, to.x, to.y, NO));
-        (Box::new(t), to)
-    });
+    for snap_to_grid in [false, true] {
+        let c = ToolContext { snap_to_grid, ..plain(&d, &s, &p) };
+        crate::testutil::check_label_beside_point("smartPen", &c, |c| {
+            let mut t = drawing(&plain(&d, &s, &p), Point::new(200.0, 100.0));
+            t.pointer(c, &ev(PointerKind::Move, to.x, to.y, NO));
+            (Box::new(t), to)
+        });
+    }
 }
 
 /// With Enable Rubber Band for the Pen off, the preview segment is hidden but Measurement Labels

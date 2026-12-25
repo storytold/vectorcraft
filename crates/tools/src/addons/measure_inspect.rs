@@ -35,6 +35,8 @@ pub struct MeasureInspectTool {
     dragging: bool,
     /// The line measured before the drag under way, which Escape puts back.
     before: Option<(Point, Point)>,
+    /// Where the pointer is during a drag, which snapping and Shift can move the end away from.
+    raw: Point,
     /// The path under the pointer and what it reads there.
     hover: Option<(NodeId, Inspection)>,
     hover_mods: Mods,
@@ -114,6 +116,7 @@ impl Tool for MeasureInspectTool {
                 self.hover = None;
             }
             PointerKind::Drag | PointerKind::Up if self.dragging => {
+                self.raw = ev.pos;
                 if let Some((a, _)) = self.line {
                     self.line = Some((a, crate::xform::measure_end_point(cx, &mut self.snap, a, ev.pos, ev.mods.shift)));
                 }
@@ -141,7 +144,9 @@ impl Tool for MeasureInspectTool {
         if let Some((a, b)) = self.line.filter(|(a, b)| a != b) {
             let (dist, ang, dx, dy) = measure(a, b);
             out.push(Overlay::Line { a, b, color: CYAN, dashed: false });
-            out.push(Overlay::Measure { p: past_mark(cx, b), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
+            // By the pointer during the drag, by the end of the line after it.
+            let at = if self.dragging { self.raw } else { b };
+            out.push(Overlay::Measure { p: past_mark(cx, at), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
         }
         if let Some((id, i)) = self.hover.as_ref().filter(|_| !self.dragging) {
             if let Some(sp) =

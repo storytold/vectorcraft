@@ -47,6 +47,8 @@ pub struct CurvatureTool {
     /// Last touched point of the path being drawn (Backspace removes it).
     current: Option<usize>,
     hover: Option<Point>,
+    /// The pointer at the last hover before snapping: the next segment's label shows beside it.
+    hover_raw: Point,
     /// The end the last click on a selected path placed.
     placed: Option<Placed>,
     snap: DrawSnap,
@@ -736,6 +738,7 @@ impl Tool for CurvatureTool {
             PointerKind::Move => {
                 let (on, from) = self.leave(cx).unzip();
                 self.hover = Some(self.snap.hover(cx, p, on.as_slice(), from.as_ref()));
+                self.hover_raw = p;
                 // A press on a point takes it, not the whole pixel beside it.
                 if cx.smart_guides
                     && cx.snaps_to_pixel(PixelOp::Drawing)
@@ -921,7 +924,7 @@ impl Tool for CurvatureTool {
                     o.push(Overlay::Path { path: bp, color: FEEDBACK, width: 1.0, dashed: false });
                 }
                 if cx.measurement_labels && e.p.distance(h) > 1e-9 {
-                    o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(e.p, h) });
+                    o.push(Overlay::Measure { p: past_mark(cx, self.hover_raw), text: cx.segment_measure_label(e.p, h) });
                 }
             }
             return o;
@@ -940,7 +943,7 @@ impl Tool for CurvatureTool {
                 && cx.measurement_labels
                 && from.distance(h) > 1e-9
             {
-                o.push(Overlay::Measure { p: past_mark(cx, h), text: cx.segment_measure_label(*from, h) });
+                o.push(Overlay::Measure { p: past_mark(cx, self.hover_raw), text: cx.segment_measure_label(*from, h) });
             }
         }
         for (i, (p, _)) in self.pts.iter().enumerate() {

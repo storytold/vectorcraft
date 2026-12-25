@@ -244,6 +244,8 @@ pub struct ParametricShapeTool {
     drag: Option<Drag>,
     /// Where the pointer last was during the drag, and the keys held.
     last: (Point, Mods),
+    /// Where it was before snapping: the label shows beside it.
+    raw: Point,
     /// Smart Guides for a new shape's center and the point dragged out from it.
     snap: DrawSnap,
 }
@@ -254,6 +256,7 @@ impl Default for ParametricShapeTool {
             next: ParametricShape::new(ShapeKind::Polygon, Point::ZERO, 100.0, 100.0),
             drag: None,
             last: (Point::ZERO, Mods::default()),
+            raw: Point::ZERO,
             snap: DrawSnap::default(),
         }
     }
@@ -355,6 +358,7 @@ impl Tool for ParametricShapeTool {
         if ev.kind == PointerKind::Move && self.drag.is_none() {
             self.hover(cx, ev.pos);
         }
+        self.raw = ev.pos;
         match ev.kind {
             PointerKind::Move | PointerKind::TripleClick => vec![],
             PointerKind::Down => {
@@ -466,7 +470,7 @@ impl Tool for ParametricShapeTool {
             let (_, s, _) = self.shaped(drag, self.last.0, self.last.1);
             let text = format!("{}\nAngle: {:.1}°", cx.size_label(s.width, s.height), s.rotation);
             let mut out = self.snap.guides().to_vec();
-            out.push(Overlay::Measure { p: past_mark(cx, self.last.0), text });
+            out.push(Overlay::Measure { p: past_mark(cx, self.raw), text });
             return out;
         }
         // The hovering pointer's Smart Guides, then the selected shape's box and handles.
