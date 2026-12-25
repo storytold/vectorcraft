@@ -215,6 +215,16 @@ fn visible(sources: &[TrapSource]) -> Vec<PathData> {
         .collect()
 }
 
+/// Has [`visible`] given no areas at all, though one of `sources` has some? The shapes are then too
+/// complex to find the visible areas of. A shape about as thin as the precision doesn't count.
+fn lost(sources: &[TrapSource], visible: &[PathData]) -> bool {
+    let shows = |s: &TrapSource| {
+        let Some(b) = s.path.bounds().filter(|_| !s.fill.is_none() && finite(&s.path)) else { return false };
+        po::try_area(&s.path, s.rule).map_or(true, |area| area > 4.0 * po::DEFAULT_PRECISION * (b.width() + b.height()))
+    };
+    visible.iter().all(PathData::is_empty) && sources.iter().any(shows)
+}
+
 /// The pairs `(i, j)`, `i < j`, in ascending order, of `rects` (`None`: left out) that come within
 /// `reach_x` of each other across x and `reach_y` across y. A sweep over the rects sorted by their
 /// left edge, so shapes spread over the page cost about one check each rather than one per pair.
@@ -261,25 +271,43 @@ pub const MAX_NEAR_PAIRS: usize = 1 << 20;
 /// different solid colours whose visible parts meet, the strip of the darker one's visible part
 /// next to the lighter one's (the other way round with [`TrapOptions::reverse`]), painted per
 /// [`trap_paint`]. Empty when no visible edges of different colours meet, or when there are more
-/// than [`MAX_NEAR_PAIRS`] candidate pairs or the pair scan is too long (see [`try_traps`] to tell
-/// those apart).
+/// than [`MAX_NEAR_PAIRS`] candidate pairs, the pair scan is too long or the visible areas can't be
+/// found (see [`try_traps`] to tell those apart).
 pub fn traps(sources: &[TrapSource], o: &TrapOptions) -> Vec<TrapPiece> {
     try_traps(sources, o).unwrap_or_default()
 }
 
-/// [`traps`], but `None` when there are more than [`MAX_NEAR_PAIRS`] candidate pairs or the scan for
-/// them is too long (`MAX_NEAR_SCAN` pairs examined), as opposed to
-/// `Some` of an empty list when no edges meet.
+/// [`traps`], but `None` for a [`TrapFailure`], as opposed to `Some` of an empty list when no edges
+/// meet.
 pub fn try_traps(sources: &[TrapSource], o: &TrapOptions) -> Option<Vec<TrapPiece>> {
+    try_traps_between(sources, o, |_, _| true).ok()
+}
+
+/// Why no traps could be made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapFailure {
+    /// There are more than [`MAX_NEAR_PAIRS`] candidate pairs, or the scan for them is too long
+    /// (`MAX_NEAR_SCAN` pairs examined).
+    TooManyPairs,
+    /// The visible areas of the shapes can't be found, as when the shapes are too complex.
+    NoAreas,
+}
+
+/// [`try_traps`] of only the pairs of sources that `wanted` holds for. The other sources still hide
+/// the art below them.
+pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl Fn(usize, usize) -> bool) -> Result<Vec<TrapPiece>, TrapFailure> {
     let colors: Vec<Option<Color>> = sources.iter().map(|s| trap_color(&s.fill)).collect();
     if colors.iter().flatten().count() < 2 {
-        return Some(vec![]);
+        return Ok(vec![]);
     }
     let (w, r) = (o.thickness, o.height_width);
     if !(w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0) {
-        return Some(vec![]); // `trap_band` cuts nothing with these.
+        return Ok(vec![]); // `trap_band` cuts nothing with these.
     }
     let vis = visible(sources);
+    if lost(sources, &vis) {
+        return Err(TrapFailure::NoAreas);
+    }
     // Only pairs whose visible parts come within the trap's reach can trap (`trap_band` rejects
     // the rest by the same bounds), so find those first instead of trying every pair. The hair
     // keeps rounding from rejecting a pair `trap_band` would keep.
@@ -289,10 +317,10 @@ pub fn try_traps(sources: &[TrapSource], o: &TrapOptions) -> Option<Vec<TrapPiec
     let extent = rects.iter().flatten().flat_map(|b| [b.x0, b.y0, b.x1, b.y1]).fold(0.0_f64, |m, v| m.max(v.abs()));
     let hair = 1e-9 * (1.0 + extent + w * r.max(1.0));
     let mut out = vec![];
-    let pairs = near_pairs(&rects, w + hair, w * r + hair)?;
+    let pairs = near_pairs(&rects, w + hair, w * r + hair).ok_or(TrapFailure::TooManyPairs)?;
     for (i, j) in pairs {
         let (Some(ci), Some(cj)) = (colors[i], colors[j]) else { continue };
-        if vis[i].is_empty() || vis[j].is_empty() || same_color(&sources[i].fill, &sources[j].fill, ci, cj) {
+        if vis[i].is_empty() || vis[j].is_empty() || same_color(&sources[i].fill, &sources[j].fill, ci, cj) || !wanted(i, j) {
             continue;
         }
         let (mut from, mut into) = if lighter(ci, cj) { (i, j) } else { (j, i) };
@@ -309,7 +337,7 @@ pub fn try_traps(sources: &[TrapSource], o: &TrapOptions) -> Option<Vec<TrapPiec
         let Some(color) = colors[from] else { continue };
         out.push(TrapPiece { path: band, paint: trap_paint(&sources[from].fill, color, o), from, into });
     }
-    Some(out)
+    Ok(out)
 }
 
 /// A trap's appearance: one overprinting fill of `paint`, no stroke.
@@ -418,6 +446,30 @@ mod tests {
         let rects: Vec<Option<Rect>> = (0..11).map(|k| Some(Rect::new(0.0, k as f64 * 1000.0, 10.0, k as f64 * 1000.0 + 10.0))).collect();
         assert_eq!(near_pairs_within(&rects, 1.0, 1.0, 100), Some(vec![]));
         assert_eq!(near_pairs_within(&rects, 1.0, 1.0, 54), None);
+    }
+
+    #[test]
+    fn shapes_without_any_visible_area_are_told_from_shapes_too_complex_to_trap() {
+        let s = abutting();
+        assert!(!lost(&s, &visible(&s)));
+        assert!(lost(&s, &[PathData::default(), PathData::default()]));
+        let flat = vec![src(Rect::new(0.0, 0.0, 50.0, 0.0), yellow()), src(Rect::new(0.0, 0.0, 0.0, 40.0), blue())];
+        assert!(!lost(&flat, &visible(&flat)), "neither shape has an area to see");
+        let hair = vec![src(Rect::new(0.0, 0.0, 2000.0, 0.004), yellow())];
+        assert!(!lost(&hair, &[PathData::default()]), "thinner than the precision");
+    }
+
+    /// Pairs that aren't wanted give no trap, and a shape in no wanted pair still hides art below it.
+    #[test]
+    fn only_the_wanted_pairs_trap() {
+        let mut s = abutting();
+        s.push(src(Rect::new(0.0, 20.0, 100.0, 60.0), Color::cmyk(0.0, 1.0, 1.0, 0.0)));
+        let o = TrapOptions { thickness: 3.0, ..Default::default() };
+        assert_eq!(try_traps(&s, &o).unwrap().len(), 3);
+        let t = try_traps_between(&s, &o, |i, j| (i, j) == (0, 1)).unwrap();
+        assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(0, 1)]);
+        let b = t[0].path.bounds().unwrap();
+        assert!(near(b.y0, 0.0) && near(b.y1, 20.0), "only where the shape in front doesn't hide the edge: {b:?}");
     }
 
     #[test]

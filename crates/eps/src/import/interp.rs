@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use craft_geom::Affine;
 
@@ -113,7 +113,7 @@ pub(crate) struct Interp<'a> {
     /// The names the scanner made that the program can keep ([`Interp::count_name`]).
     names_scanned: super::obj::Names,
     /// The program's own file, one object whatever number of times `currentfile` gives it.
-    pub own_file: Rc<RefCell<Stream>>,
+    pub program_file: Rc<RefCell<Stream>>,
     pub lex: Lexer<'a>,
     /// The files being run (`cvx exec`), innermost last: the program reads from the last one, and
     /// it is `currentfile` while it runs.
@@ -131,17 +131,25 @@ pub(crate) struct Interp<'a> {
     pub fonts: DictRef,
     /// Resources by category (`defineresource`).
     resources: DictRef,
-    depth: u32,
+    pub(super) depth: u32,
     ops: u64,
     /// Most operations this program may run: [`MAX_OPS`] and [`OPS_PER_BYTE`] for each byte.
     max_ops: u64,
     /// Bytes asked for so far (see [`MAX_MEMORY`]).
     allocated: usize,
+    /// The most bytes counted at one time since the innermost pattern's cell being drawn started.
+    pub(super) peak: usize,
+    /// The program is drawing something it can do without, which may take it to half of its memory
+    /// and operations at most (see [`Self::limits`]).
+    pub(super) sparing: bool,
     seed: u32,
     /// The `save`s not restored yet, oldest first.
     saves: Vec<SaveMark>,
-    /// The number the next `save` gets.
-    next_save: usize,
+    /// How many `save`s the program made so far: the number of the last one.
+    saves_made: u64,
+    /// How many of those in `saves`, from the oldest on, `restore` refuses: those made before the
+    /// art the program is drawing that it can do without.
+    pub(super) kept_saves: usize,
     /// While [`Self::on_spare`] works out values: what to put back after it, oldest first.
     undo: Option<Vec<Undo>>,
     /// What dictionary entries were before they changed since the oldest `save` (dictionary,
@@ -189,6 +197,10 @@ pub(crate) struct Interp<'a> {
     /// The program is in the legacy Illustrator format: its group operators `u` … `U` (at the top
     /// level, whatever its prolog defines them as) are groups (see the module docs of `import`).
     pub illustrator: bool,
+    /// One of VectorCraft's own writers wrote the program. It writes `Interpolate false` for the
+    /// document's pixelated images and nothing for the others, so an image without the entry is
+    /// smoothed, as it was in the document.
+    pub own_file: bool,
     /// Procedures that are read-only: those `bind` went into inside another procedure, and those
     /// given to `readonly`, `executeonly` or `noaccess`. `bind` leaves them alone (PLRM 3rd ed.,
     /// `bind` in chapter 8), so a procedure bound when it was defined keeps the names it didn't
@@ -246,13 +258,15 @@ fn put_back(d: &DictRef, k: Key, old: Option<Obj>) {
     };
 }
 
-/// Where a `save` was made: the graphics states saved and the journal's length then, and the number
-/// its save object ([`Obj::Save`]) has, which no other `save` of the program gets.
-#[derive(Clone, Copy, Debug)]
+/// Where a `save` was made: the journal's length then, and the number its save object
+/// ([`Obj::Save`]) and the graphics state it saved ([`GState::save`]) have, which no other `save`
+/// of the program gets.
+#[derive(Clone, Debug)]
 struct SaveMark {
-    id: usize,
-    gstates: usize,
+    number: u64,
     journal: usize,
+    /// What its [`Obj::Save`] objects share: gone when the program holds none of them.
+    object: Weak<u64>,
 }
 
 fn new_dict() -> DictRef {
@@ -356,7 +370,7 @@ impl<'a> Interp<'a> {
             made,
             live_before,
             names_scanned: super::obj::Names::default(),
-            own_file: Rc::new(RefCell::new(Stream::Current)),
+            program_file: Rc::new(RefCell::new(Stream::Current)),
             lex: Lexer::new(src),
             running: vec![],
             stack: vec![],
@@ -373,9 +387,12 @@ impl<'a> Interp<'a> {
             ops: 0,
             max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
+            peak: 0,
+            sparing: false,
             seed: 1,
             saves: vec![],
-            next_save: 0,
+            saves_made: 0,
+            kept_saves: 0,
             undo: None,
             journal: vec![],
             fault: None,
@@ -395,6 +412,7 @@ impl<'a> Interp<'a> {
             saved: vec![],
             out,
             illustrator: false,
+            own_file: false,
             readonly: HashSet::new(),
             own_strings,
         }
@@ -567,21 +585,87 @@ impl<'a> Interp<'a> {
     // ---------- names and running ----------
 
     /// The value of name `name` on the dictionary stack.
-    pub fn lookup(&self, name: &Rc<str>) -> Option<Obj> {
+    fn lookup(&mut self, name: &Rc<str>) -> Res<Option<Obj>> {
         self.lookup_key(&Key::Name(name.clone()))
     }
 
     /// The value of any key (`load` takes numbers too) on the dictionary stack.
-    fn lookup_key(&self, key: &Key) -> Option<Obj> {
-        self.dicts.iter().rev().find_map(|d| d.borrow().get(key).cloned())
+    fn lookup_key(&mut self, key: &Key) -> Res<Option<Obj>> {
+        self.spend_lookup(key)?;
+        Ok(self.dicts.iter().rev().find_map(|d| d.borrow().get(key).cloned()))
     }
 
-    /// Count `bytes` the program makes against [`MAX_MEMORY`].
+    /// Count looking `key` up on the dictionary stack: one operation for each 16 dictionaries, and
+    /// each of them reads a name whole, one operation for each 256 bytes of it.
+    fn spend_lookup(&mut self, key: &Key) -> Res {
+        let name = if let Key::Name(name) = key { name.len() } else { 0 };
+        let dicts = self.dicts.len();
+        self.spend((dicts / 16 + dicts.saturating_mul(name / 256)) as u64)
+    }
+
+    /// The key `o` is in a dictionary (`None` when it can't be one). A string is copied into its
+    /// key, and a dictionary reads all of it: counted first, so a loop of long ones runs out of
+    /// the operation budget. Whatever keeps the key calls [`Self::keep_key`] too.
+    pub fn key_of(&mut self, o: &Obj) -> Res<Option<Key>> {
+        self.spend_bytes(o.text_len())?;
+        Ok(o.key())
+    }
+
+    /// Count `key`, which [`Self::key_of`] made of `o`, against [`MAX_MEMORY`] when it is a copy of
+    /// a string. Only for a key that is kept: a dictionary that has the key already keeps its own.
+    pub fn keep_key(&mut self, o: &Obj, key: &Key) -> Res {
+        match (o, key) {
+            (Obj::Str(_) | Obj::ExecStr(_), Key::Name(copy)) => self.alloc(copy.len()),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::keep_key`] for a key that [`Self::insert`] puts a value under in `d`: `d` keeps a new
+    /// key, and while a `save` is open or [`Self::on_spare`] works out values, what is put back
+    /// later keeps every one.
+    fn keep_key_in(&mut self, d: &DictRef, o: &Obj, key: &Key) -> Res {
+        let kept = self.keeps_old_values() || !d.borrow().contains_key(key);
+        if kept { self.keep_key(o, key) } else { Ok(()) }
+    }
+
+    /// Does [`Self::insert`] keep the value it replaces, with its key: for `restore`, or for the end
+    /// of [`Self::on_spare`]?
+    fn keeps_old_values(&self) -> bool {
+        self.undo.is_some() || !self.saves.is_empty()
+    }
+
+    /// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
+    /// and one that can't be a key here (an array, a dictionary, a real with a fraction) is in no
+    /// dictionary, since `put` here refuses it.
+    fn known(&mut self, d: &DictRef, k: &Obj) -> Res<bool> {
+        match self.key_of(k)? {
+            Some(key) => Ok(d.borrow().contains_key(&key)),
+            None if matches!(k, Obj::Null) => ps_err("typecheck", "known"),
+            None => Ok(false),
+        }
+    }
+
+    /// The number `cvi` and `cvr` convert: a number, or what a string says ([`string_number`],
+    /// which may copy it).
+    fn pop_converted(&mut self) -> Res<f64> {
+        match self.pop()? {
+            Obj::Str(s) => {
+                self.spend_bytes(s.len())?;
+                string_number(&s.borrow())
+            }
+            o => o.as_num().ok_or(PsError::Ps("typecheck", String::new())),
+        }
+    }
+
+    /// Count `bytes` the program makes against [`MAX_MEMORY`]. Bytes refused are not counted: the
+    /// program doesn't get them, and it may go on.
     pub fn alloc(&mut self, bytes: usize) -> Res {
-        self.allocated = self.allocated.saturating_add(bytes);
-        if self.allocated > MAX_MEMORY {
+        let after = self.allocated.saturating_add(bytes);
+        if after > self.limits().0 {
             return Err(PsError::Limit("the program uses too much memory"));
         }
+        self.allocated = after;
+        self.peak = self.peak.max(after);
         Ok(())
     }
 
@@ -589,6 +673,43 @@ impl<'a> Interp<'a> {
     /// freed before it returned. Never for what the program's own procedures allocated.
     pub(crate) fn unalloc(&mut self, bytes: usize) {
         self.allocated = self.allocated.saturating_sub(bytes);
+    }
+
+    /// How many `save`s are not restored yet.
+    pub(super) fn open_saves(&self) -> usize {
+        self.saves.len()
+    }
+
+    /// Did a `save` that isn't restored yet save graphics state `g`?
+    pub(super) fn saved_by_open_save(&self, g: &GState) -> bool {
+        // The numbers rise from the oldest `save` on.
+        g.save.is_some_and(|number| self.saves.binary_search_by_key(&number, |mark| mark.number).is_ok())
+    }
+
+    /// Put the dictionaries back as they were at the `i`th `save` not restored yet, newest change
+    /// undone first, and forget it and those after it. Gives its number; `None` when there is no
+    /// such `save`.
+    pub(super) fn undo_saves(&mut self, i: usize) -> Option<u64> {
+        let mark = self.saves.get(i).cloned()?;
+        self.saves.truncate(i);
+        for (d, k, old) in self.journal.drain(mark.journal..).rev() {
+            put_back(&d, k, old);
+        }
+        Some(mark.number)
+    }
+
+    /// Forget the `save`s not restored yet from the `i`th on, and keep what changed since. An older
+    /// `save` can still put that back; with none left, nothing can, and it isn't kept for `restore`.
+    /// They stay when the program still holds the object of one of them, in a dictionary or an array:
+    /// it can restore that one later.
+    pub(super) fn forget_saves(&mut self, i: usize) {
+        if self.saves.iter().skip(i).any(|mark| mark.object.strong_count() > 0) {
+            return;
+        }
+        self.saves.truncate(i);
+        if self.saves.is_empty() {
+            self.journal.clear();
+        }
     }
 
     /// Count one operation, and check what the program holds by then: the entries and elements made
@@ -617,16 +738,75 @@ impl<'a> Interp<'a> {
         self.spend((n / 256) as u64)
     }
 
-    /// The operations left in the budget (`max_ops`).
+    /// Count comparing `a` with `b`: the bytes of the names and strings among them.
+    fn spend_compared(&mut self, a: &Obj, b: &Obj) -> Res {
+        self.spend_bytes(a.text_len().saturating_add(b.text_len()))
+    }
+
+    /// Count copying dictionary `d`, or going through its entries: one operation for each, and its
+    /// free room by [`Self::spend_bytes`], since that is gone through with them.
+    pub fn spend_entries(&mut self, d: &DictRef) -> Res {
+        let (entries, room) = (d.borrow().len(), d.borrow().capacity());
+        self.spend(entries as u64)?;
+        self.spend_bytes(room)
+    }
+
+    /// Count reading the arrays under `keys` in shading, function, pattern, form or image dictionary
+    /// `d`, which the program may give any length. `keys` names only what the caller reads: a
+    /// dictionary may have others.
+    pub fn spend_numbers(&mut self, d: &DictRef, keys: &[&str]) -> Res {
+        let n: usize = {
+            let d = d.borrow();
+            keys.iter().filter_map(|k| d.get(&Key::name(k))?.items()).map(Shared::len).sum()
+        };
+        self.spend_items(n)
+    }
+
+    /// Count reading `n` elements of an array in place: one operation for each 16. A gradient
+    /// stitched from a thousand pieces reads their bounds for each of its stops, millions of
+    /// numbers, and may be painted many times.
+    pub fn spend_items(&mut self, n: usize) -> Res {
+        self.spend((n / 16) as u64)
+    }
+
+    /// The operations left in the budget ([`Self::limits`]).
     pub fn ops_left(&self) -> u64 {
-        self.max_ops.saturating_sub(self.ops)
+        self.limits().1.saturating_sub(self.ops)
+    }
+
+    /// The most memory (bytes) and operations the program may use now: half of all it has while
+    /// [`Self::sparing`].
+    fn limits(&self) -> (usize, u64) {
+        if self.sparing { (MAX_MEMORY / 2, self.max_ops / 2) } else { (MAX_MEMORY, self.max_ops) }
+    }
+
+    /// The memory (bytes) and operations the program has used so far.
+    pub fn used(&self) -> (usize, u64) {
+        (self.allocated, self.ops)
+    }
+
+    /// Would work the program can do without, which takes `cost` ([`Self::used`]), leave it half of
+    /// what it may use?
+    pub fn affords(&self, cost: (usize, u64)) -> bool {
+        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2 && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+    }
+
+    /// Count the half of the operations that work the program can do without may take as used, so it
+    /// does no more of it: work that reached a limit can have cost more than was counted.
+    pub fn spend_half(&mut self) {
+        self.ops = self.ops.max(self.max_ops / 2);
     }
 
     /// Count `ops` operations' worth of work against the budget (`max_ops`): what an operator that costs
     /// far more than one operation (laying out type) does in a loop has to end too.
     pub fn spend(&mut self, ops: u64) -> Res {
         self.ops = self.ops.saturating_add(ops);
-        if self.ops > self.max_ops {
+        let most = self.limits().1;
+        if self.ops > most {
+            if self.sparing {
+                // The program goes on with the other half, however much this work would have cost.
+                self.ops = most;
+            }
             return Err(PsError::Limit("the program runs too long"));
         }
         Ok(())
@@ -642,6 +822,8 @@ impl<'a> Interp<'a> {
         let ops = std::mem::replace(&mut self.ops, 0);
         let max_ops = std::mem::replace(&mut self.max_ops, spare.ops);
         let allocated = std::mem::replace(&mut self.allocated, MAX_MEMORY.saturating_sub(spare.memory));
+        // `spare` is all this may take, also in a cell that may take half of the program's budget.
+        let (sparing, peak) = (std::mem::replace(&mut self.sparing, false), self.peak);
         self.undo = Some(vec![]);
         // Copies, so a procedure that counts or reads the operands under its own gives the value it
         // gives in the program. `spare` pays for the time they take.
@@ -665,6 +847,7 @@ impl<'a> Interp<'a> {
         spare.ops = self.ops_left();
         spare.memory = MAX_MEMORY.saturating_sub(self.allocated);
         (self.ops, self.max_ops, self.allocated) = (ops, max_ops, allocated);
+        (self.sparing, self.peak) = (sparing, peak);
         (self.depth, self.seed, self.fault) = (depth, seed, fault);
         r.ok()
     }
@@ -685,9 +868,18 @@ impl<'a> Interp<'a> {
         self.alloc(n.saturating_mul(std::mem::size_of::<T>()))
     }
 
-    /// [`Self::charge_copy`] for a key a dictionary keeps: a string's is a copy of its text.
-    fn charge_key(&mut self, k: &Key) -> Res {
-        self.charge_copy::<u8>(if let Key::Name(n) = k { n.len() } else { 0 })
+    /// The bytes the whole table of `d` takes, filled or not, while [`Self::on_spare`] works out
+    /// values: what a copy of it counts there. 0 otherwise.
+    fn table_on_spare(&self, d: &DictRef) -> usize {
+        if self.undo.is_none() { 0 } else { d.borrow().capacity().saturating_mul(std::mem::size_of::<(Key, Obj)>()) }
+    }
+
+    /// [`Self::unalloc`] for a copy an operator held while a procedure ran. While [`Self::on_spare`]
+    /// works out values it goes on counting: that budget is for all the bytes asked for.
+    fn give_back(&mut self, bytes: usize) {
+        if self.undo.is_none() {
+            self.unalloc(bytes);
+        }
     }
 
     /// Write `vals` into an array or string from `at` ([`Shared::write`]). While
@@ -711,7 +903,7 @@ impl<'a> Interp<'a> {
         self.tick()?;
         match o {
             Obj::Exec(name) => {
-                let Some(v) = self.lookup(&name) else {
+                let Some(v) = self.lookup(&name)? else {
                     self.fault.get_or_insert_default();
                     return ps_err("undefined", &name);
                 };
@@ -740,8 +932,13 @@ impl<'a> Interp<'a> {
             Obj::Array { items, exec: true } => self.run_proc(&items),
             Obj::File { stream, exec: true } => self.run_file(&stream),
             Obj::ExecStr(s) => {
-                self.charge_copy::<u8>(s.len())?;
-                self.run_program(&s.to_vec())
+                // It runs from a copy, held until it ends.
+                let held = s.len();
+                self.spend_bytes(held)?;
+                self.alloc(held)?;
+                let r = self.run_program(&s.to_vec());
+                self.give_back(held);
+                r
             }
             // Through the depth guard: `stopped` and the like call back into here.
             Obj::Op(op) => {
@@ -753,8 +950,9 @@ impl<'a> Interp<'a> {
             Obj::Exec(name) => {
                 self.enter()?;
                 let r = match self.lookup(&name) {
-                    Some(v) => self.call(v),
-                    None => ps_err("undefined", &name),
+                    Ok(Some(v)) => self.call(v),
+                    Ok(None) => ps_err("undefined", &name),
+                    Err(e) => Err(e),
                 };
                 self.depth -= 1;
                 r
@@ -857,7 +1055,7 @@ impl<'a> Interp<'a> {
     }
 
     /// Count the storage of the string or procedure the scanner just made against [`MAX_MEMORY`],
-    /// and the time to build it.
+    /// and the time to build it. Names count by [`Self::count_name`].
     fn charge_scanned(&mut self, o: &Obj, depth: usize) -> Res {
         match o {
             Obj::Str(s) => {
@@ -873,11 +1071,11 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn resolve(&self, o: Obj, depth: usize) -> Res<Obj> {
+    fn resolve(&mut self, o: Obj, depth: usize) -> Res<Obj> {
         match o {
             Obj::Exec(n) if n.starts_with(IMMEDIATE) => {
                 let name = n.get(IMMEDIATE.len()..).unwrap_or_default();
-                self.lookup(&Rc::from(name)).ok_or_else(|| PsError::Ps("undefined", name.to_string()))
+                self.lookup(&Rc::from(name))?.ok_or_else(|| PsError::Ps("undefined", name.to_string()))
             }
             Obj::Array { items, exec: true } if depth < MAX_DEPTH as usize => {
                 for i in 0..items.len() {
@@ -1121,9 +1319,11 @@ impl<'a> Interp<'a> {
                 let mut d = Dict::new();
                 for pair in items.chunks(2) {
                     let [k, v] = pair else { return ps_err("rangecheck", ">>") };
-                    let k = k.key().ok_or(PsError::Ps("typecheck", ">>".into()))?;
-                    self.charge_key(&k)?;
-                    d.insert(k, v.clone());
+                    let key = self.key_of(k)?.ok_or(PsError::Ps("typecheck", ">>".into()))?;
+                    if !d.contains_key(&key) {
+                        self.keep_key(k, &key)?;
+                    }
+                    d.insert(key, v.clone());
                 }
                 self.push(Obj::dict(d))?;
             }
@@ -1165,20 +1365,14 @@ impl<'a> Interp<'a> {
                 _ => return ps_err("typecheck", ""),
             },
             Cvi => {
-                let v = match self.pop()? {
-                    Obj::Str(s) => string_number(&s.borrow())?,
-                    o => o.as_num().ok_or(PsError::Ps("typecheck", String::new()))?,
-                };
+                let v = self.pop_converted()?;
                 if !(v.is_finite() && v.abs() < 9e15) {
                     return ps_err("rangecheck", "");
                 }
                 self.push(Obj::Int(v.trunc() as i64))?;
             }
             Cvr => {
-                let v = match self.pop()? {
-                    Obj::Str(s) => string_number(&s.borrow())?,
-                    o => o.as_num().ok_or(PsError::Ps("typecheck", String::new()))?,
-                };
+                let v = self.pop_converted()?;
                 self.push_num(v)?;
             }
             Rand => {
@@ -1190,11 +1384,13 @@ impl<'a> Interp<'a> {
             Rrand => self.push(Obj::Int(i64::from(self.seed)))?,
             Eq | Ne => {
                 let (b, a) = (self.pop()?, self.pop()?);
+                self.spend_compared(&a, &b)?;
                 let same = equal(&a, &b);
                 self.push(Obj::Bool(same == (op == Eq)))?;
             }
             Gt | Ge | Lt | Le => {
                 let (b, a) = (self.pop()?, self.pop()?);
+                self.spend_compared(&a, &b)?;
                 let ord = match (&a, &b) {
                     (Obj::Str(x), Obj::Str(y)) => x.borrow().partial_cmp(&*y.borrow()),
                     _ => a.as_num().zip(b.as_num()).and_then(|(x, y)| x.partial_cmp(&y)),
@@ -1318,7 +1514,9 @@ impl<'a> Interp<'a> {
                     }
                     radix_text(v as i64, radix as u32)
                 } else {
-                    show_text(&self.pop()?)
+                    let o = self.pop()?;
+                    self.spend_bytes(o.text_len())?;
+                    show_text(&o)
                 };
                 self.write_str(&s, 0, text.as_bytes())?;
                 self.push_interval(Obj::Str(s), 0, text.len())?;
@@ -1374,7 +1572,7 @@ impl<'a> Interp<'a> {
                     Obj::Array { items, .. } => items.get(index(&k)?).ok_or(PsError::Ps("rangecheck", String::new()))?,
                     Obj::Str(s) | Obj::ExecStr(s) => Obj::Int(i64::from(s.get(index(&k)?).ok_or(PsError::Ps("rangecheck", String::new()))?)),
                     Obj::Dict(d) => {
-                        let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
                         let v = d.borrow().get(&key).cloned();
                         v.ok_or_else(|| PsError::Ps("undefined", show_text(&k)))?
                     }
@@ -1392,7 +1590,8 @@ impl<'a> Interp<'a> {
                         true
                     }
                     Obj::Dict(d) => {
-                        let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                        self.keep_key_in(&d, &k, &key)?;
                         self.insert(&d, key, Some(v))?;
                         true
                     }
@@ -1413,7 +1612,8 @@ impl<'a> Interp<'a> {
                 let at = self.pop_count()?;
                 let written = match (self.pop()?, src) {
                     (Obj::Array { items, .. }, Obj::Array { items: from, .. }) => {
-                        self.spend_bytes(from.len())?;
+                        // Its elements are copied, as `copy` copies an array's.
+                        self.spend(from.len() as u64)?;
                         self.write(&items, at, &from.to_vec(), Undo::Items)?
                     }
                     (Obj::Str(s), Obj::Str(from)) => {
@@ -1429,7 +1629,7 @@ impl<'a> Interp<'a> {
             }
             Aload => {
                 let items = self.pop_array()?;
-                self.spend_bytes(items.len())?;
+                self.spend(items.len() as u64)?;
                 for o in items.to_vec() {
                     self.push(o)?;
                 }
@@ -1465,31 +1665,38 @@ impl<'a> Interp<'a> {
             }
             Def => {
                 let v = self.pop()?;
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                let k = self.pop()?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
-                self.insert(&d, k, Some(v))?;
+                self.keep_key_in(&d, &k, &key)?;
+                self.insert(&d, key, Some(v))?;
             }
             Load => {
                 let k = self.pop()?;
-                let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
-                let v = self.lookup_key(&key).ok_or_else(|| PsError::Ps("undefined", show_text(&k)))?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                let v = self.lookup_key(&key)?.ok_or_else(|| PsError::Ps("undefined", show_text(&k)))?;
                 self.push(v)?;
             }
             Store => {
                 let v = self.pop()?;
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", String::new()))?;
-                let d = self.dicts.iter().rev().find(|d| d.borrow().contains_key(&k)).or(self.dicts.last()).cloned();
+                let k = self.pop()?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                self.spend_lookup(&key)?;
+                let d = self.dicts.iter().rev().find(|d| d.borrow().contains_key(&key)).or(self.dicts.last()).cloned();
                 let d = d.ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
-                self.insert(&d, k, Some(v))?;
+                self.keep_key_in(&d, &k, &key)?;
+                self.insert(&d, key, Some(v))?;
             }
             Known => {
                 let k = self.pop()?;
                 let d = self.pop_dict()?;
-                let found = known(&d, &k)?;
+                let found = self.known(&d, &k)?;
                 self.push(Obj::Bool(found))?;
             }
             Where => {
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                let k = self.pop()?;
+                let k = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                self.spend_lookup(&k)?;
                 match self.dicts.iter().rev().find(|d| d.borrow().contains_key(&k)).cloned() {
                     Some(d) => {
                         self.push(Obj::Dict(d))?;
@@ -1499,9 +1706,14 @@ impl<'a> Interp<'a> {
                 }
             }
             Undef => {
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                let k = self.pop()?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
                 let d = self.pop_dict()?;
-                self.insert(&d, k, None)?;
+                // Only what is put back later keeps the key of an entry removed.
+                if self.keeps_old_values() {
+                    self.keep_key(&k, &key)?;
+                }
+                self.insert(&d, key, None)?;
             }
             CurrentDict => {
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
@@ -1511,6 +1723,7 @@ impl<'a> Interp<'a> {
             DictStack => {
                 // The dictionary stack, bottom first, stored into the array's start.
                 let items = self.pop_array()?;
+                self.spend(self.dicts.len() as u64)?;
                 let dicts: Vec<Obj> = self.dicts.iter().map(|d| Obj::Dict(d.clone())).collect();
                 let part = items.sub(0, dicts.len()).filter(|p| p.write(0, &dicts)).ok_or(PsError::Ps("rangecheck", String::new()))?;
                 self.push(Obj::Array { items: part, exec: false })?;
@@ -1534,23 +1747,28 @@ impl<'a> Interp<'a> {
             }
             Save => {
                 self.gsave()?;
-                let id = self.next_save;
-                self.push(Obj::Save(id))?;
-                self.next_save += 1;
-                self.saves.push(SaveMark { id, gstates: self.saved.len(), journal: self.journal.len() });
+                let number = self.saves_made + 1;
+                let shared = Rc::new(number);
+                let object = Rc::downgrade(&shared);
+                self.push(Obj::Save(shared))?;
+                self.saves_made = number;
+                if let Some(g) = self.saved.last_mut() {
+                    g.save = Some(number);
+                }
+                self.saves.push(SaveMark { number, journal: self.journal.len(), object });
             }
             Restore => {
-                let Obj::Save(id) = self.pop()? else { return ps_err("typecheck", "") };
+                let Obj::Save(number) = self.pop()? else { return ps_err("typecheck", "") };
                 // A save restored already (or through an outer one) is no longer valid: §3.7.3,
-                // `invalidrestore`. The numbers of the open ones go up.
-                let i = self.saves.binary_search_by_key(&id, |m| m.id).map_err(|_| PsError::Ps("invalidrestore", String::new()))?;
-                let mark = self.saves.get(i).copied().ok_or(PsError::Ps("invalidrestore", String::new()))?;
-                self.saves.truncate(i);
-                // The dictionaries as they were at the save, newest change undone first.
-                for (d, k, old) in self.journal.drain(mark.journal..).rev() {
-                    put_back(&d, k, old);
-                }
-                while self.saved.len() >= mark.gstates && !self.saved.is_empty() {
+                // `invalidrestore`. The numbers of the open ones go up. Nor is one made before a cell
+                // that is being drawn again: the program goes on from there with it.
+                let open = self.saves.binary_search_by_key(&*number, |mark| mark.number).ok().filter(|i| *i >= self.kept_saves);
+                let number = open.and_then(|i| self.undo_saves(i)).ok_or(PsError::Ps("invalidrestore", String::new()))?;
+                // Back to the graphics state it saved. That one is gone when the art it was made
+                // in has ended (a pattern's cell, a form, a glyph): then back to the one the first
+                // `save` after it saved here, or the current one stays when there is none.
+                if let Some(depth) = self.saved.iter().position(|g| g.save.is_some_and(|n| n >= number)) {
+                    self.saved.truncate(depth + 1);
                     self.grestore();
                 }
             }
@@ -1654,16 +1872,20 @@ impl<'a> Interp<'a> {
                 self.push_interval(Obj::Array { items, exec }, 0, from.len())?;
             }
             Obj::Str(s) => {
-                let from = self.pop_str()?.to_vec();
+                let from = self.pop_str()?;
                 self.spend_bytes(from.len())?;
+                let from = from.to_vec();
                 self.write_str(&s, 0, &from)?;
                 self.push_interval(Obj::Str(s), 0, from.len())?;
             }
             Obj::Dict(d) => {
                 let from = self.pop_dict()?;
-                self.charge_copy::<(Key, Obj)>(from.borrow().capacity())?;
+                self.spend_entries(&from)?;
+                self.keep(self.table_on_spare(&from))?;
                 let from = from.borrow().clone();
                 for (k, v) in from {
+                    // `d` reads all of a name to find its place.
+                    self.spend_bytes(if let Key::Name(name) = &k { name.len() } else { 0 })?;
                     self.insert(&d, k, Some(v))?;
                 }
                 self.push(Obj::Dict(d))?;
@@ -1699,8 +1921,12 @@ impl<'a> Interp<'a> {
                 }
             }
             Obj::Str(s) | Obj::ExecStr(s) => {
+                // While values are worked out all of it counts, also when the procedure stops early.
                 self.charge_copy::<u8>(s.len())?;
-                for b in s.to_vec() {
+                // Read in place, as an array is.
+                let mut i = 0;
+                while let Some(b) = s.get(i) {
+                    i += 1;
                     self.push(Obj::Int(i64::from(b)))?;
                     if !self.body(&p)? {
                         break;
@@ -1708,18 +1934,29 @@ impl<'a> Interp<'a> {
                 }
             }
             Obj::Dict(d) => {
-                // Its whole table is read, emptied or not.
-                self.charge_copy::<(Key, Obj)>(d.borrow().capacity())?;
+                // The entries are copied and held while the procedure runs.
+                self.spend_entries(&d)?;
+                let entries = d.borrow().len().saturating_mul(std::mem::size_of::<(Key, Obj)>());
+                let held = entries.max(self.table_on_spare(&d));
+                self.keep(held)?;
                 let pairs: Vec<(Key, Obj)> = d.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                for (k, v) in pairs {
-                    self.push(k.obj())?;
-                    self.push(v)?;
-                    if !self.body(&p)? {
-                        break;
-                    }
-                }
+                let r = self.each_entry(pairs, &p);
+                self.give_back(held);
+                r?;
             }
             _ => return ps_err("typecheck", "forall"),
+        }
+        Ok(())
+    }
+
+    /// `forall`'s loop over the entries of a dictionary.
+    fn each_entry(&mut self, pairs: Vec<(Key, Obj)>, p: &Obj) -> Res {
+        for (k, v) in pairs {
+            self.push(k.obj())?;
+            self.push(v)?;
+            if !self.body(p)? {
+                break;
+            }
         }
         Ok(())
     }
@@ -1735,7 +1972,7 @@ impl<'a> Interp<'a> {
             self.tick()?;
             match items.get(i) {
                 Some(Obj::Exec(name)) => {
-                    if let Some(o @ Obj::Op(_)) = self.lookup(&name) {
+                    if let Some(o @ Obj::Op(_)) = self.lookup(&name)? {
                         // `i` is in range and nothing is reading the procedure: the write can't fail.
                         items.write(i, &[o]);
                     }
@@ -1770,7 +2007,8 @@ impl<'a> Interp<'a> {
 
     /// Put `v` under `k` in `d` (`None`: remove it), within [`MAX_ALLOC`] entries; while a `save`
     /// is open the old value is kept for `restore`, and while [`Self::on_spare`] works out values,
-    /// for its end. On an error `d` is as it was.
+    /// for its end. On an error `d` is as it was. The caller counts the key ([`Self::key_of`],
+    /// [`Self::keep_key_in`]).
     pub fn insert(&mut self, d: &DictRef, k: Key, v: Option<Obj>) -> Res {
         if v.is_some() {
             let dm = d.borrow();
@@ -1778,11 +2016,11 @@ impl<'a> Interp<'a> {
                 return Err(PsError::Limit("a dictionary grew too large"));
             }
         }
-        self.charge_key(&k)?;
         // A full dictionary moves its entries to a table twice as large, and back when undone.
         let full = Some(d.borrow().capacity()).filter(|room| v.is_some() && d.borrow().len() == *room);
         self.charge_copy::<(Key, Obj)>(full.unwrap_or(0).saturating_mul(2))?;
-        if self.undo.is_some() || !self.saves.is_empty() {
+        // Counted before the change, so none is made that couldn't be undone.
+        if self.keeps_old_values() {
             self.alloc(2 * std::mem::size_of::<Obj>())?;
         }
         let (old, room, grew) = {
@@ -1807,9 +2045,12 @@ impl<'a> Interp<'a> {
 
     // ---------- resources ----------
 
-    /// The resources of `category`.
+    /// The resources of `category`, an empty dictionary the first time it is named.
     pub fn category(&mut self, category: &Obj) -> Res<DictRef> {
-        let k = category.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+        let k = self.key_of(category)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        if !self.resources.borrow().contains_key(&k) {
+            self.keep_key(category, &k)?;
+        }
         let mut all = self.resources.borrow_mut();
         Ok(all.entry(k).or_insert_with(|| Obj::Dict(new_dict())).clone()).and_then(|o| match o {
             Obj::Dict(d) => Ok(d),
@@ -1834,7 +2075,7 @@ impl<'a> Interp<'a> {
 
     /// The instances of `category`: `FontDirectory` for fonts.
     pub fn instances(&mut self, category: &Obj) -> Res<DictRef> {
-        if category.text().as_deref() == Some("Font") { Ok(self.fonts.clone()) } else { self.category(category) }
+        if category.is("Font") { Ok(self.fonts.clone()) } else { self.category(category) }
     }
 
     /// `template proc scratch category resourceforall`: `proc` run on each instance name that
@@ -1843,16 +2084,31 @@ impl<'a> Interp<'a> {
         let category = self.pop()?;
         let scratch = self.pop_str()?;
         let p = self.pop_proc()?;
-        let template = self.pop_str()?.to_vec();
-        let mut names: Vec<Vec<u8>> = self.instances(&category)?.borrow().keys().map(|k| show_text(&k.obj()).into_bytes()).collect();
+        let template = self.pop_str()?;
+        let found = self.instances(&category)?;
+        self.spend_entries(&found)?;
+        // The template and the names are copied and held while `proc` runs.
+        let names: usize = found.borrow().keys().map(|k| std::mem::size_of::<Vec<u8>>() + k.obj().text_len()).sum();
+        let held = names.saturating_add(template.len());
+        self.spend_bytes(held)?;
+        self.alloc(held)?;
+        let mut names: Vec<Vec<u8>> = found.borrow().keys().map(|k| show_text(&k.obj()).into_bytes()).collect();
         names.sort();
+        let r = self.each_instance(names, &template.to_vec(), &scratch, &p);
+        self.unalloc(held);
+        r
+    }
+
+    /// `resourceforall`'s loop: `p` run on each of `names` that matches `template`, copied into
+    /// `scratch`.
+    fn each_instance(&mut self, names: Vec<Vec<u8>>, template: &[u8], scratch: &Shared<u8>, p: &Obj) -> Res {
         for name in names {
-            if !self.matches(&template, &name)? {
+            if !self.matches(template, &name)? {
                 continue;
             }
             self.write_str(&scratch, 0, &name)?;
             self.push_interval(Obj::Str(scratch.clone()), 0, name.len())?;
-            if !self.body(&p)? {
+            if !self.body(p)? {
                 break;
             }
         }
@@ -1868,7 +2124,9 @@ impl<'a> Interp<'a> {
         loop {
             self.tick()?;
             if n == name.len() {
-                return Ok(template.get(t..).unwrap_or_default().iter().all(|b| *b == b'*'));
+                let rest = template.get(t..).unwrap_or_default();
+                self.spend_bytes(rest.len())?;
+                return Ok(rest.iter().all(|b| *b == b'*'));
             }
             let (want, width) = match template.get(t) {
                 Some(b'*') => {
@@ -1911,18 +2169,8 @@ fn index(k: &Obj) -> Res<usize> {
     }
 }
 
-/// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
-/// and one that can't be a key here (an array, a dictionary, a real with a fraction) is in no
-/// dictionary, since `put` here refuses it.
-fn known(d: &DictRef, k: &Obj) -> Res<bool> {
-    match k.key() {
-        Some(key) => Ok(d.borrow().contains_key(&key)),
-        None if matches!(k, Obj::Null) => ps_err("typecheck", "known"),
-        None => Ok(false),
-    }
-}
-
-/// `eq`: numbers by value, strings and names by text, composites by identity.
+/// `eq`: numbers by value, strings and names by text, composites by identity. Two strings are equal
+/// when their bytes are (PLRM 3rd ed., `eq` in chapter 8); both are read in place.
 fn equal(a: &Obj, b: &Obj) -> bool {
     match (a, b) {
         (Obj::Null, Obj::Null) | (Obj::Mark, Obj::Mark) => true,
@@ -1933,10 +2181,13 @@ fn equal(a: &Obj, b: &Obj) -> bool {
         (Obj::GState(x), Obj::GState(y)) => Rc::ptr_eq(x, y),
         (Obj::Save(x), Obj::Save(y)) => x == y,
         (Obj::Op(x), Obj::Op(y)) => x == y,
-        _ => match (a.as_num(), b.as_num()) {
-            (Some(x), Some(y)) => x == y,
-            _ => matches!((a.text(), b.text()), (Some(x), Some(y)) if x == y),
-        },
+        (Obj::Name(x) | Obj::Exec(x), Obj::Name(y) | Obj::Exec(y)) => x == y,
+        (Obj::Str(x) | Obj::ExecStr(x), Obj::Str(y) | Obj::ExecStr(y)) => *x.borrow() == *y.borrow(),
+        (Obj::Name(n) | Obj::Exec(n), Obj::Str(s) | Obj::ExecStr(s)) | (Obj::Str(s) | Obj::ExecStr(s), Obj::Name(n) | Obj::Exec(n)) => {
+            // A name holds a string's bytes with the invalid ones replaced, as `cvn` makes it.
+            String::from_utf8_lossy(&s.borrow()) == **n
+        }
+        _ => matches!((a.as_num(), b.as_num()), (Some(x), Some(y)) if x == y),
     }
 }
 

@@ -15,7 +15,7 @@ mod document_drag;
 mod drag_commands;
 mod escape_deselects;
 pub(super) mod folder;
-mod font_menu;
+pub(crate) mod font_menu;
 mod fonts;
 mod guide_escape;
 mod home;
