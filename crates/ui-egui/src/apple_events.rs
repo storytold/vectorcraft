@@ -186,20 +186,29 @@ pub type EventReply = Result<Option<Desc>, EventError>;
 
 /// An event for the app to answer once on `reply`.
 pub struct EventRequest {
-    pub event: Event,
-    pub reply: Sender<EventReply>,
+    event: Event,
+    reply: Sender<EventReply>,
+    /// When the system delivered the event; the app may take it much later.
+    received: Instant,
 }
 
-/// How long an event waits for the app to be ready for it, as a control request does.
+impl EventRequest {
+    /// A request for `event`, received now.
+    pub fn new(event: Event, reply: Sender<EventReply>) -> Self {
+        Self { event, reply, received: craft::ui::runtime::motion::now() }
+    }
+}
+
+/// How long after its arrival an event may still start.
 const WAIT: Duration = Duration::from_secs(60);
 
 /// The events the app takes and those it has not answered yet.
 #[derive(Default)]
 pub(crate) struct AppleEvents {
     requests: Option<Receiver<EventRequest>>,
-    /// The events that arrived and have not run, oldest first, each with the time it stops waiting for
-    /// the control channel, plug-ins, startup scripts or the menus.
-    held: VecDeque<(EventRequest, Instant)>,
+    /// The events that arrived and have not run, oldest first. They wait for the control channel,
+    /// plug-ins, startup scripts or the menus.
+    held: VecDeque<EventRequest>,
     /// The answer of `do script`, held until its run ends.
     script: Option<ScriptWait>,
 }
@@ -230,18 +239,16 @@ impl VectorcraftApp {
 pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
     finish_script(app);
     loop {
-        // All that arrived, so the ones behind an event that waits have their own minute from now.
-        let until = app.instant() + WAIT;
         let events = &mut app.apple_events;
-        events.held.extend(events.requests.iter().flat_map(Receiver::try_iter).map(|request| (request, until)));
-        let Some((request, until)) = events.held.pop_front() else { return };
+        events.held.extend(events.requests.iter().flat_map(Receiver::try_iter));
+        let Some(request) = events.held.pop_front() else { return };
         if let Access::Refused(e) = access(app) {
             let _ = request.reply.send(Err(e));
             continue;
         }
         // Before the check whether the app is ready: a command whose minute has ended does not run, even
         // when the app became ready for it in this pass.
-        if app.instant() >= until {
+        if app.instant() >= request.received + WAIT {
             let _ = request.reply.send(Err(EventError::failed("VectorCraft was busy for a minute, so the command did not run.")));
             continue;
         }
@@ -250,7 +257,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
             || (startup_scripts_run(app) && !request.event.only_reads())
             || (app.menus.behind() && !app.viewport_hidden(ctx))
         {
-            app.apple_events.held.push_front((request, until));
+            app.apple_events.held.push_front(request);
             ctx.request_repaint();
             return;
         }
@@ -718,6 +725,16 @@ fn refuse_unfinished(app: &VectorcraftApp) -> Result<(), EventError> {
     Ok(())
 }
 
+/// Makes document `uid` the front one, ready to be written. The files being written in the background
+/// come first: a save of the document still running would look like another program's change, and a
+/// queued save may open a question, which must find its own document in front.
+fn bring_to_write(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64) -> Result<(), EventError> {
+    refuse_unfinished(app)?;
+    unsaved::finish_pending(app);
+    bring(app, ctx, uid)?;
+    refuse_unfinished(app)
+}
+
 /// Refuses to write `path` over the file the front document was read from when that would lose what
 /// reading it left out; the window's own commands ask.
 fn refuse_loss(app: &VectorcraftApp, path: &str) -> Result<(), EventError> {
@@ -751,10 +768,7 @@ fn open_one(app: &mut VectorcraftApp, path: &str) -> EventResult {
 
 /// Saves document `uid` to its own file, or to `file`, which becomes its file.
 fn save(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: Option<&str>) -> Result<(), EventError> {
-    bring(app, ctx, uid)?;
-    refuse_unfinished(app)?;
-    // A save still running in the background would look like another program's change.
-    unsaved::finish_pending(app);
+    bring_to_write(app, ctx, uid)?;
     let mut params = file.map_or_else(|| json!({}), |file| json!({"path": file}));
     let asked = json!({"path": file, "acknowledgeLoss": true});
     let plan = fileio::save_plan(&app.session, SaveMode::Save, &asked).map_err(|e| EventError::failed(e.to_string()))?;
@@ -774,8 +788,7 @@ fn save(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: Option<&s
 
 /// Writes document `uid` to `file`; `format` names the format when the file's name does not.
 fn export(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: &str, format: Option<&str>) -> Result<(), EventError> {
-    bring(app, ctx, uid)?;
-    refuse_unfinished(app)?;
+    bring_to_write(app, ctx, uid)?;
     refuse_loss(app, file)?;
     let mut params = json!({"path": file, "wait": true});
     if let Some(format) = format {
@@ -811,6 +824,8 @@ fn close(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, saving: Saving
     // The window's question about this or another document, and a drag, keep what they act on.
     refuse_busy(app)?;
     unsaved::finish_pending(app);
+    // A save that was queued may have opened a question.
+    refuse_busy(app)?;
     let modified = |app: &VectorcraftApp| document(app, uid).map(|(_, d)| unsaved::has_unsaved_changes(app, d));
     if file.is_some() || (saving == Saving::Yes && modified(app)?) {
         save(app, ctx, uid, file)?;

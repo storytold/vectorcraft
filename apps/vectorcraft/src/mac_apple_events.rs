@@ -136,7 +136,7 @@ pub fn requests(ctx: &egui::Context) -> Receiver<EventRequest> {
 fn receive(event: &NSAppleEventDescriptor, reply: &NSAppleEventDescriptor) {
     let queued = read_event(event).and_then(|event| {
         let (sender, answer) = channel();
-        let request = EventRequest { event, reply: sender };
+        let request = EventRequest::new(event, sender);
         let queue = STATE.with_borrow(|state| state.queue.clone());
         let sent = queue.is_some_and(|queue| queue.send(request).is_ok());
         if sent { Ok(answer) } else { Err(EventError::failed("VectorCraft is closing.")) }

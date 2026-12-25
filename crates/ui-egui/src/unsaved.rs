@@ -136,6 +136,15 @@ pub(crate) fn finish_tool_edit(app: &mut VectorcraftApp) {
     crate::canvas::apply_requests(app, r);
 }
 
+/// Waits for the files being written in the background, then [`finish_tool_edit`]: for a caller that
+/// has to answer at once ([`crate::apple_events`]). A queued save that opens a question brings its
+/// document to the front; otherwise the front document stays in front.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finish_pending(app: &mut VectorcraftApp) {
+    background::wait_all(app);
+    finish_tool_edit(app);
+}
+
 /// Whether the files a close follows are still being written: those of its document, of every open
 /// document for Close All, and every one for Quit. Quit Without Waiting follows none.
 fn writing(app: &VectorcraftApp, subject: Subject) -> bool {

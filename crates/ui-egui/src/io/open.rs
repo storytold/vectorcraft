@@ -268,7 +268,7 @@ fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
 fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
     app.opening.pending.iter().any(|p| same(&p.path))
-        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
+        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
         || dialogs::profile_mismatch::waits_for(app, same)
 }
 

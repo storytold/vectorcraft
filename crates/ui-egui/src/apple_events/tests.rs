@@ -51,7 +51,7 @@ impl Window {
     fn send(&self, id: (&[u8; 4], &[u8; 4]), params: Vec<(u32, Desc)>, subject: Desc) -> Receiver<EventReply> {
         let (reply, answer) = channel();
         let event = Event { class: code(id.0), id: code(id.1), params, subject };
-        self.events.send(EventRequest { event, reply }).unwrap();
+        self.events.send(EventRequest { event, reply, received: self.app.instant() }).unwrap();
         answer
     }
 
@@ -382,14 +382,13 @@ fn a_parameter_that_is_missing_value_does_nothing() {
     assert_eq!(w.uids(), [uid]);
 }
 
-#[test]
-fn a_save_in_the_background_is_not_another_programs_change() {
-    let mut w = Window::new();
+/// The person's Save of a document with changes, whose file is written and whose job the app has not
+/// taken in yet → the document's uid.
+fn saved_behind(w: &mut Window) -> u64 {
     let uid = w.drawn();
     let file = w.file("out/mine.svg");
     assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]), Ok(None));
     w.draw();
-    // The person's Save, whose job the app has not taken in yet.
     w.app.session.prefs.background_save = true;
     w.app.services.write_shared =
         Some(std::sync::Arc::new(|p: &str, b: &[u8]| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string())));
@@ -398,8 +397,49 @@ fn a_save_in_the_background_is_not_another_programs_change() {
     let started = w.app.run("file.save", json!({"path": path})).unwrap();
     assert_eq!(started["background"], true, "{started}");
     vectorcraft_testkit::wait_until("the file", || std::fs::read(&path).unwrap() != before);
+    uid
+}
+
+#[test]
+fn a_save_in_the_background_is_not_another_programs_change() {
+    let mut w = Window::new();
+    let uid = saved_behind(&mut w);
     w.draw();
     assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
+}
+
+#[test]
+fn close_counts_a_save_in_the_background_as_done() {
+    let mut w = Window::new();
+    let uid = saved_behind(&mut w);
+    assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
+    assert!(w.uids().is_empty());
+}
+
+/// A queued save of the front document opens its question while a script saves, exports or closes
+/// another document: the command fails, and the question keeps its own document in front.
+#[test]
+fn a_question_of_a_queued_save_keeps_its_document_in_front() {
+    use crate::background::{Kind, Waits, queue_for};
+    for event in [SAVE, EXPORT, CLOSE] {
+        let mut w = Window::new();
+        let asked = saved_behind(&mut w);
+        let other = w.open("in/b.svg");
+        w.app.run("document.activate", json!({"index": 0})).unwrap();
+        assert_eq!(w.front(), Some(asked));
+        queue_for(&mut w.app, asked, Waits::Document, Kind::Save, String::new(), |app| {
+            crate::dialogs::confirm::ask(app, "Really?", "", "file.close", json!({}));
+            Ok(Value::Null)
+        });
+        let mut params = vec![(codes::DIRECT, by_id(other))];
+        if event != CLOSE {
+            params.push((codes::FILE_PARAM, w.file("out/b.svg")));
+        }
+        let error = w.ask(event, params).unwrap_err();
+        assert!(error.message.contains("a dialog is open"), "{error:?}");
+        assert_eq!((w.front(), w.uids()), (Some(asked), vec![asked, other]));
+        assert_eq!(crate::tests_picks::open_dialogs(&w.app).len(), 1, "the question stays");
+    }
 }
 
 #[test]
@@ -728,6 +768,19 @@ fn an_event_whose_minute_ended_does_not_run_when_the_app_becomes_ready() {
     assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
     w.app.now_override = Some(WAIT.as_secs_f64());
     w.app.menus.set_behind(false);
+    poll(&mut w.app, &w.ctx);
+    assert_eq!(number(answer.try_recv().unwrap()), -10000);
+    assert!(w.uids().is_empty(), "the late command opened its file");
+}
+
+#[test]
+fn the_minute_starts_when_the_event_arrives_and_not_when_the_app_takes_it() {
+    let mut w = Window::new();
+    w.app.now_override = Some(0.0);
+    let file = w.file("in/a.svg");
+    let answer = w.send(OPEN, vec![(codes::DIRECT, file)], Desc::Missing);
+    // The app draws its first frame a minute later.
+    w.app.now_override = Some(WAIT.as_secs_f64());
     poll(&mut w.app, &w.ctx);
     assert_eq!(number(answer.try_recv().unwrap()), -10000);
     assert!(w.uids().is_empty(), "the late command opened its file");
