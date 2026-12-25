@@ -97,7 +97,7 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (mut a, mut b) = range(len)?;
     let symbol = match str_param(p, "symbol") {
-        Some(n) if doc.symbols.iter().any(|s| s.name == n) => n.to_string(),
+        Some(n) if doc.symbols.iter().any(|s| s.name == n) => doc.base_symbol(n).to_string(),
         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
         None if p.get("symbol").is_some_and(|v| !v.is_null()) => return Err(bad(C, "`symbol` must be a symbol name")),
         None => current_symbol(doc).ok_or_else(|| EngineError::Other("the document has no symbols".into()))?,

@@ -306,6 +306,8 @@ pub(super) struct SymbolHead {
     /// `AI13PatternRegistrationType` in the dictionary after the art.
     pub(super) registration: Option<f64>,
     pub(super) dynamic: bool,
+    /// The base symbol and the replacements that make it a variant, by their names in the file.
+    pub(super) variant: Option<vectorcraft_doc::SymbolVariant>,
     /// The writer declares its pattern matrices to be in symbol-art coordinates (version 1).
     pub(super) pattern_space: bool,
     /// Art the reader left out (type it can't place, a placed file, non-native art, an image it

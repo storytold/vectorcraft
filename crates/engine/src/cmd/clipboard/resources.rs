@@ -26,7 +26,7 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol,
-    SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art,
+    SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art, name_template_sources, name_template_sources_in,
 };
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
@@ -787,6 +787,10 @@ struct Relink {
     /// The families (lowercased) that the document defines as composite fonts otherwise than the
     /// clipboard does: type set in one is measured again ([`Clipboard::redefined_families`]).
     redefined: BTreeSet<String>,
+    /// A variant of a dynamic symbol on the clipboard → its base symbol's name, which an unnamed
+    /// Template Repeater source that draws the variant takes ([`name_template_sources`]). Once the
+    /// symbols are placed, only the variants that are none of that symbol in the document.
+    template_names: BTreeMap<String, String>,
     /// Leave graphic style links as they are ([`Clipboard::show_merged_colors`]).
     keep_styles: bool,
 }
@@ -907,6 +911,9 @@ impl Relink {
     /// Relink a node tree (the mirror of [`node_refs`]). A pie's legend labels in wedges that now show a color of the
     /// other darkness take the contrast a redraw sets there.
     fn node(&self, n: &mut Node) {
+        if !self.template_names.is_empty() {
+            name_template_sources(n, &|name| self.template_names.get(name).map(String::as_str));
+        }
         let shades = crate::cmd::graph::wedge_shades(n);
         self.links(n);
         crate::cmd::graph::follow_wedge_shades(n, &shades);
@@ -1034,6 +1041,26 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
             .collect()
     };
     ours.len() == theirs.len() && same_but_ids(&relinked(&Relink::default(), ours), &relinked(r, theirs))
+}
+
+/// Art `art` of a definition of `d` with the names a paste into another document gives the sources of
+/// its Template Repeaters ([`name_template_sources`]), to compare with copied art.
+fn as_copied(d: &Document, art: &Arc<Node>) -> Arc<Node> {
+    let mut art = art.clone();
+    name_template_sources_in(&mut art, &|name| d.variant_base(name));
+    art
+}
+
+/// [`as_copied`] of each object of `art`.
+fn all_as_copied(d: &Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    art.iter().map(|a| as_copied(d, a)).collect()
+}
+
+/// Brush `b` of `d` with its art [`as_copied`].
+fn brush_as_copied(d: &Document, b: &Brush) -> Brush {
+    let mut b = b.clone();
+    b.art_mut().into_iter().for_each(|a| name_template_sources(a, &|name| d.variant_base(name)));
+    b
 }
 
 /// Is `ours` (a document symbol's art) the art a paste gives symbol art `theirs`: `redrawn`
@@ -1184,13 +1211,13 @@ impl<'c> Def<'c> {
             Def::Symbol(s, options) => d.symbols.iter().any(|x| {
                 x.name == name
                     && options.is_none_or(|o| SymbolOptions::of(d, name) == *o)
-                    && same_symbol_art(r, &x.art, &s.art, clipboard.redrawn_art(d, &s.art, false, out).as_ref())
+                    && same_symbol_art(r, &as_copied(d, &x.art), &s.art, clipboard.redrawn_art(d, &s.art, false, out).as_ref())
             }),
             Def::Pattern(p) => {
                 let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-                d.pattern(name).is_some_and(|x| bare(x) == bare(p) && same_art(r, &x.art, &p.art))
+                d.pattern(name).is_some_and(|x| bare(x) == bare(p) && same_art(r, &all_as_copied(d, &x.art), &p.art))
             }
-            Def::Brush(b) => brushes.get().iter().any(|x| x.name == name && same_brush(r, x, b)),
+            Def::Brush(b) => brushes.get().iter().any(|x| x.name == name && same_brush(r, &brush_as_copied(d, x), b)),
         }
     }
 
@@ -1362,7 +1389,7 @@ fn names_of_loop(d: &Document, looped: &[Def<'_>], clipboard: &Clipboard, out: &
 pub(crate) struct Imported {
     relink: Relink,
     /// Whether relinking can change a pasted copy: a resource has another name or color in the
-    /// document, or the objects link a graphic style.
+    /// document, the objects link a graphic style, or [`Relink::template_names`] holds a name.
     relinks: bool,
     /// [`Clipboard::unformatted`]: the objects' own type keeps the default family.
     unformatted: bool,
@@ -1489,6 +1516,7 @@ impl Clipboard {
                 .filter(|s| used.has(Res::Symbol, &s.name))
                 .map(|s| (s.name.clone(), SymbolOptions::of(src, &s.name)))
                 .collect(),
+            symbol_variants: src.symbol_variants().into_iter().filter(|(name, _)| used.has(Res::Symbol, name)).collect(),
             patterns: src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect(),
             swatches: src.swatches_iter().filter(|w| used.carries(w)).cloned().collect(),
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
@@ -1612,6 +1640,7 @@ impl Clipboard {
     ) -> Result<Imported> {
         let mut out = Imported { unformatted: self.unformatted, ..Imported::default() };
         out.relink.filters = self.filter_links(d, same_doc)?;
+        out.relink.template_names = self.symbol_variants.iter().map(|(name, v)| (name.clone(), v.of.clone())).collect();
         let held = |name: &str| d.graph_designs.iter().any(|x| x.name == name);
         let new_designs = self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name) && !held(&g.name)).count();
         if new_designs > 0 && d.graph_designs.len().saturating_add(new_designs) > GraphDesign::MAX {
@@ -1717,13 +1746,27 @@ impl Clipboard {
                         && d.symbols.iter().any(|s| copy_of(&def.name, &s.name)))
                     .then(|| self.redrawn_art(d, &def.art, same_doc, &out))
                     .flatten();
+                    let ours: HashMap<String, Arc<Node>> =
+                        d.symbols.iter().filter(|s| !fresh && copy_of(&def.name, &s.name)).map(|s| (s.name.clone(), as_copied(d, &s.art))).collect();
                     let r = &out.relink;
                     let p = place(&mut d.symbols, def, same_doc, |a, b| {
-                        !fresh && options.is_none_or(|o| theirs.get(&a.name) == Some(o)) && same_symbol_art(r, &a.art, &b.art, redrawn.as_ref())
+                        !fresh
+                            && options.is_none_or(|o| theirs.get(&a.name) == Some(o))
+                            && ours.get(&a.name).is_some_and(|art| same_symbol_art(r, art, &b.art, redrawn.as_ref()))
                     });
                     if let Some(name) = p.new_name(&def.name) {
                         if let Some(o) = options {
                             o.give(d, &name);
+                        }
+                        // Its base symbol is this document's own, while the document still has it as a
+                        // dynamic symbol with the replaced objects in their places. The replacements
+                        // take the names their symbols, which are placed before it, have here.
+                        let linked = self.symbol_variants.get(&def.name).filter(|_| same_doc).cloned().map(|mut v| {
+                            v.swaps.iter_mut().for_each(|swap| swap.symbol = out.relink.renamed(Res::Symbol, &swap.symbol));
+                            v
+                        });
+                        if let Some(v) = linked.filter(|v| d.variant_holds(&def.art, v)) {
+                            d.set_symbol_variant(&name, Some(&v));
                         }
                         added_symbols.insert(name);
                     }
@@ -1732,7 +1775,9 @@ impl Clipboard {
                 Def::Pattern(def) => {
                     // Tile options alike, and the art once relinked.
                     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-                    let same = |n: &str| !fresh && d.pattern(n).is_some_and(|x| bare(x) == bare(def) && same_art(&out.relink, &x.art, &def.art));
+                    let same = |n: &str| {
+                        !fresh && d.pattern(n).is_some_and(|x| bare(x) == bare(def) && same_art(&out.relink, &all_as_copied(d, &x.art), &def.art))
+                    };
                     let p = existing(&def.name, d.patterns.iter().map(|p| p.name.as_str()), same_doc, same).unwrap_or_else(|| {
                         // Its swatch comes along under the same name, which skips the reserved swatch
                         // names too, except its own name when that is reserved for a swatch of it.
@@ -1775,7 +1820,7 @@ impl Clipboard {
                 Def::Brush(b) => {
                     let lib = library.get_or_insert_with(|| vectorcraft_brush::library(d));
                     let r = &out.relink;
-                    let p = place(lib, b, same_doc, |ours, theirs| !fresh && same_brush(r, ours, theirs));
+                    let p = place(lib, b, same_doc, |ours, theirs| !fresh && same_brush(r, &brush_as_copied(d, ours), theirs));
                     if let Some(name) = p.new_name(&b.name) {
                         // `place` put the brush at the end of `lib`.
                         vectorcraft_brush::append(d, lib.last().map_or(&[], std::slice::from_ref));
@@ -1785,6 +1830,11 @@ impl Clipboard {
                 }
             }
         }
+        // A source that draws a variant the document has linked to its symbol stays unnamed, so that
+        // it follows the symbol's name.
+        let mut names = std::mem::take(&mut out.relink.template_names);
+        names.retain(|name, of| d.variant_base(&out.relink.renamed(Res::Symbol, name)) != Some(of.as_str()));
+        out.relink.template_names = names;
         self.import_graphic_styles(d, used, same_doc, &mut out);
         self.import_graph_designs(d, used, same_doc, &mut out)?;
         for (r, name, def) in added_styles {
@@ -1823,6 +1873,7 @@ impl Clipboard {
             && out.relink.kinsoku.is_empty()
             && out.relink.fonts.is_empty()
             && out.relink.redefined.is_empty()
+            && out.relink.template_names.is_empty()
             && used.styles.is_empty());
         out.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(d));
         Ok(out)
@@ -2222,9 +2273,16 @@ impl Clipboard {
             || out.relink.fonts.renamed().any(|(from, _)| uses.families.contains(from))
     }
 
-    /// Whether the document's design would draw a pasted graph differently.
-    fn design_differs(&self, ours: &GraphDesign, same_doc: bool, out: &Imported) -> bool {
-        self.graph_designs.iter().find(|g| g.name == ours.name).is_none_or(|g| !same_design(g, ours)) || self.design_moved(&ours.name, same_doc, out)
+    /// Whether design `ours` of document `d` would draw a pasted graph differently.
+    fn design_differs(&self, d: &Document, ours: &GraphDesign, same_doc: bool, out: &Imported) -> bool {
+        let copied = GraphDesign { name: ours.name.clone(), art: as_copied(d, &ours.art) };
+        let named = |g: &GraphDesign| {
+            let mut g = g.clone();
+            name_template_sources_in(&mut g.art, &|name| self.symbol_variants.get(name).map(|v| v.of.as_str()));
+            g
+        };
+        self.graph_designs.iter().find(|g| g.name == ours.name).is_none_or(|g| !same_design(&named(g), &copied))
+            || self.design_moved(&ours.name, same_doc, out)
     }
 
     /// Symbol art `art` relinked as `out` has placed its resources, with its graphs drawn again with
@@ -2237,7 +2295,7 @@ impl Clipboard {
             return None;
         }
         let differs: BTreeSet<String> =
-            d.graph_designs.iter().filter(|x| names.contains(&x.name) && self.design_differs(x, same_doc, out)).map(|x| x.name.clone()).collect();
+            d.graph_designs.iter().filter(|x| names.contains(&x.name) && self.design_differs(d, x, same_doc, out)).map(|x| x.name.clone()).collect();
         if differs.is_empty() {
             return None;
         }
@@ -2263,7 +2321,7 @@ impl Clipboard {
         // carries its definition, so a filter that draws otherwise makes the art differ.)
         let named = used.names.get(&Res::GraphDesign).into_iter().flatten();
         let kept: Vec<String> = named
-            .filter(|n| d.graph_designs.iter().find(|x| x.name == **n).is_some_and(|x| self.design_differs(x, same_doc, out)))
+            .filter(|n| d.graph_designs.iter().find(|x| x.name == **n).is_some_and(|x| self.design_differs(d, x, same_doc, out)))
             .cloned()
             .collect();
         out.kept_designs.extend(kept);

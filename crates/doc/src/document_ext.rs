@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use super::graphic_style::GraphicStyle;
 use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
-use super::repeater_template::template_name;
+use super::repeater_template::template_name_in;
 use super::{
     Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
     SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolRegistration, placed_document,
@@ -228,13 +228,13 @@ impl Document {
         let inside = Reads { effect: true, ..Reads::default() };
         for (i, (root, whole)) in d.art_roots_mut().zip(self.art_roots()).enumerate() {
             let is_read = symbol_of(i).is_some_and(|name| read.contains(name) && !copies.contains_key(name));
-            if let Some(new) = with_read_instances_apart(whole, if is_read { inside } else { Reads::default() }, &copies) {
+            if let Some(new) = with_read_instances_apart(whole, if is_read { inside } else { Reads::default() }, &copies, self) {
                 *root = new;
             }
         }
         for s in shared {
             if let Some(copy) = copies.get(s.name.as_str()) {
-                let art = with_read_instances_apart(&s.art, inside, &copies).unwrap_or_else(|| s.art.clone());
+                let art = with_read_instances_apart(&s.art, inside, &copies, self).unwrap_or_else(|| s.art.clone());
                 d.symbols.push(Symbol { name: copy.clone(), art, dynamic: s.dynamic });
             }
         }
@@ -361,19 +361,19 @@ impl Document {
         for (symbol, whole) in self.symbols.iter_mut().zip(&drawn.symbols) {
             if drawn.symbol_nine_slice(&whole.name).is_some() {
                 symbol.art = whole.art.clone();
-                show_placing_copies(&mut symbol.art, true, &copies);
+                show_placing_copies(&mut symbol.art, true, &copies, drawn);
             } else {
-                show_placing_copies(&mut symbol.art, false, &copies);
+                show_placing_copies(&mut symbol.art, false, &copies, drawn);
             }
         }
         for symbol in self.symbols.iter_mut().skip(drawn.symbols.len()) {
-            show_placing_copies(&mut symbol.art, false, &copies);
+            show_placing_copies(&mut symbol.art, false, &copies, drawn);
         }
         for symbol in &mut added {
-            show_placing_copies(&mut symbol.art, true, &copies);
+            show_placing_copies(&mut symbol.art, true, &copies, drawn);
         }
         for layer in &mut self.layers {
-            show_placing_copies(layer, false, &copies);
+            show_placing_copies(layer, false, &copies, drawn);
         }
         self.symbols.extend(added);
         self
@@ -694,8 +694,8 @@ fn symbols_unread_in<'a>(n: &'a Node, places: bool, found: &mut Vec<(&'a str, bo
 }
 
 /// `n` with the instances whose art an appearance reads ([`each_instance`]) showing the copies of their
-/// symbols that `copies` gives by name, or `None` when nothing changes.
-fn with_read_instances_apart(n: &Arc<Node>, around: Reads, copies: &HashMap<&str, String>) -> Option<Arc<Node>> {
+/// symbols that `copies` gives by name, or `None` when nothing changes. `doc`: the document of `n`.
+fn with_read_instances_apart(n: &Arc<Node>, around: Reads, copies: &HashMap<&str, String>, doc: &Document) -> Option<Arc<Node>> {
     let mut new: Option<Node> = None;
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
         && around.instance(n)
@@ -704,16 +704,16 @@ fn with_read_instances_apart(n: &Arc<Node>, around: Reads, copies: &HashMap<&str
     {
         symbol.clone_from(copy);
     }
-    if let Some(art) = n.extras().mask.as_deref().and_then(|m| with_read_instances_apart(&m.art, Reads::default(), copies))
+    if let Some(art) = n.extras().mask.as_deref().and_then(|m| with_read_instances_apart(&m.art, Reads::default(), copies, doc))
         && let Some(mask) = new.get_or_insert_with(|| Node::clone(n)).extras_if_any().and_then(|e| e.mask.as_mut())
     {
         mask.art = art;
     }
     let inside = around.inside(n);
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        let Some(mut changed) = with_read_instances_apart(c, inside, copies) else { continue };
+        let Some(mut changed) = with_read_instances_apart(c, inside, copies, doc) else { continue };
         if matches!(n.kind, NodeKind::Repeat(_)) {
-            keep_template_name(&mut changed, template_name(c));
+            keep_template_name(&mut changed, template_name_in(c, Some(doc)), doc);
         }
         if let Some(slot) = new.get_or_insert_with(|| Node::clone(n)).children_mut().and_then(|children| children.get_mut(i)) {
             *slot = changed;
@@ -722,10 +722,10 @@ fn with_read_instances_apart(n: &Arc<Node>, around: Reads, copies: &HashMap<&str
     new.map(Arc::new)
 }
 
-/// Name `n`, a source of a repeat that may show another symbol now, `name`, by which a Template
-/// Repeater finds the area it fills.
-fn keep_template_name(n: &mut Arc<Node>, name: Option<&str>) {
-    if template_name(n) != name {
+/// Name `n`, a source of a repeat of `doc` that may show another symbol now, `name`, by which a
+/// Template Repeater finds the area it fills.
+fn keep_template_name(n: &mut Arc<Node>, name: Option<&str>, doc: &Document) {
+    if template_name_in(n, Some(doc)) != name {
         Arc::make_mut(n).name = name.map(Into::into);
     }
 }
@@ -821,8 +821,8 @@ fn places_by_boxes(n: &Node) -> bool {
 /// Make the symbol instances in `n` whose boxes place other art show the copies of their symbols that
 /// `copies` gives by name, for [`Document::with_placing_art_of`]. `places`: an object that holds `n`,
 /// or the symbol it is the art of, is placed by boxes. Only the branches that hold such an instance
-/// are copied out of the art they share.
-fn show_placing_copies(n: &mut Arc<Node>, places: bool, copies: &std::collections::HashMap<&str, String>) {
+/// are copied out of the art they share. `drawn`: the document the symbols are of.
+fn show_placing_copies(n: &mut Arc<Node>, places: bool, copies: &std::collections::HashMap<&str, String>, drawn: &Document) {
     fn holds(n: &Node, places: bool, copies: &std::collections::HashMap<&str, String>) -> bool {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             return places && copies.contains_key(symbol.as_str());
@@ -842,10 +842,10 @@ fn show_placing_copies(n: &mut Arc<Node>, places: bool, copies: &std::collection
     }
     let named = matches!(node.kind, NodeKind::Repeat(_));
     for c in node.children_mut().into_iter().flatten() {
-        let name = if named { template_name(c).map(str::to_owned) } else { None };
-        show_placing_copies(c, places, copies);
+        let name = if named { template_name_in(c, Some(drawn)).map(str::to_owned) } else { None };
+        show_placing_copies(c, places, copies, drawn);
         if named {
-            keep_template_name(c, name.as_deref());
+            keep_template_name(c, name.as_deref(), drawn);
         }
     }
 }

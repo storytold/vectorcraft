@@ -1195,6 +1195,14 @@ pub use brushsym::{brush_targets, drawn_brush};
 /// frame without running the command).
 pub use brushsym::current_symbol;
 
+/// Whether a symbol instance has changes of its own (Reset Symbol Instance undoes them), and the
+/// symbol that the nested symbol instance selected with Direct Selection shows (the Symbols panel
+/// and the Control bar read them).
+pub use brushsym::{instance_changed, picked_nested_symbol};
+
+/// The variants of dynamic symbols worked out again after an edit, and those nothing draws deleted.
+pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
+
 /// The byte order of UTF-16 text without a byte-order mark, by Import Data Sets' rule (the Graph
 /// Data window reads files by it too).
 pub use variablecmds::utf16_order_without_mark;

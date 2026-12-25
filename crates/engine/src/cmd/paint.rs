@@ -1930,13 +1930,14 @@ impl DocState {
 }
 
 /// The instance whose object is selected with Direct Selection, and that object's path
-/// ([`super::brushsym::selected_part`]), when `p` names no `ids`, `id` or `item`: the paint commands
-/// then change that object. A bad `target` or `aligned` is refused as it is for any other selection.
+/// ([`super::brushsym::selected_paint_part`]), when `p` names no `ids`, `id` or `item`: the paint
+/// commands then change that object. A bad `target` or `aligned` is refused as it is for any other
+/// selection, and so is a nested symbol instance, which takes no fill or stroke here.
 fn selected_part_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<(NodeId, Vec<u32>)>> {
     if names(p, "ids") || names(p, "id") || p.get("item").is_some() {
         return Ok(None);
     }
-    let part = super::brushsym::selected_part(s)?;
+    let part = super::brushsym::selected_paint_part(s)?;
     if part.is_some() {
         item_target(s, p, cmd)?;
     }

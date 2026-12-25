@@ -263,7 +263,8 @@ impl Resources {
     }
 
     /// Adds what the art of the symbols and patterns named shows, until nothing more is added; each
-    /// symbol and pattern is read once, so art that shows itself ends.
+    /// symbol and pattern is read once, so art that shows itself ends. The variant that an instance with
+    /// a replaced nested symbol draws counts as its symbol, which holds the type.
     fn expand(&mut self, d: &Document) {
         let mut symbols: Vec<String> = self.symbols.iter().cloned().collect();
         let mut patterns: Vec<String> = self.patterns.iter().cloned().collect();
@@ -283,6 +284,7 @@ impl Resources {
             symbols.extend(more.symbols.into_iter().filter(|name| self.symbols.insert(name.clone())));
             patterns.extend(more.patterns.into_iter().filter(|name| self.patterns.insert(name.clone())));
         }
+        self.symbols = self.symbols.iter().map(|name| d.base_symbol(name).to_string()).collect();
     }
 
     /// The symbols and patterns of `self` that are not in `other`.
@@ -353,10 +355,11 @@ fn mask_texts<'a>(d: &'a Document, masked: &[(NodeId, bool)]) -> Vec<ArtText<'a>
 
 /// The text objects in the art of `d`'s symbols and patterns (with `only`, of those it names, a
 /// pattern's art read once however many objects it paints), opacity masks in that art included.
-/// The symbol and the pattern being edited are left out: their art is on the editing layer.
+/// The symbol and the pattern being edited are left out: their art is on the editing layer. So are
+/// the variants of dynamic symbols, whose type is their symbol's.
 fn resource_texts<'a>(d: &'a Document, only: Option<&Resources>) -> Vec<ArtText<'a>> {
     let mut out = vec![];
-    for s in d.symbols.iter().filter(|s| !being_edited(d, &s.name) && only.is_none_or(|o| o.symbols.contains(&s.name))) {
+    for s in d.listed_symbols().filter(|s| !being_edited(d, &s.name) && only.is_none_or(|o| o.symbols.contains(&s.name))) {
         art_texts(&s.art, true, &mut out);
     }
     for p in d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name) && only.is_none_or(|o| o.patterns.contains(&p.name))) {
@@ -372,7 +375,7 @@ fn resource_texts<'a>(d: &'a Document, only: Option<&Resources>) -> Vec<ArtText<
 #[cfg(test)]
 pub(super) fn symbol_texts<'a>(d: &'a Document, only: Option<&BTreeSet<String>>) -> Vec<(&'a TextObject, bool)> {
     let mut out = vec![];
-    for s in d.symbols.iter().filter(|s| !being_edited(d, &s.name) && only.is_none_or(|o| o.contains(&s.name))) {
+    for s in d.listed_symbols().filter(|s| !being_edited(d, &s.name) && only.is_none_or(|o| o.contains(&s.name))) {
         art_texts(&s.art, true, &mut out);
     }
     out.into_iter().map(|(_, t, open)| (t, open)).collect()
@@ -426,8 +429,14 @@ fn edit_mask_texts(d: &mut Document, masked: &[(NodeId, bool)], wants: &impl Fn(
 fn edit_resource_texts(d: &mut Document, only: Option<&Resources>, wants: &impl Fn(&TextObject, bool) -> bool, f: &mut impl FnMut(&mut TextObject)) {
     let symbol = d.symbol_edit.as_ref().map(|e| e.symbol.clone());
     let pattern = d.pattern_edit.as_ref().map(|e| e.pattern.clone());
+    // A variant takes its symbol's type again after the edit.
+    let variants: BTreeSet<String> = d.symbols.iter().filter(|s| d.variant_base(&s.name).is_some()).map(|s| s.name.clone()).collect();
     for s in &mut d.symbols {
-        if symbol.as_ref() != Some(&s.name) && only.is_none_or(|o| o.symbols.contains(&s.name)) && wanted(&s.art, true, wants) {
+        if symbol.as_ref() != Some(&s.name)
+            && !variants.contains(&s.name)
+            && only.is_none_or(|o| o.symbols.contains(&s.name))
+            && wanted(&s.art, true, wants)
+        {
             edit_art(Arc::make_mut(&mut s.art), true, wants, f);
         }
     }
@@ -2895,6 +2904,34 @@ mod tests {
             s.execute("text.replaceFont", &json!({"from": {"family": "Inter"}, "to": {"family": "Source Sans 3"}, "selectionOnly": true})).unwrap();
         assert_eq!(r, json!({"runs": 1}));
         assert_eq!(symbol_texts(&s.doc().unwrap().doc, None)[0].0.runs[0].style.font_family, "Source Sans 3");
+    }
+
+    /// The type of a dynamic symbol counts once when an instance has a replaced nested symbol, and a
+    /// selection-only Change of that instance changes the symbol's type, which the instance draws.
+    #[test]
+    fn find_font_counts_the_type_of_a_changed_dynamic_instance_once() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let [_, dot] = [("Star", 10), ("Dot", 60)].map(|(name, x)| {
+            let r = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+            s.execute("symbol.new", &json!({"name": name, "ids": [r]})).unwrap()["id"].clone()
+        });
+        let t = s.execute("text.create", &json!({"x": 110, "y": 20, "text": "Ab", "font": "Source Serif 4"})).unwrap()["id"].clone();
+        let card = s.execute("symbol.new", &json!({"name": "Card", "ids": [dot, t], "type": "dynamic"})).unwrap()["id"].clone();
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [card], "path": [0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [card]})).unwrap();
+        for p in [json!({}), json!({"selectionOnly": true})] {
+            assert_eq!(font_rows(&mut s, p), [("Source Serif 4".to_string(), 1, 1)]);
+        }
+        let r =
+            s.execute("text.replaceFont", &json!({"from": {"family": "Source Serif 4"}, "to": {"family": "Inter"}, "selectionOnly": true})).unwrap();
+        assert_eq!(r, json!({"runs": 1}));
+        let mut texts = vec![];
+        for sym in &s.doc().unwrap().doc.symbols {
+            art_texts(&sym.art, true, &mut texts);
+        }
+        let families: Vec<&str> = texts.iter().map(|(_, t, _)| t.runs[0].style.font_family.as_str()).collect();
+        assert_eq!(families, ["Inter", "Inter"], "the symbol's type and the type the instance draws");
     }
 
     /// A pattern in a fill whose opacity is 0 paints nothing: Find doesn't select the object for

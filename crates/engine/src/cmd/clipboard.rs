@@ -16,6 +16,7 @@ mod private;
 pub(crate) mod resources;
 mod table;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{
     Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
+    name_template_sources, name_template_sources_in,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -110,6 +112,9 @@ pub struct Clipboard {
     pub symbols: Vec<Symbol>,
     /// The Symbol Options of [`Self::symbols`] (which the document keeps by name), by symbol name.
     pub symbol_options: BTreeMap<String, SymbolOptions>,
+    /// Which of [`Self::symbols`] are variants of a dynamic symbol, by name: pasted back into their
+    /// document they are its variants again.
+    pub symbol_variants: BTreeMap<String, vectorcraft_doc::SymbolVariant>,
     /// Patterns the objects paint with (pasting makes their swatches again).
     pub patterns: Vec<PatternDef>,
     /// Global and spot swatches the objects' colours link to, the tint swatches of the tints they
@@ -476,10 +481,11 @@ impl Clipboard {
     /// Union of the objects' visual bounds, with symbol instances measured by the art of the
     /// symbols the clipboard holds.
     pub fn bounds(&self) -> Option<Rect> {
+        let clip = self.with_template_names();
         let mut d = Document::new(100.0, 100.0);
-        d.symbols = self.symbols.clone();
+        d.symbols = clip.symbols.clone();
         let symbols = d.symbol_boxes();
-        self.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+        clip.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
     }
 
     /// The swatch name conflicts pasting into `st` raises, as (pasted, document) swatches: none
@@ -491,8 +497,32 @@ impl Clipboard {
         self.conflicts(&st.doc, &self.used(&st.doc))
     }
 
+    /// The clipboard with each unnamed Template Repeater source that draws a variant named after its
+    /// base symbol ([`name_template_sources`]), for a document without the variants' links.
+    pub(crate) fn with_template_names(&self) -> Cow<'_, Self> {
+        if self.symbol_variants.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let base = |name: &str| self.symbol_variants.get(name).map(|v| v.of.as_str());
+        let mut clip = self.clone();
+        clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| name_template_sources(n, &base));
+        clip.symbols
+            .iter_mut()
+            .map(|s| &mut s.art)
+            .chain(clip.patterns.iter_mut().flat_map(|p| &mut p.art))
+            .chain(clip.graph_designs.iter_mut().map(|g| &mut g.art))
+            .for_each(|art| name_template_sources_in(art, &base));
+        Cow::Owned(clip)
+    }
+
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
+        self.with_template_names().linked_document()
+    }
+
+    /// [`Self::to_document`] with the objects as the clipboard holds them: the sources of their
+    /// Template Repeaters may need the links of [`Self::symbol_variants`].
+    fn linked_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
         d.setup.dont_fill_open_paths = self.dont_fill_open_paths;
         d.images = self.images.clone();
@@ -549,10 +579,25 @@ impl Clipboard {
         d
     }
 
+    /// A document to measure the type of the clipboard in, for [`Self::with_type_of`]: the objects as
+    /// the clipboard holds them, with the variants among its symbols linked. The base symbol of one,
+    /// when the clipboard leaves it out, is there without art, after the clipboard's symbols.
+    pub(crate) fn measuring_document(&self) -> Document {
+        let mut d = self.linked_document();
+        for (name, v) in &self.symbol_variants {
+            if !d.symbols.iter().any(|s| s.name == v.of) {
+                let art = Arc::new(Node::group(d.alloc_id(), vec![]));
+                d.symbols.push(Symbol { name: v.of.clone(), art, dynamic: true });
+            }
+            d.set_symbol_variant(name, Some(v));
+        }
+        d
+    }
+
     /// A standalone document holding the objects and only the resources the clipboard carries:
     /// not the swatches, graphic styles and brushes every new document starts with.
     fn own_document(&self) -> Document {
-        let mut d = self.to_document();
+        let mut d = self.linked_document();
         d.swatches = self.swatches.clone().into();
         d.swatch_groups = Default::default();
         d.graphic_styles = self.graphic_styles.clone().into();
@@ -580,6 +625,7 @@ impl Clipboard {
             composite_fonts: d.composite_fonts.to_vec(),
             images: self.images.clone(),
             symbol_options: self.symbol_options.clone(),
+            symbol_variants: self.symbol_variants.clone(),
             source_artboard: self.source_artboard,
             source_layers: self.source_layers.clone(),
             source_doc: self.source_doc,
@@ -598,10 +644,12 @@ impl Clipboard {
     }
 
     /// The clipboard with the art that can hold type (its objects, symbols, patterns and graph
-    /// designs) and the text threads taken from `d`, [`Self::to_document`] with that type measured
-    /// again, and the rest from `self`.
-    pub(crate) fn with_type_of(&self, d: Document) -> Self {
-        // `to_document` puts the objects in its one layer.
+    /// designs) and the text threads taken from `d`, [`Self::measuring_document`] with that type
+    /// measured again, and the rest from `self`.
+    pub(crate) fn with_type_of(&self, mut d: Document) -> Self {
+        // The base symbols that `measuring_document` added.
+        d.symbols.truncate(self.symbols.len());
+        // `measuring_document` puts the objects in its one layer.
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
         Self { nodes, text_threads: d.text_threads, symbols: d.symbols, patterns: d.patterns, graph_designs: d.graph_designs, ..self.clone() }
     }

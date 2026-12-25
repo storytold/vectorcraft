@@ -301,6 +301,7 @@ pub(crate) const NOT_FILES: &[(&str, &str)] = &[
     ("text.createInPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
 ];
 

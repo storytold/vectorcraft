@@ -424,7 +424,7 @@ fn names(d: &Document, kind: Kind) -> Vec<String> {
         Kind::Swatch => all_swatches(d).into_iter().map(|(w, _)| w.name.clone()).collect(),
         Kind::Spot => all_swatches(d).into_iter().filter(|(w, _)| is_spot(w)).map(|(w, _)| w.name.clone()).collect(),
         Kind::Group => d.swatch_groups.iter().map(|g| g.name.clone()).collect(),
-        Kind::Symbol => d.symbols.iter().map(|s| s.name.clone()).collect(),
+        Kind::Symbol => d.listed_symbols().map(|s| s.name.clone()).collect(),
         Kind::Style => d.graphic_styles.iter().map(|g| g.name.clone()).collect(),
         Kind::Brush => vectorcraft_brush::library(d).into_iter().map(|b| b.name).collect(),
     }
@@ -436,7 +436,7 @@ fn exists(d: &Document, kind: Kind, name: &str) -> bool {
         Kind::Swatch => find_swatch(d, name).is_some(),
         Kind::Spot => find_swatch(d, name).is_some_and(|(w, _)| is_spot(w)),
         Kind::Group => d.swatch_groups.iter().any(|g| g.name == name),
-        Kind::Symbol => d.symbols.iter().any(|s| s.name == name),
+        Kind::Symbol => d.symbols.iter().any(|s| s.name == name) && d.variant_base(name).is_none(),
         Kind::Style => d.graphic_style(name).is_some(),
         Kind::Brush => vectorcraft_brush::find(d, name).is_some(),
     }
@@ -1157,11 +1157,11 @@ fn sitems_key(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     super::at_key(a, |a| sitems_at(h, kind, a), |a| sitems_by_name(h, kind, a))
 }
 
-/// The symbol instance `this` names and its symbol's name.
+/// The symbol instance `this` names and its symbol's name, as the Symbols panel lists it.
 fn this_instance(h: &Host, a: &[Data]) -> std::result::Result<(Item, String), HostError> {
     let item = item_of(h, arg(a, 0))?;
     let name = with_doc(h, item.doc, |_, st| match st.doc.node(item.id).map(|n| &n.kind) {
-        Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
+        Some(NodeKind::SymbolInstance { symbol, .. }) => Some(st.doc.base_symbol(symbol).to_string()),
         _ => None,
     });
     name.map(|n| (item, n)).ok_or_else(|| HostError::Type("this is not a SymbolItem".into()))

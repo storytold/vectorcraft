@@ -1114,7 +1114,7 @@ fn type_is_measured(clip: &Clipboard, now: u64) -> bool {
 /// [`measure_document`] measures a document's: inline graphics, text wrap and complete threads
 /// follow. `None` when none of its type has been measured yet: pasting measures that.
 fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
-    let before = clip.to_document();
+    let before = clip.measuring_document();
     if !text_trees(&before).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_some())) {
         return None;
     }
@@ -1146,18 +1146,12 @@ pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::Render
     let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
-    super::edit::refresh_repeater_dependents(
-        &mut sampled,
-        &mut selection,
-        &mut inline,
-        &st.doc,
-        &HashSet::new(),
-        &mut cmd::textwrap::WrapRefreshBudget::new(),
-        Some(inputs),
-    )?;
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    super::edit::refresh_repeater_dependents(&mut sampled, &mut selection, &mut inline, &st.doc, &HashSet::new(), &mut wrap, Some(inputs))?;
     if Arc::ptr_eq(&sampled, &st.doc) {
         return Ok(false);
     }
+    cmd::refresh_symbol_variants(&st.doc, &mut sampled, &mut wrap)?;
     if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }

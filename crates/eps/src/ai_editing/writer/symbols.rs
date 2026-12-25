@@ -19,6 +19,8 @@ pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
 pub(crate) const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
+/// What makes a symbol the base symbol's art with nested symbols replaced ([`vectorcraft_doc::SymbolVariant`]).
+pub(crate) const VARIANT_KEY: &str = "VectorCraftSymbolVariant";
 /// Version 1 declares that pattern matrices in this definition use its art coordinates.
 /// Foreign definitions without that declaration retain the reader's conservative fallback.
 pub(crate) const PATTERN_SPACE_KEY: &str = "VectorCraftSymbolPatternSpace";
@@ -140,9 +142,6 @@ fn changes_kept(
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     v14: bool,
 ) -> Option<Vec<u8>> {
-    fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
-        n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
-    }
     #[cfg(test)]
     OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
     let json = serde_json::to_vec(overrides).ok()?;
@@ -150,22 +149,7 @@ fn changes_kept(
         return None;
     }
     for o in overrides {
-        if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
-            return None;
-        }
-        let mut n = art;
-        for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
-            let Some(kids) = group_kids(n) else { break };
-            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
-                return None;
-            }
-            let Some(c) = kids.get(i as usize) else { break };
-            let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
-            if facts.first.is_some_and(|f| f <= i as usize) {
-                return None;
-            }
-            n = c;
-        }
+        let n = kept_part(art, &o.path, !o.is_empty(), omissions, v14)?;
         // A part written as several objects is a group, and one with a stroke alone written as its
         // outline is a filled path: it takes a change of its opacity or blending mode, but none of its
         // fill or stroke, and a path past the part names an object in the group. A single fill's or
@@ -184,6 +168,32 @@ fn changes_kept(
         }
     }
     Some(json)
+}
+
+/// The object of `art` that `path` names, or the last one on the way to it; `None` when the path
+/// names another object once the editing data is read back. `used`: something is kept for the object,
+/// so its place in a clipping group counts ([`moved_in_clip`]). `v14`: the data is version 14's.
+fn kept_part<'n>(art: &'n Node, path: &[u32], used: bool, omissions: &mut HashMap<*const Node, OmissionFacts>, v14: bool) -> Option<&'n Node> {
+    fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
+        n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
+    }
+    if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
+        return None;
+    }
+    let mut n = art;
+    for &i in path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+        let Some(kids) = group_kids(n) else { break };
+        if n.clips() && used && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
+            return None;
+        }
+        let Some(c) = kids.get(i as usize) else { break };
+        let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
+        if facts.first.is_some_and(|f| f <= i as usize) {
+            return None;
+        }
+        n = c;
+    }
+    Some(n)
 }
 
 impl Writer<'_> {
@@ -227,6 +237,17 @@ impl Writer<'_> {
                     self.instance_entries = Some((n.id, e));
                     true
                 }))
+    }
+
+    /// What makes symbol `name` a variant, as its dictionary keeps it; `None` for an ordinary symbol,
+    /// and when its replacements would name other objects of the base symbol's art once read back.
+    fn variant_kept(&mut self, name: &str) -> Option<Vec<u8>> {
+        let doc = self.symbol_doc;
+        let v = doc.symbol_variant(name)?;
+        let base = doc.symbols.iter().find(|s| s.name == v.of)?;
+        let json = serde_json::to_vec(&v).ok()?;
+        let kept = v.swaps.iter().all(|s| kept_part(&base.art, &s.path, true, &mut self.symbol_omissions, self.v14).is_some());
+        (kept && json.len() <= MAX_OVERRIDES_BYTES).then_some(json)
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
@@ -424,6 +445,9 @@ impl Writer<'_> {
         let mut entries = format!("%_{registration} /Int (AI13PatternRegistrationType) ,\n");
         if sym.dynamic {
             let _ = writeln!(entries, "%_1 /Int ({DYNAMIC_KEY}) ,");
+        }
+        if let Some(json) = self.variant_kept(name) {
+            let _ = writeln!(entries, "%_{} /String ({VARIANT_KEY}) ,", ps::bytes(hex_encode(&json).as_bytes()));
         }
         // The canvas draws a symbol's art even when its root is hidden, so the root is written shown.
         let shown;

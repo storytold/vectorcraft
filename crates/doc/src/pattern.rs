@@ -24,7 +24,7 @@ use crate::appearance::AppearanceItem;
 use crate::node::{Node, NodeId, NodeKind};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
-use crate::repeater_template::{NamedTile, positive, template_name};
+use crate::repeater_template::{NamedTile, positive, template_name_in};
 use crate::{Document, SymbolBoxes, swatches};
 
 fn half() -> f64 {
@@ -1074,6 +1074,11 @@ impl<'a> NestedCount<'a> {
         self
     }
 
+    /// The name that matches Template source `node` to an area.
+    fn template_name<'n>(&'n self, node: &'n Node) -> Option<&'n str> {
+        template_name_in(node, self.template_symbols.map(SymbolBoxes::document).or(self.doc))
+    }
+
     fn charge(&self, work: u64) -> Option<()> {
         self.charge_layout.map_or(Some(()), |charge| charge(work))
     }
@@ -1294,7 +1299,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
                     RepeatKind::Radial { .. } => Some(placing.turned(1.0)),
                     RepeatKind::Repeater(g) => r.fitted_copies(g, count).map(|(stretch, _)| Placing::of_copies(g, stretch * placing.stretch())),
                 };
-                copies.map_or((0.0, 0.0), |copies| turned_grid_excess(&r.drawn_art(), copies, count))
+                copies.map_or((0.0, 0.0), |copies| turned_grid_excess(&r.drawn_art_in(count), copies, count))
             }
             NodeKind::Repeat(r) => match &r.kind {
                 RepeatKind::Grid { h_spacing, v_spacing, cols, grid_type, flip_rows, flip_cols, .. } => {
@@ -1355,7 +1360,7 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
                 // `radius` of its cell's center, and each copy lays its own Grids out again.
                 RepeatKind::Repeater(g) => match r.fitted_copies(g, count) {
                     Some((stretch, radius)) => {
-                        let (x, y) = turned_grid_excess(&r.drawn_art(), placing.turned(stretch.max(1.0)), count);
+                        let (x, y) = turned_grid_excess(&r.drawn_art_in(count), placing.turned(stretch.max(1.0)), count);
                         let source = (1.0 + stretch) * x.hypot(y);
                         // An uneven stretch lays the centers out again inside the boundary, and the
                         // layouts other than Grid also space their guides by the source's size.
@@ -1972,13 +1977,21 @@ impl RepeatSpec {
 
     /// The art the instances can draw: [`Self::repeated`], without a Template's sources that share
     /// no name with an area. Of several sources with one name a Template draws the first that
-    /// measures an area, which only a measurement tells, so all of them count.
-    pub fn drawn_art(&self) -> Cow<'_, [Arc<Node>]> {
+    /// measures an area, which only a measurement tells, so all of them count. `doc` names the
+    /// symbols of sources without a name of their own.
+    pub fn drawn_art(&self, doc: Option<&Document>) -> Cow<'_, [Arc<Node>]> {
+        self.drawn_art_in(&NestedCount::new(doc))
+    }
+
+    /// [`Self::drawn_art`] with the document of `count`.
+    fn drawn_art_in(&self, count: &NestedCount) -> Cow<'_, [Arc<Node>]> {
         match &self.kind {
             RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template => {
                 let areas = grid.template.as_deref().map_or(&[][..], |template| template.areas());
                 let names: HashSet<_> = areas.iter().map(|area| area.name.as_str()).collect();
-                Cow::Owned(self.repeated().iter().filter(|node| template_name(node).is_some_and(|name| names.contains(name))).cloned().collect())
+                Cow::Owned(
+                    self.repeated().iter().filter(|node| count.template_name(node).is_some_and(|name| names.contains(name))).cloned().collect(),
+                )
             }
             _ => Cow::Borrowed(self.repeated()),
         }
@@ -2211,7 +2224,7 @@ impl RepeatSpec {
             .repeated()
             .iter()
             .map(|node| {
-                let name = template_name(node).filter(|name| names.contains(name)).unwrap_or_default();
+                let name = count.template_name(node).and_then(|name| names.get(name).copied()).unwrap_or_default();
                 let bounds = if name.is_empty() {
                     None
                 } else {
@@ -2724,7 +2737,7 @@ impl RepeatSpec {
         let fitting = self
             .repeated()
             .iter()
-            .filter(|node| template_name(node).is_some_and(|name| names.contains(name)))
+            .filter(|node| template_name_in(node, Some(symbols.document())).is_some_and(|name| names.contains(name)))
             .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, true)));
         // The kept boxes share the symbol art measured for layout with the other Templates measured
         // on this thread.
@@ -3062,7 +3075,7 @@ impl RepeatSpec {
             let cell = grid.extent_w.hypot(grid.extent_h) * (grid.content / 200.0);
             self.fitted_copies(grid, count.geometry()).map_or(cell, |(_, radius)| cell.max(radius))
         };
-        let art = self.drawn_art();
+        let art = self.drawn_art_in(count);
         let (x, y) = self.turned_copy_excess(grid, &art, count.geometry());
         let pad = radius + clamped_grid_reach(&art, 0.0, 1.0, count, &mut ReachMemo::default()) + outset();
         finite_estimate(grown_in_frame(to_frame, bounds, x + pad, y + pad), to_frame.transform_rect_bbox(bounds))
@@ -3112,7 +3125,7 @@ impl RepeatSpec {
                 *extent = extent.max(area.bounds.width()).max(area.bounds.height());
             }
             let fit = |node: &Arc<Node>| {
-                let extent = extents.get(template_name(node)?)?;
+                let extent = extents.get(count.template_name(node)?)?;
                 let source = fitted_node_bounds(node, Affine::IDENTITY, false, count, &interrupted)?;
                 let diagonal = source.width().hypot(source.height());
                 (diagonal > 0.0).then(|| 2.0 * extent / diagonal)

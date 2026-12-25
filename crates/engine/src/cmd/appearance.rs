@@ -2332,7 +2332,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         && !append
         && !defaults_only
         && p.get("ids").is_none()
-        && let Some((id, path)) = super::brushsym::selected_part(s)?
+        && let Some((id, path)) = super::brushsym::selected_paint_part(s)?
     {
         let d = &s.doc()?.doc;
         let src = Arc::new(d.node(clicked).ok_or(EngineError::NoNode(clicked))?.clone());

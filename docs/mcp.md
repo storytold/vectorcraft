@@ -8921,7 +8921,7 @@ already walks Image Trace. Short agent entry points:
   that names the key and the object, and nothing of the call is applied; `opacity`, `blend` and `null` are taken for
   every object, so a stored change can be taken back. `opacity` is 0..100 and `blend` a blend mode name; `null` gives
   one back to the symbol. It is refused for a static symbol and for a path that names no object. On the canvas (VectorCraft's own rule), a Direct Selection click on an instance of a
-  dynamic symbol selects the path, compound path or type object of its art under the pointer and outlines it
+  dynamic symbol selects the path, compound path, type object or nested symbol instance of its art under the pointer and outlines it
   (`symbol.instance.selectPart {id, path}`; Alt or Shift selects the instance whole). While it is selected,
   `paint.setFill` and `paint.setStroke` (solid, none, gradient or pattern) and `paint.invert` and `paint.complement`
   on a solid color change that object's fill or stroke for this instance only when `ids`, `id` and `item` are omitted.
@@ -8944,8 +8944,8 @@ already walks Image Trace. Short agent entry points:
   on a gradient or pattern, or on type whose characters differ in color, are refused with a status message, and so are
   Eyedropper options that pick up neither color, an Eyedropper source that is not a path, compound path or type (a
   symbol instance or a group, for which the paint defaults stay as they are too), isolate, knockout, knockoutShape,
-  aligned and target on `transparency.set`, and a click or `symbol.instance.selectPart` on any other object of the art
-  (a group, image, blend or nested instance among them).
+  aligned and target on `transparency.set`, the paint commands and the Eyedropper on a nested symbol instance, and a
+  click or `symbol.instance.selectPart` on any other object of the art (a group, image or blend among them).
   The commands that change the selected objects without `ids` are refused the same way and change nothing, among them
   moving and transforming, `path.moveAnchors`, `file.place` with `replace`, Puppet Warp, Delete
   and Cut, Group, Hide, Lock, Arrange, Expand,
@@ -8966,21 +8966,49 @@ already walks Image Trace. Short agent entry points:
   whole. Direct Selection passes over hidden, locked and template objects of the art, and
   `symbol.instance.selectPart` refuses a path to one or to an object inside one, and an instance that is hidden or
   locked or sits in a hidden or locked group or layer. Choosing another selection tool selects the instance whole again.
-  `symbol.instance.reset {ids?}` drops the selected instances' changes (the Properties
-  panel's Reset). Redefining the symbol (`symbol.update`) reshapes every instance and keeps each change whose path the
+  `symbol.replace {name, path, ids?|id?}` replaces the symbol instance nested at `path` in the art by symbol `name`, for
+  the given instances only; without `ids`, `id` and `path` it replaces the nested instance selected with Direct
+  Selection, and so do Replace on the Control bar and Replace Symbol in the Symbols panel menu
+  ([VectorCraft follows the reference manual here](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=185)).
+  The rest is VectorCraft's own rule. The new symbol is drawn at its own size where the nested one stood, with the same
+  rotation, scale and shear, and without the nested instance's own changes to objects of the old symbol. The canvas,
+  every export, Expand, Break Link and the bounds use the replacement, and area type in the art flows around a replacement
+  that is a wrap object. The instance stays linked: an edit of the dynamic symbol reshapes it and keeps
+  each replacement whose path still names a symbol instance, and a renamed symbol is followed. Deleting the replacement
+  symbol, or replacing the nested instance by its own symbol, shows the symbol's own art again. `path` reaches
+  the instances in the symbol's art and its groups, not those in the symbols they show. It is refused, and nothing changes,
+  for a static symbol, for a `path` that names no symbol instance, and for a symbol that is the dynamic symbol or holds
+  an instance of it. `symbol.list` and the Symbols panel list the dynamic symbol alone, counting such instances as
+  its own. The Links panel and `links.list`, Find Font and Document Info count the links and the type of the symbol's art
+  once, and a change of one reaches those instances. An instance pasted into another document, a symbol library whose
+  symbols hold such an instance, and an `.ai` file opened in another app show the replacement through an ordinary
+  symbol of its own. An `.ai` file holds the instance as plain art instead when it cannot keep the instance as a symbol,
+  as with any symbol whose art is painted with a pattern. In three cases an instance looks the same but is no
+  longer linked, so later edits of the dynamic symbol do not reach it.
+  First, when an `.ai` file is written from a symbol whose art has an empty path or an empty compound path before the
+  replaced instance (or anywhere directly in that art when the instance is its only other object), or has the instance
+  in a clipping group that the file cannot write with its objects in their places (its clipping object is not a path or
+  compound path, or is one whose fills and strokes are written as paths of their own). Second, when such a file draws
+  the replacement at another place or size than its record of the replacement gives. Third, when the last changed
+  instance is cut and, before it is pasted back, the dynamic symbol is renamed or made static, objects of its art are
+  added, removed or moved, or the replacement symbol is redefined to hold it.
+  `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
+  Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
+  nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or
+  pass its id. Redefining the symbol (`symbol.update`) reshapes every instance and keeps each change whose path the
   new art still has, less a fill or stroke the object now at that path does not draw (a change left empty is dropped);
   `symbol.breakLink` bakes the changes into the expanded art; `symbol.edit` edits the symbol's own art, and each edit
   there keeps the changes the same way; making the symbol static drops them, and
-  so does `symbol.replace` with a different symbol (a replace with the instance's own symbol keeps them).
+  so does `symbol.replace` of the whole instance with a different symbol (a replace with the instance's own symbol keeps them).
 
 ```json
 {"name":"run_command","arguments":{"command":"symbol.instance.setAppearance","params":{"id":42,"path":[1],"fill":"#d0021b","opacity":80}}}
 ```
 - The Symbols panel menu's Select All Unused: `symbol.unused` (a query) lists the symbols nothing places, in panel
   order, and the panel shows them selected; its Delete Symbol then deletes them all, asked once, in one undo step.
-  Instances in the art (opacity masks included), inline graphics in text, graph designs, pattern tiles (with the tiles
-  that pattern editing's Cancel puts back) and the art of the document's brushes count, and so do the instances in the
-  art of a symbol that is used; a symbol placed only inside an unused symbol is unused too.
+  Instances in the art (opacity masks included), inline graphics of type, graphics on 3D objects and type paths, graph
+  designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and the art of the document's brushes count, and so do the instances in the art of a symbol that
+  is used; a symbol placed only inside an unused symbol is unused too.
 - The Symbols panel menu's Sort by Name: `symbol.sortByName` (`{}`) puts the document's symbols in name order,
   ignoring case, as one undo step; symbols whose names differ only in case keep their order. `symbol.list` and the
   panel list the symbols in the new order, the current symbol stays current, and instances are

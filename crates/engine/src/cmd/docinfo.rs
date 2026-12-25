@@ -950,7 +950,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                     Some("images")
                 }
                 NodeKind::SymbolInstance { symbol, .. } => {
-                    symbols.insert(symbol.clone());
+                    symbols.insert(d.base_symbol(symbol).to_string());
                     Some("symbolInstances")
                 }
                 NodeKind::Blend { .. } => Some("blends"),

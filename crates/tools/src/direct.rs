@@ -62,8 +62,9 @@
 //! A click on an instance of a dynamic symbol selects the object of the symbol's art under the
 //! pointer (`symbol.instance.selectPart`), outlined: the solid color Fill, Stroke, Color, Swatches
 //! and Eyedropper changes then go to that object for this instance only, and a drag moves nothing.
-//! The engine refuses any object but a path, compound path or type. Alt and Shift pick the instance
-//! whole, as for other objects.
+//! A symbol instance nested in the art is picked the same way, for `symbol.replace`. The engine
+//! refuses any object but a path, compound path, type or symbol instance. Alt and Shift pick the
+//! instance whole, as for other objects.
 //!
 //! A press on the stroke of a path that isn't selected as a whole selects that segment's two anchors
 //! (the fill, or Alt, selects the whole path); dragging the segment bends it if it's curved, else
@@ -2519,7 +2520,7 @@ impl DirectSelectionTool {
             self.frame.clear();
             // The engine refuses any other object with a status message, and the selection stays,
             // so a drag from the press does not move it.
-            if symbol_overrides::part(&sym.art, &path).is_some_and(symbol_overrides::takes_part_paint) {
+            if symbol_overrides::part(&sym.art, &path).is_some_and(symbol_overrides::selectable_part) {
                 self.state = Self::move_object(cx, &h, p, None);
             }
             if cx.selection.symbol_part.as_ref().is_some_and(|sp| sp.instance == h.leaf && sp.path == path) {

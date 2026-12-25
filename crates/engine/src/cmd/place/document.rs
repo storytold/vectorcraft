@@ -636,7 +636,7 @@ fn recover_placed(
     let mut recoverable = BTreeSet::new();
     with_brush_art(out).visit_stored_where(
         |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-        |n| {
+        |n, _| {
             if let NodeKind::PlacedDocument(p) = &n.kind
                 && let Some(blob) = out.images.get(&p.key)
             {
@@ -678,7 +678,7 @@ fn recover_placed(
             }
             with_brush_art(source).visit_stored_where(
                 |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root),
-                |n| {
+                |n, _| {
                     let NodeKind::PlacedDocument(p) = &n.kind else { return };
                     if !recoverable.contains(&p.key)
                         || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone()))
@@ -820,7 +820,7 @@ fn load_placed_file(
         let mut nested = false;
         super::super::links::with_brush_art(&opened.doc).visit_stored_where(
             |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-            |n| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
+            |n, _| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
         );
         if !nested {
             return None;
