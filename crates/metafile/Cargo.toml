@@ -18,7 +18,7 @@ vectorcraft-brush = { workspace = true }
 # CMYK images in the colors the canvas shows.
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
-craft-metafile = { workspace = true, features = ["write"] }
+craft-metafile = { workspace = true, features = ["clip-ops", "write"] }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }

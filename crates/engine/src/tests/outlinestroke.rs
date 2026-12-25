@@ -1272,6 +1272,41 @@ fn flatten_transparency_reports_an_outline_failure_when_converting_disjoint_opaq
     assert_flatten_reports_outline_failure(&mut s, json!({"ids": [id.0, rect], "strokesToOutlines": true}));
 }
 
+/// The Flattener Preview gives the error of Flatten Transparency for opaque art it keeps, and only
+/// when the options outline that art where it shows.
+#[test]
+fn flattener_preview_reports_the_outline_failure_of_kept_art() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    let rect = translucent_rectangle(&mut s);
+    let ids = [id.0, rect];
+    assert_flatten_reports_outline_failure(&mut s, json!({"ids": ids, "strokesToOutlines": true}));
+    let before = s.doc().unwrap().doc.clone();
+
+    // Those objects, and the whole document.
+    for params in [json!({"ids": ids, "strokesToOutlines": true}), json!({"strokesToOutlines": true})] {
+        let error = s.execute("flattener.preview", &params).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+    }
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    // One object by `id` leaves the others out.
+    let one = s.execute("flattener.preview", &json!({"id": rect, "strokesToOutlines": true})).unwrap();
+    assert_eq!(one["counts"]["allAffected"], 1);
+
+    let kept = s.execute("flattener.preview", &json!({"ids": ids, "strokesToOutlines": false})).unwrap();
+    assert_eq!((&kept["counts"]["allAffected"], &kept["counts"]["outlinedStrokes"]), (&json!(1), &json!(0)));
+
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Hide the complex stroke", |d, _| {
+        d.node_mut(id).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let hidden = s.execute("flattener.preview", &json!({"ids": [group, rect], "strokesToOutlines": true})).unwrap();
+    assert_eq!(hidden["counts"]["outlinedStrokes"], 0);
+}
+
 #[test]
 fn flatten_transparency_reports_an_outline_failure_in_overlapping_opaque_art() {
     let (mut s, id) = filled_path_with_complex_stroke();

@@ -13,8 +13,8 @@ use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes,
-    TextObject,
+    Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
+    SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
 use vectorcraft_pdf::CmykImages;
@@ -34,6 +34,12 @@ const MAX_STEPS: usize = 1024;
 const MIN_BAND: f64 = 0.25;
 /// Largest image written (pixels).
 const MAX_IMAGE_PIXELS: u64 = 1 << 26;
+/// Most pairs of contours compared to tell whether a shape's contours overlap.
+const MAX_CONTOUR_PAIRS: usize = 1 << 22;
+/// Most pairs of lines compared to tell whether a shape's contours cross themselves.
+const MAX_LINE_PAIRS: usize = 1 << 26;
+/// Smallest longer side a shape is united at (points).
+const UNITED_SIZE: f64 = 1000.0;
 
 const TRANSPARENCY: &str =
     "transparency (opacity, blending modes, opacity masks, see-through gradients) is written opaque: EPS has none, flatten it first";
@@ -66,6 +72,9 @@ const MAX_DEVICE_N: usize = 32;
 /// The warning for a missing pattern on a separation's plate, where gray is the plate's own ink.
 pub(crate) const MISSING_PATTERN_OFF_PLATE: &str = "fills and strokes with a missing pattern are left out of plates";
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
+pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+const PATTERN_OFF_PLATE: &str =
+    "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
@@ -338,6 +347,114 @@ fn paints_area(p: &Paint) -> bool {
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
+/// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
+/// over a letter) or one crosses itself (the middle of a five-pointed star drawn in one stroke),
+/// even-odd would count what is covered twice as outside, so such a shape is united first.
+/// The flag is false when the union could not be made or verified; the clip then takes the
+/// unverified union, or without one the shape as it is.
+pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect) -> (BezPath, bool) {
+    let mut outside = frame.to_path(0.1);
+    if rule != FillRule::NonZero || !(contours_overlap(shape, MAX_CONTOUR_PAIRS) || crosses_itself(shape, MAX_LINE_PAIRS)) {
+        outside.extend(shape.iter());
+        return (outside, true);
+    }
+    let united = united(shape);
+    outside.extend(united.as_ref().map_or(shape, |(path, _)| path).iter());
+    (outside, united.is_some_and(|(_, verified)| verified))
+}
+
+/// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
+/// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
+/// object) is united enlarged.
+fn united(shape: &BezPath) -> Option<(BezPath, bool)> {
+    let b = shape.bounding_box();
+    let scale = (UNITED_SIZE / b.width().max(b.height())).max(1.0);
+    if !scale.is_finite() {
+        return None;
+    }
+    let large = PathData::from_bezpath(&(Affine::scale(scale) * shape));
+    let (rule, precision) = (FillRule::NonZero, craft_pathops::DEFAULT_PRECISION);
+    let checked = craft_pathops::try_boolean_checked(&large, rule, &PathData::default(), rule, craft_pathops::BoolOp::Union, precision).ok();
+    let verified = checked.is_some();
+    let mut out = checked.or_else(|| craft_pathops::try_normalize(&large, rule).ok())?.to_bezpath();
+    out.apply_affine(Affine::scale(1.0 / scale));
+    (!out.elements().is_empty()).then_some((out, verified))
+}
+
+/// Do the boxes of two contours of `shape` that run in the same direction overlap? (A counter
+/// runs against the contour it is in.) Past `max_pairs` compared pairs they are taken to overlap.
+pub(crate) fn contours_overlap(shape: &BezPath, max_pairs: usize) -> bool {
+    let mut contours: Vec<(f64, Rect)> = PathData::from_bezpath(shape)
+        .subpaths
+        .into_iter()
+        .map(|sp| {
+            let contour = PathData::new(vec![sp]).to_bezpath();
+            (contour.area(), contour.bounding_box())
+        })
+        .collect();
+    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
+    let mut pairs = 0;
+    contours.iter().enumerate().any(|(i, (area, a))| {
+        contours.iter().skip(i + 1).take_while(|(_, b)| b.x0 < a.x1).any(|(other, b)| {
+            pairs += 1;
+            pairs > max_pairs || (area * other > 0.0 && a.intersect(*b).area() > 0.0)
+        })
+    })
+}
+
+/// Does a contour of `shape`, closed as a fill closes it, cross or touch itself? Its curves are
+/// compared as lines that keep to within 1/10,000 of the shape's size. Past `max_pairs` compared
+/// pairs of lines it is taken to.
+pub(crate) fn crosses_itself(shape: &BezPath, max_pairs: usize) -> bool {
+    let b = shape.bounding_box();
+    let tolerance = b.width().max(b.height()) * 1e-4;
+    if !(tolerance > 0.0 && tolerance.is_finite()) {
+        return false;
+    }
+    let mut contours: Vec<Vec<Point>> = vec![];
+    kurbo::flatten(shape, tolerance, |el| match el {
+        kurbo::PathEl::MoveTo(p) => contours.push(vec![p]),
+        kurbo::PathEl::LineTo(p) => {
+            if let Some(contour) = contours.last_mut()
+                && contour.last() != Some(&p)
+            {
+                contour.push(p);
+            }
+        }
+        _ => {}
+    });
+    let mut pairs = 0;
+    contours.iter_mut().any(|points| {
+        while points.len() > 1 && points.first() == points.last() {
+            points.pop();
+        }
+        let count = points.len();
+        let ends = points.iter().zip(points.iter().cycle().skip(1));
+        let mut lines: Vec<(usize, kurbo::Line)> = ends.map(|(a, b)| kurbo::Line::new(*a, *b)).enumerate().collect();
+        lines.sort_unstable_by(|(_, a), (_, b)| a.p0.x.min(a.p1.x).total_cmp(&b.p0.x.min(b.p1.x)));
+        lines.iter().enumerate().any(|(k, (i, a))| {
+            let right = a.p0.x.max(a.p1.x);
+            lines.iter().skip(k + 1).take_while(|(_, b)| b.p0.x.min(b.p1.x) <= right).any(|(j, b)| {
+                pairs += 1;
+                let apart = i.abs_diff(*j);
+                // Neighbors meet at the point they share.
+                pairs > max_pairs || (apart > 1 && apart + 1 < count && lines_meet(*a, *b))
+            })
+        })
+    })
+}
+
+/// Do lines `a` and `b` cross or touch?
+fn lines_meet(a: kurbo::Line, b: kurbo::Line) -> bool {
+    // Whether both ends of `line` lie strictly on one side of the line through `through`.
+    let beside = |through: kurbo::Line, line: kurbo::Line| {
+        let side = |p: Point| (through.p1 - through.p0).cross(p - through.p0);
+        side(line.p0) * side(line.p1) > 0.0
+    };
+    overlaps(a.bounding_box(), b.bounding_box()) && !beside(a, b) && !beside(b, a)
 }
 
 /// The colorant name spot swatch `name` of `doc` is written under: its own name, except that `All`
@@ -1136,8 +1253,15 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
                 Some(def) => {
-                    for inst in def.instances_in(*xf, area) {
-                        self.node(&inst, true);
+                    let tiles = def.instances_in(*xf, area);
+                    if tiles.is_empty() && def.exceeds_tile_limit(*xf, area) {
+                        self.dense_pattern(def, bounds, area);
+                    }
+                    let slices = vectorcraft_effects::TileSlices::new(doc, def, *xf, Vec2::ZERO);
+                    for inst in &tiles {
+                        // A full page takes no more tiles, so their symbols are not cut either.
+                        let cut = if self.size() < self.max_body { slices.cut(inst) } else { None };
+                        self.node(cut.as_ref().unwrap_or(inst), true);
                     }
                 }
                 None if self.plate => self.warn(MISSING_PATTERN_OFF_PLATE),
@@ -1148,6 +1272,26 @@ impl<'a> Scene<'a> {
             },
             Paint::Solid { .. } => self.draw_solid(p, |s| s.rect_fill(area)),
             Paint::None => {}
+        }
+    }
+
+    /// Fill `area` with one paint for pattern `def`, which needs more tiles than a fill places.
+    fn dense_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect) {
+        match def.stand_in_paint(self.plate) {
+            Some((Paint::None, _)) => {}
+            // Gray on a plate is the plate's own ink, which the art may not use.
+            None if self.plate => self.warn(PATTERN_OFF_PLATE),
+            found => {
+                self.warn(PATTERN_TILES);
+                let (p, overprint) = found.unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+                // Overprinting paper white puts no ink on the plate.
+                if self.plate && (overprint || self.keep_below) && vectorcraft_doc::overprint::is_white(&p) {
+                    return;
+                }
+                let on = self.overprint_on(self.overprints(overprint, &p));
+                self.paint_area(&p, bounds, area);
+                self.overprint_off(on);
+            }
         }
     }
 
@@ -1188,6 +1332,8 @@ impl<'a> Scene<'a> {
             return;
         }
         let w = stroke::for_writer(bp, rule, st);
+        // Type's bounds leave out an underline under trailing spaces.
+        let reach = w.reach(st, bounds.union(bp.bounding_box()));
         let sided = match w.side {
             Some(StrokeAlign::Inside) => {
                 self.line("q");
@@ -1196,10 +1342,11 @@ impl<'a> Scene<'a> {
                 true
             }
             Some(StrokeAlign::Outside) => {
-                // Everything outside the path: a frame around all the stroke reaches plus the
-                // path, even-odd.
-                let mut outside = w.reach(st, bounds).inflate(1.0, 1.0).to_path(0.1);
-                outside.extend(bp.iter());
+                // Everything outside the path, in a frame around all the stroke reaches.
+                let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0));
+                if !exact {
+                    self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
+                }
                 self.line("q");
                 push_path(&mut self.body, &outside);
                 self.body.push_str(clip_op(FillRule::EvenOdd));
@@ -1221,7 +1368,7 @@ impl<'a> Scene<'a> {
                         self.line("q");
                         push_path(&mut self.body, bp);
                         self.line("strokepath W");
-                        self.paint_overprinting(overprint, p, paint_bounds, w.reach(st, bounds));
+                        self.paint_overprinting(overprint, p, paint_bounds, reach);
                         self.line("Q");
                     }
                 }
@@ -1367,8 +1514,8 @@ impl<'a> Scene<'a> {
 
     // ---------- type ----------
 
-    /// Type as glyph outlines: the object's own fills and strokes below and above the
-    /// characters, each run's fill and stroke in text space.
+    /// Type as glyph outlines with their underline and strikethrough bars: the object's own fills
+    /// and strokes below and above the characters, each run's fill and stroke in text space.
     fn text(&mut self, n: &Node, t: &TextObject) {
         if !invertible(t.xf) {
             return;
@@ -1385,9 +1532,13 @@ impl<'a> Scene<'a> {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
         let tb = t.xf.transform_rect_bbox(layout.bounds);
+        let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty()).then(|| {
             let mut all = layout.to_bezpath();
+            for (_, bar) in &bars {
+                all.extend(bar.iter());
+            }
             all.apply_affine(t.xf);
             all
         });
@@ -1401,6 +1552,7 @@ impl<'a> Scene<'a> {
         self.region = t.xf.inverse().transform_rect_bbox(region);
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
+        let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             // With the job's fonts, a run in a solid fill shows its glyphs through them; `art`
@@ -1425,11 +1577,12 @@ impl<'a> Scene<'a> {
                     self.node(&art, true);
                 }
             }
-            // Ruby (furigana) glyphs in their base text's run's paint, as the canvas draws them.
-            for (_, g) in ruby.of(i) {
-                bp.extend(g.outline.iter());
+            // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
+            // strikethrough bars, as the canvas draws them.
+            for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
+                bp.extend(outline.iter());
                 if fonts.is_some() {
-                    art.extend(g.outline.iter());
+                    art.extend(outline.iter());
                 }
             }
             if bp.elements().is_empty() {
