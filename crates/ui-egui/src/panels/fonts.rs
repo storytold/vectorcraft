@@ -13,9 +13,6 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use craft::font_manager::store::{Installer, NoStore, SuiteStore};
 use craft::font_manager::{FaceInfo, FontsPanel, FontsPanelSettings, FontsPanelView, Options};
 use craft::font_store::Index;
-use craft::theme::variant::Tone;
-use craft::ui::contract::Show as _;
-use craft::ui::notices::Notice;
 use egui::Ui;
 use serde_json::json;
 
@@ -42,6 +39,10 @@ enum Model {
 #[derive(Default)]
 pub struct Runtime {
     model: Model,
+    /// The scans of the installed fonts the open documents have taken up, as of the last [`Runtime::fonts_scanned`].
+    scans: u64,
+    /// The panel showed an install or removal, running or just ended, since the last [`Runtime::fonts_scanned`].
+    worked: bool,
     /// The store a test installs into, in place of the shared one.
     #[cfg(test)]
     store: Option<Arc<dyn Installer>>,
@@ -58,14 +59,38 @@ impl Runtime {
         shared.map_or_else(|| Arc::new(NoStore) as Arc<dyn Installer>, |store| Arc::new(store))
     }
 
-    /// Drops the panel and its font list, unless an install or removal has not shown how it ended: the panel shows that
-    /// when it opens again.
-    fn close(&mut self) {
-        let busy = match &self.model {
+    /// Whether the installed fonts were scanned again since the last look while the panel installed or removed fonts. It
+    /// scans them after each one, and the app's font watch then finds nothing new. Scans made while the panel does
+    /// neither are left to whoever made them: the watch, or a command that lays the documents out itself.
+    pub(crate) fn fonts_scanned(&mut self) -> bool {
+        let worked = std::mem::take(&mut self.worked) || self.is_busy();
+        if !worked && matches!(self.model, Model::Closed) {
+            return false;
+        }
+        let scans = catalog().completed_scans();
+        let before = std::mem::replace(&mut self.scans, scans);
+        // The first scan adds no font to an open document.
+        worked && before != 0 && scans != before
+    }
+
+    /// Counts the one scan that `text.rescanFonts` made as taken up: the command lays the documents out itself. A scan the
+    /// panel made meanwhile stays for the next [`Runtime::fonts_scanned`].
+    pub(crate) fn command_scanned(&mut self) {
+        self.scans += 1;
+    }
+
+    /// Whether an install or removal is running, or has not shown how it ended.
+    fn is_busy(&self) -> bool {
+        match &self.model {
             Model::Open(panel) => panel.is_busy(),
             Model::Closed | Model::Reading { .. } => false,
-        };
-        if !busy {
+        }
+    }
+
+    /// Drops the panel and its font list, unless it [is busy](Self::is_busy): the panel shows how the install or removal
+    /// ended when it opens again.
+    fn close(&mut self) {
+        if !self.is_busy() {
             self.model = Model::Closed;
         }
     }
@@ -129,12 +154,16 @@ fn opened<'a>(app: &'a mut VectorcraftApp, ctx: &egui::Context) -> Option<&'a mu
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let selected = crate::font_menu::selected_text(app);
     let Some(panel) = opened(app, ui.ctx()) else {
-        Notice::new(Tone::Info, tl!("Loading fonts…")).show(ui);
+        FontsPanelView::show_loading(ui);
         return;
     };
     panel.set_selected_text(selected.as_deref());
+    // The panel stops being busy in the frame that shows how an install ended.
+    let before = panel.is_busy();
     let applied = FontsPanelView::new(panel).show(ui).apply;
+    let worked = before || panel.is_busy();
     let settings = panel.settings().clone();
+    app.fonts_panel.worked |= worked;
     if app.ui.fonts_panel != settings {
         app.ui.fonts_panel = settings;
     }

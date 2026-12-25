@@ -741,6 +741,7 @@ fn every_name_that_reaches_outside_has_its_checker_id() {
 /// [`DirectiveName::from_name`] reads only the directives in [`DirectiveName::ALL`].
 fn directive_line(d: DirectiveName) -> &'static str {
     match d {
+        DirectiveName::Engine => "#engine library",
         DirectiveName::Include => "#include \"lib.jsxinc\"",
         DirectiveName::IncludePath => "#includepath \"lib\"",
         DirectiveName::Script => "#script Tidy",
