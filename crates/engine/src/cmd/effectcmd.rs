@@ -2060,6 +2060,8 @@ fn expanded_clip_alone(
 /// ([`has_seeded`]) expands before its ids change ([`expand_in_place`]), as [`expand_pieces`] does,
 /// and `members` gets what that expansion lists, by the copy's new id. `out` gets `n` unless
 /// `listed` says it is there.
+/// Any object with a 3D effect is replaced in the same way when each copy of its solids carries its
+/// raster effects: with the group of those copies ([`effects::expand_carrying_solids`]).
 /// Returns whether `n` changed; any other object stays as it is. `Err`, with `n` as it is, when
 /// such a copy still holds a random Transform effect after a partial expansion: its new ids would
 /// give that effect another seed.
@@ -2072,10 +2074,8 @@ fn copies_carrying_raster(
     (out, listed): (&mut Vec<Listed>, &mut bool),
     raster: &mut RasterBudget,
 ) -> std::result::Result<bool, OverBudget> {
-    if !carries_copies(n) {
-        return Ok(false);
-    }
-    let Some(mut m) = effects::evaluate_container(Some(&*d), n) else { return Ok(false) };
+    let art = if carries_copies(n) { effects::evaluate_container(Some(&*d), n) } else { effects::expand_carrying_solids(d, n) };
+    let Some(mut m) = art else { return Ok(false) };
     let mut seen = std::collections::HashSet::from([n.id]);
     for c in m.children_mut().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
         let c = Arc::make_mut(c);
@@ -2378,8 +2378,6 @@ fn expanded_art(
             }
         }
     }
-    // (A symbol instance has become its art, a group.)
-    let container = is_container(&n);
     if let Some(m) = effects::crop_marks_art(&n) {
         let Ok(m) = expand_crop_marks(d, m, brushes, skip, out, listed_n, raster) else {
             leave(d, out, raster);
@@ -2405,13 +2403,15 @@ fn expanded_art(
     // Members of a group or layer that `expand_pieces` or `copies_carrying_raster` expanded, by id,
     // with what their expansion lists.
     let mut members = std::collections::HashMap::new();
+    // Found outside `try_complete`, so that art which draws no solids counts no failure.
+    let copied = carries_copies(&n) || (effects::solids_may_carry_raster(&n) && draws_solids(d, &n));
     // Raster effects whose image would go past the budget stay: so does the object, with what is
     // inside it and its color adjustments (a symbol instance stays an instance of its symbol), and
     // so does a group or layer whose copies or members keep a random Transform effect after a
     // partial expansion. Check live outlines in the raster pass as well as in the vector copies:
     // a surviving fill can produce an image even after its stroke failed.
     let image = raster.try_complete(|raster| {
-        changed |= copies_carrying_raster(d, &mut n, brushes, skip, &mut members, (out, &mut listed_n), raster)?;
+        changed |= copied && copies_carrying_raster(d, &mut n, brushes, skip, &mut members, (out, &mut listed_n), raster)?;
         let row = rasterfx::split_at(&n);
         raster_image(d, &n, row, raster).map(|image| (row, image))
     });
@@ -2419,6 +2419,9 @@ fn expanded_art(
         leave(d, out, raster);
         return None;
     };
+    // A symbol instance with a color adjustment has become its art, and an object whose solids have
+    // copies that carry its raster effects the group of those copies.
+    let container = is_container(&n);
     let mut v = n.clone();
     rasterfx::strip_raster_below(&mut v, row);
     let mut splits = row < n.appearance.items.len();
