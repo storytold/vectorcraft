@@ -1650,14 +1650,7 @@ impl<'a> SymbolBoxes<'a> {
     /// [`Self::effects_reach`] of the part of the effects in the symbol's art that `kind` names.
     /// The reaches of each kind are kept apart and count toward the same [`MAX_REACHES`] limit,
     /// past which the same estimate stands in.
-    pub fn part_reach(
-        &self,
-        kind: &'static str,
-        name: &str,
-        change: ArtChange,
-        linear: [f64; 4],
-        measure: &dyn Fn(f64, [f64; 4]) -> f64,
-    ) -> f64 {
+    pub fn part_reach(&self, kind: &'static str, name: &str, change: ArtChange, linear: [f64; 4], measure: &dyn Fn(f64, [f64; 4]) -> f64) -> f64 {
         let ArtChange { overrides, by_value, strokes } = change;
         let key: ReachKey = ((kind, name.to_string(), crate::symbol_overrides::ReachPaints::of(overrides, by_value)), strokes.to_bits());
         let placed = (key.clone(), linear.map(f64::to_bits));
