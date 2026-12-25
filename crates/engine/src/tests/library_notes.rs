@@ -81,3 +81,36 @@ fn a_library_documents_linked_files_are_found_from_its_folder() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The note of a linked image that is past the limit.
+fn too_large(name: &str) -> String {
+    format!("linked image '{name}' is too large to read: a placeholder keeps its place until it is relinked")
+}
+
+#[test]
+fn a_library_documents_linked_image_past_the_limit_is_a_placeholder() {
+    let dir = vectorcraft_testkit::TempDir::new("library-large-link");
+    // Only the length is set, so nothing is written.
+    let big = std::fs::File::create(dir.join("big.tif")).unwrap();
+    big.set_len(crate::cmd::place::document::MAX_FILE as u64 + 1).unwrap();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><image href="big.tif" width="10" height="10"/></svg>"##;
+    let kit = dir.join("Kit.svg");
+    std::fs::write(&kit, svg).unwrap();
+    let mut s = Session::new();
+    for load in LOADS {
+        let r = run(&mut s, load, json!({"path": kit}));
+        assert_eq!(r["warnings"], json!([too_large("big.tif")]), "{load}: {r}");
+    }
+}
+
+#[test]
+fn an_svgs_linked_files_are_read_within_the_callers_limit() {
+    let dir = vectorcraft_testkit::TempDir::new("svg-link-limit");
+    let detail = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"##;
+    std::fs::write(dir.join("detail.svg"), detail).unwrap();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><image href="detail.svg" width="10" height="10"/></svg>"##;
+    let kit = dir.join("Kit.svg");
+    let warnings = |max: usize| crate::cmd::fileio::with_read_limit(max, || load(kit.to_str().unwrap(), svg.as_bytes())).unwrap().warnings;
+    assert_eq!(warnings(detail.len()), Vec::<String>::new(), "a file of exactly the limit is read");
+    assert_eq!(warnings(detail.len() - 1), [too_large("detail.svg")]);
+}

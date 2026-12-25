@@ -282,9 +282,12 @@ pub fn load(name: &str, bytes: &[u8]) -> Result<Loaded> {
 }
 
 /// [`load`] for the document a library load command reads with its params `p`: their `path` finds
-/// the files it links to (an SVG's images, a DXF or DWG drawing's external references).
+/// the files it links to (an SVG's images, a DXF or DWG drawing's external references). An image an
+/// SVG links to is read up to [`crate::cmd::place::document::MAX_FILE`] bytes; a larger one is a
+/// placeholder with a note.
 pub(crate) fn load_library_document(name: &str, bytes: &[u8], p: &Value) -> Result<Loaded> {
-    load_with(name, bytes, &LoadOptions { path: p["path"].as_str().map(str::to_string), ..Default::default() })
+    let opts = LoadOptions { path: p["path"].as_str().map(str::to_string), ..Default::default() };
+    super::with_read_limit(crate::cmd::place::document::MAX_FILE, || load_with(name, bytes, &opts))
 }
 
 /// What reading a file's PDF part told of the CMYK profile its colours carry, which holds for the
@@ -1312,19 +1315,32 @@ fn import_svg_finding(
     sizing: vectorcraft_svg::ImportSizing,
 ) -> Result<vectorcraft_svg::Imported> {
     let _fonts = own_fonts_only();
-    // The importer reads on a thread of its own (for its stack): what may be read is what may be
-    // read here.
+    // The importer reads on a thread of its own (for its stack): what may be read, and how much of
+    // it, is what may be read here.
     let scope = crate::file_access::ScopeHandle::capture();
+    let limit = super::access::read_limit();
     // Paths are checked as stored in a document inside `folder` (only the folder is used).
     let document = folder.map(|f| std::path::Path::new(f).join("-").to_string_lossy().into_owned());
     let read = |path: &str| {
         scope.clone().run(|| {
             let path = &super::document_path(path, document.as_deref()).ok()?;
             // Only files (not folders or devices) are read.
-            file_stamp(path)?;
-            let bytes = read_file(path).ok()?;
-            let link = crate::cmd::links::link_info(path, &bytes);
-            Some((bytes, link))
+            let (size, _) = file_stamp(path)?;
+            let bytes = match limit {
+                Some(max) => super::with_read_limit(max, || read_file(path)),
+                None => read_file(path),
+            };
+            match bytes {
+                Ok(bytes) => {
+                    let link = crate::cmd::links::link_info(path, &bytes);
+                    Some((bytes, link))
+                }
+                // No bytes and the size: the file is there and is past the limit.
+                Err(e) if e.to_string() == super::READ_TOO_LARGE => {
+                    Some((vec![], vectorcraft_doc::LinkInfo { size: Some(size), ..vectorcraft_doc::LinkInfo::new(path) }))
+                }
+                Err(_) => None,
+            }
         })
     };
     vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
