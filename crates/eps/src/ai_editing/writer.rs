@@ -41,7 +41,7 @@ pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
 pub(super) use folds::FOLD_LIMIT;
 #[cfg(test)]
-pub(super) use gradient_art::GRADIENT_ART;
+pub(super) use gradient_art::{FREEFORM_LIMIT, GRADIENT_ART};
 pub(super) use meshes::own_meshes;
 #[cfg(test)]
 pub(super) use meshes::{MESH_RECORDS, MESHES};
@@ -499,6 +499,9 @@ pub(super) struct Writer<'a> {
     /// after its art style's drawn look counts once ([`Self::styled_object`]), and one in a definition
     /// doesn't count.
     gradients_flat: usize,
+    /// How many of them were for the object limit. One of a group that keeps its art style, which is
+    /// its average color for another reason in the drawn look, doesn't count.
+    gradients_limited: usize,
     /// How many of the saved document's gradient meshes are not written yet, by id, from before
     /// baking, which copies them ([`meshes::own_meshes`]), in each place one is written
     /// ([`Self::mesh_place`]). Each counts as one object, and every other mesh as its patches
@@ -674,9 +677,10 @@ impl<'a> Writer<'a> {
             gradient_symbols: HashSet::new(),
             wrote_freeform: false,
             freeform_symbols: HashSet::new(),
-            freeform_patches: gradient_art::MAX_FREEFORM_PATCHES,
+            freeform_patches: gradient_art::max_freeform_patches(),
             piece_stops: gradient_art::MAX_FILE_STOPS,
             gradients_flat: 0,
+            gradients_limited: 0,
             own_meshes: HashMap::new(),
             mesh_order: vec![],
             deform: false,

@@ -6,6 +6,8 @@
 //! own part of it falls on the piece. A piece that reaches well past its part's ends, on the
 //! outside of a bend, has that part as a gradient of its own.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, Rect, Shape};
@@ -27,7 +29,7 @@ pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are wri
 const FREEFORM_PATCHES: f64 = 16.0;
 const LEAST_PATCH: f64 = 2.0;
 /// The most patches of all the freeform gradients in a file. Past it they are their average color.
-pub(super) const MAX_FREEFORM_PATCHES: usize = 262_144;
+const MAX_FREEFORM_PATCHES: usize = 262_144;
 /// Flattening tolerance of the path a stroke's pieces follow, how far they reach past the stroke's
 /// edge, and how far opaque ones reach into their neighbors, in document units.
 const PIECE_TOL: f64 = 0.05;
@@ -44,6 +46,23 @@ const MAX_CUT_PIECES: usize = 256;
 /// the strokes' pieces in a file do.
 const MAX_PIECE_STOPS: usize = 65_536;
 pub(super) const MAX_FILE_STOPS: usize = 1_048_576;
+
+#[cfg(test)]
+thread_local! {
+    /// The most patches of all the freeform gradients in a file on this thread.
+    pub(in crate::ai_editing) static FREEFORM_LIMIT: Cell<usize> = const { Cell::new(MAX_FREEFORM_PATCHES) };
+}
+
+/// The most patches of all the freeform gradients in a file.
+#[cfg(not(test))]
+pub(super) const fn max_freeform_patches() -> usize {
+    MAX_FREEFORM_PATCHES
+}
+
+#[cfg(test)]
+pub(super) fn max_freeform_patches() -> usize {
+    FREEFORM_LIMIT.with(Cell::get)
+}
 
 impl Writer<'_> {
     /// `p` with its freeform gradient's points placed on box `bounds`, when art here can be written
@@ -217,6 +236,7 @@ impl Writer<'_> {
     fn flat_at_limit(&mut self) {
         self.warn(super::OBJECT_LIMIT);
         self.gradients_flat += 1;
+        self.gradients_limited += 1;
         self.member_lost |= self.in_look && self.group_level.is_some();
     }
 

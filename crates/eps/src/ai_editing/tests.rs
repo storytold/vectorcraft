@@ -6180,6 +6180,38 @@ fn a_group_without_room_for_its_masks_freeform_gradient_keeps_the_gradient() {
     }
 }
 
+/// A group with a drop shadow, one freeform gradient in it and one in its opacity mask, where the file's
+/// limit on the patches of such gradients has room for the meshes of both copies and the mask, of the
+/// group written once and its mask, of the group alone, and of none. The group keeps its shadow in the
+/// first case and in the last, where the gradients are their average color however it is written.
+#[test]
+fn a_shadowed_groups_gradients_past_the_patch_limit_cost_its_effect_only_for_a_mesh() {
+    let mut doc = Document::new(200.0, 100.0);
+    let at = Rect::new(10.0, 10.0, 18.0, 18.0);
+    let (free, mask) = (freeform_square(&mut doc, at), freeform_square(&mut doc, at));
+    let mut held = with_effects(group(&mut doc, vec![free], false), &[drop_shadow()]);
+    held.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    put(&mut doc, held);
+    let mut patches = 0;
+    read_back(&doc).layers[0].walk(&mut |n| {
+        if let NodeKind::Mesh(m) = &n.kind {
+            patches += m.rows as usize * m.cols as usize;
+        }
+    });
+    assert!(patches > 1);
+    for (limit, kept, meshes) in [(3 * patches, 1, (1, 1)), (2 * patches, 0, (1, 1)), (patches, 0, (1, 0)), (0, 1, (0, 0))] {
+        let what = format!("{limit} patches, {patches} in a mesh");
+        let was = writer::FREEFORM_LIMIT.with(|l| l.replace(limit));
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        writer::FREEFORM_LIMIT.with(|l| l.set(was));
+        assert_eq!(own_styles(&program), kept, "{what}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), kept == 0, "{what}: {warnings:?}");
+        let [held] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers) };
+        let mask = held.extras().mask.as_ref().unwrap_or_else(|| panic!("{what}: {held:#?}"));
+        assert_eq!((meshes_and_ramps(held).0, meshes_and_ramps(&mask.art).0), meshes, "{what}: {held:#?}");
+    }
+}
+
 /// A freeform gradient that overprints is its average color, which overprints: a mesh holds no
 /// overprint.
 #[test]

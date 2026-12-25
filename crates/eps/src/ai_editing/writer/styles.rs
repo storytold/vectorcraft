@@ -1701,7 +1701,7 @@ impl Writer<'_> {
         // with the object's effects, and keeps the object itself: neither is cut to those groups.
         let shown_by = std::mem::take(&mut self.shown);
         self.line("u");
-        let flat = self.gradients_flat;
+        let (flat, limited) = (self.gradients_flat, self.gradients_limited);
         if group && (self.applied_groups.contains(&n.id) || vectorcraft_effects::has_pathfinder(orig)) {
             self.look_art(&pieces(n), live);
         } else {
@@ -1781,7 +1781,7 @@ impl Writer<'_> {
             // A gradient that is art in the look alone, as there was room for it once, has another look in
             // the group itself. Once each is enough for the count.
             self.member_lost |= self.gradients_flat - flat != 2 * look_flat;
-            self.gradients_flat = flat + look_flat;
+            (self.gradients_flat, self.gradients_limited) = (flat + look_flat, limited);
         }
         let lost = self.member_lost;
         (self.group_level, self.member_styles, self.member_lost) = outer_group;
@@ -1789,12 +1789,20 @@ impl Writer<'_> {
         let written = !lost && live.is_none_or(|live| self.styled_live(live, xy));
         // Taken before the dictionary, whose opacity mask art may hold envelopes of its own.
         let bent = std::mem::take(&mut self.deform);
-        // A gradient of its opacity mask that has no room after both copies may have it after one.
-        let unmasked_flat = self.gradients_flat;
+        // A gradient of its opacity mask that has no room after both copies may have it after one: within
+        // the object limit, or in the file's mesh patches and stops when the copies took some of them,
+        // apart from those of definitions written since, which stay ([`Self::give_back`]).
+        let unmasked = (self.gradients_flat, self.gradients_limited);
+        let took = start.as_ref().is_some_and(|s| {
+            let c = &s.charges;
+            let patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
+            let stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
+            (patches, stops) != (self.freeform_patches, self.piece_stops)
+        });
         if written {
             self.dictionary(orig);
         }
-        let mask_flat = self.gradients_flat != unmasked_flat;
+        let mask_flat = self.gradients_limited != unmasked.1 || (took && self.gradients_flat != unmasked.0);
         if bent {
             self.line(&super::envelopes::plugin_line());
         }
@@ -1883,7 +1891,7 @@ impl Writer<'_> {
             texts: self.texts.written(),
             state: (self.state, self.gs),
             blends: self.blend_budget,
-            gradients: (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat),
+            gradients: (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat, self.gradients_limited),
             brushed: self.brush_set.live_written,
             taken_out: self.taken_out.len(),
             warned: FITS_ONCE.map(|note| self.warnings.iter().any(|w| w == note)),
@@ -1921,7 +1929,7 @@ impl Writer<'_> {
             self.brush_set.live_written = start.brushed;
         }
         self.blend_budget = start.blends;
-        (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat) = start.gradients;
+        (self.wrote_gradient_art, self.wrote_freeform, self.gradients_flat, self.gradients_limited) = start.gradients;
         (self.state, self.gs) = start.state;
         self.block_end = usize::MAX;
         self.instance_entries = None;
@@ -2047,8 +2055,8 @@ struct StyleStart {
     /// What was left of the reader's budget for blends.
     blends: usize,
     /// Whether gradients had been written as art of their own, freeform ones among them, and how many
-    /// as their average color ([`Writer::gradients_flat`]).
-    gradients: (bool, bool, usize),
+    /// as their average color ([`Writer::gradients_flat`], [`Writer::gradients_limited`]).
+    gradients: (bool, bool, usize, usize),
     /// How many objects were written with a brush on a stroke held by an art style.
     brushed: usize,
     /// How many members had been taken out ([`Writer::taken_out`]).
