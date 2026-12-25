@@ -1724,6 +1724,13 @@ impl<'a> Reader<'a> {
                 for pattern in &mut doc.patterns {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
+                // The drawn art of the live envelopes, which may take their place again, and the
+                // contents of the envelopes of type are not on the layers.
+                let drawn = self.envelopes_drawn.iter_mut().map(|(_, art)| art);
+                let contents = self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(e.inner.iter_mut()));
+                for n in drawn.chain(contents) {
+                    link_styles_of(n, &links, &styles);
+                }
             }
             self.dashed_type.iter_mut().for_each(|d| {
                 let links = ids.get(&d.style).map(|id| (d.slot, *id)).into_iter().collect();
@@ -1745,7 +1752,8 @@ impl<'a> Reader<'a> {
                 vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
             }
             let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
-            for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed) {
+            let drawn = self.envelopes_drawn.iter_mut().map(|(_, art)| art);
+            for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed).chain(drawn) {
                 vectorcraft_doc::swatches::map_node_solid_paints(look, &mut follow);
             }
             for e in &mut self.typed_envelopes {
@@ -1792,6 +1800,10 @@ impl<'a> Reader<'a> {
             .chain(type_colors)
             .collect();
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
+        let looks = super::super::envelope::clipped_looks(&doc, &self.restyled);
+        for look in &mut self.warped_type {
+            look.left_out = look.left_out.and_then(|_| looks.get(&look.slot).copied());
+        }
         Ok(Structure {
             doc,
             to_doc,
@@ -1804,7 +1816,7 @@ impl<'a> Reader<'a> {
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
-            restyled: self.restyled,
+            restyled: self.restyled.iter().filter_map(|(id, _)| looks.get(id).copied()).collect(),
             restyled_instances: self.restyled_instances,
             placeholders: self.placeholders,
             placed_elsewhere: self.placed_elsewhere,
@@ -1837,6 +1849,14 @@ impl<'a> Reader<'a> {
             warnings,
         })
     }
+}
+
+/// [`link_styles`] for one object, `n`, that is not in the layers.
+fn link_styles_of(n: &mut Node, links: &HashMap<NodeId, u32>, styles: &[GraphicStyle]) {
+    let empty = Node::group(n.id, vec![]);
+    let mut one = Arc::new(std::mem::replace(n, empty));
+    link_styles(std::slice::from_mut(&mut one), links, styles, 0);
+    *n = Arc::unwrap_or_clone(one);
 }
 
 /// Link the objects of `links` among `nodes` to their graphic style's id, each only when it has its

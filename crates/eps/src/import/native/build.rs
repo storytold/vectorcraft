@@ -326,10 +326,18 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
     restyled
 }
 
-/// The boxes of `doc`'s symbol instances and groups `ids`, instances measured by their symbols' art.
+/// The boxes of what `doc`'s symbol instances and groups `ids` show, instances measured by their
+/// symbols' art and cut to the clipping objects round them ([`ai::ClipBoxes`]). One in a hidden layer or
+/// group and an id the document doesn't have add none.
 fn instance_boxes(doc: &Document, ids: &[NodeId]) -> Vec<Rect> {
     let symbols = doc.symbol_boxes();
-    ids.iter().filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
+    let paths = doc.index_paths(ids.iter().copied());
+    let mut clips = ai::ClipBoxes::new(doc);
+    let shown = |id| {
+        let path = paths.get(id)?;
+        clips.cut(path, ai::shown_bounds(doc.node_at(path)?, Some(&symbols))?)
+    };
+    ids.iter().filter_map(shown).collect()
 }
 
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
@@ -3683,6 +3691,105 @@ mod candidate_tests {
         for (side, want) in [(b.x0, 37.0), (b.y0, 24.0), (b.x1, 43.0), (b.y1, 36.0)] {
             assert!((side - want).abs() < 1e-6, "{b:?}");
         }
+    }
+
+    /// The box left out of the comparison for a group that shows a symbol instance holds what the group
+    /// shows, not its hidden members, whether they are in the group or in a group in it.
+    #[test]
+    fn a_groups_box_leaves_out_its_hidden_members() {
+        let mut doc = Document::new(100.0, 100.0);
+        let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+        let xf = Affine::translate((40.0, 30.0));
+        let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        let [mut beside, mut nested] = [(); 2].map(|()| Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default()));
+        (beside.visible, nested.visible) = (false, false);
+        let inner = Node::group(doc.alloc_id(), vec![Arc::new(placed.clone()), Arc::new(nested)]);
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(inner), Arc::new(beside)]);
+        let id = group.id;
+        let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        assert_eq!(super::instance_boxes(&doc, &[id]), [alone]);
+    }
+
+    /// The box left out of the comparison for a symbol instance is cut to the clipping objects round it,
+    /// and there is none for one in a hidden group or layer. A clipping path with live effects, on it or
+    /// on its fill, and type on a path or point type that isn't laid out, whose glyphs its box may not
+    /// hold, leave the box whole.
+    #[test]
+    fn an_instances_box_is_what_shows_of_it() {
+        let whole = Rect::new(20.0, 20.0, 60.0, 60.0);
+        for (case, want) in [
+            ("clipped", Some(Rect::new(30.0, 25.0, 50.0, 60.0))),
+            ("clipped away", None),
+            ("clip with an effect", Some(whole)),
+            ("clip with a fill's effect", Some(whole)),
+            ("clip of a group", Some(Rect::new(30.0, 20.0, 50.0, 60.0))),
+            ("clip of type on a path", Some(whole)),
+            ("clip of point type", Some(whole)),
+            ("hidden group", None),
+            ("hidden layer", None),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square = |doc: &mut Document, r| Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Default::default()));
+            let art = square(&mut doc, whole);
+            doc.symbols.push(Symbol { name: "Box".into(), art, dynamic: false });
+            let id = doc.alloc_id();
+            let mut inner = Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY }));
+            // The first clip cuts the sides, the second one the top.
+            let clips = match case {
+                "clipped" => vec![Rect::new(30.0, 0.0, 50.0, 100.0), Rect::new(0.0, 25.0, 100.0, 100.0)],
+                "clipped away" => vec![Rect::new(70.0, 0.0, 90.0, 100.0)],
+                "hidden group" | "hidden layer" => vec![],
+                _ => vec![Rect::new(30.0, 0.0, 50.0, 100.0)],
+            };
+            for r in clips {
+                let mut clip = square(&mut doc, r);
+                let effect = || {
+                    let params = serde_json::json!({ "offset": 20.0 });
+                    vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true }
+                };
+                match case {
+                    "clip with an effect" => Arc::make_mut(&mut clip).appearance.effects.push(effect()),
+                    "clip with a fill's effect" => {
+                        let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_doc::color::Paint::None);
+                        fill.effects.push(effect());
+                        Arc::make_mut(&mut clip).appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+                    }
+                    "clip of a group" => clip = Arc::new(Node::group(doc.alloc_id(), vec![clip])),
+                    "clip of type on a path" | "clip of point type" => {
+                        let NodeKind::Path { path, .. } = &clip.kind else { panic!("a square is a path") };
+                        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(30.0, 50.0), "Clip", Default::default());
+                        if case == "clip of type on a path" {
+                            t.kind = vectorcraft_doc::TextKind::OnPath { path: path.clone(), start: 0.0, end: None };
+                        }
+                        clip = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))));
+                    }
+                    _ => {}
+                }
+                inner = Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clip, inner], clip: true }));
+            }
+            let mut group = Node::group(doc.alloc_id(), vec![inner]);
+            group.visible = case != "hidden group";
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            doc.node_mut(layer).unwrap().visible = case != "hidden layer";
+            assert_eq!(super::instance_boxes(&doc, &[id]), want.into_iter().collect::<Vec<_>>(), "{case}");
+        }
+    }
+
+    /// Ids that left the document, as those of instances in a group replaced by the page's art do,
+    /// are looked up in one walk of it rather than in one each.
+    #[test]
+    fn instances_that_left_the_document_take_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let lost: Vec<NodeId> = (0..100).map(|_| doc.alloc_id()).collect();
+        // The lookup cache is built before the count starts.
+        assert!(doc.node(doc.layers[0].id).is_some());
+        let walks = vectorcraft_doc::tree_walks();
+        assert!(super::instance_boxes(&doc, &lost).is_empty());
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1);
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,

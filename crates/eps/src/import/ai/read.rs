@@ -232,11 +232,12 @@ pub struct Structure {
     /// clips the group ([`clip_by_type`]).
     pub type_clips: HashMap<NodeId, NodeId>,
     /// Where the drawn looks lay that objects read with their art style took the place of (the
-    /// document's coordinates): the page draws Illustrator's rendering of those styles there.
+    /// document's coordinates): the page draws Illustrator's rendering of those styles there. Each is
+    /// cut to the clipping objects round the object, and one in a hidden layer isn't here.
     pub restyled: Vec<Rect>,
     /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
-    /// look may hold the instance: their boxes, measured once their symbols' type is made, are left
-    /// out as [`Self::restyled`] is.
+    /// look may hold the instance: their boxes, measured once their symbols' type is made and cut in
+    /// the same way, are left out as [`Self::restyled`] is.
     pub restyled_instances: Vec<NodeId>,
     /// Where linked images whose pixels the data doesn't keep (`XF`) show a placeholder (the
     /// document's coordinates). A PostScript page doesn't draw them there; a PDF part draws the
@@ -773,8 +774,8 @@ struct Reader<'a> {
     style_links: Vec<(NodeId, String)>,
     /// The swatches (`%AI5_BeginPalette`).
     palette: super::palette::Palette,
-    /// See [`Structure::restyled`].
-    restyled: Vec<Rect>,
+    /// See [`Structure::restyled`]: the whole boxes, by the objects' ids.
+    restyled: Vec<(NodeId, Rect)>,
     /// See [`Structure::restyled_instances`].
     restyled_instances: Vec<NodeId>,
     /// See [`Structure::placeholders`].
