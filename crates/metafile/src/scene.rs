@@ -795,7 +795,7 @@ impl<'a> Scene<'a> {
             cap: st.cap,
             join: st.join,
             miter: st.miter_limit,
-            dash: st.dash.clone().filter(|d| d.is_dashed()),
+            dash: st.dash.clone().filter(|d| d.is_drawn()),
         };
         self.paint(Op::Stroke { path: bp.clone(), pen });
     }

@@ -352,6 +352,239 @@ fn tiny_art_in_an_enlarged_tile_keeps_its_place_on_the_page() {
     }
 }
 
+/// Type, images and a freeform gradient whose own scale is too small to see are drawn in a tile that
+/// enlarges them, and not on the page.
+#[test]
+fn art_at_a_very_small_scale_is_written_in_an_enlarged_tile() {
+    type Kind = (&'static str, fn(&mut Document) -> Node, &'static str);
+    let kinds: [Kind; 4] = [
+        (
+            "type",
+            |_| {
+                let style = vectorcraft_doc::CharStyle { size: 8.0, fill: red(), ..Default::default() };
+                let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+                t.xf = Affine::translate((2e-7, 9e-7)) * Affine::scale(1.234_5e-7);
+                Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+            },
+            "[0.00000012345 0 0 0.00000012345 ",
+        ),
+        ("an image", |d| pic_node(d, Pic::Placed, 0.0, 0.0, 1e-7), "[0.0000008 0 0 0.0000008 0 0] cm\n"),
+        ("a colorized image", |d| pic_node(d, Pic::Colorized, 0.0, 0.0, 1.25e-7), "[0.000000375 0 0 0.000000125 0 0] cm\n"),
+        (
+            "a freeform gradient",
+            |d| freeform_square(d, 0.0, 0.0, 9e-7, Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255)),
+            "[0.0000009 0 0 0.0000009 0 0] cm\n",
+        ),
+    ];
+    for (name, art, matrix) in kinds {
+        // On the page the art is too small to see: the page's own matrix is the only one.
+        let mut d = image_doc_with(|d| vec![art(d)]);
+        assert_eq!(page_of(&d, &opts(&d)).matches(" cm\n").count(), 1, "{name} on the page");
+        let art = art(&mut d);
+        let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 1e-6, 1e-6);
+        d.patterns.push(def);
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(1e8) };
+        let square = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0);
+        d.insert(Some(d.layers[0].id), usize::MAX, square).unwrap();
+        let page = page_of(&d, &opts(&d));
+        assert!(page.contains(matrix), "{name}: {page}");
+    }
+}
+
+/// A scale too small for four decimals is written with its digits also where the art is not enlarged
+/// enough for more decimals, so no matrix is flat.
+#[test]
+fn a_small_scale_in_a_slightly_enlarged_tile_is_not_written_as_zero() {
+    let mut d = image_doc_with(|_| vec![]);
+    let art = pic_node(&mut d, Pic::Placed, 0.0, 0.0, 6.25e-8);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(5.0) };
+    let square = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 1e-3, 1e-3)), paint, Paint::None, 0.0);
+    d.insert(Some(d.layers[0].id), usize::MAX, square).unwrap();
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("[0.0000005 0 0 0.0000005 0 0] cm\n"), "{page}");
+}
+
+/// Dashes too short to draw at their own size leave a line solid, as on the canvas.
+#[test]
+fn dashes_too_short_to_draw_are_left_out_of_an_enlarged_tile() {
+    // The tile's line 2 pt wide on the page, and one drawn a million times as large as it is stored.
+    for (scale, length, dashes) in [(1.0, 1e-6, " M [] 0 d\n"), (1e6, 1e-6, " M [] 0 d\n"), (1e6, 2e-6, " M [0.000002 0.000002 ] 0 d\n")] {
+        let mut d = tiled(stroked, Affine::scale(scale));
+        let mut line = stroked(&mut d);
+        line.transform(Affine::scale(1.0 / scale), true);
+        let stroke = line.appearance.stroke_mut().unwrap();
+        (stroke.width, stroke.dash) = (2.0 / scale, Some(Dash { pattern: vec![length; 2], ..Default::default() }));
+        d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap().art = vec![Arc::new(line)];
+        let page = page_of(&d, &opts(&d));
+        assert!(page.contains(dashes), "dashes of {length} pt at {scale}: {page}");
+    }
+}
+
+/// The dashes of tiny type written as outlines are kept where a tile enlarges it, by their length in
+/// the type and not by the one they have before the tile is placed.
+#[test]
+fn a_legacy_file_keeps_the_dashes_of_tiny_type_in_an_enlarged_tile() {
+    let options = LegacyAiOptions { outline_text: true, ..Default::default() };
+    // The strokes, and the most contours in a red fill, of type with dashes of `lengths` that is drawn
+    // 1e-7 times as large in a tile that `xf` enlarges.
+    let written = |lengths: [f64; 2], xf: Affine| {
+        let mut style = vectorcraft_doc::CharStyle { size: 18.0, stroke: red(), stroke_width: 1.0, ..Default::default() };
+        style.stroke_dash = Some(Dash { pattern: lengths.to_vec(), offset: 0.0, align_corners: false });
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+        t.xf = Affine::translate((5e-7, 3e-6)) * Affine::scale(1e-7);
+        let mut d = tiled(stroked, xf);
+        let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+        (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 4e-6, 4e-6), vec![Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(t))))]);
+        let back = crate::import(&export_legacy_ai(&d, &options).unwrap().bytes).unwrap().document;
+        let (mut strokes, mut contours) = (vec![], 0);
+        back.walk(|n| {
+            strokes.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).map(|s| (s.width, s.dash.clone())));
+            if n.appearance.fill_paint().color().is_some_and(|c| c.to_rgba8(1.0) == [255, 0, 0, 255]) {
+                let shapes = match &n.kind {
+                    NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).map(|p| p.subpaths.len()).sum(),
+                    _ => n.path_data().map_or(0, |p| p.subpaths.len()),
+                };
+                contours = contours.max(shapes);
+            }
+        });
+        strokes.dedup();
+        (strokes, contours)
+    };
+    let dash = |lengths: [f64; 2]| Some(Dash { pattern: lengths.to_vec(), offset: 0.0, align_corners: false });
+    assert_eq!(written([3.0, 2.0], Affine::scale(2e7)).0, [(2.0, dash([6.0, 4.0]))]);
+    // Dashes too short to draw in the type leave the line solid, also at the size they are stored in.
+    for (scale, width) in [(1e7, 1.0), (2e7, 2.0)] {
+        assert_eq!(written([5e-7, 5e-7], Affine::scale(scale)).0, [(width, None)], "a tile drawn {scale} times as large");
+    }
+    // A stretched tile has the outlines of the dashes, more than there are around a solid line.
+    let stretched = Affine::scale_non_uniform(2e7, 1e7);
+    let ((strokes, dashes), (_, solid)) = (written([3.0, 2.0], stretched), written([5e-7, 5e-7], stretched));
+    assert!(strokes.is_empty(), "{strokes:?}");
+    assert!(solid > 0 && dashes > solid, "{dashes} contours of dashes and {solid} of a solid line");
+}
+
+/// A legacy file writes such type at its size on the page.
+#[test]
+fn a_legacy_file_keeps_type_at_a_very_small_scale_in_an_enlarged_tile() {
+    let art = |_: &mut Document| {
+        let style = vectorcraft_doc::CharStyle { size: 40.0, fill: red(), ..Default::default() };
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+        t.xf = Affine::translate((3e-7, 9e-7)) * Affine::scale(1e-7 / 4.0);
+        Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+    };
+    let mut d = tiled(art, Affine::scale(4e7));
+    d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap().tile = Rect::new(0.0, 0.0, 1e-6, 1e-6);
+    let image = render_artboard(&legacy(&d));
+    let red = (0..80 * 80).filter(|at| matches!(image.over_white(at % 80, at / 80), [230..=255, 0..=25, 0..=25])).count();
+    assert!(red > 0, "the type shows");
+}
+
+/// Art of 0.0000000001 pt, smaller than the decimals of a number, is written at its size on the page.
+#[test]
+fn art_smaller_than_a_number_holds_is_written_at_its_size_on_the_page() {
+    let mut d = tiled(stroked, Affine::scale(4e11));
+    let mut line = stroked(&mut Document::new(1.0, 1.0));
+    line.transform(Affine::scale(1e-11), true);
+    line.appearance.stroke_mut().unwrap().width = 2e-11;
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-10, 1e-10), vec![Arc::new(line)]);
+    let page = page_of(&d, &opts(&d));
+    for text in ["[400000000000 0 0 400000000000 ", "0.00000000005 0 m\n", "0.00000000002 w "] {
+        assert!(page.contains(text), "{text:?}: {page}");
+    }
+    let image = render_artboard(&eps(&d));
+    let row = [13, 17, 22, 26].map(|x| is_red(&image, x, 25, "the EPS"));
+    assert_eq!(row, [false, true, true, false]);
+}
+
+/// A gradient of 0.00000000005 pt keeps its colors along it in a tile that makes it 20 pt long.
+#[test]
+fn a_tiny_gradient_in_an_enlarged_tile_runs_along_its_art() {
+    let mut d = tiled(stroked, Affine::scale(4e11));
+    let stops = vec![GradientStop::new(0.0, Color::rgb8(255, 0, 0)), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(5e-11, 0.0), aspect: 1.0, focal: None });
+    let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+    let n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5e-11, 1e-10)), look);
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-10, 1e-10), vec![Arc::new(n)]);
+    let page = page_of(&d, &opts(&d));
+    // The shading is written enlarged by 10^11, in a space as much smaller.
+    assert!(page.contains("[0.00000000001 0 0 0.00000000001 0 0] cm\n"), "{page}");
+    assert!(page.contains("/Coords [0 0 5 0 ]"), "{page}");
+}
+
+/// An image far narrower than it is high keeps its width: rounded to nothing, the matrix would have no
+/// inverse.
+#[test]
+fn an_image_scaled_to_almost_no_width_keeps_it() {
+    let mut png = vec![];
+    image::GrayImage::from_pixel(1, 1, image::Luma([0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    for (width, want) in [(1e-5, "[0.00001 0 0 50 10 10] cm\n"), (0.00015, "[0.00015 0 0 50 10 10] cm\n"), (0.5, "[0.5 0 0 50 10 10] cm\n")] {
+        let xf = Affine::new([width, 0.0, 0.0, 50.0, 10.0, 10.0]);
+        let im = ImageObject { key: "dot".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+        let mut d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]);
+        d.images.insert("dot".into(), ImageBlob::png(png.clone()));
+        let page = page_of(&d, &opts(&d));
+        assert!(page.contains(want), "{want}: {page}");
+    }
+}
+
+/// Images and type whose own transforms are nearly flat are drawn where the tile around them makes
+/// them large enough to see.
+#[test]
+fn tiny_images_and_type_in_an_enlarged_tile_are_drawn() {
+    let image = |d: &mut Document, colorize: Option<Paint>| {
+        let mut png = vec![];
+        image::GrayImage::from_pixel(1, 1, image::Luma([0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        d.images.insert("dot".into(), ImageBlob::png(png));
+        let xf = Affine::scale(8e-7);
+        let im = ImageObject { key: "dot".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(0), NodeKind::Image(Box::new(im)));
+        n.extras_mut().colorize = colorize.map(Box::new);
+        n
+    };
+    let letter = || {
+        let style = vectorcraft_doc::CharStyle { size: 100.0, fill: red(), ..Default::default() };
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(0.0, 100.0), "H", style);
+        t.xf = Affine::scale(1e-7);
+        Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+    };
+    let drawn = |name: &str, d: &mut Document, art: Node| {
+        let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+        (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-3, 1e-3), vec![Arc::new(art)]);
+        // The placement of a tile that draws nothing is taken back.
+        let page = page_of(d, &opts(d));
+        assert!(page.contains("[1000000 0 0 1000000 "), "{name}: {page}");
+    };
+    let mut d = tiled(stroked, Affine::scale(1e6));
+    let picture = image(&mut d, None);
+    drawn("an image", &mut d, picture);
+    let colorized = image(&mut d, Some(red()));
+    drawn("a colorized image", &mut d, colorized);
+    let field = freeform_square(&mut d, 0.0, 0.0, 8e-7, Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
+    drawn("a freeform gradient", &mut d, field);
+    drawn("type", &mut d, letter());
+    // Type at its own size in a tile at a very small scale is as large on the page.
+    let mut huge = tiled(stroked, Affine::scale(4e-7));
+    let mut large = letter();
+    if let NodeKind::Text(t) = &mut large.kind {
+        t.xf = Affine::translate((0.0, 8e7));
+        t.runs[0].style.size = 5e7;
+    }
+    let tile = huge.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e8, 1e8), vec![Arc::new(large)]);
+    let page = page_of(&huge, &opts(&huge));
+    assert!(page.contains("[0.0000004 0 0 0.0000004 "), "large type: {page}");
+    let options = LegacyAiOptions { outline_text: true, ..Default::default() };
+    let back = crate::import(&export_legacy_ai(&d, &options).unwrap().bytes).unwrap().document;
+    let mut reds = 0;
+    back.walk(|n| reds += usize::from(n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red())));
+    assert!(reds > 0, "type in the legacy file");
+}
+
 /// A tile of 100,000,000 pt drawn at a very small scale is as large on the page as any other.
 #[test]
 fn a_huge_tile_at_a_very_small_scale_is_written() {
@@ -378,6 +611,15 @@ fn an_eps_leaves_out_a_hidden_object_of_a_tile() {
     d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap().art.push(Arc::new(hidden));
     assert_wide_lines(&d, "the canvas");
     assert_wide_lines(&eps(&d), "the EPS");
+}
+
+/// A circle that clips a gradient gets more arcs in an enlarged tile, and no more than its radius
+/// needs in an extremely enlarged one.
+#[test]
+fn a_gradients_circle_is_split_into_a_bounded_number_of_arcs() {
+    let arcs = |stretch: f64| crate::scene::circle(Point::new(5.0, 5.0), 10.0, stretch).segments().count();
+    let (plain, large, extreme) = (arcs(1.0), arcs(1e4), arcs(1e100));
+    assert!(plain < large && large <= extreme && extreme < 100, "{plain}, {large} and {extreme} arcs");
 }
 
 /// An object hidden in a tile goes to the file's hidden layer at the size and place the pattern

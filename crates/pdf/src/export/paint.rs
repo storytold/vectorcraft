@@ -1,5 +1,6 @@
 use vectorcraft_effects::contour::ContourRaster;
 
+use super::entry::MAX_PDF14_REAL;
 use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
 use super::{
@@ -33,15 +34,22 @@ pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine) -> bo
 /// Placement `at` of a tiling pattern with period (`w`, `h`), moved by whole periods to near 0 when
 /// it is farther than [`MAX_NEAR_ART`]: the tiles stay where they are, and the numbers written for
 /// it stay small. A strongly slanted placement can round to periods that end farther away, and then
-/// stays as it is.
-fn near_placement(at: Affine, (w, h): (f64, f64)) -> Affine {
+/// stays as it is. So does one that the file can hold, as `held` tells, and would not once moved.
+fn near_placement(at: Affine, (w, h): (f64, f64), held: impl Fn(Affine) -> bool) -> Affine {
     let distance = |at: Affine| at.translation().x.abs().max(at.translation().y.abs());
     if distance(at) <= MAX_NEAR_ART {
         return at;
     }
     let zero = at.inverse() * craft_geom::Point::ZERO;
     let near = at * Affine::translate(((zero.x / w).round() * w, (zero.y / h).round() * h));
-    if distance(near) < distance(at) { near } else { at }
+    if distance(near) < distance(at) && (held(near) || !held(at)) { near } else { at }
+}
+
+/// Can a file that holds fractions only up to [`MAX_PDF14_REAL`] hold `v`, written as the nearest
+/// `f32`? Past the limit, only a whole number.
+fn held_in_pdf14(v: f64) -> bool {
+    let v = v as f32;
+    f64::from(v.abs()) <= MAX_PDF14_REAL || (v as i32) as f32 == v
 }
 
 /// The farthest from pattern space's origin that a tile's art can start and be drawn at the
@@ -622,6 +630,12 @@ impl Exporter<'_> {
         }
         let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
+        let (space, height, limited) = (ctm(s), self.page_height, self.limits_reals());
+        let transform = near_placement(at, (pw, ph), |at| {
+            let start = (space * at).translation();
+            // A page counts up from its bottom, and a form down from its top.
+            !limited || [start.x, start.y, height - start.y].into_iter().all(held_in_pdf14)
+        });
         let mut sb = s.stream_builder();
         let mut cs = Surface::stream(sb.surface());
         let boxes: Vec<Rect> = def.art.iter().filter_map(|n| n.visual_bounds_with(&self.symbols)).collect();
@@ -635,7 +649,8 @@ impl Exporter<'_> {
         }
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        let placement = std::mem::replace(&mut self.tile_placement, Affine::IDENTITY);
+        let placement = self.tile_placement;
+        self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
         self.tagging = tagging;
@@ -645,7 +660,7 @@ impl Exporter<'_> {
             cs.pop();
         }
         cs.finish();
-        Some(krilla::paint::Pattern { stream: sb.finish(), transform: xf(near_placement(at, (pw, ph))), width: pw as f32, height: ph as f32 }.into())
+        Some(krilla::paint::Pattern { stream: sb.finish(), transform: xf(transform), width: pw as f32, height: ph as f32 }.into())
     }
 
     /// Is stop `s` paper white ([`paper`]), unlinked or linked to a swatch that isn't a spot color
@@ -1153,11 +1168,28 @@ mod tests {
     #[test]
     fn a_far_placement_is_moved_by_whole_periods() {
         for (x, period, near) in [(1025.0, 1e9, 1025.0), (1025.0, 20.0, 5.0), (-1e8, 7.0, -2.0), (1000.0, 20.0, 1000.0)] {
-            assert_eq!(near_placement(Affine::translate((x, 0.0)), (period, 20.0)), Affine::translate((near, 0.0)), "{x} by {period}");
+            let at = Affine::translate((x, 0.0));
+            assert_eq!(near_placement(at, (period, 20.0), |_| true), Affine::translate((near, 0.0)), "{x} by {period}");
         }
         // The nearest whole periods of this slanted placement end 41,025 pt away.
         let slanted = Affine::new([1000.0, 0.0, 1000.0, 1.0, 1025.5, 1025.5]);
-        assert_eq!(near_placement(slanted, (80.0, 100.0)), slanted);
+        assert_eq!(near_placement(slanted, (80.0, 100.0), |_| true), slanted);
+    }
+
+    /// One period nearer than x = 100,000 is -60,000.5, a fraction that PDF 1.4 cannot hold. A
+    /// placement that is one already is moved nearer, as every one is in a file without that limit. A
+    /// fraction too small for the `f32` that is written does not count.
+    #[test]
+    fn a_placement_pdf_1_4_holds_is_not_moved_to_one_it_cannot_hold() {
+        let wide = |x: f64| Affine::translate((x, 0.0)) * Affine::scale_non_uniform(1.5, 1.0);
+        let in_pdf14 = |at: Affine| held_in_pdf14(at.translation().x);
+        for (x, near) in [(100_000.0, 100_000.0), (100_000.000_1, 100_000.000_1), (100_000.25, -60_000.25)] {
+            assert_eq!(near_placement(wide(x), (106_667.0, 20.0), in_pdf14), wide(near), "{x}");
+        }
+        assert_eq!(near_placement(wide(100_000.0), (106_667.0, 20.0), |_| true), wide(-60_000.5));
+        // Past 2^23 an `f32` holds no fraction, so this number is written as a whole one.
+        assert!(held_in_pdf14(100_000_000.3) && held_in_pdf14(32_767.000_1) && held_in_pdf14(-32_000.5));
+        assert!(!held_in_pdf14(-60_000.499_9) && !held_in_pdf14(32_767.25));
     }
 
     /// An object that reaches from the origin to a far tile is drawn about the tile's corner, so the
