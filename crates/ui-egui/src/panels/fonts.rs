@@ -13,9 +13,6 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use craft::font_manager::store::{Installer, NoStore, SuiteStore};
 use craft::font_manager::{FaceInfo, FontsPanel, FontsPanelSettings, FontsPanelView, Options};
 use craft::font_store::Index;
-use craft::theme::variant::Tone;
-use craft::ui::contract::Show as _;
-use craft::ui::notices::Notice;
 use egui::Ui;
 use serde_json::json;
 
@@ -42,6 +39,8 @@ enum Model {
 #[derive(Default)]
 pub struct Runtime {
     model: Model,
+    /// The scans of the installed fonts at the last [`Runtime::fonts_scanned`], or `None` while the panel was closed.
+    scans: Option<u64>,
     /// The store a test installs into, in place of the shared one.
     #[cfg(test)]
     store: Option<Arc<dyn Installer>>,
@@ -56,6 +55,15 @@ impl Runtime {
         }
         let shared = crate::font_downloads::uses_font_store().then(|| SuiteStore::for_user(catalog().clone())).flatten();
         shared.map_or_else(|| Arc::new(NoStore) as Arc<dyn Installer>, |store| Arc::new(store))
+    }
+
+    /// Whether the installed fonts were scanned again since the last look. The panel scans them after an install or a
+    /// removal, and the app's font watch then finds nothing new. False while the panel is closed.
+    pub(crate) fn fonts_scanned(&mut self) -> bool {
+        let scans = (!matches!(self.model, Model::Closed)).then(|| catalog().completed_scans());
+        let before = std::mem::replace(&mut self.scans, scans);
+        // The first scan adds no font to an open document.
+        before.is_some_and(|before| before != 0) && scans.is_some() && scans != before
     }
 
     /// Drops the panel and its font list, unless an install or removal has not shown how it ended: the panel shows that
@@ -129,7 +137,7 @@ fn opened<'a>(app: &'a mut VectorcraftApp, ctx: &egui::Context) -> Option<&'a mu
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let selected = crate::font_menu::selected_text(app);
     let Some(panel) = opened(app, ui.ctx()) else {
-        Notice::new(Tone::Info, tl!("Loading fonts…")).show(ui);
+        FontsPanelView::show_loading(ui);
         return;
     };
     panel.set_selected_text(selected.as_deref());

@@ -48,6 +48,7 @@ impl VectorcraftApp {
     }
 
     /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
+    /// or the Fonts panel scanned them,
     /// runs `text.rescanFonts`, so documents and lists take up the fonts it found. It reads no input, so a second pass
     /// of a frame changes nothing. While a script or a plug-in holds the documents, the fonts wait, so the layout stays as it is.
     // PLAN: contract row ty.S2 keys this on the catalog's generation; that also moves when a document's own fonts are
@@ -57,9 +58,15 @@ impl VectorcraftApp {
         if self.session.script_running() || self.session.plugin_calls_open() {
             return;
         }
-        if self.fonts_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let changed = self.fonts_changed.swap(false, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(not(target_arch = "wasm32"))]
+        let changed = self.fonts_panel.fonts_scanned() || changed;
+        if changed {
             // A failure shows in the status bar, as the menu item's does.
             let _ = self.run("text.rescanFonts", json!({}));
+            // The command scans the fonts too.
+            #[cfg(not(target_arch = "wasm32"))]
+            self.fonts_panel.fonts_scanned();
         }
     }
 

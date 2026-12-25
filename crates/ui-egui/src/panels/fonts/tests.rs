@@ -111,6 +111,7 @@ fn the_font_list_is_read_off_the_first_frame_and_dropped_on_close() {
     let jobs = Arc::new(ManualJobs::new());
     let mut panel = Panel::new(app(store(&folder), jobs.clone()), show);
     assert!(!lists(&panel, FETCHED), "the first frames do not wait for the list");
+    assert!(panel.shows("Browse") && panel.shows("Search"), "they show the panel's tabs and search field already");
     assert!(jobs.run_all() > 0, "a job reads the list");
     panel.frame();
     panel.frame();
@@ -131,7 +132,8 @@ fn a_font_list_that_was_not_read_says_so() {
     let mut panel = Panel::new(app, show);
     panel.frame();
     let texts = panel.texts();
-    assert!(texts.iter().any(|(text, _)| text.contains(LIST_ENDED)), "{texts:?}");
+    assert!(texts.iter().any(|(text, _)| text == "Can't open the font list"), "{texts:?}");
+    assert!(panel.shows("Show Installed"), "the installed fonts can still be listed");
 }
 
 /// A panel behind another tab keeps its search.
@@ -167,7 +169,8 @@ fn the_sample_is_kept_after_the_panel_closes() {
     let folder = Folder::new("fonts-panel-settings");
     let mut panel = Panel::new(app(store(&folder), Arc::new(InlineJobs)), show);
     panel.frame();
-    panel.type_into("Sample text", "Kept");
+    panel.click("Sample Text");
+    panel.type_into("Text", "Kept");
     let saved = serde_json::to_value(&panel.app().ui).unwrap();
     let restored: crate::state::UiState = serde_json::from_value(saved).unwrap();
     assert_eq!(restored.fonts_panel.sample, "Kept");
@@ -217,7 +220,7 @@ fn search_narrows_the_list_and_nothing_downloads_before_the_person_allows_it() {
     panel.frame();
     assert!(store.calls().is_empty(), "Install asks first");
     assert!(!store.downloads_allowed());
-    panel.click("Cancel");
+    panel.click("Not Now");
     panel.frame();
     assert!(store.calls().is_empty() && !store.downloads_allowed());
 }
@@ -239,9 +242,48 @@ fn an_installed_font_is_in_the_font_menus_without_a_restart() {
     panel.type_into("Search", FETCHED);
     panel.click("Install");
     panel.frame();
-    panel.click("Download");
+    panel.click("Allow Downloads");
     panel.frame();
     assert!(in_menus());
+}
+
+/// Type that waited for the font is laid out in it, though the panel's own scan leaves the app's font watch nothing to
+/// find. The scanned folders are the whole process's, so this runs in one of its own.
+#[test]
+fn open_documents_take_up_a_font_the_panel_installed() {
+    if !crate::testing::in_own_process("panels::fonts::tests::open_documents_take_up_a_font_the_panel_installed") {
+        return;
+    }
+    let folder = Folder::new("fonts-panel-relayout");
+    vectorcraft_text::set_user_font_dirs(vec![folder.to_path_buf()]);
+    let store = store(&folder);
+    store.allow_downloads(true).unwrap();
+    let mut app = app(store, Arc::new(InlineJobs));
+    let id = create_text(&mut app);
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    panel.type_into("Search", FETCHED);
+    panel.app().follow_fonts();
+
+    let stale = craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
+    let bounds = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(text) => text.cached_bounds,
+        _ => panic!("type"),
+    };
+    let edited = panel.app().session.edit("Make the bounds stale", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
+        text.cached_bounds = Some(stale);
+        Ok(())
+    });
+    edited.unwrap();
+    panel.app().follow_fonts();
+    assert_eq!(bounds(&panel.app()), Some(stale), "no scan, no layout");
+
+    panel.click("Install");
+    panel.frame();
+    panel.app().follow_fonts();
+    assert!(FontDb::global().menu_family_list().iter().any(|family| family == FETCHED));
+    assert!(bounds(&panel.app()).is_some_and(|bounds| bounds.width() > stale.width()), "{:?}", bounds(&panel.app()));
 }
 
 #[test]
@@ -286,7 +328,7 @@ fn with_no_type_selected_apply_sets_the_font_of_the_next_type() {
 
 #[test]
 fn the_panel_fits_a_narrow_and_a_wide_dock() {
-    let names = ["Search", "Filters", "Size"];
+    let names = ["Search", "Filters", "Sample Text"];
     for width in [PANEL_MIN_WIDTH, 2.0 * PANEL_MIN_WIDTH] {
         let folder = Folder::new("fonts-panel-width");
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
@@ -296,5 +338,8 @@ fn the_panel_fits_a_narrow_and_a_wide_dock() {
         let shown = floated(app, FONTS_ID, "en", Place::Floating(width), &names);
         let past = shown.past_named(&names);
         assert!(past.is_empty(), "past the {width} pt wide panel: {past:?}");
+        // The panel pads its own parts, so the dock adds no margin of its own around it.
+        let whole = shown.rects("Fonts").into_iter().map(|rect| rect.width()).fold(0.0, f32::max);
+        assert!((whole - shown.body.width()).abs() < 1.0, "the panel is {whole} pt wide in a body of {:?}", shown.body);
     }
 }
