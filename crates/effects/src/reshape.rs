@@ -846,6 +846,45 @@ impl Drop for PathShapes {
     }
 }
 
+thread_local! {
+    /// Does an Outline Stroke effect run on the members being drawn ([`OutlinedMembers`])?
+    static OUTLINED_MEMBERS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, the members drawn with their own effects are those of a group or layer with
+/// an Outline Stroke effect, or lie at any depth in one: the pieces that a path's fill becomes keep
+/// the path's stroke for that effect ([`keep_outlined_stroke`]).
+pub(crate) struct OutlinedMembers(bool);
+
+impl OutlinedMembers {
+    /// Draw the members of `n`, in the groups and layers that already count.
+    pub(crate) fn enter(n: &Node) -> Self {
+        Self(OUTLINED_MEMBERS.replace(OUTLINED_MEMBERS.get() || outlines_stroke(&n.appearance.effects)))
+    }
+}
+
+impl Drop for OutlinedMembers {
+    fn drop(&mut self) {
+        OUTLINED_MEMBERS.set(self.0);
+    }
+}
+
+/// Give the paths under `art`, the pieces that a path with appearance `look` becomes, the path's
+/// stroke as a [`hidden_stroke`] where they have only fills, in [`OutlinedMembers`]: the Outline
+/// Stroke effect around them then takes the width it takes for the whole path.
+pub(crate) fn keep_outlined_stroke(look: &Appearance, art: &mut Node) {
+    if !OUTLINED_MEMBERS.get() {
+        return;
+    }
+    let Some(stroke) = look.stroke().map(hidden_stroke) else { return };
+    for_each_leaf(art, &mut |piece| {
+        let items = &piece.appearance.items;
+        if !items.is_empty() && items.iter().all(AppearanceItem::is_fill) {
+            piece.appearance.items.push(stroke.clone());
+        }
+    });
+}
+
 /// Does the art of the symbol named `from` in `doc` hold an instance of the symbol named `to`, at
 /// any depth of the symbols placed in it? `seen` holds the symbols already looked into.
 fn places_symbol(doc: &Document, from: &str, to: &str, seen: &mut HashSet<String>) -> bool {
@@ -7065,6 +7104,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     leaf.appearance.contents_index = None;
     leaf.knockout = vectorcraft_doc::Knockout::Off;
     leaf.kind = NodeKind::Group { children: pieces, clip: false };
+    keep_outlined_stroke(&original.appearance, leaf);
 }
 
 /// Apply the visible geometry effects left on the fills or strokes of each path under `p` (a

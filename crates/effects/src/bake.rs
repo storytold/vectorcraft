@@ -1894,7 +1894,11 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                     }
                 }
             }
-            _ => piece(ig, rule, it),
+            _ => {
+                let mut made = piece(ig, rule, it);
+                crate::reshape::keep_outlined_stroke(&m.appearance, Arc::make_mut(&mut made));
+                made
+            }
         };
         // A stroke outlined as a filled path draws only that stroke, also when the path has no fill.
         pieces.push(marked(made, outlined(item) || (filled && !item.is_fill())));

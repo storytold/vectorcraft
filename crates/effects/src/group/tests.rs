@@ -5966,6 +5966,55 @@ fn a_fill_that_outlines_the_objects_stroke_keeps_its_effects() {
     assert!(shaped_item(None, item, (&path, rule), &ctx).is_none());
 }
 
+/// A group's Outline Stroke takes the 4 pt width of a member's stroke for its fill also when the
+/// fill has an effect of its own, which moves it 20 pt: the 10 pt square fills 18..32. The same goes
+/// for a member of a group in it, and for the region of a path that clips.
+#[test]
+fn a_groups_outline_stroke_takes_the_stroke_beside_a_fill_with_its_own_effect() {
+    fn fills(n: &Node, out: &mut Vec<Rect>) {
+        // The outline of a square is a ring, a compound path.
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            out.extend(n.geometric_bounds().filter(|_| n.appearance.items.iter().any(|i| i.is_fill())));
+            return;
+        }
+        n.children().into_iter().flatten().for_each(|c| fills(c, out));
+    }
+    let outline = || effect("path.outlineStroke", serde_json::json!({}));
+    let member = |params: serde_json::Value| {
+        let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
+        n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 4.0).into();
+        let fill = n.appearance.items.iter_mut().find(|i| i.is_fill()).unwrap();
+        fill.effects_mut().push(effect("distort.transform", params));
+        n
+    };
+    let grouped = |id: u64, n: Node| Node::group(NodeId(id), vec![Arc::new(n)]);
+    for (what, art) in [
+        ("moved", member(serde_json::json!({"moveH": 20}))),
+        ("moved with its strokes and patterns", member(serde_json::json!({"moveH": 20, "strokes": true, "patterns": true}))),
+        ("in a group", grouped(11, member(serde_json::json!({"moveH": 20})))),
+        (
+            "in a group with an effect",
+            with_effect(grouped(11, member(serde_json::json!({"moveH": 10}))), effect("distort.transform", serde_json::json!({"moveH": 10}))),
+        ),
+    ] {
+        let drawn = evaluate_container(None, &with_effect(grouped(10, art), outline())).unwrap();
+        let mut found = vec![];
+        fills(&drawn, &mut found);
+        let [fill] = found.as_slice() else { panic!("{what}: one fill: {found:?}") };
+        assert!((fill.x0 - 18.0).abs() < 0.01 && (fill.x1 - 32.0).abs() < 0.01, "{what}: {fill:?}");
+    }
+
+    // The clipping path's region is that of its fill and of its stroke, which stays in place.
+    let mut path = member(serde_json::json!({"moveH": 20}));
+    path.set_clipping_path(true);
+    let mut clipped = with_effect(Node::group(NodeId(10), vec![Arc::new(path), sq(2, 0.0, Color::BLACK)]), outline());
+    clipped.set_clips(true);
+    let drawn = evaluate_container(None, &clipped).unwrap();
+    let region = crate::clip_outline(&drawn.children().unwrap()[0]).unwrap().0;
+    let b = craft_geom::Shape::bounding_box(&region);
+    assert!((b.x0 + 2.0).abs() < 0.01 && (b.x1 - 32.0).abs() < 0.01, "clipping path: {b:?}");
+}
+
 /// A member that an inset of its fill, of its own or of a group around it shrinks to nothing takes
 /// part as a shape without area. A path without points takes no part, in a group or not.
 #[test]

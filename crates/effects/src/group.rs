@@ -1925,6 +1925,8 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         {
             // The members' raster effects then follow the group's own Transform effects as well.
             let _later = crate::raster::LaterGroups::enter(n);
+            // An Outline Stroke effect of the group takes its width from the members' strokes.
+            let _outlined = crate::reshape::OutlinedMembers::enter(n);
             // What the live members draw and the other members share one total of placed art.
             let _total = PlacedTotal::enter();
             // The live members with their own effects, then the other members with theirs.

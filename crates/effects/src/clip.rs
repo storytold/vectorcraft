@@ -439,8 +439,9 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
                     *r = rule;
                 }
                 if crate::has_transform_art(&whole)
-                    && let Some(art) = crate::reshape(None, &whole, None)
+                    && let Some(mut art) = crate::reshape(None, &whole, None)
                 {
+                    crate::reshape::keep_outlined_stroke(&p.appearance, &mut art);
                     return std::sync::Arc::new(art);
                 }
                 let (ig, mut it) = crate::bake::apply_item(item, carried, &g, &ctx);
@@ -449,6 +450,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
                 if let NodeKind::Path { rule: r, .. } = &mut piece.kind {
                     *r = rule;
                 }
+                crate::reshape::keep_outlined_stroke(&p.appearance, &mut piece);
                 std::sync::Arc::new(piece)
             })
             .collect();
@@ -554,7 +556,8 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
     for p in [part(true), part(false)].into_iter().flatten() {
         let art = if crate::has_transform_art(&p) { crate::reshape(None, &p, None)? } else { p };
         // The art keeps the other geometry effects of the fills and strokes live.
-        let art = clip_effects_applied(&art, true, || true).unwrap_or(art);
+        let mut art = clip_effects_applied(&art, true, || true).unwrap_or(art);
+        crate::reshape::keep_outlined_stroke(&n.appearance, &mut art);
         children.push(std::sync::Arc::new(art));
     }
     let mut group = n.clone();
