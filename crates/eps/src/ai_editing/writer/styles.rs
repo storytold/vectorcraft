@@ -2006,9 +2006,15 @@ impl Writer<'_> {
             let warped = loses_warp(orig);
             let placed = !self.in_graph || self.hidden > 0;
             let reads = placed && (!warped || self.path_reads(n, orig));
+            // Its check is taken before the definitions it needs, and the objects with a Warp in its
+            // opacity mask, take theirs.
+            let check = usize::from(reads && compared_path(orig));
+            self.checks_left = self.checks_left.saturating_sub(check);
+            let spent = self.warped_type.as_mut().filter(|_| check > 0).and_then(|save| save.path_written());
             let (mark, warned) = (self.style_mark(), self.warnings.len());
             let name = if reads { self.object_style(n, orig) } else { None };
             let Some(name) = name else {
+                self.path_check_back(check, spent);
                 if warped {
                     self.warn(WARPED_PATHS);
                 }
@@ -2018,17 +2024,10 @@ impl Writer<'_> {
             // The definitions that its opacity masks and those in its brushes' art ask for stay when it
             // is taken out again; the stories of type in those masks go with it.
             self.define_mask_symbols(orig);
-            // Its check is taken before the objects with a Warp in its opacity mask take theirs.
-            let check = usize::from(compared_path(orig));
-            self.checks_left = self.checks_left.saturating_sub(check);
-            let spent = self.warped_type.as_mut().filter(|_| check > 0).and_then(|save| save.path_written());
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
             let styling = self.styled_object(&look, orig, &name, None);
             if styling != Styling::Written {
-                self.checks_left += check;
-                if let Some((save, spent)) = self.warped_type.as_mut().zip(spent) {
-                    save.path_taken_back(spent);
-                }
+                self.path_check_back(check, spent);
                 self.style_taken_back(mark, &told);
             }
             if styling == Styling::Cut {
@@ -2106,6 +2105,14 @@ impl Writer<'_> {
         name.is_some()
     }
 
+    /// A path isn't written with its style: the `check` it took and what its comparison `spent` go back.
+    fn path_check_back(&mut self, check: usize, spent: Option<crate::import::WarpedTypeSpent>) {
+        self.checks_left += check;
+        if let Some((save, spent)) = self.warped_type.as_mut().zip(spent) {
+            save.path_taken_back(spent);
+        }
+    }
+
     /// What an object's style takes beside its text, for [`Self::style_taken_back`].
     fn style_mark(&self) -> StyleMark {
         StyleMark { charges: self.charges(), gradients: self.gradient_mark(), definitions: self.definition_objects }
@@ -2128,13 +2135,18 @@ impl Writer<'_> {
     /// thread's story is written, so the frame the story is written for always names it; without
     /// room, the frame is left out and the thread is looked at for the next one. False when the
     /// frame has no style: its thread is written as its outlines, or the frame has nothing to draw
-    /// but its characters and [`Self::text`] writes it. A frame cut short at the object limit
-    /// ([`Styling::Cut`]) has none either, and is written as its outlines.
+    /// but its characters and [`Self::text`] writes it, without a style for effects that are all hidden
+    /// where only its text object fits. A frame cut short at the object limit ([`Styling::Cut`]) has
+    /// none either, and is written as its outlines.
     fn styled_frame(&mut self, n: &Node, orig: &Node, t: &TextObject, thread: &[NodeId]) -> bool {
         // As in [`Self::with_style`], before the thread's story.
         self.define_mask_symbols(orig);
         self.unheld_type = None;
-        let own = 1 + texts::stub_objects(t);
+        let stub = texts::stub_objects(t);
+        // A frame that shows only its characters is written without its style where only its text
+        // object fits.
+        let look = self.has_room(1 + stub) || !texts::plain(orig) || painted_type(orig);
+        let own = stub + usize::from(look);
         if !self.take_objects(own) {
             return true;
         }
@@ -2152,7 +2164,7 @@ impl Writer<'_> {
         if lost {
             self.warn(texts::TYPE_ATTRIBUTES);
         }
-        let Some(style) = self.styles.frames.remove(&orig.id) else { return false };
+        let Some(style) = self.styles.frames.remove(&orig.id).filter(|_| look) else { return false };
         let (mark, warned) = (self.style_mark(), self.warnings.len());
         self.use_gradients(&style.gradients);
         for warning in &style.warnings {
@@ -2189,13 +2201,14 @@ impl Writer<'_> {
     }
 
     /// Write the story of `thread` for all its frames ([`texts::TextDoc::thread`]), when every
-    /// frame with fills, strokes or effects of its own has an art style that the reader reads as its
-    /// appearance ([`Self::object_style`], kept in [`Styles::frames`] with its gradient definitions
-    /// and warnings, which count only when the frame is written). As for type outside a thread
-    /// ([`Self::styled_type`]), such a frame's text has no attributes that the text document leaves
-    /// out. A frame in a graph gets no style: the graph may be written as a graph. False, with no
-    /// story, style or definition of a gradient or pattern of a frame's own left behind, when the
-    /// thread isn't one story of type: all its frames are then written as their outlines.
+    /// frame with fills or strokes, shown or hidden, or shown effects of its own has an art style that
+    /// the reader reads as its appearance ([`Self::object_style`], kept in [`Styles::frames`] with its
+    /// gradient definitions and warnings, which count only when the frame is written). As for type
+    /// outside a thread ([`Self::styled_type`]), such a frame's text has no attributes that the text
+    /// document leaves out. A frame in a graph gets no style: the graph may be written as a graph.
+    /// False, with no story, style or definition of a gradient or pattern of a frame's own left
+    /// behind, when the thread isn't one story of type: all its frames are then written as their
+    /// outlines.
     fn plan_thread(&mut self, thread: &[NodeId]) -> bool {
         let doc = self.doc;
         // On the layers (objects of opacity masks' art are in `styled` too), outside graphs.
@@ -2221,10 +2234,14 @@ impl Writer<'_> {
                 styled.insert(orig.id, FrameStyle { name, gradients, warnings });
             }
         }
+        // As type outside a thread ([`Self::unheld_type`]), a frame would lose fills and strokes that no
+        // style holds, hidden ones without a word.
+        let lost = |id: &NodeId| on_layers(*id) && !styled.contains_key(id) && self.styled.get(id).is_some_and(|n| painted_type(n));
+        let unheld = thread.iter().any(lost);
         // A frame without a style is written as baking left it.
         let members = thread.iter().map(|id| if styled.contains_key(id) { member(id) } else { doc.node(*id) }).collect();
         let writable = |id| !super::cut_to_clipping_object(doc, id);
-        if !self.texts.thread(thread, members, &styled, self.canvas, &writable, &self.wraps_held) {
+        if unheld || !self.texts.thread(thread, members, &styled, self.canvas, &writable, &self.wraps_held) {
             self.definitions_rollback(mark);
             return false;
         }

@@ -14438,11 +14438,16 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             other => panic!("type: {other:?}"),
         }
     }
-    let cases: [(&str, Change); 6] = [
+    let cases: [(&str, Change); 7] = [
         ("an Art brush", |doc, ids| {
             vectorcraft_brush::store(doc, &brush_library());
             let items = vec![AppearanceItem::Stroke(brush_line("Ribbon", 0.5))];
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+        }),
+        ("a hidden stroke with dashes aligned to corners", |doc, ids| {
+            let dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: true });
+            let hidden = StrokeLayer { visible: false, dash, ..StrokeLayer::new(black_fill(), 1.0) };
+            doc.node_mut(ids[2]).unwrap().appearance = Appearance { items: vec![AppearanceItem::Stroke(hidden)], ..Appearance::default() }.into();
         }),
         ("one gradient on a fill and a stroke", |doc, ids| {
             let items = vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)];
@@ -14552,6 +14557,28 @@ fn a_thread_with_appearances_past_the_object_limit_names_its_story() {
         seen.insert(frames);
     }
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "the limits leave out each number of frames");
+}
+
+/// A frame whose only effect is hidden is written wherever the frame without the effect is, down to
+/// room for its text object alone.
+#[test]
+fn a_frame_with_a_hidden_effect_needs_no_more_room_than_a_plain_one() {
+    let save = |hidden: bool, max: Option<usize>| {
+        let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+        if hidden {
+            doc.node_mut(ids[1]).unwrap().appearance.effects = vec![vectorcraft_doc::Effect { visible: false, ..drop_shadow() }];
+        }
+        match max {
+            Some(max) => export_within(&doc, &opts(), max).unwrap(),
+            None => export_ai_editing(&doc, &opts()).unwrap(),
+        }
+    };
+    let frames = |hidden: bool, max: usize| String::from_utf8_lossy(&save(hidden, Some(max)).program).matches("/AI11Text :").count();
+    let all = crate::import::objects_read(&save(false, None).program).unwrap();
+    assert_eq!(frames(false, all), 2, "both plain frames fit");
+    for max in 1..=all {
+        assert_eq!(frames(true, max), frames(false, max), "room for {max} of {all}");
+    }
 }
 
 /// Each frame of a thread has its style looked for once, and a thread of twice the frames doesn't
@@ -21017,6 +21044,29 @@ fn an_envelope_takes_the_last_check_before_its_contents_do() {
         assert_eq!(!warnings.iter().any(|w| w == writer::ENVELOPES), live, "{warnings:?}");
         assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "live: {live}, {warnings:?}");
     }
+}
+
+/// A path with a Warp takes its check before the definition of a symbol in its opacity mask, whose
+/// art holds a warped image: with one check left the path stays live, and the image is written as its
+/// drawn look. A symbol with type has the definition written before the path.
+#[test]
+fn a_warped_path_takes_the_last_check_before_a_symbol_in_its_mask_does() {
+    let mut doc = document_with_checks_left(1);
+    let photo = arched_photo(&mut doc);
+    let pictured = masked_square(&mut doc, photo);
+    doc.symbols.push(Symbol { dynamic: false, name: "Pictured".into(), art: Arc::new(pictured) });
+    let words = label(&mut doc, 0.0, 20.0, "Words");
+    doc.symbols.push(Symbol { dynamic: false, name: "Words".into(), art: Arc::new(words) });
+    let bent = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc());
+    let bent = painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![bent]);
+    let mask = instance(&mut doc, "Pictured", Affine::IDENTITY);
+    put(&mut doc, named(with_mask(bent, mask), "Bent"));
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let path = back.layers[0].children().unwrap().iter().find(|n| n.name.as_deref() == Some("Bent")).unwrap();
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && warps_in(path) == 1, "{notes:?}");
 }
 
 /// Art taken out at the object limit gives the reader's checks its warped images took back: the

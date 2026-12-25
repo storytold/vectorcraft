@@ -50,6 +50,7 @@ pub(crate) use brush::{
 #[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub(crate) use envelope::DRAWN as ENVELOPE_DRAWN;
+pub(crate) use envelope::Spent as WarpedTypeSpent;
 pub(crate) use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub(crate) use envelope::{GridPoint as EnvelopeGridPoint, PLUGIN as DEFORM_PLUGIN, outline as envelope_outline, upright as envelope_upright};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
