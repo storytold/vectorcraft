@@ -492,6 +492,68 @@ fn hidden_rendered_members_give_no_warning() {
     }
 }
 
+/// The rendered 3D effect of an object in a member's linked opacity mask shows its faces under every geometry
+/// effect of the group, a Transform included, so the group has the warning for them. A mask that is not
+/// linked keeps its image, and a disabled one, or that of a hidden member, shows nothing.
+#[test]
+fn a_rendered_object_in_a_members_linked_mask_gives_its_group_the_warning() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    for (what, linked, disabled, shown, effects, warning) in [
+        ("a Transform", true, false, true, vec![scaled(50.0)], Some(crate::rendered::PATHS_ONLY)),
+        ("an Offset Path", true, false, true, vec![offset_10()], Some(crate::rendered::PATHS_ONLY)),
+        ("no effect", true, false, true, vec![], None),
+        ("a mask that is not linked", false, false, true, vec![offset_10()], None),
+        ("a disabled mask", true, true, true, vec![offset_10()], None),
+        ("a hidden member", true, false, false, vec![offset_10()], None),
+    ] {
+        let rendered = square_with(4, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+        let mut member = masked_by(square_with(3, vec![]), rendered, linked);
+        member.extras_mut().mask.as_mut().unwrap().disabled = disabled;
+        member.visible = shown;
+        let mut group = Node::group(NodeId(10), vec![Arc::new(member)]);
+        group.appearance.effects = effects;
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{what}");
+    }
+}
+
+/// The warning for an object in a linked opacity mask follows what is drawn: the mask of a symbol instance
+/// that draws the art of a 3D effect of its own shows the faces, a disabled mask inside a mask shows
+/// nothing, and the group's effects do not reach the mask of its clipping path or of a member whose 3D
+/// effect makes no art.
+#[test]
+fn the_warning_for_masks_follows_what_the_group_draws() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let rendered = || square_with(4, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+    let instance = |effects: Vec<Effect>| {
+        let mut n = masked_by(instance_of(3, "s"), rendered(), true);
+        n.appearance.effects = effects;
+        Node::group(NodeId(10), vec![Arc::new(n)])
+    };
+    let mut inner = masked_by(square_with(5, vec![]), rendered(), true);
+    inner.extras_mut().mask.as_mut().unwrap().disabled = true;
+    let nested = Node::group(NodeId(10), vec![Arc::new(masked_by(square_with(3, vec![]), inner, true))]);
+    let clip = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)), Appearance::default());
+    let mut clipped = Node::group(NodeId(10), vec![Arc::new(masked_by(clip, rendered(), true)), Arc::new(square_with(6, vec![]))]);
+    clipped.set_clips(true);
+    let refused = with_effect(Node::group(NodeId(3), vec![Arc::new(image_node(7))]), extrude());
+    let refused = Node::group(NodeId(10), vec![Arc::new(masked_by(refused, rendered(), true))]);
+    for (what, group, warning) in [
+        ("a group of an image with a 3D effect", refused, None),
+        ("an instance with a 3D effect", instance(vec![extrude()]), Some(crate::rendered::PATHS_ONLY)),
+        ("an instance without one", instance(vec![]), None),
+        ("a disabled mask in a mask", nested, None),
+        ("the clipping path", clipped, None),
+    ] {
+        let mut d = doc_with_symbols(vec![("s", Node::group(NodeId(21), vec![Arc::new(square_with(1, vec![]))]))]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
+        assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{what}");
+    }
+}
+
 /// A rendered 3D effect on a hidden fill draws nothing, so neither the member nor the group around it has a
 /// warning for it.
 #[test]

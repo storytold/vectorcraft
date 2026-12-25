@@ -2731,7 +2731,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 Some((placed, true))
             }
             // A click finds the member it hits by the id of the art, so the raised parts keep theirs.
-            NodeKind::Intertwine { children } if !self.three_d && reshapes(n) => required(evaluate_container(doc, &intertwine_group(n, children))),
+            NodeKind::Intertwine { children } if !self.three_d && reshapes(n) => {
+                required(crate::group::evaluate_live_container(doc, &intertwine_group(n, children)))
+            }
             _ if reshapes(n) => required(reshape(doc, n, None)),
             NodeKind::Text(_) if self.trim => self.trimmed_type_path_art(n).map(|art| (art, true)),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {

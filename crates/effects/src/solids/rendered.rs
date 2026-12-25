@@ -51,11 +51,17 @@ pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<Str
 
 /// Why a member of `n`, a group or layer in `doc`, with a visible 3D effect in rendered mode draws shaded
 /// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
-/// none does. A hidden member, and one in a hidden group or layer, draws nothing and does not count.
+/// none does. A hidden member, and one in a hidden group or layer, draws nothing and does not count. An
+/// object in the linked opacity mask of a member counts as well: every geometry effect of a group or layer
+/// around the member has the mask show its faces.
 pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
     fn draws_faces(doc: &vectorcraft_doc::Document, n: &Node) -> bool {
         let mut shown = n.children().into_iter().flatten().filter(|c| c.visible);
-        shown.any(|c| renders(c) && crate::group::has_paths_only_effects_around(doc, c) || draws_faces(doc, c))
+        shown.any(|c| {
+            renders(c) && crate::group::has_paths_only_effects_around(doc, c)
+                || crate::group::mask_shows_faces(doc, c, renders)
+                || draws_faces(doc, c)
+        })
     }
     let holds_members = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     (holds_members && doc.is_visible(n.id) && draws_faces(doc, n)).then(|| PATHS_ONLY.into())

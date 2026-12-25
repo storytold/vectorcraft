@@ -36,8 +36,8 @@ use crate::reshape::SymbolNodes;
 mod three_d;
 pub use three_d::{drawing_three_d_members, evaluate_container_unprojected, measuring_three_d_members};
 pub(crate) use three_d::{
-    has_paths_only_effects_around, keeping_three_d_members, limiting_dropped_work, measured_bounds, measuring_beside_members, take_measured_art,
-    with_three_d_members_drawn,
+    has_paths_only_effects_around, keeping_three_d_members, limiting_dropped_work, mask_shows_faces, measured_bounds, measuring_beside_members,
+    take_measured_art, with_three_d_members_drawn,
 };
 
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.
@@ -2056,6 +2056,13 @@ fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&Appea
         return None;
     }
     with_three_d_members_drawn(doc, n, |n| evaluated_container(doc, n, keep))
+}
+
+/// [`evaluate_container`] of `n`, a plain group that stands for a live object. As in the art of live objects
+/// ([`crate::reshape::reshape`]), its effects run before the 3D effects of its direct members, and after
+/// those of the members of a group in it with geometry effects of its own.
+pub(crate) fn evaluate_live_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    evaluated_container(doc, n, paints).map(|(art, _)| art)
 }
 
 /// [`evaluate_container_carrying`] of `n` with the 3D effects that its members still have left on them.
