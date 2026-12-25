@@ -1717,8 +1717,8 @@ fn linked_key(blob: &ImageBlob, path: &str) -> String {
     format!("{}-{}", blob.content_key(), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
-/// Does a gradient in `doc`, the art of opacity masks included, mix a spot ink with another ink, at
-/// a stop or between its stops? It loses that mix once its stops are unlinked.
+/// Does a gradient in `doc`, the art of opacity masks and pattern tiles included, mix a spot ink with
+/// another ink, at a stop or between its stops? It loses that mix once its stops are unlinked.
 fn gradients_mix_inks(doc: &Document) -> bool {
     let spots = doc.spot_ink_names();
     // The inks a gradient paints with: each spot ink by name, and `None` for any process ink.
@@ -1736,8 +1736,8 @@ fn gradients_mix_inks(doc: &Document) -> bool {
         inks.len() > 1
     };
     let mut found = false;
-    for layer in &doc.layers {
-        walk_with_masks(layer, &mut |n| {
+    for art in doc.layers.iter().chain(doc.patterns.iter().flat_map(|p| &p.art)) {
+        walk_with_masks(art, &mut |n| {
             found = found || n.appearance.items.iter().any(|it| matches!(it.paint(), Paint::Gradient(g) if mixes(&g.gradient)));
         });
     }
@@ -1826,6 +1826,15 @@ mod tests {
         assert!(mixes(gradient("Berry"), None), "an object's gradient");
         assert!(mixes(black(), Some(gradient("Berry"))), "a mask's gradient");
         assert!(!mixes(gradient("Harbor"), Some(gradient("Harbor"))), "one ink");
+        // A gradient that only a pattern's tile has.
+        for (to, mixed) in [("Berry", true), ("Harbor", false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            for name in ["Harbor", "Berry"] {
+                doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+            }
+            doc.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(object(100, gradient(to)))]));
+            assert_eq!(gradients_mix_inks(&doc), mixed, "a tile's gradient to {to}");
+        }
     }
 
     /// A placed PDF in a symbol counts as the least when it holds that many objects or fewer, and as
