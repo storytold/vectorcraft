@@ -43,6 +43,19 @@ impl ClipPaintBounds {
     }
 }
 
+/// The part an object has in the art of type that an envelope bends ([`NodeExtras::bent_type`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BentType {
+    /// The group of the type's outlines. `own_paint`: how many of them the type's own fills and
+    /// strokes paint, 0 to 2.
+    Outlines { own_paint: usize },
+    /// The outline that the type's own fills and strokes below its characters paint, or the one that
+    /// those above them do.
+    OwnPaint,
+    /// The painted frame or path of the type.
+    Frame,
+}
+
 /// What a shape in evaluated art is from ([`NodeExtras::shape_source`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShapeSource {
@@ -291,6 +304,10 @@ pub struct NodeExtras {
     /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
     /// pieces, and leave the pieces apart when none can be built. Documents do not save it.
     pub object_pieces: bool,
+    /// The object is the outlines of type that an envelope bends, or one of them. A 3D effect builds
+    /// the faces of the group as those of one object, as it does for the type outside an envelope.
+    /// Documents do not save it.
+    pub bent_type: Option<BentType>,
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
@@ -387,6 +404,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clipping: false,
     repeater_copies: false,
     object_pieces: false,
+    bent_type: None,
     pattern_tiles: false,
     instance_art: false,
     placed_around: None,
