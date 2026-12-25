@@ -71,6 +71,9 @@
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
+//! * A path with neither fill nor stroke is left out, unless it is an open path that Don't Fill Open
+//!   Paths left unpainted in our export (it has a `data-vc-unpainted` attribute). One that a `<use>`
+//!   shows, such as a symbol's, is left out as well.
 //! * `<pattern>` becomes a pattern swatch (its content clipped to the tile) painted with the
 //!   pattern's placement.
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
@@ -256,9 +259,19 @@ pub enum Profile {
     /// or `<symbol>`s and no embedded fonts. Raster effects and opacity masks are left out,
     /// knockout groups written as plain groups, symbol instances as their own art and strokes
     /// aligned outside clipped by the area outside the shape. Clip paths, patterns and type on a
-    /// path are written as in SVG 1.1.
+    /// path, which SVG Tiny 1.2 does not define, are written as in SVG 1.1 with a warning each.
     #[serde(rename = "tiny12", alias = "tiny1.2")]
     Tiny12,
+}
+
+/// Tells whether a font's whole file may go into the SVG ([`ExportOptions::may_embed_whole`]).
+#[derive(Clone, Copy, Debug)]
+pub struct WholeFontCheck(pub fn(&vectorcraft_text::FontFace) -> bool);
+
+impl PartialEq for WholeFontCheck {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
 }
 
 /// SVG export options (SVG Options). Deserializes from camelCase JSON with every field optional;
@@ -331,6 +344,10 @@ pub struct ExportOptions {
     /// carries is written as outlines, with a warning, unless the font is embedded here with every
     /// glyph the type uses.
     pub embed_fonts: bool,
+    /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
+    /// with a warning. `None` embeds them all. Callers set it, so it is not deserialized.
+    #[serde(skip)]
+    pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
     /// each text variable is bound to as a `variableSets` element, in the layout Load Variable
     /// Library reads. Opening the SVG reads them back.
@@ -358,6 +375,7 @@ impl Default for ExportOptions {
             encoding: Encoding::Utf8,
             profile: Profile::Svg11,
             embed_fonts: false,
+            may_embed_whole: None,
             variable_data: false,
         }
     }

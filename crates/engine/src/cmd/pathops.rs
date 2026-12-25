@@ -517,7 +517,10 @@ fn shows_shape(d: &Document, n: &Node) -> bool {
         return false;
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| shows_shape(d, c)),
+        // The original shapes of a Shaper group are not drawn.
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            children.iter().skip(usize::from(n.extras().shaper.is_some() && !n.clips())).any(|c| shows_shape(d, c))
+        }
         _ => {
             let hook = |c: &Node| effects::outline_object(Some(d), c);
             effects::member_leaves(Some(d), n, Some(&hook)).iter().any(|l| node_path(l).is_some_and(|(p, _)| !p.is_empty()))
@@ -969,6 +972,7 @@ pub const TRIM_PARAM_COMMANDS: &[&str] = &[
     "addon.cleanup.fix",
     "addon.cutting.bridges",
     "addon.cutting.weed",
+    "brush.delete",
     "effect.expandAppearance",
     "object.compoundShape.expand",
     "object.envelope.expand",
@@ -2546,12 +2550,11 @@ pub(crate) fn outlined_stroke(
         };
         let art = d.reid(&art);
         let mut art = with_transparency(d, art, st.opacity, st.blend);
-        let raster = vectorcraft_render::effects::without_geometry(&st.effects);
-        if !raster.is_empty() {
+        if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
                 art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
             }
-            art.appearance.effects = raster;
+            art.appearance.effects = st.effects.clone();
         }
         return Ok(Some(art));
     }
@@ -2646,7 +2649,7 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
                     parts.push(styled_copy(d, l, std::mem::take(&mut fills)));
                 }
                 let mut plain = moved;
-                *plain.effects_mut() = without_geometry(plain.effects());
+                *plain.effects_mut() = without_geometry(plain.effects(), l.id.0);
                 parts.push(styled_copy(d, &shape, vec![plain]));
             }
             AppearanceItem::Stroke(st) if outlinable(st) => {
@@ -2664,7 +2667,7 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
                     }
                     _ => path.clone(),
                 };
-                plain.effects = without_geometry(&plain.effects);
+                plain.effects = without_geometry(&plain.effects, l.id.0);
                 parts.extend(outlined_stroke(d, brushes, &stroked, rule, &plain)?);
             }
             _ => {}

@@ -1795,7 +1795,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut held_set = None;
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
-                // it was open. Missing Fonts refuses a download that can't start.
+                // it was open. Missing Fonts refuses a download that can't start and a document's Fonts folder that can't be
+                // read.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
@@ -1878,6 +1879,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 }
             });
             app.held_set = held_set;
+            // Continue in a stop's message box plays on here, where the steps left keep to the request's file access. The
+            // frame's dialog pump runs outside the request.
+            crate::dialogs::actions::take_stop_answer(app);
             reply.unwrap_or_else(|| err(format!("unknown method `{method}`")))
         }
         "ui.resize" => {

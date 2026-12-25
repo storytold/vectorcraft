@@ -40,6 +40,7 @@ mod ate;
 mod cid;
 mod data;
 mod file_fonts;
+mod font_info;
 mod graphics;
 mod interp;
 mod lex;
@@ -56,6 +57,8 @@ mod type42;
 mod tests;
 #[cfg(test)]
 mod tests_cid;
+#[cfg(test)]
+mod tests_color_spaces;
 #[cfg(test)]
 mod tests_composite;
 #[cfg(test)]
@@ -107,8 +110,8 @@ pub(crate) use ai::{
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{
-    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN,
-    record_version, spacing_share, turn_under,
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_TAB_POSITION, MAX_TABS,
+    MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN, dictionary_language_code, justification_percent, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{

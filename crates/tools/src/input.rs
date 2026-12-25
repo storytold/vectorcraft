@@ -169,66 +169,6 @@ impl PointerEvent {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backquote_json_defaults_false_and_decodes_true() {
-        let event = PointerEvent::new(PointerKind::Down, 10.0, 20.0);
-        let mut value = serde_json::to_value(event).unwrap();
-        value.as_object_mut().unwrap().remove("backquote");
-        assert!(!serde_json::from_value::<PointerEvent>(value.clone()).unwrap().backquote);
-        value["backquote"] = serde_json::json!(true);
-        assert!(serde_json::from_value::<PointerEvent>(value).unwrap().backquote);
-    }
-
-    #[test]
-    fn json_backquote_takes_the_default_only_when_absent() {
-        use serde_json::json;
-        assert_eq!(PointerEvent::json_backquote(&json!({}), true), Ok(true));
-        assert_eq!(PointerEvent::json_backquote(&json!({"backquote": false}), true), Ok(false));
-        assert_eq!(PointerEvent::json_backquote(&json!({"backquote": true}), false), Ok(true));
-        for bad in [json!("true"), json!(1), json!(null)] {
-            assert!(PointerEvent::json_backquote(&json!({"backquote": bad}), false).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn json_check_refuses_pen_values_and_spaces_of_the_wrong_type() {
-        use serde_json::json;
-        for ok in [
-            json!({}),
-            json!({"pressure": 0.5, "holdMs": 10, "tiltX": -5, "tiltY": 5, "rotation": 400, "wheel": 0.25, "space": "screen"}),
-            json!({"pressure": null, "space": null}),
-            json!({"space": "doc"}),
-        ] {
-            assert_eq!(PointerEvent::json_check(&ok), Ok(()), "{ok}");
-        }
-        for k in ["pressure", "holdMs", "tiltX", "tiltY", "rotation", "wheel"] {
-            for bad in [json!("1"), json!(true), json!([1])] {
-                assert_eq!(PointerEvent::json_check(&json!({k: bad})), Err(format!("`{k}` must be a number")), "{k}: {bad}");
-            }
-        }
-        for bad in [json!("screeen"), json!(true), json!(1)] {
-            assert_eq!(PointerEvent::json_check(&json!({"space": bad})), Err("`space` must be doc or screen".to_owned()), "{bad}");
-        }
-    }
-
-    #[test]
-    fn json_pen_reads_the_wheel_within_its_range() {
-        use serde_json::json;
-        let wheel = |v: Value| PointerEvent::json_pen(&json!({"wheel": v})).and_then(|q| q.wheel);
-        assert_eq!(wheel(json!(0.25)), Some(0.25));
-        assert_eq!(wheel(json!(-3)), Some(0.0));
-        assert_eq!(wheel(json!(7)), Some(1.0));
-        assert_eq!(wheel(json!(null)), None);
-        assert_eq!(PointerEvent::json_pen(&json!({"wheel": 0.5})), Some(PenPose { wheel: Some(0.5), ..PenPose::default() }));
-        assert_eq!(PenPose { wheel: Some(f32::NAN), ..PenPose::default() }.sanitized(), PenPose::default());
-        assert_eq!(PenPose { wheel: Some(1.5), ..PenPose::default() }.sanitized().wheel, Some(1.0));
-    }
-}
-
 /// Keys tools care about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolKey {
@@ -291,4 +231,64 @@ pub enum Action {
     /// Clear the status bar when it still shows this English message, which a [`Action::Status`]
     /// put there; any other message stays.
     ClearStatus(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backquote_json_defaults_false_and_decodes_true() {
+        let event = PointerEvent::new(PointerKind::Down, 10.0, 20.0);
+        let mut value = serde_json::to_value(event).unwrap();
+        value.as_object_mut().unwrap().remove("backquote");
+        assert!(!serde_json::from_value::<PointerEvent>(value.clone()).unwrap().backquote);
+        value["backquote"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<PointerEvent>(value).unwrap().backquote);
+    }
+
+    #[test]
+    fn json_backquote_takes_the_default_only_when_absent() {
+        use serde_json::json;
+        assert_eq!(PointerEvent::json_backquote(&json!({}), true), Ok(true));
+        assert_eq!(PointerEvent::json_backquote(&json!({"backquote": false}), true), Ok(false));
+        assert_eq!(PointerEvent::json_backquote(&json!({"backquote": true}), false), Ok(true));
+        for bad in [json!("true"), json!(1), json!(null)] {
+            assert!(PointerEvent::json_backquote(&json!({"backquote": bad}), false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn json_check_refuses_pen_values_and_spaces_of_the_wrong_type() {
+        use serde_json::json;
+        for ok in [
+            json!({}),
+            json!({"pressure": 0.5, "holdMs": 10, "tiltX": -5, "tiltY": 5, "rotation": 400, "wheel": 0.25, "space": "screen"}),
+            json!({"pressure": null, "space": null}),
+            json!({"space": "doc"}),
+        ] {
+            assert_eq!(PointerEvent::json_check(&ok), Ok(()), "{ok}");
+        }
+        for k in ["pressure", "holdMs", "tiltX", "tiltY", "rotation", "wheel"] {
+            for bad in [json!("1"), json!(true), json!([1])] {
+                assert_eq!(PointerEvent::json_check(&json!({k: bad})), Err(format!("`{k}` must be a number")), "{k}: {bad}");
+            }
+        }
+        for bad in [json!("screeen"), json!(true), json!(1)] {
+            assert_eq!(PointerEvent::json_check(&json!({"space": bad})), Err("`space` must be doc or screen".to_owned()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn json_pen_reads_the_wheel_within_its_range() {
+        use serde_json::json;
+        let wheel = |v: Value| PointerEvent::json_pen(&json!({"wheel": v})).and_then(|q| q.wheel);
+        assert_eq!(wheel(json!(0.25)), Some(0.25));
+        assert_eq!(wheel(json!(-3)), Some(0.0));
+        assert_eq!(wheel(json!(7)), Some(1.0));
+        assert_eq!(wheel(json!(null)), None);
+        assert_eq!(PointerEvent::json_pen(&json!({"wheel": 0.5})), Some(PenPose { wheel: Some(0.5), ..PenPose::default() }));
+        assert_eq!(PenPose { wheel: Some(f32::NAN), ..PenPose::default() }.sanitized(), PenPose::default());
+        assert_eq!(PenPose { wheel: Some(1.5), ..PenPose::default() }.sanitized().wheel, Some(1.0));
+    }
 }

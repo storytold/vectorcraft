@@ -244,6 +244,9 @@ pub(super) enum Kind {
     Obj(Box<Obj>),
 }
 
+/// An object's transparency (`Xy`): opacity, blending mode, isolation, knockout and knockout shape.
+pub(super) type ObjectState = (f32, BlendMode, bool, Knockout, bool);
+
 #[derive(Debug)]
 pub(super) struct Frame {
     pub(super) kind: Kind,
@@ -252,6 +255,12 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::group_ended`] when it opened.
+    pub(super) group_ended: bool,
+    /// [`Reader::look_ended`] when it opened.
+    pub(super) look_ended: Option<NodeId>,
+    /// [`Reader::plugin_group`] when it opened.
+    pub(super) plugin_group: Option<NodeId>,
     /// [`Reader::legacy_apart`] when it opened.
     pub(super) legacy_apart: Option<(NodeId, bool)>,
     /// [`Reader::legacy_clip`] when it opened.
@@ -275,7 +284,7 @@ pub(super) struct Frame {
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
-    pub(super) state: Option<(f32, BlendMode, bool, Knockout, bool)>,
+    pub(super) state: Option<ObjectState>,
 }
 
 /// The marks of the objects that hold something unread, in reading order, each object marked once,

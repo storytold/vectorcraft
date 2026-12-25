@@ -17,7 +17,7 @@ use vectorcraft_color::Color;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
 
-use super::obj::V;
+use super::obj::{Names, V};
 
 /// The largest grid `/Size` read as one mesh, a side.
 pub(crate) const MAX_SIDE: usize = 256;
@@ -88,20 +88,21 @@ struct Ink {
 }
 
 impl Ink {
-    /// The ink in the form [`ink`] reads.
-    fn read(a: &[V]) -> Option<Ink> {
+    /// The ink in the form [`ink`] reads, colored as `names` has it.
+    fn read(a: &[V], names: &Names) -> Option<Ink> {
         let name = a.iter().find(|v| matches!(v, V::Str(_))).and_then(V::text).unwrap_or_default();
         let spot = match a.last().and_then(V::text).as_deref() {
             Some("Spot") => true,
             Some("Process") => false,
             _ => !PROCESS_PLATES.contains(&name.as_str()),
         };
-        Some(Ink { color: ink(a)?, name, spot })
+        Some(Ink { color: ink(a, names)?, name, spot })
     }
 }
 
 impl Space {
-    fn read(value: Option<&V>) -> Space {
+    /// The space `value` gives, the inks it names colored as `names` has them ([`ink`]).
+    fn read(value: Option<&V>, names: &Names) -> Space {
         match value {
             Some(v @ (V::Name(_) | V::Str(_))) => match v.text().as_deref() {
                 Some("DeviceGray") => Space::Gray,
@@ -110,11 +111,11 @@ impl Space {
                 _ => Space::Other,
             },
             Some(V::Arr(a)) => match a.last().and_then(V::text).as_deref() {
-                Some("Process" | "Spot") => Ink::read(a).map_or(Space::Other, |i| Space::Inks(vec![i])),
+                Some("Process" | "Spot") => Ink::read(a, names).map_or(Space::Other, |i| Space::Inks(vec![i])),
                 Some("NChannel") => {
                     let inks: Vec<&Vec<V>> = a.iter().filter_map(|v| if let V::Arr(i) = v { Some(i) } else { None }).collect();
                     let count = a.len().checked_sub(2).and_then(|i| a.get(i)).and_then(V::num);
-                    let read: Option<Vec<Ink>> = inks.iter().map(|i| Ink::read(i)).collect();
+                    let read: Option<Vec<Ink>> = inks.iter().map(|i| Ink::read(i, names)).collect();
                     match read {
                         Some(read) if !read.is_empty() && read.len() <= MAX_INKS && count == Some(read.len() as f64) => Space::Inks(read),
                         _ => Space::Other,
@@ -187,12 +188,14 @@ impl Space {
 }
 
 /// A named colour or ink's full colour: `[c m y k /DeviceCMYK (name) /kind]` or `[r g b /DeviceRGB …]`.
-pub(super) fn ink(a: &[V]) -> Option<Color> {
+/// The RGB form has no CMYK values, so it takes the CMYK color `names` keeps for the name, which the
+/// swatch and the art of that name have too.
+pub(super) fn ink(a: &[V], names: &Names) -> Option<Color> {
     let at = a.iter().position(|v| matches!(v, V::Name(_)))?;
     let nums: Vec<f32> = a.get(..at)?.iter().map(|v| v.num().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0) as f32)).collect::<Option<_>>()?;
     match (a.get(at).and_then(V::text).as_deref(), nums.as_slice()) {
         (Some("DeviceCMYK"), &[c, m, y, k]) => Some(Color::cmyk(c, m, y, k)),
-        (Some("DeviceRGB"), &[r, g, b]) => Some(Color::rgb(r, g, b)),
+        (Some("DeviceRGB"), &[r, g, b]) => Some(a.get(at + 1).and_then(|name| names.ink(name)).unwrap_or(Color::rgb(r, g, b))),
         _ => None,
     }
 }
@@ -236,13 +239,18 @@ pub(super) struct MeshReader {
 }
 
 impl MeshReader {
-    /// `value /key X#`; `to_doc`: art space → the document.
+    /// [`Self::entry_in`] outside a document: an ink keeps the color its own entry gives.
     pub fn entry(&mut self, vals: &[V], to_doc: Affine) {
+        self.entry_in(vals, to_doc, &Names::default());
+    }
+
+    /// `value /key X#`; `to_doc`: art space → the document; `names`: the document's named colors.
+    pub fn entry_in(&mut self, vals: &[V], to_doc: Affine, names: &Names) {
         let Some(at) = vals.iter().rposition(|v| matches!(v, V::Name(_))) else { return };
         let key = vals.get(at).and_then(V::text).unwrap_or_default();
         let value = at.checked_sub(1).and_then(|i| vals.get(i));
         match key.as_str() {
-            "CS" => (self.space, self.noted) = (Space::read(value), 0),
+            "CS" => (self.space, self.noted) = (Space::read(value, names), 0),
             "Type" => self.kind = value.and_then(V::text),
             "Size" => self.size = pair(value),
             "P" => self.at = pair(value),
