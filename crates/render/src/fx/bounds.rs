@@ -5762,6 +5762,53 @@ mod tests {
         }
     }
 
+    /// A Transform effect moves an image out of the box of a Distort Appearance envelope that makes it
+    /// ten times as large: the bounds that cull the envelope hold the image where it draws, 100 pt
+    /// past the box. They also hold the image when an instance of a symbol shows it in the envelope,
+    /// and the copies that a Grid Repeat makes of the envelope.
+    #[test]
+    fn an_envelopes_cull_bounds_hold_an_image_its_effect_moves_before_the_bend() {
+        let mut doc = Document::new(200.0, 200.0);
+        let image = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        image.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+        // The envelope takes its box from a square around the instance, which the art has to leave.
+        let mut far = image.clone();
+        far.appearance.effects[0].params = json!({"moveH": 100});
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Photo".into(), art: Arc::new(far) });
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Affine::IDENTITY });
+        let symbols = doc.symbol_boxes();
+        let enveloped = |n: Node| {
+            let points = [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)].map(craft_geom::Point::from).to_vec();
+            let kind = Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+            let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, ..Default::default() };
+            let frame = Box::new(Affine::IDENTITY);
+            let content = vec![Arc::new(n)];
+            Node::new(NodeId(2), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+        };
+        let measured = |n: Node| {
+            let drawn = crate::effects::expand_live_deep(Some(&doc), &n).geometric_bounds().unwrap();
+            (drawn, cull_bounds(&symbols, &n).unwrap())
+        };
+        let repeat = RepeatSpec::grid(vec![Arc::new(enveloped(image.clone()))], 0.0, 0.0);
+        let (drawn, culled) = measured(Node::new(NodeId(4), NodeKind::Repeat(repeat)));
+        assert!(culled.contains_rect(drawn), "copies: {culled:?} holds {drawn:?}");
+        let (drawn, culled) = measured(enveloped(image));
+        assert!((drawn.x0 - 100.0).abs() < 1.0 && (drawn.x1 - 200.0).abs() < 1.0, "{drawn:?}");
+        assert!(culled.contains_rect(drawn), "{culled:?} holds {drawn:?}");
+        let (drawn, culled) = measured(enveloped(instance));
+        assert!(drawn.x1 > 220.0, "{drawn:?}");
+        assert!(culled.contains_rect(drawn), "an instance: {culled:?} holds {drawn:?}");
+    }
+
     #[test]
     fn distorted_repeater_draws_culls_and_expands_random_effects_alike() {
         let doc = Document::new(400.0, 200.0);

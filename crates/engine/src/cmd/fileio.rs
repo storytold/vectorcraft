@@ -332,7 +332,7 @@ mod tests_psd;
 #[cfg(test)]
 mod tests_psdlayers;
 #[cfg(test)]
-mod tests_psdread;
+pub(crate) mod tests_psdread;
 #[cfg(test)]
 mod tests_psdslices;
 
