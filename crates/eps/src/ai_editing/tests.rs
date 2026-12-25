@@ -12,6 +12,7 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod copies;
 mod on_path;
 mod v14;
 
@@ -719,17 +720,21 @@ fn averages_lab_spot_stops_and_lab_type_strokes_read_back_as_the_same_color_in_a
         let (a, b) = (a.to_rgb(), b.to_rgb());
         [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0)
     };
-    // Every solid paint of the art read back, in order.
+    // Every solid paint of the art read back, in order. A compound path's members hold its paint
+    // again, so they aren't counted.
+    fn paints(n: &Node, out: &mut Vec<Color>) {
+        if let NodeKind::Path { .. } | NodeKind::Compound { .. } = n.kind {
+            out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
+                Paint::Solid { color, .. } => Some(*color),
+                _ => None,
+            }));
+            return;
+        }
+        n.children().into_iter().flatten().for_each(|c| paints(c, out));
+    }
     let solids = |doc: &Document| {
         let mut out = vec![];
-        read_back(doc).walk(|n| {
-            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-                out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
-                    Paint::Solid { color, .. } => Some(*color),
-                    _ => None,
-                }));
-            }
-        });
+        read_back(doc).layers.iter().for_each(|l| paints(l, &mut out));
         out
     };
     // A gradient along a stroke whose brush the document doesn't have: the stroke's outline in its
@@ -14945,9 +14950,9 @@ fn the_effects_beside_an_applied_pathfinder_effect_stay_live() {
     let operations = [
         ("pathfinder.divide", json!({}), false),
         ("pathfinder.outline", json!({}), false),
-        ("pathfinder.trim", json!({}), true),
-        ("pathfinder.merge", json!({}), true),
-        ("pathfinder.crop", json!({}), true),
+        ("pathfinder.trim", json!({"precision": 1.0}), true),
+        ("pathfinder.merge", json!({"precision": 1.0}), true),
+        ("pathfinder.crop", json!({"precision": 1.0}), true),
         ("pathfinder.add", json!({"precision": 1.0}), true),
         ("pathfinder.divide", json!({"precision": 1.0}), true),
         // Written with its traps beside the members.
@@ -15169,7 +15174,8 @@ fn an_applied_pathfinder_group_a_style_cannot_hold_is_warned_about() {
 #[test]
 fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
     use serde_json::json;
-    for (id, params) in [("pathfinder.trim", json!({})), ("pathfinder.merge", json!({})), ("pathfinder.add", json!({"precision": 1.0}))] {
+    let params = json!({"precision": 1.0});
+    for id in ["pathfinder.trim", "pathfinder.merge", "pathfinder.add"] {
         for shadow in [false, true] {
             let mut effects = vec![fx(id, params.clone())];
             effects.extend(shadow.then(drop_shadow));
@@ -15323,7 +15329,7 @@ fn an_applied_pathfinder_group_with_a_variable_keeps_its_binding() {
     use vectorcraft_doc::{Variable, VariableKind};
     for member in [false, true] {
         let mut doc = Document::new(200.0, 100.0);
-        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", serde_json::json!({"precision": 1.0})), drop_shadow()]);
         let g = with_hidden(&mut doc, g, "Unseen", false);
         let id = if member { g.children().unwrap().last().unwrap().id } else { g.id };
         put(&mut doc, g);

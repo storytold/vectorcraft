@@ -30,7 +30,7 @@ thread_local! {
 }
 
 /// The tools that change only the view: they neither autoscroll nor take the document's presses under a modal.
-const VIEW_TOOLS: [&str; 3] = ["hand", "zoom", "rotateView"];
+pub(super) const VIEW_TOOLS: [&str; 3] = ["hand", "zoom", "rotateView"];
 
 const BRACKETS: &[Chord] = &[Chord::plain(Key::OpenBracket), Chord::plain(Key::CloseBracket)];
 const BRACKETS_CURLY: &[Chord] = &[
@@ -465,6 +465,7 @@ impl CanvasTool for SessionTool<'_> {
             app.canvas.last_drag = None;
         }
         if sampler || !intercepted {
+            super::context_widget::landed(&mut app, &self.ctx, self.view);
             dispatch(&mut app, &ev, self.view);
             // An Alt-press that sizes the brush, and a press a running script refused, began no stroke.
             app.canvas.brush_press = app.session.tool_wants_ticks() && !app.session.script_running();
@@ -723,8 +724,8 @@ impl CanvasTool for SessionTool<'_> {
                     crate::dialogs::rearrange_artboards::cancel_placement(&mut app);
                     return true;
                 }
-                // And ends Compare Fonts.
-                if super::font_comparison::cancel(&mut app) {
+                // And ends Compare Fonts, or closes the Context widget.
+                if super::font_comparison::cancel(&mut app) || super::context_widget::close(&mut app) {
                     return true;
                 }
                 drop(app);
