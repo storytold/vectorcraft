@@ -67,30 +67,6 @@ fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
     }
 }
 
-/// The copies without 9-slice guides of placed documents' symbols that no art of `doc` shows, by name.
-/// They have no definition ([`Writer::symbols`]), so nothing in them takes a check.
-fn unshown_copies(doc: &Document) -> HashSet<&str> {
-    fn shows<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => f(symbol),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| f(&i.symbol)),
-            _ => {}
-        });
-    }
-    let (copies, own): (Vec<_>, Vec<_>) = doc.symbols.iter().partition(|s| doc.is_unsliced_copy(&s.name));
-    if copies.is_empty() {
-        return HashSet::new();
-    }
-    let mut unshown: HashMap<&str, &Node> = copies.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
-    let designs = doc.graph_designs.iter().map(|g| &g.art);
-    let roots = doc.layers.iter().chain(own.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art)).chain(designs);
-    let mut left: Vec<&Node> = roots.map(|n| &**n).collect();
-    while let Some(n) = left.pop() {
-        shows(n, &mut |name| left.extend(unshown.remove(name)));
-    }
-    unshown.into_keys().collect()
-}
-
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
 /// graphic style.
 pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
@@ -1882,7 +1858,8 @@ impl Writer<'_> {
         let mut others: Vec<Option<Rect>> = self.styled.values().filter(|n| warped_image(n)).map(|n| reach(n)).collect();
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
         let mut held = HashMap::new();
-        let unshown = unshown_copies(doc);
+        // A placed document's symbol copy that nothing shows has no definition ([`Self::symbols`]).
+        let unshown = doc.unshown_unsliced_copies();
         for s in doc.symbols.iter().filter(|s| !unshown.contains(s.name.as_str())) {
             let defined = self.symbol_envelopes(&s.name, Place { moved: true, in_symbol: true, nest: 1 }, &mut held);
             others.extend(std::iter::repeat_n(None, defined.min(limit.saturating_sub(others.len()))));
