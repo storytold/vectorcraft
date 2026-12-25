@@ -1689,6 +1689,107 @@ fn a_separation_without_the_memory_for_a_cmyk_images_inks_is_refused() {
     assert_eq!(planned(&d, usize::MAX).unwrap(), 4);
 }
 
+/// Only an image that prints refuses the separations for want of memory: a hidden one, one in a
+/// symbol, pattern or brush that nothing shown draws with, and the pixels under a color mask stop
+/// nothing.
+#[test]
+fn a_cmyk_image_that_does_not_print_refuses_no_separation() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::cmyk::with_image_room;
+    use vectorcraft_doc::color_mask::{ColorMask, MaskBackground, MaskMatch};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{NodeId, Symbol};
+    let inks = Inks::new(4, 4, flat([0, 102, 255, 0], 16)).unwrap();
+    let direct = image_doc(ImageBlob::cmyk_tiff(&inks).unwrap(), 4, 4);
+    let settings: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    let options = PrintOptions { settings, ..Default::default() };
+    let refused = |d: &Document| match with_image_room(63, || plan(d, &options).map(|p| p.plates.len())) {
+        Err(PdfError::NoPlateMemory) => true,
+        plates => {
+            assert_eq!(plates.unwrap(), 4);
+            false
+        }
+    };
+    let image = direct.layers[0].children().unwrap()[0].clone();
+    let mut bare = direct.clone();
+    Arc::make_mut(&mut bare.layers[0]).children_mut().unwrap().clear();
+    // `doc` with `n` in its layer.
+    let with = |doc: &Document, n: &Node| {
+        let mut d = doc.clone();
+        let n = Node { id: d.alloc_id(), ..n.clone() };
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        d
+    };
+    let hidden = |n: &Node| Node { visible: false, ..n.clone() };
+
+    let mut symbol = bare.clone();
+    symbol.symbols.push(Symbol { name: "Stamp".into(), dynamic: false, art: image.clone() });
+    // The art of a symbol draws when it is hidden itself.
+    let mut hidden_art = symbol.clone();
+    hidden_art.symbols[0].art = Arc::new(hidden(&image));
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+
+    let mut pattern = bare.clone();
+    pattern.patterns.push(PatternDef::new("Tile", vec![image.clone()]));
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+    let filled = Node::path(NodeId(0), square, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+
+    let mut brush = bare.clone();
+    let kind = BrushKind::Scatter(Scatter { art: Node::clone(&image), ..Default::default() });
+    vectorcraft_brush::store(&mut brush, &[Brush { name: "Leaves".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Leaves".into());
+    let stroked = Node::path(NodeId(0), shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()), look);
+
+    for (what, doc, art) in [
+        ("image", &bare, &*image),
+        ("symbol", &symbol, &instance),
+        ("hidden symbol art", &hidden_art, &instance),
+        ("pattern", &pattern, &filled),
+        ("brush", &brush, &stroked),
+    ] {
+        assert!(refused(&with(doc, art)), "{what}: the image prints");
+        assert!(!refused(&with(doc, &hidden(art))), "{what}: hidden art prints no image");
+        assert!(!refused(&with(doc, &Node::group(NodeId(0), vec![Arc::new(hidden(art))]))), "{what}: nor does it in a group");
+        assert!(!refused(doc), "{what}: nothing draws the image");
+    }
+
+    // Opacity masks and colorized images draw from the source pixels, also in a brush.
+    let mut colorized = Node::clone(&image);
+    colorized.extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+    let mut dimmed = Node::path(
+        NodeId(0),
+        shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    dimmed.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(&image), true)));
+    for (what, art) in [("colorized image", colorized), ("opacity mask", dimmed)] {
+        assert!(!refused(&with(&bare, &art)), "{what}");
+        let mut brush = bare.clone();
+        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+        vectorcraft_brush::store(&mut brush, &[Brush { name: "Leaves".into(), kind }]);
+        assert!(!refused(&with(&brush, &stroked)), "{what} in a brush");
+    }
+
+    let mut masked = Node::clone(&image);
+    masked.extras_mut().color_mask = Some(Box::new(ColorMask {
+        key: "masked".into(),
+        from: "img".into(),
+        background: MaskBackground::Colors,
+        colors: vec![[255, 255, 255]],
+        contiguous: false,
+        measure: MaskMatch::Distance,
+        tolerance: 10.0,
+        softness: 0.0,
+    }));
+    let mut shown = with(&bare, &masked);
+    assert!(refused(&shown), "without its masked pixels the image prints its own");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 0])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    shown.images.insert("masked".into(), ImageBlob::png(png.into_inner()));
+    assert!(!refused(&shown), "the masked pixels print instead");
+}
+
 /// The profile each transparency group of written PDF `bytes` blends in: its ICC-based space's
 /// profile, or `None` for DeviceCMYK.
 fn group_profiles(bytes: &[u8]) -> Vec<Option<Vec<u8>>> {

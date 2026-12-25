@@ -279,8 +279,8 @@ pub enum PdfError {
     /// The caller asked for the export to stop ([`vectorcraft_doc::cancel`]).
     #[error("cancelled")]
     Cancelled,
-    /// Separations of a document with an image whose own plates ([`vectorcraft_doc::separated`]) or
-    /// CMYK ink amounts there isn't enough memory for.
+    /// Separations that print an image whose own plates ([`vectorcraft_doc::separated`]) or CMYK ink
+    /// amounts there isn't enough memory for.
     #[error("there isn't enough memory for the ink plates of an image")]
     NoPlateMemory,
     #[error("cannot read PDF: {0}")]
