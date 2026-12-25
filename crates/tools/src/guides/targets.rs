@@ -1527,11 +1527,11 @@ impl Targets {
         if cx.guides {
             let (angled, square): (Vec<_>, Vec<_>) =
                 cx.doc.ruler_guides().into_iter().filter(|g| cx.doc.guide_shown(g)).partition(|g| g.slant().is_some());
-            self.rulers = square.iter().map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_span(g) }).collect();
+            self.rulers = square.iter().map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_effective_span(g) }).collect();
             self.ruler_lines = angled
                 .into_iter()
                 .map(|g| {
-                    let span = cx.doc.guide_span(&g);
+                    let span = cx.doc.guide_effective_span(&g);
                     (g, span)
                 })
                 .collect();

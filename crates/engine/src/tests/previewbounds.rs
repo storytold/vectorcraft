@@ -1767,11 +1767,12 @@ fn mirrored_preview_clamps_only_in_page_basis_unless_numeric_sizing_opts_out() {
 #[test]
 fn transform_review_rejects_a_preview_floor_that_would_put_area_type_out_of_range() {
     let mut s = session();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
     let area = json!({"x": 0, "y": 0, "size": 12, "area": {"width": 100, "height": 100}, "text": "Area type"});
     let id = NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap());
     preview(&mut s, false);
     let before = s.doc().unwrap().doc.node(id).unwrap().clone();
-    let mut params = json!({"basis": "page", "width": -0.001, "typeAreas": true, "origin": [3_999_900, 0]});
+    let mut params = json!({"basis": "page", "width": -0.001, "typeAreas": true, "origin": [999_950_000, 0]});
     s.begin_interaction("Set Bounds").unwrap();
     let err = s.preview("object.setBounds", &params).unwrap_err();
     assert!(err.to_string().contains("outside its allowed range"), "{err}");

@@ -203,7 +203,9 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     // Each window zooms by its own document's canvas and display, whichever window is current: the
     // root's zoom scheme is the current window's.
     let native_ppp = ui.ctx().pixels_per_point() / ui.ctx().zoom_factor();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, app.canvas_of(Some(win)));
+    let canvas_kind = app.canvas_of(Some(win));
+    let large = !canvas_kind.is_infinite() && app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind, large);
     let pressed = with_env(ui, |o| _ = o.values.set(scheme), |ui| show_document_body(app, ui, win, kind));
     let ctx = ui.ctx();
     app.spans.add_canvas(ctx.viewport_id(), ctx.cumulative_pass_nr(), craft::platform::clock::monotonic_ms() - t0);
@@ -235,7 +237,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let ppp = ui.ctx().pixels_per_point();
     let native_ppp = ppp / ui.ctx().zoom_factor();
     let canvas_kind = app.canvas_of(Some(win));
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind);
+    let large = !canvas_kind.is_infinite() && app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind, large);
     let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
     // A canvas made standard again brings the view back into the window's zoom range, including Display Print Size.
@@ -273,8 +276,14 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
     // window: it runs here with that display's zoom stops, which the canvas's own may not be.
     let mut moved = moved;
-    if let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
-        let layers = move || bounds;
+    let layers = move || bounds;
+    let (handled_fit_all, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, ppp, &scheme, |cv| {
+        crate::app::view::fit_all_in_window(app, win, cv, ppp, &scheme)
+    });
+    if ease {
+        moved = Some(ViewMove::Ease(given));
+    }
+    if !handled_fit_all && let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
         if request.command().apply(&mut cv, &target, Some(&layers), ppp, &scheme) && matches!(request, ViewRequest::Command(_)) {
             moved = Some(ViewMove::Ease(given));
         }
@@ -827,6 +836,46 @@ pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomSchem
 /// They start wherever the topmost and leftmost of those are, which may be above or left of the first artboard.
 pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
     all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))
+}
+
+/// Applies queued `FitOnScreen` requests in exact queue order (running any earlier queued
+/// requests first so a later `FitOnScreen` wins over an earlier `FitArtboard`). Leaves a
+/// `FitOnScreen` request unconsumed when `fit_all` returns `false`.
+pub(crate) fn apply_queued_fit_on_screen(
+    queued: &mut Vec<ViewRequest>,
+    cv: &mut CanvasView,
+    target: &ViewTarget,
+    layers: &dyn Fn() -> Option<Rect>,
+    ppp: f32,
+    scheme: &craft::behavior::ZoomScheme,
+    mut fit_all: impl FnMut(&mut CanvasView) -> bool,
+) -> (bool, bool) {
+    let mut handled = false;
+    let mut ease = false;
+    let mut i = 0;
+    while i < queued.len() {
+        let request = queued[i];
+        if request.command() == ViewCommands::FitOnScreen {
+            for earlier in queued.drain(..i) {
+                if earlier.command().apply(cv, target, Some(&layers), ppp, scheme) && matches!(earlier, ViewRequest::Command(_)) {
+                    ease = true;
+                }
+            }
+            if fit_all(cv) {
+                queued.remove(0);
+                if matches!(request, ViewRequest::Command(_)) {
+                    ease = true;
+                }
+                handled = true;
+                i = 0;
+                continue;
+            }
+            i = 1;
+            continue;
+        }
+        i += 1;
+    }
+    (handled, ease)
 }
 
 #[cfg(test)]

@@ -208,6 +208,9 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         keep_case_selection(app, selected, done);
     }
     if let Err(e) = r {
+        if e.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+            crate::dialogs::confirm::tell(app, &e, "");
+        }
         // The command runner records the status update for Use Profile Defaults.
         if id != "file.newProfiles.applyDefaults" {
             app.status(e);

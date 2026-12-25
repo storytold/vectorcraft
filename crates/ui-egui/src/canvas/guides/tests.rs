@@ -111,3 +111,39 @@ fn pixel_grid_shows_in_pixel_preview_from_600_percent() {
     app.session.execute("prefs.set", &json!({"key": "showPixelGrid", "value": false})).unwrap();
     assert!(pixel_grid(&app, None).is_none(), "the preference is off");
 }
+
+/// Canvas guides stop at the drawing area boundary instead of extending infinitely.
+#[test]
+fn canvas_guides_use_drawing_area_span() {
+    let mut app = app();
+    app.session.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    app.session.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
+    let da = app.session.active().unwrap().doc.drawing_area();
+    let (guides, _, _) = shown_of(&app).unwrap();
+    let v = guides.iter().find(|g| g.along == Axis::Y).unwrap();
+    let h = guides.iter().find(|g| g.along == Axis::X).unwrap();
+    assert_eq!(v.span, Some((da.y0, da.y1)));
+    assert_eq!(h.span, Some((da.x0, da.x1)));
+}
+
+/// Angled canvas guides use the projected drawing area span on standard canvases and `None` on infinite canvases.
+#[test]
+fn angled_canvas_guide_uses_drawing_area_span_and_none_on_infinite() {
+    let mut app = app();
+    let t = tokens();
+    app.session.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
+    app.session.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    app.session.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    let st = app.session.active().unwrap();
+    let expected = st.doc.guide_effective_span(&st.doc.ruler_guides()[0]);
+    assert!(expected.is_some());
+    let lines = super::angled(&app, st, &t);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].span, expected);
+
+    app.session.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    let st_inf = app.session.active().unwrap();
+    let lines_inf = super::angled(&app, st_inf, &t);
+    assert_eq!(lines_inf.len(), 1);
+    assert_eq!(lines_inf[0].span, None);
+}

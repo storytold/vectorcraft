@@ -354,6 +354,7 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
         x += width + 40.;
     }
     doc.unknown.insert(KEY.into(), json!({"family": family, "baseline": baseline, "features": features}));
+    doc.recenter_canvas();
     Ok(doc)
 }
 
@@ -898,6 +899,20 @@ mod tests {
         let path = BezPath::from_svg(svg_path).map_err(|error| error.to_string())?;
         assert!((path.bounding_box().x0 + 72.0).abs() < 0.01);
         assert!((path.control_box().x0 + 96.0).abs() < 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn import_recenters_drawing_area_on_glyph_artboards() -> std::result::Result<(), String> {
+        let path = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 Z").map_err(|error| error.to_string())?;
+        let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let letters: [char; 26] = std::array::from_fn(|i| char::from(b'A' + i as u8));
+        let source = Letters::from(letters.map(|ch| (ch, (path.clone(), 600))));
+        let bytes = export(&source, "Recenter Proof", "", "otf")?;
+        let doc = import(&bytes, chars)?;
+        assert_eq!(doc.artboards.len(), chars.len());
+        assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+        assert!(doc.artboards.iter().all(|b| doc.artboard_fits_drawing_area(b.rect)));
         Ok(())
     }
 }

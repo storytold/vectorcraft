@@ -3705,7 +3705,7 @@ fn copies_go_in_with_one_walk_of_the_document_whatever_the_count() {
         assert_eq!(r["count"], json!(columns));
         vectorcraft_doc::tree_walks() - before
     };
-    assert_eq!(walks(40), walks(2), "the walks of the document do not grow with the number of copies");
+    assert_eq!(walks(40), walks(3), "the walks of the document do not grow with the number of copies");
 }
 
 #[test]

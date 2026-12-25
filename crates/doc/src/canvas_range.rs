@@ -293,6 +293,11 @@ impl Document {
             self.ruler_origin = Point::ZERO;
             gone.ruler_origin = true;
         }
+        if let Some(c) = self.canvas_center
+            && !(in_range(c.x, limit) && in_range(c.y, limit))
+        {
+            self.recenter_canvas();
+        }
         gone
     }
 }
@@ -649,5 +654,15 @@ mod tests {
         let left = d.ruler_guides();
         assert_eq!(left.len(), 33);
         assert!(left.iter().all(|g| g.pos == 5.0));
+    }
+
+    #[test]
+    fn drop_beyond_canvas_resets_invalid_canvas_center() {
+        for bad in [Point::new(f64::NAN, 0.0), Point::new(f64::INFINITY, 10.0), Point::new(MAX_COORD + 1.0, 0.0)] {
+            let mut d = Document::new(200.0, 100.0);
+            d.canvas_center = Some(bad);
+            d.drop_beyond_canvas();
+            assert_eq!(d.canvas_center, Some(Point::new(100.0, 50.0)), "bad center {bad:?} should reset to artboard center");
+        }
     }
 }

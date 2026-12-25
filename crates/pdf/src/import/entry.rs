@@ -731,6 +731,7 @@ fn read_opened(
     warn_missing_fonts(&mut b, &doc);
     doc.fix_next_id();
     doc.reserve_ids(b.next);
+    doc.recenter_canvas();
 
     let mut warnings = b.warnings;
     warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));

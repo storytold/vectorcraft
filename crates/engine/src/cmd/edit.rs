@@ -755,6 +755,9 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
         s.drop_plugin_tool_gesture();
         return Ok(());
     }
+    if s.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| it.rejected.is_some())) {
+        return s.cancel_interaction();
+    }
     let typing = typing_in_progress(s);
     match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {

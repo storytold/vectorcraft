@@ -1979,6 +1979,7 @@ impl Session {
             shown_stop: None,
             text_place: None,
             text_place_on_baseline: None,
+            rejected: None,
         });
         Ok(())
     }
@@ -2028,6 +2029,7 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
         let before_item = self.active_appearance_item.clone();
@@ -2199,6 +2201,8 @@ impl Session {
             it.copy_shown |= it.preview_copied && !feeds_samples;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
+            // If it was rejected for leaving the drawing area, record the error so committing the
+            // drag alerts the user instead of silently dropping it.
             it.preview = r.as_ref().ok().filter(|result| !crate::command_sets::svg_source_unchanged(cmd, result)).map(|_| (cmd.to_string(), params));
             it.preview_warn_on_snap = it.preview.is_some() && warn_on_snap;
             it.preview_queued = false;
@@ -2206,6 +2210,9 @@ impl Session {
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
+                it.rejected = r.as_ref().err().map(|e| e.to_string()).filter(|m| m == crate::interaction::OFF_DRAWING_AREA_ERR);
+            } else {
+                it.rejected = None;
             }
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
@@ -2334,6 +2341,9 @@ impl Session {
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
+        if let Some(err) = it.rejected.take() {
+            return Err(EngineError::Other(err));
+        }
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
             st.history.follow_current(&st.doc);

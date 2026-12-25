@@ -3166,9 +3166,13 @@ impl Session {
                             }
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
-                                failure = Some(e);
+                                let off_area = e.to_string() == crate::interaction::OFF_DRAWING_AREA_ERR;
                                 self.cancel_interaction()?;
                                 self.tell_plugin_tool_refused(&cmd);
+                                if off_area {
+                                    return Err(e);
+                                }
+                                failure = Some(e);
                                 continue;
                             }
                         }
