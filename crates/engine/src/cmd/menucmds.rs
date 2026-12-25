@@ -11,12 +11,14 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::text::wrap_outline_units;
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
 use super::newdoc::{side_error, side_in_range};
+use super::textwrap_results::pieces_keep;
 use super::{
     CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
     has_selected_member, has_selection, number_or, switch_or,
@@ -1404,6 +1406,16 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
         let gid = d.alloc_id();
         let mut g = Node::group(gid, tiles);
         g.name = Some("Object Mosaic".into());
+        // Tiles with spacing between them have no room for type inside, and a negative offset takes
+        // from all sides of each.
+        let spaced = gx > 0.0 || gy > 0.0;
+        if let Some(source) = d.node(id)
+            && let Some(wrap) = source.extras().wrap
+            && !(spaced && (wrap.invert || wrap.offset < 0.0))
+            && pieces_keep(wrap, g.children().map(Vec::as_slice).unwrap_or_default(), wrap_outline_units(source))
+        {
+            g.take_text_wrap(source);
+        }
         d.insert(par, idx + 1, g)?;
         if delete {
             d.remove(id)?;

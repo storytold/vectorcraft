@@ -4,6 +4,7 @@ use craft_geom::{Point, SubPath};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{GradientKind, GradientPaint};
 
+use super::super::textwrap_results::{is_wrap_object, shows_wrap_object};
 use super::analysis::{draws_image, effects_bounds, effects_carry, effects_grid, has_effects, has_outward_contour, masked, reach};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes,
@@ -251,6 +252,13 @@ pub(super) struct Builder<'a> {
     pub(super) clip_of: Vec<Option<usize>>,
     /// The clipping path of the clip group being built.
     pub(super) clip: Option<usize>,
+    /// Per shape, whether it is part of a wrap object, one with text wrap options; false for
+    /// clipping paths.
+    pub(super) wraps: Vec<bool>,
+    /// The options of the art being built count.
+    pub(super) counts_wraps: bool,
+    /// Building the art of a wrap object.
+    pub(super) in_wrap: bool,
     /// Building a CMYK document's art.
     pub(super) cmyk: bool,
     /// The pixels the art's effects run on.
@@ -277,13 +285,22 @@ impl Builder<'_> {
         self.gradient_art.push(kind.is_gradient());
         self.gradient_paths.push(None);
         self.clip_of.push(self.clip);
+        self.wraps.push(self.in_wrap);
         Some(self.shapes.len() - 1)
     }
 
-    /// The shape that stands for all of `n`: the rectangle it can paint in.
+    /// Whether part of a wrap object lies in the region `sources` cover (ascending), also under
+    /// opaque art, where type runs around it too.
+    pub(super) fn region_wraps(&self, sources: &[usize]) -> bool {
+        sources.iter().any(|&i| self.wraps[i] && !self.hidden(i, sources))
+    }
+
+    /// The shape that stands for all of `n`: the rectangle it can paint in. It is part of a wrap
+    /// object when one shows in `n`.
     fn bounds_shape(&mut self, n: &Node, kind: Kind) -> Option<usize> {
         let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, kind)?;
         self.gapped[shape] = true;
+        self.wraps[shape] |= self.counts_wraps && shows_wrap_object(n);
         Some(shape)
     }
 
@@ -359,6 +376,7 @@ impl Builder<'_> {
         for i in (0..hidden.len()).filter(|&i| hidden[i]) {
             self.shapes[i].path = PathData::default();
             self.gradient_art[i] = false;
+            self.wraps[i] = false;
         }
     }
 
@@ -466,6 +484,14 @@ impl Builder<'_> {
     }
 
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
+        let outer = self.in_wrap;
+        self.in_wrap |= self.counts_wraps && is_wrap_object(n);
+        let elem = self.elem_of(n);
+        self.in_wrap = outer;
+        elem
+    }
+
+    fn elem_of(&mut self, n: &Node) -> Option<Elem> {
         if !n.visible || n.is_guide() {
             return None;
         }
@@ -492,7 +518,11 @@ impl Builder<'_> {
                         let (first, rest) = children.split_first()?;
                         // Nothing to clip by hides the clipped art.
                         let (bp, rule) = effects::clip_outline(first)?;
-                        (Some(self.shape(PathData::from_bezpath(&bp), rule, Kind::Vector)?), rest)
+                        let clip = self.shape(PathData::from_bezpath(&bp), rule, Kind::Vector)?;
+                        self.wraps[clip] = false;
+                        // Type runs around a clipping path with options as around what it clips.
+                        self.in_wrap |= self.counts_wraps && shows_wrap_object(first);
+                        (Some(clip), rest)
                     } else {
                         (None, &children[..])
                     };

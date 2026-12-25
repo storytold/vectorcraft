@@ -22548,6 +22548,16 @@ Release gives them back, tracing again gives them to a smaller result, and Expan
 `object.textWrap.options` and `object.textWrap.release` on an Image Trace object take them off that image. These rules
 are VectorCraft's own.
 
+An Object Mosaic has the options of its image, whether the image stays or not. A Vector Halftone has the options that
+type runs around all of its source art with, on the group of dots. It has none when they differ, when some of the art has
+none, or with Invert Wrap or a negative offset. When Flatten Transparency makes one group of several objects, the group
+keeps the options that all of the wrap objects in them have, and has none when these differ. Type runs around the regions
+and the image that part of a wrap object lies in, also under opaque art, unless one opaque fill covers all of that
+object. They are in a group of their own that has the options, over the regions of other art. An area without paint, such
+as the inside of an object with only a stroke, is open to type. The limit of 20,000 above holds for these groups too. A
+mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a mosaic or
+flattened group of several pieces with more than 800 anchors and subpaths. These rules are VectorCraft's own.
+
 ### Vertical alignment
 
 `text.areaOptions {verticalAlign: top|center|bottom|justify}` (Area Type Options › Align) places the lines of each

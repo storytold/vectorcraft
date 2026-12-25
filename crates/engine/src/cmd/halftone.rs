@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Document, Node};
+use vectorcraft_doc::{Document, Node, TextWrap};
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, read, uncut_strokes};
 use vectorcraft_render::effects::addons::halftone::{
     DotShape, Halftone, INKS, Ink, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, Screening, ScreeningSettings, dot_nodes,
@@ -19,6 +19,7 @@ use vectorcraft_render::effects::addons::halftone::{
 
 use super::edit::selected_roots;
 use super::menucmds::whole_or;
+use super::textwrap_results::{pieces_keep, set_wrap_alone, shared_by_all, wrapped_units};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, color_value, has_selection, number_or, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -181,6 +182,14 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
         let gid = d.alloc_id();
         let mut g = Node::group(gid, children);
         g.name = Some("Vector Halftone".into());
+        // Kept objects still have their outlines, so the dots add to them.
+        let sources: Vec<&Node> = roots.iter().filter_map(|r| d.node(*r)).collect();
+        let source_units = if keep { 0 } else { wrapped_units(sources.iter().copied()) };
+        let pieces = g.children().map(Vec::as_slice).unwrap_or_default();
+        // No line of type fits inside a dot, and a negative offset takes from all sides of each.
+        let fits = |w: &TextWrap| !w.invert && w.offset >= 0.0 && pieces_keep(*w, pieces, source_units);
+        let wrap = shared_by_all(sources.iter().copied()).filter(fits);
+        set_wrap_alone(&mut g, wrap);
         if keep {
             let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
             d.insert(par, idx + 1, g)?;
