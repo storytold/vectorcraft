@@ -7487,14 +7487,19 @@ fn transform_items(art: &mut Node, doc: Option<&Document>) {
     for_each_leaf(art, &mut |leaf| transform_item_leaf(leaf, max, &mut used, doc));
 }
 
-/// Path or compound path `n` as [`transform_items`] makes it into a group; `None` when it stays one object.
+/// Path or compound path `n` as [`transform_items`] makes it into a group; `None` when it stays one
+/// object. A Pathfinder effect of `n` does not combine the pieces ([`Node::take_effects_on_pieces`]).
 pub(crate) fn item_pieces(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if !n.appearance.items.iter().any(item_makes_piece) {
         return None;
     }
     let mut art = n.clone();
     transform_items(&mut art, doc);
-    matches!(art.kind, NodeKind::Group { .. }).then_some(art)
+    if !matches!(art.kind, NodeKind::Group { .. }) {
+        return None;
+    }
+    art.take_effects_on_pieces(n);
+    Some(art)
 }
 
 /// Is `e` an effect that makes a fill's or stroke's piece of a path an object of its own: a

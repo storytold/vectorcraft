@@ -141,10 +141,11 @@ impl Node {
         if three_d(&self.appearance.effects) { self.effects_as_group() } else { self.appearance.effects_on_art() }
     }
 
-    /// Give this group of flat pieces the effects of `from`, the object they are pieces of
-    /// ([`Self::effects_on_pieces`]), marked so that a Pathfinder effect among them combines only
-    /// faces ([`crate::NodeExtras::object_pieces`]).
-    pub(crate) fn take_effects_on_pieces(&mut self, from: &Node) {
+    /// Give this group of flat pieces the effects of `from`, the object they are pieces of: all of
+    /// them with a visible 3D effect on the object itself, otherwise the ones that go on its art
+    /// ([`Appearance::effects_on_art`]). The group is marked so that a Pathfinder effect among them
+    /// combines only faces ([`crate::NodeExtras::object_pieces`]).
+    pub fn take_effects_on_pieces(&mut self, from: &Node) {
         self.appearance.effects.clear();
         self.add_effects_on_pieces(from);
     }

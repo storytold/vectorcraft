@@ -951,6 +951,26 @@ mod tests {
         assert_drawn_alike(&drawn("Effect"), &drawn("Moved"), "with an effect of the object");
     }
 
+    /// A Pathfinder effect of a path does not combine its fills in an envelope either, when the
+    /// Transform effect of one makes them objects on the plane of an instance.
+    #[test]
+    fn envelopes_keep_the_fills_of_a_path_apart_that_its_pathfinder_effect_leaves_alone() {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let still = look.items[0].clone();
+        look.items[0].effects_mut().push(effect("distort.transform", serde_json::json!({"moveH": 10, "strokes": true})));
+        look.items.push(still);
+        let plain = square(31, look);
+        let mut united = plain.clone();
+        united.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        let group = |n: Node| Node::group(NodeId(30), vec![Arc::new(n)]);
+        let doc = doc_with_symbols(vec![("Plain", group(plain)), ("United", group(united))]);
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let drawn = |symbol: &str| bent(&doc, on_plane(instance(10, symbol)), options);
+        assert!(boxes(&drawn("Plain")).len() > 1, "the fills are objects of their own");
+        assert_drawn_alike(&drawn("United"), &drawn("Plain"), "with a Pathfinder effect of the path");
+    }
+
     /// The geometry effect of a painted clipping path in the symbol of an instance in perspective
     /// reshapes its region and its stroke alike, both after the plane draws the path.
     #[test]

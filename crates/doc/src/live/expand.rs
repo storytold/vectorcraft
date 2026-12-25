@@ -820,15 +820,21 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
 type Cells = (Range<usize>, Range<usize>);
 
 /// The cells of image `n` (`im`), cut into `k`² cells, that reach into the box, in its pixels, of
-/// `shown`, a triangle of the page before the warp. `None`, for all of them, when the image is
-/// distorted ([`Node::image_quad`]) or its placement has no inverse.
+/// `shown`, a triangle of the page before the warp. `None`, for all of them, when the image's
+/// placement or distortion ([`Node::image_map`]) has no inverse or does not reach a corner of `shown`.
 fn cells_in(n: &Node, im: &ImageObject, k: usize, shown: [Point; 3]) -> Option<Cells> {
-    let det = im.xf.determinant();
-    if n.is_distorted_image() || !det.is_finite() || det == 0.0 {
-        return None;
-    }
-    let to_pixels = im.xf.inverse();
-    let [p, q, r] = shown.map(|p| to_pixels * p);
+    let [p, q, r] = if n.is_distorted_image() {
+        let to_pixels = n.image_map()?.inverse()?;
+        let [p, q, r] = shown.map(|p| to_pixels.apply(p));
+        [p?, q?, r?]
+    } else {
+        let det = im.xf.determinant();
+        if !det.is_finite() || det == 0.0 {
+            return None;
+        }
+        let to_pixels = im.xf.inverse();
+        shown.map(|p| to_pixels * p)
+    };
     let b = Rect::from_points(p, q).union_pt(r);
     if !b.is_finite() {
         return None;
@@ -3124,7 +3130,7 @@ mod tests {
 
     /// A piece of a warped image in flat art shows the same cells of the image in an envelope as the
     /// same piece placed on the page by the affine map of the plane: those that its triangle reaches
-    /// into. A plane that distorts the image leaves all of its cells.
+    /// into. A plane that distorts the image leaves the same cells.
     #[test]
     fn an_image_piece_on_a_plane_is_cut_where_its_clip_shows_it() {
         let triangle = [(22.0, 12.0), (43.0, 12.0), (43.0, 33.0)].map(Point::from);
@@ -3194,8 +3200,9 @@ mod tests {
                 assert!(off < 1e-6, "{what}: {xf:?}, not {want_xf:?}");
             }
         }
-        let distorted = pieces(on_plane(piece(), Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
-        assert_eq!(distorted.len(), 200, "every cell of an image that the plane distorts");
+        // Drawn at x / (1 + x / 100), the triangle's corner at 43 is at 30, where the flat image has other cells.
+        let distorted = pieces(on_plane(piece(), Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]])));
+        assert_eq!(distorted.len(), 18, "the same cells of an image that the plane distorts");
     }
 
     #[test]
