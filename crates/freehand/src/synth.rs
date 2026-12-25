@@ -1025,6 +1025,28 @@ pub fn with_pict_header(picture: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(pack_at(&[("Data", data.0)], 0, 0, 8))
 }
 
+/// A MacBinary II file called `name` (at most 63 bytes are kept) that holds `data` and a short
+/// resource fork, each padded to 128 bytes.
+pub fn macbinary(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let name = &name[..name.len().min(63)];
+    let resources = [0x5A; 40];
+    let mut file = vec![0; 128];
+    file[1] = name.len() as u8;
+    file[2..2 + name.len()].copy_from_slice(name);
+    file[65..73].copy_from_slice(b"AGD6FH11");
+    file[83..87].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    file[87..91].copy_from_slice(&(resources.len() as u32).to_be_bytes());
+    // The version that wrote the file and the oldest one that can read it.
+    file[122..124].fill(129);
+    let checksum = crate::macbinary::crc16(&file[..124]);
+    file[124..126].copy_from_slice(&checksum.to_be_bytes());
+    for fork in [data, &resources] {
+        file.extend_from_slice(fork);
+        file.resize(file.len().next_multiple_of(128), 0);
+    }
+    file
+}
+
 /// The same drawing as [`demo`], stored with the layout of FreeHand `version` (8, 9, 10 or 11).
 pub fn demo_at(version: u8) -> Vec<u8> {
     let version = version.clamp(8, 11);
@@ -1160,6 +1182,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds: Vec<_> = (8..=11).map(|v| (format!("demo-v{v}.fh"), demo_at(v))).collect();
     seeds.extend([
         ("hidden.fh".into(), hidden_layer()),
+        ("macbinary.fh".into(), macbinary(b"Drawing", &demo_at(11))),
         ("content.fh".into(), content_fill()),
         ("empty-group.fh".into(), empty_group_and_content_fill()),
         ("nested.fh".into(), nested_groups(4)),

@@ -63,11 +63,54 @@ impl Exporter<'_> {
     pub(super) fn blends_with_paper(&self, page: Rect, room: u64) -> bool {
         Search::new(self, Sought::Blending, room).layers(page)
     }
+
+    /// Whether `n`, a full opacity object that is not a container of members ([`draws_members`]),
+    /// is to be drawn in an isolated group: it isolates blending, and one of its fills or strokes,
+    /// or the art it draws, blends. It also is when the search runs out of the objects it may visit.
+    #[inline(never)]
+    pub(super) fn isolates_paints(&self, n: &Node) -> bool {
+        if !n.isolate || n.opacity < 1.0 || draws_members(n) {
+            return false;
+        }
+        if paints_blend(n) || !draws_art(n) {
+            return paints_blend(n);
+        }
+        let mut open = n.clone();
+        (open.isolate, open.blend, open.visible) = (false, BlendMode::Normal, true);
+        let mut search = Search::new(self, Sought::Blending, self.symbol_limit.saturating_sub(self.symbol_nodes));
+        search.pattern_depth = self.pattern_depth;
+        search.node(&open, Some(TILE_PAGE), At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
+    }
+
+    /// Whether blending in `art`, the art of an opacity mask, reaches what the mask draws below it. The
+    /// art counts as visible.
+    pub(super) fn mask_art_blends(&self, art: &Node) -> bool {
+        let room = self.symbol_limit.saturating_sub(self.symbol_nodes);
+        Search::new(self, Sought::Blending, room).root(art, None, At::default())
+    }
 }
 
-/// Whether the object opens an isolated group.
-fn isolates(n: &Node) -> bool {
-    (n.isolate && n.is_container() && !matches!(n.kind, NodeKind::Compound { .. })) || (n.opacity < 1.0 && (n.isolate || !n.blends_through()))
+/// Whether the object is drawn as members of its own. The members of a compound path are one shape.
+pub(super) fn draws_members(n: &Node) -> bool {
+    n.is_container() && !matches!(n.kind, NodeKind::Compound { .. })
+}
+
+/// Whether blending inside the object stays inside it. The writer draws one that is not a container
+/// in a group when something inside blends ([`Exporter::isolates_paints`]).
+pub(super) fn isolates(n: &Node) -> bool {
+    n.isolate || (n.opacity < 1.0 && !n.blends_through())
+}
+
+/// Whether a fill or stroke of the object, or of its type path, blends. A stroke without a width and
+/// a paint at opacity 0 draw nothing, nor does the fill of a symbol instance, which stains the
+/// symbol's art.
+fn paints_blend(n: &Node) -> bool {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return false;
+    }
+    let has_width = |i: &AppearanceItem| !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
+    let drawn = |i: &AppearanceItem| i.visible() && i.opacity() > 0.0 && !i.paint().is_none() && has_width(i);
+    n.appearance.items.iter().any(|i| drawn(i) && i.blend() != BlendMode::Normal) || n.type_path_shape().is_some_and(|shape| paints_blend(&shape))
 }
 
 /// Whether the object draws more than its own shape and plain paints: members it places or clips,
@@ -414,10 +457,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 layer.shows_own_transparency()
             }
             Sought::Transparency => n.shows_own_transparency(),
-            Sought::Blending => {
-                let members = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
-                n.blend != BlendMode::Normal || (!members && !isolates(n) && n.blends_through())
-            }
+            Sought::Blending => n.blend != BlendMode::Normal || (!draws_members(n) && !isolates(n) && paints_blend(n)),
         }
     }
 

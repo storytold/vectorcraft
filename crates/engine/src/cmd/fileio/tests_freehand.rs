@@ -337,6 +337,19 @@ fn freehand_is_readable_and_not_writable() {
 }
 
 #[test]
+fn a_freehand_drawing_in_a_macbinary_file_opens_by_any_name() {
+    let file = vectorcraft_freehand::synth::macbinary(b"Drawing", &vectorcraft_freehand::synth::demo_at(11));
+    for name in ["drawing.fh11", "renamed.bin"] {
+        let mut s = Session::new();
+        let opened = open_bytes(&mut s, name, &file, None).unwrap();
+        assert_eq!(opened["format"], "freehand", "{name}");
+    }
+    // The same wrapper around something else is not taken for a drawing.
+    let other = vectorcraft_freehand::synth::macbinary(b"FreeHand11 notes", b"plain text");
+    assert!(detect("renamed.bin", &other).is_none());
+}
+
+#[test]
 fn incomplete_freehand_tails_stop_at_the_probe_even_with_a_pict_frame() {
     use std::io::Cursor;
     let frame = [0, 0, 0, 0, 0, 0, 0, 100, 0, 100, 0x11, 1, 0xff];

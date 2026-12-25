@@ -239,9 +239,13 @@ pub(super) fn reads_outside(n: &Node) -> bool {
 }
 
 /// The [`Content::bounds`] of `n`, drawn through its art, under a Rasterize effect: its
-/// [`drawn_bounds`] and the brush art of the objects in it.
+/// [`drawn_bounds`] and the brush art of the objects in it. The image is as large as this box, so
+/// symbol instances are measured as they place their art ([`SymbolBoxes::unmeasured`]). The boxes a
+/// frame culls with ([`SymbolBoxes::quick`]) only estimate a scaled or turned instance, with room for
+/// the miter limit around the strokes in its art.
 pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    craft_geom::union_opt(drawn_bounds(symbols, n), brush_art_bounds_before_raster(symbols, n))
+    let drawn = drawn_bounds(&symbols.unmeasured(), n);
+    craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))
 }
 
 /// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset), as an exact

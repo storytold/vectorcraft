@@ -11,6 +11,7 @@ mod arrow;
 mod container;
 mod cursor;
 mod mac;
+mod macbinary;
 mod model;
 mod records;
 #[cfg(any(test, feature = "synth"))]
