@@ -321,7 +321,7 @@ impl<'a> Scene<'a> {
                 self.shape(n, &bp, *rule);
             }
             NodeKind::Text(_) => {
-                if let Some(o) = vectorcraft_effects::outline_text(n) {
+                if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                     self.node(&o, true);
                     if self.painted > painted {
                         self.warn(TEXT_OUTLINES);
