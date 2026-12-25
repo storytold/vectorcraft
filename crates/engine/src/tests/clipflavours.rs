@@ -132,6 +132,45 @@ fn exported_pdf_pastes_back_as_vectors() {
     assert!(t.execute("clipboard.importPdf", &json!({})).is_err());
 }
 
+/// The copied PDF is drawn with the copied document's color mode and raster effects resolution, also
+/// when the copy comes from another VectorCraft: its transparency blends in CMYK for a CMYK document,
+/// and a drop shadow has the document's pixels per inch. The document pasted into keeps its own.
+#[test]
+fn a_copied_pdf_has_the_documents_color_mode_and_effect_resolution() {
+    let shadowed = |mode: &str, ppi: u32| {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300, "colorMode": mode, "rasterEffectsPpi": ppi}));
+        run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 40}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow"}));
+        run(&mut s, "edit.copy", json!({}));
+        s
+    };
+    // The PDF's text, and the width of the widest image in it.
+    let read = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).collect::<String>();
+        let widest = text.split("/Width ").skip(1).map(|t| digits(t).parse::<u32>().expect("a width")).max().expect("the shadow's image");
+        (text, widest)
+    };
+    let pdf = |s: &mut Session| read(&decode(&run(s, "clipboard.exportPdf", json!({}))));
+    const CMYK_GROUP: &str = "/S/Transparency/CS/DeviceCMYK";
+    let (rgb, coarse) = pdf(&mut shadowed("rgb", 72));
+    assert!(!rgb.contains(CMYK_GROUP));
+    let mut s = shadowed("cmyk", 300);
+    let (cmyk, fine) = pdf(&mut s);
+    assert!(cmyk.contains(CMYK_GROUP));
+    assert!(fine > 3 * coarse, "{fine} px at 300 ppi, {coarse} px at 72 ppi");
+    // Through the private flavour, as another VectorCraft reads the copy.
+    let mut other = session();
+    other.clipboard = crate::cmd::clipboard::Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+    let (again, width) = pdf(&mut other);
+    assert!(again.contains(CMYK_GROUP));
+    assert_eq!(width, fine);
+    run(&mut other, "edit.paste", json!({}));
+    let doc = &other.doc().unwrap().doc;
+    assert_eq!((doc.color_mode, doc.raster_effects_ppi), (vectorcraft_doc::ColorMode::Rgb, 72.0));
+}
+
 #[test]
 fn the_png_and_pdf_say_when_an_image_or_a_font_is_missing() {
     const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
@@ -749,6 +788,20 @@ fn a_copy_with_a_large_image_offers_no_svg_text() {
         let svg = s.clipboard_flavours().into_iter().find(|f| f.mime == SVG).unwrap();
         assert!(String::from_utf8_lossy(&svg.data).contains("data:image/png;base64,"));
         run(&mut s, "edit.clear", json!({}));
+    }
+    // An effect drawn as pixels puts an image in the markup that the document doesn't hold: at a
+    // high resolution it counts the same.
+    for (ppi, text) in [(300, false), (72, true)] {
+        let mut e = Session::new();
+        run(&mut e, "file.new", json!({"width": 400, "height": 300, "rasterEffectsPpi": ppi}));
+        let png = vectorcraft_format::base64_encode(&noise_png(300));
+        run(&mut e, "clipboard.importImage", json!({"dataBase64": png}));
+        run(&mut e, "edit.paste", json!({}));
+        run(&mut e, "effect.apply", json!({"effect": "sharpen.unsharpMask"}));
+        run(&mut e, "edit.copy", json!({}));
+        let svg = e.clipboard_svg().unwrap();
+        assert_eq!(svg.len() > 1_500_000, !text, "{ppi} ppi: {} bytes of SVG", svg.len());
+        assert_eq!(mimes(&e).contains(&TEXT), text, "{ppi} ppi");
     }
     // Vector art of more than 1 MiB of SVG keeps its text: only embedded images count.
     let rects: String =

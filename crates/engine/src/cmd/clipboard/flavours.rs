@@ -227,6 +227,11 @@ const MAX_TEXT: usize = 1 << 20;
 /// data than this offers its SVG under its own type and its PNG, not as text.
 const COPY_TEXT_IMAGE_BYTES: usize = 1 << 20;
 
+/// Bytes of the images SVG markup `svg` embeds as base64.
+fn embedded_image_bytes(svg: &str) -> usize {
+    svg.split(";base64,").skip(1).map(|t| t.find('"').unwrap_or(t.len()) / 4 * 3).sum()
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -356,7 +361,7 @@ impl Clipboard {
     /// none or they have no extent).
     fn cropped(&self) -> Option<(Document, craft_geom::Rect)> {
         let b = self.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
-        Some((fileio::with_single_artboard(self.to_document(), b, "Clipboard"), b))
+        Some((fileio::with_single_artboard(self.shown_document(), b, "Clipboard"), b))
     }
 
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
@@ -369,7 +374,7 @@ impl Clipboard {
     /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
     pub(super) fn png_over(&self, b: craft_geom::Rect, scale: f64) -> Result<Png> {
         const C: &str = "clipboard.exportPng";
-        let doc = fileio::with_single_artboard(self.to_document(), b, "Clipboard");
+        let doc = fileio::with_single_artboard(self.shown_document(), b, "Clipboard");
         let (w, h) = vectorcraft_render::raster_size(b, scale).map_err(|e| bad(C, e))?;
         let (png, warnings) = fileio::encode_with_warnings(&doc, "png", &json!({ "scale": scale, "background": "transparent" }))?;
         Ok((png, w, h, warnings))
@@ -460,14 +465,16 @@ impl Clipboard {
     }
 
     /// One of [`Self::flavour_types`], made. `svg` makes the SVG markup, which the SVG and, for art
-    /// other than type, the text are.
+    /// other than type, the text are. Markup with more than [`COPY_TEXT_IMAGE_BYTES`] of images makes
+    /// no text: [`Self::flavour_types`] counts the images the objects show, and the markup also holds
+    /// those of the effects drawn as pixels.
     pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<String>) -> MadeFlavour {
         let text = |text: Option<String>| MadeFlavour { data: text.map(String::into_bytes), ..MadeFlavour::default() };
         let split = |made: Option<(Vec<u8>, Vec<String>)>| {
             made.map_or_else(MadeFlavour::default, |(bytes, notes)| MadeFlavour { data: Some(bytes), notes, changes_look: false })
         };
         match mime {
-            TEXT => text(self.text().or_else(svg)),
+            TEXT => text(self.text().or_else(|| svg().filter(|s| embedded_image_bytes(s) <= COPY_TEXT_IMAGE_BYTES))),
             SVG => text(svg()),
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
             EMF => self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten().map_or_else(MadeFlavour::default, |emf| MadeFlavour {

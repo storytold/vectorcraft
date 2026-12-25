@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{
-    Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
+    ColorMode, ColorProfiles, Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, RasterEffectsSettings, Selection,
+    Symbol, TextObject, TextStyleDef, TypeFragment,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -166,6 +167,10 @@ pub struct Clipboard {
     /// offers other apps draws their open paths without fills. The objects keep the fills, and a
     /// paste follows the setting of the document it goes to.
     pub dont_fill_open_paths: bool,
+    /// The color and raster effects settings of the document the objects came from, which what Copy
+    /// offers other apps is drawn with ([`Self::shown_document`]). A paste follows the settings of
+    /// the document it goes to.
+    pub source_settings: SourceSettings,
     /// The type a Copy or Cut in the Type tool took, at its size in the document, for a paste
     /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
     /// type.
@@ -180,6 +185,62 @@ pub struct Clipboard {
     pub source_canvas: vectorcraft_doc::CanvasKind,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
+}
+
+/// The settings of a document that its colors and raster effects (shadows, glows, blurs) are drawn
+/// and exported with.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SourceSettings {
+    pub color_mode: ColorMode,
+    pub color_profiles: ColorProfiles,
+    /// Keeps the bytes of [`Self::color_profiles`] the document's file carried
+    /// ([`Document::profile_owners`]).
+    #[serde(skip)]
+    pub profile_owners: vectorcraft_color::cms::ProfileOwners,
+    pub raster_effects: RasterEffectsSettings,
+    pub raster_effects_ppi: f64,
+}
+
+impl SourceSettings {
+    fn of(d: &Document) -> Self {
+        Self {
+            color_mode: d.color_mode,
+            color_profiles: d.color_profiles.clone(),
+            profile_owners: d.profile_owners.clone(),
+            raster_effects: d.raster_effects.clone(),
+            raster_effects_ppi: d.raster_effects_ppi,
+        }
+    }
+
+    /// Settings read from another process, within the limits a document's file is held to.
+    fn within_limits(mut self) -> Self {
+        let around = self.raster_effects.add_around;
+        self.raster_effects.add_around = around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
+        self.raster_effects_ppi = Some(self.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0);
+        self
+    }
+
+    fn give(&self, d: &mut Document) {
+        d.color_mode = self.color_mode;
+        d.color_profiles = self.color_profiles.clone();
+        d.profile_owners = self.profile_owners.clone();
+        d.raster_effects = self.raster_effects.clone();
+        d.raster_effects_ppi = self.raster_effects_ppi;
+    }
+}
+
+/// The settings of a new document.
+impl Default for SourceSettings {
+    fn default() -> Self {
+        Self {
+            color_mode: ColorMode::default(),
+            color_profiles: ColorProfiles::default(),
+            profile_owners: Default::default(),
+            raster_effects: RasterEffectsSettings::default(),
+            raster_effects_ppi: 72.0,
+        }
+    }
 }
 
 /// Names the `clipboard.import*` command that filled a [`Clipboard`], so a host with a system
@@ -579,6 +640,14 @@ impl Clipboard {
         d
     }
 
+    /// [`Self::to_document`] with the color and raster effects settings of the document the objects
+    /// came from, so a copy in another format draws them as that document's export does.
+    pub(super) fn shown_document(&self) -> Document {
+        let mut d = self.to_document();
+        self.source_settings.give(&mut d);
+        d
+    }
+
     /// A standalone document holding the objects and only the resources the clipboard carries:
     /// not the swatches, graphic styles and brushes every new document starts with.
     fn own_document(&self) -> Document {
@@ -621,6 +690,7 @@ impl Clipboard {
             unformatted: self.unformatted,
             units: self.units,
             dont_fill_open_paths: self.dont_fill_open_paths,
+            source_settings: self.source_settings.clone(),
             type_range: self.type_range.clone(),
             imported: self.imported.clone(),
             type_measured: self.type_measured.clone(),
@@ -665,7 +735,7 @@ impl Clipboard {
         if !self.has_art() {
             return None;
         }
-        let mut d = self.to_document();
+        let mut d = self.shown_document();
         // Sized in the source document's units, so SVG readers that treat unitless lengths as
         // CSS pixels (96 per inch) read a millimeter document's art at its size.
         d.units = self.units;

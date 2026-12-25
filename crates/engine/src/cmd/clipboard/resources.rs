@@ -1465,6 +1465,7 @@ impl Clipboard {
             set_densities: src.set_densities_of(&nodes),
             units: src.units,
             dont_fill_open_paths: src.setup.dont_fill_open_paths,
+            source_settings: super::SourceSettings::of(src),
             text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()
