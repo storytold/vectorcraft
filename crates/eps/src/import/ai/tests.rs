@@ -12514,6 +12514,14 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     // Its look holds the instance, whose area is left out of the comparison with the page.
     assert_eq!(r.restyled_instances, [a[0].id]);
 
+    // GUARDS: the instance's own box was left out beside a look of paths, which hid an instance drawn elsewhere.
+    let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", false))));
+    let a = art(&r.doc);
+    assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::SymbolInstance { .. })), "{a:#?}");
+    let [look] = r.restyled[..] else { panic!("{:?}", r.restyled) };
+    assert_eq!((look.width(), look.height()), (8.0, 8.0));
+    assert!(r.restyled_instances.is_empty(), "{:?}", r.restyled_instances);
+
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
     let a = art(&r.doc);
     assert_eq!(a.len(), 1, "{a:#?}");

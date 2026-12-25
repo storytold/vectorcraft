@@ -1105,7 +1105,7 @@ impl<'a> Reader<'a> {
             if let Some(b) = left_out {
                 self.restyled.push((object.id, b));
             }
-            note_instance(&mut self.restyled_instances, &object, shows);
+            note_instance(&mut self.restyled_instances, &object, &look, shows);
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own, in its opacity masks too.
@@ -2011,10 +2011,11 @@ fn style_drawn_envelope(drawn: &mut [(NodeId, Node)], object: &Node) {
 }
 
 /// Add `object`, read with its art style, to `instances` ([`super::Structure::restyled_instances`]) when
-/// it is a visible symbol instance or a group that shows one, and its look `shows`: the look may hold
-/// the instance itself, whose box is known only with its symbol's art. A member at 0% opacity shows no
-/// instance; `object`'s own opacity is its look's.
-fn note_instance(instances: &mut Vec<NodeId>, object: &Node, shows: bool) {
+/// it is a visible symbol instance or a group that shows one, and so is its drawn look `look`, which
+/// `shows`: the box of an instance is known only with its symbol's art. A look without one has its own
+/// box left out alone, so an instance drawn elsewhere is still compared with the page. A member at 0%
+/// opacity shows no instance; `object`'s own opacity is its look's.
+fn note_instance(instances: &mut Vec<NodeId>, object: &Node, look: &Node, shows: bool) {
     fn shows_instance(n: &Node) -> bool {
         match &n.kind {
             NodeKind::SymbolInstance { .. } => true,
@@ -2022,7 +2023,7 @@ fn note_instance(instances: &mut Vec<NodeId>, object: &Node, shows: bool) {
             _ => false,
         }
     }
-    if shows && object.visible && shows_instance(object) {
+    if shows && object.visible && shows_instance(object) && shows_instance(look) {
         instances.push(object.id);
     }
 }

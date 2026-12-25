@@ -266,7 +266,7 @@ pub struct Structure {
     /// cut to the clipping objects round the object, and one in a hidden layer isn't here.
     pub restyled: Vec<Rect>,
     /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
-    /// look may hold the instance: their boxes, measured once their symbols' type is made and cut in
+    /// look shows an instance too: their boxes, measured once their symbols' type is made and cut in
     /// the same way, are left out as [`Self::restyled`] is.
     pub restyled_instances: Vec<NodeId>,
     /// Where linked images whose pixels the data doesn't keep (`XF`) show a placeholder (the
