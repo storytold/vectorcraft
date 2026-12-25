@@ -3817,6 +3817,26 @@ fn copies_of_symbol_instances_stay_within_the_anchor_limit() {
     }
 }
 
+/// The copies in the opacity mask of a path that needs no baking itself stay within the limit.
+#[test]
+fn copies_in_the_mask_of_a_plain_path_stay_within_the_anchor_limit() {
+    let mut masking = instance(901, "Mark", craft_geom::Affine::IDENTITY);
+    masking.appearance.effects.push(fx("distort.transform", json!({"moveH": 20.0, "copies": 3})));
+    let mut d = doc_with(masked_square(900, masking, false));
+    let mut art = Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    art.appearance.effects.push(fx("distort.transform", json!({"moveV": 5.0})));
+    add_symbol(&mut d, "Mark", art);
+    let baked = |limit: usize| {
+        let (baked, copies) = with_copied_anchor_limit(limit, || bake_document_placing_symbols(&d, true, ALL).unwrap());
+        (vectorcraft_doc::live::drawn_anchors(baked.node(NodeId(900)).unwrap(), &HashSet::new()), copies.left_out)
+    };
+    // The path has 4 anchors, and so does each of the 4 squares in its mask.
+    assert_eq!(baked(usize::MAX), (20, false));
+    assert_eq!(baked(12), (20, false));
+    // GUARDS: these copies were made without being counted.
+    assert_eq!(baked(11), (8, true));
+}
+
 /// A group whose copies don't fit is baked without those of its type too, and with them when they do.
 #[test]
 fn type_in_a_group_is_copied_only_with_the_rest_of_the_group() {

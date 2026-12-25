@@ -244,10 +244,11 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     if INSIDE.get() || COUNTING.with(|c| c.borrow().is_none()) || holds_members(n) {
         return bake(d);
     }
-    let _inside = Inside::enter();
+    // Art baked in its opacity mask alone is counted there.
     if !needs_bake(n) || !copies_art(n) {
         return bake(d);
     }
+    let _inside = Inside::enter();
     let Some((object, room)) = counting(|c| {
         let object = c.next(n.id);
         (object, c.room(object))

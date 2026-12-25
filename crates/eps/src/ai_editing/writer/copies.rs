@@ -16,9 +16,11 @@
 //!
 //! The copies that Transform effects, repeats and blends make count by their anchors, before any art is
 //! written when baking makes them ([`vectorcraft_effects::with_copied_anchor_limit`]) and as the object
-//! is written otherwise ([`Writer::expanded_in_room`]). Their texts and names count only in a copy of
-//! symbol, brush or pattern art. An object whose own copies don't fit is written without them, or left
-//! out with the copy of a symbol's art it is in.
+//! is written otherwise ([`Writer::expanded_in_room`]). They count the anchors of the paths copied: a
+//! stroke written as its outline adds none, and each piece of the outline is an object toward the
+//! object limit. Their texts and names count only in a copy of symbol, brush or pattern art. An object
+//! whose own copies don't fit is written without them, or left out with the copy of a symbol's art it
+//! is in.
 
 use std::collections::HashSet;
 use std::rc::Rc;

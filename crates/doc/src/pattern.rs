@@ -2759,12 +2759,14 @@ impl RepeatSpec {
         if !crate::live::copy_room_limited() {
             return instances;
         }
-        // Counted for the first copy, once for all of them.
-        let sources = std::cell::OnceCell::new();
+        // Each source is counted for its first copy, once for all of them. A source that no copy
+        // draws isn't counted, as counting takes from the room that measuring art has.
+        let repeated = self.repeated();
+        let counts = vec![std::cell::OnceCell::new(); repeated.len()];
+        let source_anchors = |index: usize| counts.get(index).zip(repeated.get(index)).map_or(0, |(count, n)| *count.get_or_init(|| held(n)));
         let anchors_of = |instance: &RepeatInstance| {
-            let sources: &Vec<usize> = sources.get_or_init(|| self.repeated().iter().map(|n| held(n)).collect());
-            let every = || sources.iter().fold(0, |all: usize, anchors| all.saturating_add(*anchors));
-            instance.source.map_or_else(every, |index| sources.get(index).copied().unwrap_or(0))
+            let every = || (0..repeated.len()).fold(0, |all: usize, index| all.saturating_add(source_anchors(index)));
+            instance.source.map_or_else(every, source_anchors)
         };
         // The first instance around a circle is drawn last with Reverse Overlap on.
         let reversed = matches!(&self.kind, RepeatKind::Radial { reverse_overlap: true, .. });
@@ -4238,6 +4240,28 @@ mod tests {
         assert!(doc.insert_below(vec![(NodeId(999), vec![copy()])]).is_err());
         assert!(doc.insert_below(vec![(boundary, vec![]), (boundary, vec![])]).is_err());
         assert_eq!(doc, before);
+    }
+
+    /// Room for copies is taken for the sources that the copies draw, each counted once: a source that
+    /// no copy draws on its own isn't counted.
+    #[test]
+    fn only_the_sources_that_are_copied_are_counted_for_the_room() {
+        let mut repeat = repeater(false);
+        let first = Arc::new(Node { id: NodeId(11), ..(*repeat.source[0]).clone() });
+        let second = Arc::new(Node { id: NodeId(12), ..(*first).clone() });
+        repeat.source.splice(0..1, [first, second]);
+        let placed = |source| RepeatInstance { transform: Affine::IDENTITY, center: None, color: None, ordinal: 0, source };
+        for (source, counted) in [(Some(1), vec![NodeId(12)]), (None, vec![NodeId(11), NodeId(12)])] {
+            let asked = std::cell::RefCell::new(vec![]);
+            let held = |n: &Node| {
+                asked.borrow_mut().push(n.id);
+                4
+            };
+            let instances = vec![placed(source), placed(source), placed(source)];
+            let (kept, made) = crate::live::with_copy_room(100, || repeat.in_copy_room(instances, &held));
+            assert_eq!((kept.len(), made.copied, made.cut), (3, true, false), "source {source:?}");
+            assert_eq!(asked.into_inner(), counted, "source {source:?}");
+        }
     }
 
     #[test]
