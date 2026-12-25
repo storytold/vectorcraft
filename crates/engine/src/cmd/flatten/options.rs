@@ -9,8 +9,8 @@ use super::super::rasterfx;
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    apply, apply_with_repeat_placement, group_clip_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
-    see_through_clip_layers,
+    apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement, place_selected_repeat_sources,
+    plan, plan_placed_sources, see_through_clip_layers,
 };
 use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
@@ -144,6 +144,12 @@ pub struct FlattenOptions {
     /// one stays in its layer, as with a clipping layer. Not a preset option.
     #[serde(skip)]
     pub clip_layer_groups: Vec<NodeId>,
+    /// The flat art of a layer goes in the layer, as Object › Flatten Transparency puts it, so a
+    /// layer that paints nothing counts as the objects in it, and one that flattens with
+    /// transparency of its own stays out of a layer that prints, shows or is a template where it
+    /// differs. Off for exports. Not a preset option.
+    #[serde(skip)]
+    pub in_layers: bool,
 }
 
 impl Default for FlattenOptions {
@@ -197,6 +203,7 @@ impl FlattenOptions {
             converts_process: false,
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
+            in_layers: false,
         }
     }
 
@@ -425,9 +432,16 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     // The plan is made of the document with the typed text, which the edit applies it to.
     settle_typing(s)?;
     let targets = target_roots(s, p)?;
-    let revision = s.doc()?.revision;
+    let st = s.doc()?;
+    let revision = st.revision;
+    let current = st.current_layer().and_then(|id| st.doc.ancestry(id)).unwrap_or_default();
     let mut unread = 0;
     let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut unread))?;
+    // A current sublayer that went into the flat art leaves the layer around it current.
+    let st = s.doc_mut()?;
+    if !current.is_empty() && st.current_layer().is_none() {
+        st.active_layer = current.into_iter().rev().find(|id| st.doc.node(*id).is_some_and(Node::is_layer)).or_else(|| st.doc.default_layer());
+    }
     // Planning can encounter a fallback even when there is no edit to apply.
     if s.doc()?.revision == revision
         && let Some(fields) = out.as_object_mut()
@@ -448,6 +462,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 /// Plan and apply the flattening using the current trimming setting. `unread` takes how many
 /// placed documents an outline option could not look into.
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, unread: &mut usize) -> Result<Value> {
+    o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
     let mut roots = named.clone();
@@ -463,7 +478,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
-    let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?) };
+    let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
     let planning_warnings = || {
         rasterfx::undecoded_warning(failed)
             .into_iter()
@@ -476,22 +491,28 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     // For a plan that changes nothing; applying one counts what the opened files leave.
     *unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
-    if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
-        return Ok(json!({ "ids": named.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
+    if let Some(p) = planned.as_ref().filter(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
+        // The clip groups of clipping layers are in `src` alone.
+        let mut kept = if clip_layers.is_empty() { p.kept.clone() } else { named };
+        kept.sort_by_key(|id| src.index_path(*id));
+        let ids: Vec<u64> = kept.iter().map(|i| i.0).collect();
+        return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let threaded = crate::cmd::threads::frames(d);
         // The same groups, with the same ids, as in `src`, which the plan is made of.
         group_clip_layers(d, vec![], &clip_layers);
-        let out = if let Some(planned) = planned {
+        let out = if let Some(mut planned) = planned {
+            group_flattened_layers(d, &mut planned, &o)?;
             apply(d, sel, planned, &o, placed, unread)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
-            let planned = plan_placed_sources(d, &roots, &o, true)?;
+            let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
             warnings = planning_warnings();
+            group_flattened_layers(d, &mut planned, &o)?;
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
