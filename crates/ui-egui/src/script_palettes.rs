@@ -379,6 +379,19 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
         });
     }
+    // The events put in line above may change a field of any palette of their engine before the next
+    // pass gives its text.
+    let s = &app.session;
+    let unsettled: Vec<u64> = shown.iter().map(|p| p.id).filter(|id| s.script_palette_unsettled(*id)).collect();
+    if !unsettled.is_empty() {
+        with_host(app, |host, _| {
+            for id in unsettled {
+                if let Some(w) = host.get_mut_by_id::<PaletteWindow>(palette_id(id)) {
+                    w.unsettled = true;
+                }
+            }
+        });
+    }
 }
 
 /// Commits drafts in dialog order, each under its typing and committing scopes. Every draft is

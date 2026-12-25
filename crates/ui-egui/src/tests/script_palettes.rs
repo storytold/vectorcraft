@@ -416,10 +416,11 @@ fn focus_loss_commits_a_restored_text_while_another_change_of_the_field_waits() 
 }
 
 /// The click on Normalize waits and sets the field to another text. The person then takes the field
-/// back to the text it shows and leaves it, or clicks Go with the text still in it.
+/// back to the text it shows and leaves it, in the frame after the click or a later one, or clicks Go
+/// with the text still in it.
 #[test]
 fn a_text_typed_back_while_a_click_waits_is_the_one_a_later_click_reads() {
-    for leaves in [true, false] {
+    for (leaves, frames) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
         let mut app = app();
         let id = shown(
             &mut app,
@@ -428,8 +429,9 @@ fn a_text_typed_back_while_a_click_waits_is_the_one_a_later_click_reads() {
              var go = p.add('button', undefined, 'Go'); go.onClick = function () { vc.log('clicked ' + t.text); }; p.show();",
         );
         give(&app, id, UiEvent::Click(2));
-        follow(&mut app);
-        follow(&mut app);
+        for _ in 0..frames {
+            follow(&mut app);
+        }
         assert_eq!(app.session.script_palette_events_waiting(), 1);
         if leaves {
             with_palette(&app, id, |w| w.commit_text(1, "a")).unwrap();
@@ -438,13 +440,32 @@ fn a_text_typed_back_while_a_click_waits_is_the_one_a_later_click_reads() {
         }
         give(&app, id, UiEvent::Click(3));
         follow(&mut app);
-        assert_eq!(app.session.script_palette_events_waiting(), 3, "the text waits between the clicks");
+        assert_eq!(app.session.script_palette_events_waiting(), 3, "the text waits between the clicks, {frames} frames after the first");
         for _ in 0..3 {
             assert!(script_palettes::start_next(&mut app));
             run_to_end(&mut app);
         }
         assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked a"]));
     }
+}
+
+/// A click in one palette may change a field of another palette of its engine, so a text typed back
+/// in that field in the next frame is given to the script.
+#[test]
+fn a_text_typed_back_after_a_click_in_another_palette_of_the_engine_is_given() {
+    let mut app = app();
+    let fields = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); p.show(); \
+         var q = new Window('palette'); var n = q.add('button', undefined, 'Normalize'); n.onClick = function () { t.text = 'Bob'; }; q.show();",
+    );
+    let buttons = app.session.script_palettes()[1].id;
+    give(&app, buttons, UiEvent::Click(1));
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 1);
+    with_palette(&app, fields, |w| w.commit_text(1, "a")).unwrap();
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 2, "the text waits after the click");
 }
 
 #[test]

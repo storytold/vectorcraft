@@ -7053,9 +7053,10 @@ returns. What the person does while a handler runs waits for the handler to retu
 values meanwhile. Clicks on the same button with no other event between them wait as one click, such changes of the
 same control wait as the last one, and Escape and the close box used again right after each other wait as one. A
 click that waits gives the script the text typed in the fields before it; a text typed after it stays in its field.
-A text typed while a handler runs or an event waits is given even when it is the text the field already shows, since a
-handler may change the field first. A palette's fields do the same while a run of its engine goes on or an event waits
-for a palette of that engine.
+A typed text that the field gives while a handler runs or an event waits is given even when it is the text the field
+already shows, since a handler may change the field first. When no handler runs and no event waits by then, such a text
+is dropped without an `onChange`. A palette's fields do the same while a run of its engine goes on or an event waits for
+a palette of that engine.
 When a handler before that click has disabled or hidden a field, or made it read-only, the field keeps the text typed
 in it, and the click's handler reads the value the field had before that typing. The next waiting click or close that
 finds the field taking text again gives the script the kept text first. A text the person gave the same field after
