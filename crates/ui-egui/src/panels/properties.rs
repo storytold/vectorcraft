@@ -166,6 +166,7 @@ pub(crate) fn show_quick_actions(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else if let Some(first) = first_selected(app) {
         if n_sel == 1 && matches!(&first.kind, NodeKind::Image(_)) {
             super::image_trace::trace_button(app, ui);
+            super::image_trace::enlarge::show_for_selection(app, ui);
         }
         quick_action_buttons(app, ui);
         let mut open = app.ui.properties_panel.quick_actions_global_edit_open;

@@ -36,6 +36,7 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+pub mod ai_enlarge;
 pub mod artcraft_account;
 pub mod autosave;
 pub mod background;
@@ -288,6 +289,8 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
+    /// What Image Trace enlarges small pictures with ([`ai_enlarge`]).
+    pub(crate) ai_enlarge: ai_enlarge::Runtime,
     /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).

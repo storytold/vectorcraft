@@ -261,6 +261,24 @@ fn indic_and_extended_export_options_rebuild_the_kept_entries() {
     assert_eq!(listed(true), [true, true, true, false]);
 }
 
+/// The kept results have AI Enlarge while Image Trace offers it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ai_enlarge_is_found_while_image_trace_offers_it() {
+    let mut app = listing();
+    crate::artcraft_account::stand_in::person(&mut app, true);
+    crate::ai_enlarge::tests::stand(&mut app, crate::ai_enlarge::tests::Does::Enlarges);
+    let ctx = crate::testing::ui_context();
+    let mut listed = |on| {
+        app.ui.artcraft.on = on;
+        let mut built = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| built = Some(kept_build(&mut app, ui)));
+        out.textures_delta.clear();
+        built.expect("the pass ran").by_id.contains_key("panel:imageTrace#AI Enlarge")
+    };
+    assert_eq!([false, true, false].map(&mut listed), [false, true, false]);
+}
+
 /// A host that saves by downloading has no folder to pick in Package or Export for Screens.
 #[test]
 fn a_host_that_downloads_lists_no_folder_rows() {

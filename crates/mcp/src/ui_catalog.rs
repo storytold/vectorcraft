@@ -2284,7 +2284,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "imageTrace.cancelRuns",
         "Cancel Image Trace",
         "",
-        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing → {cancelled: n}",
+        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing, but one that downloads AI Enlarge's file stops the download only and traces the image at its own size → {cancelled: n}",
     ),
     (
         "imageTrace.hideRuns",

@@ -5,6 +5,7 @@ use vectorcraft_color::cms::{Cms, CmykLut, lab};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ImageBlob, ImageObject};
 
+use super::trace_enlarge::{ENLARGE_FAILED, EnlargeOutcome, TraceEnlarger, trace_enlarged};
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
     Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, str_param, switch_or, tr,
@@ -448,6 +449,8 @@ fn trace_params(s: &Session, c: &str, p: &Value) -> Result<tr::TraceParams> {
         Some(over) => {
             let mut v = serde_json::to_value(&base).map_err(|e| EngineError::Other(e.to_string()))?;
             let (Some(o), Some(src)) = (v.as_object_mut(), over.as_object()) else { return Err(bad(c, "params must be an object")) };
+            // (Settings that say nothing about AI Enlarge are written without it.)
+            o.entry("enlarge").or_insert(Value::Null);
             // A key that isn't one of the settings is an error, with the nearest setting.
             if let Some(key) = src.keys().find(|k| !o.contains_key(k.as_str())) {
                 return Err(crate::cmd::params::unknown(c, key, &o.keys().map(String::as_str).collect::<Vec<_>>()));
@@ -1273,9 +1276,10 @@ fn prepare(s: &Session, c: &str, p: &Value) -> Result<Prepared> {
     }
     let params_json = serde_json::to_value(&params).map_err(|e| EngineError::Other(e.to_string()))?;
     // The preset's name if the parameters are exactly that preset's or its enhanced version's (a
-    // saved preset's under its saved name), else "Custom".
+    // saved preset's under its saved name), else "Custom". AI Enlarge can be on or off with any preset.
     let named = str_param(p, "preset").unwrap_or("Default");
-    let is = |b: Option<tr::TraceParams>| b.and_then(|b| serde_json::to_value(&b).ok()).as_ref() == Some(&params_json);
+    let settings = tr::TraceParams { enlarge: None, ..params.clone() };
+    let is = |b: Option<tr::TraceParams>| b.is_some_and(|b| tr::TraceParams { enlarge: None, ..b } == settings);
     let saved = s.trace_preset(named).filter(|q| tr::preset(named).is_none() && is(Some(q.params.clone()))).map(|q| q.name.clone());
     let preset_label = match saved {
         Some(name) => name,
@@ -1341,6 +1345,8 @@ pub struct Traced {
     ink_cap: usize,
     /// Warnings from decoding the source, returned by Make even for a handed-in trace.
     warnings: Vec<String>,
+    /// What AI Enlarge did, when the settings asked for it.
+    enlarge: Option<EnlargeOutcome>,
 }
 
 impl Traced {
@@ -1353,26 +1359,57 @@ impl Traced {
     }
 }
 
-/// Decode the image bytes of `inputs` and trace them with `params`, telling `steps` how far it has
-/// got ([`tr::trace_watched`]); [`EngineError::Cancelled`] once `steps` answers `false`.
+/// [`trace_image`] with the limits every trace has, for the tests that look at what it traced.
+#[cfg(test)]
 fn trace_now(inputs: &TraceInputs, params: &tr::TraceParams, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
-    trace_with_ink_cap(inputs, params, MAX_MATCH_INKS, steps)
+    trace_image(inputs, params, TraceLimits::ALL, None, steps)
 }
 
-/// Trace with at most `cap` distinct source inks retained for matching ([`trace_now`]).
+/// [`trace_now`] with at most `cap` distinct source inks retained for matching.
+#[cfg(test)]
 fn trace_with_ink_cap(inputs: &TraceInputs, params: &tr::TraceParams, cap: usize, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
-    trace_with_limits(inputs, params, cap, tr::MAX_SOURCE_PIXELS, tr::MAX_PIXELS, steps)
+    trace_image(inputs, params, TraceLimits { inks: cap, ..TraceLimits::ALL }, None, steps)
 }
 
-/// Trace with CMYK source and fitted pixel limits, as [`tr::Raster::decode_to_fit`] uses for RGB.
+/// [`trace_now`] with other limits.
+#[cfg(test)]
 fn trace_with_limits(
     inputs: &TraceInputs,
     params: &tr::TraceParams,
-    cap: usize,
-    max_source: u64,
-    max_pixels: u64,
+    inks: usize,
+    source: u64,
+    fitted: u64,
     steps: &(dyn Fn(u64, u64) -> bool + Sync),
 ) -> Result<Traced> {
+    trace_image(inputs, params, TraceLimits { inks, source, fitted }, None, steps)
+}
+
+/// The most a trace reads and keeps of an image.
+#[derive(Clone, Copy)]
+struct TraceLimits {
+    /// Distinct source inks retained for matching.
+    inks: usize,
+    /// Pixels of a CMYK image that is read.
+    source: u64,
+    /// Pixels a CMYK image is fitted to, as [`tr::Raster::decode_to_fit`] fits RGB.
+    fitted: u64,
+}
+
+impl TraceLimits {
+    const ALL: Self = Self { inks: MAX_MATCH_INKS, source: tr::MAX_SOURCE_PIXELS, fitted: tr::MAX_PIXELS };
+}
+
+/// Decode the image bytes of `inputs` and trace them with `params`, telling `steps` how far it has
+/// got ([`tr::trace_watched`]); [`EngineError::Cancelled`] once `steps` answers `false`. With AI
+/// Enlarge, a small image is enlarged by `enlarger` first ([`trace_enlarged`]).
+fn trace_image(
+    inputs: &TraceInputs,
+    params: &tr::TraceParams,
+    limits: TraceLimits,
+    enlarger: Option<&dyn TraceEnlarger>,
+    steps: &(dyn Fn(u64, u64) -> bool + Sync),
+) -> Result<Traced> {
+    let TraceLimits { inks: cap, source: max_source, fitted: max_pixels } = limits;
     #[cfg(test)]
     TRACES_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
     // A CMYK image is traced as its inks show on the canvas ([`CmykSource::shown_cms`]), with the
@@ -1451,14 +1488,27 @@ fn trace_with_limits(
     if !steps(0, 0) {
         return Err(EngineError::Cancelled);
     }
-    let res = tr::trace_watched(&raster, &params, MAX_TRACE_ANCHORS, steps).map_err(|e| match e {
-        tr::TraceError::Cancelled => EngineError::Cancelled,
-        e => EngineError::Other(e.to_string()),
-    })?;
+    let enlarged = match params.enlarge {
+        Some(true) => Some(trace_enlarged(&raster, &params, enlarger, MAX_TRACE_ANCHORS, steps)?),
+        _ => None,
+    };
+    let enlarge = enlarged.as_ref().map(|e| e.outcome);
+    if enlarged.as_ref().is_some_and(|e| e.warn) {
+        warnings.push(ENLARGE_FAILED.into());
+    }
+    let (size, params, res) = match enlarged.and_then(|e| e.trace) {
+        Some((size, scaled, res)) => (size, std::borrow::Cow::Owned(scaled), res),
+        None => {
+            let res = tr::trace_watched(&raster, &params, MAX_TRACE_ANCHORS, steps).map_err(|e| match e {
+                tr::TraceError::Cancelled => EngineError::Cancelled,
+                e => EngineError::Other(e.to_string()),
+            })?;
+            ((raster.width, raster.height), params, res)
+        }
+    };
     if !steps(0, 0) {
         return Err(EngineError::Cancelled);
     }
-    let size = (raster.width, raster.height);
     let outlined = seam_unit(inputs.image.xf, raster_xf(&inputs.image, size)).is_none();
     let seams = seams_within(&res, &params, size, MAX_TRACE_ANCHORS, outlined, steps)?;
     let inks = match &shown {
@@ -1467,7 +1517,7 @@ fn trace_with_limits(
     };
     let display = shown.is_some();
     let swatches = params.swatches.clone();
-    Ok(Traced { inputs: inputs.clone(), raster: size, res, swatches, seams, inks, display, exceeded_ink_cap, ink_cap: cap, warnings })
+    Ok(Traced { inputs: inputs.clone(), raster: size, res, swatches, seams, inks, display, exceeded_ink_cap, ink_cap: cap, warnings, enlarge })
 }
 
 /// Pixel space of a `size` raster decoded from `img` → the image object's pixel space → document.
@@ -1635,6 +1685,11 @@ impl TraceRun {
         (self.prepared.inputs.image.width, self.prepared.inputs.image.height)
     }
 
+    /// Whether AI Enlarge is on and takes this image with these settings.
+    pub fn enlarges(&self) -> bool {
+        self.prepared.trace.enlarge == Some(true) && self.prepared.trace.not_enlarged(self.image_size()).is_none()
+    }
+
     /// Does it still apply: would the command trace the same object, image, pixels and settings
     /// now, in the document it was prepared in, with no File › Revert since?
     pub fn current(&self, s: &Session) -> bool {
@@ -1650,9 +1705,15 @@ impl TraceRun {
 
     /// Decode and trace the image, telling `steps` how far it has got → what it traced, or why it
     /// failed or stopped ([`EngineError::Cancelled`] once `steps` answers `false`). It touches no
-    /// document, so it can run on any thread.
+    /// document, so it can run on any thread. An image that AI Enlarge would enlarge is traced as
+    /// it is ([`Self::run_enlarging`]).
     pub fn run(&self, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
-        trace_now(&self.prepared.inputs, &self.prepared.trace, steps)
+        self.run_enlarging(None, steps)
+    }
+
+    /// [`Self::run`] with what enlarges the image when AI Enlarge is on.
+    pub fn run_enlarging(&self, enlarger: Option<&dyn TraceEnlarger>, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
+        trace_image(&self.prepared.inputs, &self.prepared.trace, TraceLimits::ALL, enlarger, steps)
     }
 
     /// How many images this thread has decoded and traced so far.
@@ -1677,10 +1738,13 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
     // stops when the script is asked to stop.
     let stop = s.script_in_run.then(|| s.script_interrupt());
-    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, .. } =
+    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, enlarge, .. } =
         match s.trace_hand_off.take() {
             Some(traced) if traced.inputs == inputs => traced,
-            _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
+            _ => {
+                let go_on = |_: u64, _: u64| stop.as_ref().is_none_or(|i| !i.is_set());
+                trace_image(&inputs, &trace, TraceLimits::ALL, s.trace_enlarger.as_deref(), &go_on)?
+            }
         };
     let TraceInputs { target, image: img, .. } = inputs;
     warnings.extend(keep_warnings(&trace, &res));
@@ -1845,6 +1909,9 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 "preset": preset_label, "params": params_json, "view": view.id(),
                 "info": { "paths": npaths, "anchors": anchors, "colors": colors }
             });
+            if let Some(outcome) = enlarge {
+                t["info"]["enlarge"] = json!(outcome.id());
+            }
             if let Some(split) = src.extras().trace.as_deref().and_then(|t| t.get("split")).filter(|v| !v.is_null()) {
                 t["split"] = split.clone();
             }
@@ -1870,7 +1937,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
              rather than taken from the image's own inks."
         ));
     }
-    Ok(json!({ "id": id.0, "paths": npaths, "anchors": anchors, "colors": colors, "warnings": warnings }))
+    let mut reply = json!({ "id": id.0, "paths": npaths, "anchors": anchors, "colors": colors, "warnings": warnings });
+    if let Some(outcome) = enlarge {
+        reply["enlarge"] = json!(outcome.id());
+    }
+    Ok(reply)
 }
 
 /// The part of the convex polygon `poly` inside `r`, as a polygon with at most four more corners

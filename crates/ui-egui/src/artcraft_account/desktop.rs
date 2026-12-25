@@ -34,6 +34,7 @@ use egui::{Context, Ui};
 use sha2::{Digest as _, Sha256};
 
 use super::{DESKTOP_APP, USE_ARTCRAFT};
+use crate::ai_enlarge::Access;
 use crate::{VectorcraftApp, prefs_dialog};
 
 /// The least time between two readings of the balance that the person did not ask for.
@@ -380,7 +381,11 @@ pub struct Runtime {
     focused: bool,
     /// The account another Craft app signed in to, while the page says so.
     from_other_app: Option<String>,
+    /// Whether the shared list had an account when another part of the window first asked ([`signed_out`]).
+    listed: Option<bool>,
     sign_in: Option<SignIn>,
+    /// The person pressed Sign In elsewhere in the window: the page starts the sign-in when it is next drawn.
+    sign_in_asked: bool,
     sign_out: Option<SigningOut>,
     /// Sessions ArtCraft still accepts, and whether the person was told since the last one came.
     left_open: Vec<(SignInProblem, StillOpen)>,
@@ -414,7 +419,9 @@ impl Default for Runtime {
             drawn: None,
             focused: false,
             from_other_app: None,
+            listed: None,
             sign_in: None,
+            sign_in_asked: false,
             sign_out: None,
             left_open: Vec::new(),
             left_open_told: true,
@@ -475,6 +482,40 @@ fn by_person(app: &VectorcraftApp) -> bool {
 /// The host, while the person has ArtCraft on.
 fn host(app: &VectorcraftApp) -> Option<ArtCraftHost> {
     app.services.artcraft.clone().filter(|_| app.ui.artcraft.on)
+}
+
+/// Whether this app uses ArtCraft for the person: it has a sign-in, and Use ArtCraft in This App is on.
+pub(crate) fn in_use(app: &VectorcraftApp) -> bool {
+    app.services.artcraft.is_some() && app.ui.artcraft.on
+}
+
+/// Who is signed in, as far as the window knows. An account whose password storage is locked counts as signed out.
+pub(crate) fn access(app: &VectorcraftApp) -> Access {
+    match (&app.artcraft_account.account, host(app)) {
+        (Some(Account::SignedIn(_)), Some(_)) => Access::SignedIn,
+        (None, Some(host)) => Access::Unread(Arc::new(move || matches!(host.store.listed(), Ok(Some(_))))),
+        _ => Access::SignedOut,
+    }
+}
+
+/// Whether nobody is signed in, for a part of the window that shows it before the page has read the account. Then the
+/// shared list of accounts says it. The list is read once and may be unreadable, which counts as nobody. That sends
+/// nothing, and the password storage asks for nothing.
+pub(crate) fn signed_out(app: &mut VectorcraftApp) -> bool {
+    if let Some(account) = &app.artcraft_account.account {
+        return !matches!(account, Account::SignedIn(_));
+    }
+    let Some(host) = host(app) else { return true };
+    !*app.artcraft_account.listed.get_or_insert_with(|| matches!(host.store.listed(), Ok(Some(_))))
+}
+
+/// The person pressed Sign In somewhere else in the window: opens the page and starts the sign-in there. Automation
+/// starts none.
+pub(crate) fn ask_sign_in(app: &mut VectorcraftApp) {
+    if host(app).is_some() && by_person(app) {
+        prefs_dialog::open(app, Some(super::PAGE));
+        app.artcraft_account.sign_in_asked = true;
+    }
 }
 
 /// Remembers which account this app knows, so the next one another app signs in to is news.
@@ -1113,6 +1154,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
             // The next Preferences window counts its passes from the start.
             app.artcraft_account.drawn = None;
             app.artcraft_account.focused = false;
+            app.artcraft_account.sign_in_asked = false;
         }
         while let Ok(update) = app.artcraft_account.updates.1.try_recv() {
             take(app, nested.as_deref_mut(), ctx, update);
@@ -1260,6 +1302,13 @@ pub(super) fn page(app: &mut VectorcraftApp, nested: &mut DialogHost, ui: &mut U
     };
     Divider::horizontal().show(ui);
     read_when_due(app, ui.ctx());
+    if app.artcraft_account.sign_in_asked && app.artcraft_account.account.is_some() && by_person(app) {
+        app.artcraft_account.sign_in_asked = false;
+        // Signed in meanwhile, or signed in with a locked storage: the page says so.
+        if matches!(app.artcraft_account.account, Some(Account::SignedOut(_))) {
+            begin_sign_in(app, nested, ui.ctx(), false);
+        }
+    }
     let runtime = &mut app.artcraft_account;
     let Some(account) = &runtime.account else {
         if runtime.unread {
@@ -1389,5 +1438,7 @@ impl VectorcraftApp {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod stand_in;
 #[cfg(test)]
 mod tests;

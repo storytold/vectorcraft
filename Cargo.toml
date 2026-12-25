@@ -86,6 +86,10 @@ craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "23db73ff
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe" }
 # Nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "23db73ff1e58dbad99eb2c1f1b17b2a2b0ff3bfe" }
+# Craft's AI layer, for models that run on this computer (the desktop app's src/enlarger.rs).
+craft-ai-client = { git = "https://github.com/storytold/craft-ai-integrations", rev = "248976d95166835f520c403d47405df4652968f5" }
+craft-ai-features = { git = "https://github.com/storytold/craft-ai-integrations", rev = "248976d95166835f520c403d47405df4652968f5" }
+craft-ai-native = { git = "https://github.com/storytold/craft-ai-integrations", rev = "248976d95166835f520c403d47405df4652968f5" }
 # internal
 vectorcraft-color = { path = "crates/color" }
 vectorcraft-doc = { path = "crates/doc" }

@@ -477,6 +477,9 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// What enlarges a small image for a trace that an Image Trace command makes itself, when its
+    /// settings ask for it. `None` without one, or while nobody is signed in to use it.
+    pub trace_enlarger: Option<std::sync::Arc<dyn cmd::TraceEnlarger>>,
     /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
     /// ([`cmd::CenterlineFound::hand_in`]).
     pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,

@@ -131,6 +131,8 @@ pub(crate) struct SettingsHost {
     mac_modifiers: bool,
     language_packs: bool,
     artcraft_account: bool,
+    /// Whether Image Trace offers AI Enlarge.
+    ai_enlarge: bool,
     export_for_screens_extended: bool,
     /// Whether text panels offer East Asian settings.
     show_east_asian_options: bool,
@@ -151,6 +153,7 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
         mac_modifiers: crate::keymap::platform().is_mac(),
         language_packs: !crate::language_packs::setting_names().is_empty(),
         artcraft_account: crate::artcraft_account::available(app),
+        ai_enlarge: crate::ai_enlarge::offered(app),
         export_for_screens_extended: app.session.prefs.export_for_screens_extended,
         show_east_asian_options: app.session.prefs.show_east_asian_options,
         show_indic_options: app.session.prefs.show_indic_options,

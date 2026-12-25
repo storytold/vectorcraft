@@ -1,0 +1,247 @@
+//! AI Enlarge's row, in the Image Trace panel, Quick Actions and Properties, over stand-ins for the model and the
+//! account.
+
+use craft::behavior::Mixed;
+use vectorcraft_engine::Session;
+
+use super::*;
+use crate::ai_enlarge::tests::{Does, GIVE_UP, Stand, place, stand};
+use crate::artcraft_account::stand_in;
+use crate::panels::properties;
+use crate::tests::panel_harness::Panel;
+
+const ROW: &str = "AI Enlarge";
+
+/// A document with a picture `width` pixels wide selected, and a person who is `signed_in`.
+pub(super) fn app(width: u32, signed_in: bool, does: Does) -> (VectorcraftApp, std::sync::Arc<Stand>) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    place(&mut app, width);
+    stand_in::person(&mut app, signed_in);
+    let (stand, _) = stand(&mut app, does);
+    ai_enlarge::tick(&mut app);
+    (app, stand)
+}
+
+fn stored(panel: &Panel) -> Value {
+    crate::panels::first_selected(&panel.app()).unwrap().extras().trace.as_deref().cloned().unwrap_or_default()
+}
+
+fn on(panel: &Panel) -> bool {
+    panel.toggled(ROW) == Some(Mixed::Same(true))
+}
+
+/// The row's line for a picture `width` pixels wide with the settings of `preset`.
+fn line(width: u32, signed_in: bool, preset: &str) -> Line {
+    let (mut app, _) = app(width, signed_in, Does::Enlarges);
+    let params = super::super::find_preset(&presets(&mut app).presets, preset).unwrap().1.clone();
+    let target = target(&mut app);
+    row(&mut app, &target, &params).unwrap().line
+}
+
+/// Before the account page has read the account, the shared list says whether somebody is signed in. The list is asked
+/// once, and the account is left for the page to read.
+#[test]
+fn the_row_asks_the_shared_list_while_the_account_is_not_read() {
+    for (listed, line) in [(true, Line::About), (false, Line::SignIn)] {
+        let (mut app, _) = app(20, !listed, Does::Enlarges);
+        stand_in::unread(&mut app, listed);
+        let shown = row_of_selection(&mut app).unwrap();
+        assert_eq!((shown.line, shown.signed_out), (line, !listed));
+        stand_in::unread(&mut app, !listed);
+        assert_eq!(row_of_selection(&mut app), Some(shown), "asked once");
+    }
+}
+
+#[test]
+fn the_line_says_why_a_picture_is_not_enlarged() {
+    assert_eq!(line(512, true, "Default"), Line::About);
+    assert_eq!(line(513, true, "Default"), Line::TooLarge);
+    assert_eq!(line(64, true, "High Fidelity Photo"), Line::Photo);
+    assert_eq!(line(64, false, "Default"), Line::SignIn);
+    // Signing in would not help either of these.
+    assert_eq!(line(513, false, "Default"), Line::TooLarge);
+    assert_eq!(line(64, false, "Low Fidelity Photo"), Line::Photo);
+}
+
+/// The web, a nightly and a window with Use ArtCraft in This App turned off have no row.
+#[test]
+fn there_is_no_row_without_a_model_or_an_account() {
+    let hidden: [fn(&mut VectorcraftApp); 3] =
+        [|app| app.services.enlarger = None, |app| app.services.artcraft = None, |app| app.ui.artcraft.on = false];
+    for hide in hidden {
+        let (mut app, _) = app(20, true, Does::Enlarges);
+        hide(&mut app);
+        let panel = Panel::new(app, super::super::show);
+        assert!(panel.shows("Enhanced") && !panel.shows(ROW));
+    }
+}
+
+/// The picture's box follows the preference. An Image Trace object keeps its own, is traced again with a new one, and
+/// keeps its preset.
+#[test]
+fn the_box_is_the_objects_and_changing_it_traces_again() {
+    let (app, stand) = app(20, true, Does::Enlarges);
+    let mut panel = Panel::new(app, super::super::show);
+    assert!(on(&panel));
+    panel.click("Enhanced");
+    panel.click("Trace");
+    assert_eq!(stored(&panel)["info"]["enlarge"], "used");
+    panel.click(ROW);
+    assert!(!on(&panel));
+    let made = stored(&panel);
+    assert_eq!((&made["params"]["enlarge"], &made["preset"]), (&json!(false), &json!("Default")));
+    assert_eq!(made["info"]["enlarge"], Value::Null);
+    assert_eq!(panel.toggled("Enhanced"), Some(Mixed::Same(true)), "AI Enlarge belongs to no preset");
+    // The next picture starts as the box was left.
+    place(&mut panel.app(), 24);
+    panel.frame();
+    assert!(!on(&panel));
+    panel.click("Trace");
+    assert_eq!(stored(&panel)["params"]["enlarge"], Value::Null);
+    assert_eq!(stand.asked.lock().unwrap().len(), 1);
+}
+
+/// An object traced before there was AI Enlarge stays without it, also where the preference is on.
+#[test]
+fn an_object_that_says_nothing_shows_it_off_and_is_left_alone() {
+    let (mut app, stand) = app(20, true, Does::Enlarges);
+    app.session.execute("imageTrace.make", &json!({"preset": "Default"})).unwrap();
+    let undos = app.session.doc().unwrap().history.undo.len();
+    let panel = Panel::new(app, super::super::show);
+    assert!(!on(&panel));
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undos);
+    assert!(stand.asked.lock().unwrap().is_empty());
+}
+
+/// Choosing a preset, and Enhanced, keep the box as it is.
+#[test]
+fn a_preset_that_says_nothing_keeps_the_box() {
+    let (app, _) = app(20, true, Does::Enlarges);
+    let mut panel = Panel::new(app, super::super::show);
+    panel.click(ROW);
+    panel.click("Auto Color");
+    assert!(!on(&panel));
+    panel.click("Enhanced");
+    assert!(!on(&panel));
+    assert_eq!(panel.app().ui.image_trace_panel.shown.preset, "Auto Color");
+}
+
+#[test]
+fn signed_out_the_row_offers_the_sign_in_and_trace_works() {
+    let (app, stand) = app(20, false, Does::Enlarges);
+    let mut panel = Panel::new(app, super::super::show);
+    assert!(on(&panel) && panel.shows("Sign in to ArtCraft to use it. You can trace without it. No credits used."));
+    panel.click("Trace");
+    assert_eq!(stored(&panel)["info"]["enlarge"], "signedOut");
+    assert!(stand.asked.lock().unwrap().is_empty());
+    panel.click("Sign In");
+    assert_eq!(crate::prefs_dialog::page(&panel.app()), Some(artcraft_account::PAGE));
+}
+
+/// Automation can't start a sign-in from the row.
+#[test]
+fn an_injected_press_of_sign_in_opens_nothing() {
+    let (mut app, _) = app(20, false, Does::Enlarges);
+    app.ui.answering_control = true;
+    artcraft_account::ask_sign_in(&mut app);
+    assert_eq!(crate::prefs_dialog::page(&app), None);
+}
+
+/// A picture that could not be enlarged says so in the row, and Try Again traces it again.
+#[test]
+fn try_again_traces_the_picture_again() {
+    let (app, stand) = app(20, true, Does::Fails);
+    let mut panel = Panel::new(app, super::super::show);
+    panel.click("Trace");
+    assert!(panel.shows(ENLARGE_FAILED));
+    stand.does(Does::Enlarges);
+    panel.click("Try Again");
+    assert_eq!(stored(&panel)["info"]["enlarge"], "used");
+    assert!(!panel.shows("Try Again") && !panel.shows(ENLARGE_FAILED));
+}
+
+/// Without the model's file, a picture that is not traced yet says so and offers another try. An object that was
+/// enlarged before is not told that it wasn't.
+#[test]
+fn a_missing_file_is_not_said_of_an_enlarged_object() {
+    let (mut app, stand) = app(20, true, Does::Enlarges);
+    let enlarged = app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": true}})).unwrap()["id"].clone();
+    place(&mut app, 24);
+    stand.does(Does::NoFile);
+    app.trace_runs.off_the_ui_thread = true;
+    crate::trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), false).unwrap();
+    assert!(crate::trace_runs::wait_until_done(&mut app, GIVE_UP), "the trace ends");
+    crate::trace_runs::poll(&mut app);
+    assert_eq!(row_of_selection(&mut app).unwrap().line, Line::Failed);
+    place(&mut app, 28);
+    assert_eq!(row_of_selection(&mut app).unwrap().line, Line::NoModel);
+    app.run("select.set", json!({"ids": [enlarged]})).unwrap();
+    assert_eq!(row_of_selection(&mut app).unwrap().line, Line::About);
+}
+
+/// Before the trace, the panel and Quick Actions show the same box for the same picture.
+#[test]
+fn the_panel_follows_the_box_in_quick_actions() {
+    let (app, stand) = app(20, true, Does::Enlarges);
+    let mut panel = Panel::new(app, super::super::show);
+    panel.click(ROW);
+    assert!(!on(&panel));
+    set(&mut panel.app(), true);
+    panel.frame();
+    assert!(on(&panel));
+    panel.click("Trace");
+    assert_eq!((&stored(&panel)["info"]["enlarge"], stand.asked.lock().unwrap().len()), (&json!("used"), 1));
+}
+
+/// What stands below the row stays where it is, whatever the line says.
+#[test]
+fn the_rows_below_do_not_move_with_the_line() {
+    let top = |signed_in, does, trace: bool| {
+        let (app, _) = app(20, signed_in, does);
+        let mut panel = Panel::new(app, super::super::show);
+        if trace {
+            panel.click("Trace");
+        }
+        panel.rect("Press and hold to view the source image").top()
+    };
+    let about = top(true, Does::Enlarges, false);
+    assert_eq!(top(false, Does::Enlarges, false), about, "signed out");
+    assert_eq!(top(true, Does::Fails, true), about, "failed");
+}
+
+/// The way to a trace that does not pass the Image Trace panel has the row too: Quick Actions and Properties, for a
+/// picture and then for its Image Trace object.
+#[test]
+fn quick_actions_and_properties_have_the_row() {
+    let quick: fn(&mut VectorcraftApp, &mut Ui) = properties::show_quick_actions;
+    for (draw, traced) in [(quick, false), (properties::show, false), (properties::show, true)] {
+        let (mut app, stand) = app(20, true, Does::Enlarges);
+        if traced {
+            app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": true}})).unwrap();
+        }
+        let mut panel = Panel::new(app, draw);
+        assert!(on(&panel));
+        panel.click(ROW);
+        assert!(!on(&panel) && !panel.app().ui.image_trace_enlarge);
+        if traced {
+            assert_eq!((&stored(&panel)["params"]["enlarge"], &stored(&panel)["preset"]), (&json!(false), &json!("Default")));
+        } else {
+            assert_eq!(stored(&panel), Value::Null, "a picture waits for Image Trace");
+            assert!(stand.asked.lock().unwrap().is_empty());
+        }
+    }
+}
+
+/// A saved preset keeps the box as it shows.
+#[test]
+fn a_saved_preset_brings_its_box() {
+    let (mut app, _) = app(20, true, Does::Enlarges);
+    app.run("imageTrace.presets.save", json!({"name": "As It Is", "params": {"enlarge": false}})).unwrap();
+    let mut panel = Panel::new(app, super::super::show);
+    assert!(on(&panel));
+    panel.click("Preset");
+    panel.click("As It Is");
+    assert!(!on(&panel));
+    assert!(panel.app().ui.image_trace_enlarge, "choosing a preset is not the person's preference");
+}

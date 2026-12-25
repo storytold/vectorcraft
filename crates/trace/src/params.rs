@@ -136,6 +136,48 @@ pub struct TraceParams {
     /// transparent areas stay holes. With the colors found automatically, white is always its own,
     /// and with [`ignore_white`](Self::ignore_white) white areas are left out whatever this says.
     pub logo_white: bool,
+    /// AI Enlarge: enlarge a small image before the trace. The tracer does not read it: the caller
+    /// enlarges the image and traces it with [`enlarged`](Self::enlarged). `None` in settings that
+    /// say nothing about it, which are saved without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enlarge: Option<bool>,
+    /// How many pixels of the image traced one pixel of the original is: 1, or more in settings that
+    /// [`enlarged`](Self::enlarged) made. The Automatic palette's least sizes of a rare color count
+    /// pixels of the original. Never read or saved.
+    #[serde(skip)]
+    pub pixel_area: u32,
+}
+
+/// The longest side in pixels of an image that AI Enlarge enlarges.
+pub const ENLARGE_MAX_SIDE: u32 = 512;
+
+/// Why AI Enlarge leaves an image at its own size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotEnlarged {
+    /// A side is longer than [`ENLARGE_MAX_SIDE`].
+    TooLarge,
+    /// The settings trace a photo's tones ([`TraceParams::for_photos`]).
+    Photo,
+}
+
+/// The farthest a fitted outline may be from the edge, in pixels, at `loose` (Paths 100 is 0, Paths 0 is 1).
+fn outline_tol(loose: f64) -> f64 {
+    0.08 + 0.7 * loose.powf(1.5)
+}
+
+/// [`outline_tol`] for Flat Logo.
+pub(crate) fn logo_tol(loose: f64) -> f64 {
+    0.04 + 0.2 * loose
+}
+
+/// The Paths setting whose tolerance is `tol`: the inverse of [`outline_tol`], or of [`logo_tol`] in
+/// Flat Logo mode. 0 when no setting is that loose.
+fn paths_for_tol(mode: Mode, tol: f64) -> f64 {
+    let loose = match mode {
+        Mode::Logo => (tol - 0.04) / 0.2,
+        _ => ((tol - 0.08).max(0.0) / 0.7).powf(2.0 / 3.0),
+    };
+    100.0 * (1.0 - loose.clamp(0.0, 1.0))
 }
 
 impl Default for TraceParams {
@@ -167,11 +209,55 @@ impl Default for TraceParams {
             stroke_width: 10.0,
             logo_colors: Vec::new(),
             logo_white: true,
+            enlarge: None,
+            pixel_area: 1,
         }
     }
 }
 
 impl TraceParams {
+    /// Whether these settings trace a photo's tones: Color mode with the Full Tone palette, or the
+    /// settings of Low Fidelity Photo or its enhanced version.
+    pub fn for_photos(&self) -> bool {
+        let same = |p: Option<TraceParams>| p.is_some_and(|p| Self { enlarge: None, swatches: vec![], ..self.clone() } == p);
+        (self.mode == Mode::Color && self.palette == Palette::FullTone)
+            || same(preset("Low Fidelity Photo"))
+            || same(enhanced_preset("Low Fidelity Photo"))
+    }
+
+    /// Why AI Enlarge leaves an image of `size` pixels at its own size with these settings; `None`
+    /// when it enlarges it.
+    pub fn not_enlarged(&self, size: (u32, u32)) -> Option<NotEnlarged> {
+        if size.0.max(size.1) > ENLARGE_MAX_SIDE {
+            Some(NotEnlarged::TooLarge)
+        } else if self.for_photos() {
+            Some(NotEnlarged::Photo)
+        } else {
+            None
+        }
+    }
+
+    /// These settings for the same image `scale` times larger, so that the trace keeps the detail
+    /// asked for: Noise and the least size of a rare color grow with the area, the stroke width and
+    /// the tolerance Paths stands for with the side. Paths stops at 0, the loosest it goes. Black and
+    /// White keeps its Noise and Paths: the finer edges are what its trace gains.
+    #[must_use]
+    pub fn enlarged(&self, scale: u32) -> Self {
+        let by = f64::from(scale.max(1));
+        let area = scale.max(1).saturating_pow(2);
+        let mut p = Self { stroke_width: self.stroke_width * by, pixel_area: self.pixel_area.saturating_mul(area), ..self.clone() };
+        if self.mode != Mode::BlackAndWhite {
+            let unit = |default: f64| if self.paths.is_finite() { (self.paths / 100.0).clamp(0.0, 1.0) } else { default };
+            let tol = match self.mode {
+                Mode::Logo => logo_tol(1.0 - unit(0.6)),
+                _ => outline_tol(1.0 - unit(0.5)),
+            };
+            p.noise = self.noise.saturating_mul(area);
+            p.paths = paths_for_tol(self.mode, tol * by);
+        }
+        p
+    }
+
     /// How outlines are fitted: Paths sets how closely the curves follow the edge (0.08 px at 100,
     /// 0.33 px at 50, 0.78 px at 0) and, in Black and White below 100, how long the bumps along an
     /// edge are that are smoothed away (longer on a larger image), Corners the turn that makes a
@@ -184,7 +270,7 @@ impl TraceParams {
         let snap = self.snap_curves_to_lines;
         logo::Style {
             step: 0.25,
-            tol: 0.08 + 0.7 * (1.0 - unit(self.paths, 0.5)).powf(1.5),
+            tol: outline_tol(1.0 - unit(self.paths, 0.5)),
             corner_deg: 90.0 - 55.0 * unit(self.corners, 0.75),
             snap: true,
             arcs: snap,

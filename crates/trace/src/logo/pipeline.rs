@@ -68,7 +68,7 @@ fn style(params: &TraceParams) -> Style {
     let paths = unit(params.paths, 0.6);
     let corners = unit(params.corners, 0.5);
     Style {
-        tol: 0.04 + 0.2 * (1.0 - paths),
+        tol: crate::params::logo_tol(1.0 - paths),
         corner_deg: 90.0 - 55.0 * corners,
         snap: params.snap_curves_to_lines,
         restore: Some(RestoreParams::default()),

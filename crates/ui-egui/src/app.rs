@@ -291,6 +291,7 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
+            ai_enlarge: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
@@ -863,6 +864,7 @@ impl VectorcraftApp {
         self.session.poll_plugin_art();
         crate::language_packs::tick(self, ctx);
         crate::artcraft_account::tick(self, ctx);
+        crate::ai_enlarge::tick(self);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
