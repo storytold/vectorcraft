@@ -1634,13 +1634,93 @@ fn one_grid_copy(n: &Node) -> Option<Node> {
 fn placed_drawn_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Rect> {
     let type_art = type_art.within(n);
     let shown = |c: &Node| if c.visible { piece_bounds(symbols, &piece_as_drawn(n, c), type_art) } else { None };
-    effects::measuring_effects(|| {
+    let measure = || {
         if is_blend_on_spine(n) {
-            effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
+            expand_to_measure(symbols, n)?.iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
         } else {
             placed_effect_bounds(symbols, n, &shown)
         }
+    };
+    sharing_measured_art(|| {
+        let placed = effects::measuring_effects(measure);
+        if placed.is_some() || MEASURED_ART_LEFT.get() != Some(0) || !vectorcraft_doc::live::is_live(n) {
+            return placed;
+        }
+        // Nothing is left to make the art with: the box that holds a blend's steps on their spine,
+        // with the room culling leaves around it and room for the spikes of the steps.
+        let room = live_content_reach(symbols, n, true, type_art);
+        let mut passes = false;
+        n.walk_art(&mut |c| passes = passes || steps_pass_keys(c));
+        let room = if passes { room.max(step_spikes_room(symbols, n, type_art)) } else { room };
+        n.reach_bounds_with(symbols).map(|b| b.inflate(room, room))
     })
+}
+
+/// Most objects that evaluating the live objects inside a live object can make for one measure of
+/// what it draws ([`placed_drawn_bounds`], [`blend_steps_reach`], [`drawn_type_reach`]). The art that
+/// the object itself makes counts but is never refused, as its own limits hold for it. Past this
+/// limit, the blends, envelopes and repeats left are measured by their own boxes and the reach of the
+/// effects in them.
+const MAX_MEASURED_ART: usize = 1 << 20;
+
+thread_local! {
+    /// How many objects the measure under way can still make ([`MAX_MEASURED_ART`]), or `None`
+    /// outside one.
+    static MEASURED_ART_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `measure`, in which every [`expand_to_measure`] takes from one count of [`MAX_MEASURED_ART`]
+/// objects: that of the measure around it, when there is one.
+fn sharing_measured_art<T>(measure: impl FnOnce() -> T) -> T {
+    struct Outermost;
+    impl Drop for Outermost {
+        fn drop(&mut self) {
+            MEASURED_ART_LEFT.set(None);
+        }
+    }
+    let _outermost = MEASURED_ART_LEFT.get().is_none().then(|| {
+        MEASURED_ART_LEFT.set(Some(MAX_MEASURED_ART));
+        Outermost
+    });
+    measure()
+}
+
+/// `measure` of a symbol's art, whose result `symbols` keeps for every instance: with counts of its
+/// own, so that the result does not depend on what the measure around it has left.
+fn measuring_kept_art<T>(measure: impl FnOnce() -> T) -> T {
+    struct Around(Option<usize>);
+    impl Drop for Around {
+        fn drop(&mut self) {
+            MEASURED_ART_LEFT.set(self.0);
+        }
+    }
+    let _around = Around(MEASURED_ART_LEFT.take());
+    measure()
+}
+
+/// One level of evaluation of live object `n` ([`effects::expand_live`]), for a measure of its art.
+/// `None` when it would make more objects than [`sharing_measured_art`] has left, which leaves none
+/// for the objects after it. The first object of a measure is evaluated whatever it takes. Without a
+/// limit outside [`sharing_measured_art`].
+fn expand_to_measure(symbols: &SymbolBoxes, n: &Node) -> Option<Vec<Node>> {
+    let expand = || effects::expand_live(Some(symbols.document()), n);
+    let Some(left) = MEASURED_ART_LEFT.get() else { return Some(expand()) };
+    if left == 0 {
+        return None;
+    }
+    let first = left == MAX_MEASURED_ART;
+    let limit = if first { usize::MAX } else { left };
+    let mut room = limit;
+    let made = vectorcraft_doc::live::with_placement_work(&mut room, || {
+        let art = expand();
+        let used = art.iter().map(Node::count_with_masks).sum::<usize>().max(1);
+        (art, used)
+    });
+    MEASURED_ART_LEFT.set(Some(if made.is_some() { left.saturating_sub(limit - room) } else { 0 }));
+    match made {
+        Some((art, _)) => Some(art),
+        None => first.then(expand),
+    }
 }
 
 /// `c`, a piece that live object `n` places, as the layers in it draw it ([`as_layers_draw`]). A piece
@@ -1661,34 +1741,102 @@ fn is_blend_on_spine(n: &Node) -> bool {
 /// How far the art that live object `n` draws reaches past its visual bounds, on the farthest side,
 /// when `n` is or holds a blend whose steps can draw past its keys ([`steps_pass_keys`]): the keys,
 /// steps and copies where `n` places them, bent as an envelope bends them, each measured with its
-/// own effects ([`evaluated_bounds`]). `type_art` is how the art around `n` draws the type in it. A
-/// Grid Repeat is measured by one of its copies, which all reach as far. 0 for a blend on a spine
-/// ([`is_blend_on_spine`]) and the other repeats, whose steps and copies [`placed_drawn_bounds`]
-/// measures, and for any other object.
+/// own effects ([`evaluated_reach`]). `type_art` is how the art around `n` draws the type in it. 0 for
+/// a blend on a spine ([`is_blend_on_spine`]) and for repeats with effects in them other than Grid
+/// Repeats, whose steps and copies [`placed_drawn_bounds`] measures, and for any other object.
 fn blend_steps_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 {
     let mut passes = false;
     n.walk_art(&mut |c| passes = passes || steps_pass_keys(c));
-    if !passes || is_blend_on_spine(n) {
+    if !passes || is_blend_on_spine(n) || (matches!(n.kind, NodeKind::Repeat(_)) && !is_grid(n) && holds_effects(symbols, n)) {
         return 0.0;
     }
-    let one = one_grid_copy(n);
-    if one.is_none() && matches!(n.kind, NodeKind::Repeat(_)) && holds_effects(symbols, n) {
-        return 0.0;
+    match sharing_measured_art(|| evaluated_reach(symbols, n, type_art)) {
+        Some(sides) => sides.into_iter().fold(0.0, f64::max),
+        None => step_spikes_room(symbols, n, type_art),
     }
-    let n = one.as_ref().unwrap_or(n);
-    let type_art = type_art.within(n);
-    let drawn = effects::measuring_effects(|| {
-        let pieces = effects::expand_live(Some(symbols.document()), n);
-        let shown = |c: &Node| evaluated_bounds(symbols, &piece_as_drawn(n, c), type_art);
-        pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
+}
+
+/// Room for the miter spikes that the steps of the blends in `n` can draw past their keys, and for
+/// the effects around them, without making the steps: a step takes no more than the greatest weight
+/// and the greatest miter limit of the strokes in `n`.
+fn step_spikes_room(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 {
+    let mut strokes: Vec<vectorcraft_doc::StrokeLayer> = vec![];
+    let mut effects = member_effects_reach(symbols, n, true, type_art, Baking::Apart);
+    n.walk_art(&mut |c| {
+        strokes.extend(c.appearance.painted_strokes().cloned());
+        if let NodeKind::Text(t) = &c.kind {
+            strokes.extend(t.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_layer()));
+        }
+        effects = effects.max(path_effects_reach(symbols, c, true)).max(art_effects_reach(symbols, c, true));
     });
-    past_box(drawn, n.visual_bounds_with(symbols))
+    let width = strokes.iter().map(|s| s.width).fold(0.0, f64::max);
+    let miter_limit = strokes.iter().map(|s| s.miter_limit).fold(0.0, f64::max);
+    strokes.into_iter().map(|s| vectorcraft_doc::StrokeLayer { width, miter_limit, ..s }.reach()).fold(0.0, f64::max) + effects
+}
+
+/// Is `n` a Grid Repeat, whose copies are moved and flipped without being turned or scaled?
+fn is_grid(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if matches!(r.kind, vectorcraft_doc::RepeatKind::Grid { .. }))
+}
+
+/// How far the art that live object `n` draws reaches past the left, top, right and bottom of its
+/// visual bounds, its pieces measured by [`evaluated_bounds`]. A Grid Repeat is measured by one of
+/// its copies, or with Flip Rows or Flip Columns by one of each way that it turns them over: a drop
+/// shadow falls to the same side of a copy that is turned over. `None` past [`MAX_MEASURED_ART`].
+fn evaluated_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<[f64; 4]> {
+    let type_art = type_art.within(n);
+    let shown = |c: &Node| evaluated_bounds(symbols, &piece_as_drawn(n, c), type_art);
+    effects::measuring_effects(|| {
+        let NodeKind::Repeat(vectorcraft_doc::RepeatSpec {
+            kind: vectorcraft_doc::RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, flip_rows, flip_cols },
+            source,
+        }) = &n.kind
+        else {
+            let pieces = expand_to_measure(symbols, n)?;
+            let drawn = pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)));
+            return Some(sides_past(drawn, n.visual_bounds_with(symbols)));
+        };
+        // The grid with `rows` rows and `cols` columns.
+        let grid = |rows: u32, cols: u32| {
+            let kind = vectorcraft_doc::RepeatKind::Grid {
+                h_spacing: *h_spacing,
+                v_spacing: *v_spacing,
+                rows,
+                cols,
+                grid_type: *grid_type,
+                flip_rows: *flip_rows,
+                flip_cols: *flip_cols,
+            };
+            vectorcraft_doc::RepeatSpec { kind, source: source.clone() }
+        };
+        let node = |grid| Node::new(n.id, NodeKind::Repeat(grid));
+        let ways = |flips: bool, count: u32| if flips { count.min(2) } else { 1 };
+        let grid_of_ways = grid(ways(*flip_rows, *rows), ways(*flip_cols, *cols));
+        // The box of a grid holds the first copy's box moved to each cell, and turned over there. A
+        // copy that is turned over can draw past its cell, as a grid in it still runs to the right.
+        let cells = grid_of_ways.transforms(Some(symbols.document()));
+        let first = node(grid(1, 1)).visual_bounds_with(symbols);
+        let copies = expand_to_measure(symbols, &node(grid_of_ways))?;
+        Some(copies.iter().zip(&cells).filter(|(c, _)| c.visible).fold([0.0; 4], |acc, (c, cell)| {
+            let sides = sides_past(shown(c), first.map(|b| cell.transform_rect_bbox(b)));
+            [0, 1, 2, 3].map(|i| f64::max(acc[i], sides[i]))
+        }))
+    })
+}
+
+/// How far `outer` reaches past the left, top, right and bottom of `inner`. 0 without either.
+fn sides_past(outer: Option<Rect>, inner: Option<Rect>) -> [f64; 4] {
+    let (Some(o), Some(i)) = (outer, inner) else { return [0.0; 4] };
+    [i.x0 - o.x0, i.y0 - o.y0, o.x1 - i.x1, o.y1 - i.y1].map(|past| if past > 1e-6 { past } else { 0.0 })
 }
 
 /// [`piece_bounds`] of `n`, with the blends, envelopes and repeats in it measured by the art they
 /// draw, not by their own boxes, which leave room for the longest miter spikes that their strokes
-/// could have. An object with effects of its own is measured whole, and so is a Shaper group, whose
-/// first member is not drawn.
+/// could have. A Grid Repeat is measured by its own box and how far its copies draw past it, found
+/// from one of them or one of each way they are turned over ([`evaluated_reach`]), so grids inside
+/// one another do not multiply the copies measured. An object with effects of its own is measured
+/// whole, and so are a Shaper group, whose first member is not drawn, and a live object past
+/// [`MAX_MEASURED_ART`].
 fn evaluated_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Rect> {
     let inner = type_art.within(n);
     let shown = |c: &Node| if c.visible { evaluated_bounds(symbols, c, inner) } else { None };
@@ -1697,9 +1845,16 @@ fn evaluated_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Optio
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
             children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
         }
-        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-            effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
-        }
+        NodeKind::Repeat(_) if is_grid(n) => match evaluated_reach(symbols, n, type_art) {
+            Some([left, top, right, bottom]) => {
+                n.visual_bounds_with(symbols).map(|b| Rect::new(b.x0 - left, b.y0 - top, b.x1 + right, b.y1 + bottom))
+            }
+            None => piece_bounds(symbols, n, type_art),
+        },
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => match expand_to_measure(symbols, n) {
+            Some(art) => art.iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c))),
+            None => piece_bounds(symbols, n, type_art),
+        },
         _ => piece_bounds(symbols, n, type_art),
     }
 }
@@ -1727,7 +1882,8 @@ fn steps_pass_keys(n: &Node) -> bool {
 /// placed or bent art, so their reach on the source need not cover what they paint: Transform at 200%
 /// adds twice as much to art that an envelope makes twice as wide, and so does a zoom Radial Blur.
 /// Without effects inside it, the renderer keeps the quick bounds without evaluating the copies or
-/// steps; `n`'s own effects run on the placed whole and are measured by the caller.
+/// steps; `n`'s own effects run on the placed whole and are measured by the caller. `None` too past
+/// [`MAX_MEASURED_ART`] in a measure of what is drawn. Culling outside such a measure has no limit.
 fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
     // With Distorted on, the boundary's geometry effects run on the copies as one group, clipped
     // or not, so they can move the copies past the boundary.
@@ -1761,7 +1917,7 @@ fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node)
     if !distorted && !matches!(n.kind, NodeKind::Envelope { .. }) && !holds_effects(symbols, n) {
         return None;
     }
-    effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
+    expand_to_measure(symbols, n)?.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
 }
 
 /// Does `n` have a visible effect, its own, on a fill or stroke of its own or on its type path
@@ -1836,7 +1992,7 @@ fn drawn_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
                     drawn_type_reach(symbols, &shown)
                 })
             };
-            let reach = symbols.measured_width("drawn type reach", symbol, measure).unwrap_or(0.0);
+            let reach = symbols.measured_width("drawn type reach", symbol, || measuring_kept_art(measure)).unwrap_or(0.0);
             let overrides = &n.extras().symbol_overrides;
             let reach = if overrides.is_empty() {
                 reach
@@ -1873,8 +2029,10 @@ fn drawn_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
             }
             // A step between keys whose characters have strokes can take the weight of one and the
             // joins of another, and draw longer miter spikes than either.
-            let steps = effects::measuring_effects(|| effects::expand_live(Some(symbols.document()), n));
-            steps.iter().map(|c| drawn_type_reach(symbols, c)).fold(reach, f64::max)
+            sharing_measured_art(|| {
+                let steps = effects::measuring_effects(|| expand_to_measure(symbols, n)).unwrap_or_default();
+                steps.iter().map(|c| drawn_type_reach(symbols, c)).fold(reach, f64::max)
+            })
         }
         _ => n.children().map_or(0.0, |c| members(c)),
     }
@@ -1890,8 +2048,8 @@ fn drawn_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// ([`painted_cull_bounds`]). Without `culls`, the steps of the blends
 /// in it count too ([`blend_steps_reach`]). 0 for a clipped Repeater, whose source effects cannot
 /// escape its boundary, and for any other kind of object. An envelope with Distort Appearance bakes
-/// the effects in its symbols' art into the paths it draws, in Outline view too, so when `n` holds
-/// one, the effects in symbol art are measured as Preview draws them ([`art_effects_reach_in`]).
+/// the effects in its symbols' art into the paths it draws, in Outline view too, so the effects in
+/// symbol art in such an envelope are measured as Preview draws them ([`art_effects_reach_in`]).
 /// With `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as
 /// it can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too, and objects
 /// with effects count with the room culling leaves them. `type_art` is how the art around `n` draws
@@ -1900,10 +2058,9 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
     if !vectorcraft_doc::live::is_live(n) || is_clipped_repeater(n) {
         return 0.0;
     }
-    let mut baked = false;
-    n.walk(&mut |c| baked |= matches!(&c.kind, NodeKind::Envelope { options, .. } if options.distort_appearance));
+    let baking = Baking::of(n);
     let mut reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
-    walk_shown_art(n, culls, baked, &mut |c| {
+    walk_shown_art(n, culls, baking, false, &mut |c, baked| {
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
@@ -1918,7 +2075,58 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
         TypeArt::Bent => (0.0, 0.0),
         _ => (reshaped_region_reach(symbols, n), bent_members_reach(symbols, n, culls)),
     };
-    reach.max(steps).max(region).max(bent).max(member_effects_reach(symbols, n, culls, type_art, baked))
+    reach.max(steps).max(region).max(bent).max(member_effects_reach(symbols, n, culls, type_art, baking))
+}
+
+/// Where an object stands to the envelopes with Distort Appearance, which bake the effects of the
+/// art in them into the paths they draw, whatever the layers in and around them are set to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Baking {
+    /// Neither in such an envelope nor around one.
+    Apart,
+    /// Around one: measured as Preview draws it, so that the envelope in it is.
+    Around,
+    /// In one, or one itself.
+    Within,
+}
+
+impl Baking {
+    /// Of `n` by what it is and holds. The art of a symbol instance is measured by what it holds
+    /// itself ([`art_type_reach`]).
+    fn of(n: &Node) -> Self {
+        use std::ops::ControlFlow::{Break, Continue};
+        let bakes = |c: &Node| matches!(&c.kind, NodeKind::Envelope { options, .. } if options.distort_appearance);
+        if bakes(n) {
+            Self::Within
+        } else if n.try_walk(&mut |c| if bakes(c) { Break(()) } else { Continue(()) }).is_break() {
+            Self::Around
+        } else {
+            Self::Apart
+        }
+    }
+
+    /// Of `c`, a member of the object that `self` is of.
+    fn member(self, c: &Node) -> Self {
+        if self == Self::Around { Self::of(c) } else { self }
+    }
+
+    /// Is the object measured with the effects that a layer whose Preview is off leaves out?
+    fn keeps_effects(self) -> bool {
+        self != Self::Apart
+    }
+}
+
+/// Visits `n` and the source art in it as [`Node::walk_art`] does, each with whether it is measured
+/// as an envelope with Distort Appearance bakes it. `baking` is that of `n`.
+fn walk_baking(n: &Node, baking: Baking, f: &mut impl FnMut(&Node, bool)) {
+    f(n, baking.keeps_effects());
+    let members = match &n.kind {
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map_or(&[][..], |c| c.as_slice()),
+    };
+    for c in members {
+        walk_baking(c, baking.member(c), f);
+    }
 }
 
 /// Visits `n` and the source art in it whose paint can show. Unless `culls`, that leaves out the
@@ -1926,24 +2134,27 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
 /// clipping path of a clip group or clipping layer, which hides what they paint past it. The clip
 /// hides the raster effects of the clipping path's fills too ([`effects::without_clipped_raster`]).
 /// Unless `culls`, each object is visited in the mode its layers draw it in, and without its own
-/// effects where that is outline, as [`as_layers_draw`] leaves them out. They stay when `baked`, as in
-/// [`member_effects_reach`], and in an object that draws in Preview by its evaluated art.
-fn walk_shown_art(n: &Node, culls: bool, baked: bool, f: &mut impl FnMut(&Node)) {
+/// effects where that is outline, as [`as_layers_draw`] leaves them out. They stay in and around an
+/// envelope with Distort Appearance, as in [`member_effects_reach`], and when `kept`, in an object
+/// that draws in Preview by its evaluated art. `baking` is that of `n`, and `f` takes whether each
+/// object is measured as such an envelope bakes it, as in [`walk_baking`].
+fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, f: &mut impl FnMut(&Node, bool)) {
     if culls {
-        n.walk_art(&mut |c| f(c));
+        walk_baking(n, baking, f);
         return;
     }
+    let keeps = kept || baking.keeps_effects();
     let mode = crate::placed_document::LayerMode::now().and_then(|m| m.inside(n));
-    let _mode = mode.filter(|m| !(baked && m.outline)).map(crate::placed_document::LayerMode::enter);
+    let _mode = mode.filter(|m| !(keeps && m.outline)).map(crate::placed_document::LayerMode::enter);
     let outline = draws_in_outline();
-    let plain = if outline && !baked { without_own_effects(n) } else { None };
-    f(plain.as_ref().unwrap_or(n));
-    let baked = baked || !outline && (has_object_fx(n) || effects::has_pathfinder(n));
+    let plain = if outline && !keeps { without_own_effects(n) } else { None };
+    f(plain.as_ref().unwrap_or(n), baking.keeps_effects());
+    let kept = kept || !outline && (has_object_fx(n) || effects::has_pathfinder(n));
     for c in art_members(n).iter().take(shown_members(n, culls)) {
         if n.clips() && !outline {
-            walk_shown_art(&effects::without_clipped_raster(c), culls, baked, f);
+            walk_shown_art(&effects::without_clipped_raster(c), culls, baking.member(c), kept, f);
         } else {
-            walk_shown_art(c, culls, baked, f);
+            walk_shown_art(c, culls, baking.member(c), kept, f);
         }
     }
 }
@@ -2016,14 +2227,14 @@ fn outlines_type(n: &Node) -> bool {
 /// object in `n`, those of its own fills and strokes included, paint past that object's visual
 /// bounds, on its farthest side ([`member_reach`]). `type_art` is how the art around `n` draws the
 /// type in it. A clip hides what the effects of the members under its clipping path paint past it
-/// ([`shown_members`]). `baked` is true when an envelope bakes the effects in symbol art, as in
-/// [`live_content_reach`]. 0 for a clipped Repeater, as there. A clipping path that holds an
-/// Intertwine group with effects paints without them. [`reshaped_region_reach`] measures the region
-/// that its geometry effects reshape. The members of a layer are measured in the mode its Layer
-/// Options draw it in, except that with `baked` a layer whose Preview is off stays in Preview.
-fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt, baked: bool) -> f64 {
+/// ([`shown_members`]). `baking` is that of `n`. 0 for a clipped Repeater, as in
+/// [`live_content_reach`]. A clipping path that holds an Intertwine group with effects paints without
+/// them. [`reshaped_region_reach`] measures the region that its geometry effects reshape. The members
+/// of a layer are measured in the mode its Layer Options draw it in, except that a layer whose
+/// Preview is off stays in Preview in or around an envelope with Distort Appearance ([`Baking`]).
+fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt, baking: Baking) -> f64 {
     let mode = crate::placed_document::LayerMode::now().and_then(|m| m.inside(n));
-    let _mode = mode.filter(|m| !(baked && m.outline)).map(crate::placed_document::LayerMode::enter);
+    let _mode = mode.filter(|m| !(baking.keeps_effects() && m.outline)).map(crate::placed_document::LayerMode::enter);
     let type_art = type_art.within(n);
     let art_of = |i: usize, c: &Node| match type_art {
         _ if !n.clips() => type_art,
@@ -2032,7 +2243,7 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: 
         _ => type_art,
     };
     let members = art_members(n).iter().take(shown_members(n, culls)).enumerate().filter(|(_, c)| c.visible);
-    members.map(|(i, c)| member_reach(symbols, c, culls, art_of(i, c), baked)).fold(0.0, f64::max)
+    members.map(|(i, c)| member_reach(symbols, c, culls, art_of(i, c), baking.member(c))).fold(0.0, f64::max)
 }
 
 /// Is `n` a clip group or clipping layer whose clipping path, shown or hidden, is or holds an
@@ -2071,15 +2282,16 @@ fn reshaped_region_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// When `culls`, the object is measured with the room culling leaves ([`cull_bounds`],
 /// [`placed_type_reach_in`]), and the farthest that the effects on its type's own fills and strokes
 /// reach is added to that ([`type_rows_reach`]). In an envelope, the effects of the Intertwine groups
-/// in `c`, which draw only there, count too ([`with_bent_intertwines`]). Unless `baked`, effects that
-/// Outline view or a layer whose Preview is off leaves out do not count: the drawn measure takes `c`
-/// without them ([`as_layers_draw`]), and [`cull_bounds`] measures it so. With `baked`, the layers in
-/// an object with visible effects whose Preview is off are measured in Preview
-/// ([`with_layers_in_preview`]).
-fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt, baked: bool) -> f64 {
+/// in `c`, which draw only there, count too ([`with_bent_intertwines`]). `baking` is that of `c`.
+/// Apart from envelopes with Distort Appearance, effects that Outline view or a layer whose Preview
+/// is off leaves out do not count: the drawn measure takes `c` without them ([`as_layers_draw`]), and
+/// [`cull_bounds`] measures it so. In or around such an envelope, the layers in an object with visible
+/// effects whose Preview is off are measured in Preview ([`with_layers_in_preview`]).
+fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt, baking: Baking) -> f64 {
     if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return 0.0;
     }
+    let baked = baking.keeps_effects();
     let effected = has_visible_effects(c);
     let shown = if baked && effected { with_layers_in_preview(c) } else { None };
     let c = shown.as_ref().unwrap_or(c);
@@ -2088,12 +2300,12 @@ fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt,
         && (effected || matches!(c.kind, NodeKind::Text(_)))
         && let std::borrow::Cow::Owned(plain) = as_layers_draw(c)
     {
-        return member_reach(symbols, &plain, culls, type_art, baked);
+        return member_reach(symbols, &plain, culls, type_art, baking);
     }
     match &c.kind {
         _ if effected || matches!(c.kind, NodeKind::Text(_)) => {}
         NodeKind::SymbolInstance { .. } => return if type_art == TypeArt::Bent { art_type_reach(symbols, c, culls, true, baked) } else { 0.0 },
-        _ => return member_effects_reach(symbols, c, culls, type_art, baked),
+        _ => return member_effects_reach(symbols, c, culls, type_art, baking),
     }
     if !culls {
         let reaches = effected || type_art != TypeArt::Live && has_row_raster(c);
@@ -2134,9 +2346,10 @@ fn bent_members_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 
 /// [`member_reach`] of the art of symbol instance `n` when its type is drawn as outlines, with
 /// `bent` as an envelope draws them ([`TypeArt`]), measured as Preview draws it when `baked` is true
-/// and in the current layer mode otherwise, as [`art_effects_reach_in`] measures art. The reaches in
-/// Outline view, in Preview and with `baked` are kept apart ([`placed_art_reach`]). 0 for any other
-/// kind of object.
+/// and in the current layer mode otherwise, as [`art_effects_reach_in`] measures art. An envelope with
+/// Distort Appearance in the art itself bakes what it holds, in Outline view too ([`Baking`],
+/// [`baked_art_reach`]). The reaches in Outline view, in Preview and with `baked` are kept apart
+/// ([`placed_art_reach`]). 0 for any other kind of object.
 fn art_type_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, bent: bool, baked: bool) -> f64 {
     let type_art = if bent { TypeArt::Bent } else { TypeArt::Outlined };
     let outline = crate::placed_document::LayerMode::now().filter(|m| m.outline);
@@ -2153,8 +2366,30 @@ fn art_type_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, bent: bool, bake
     };
     placed_art_reach(symbols, n, kind, &|art| {
         let _preview = outline.filter(|_| baked).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
-        member_reach(symbols, art, culls, type_art, baked)
+        match outline {
+            _ if baked => member_reach(symbols, art, culls, type_art, Baking::Within),
+            None => member_reach(symbols, art, culls, type_art, Baking::of(art)),
+            Some(m) => {
+                let drawn = member_reach(symbols, art, culls, type_art, Baking::Apart);
+                let _preview = crate::placed_document::LayerMode { outline: false, ..m }.enter();
+                drawn.max(baked_art_reach(symbols, art, Baking::of(art), culls, type_art))
+            }
+        }
     })
+}
+
+/// [`member_reach`] of the outermost envelopes with Distort Appearance in symbol art `n`, `n` itself
+/// included, measured in the mode on this thread: 0 without any. `baking` is that of `n`.
+fn baked_art_reach(symbols: &SymbolBoxes, n: &Node, baking: Baking, culls: bool, type_art: TypeArt) -> f64 {
+    match baking {
+        Baking::Apart => 0.0,
+        Baking::Within => member_reach(symbols, n, culls, type_art, baking),
+        Baking::Around => {
+            let type_art = type_art.within(n);
+            let members = art_members(n).iter().filter(|c| c.visible);
+            members.map(|c| baked_art_reach(symbols, c, baking.member(c), culls, type_art)).fold(0.0, f64::max)
+        }
+    }
 }
 
 /// How far `measure` finds that the effects in the art of symbol instance `n` reach, given that art
@@ -2201,7 +2436,7 @@ fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, measure
     }
     let measure = |strokes: f64, linear: [f64; 4]| {
         let shown = |art: &Arc<Node>| past(&art_to_measure(art, overrides, strokes), linear);
-        symbols.measure_art(symbol, shown).unwrap_or(0.0)
+        measuring_kept_art(|| symbols.measure_art(symbol, shown)).unwrap_or(0.0)
     };
     symbols.overridden_part_reach(kind, symbol, overrides, n.art_stroke_scale(), [m0, m1, m2, m3], &measure)
 }
@@ -2464,7 +2699,7 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
         }
         let measure = |strokes: f64, linear: [f64; 4]| {
             let past = |art: &Arc<Node>| art_reach_past(symbols, art_to_measure(art, &[], strokes).into_owned(), linear, culls);
-            symbols.measure_art(symbol, past).unwrap_or(0.0)
+            measuring_kept_art(|| symbols.measure_art(symbol, past)).unwrap_or(0.0)
         };
         return match culls {
             true => symbols.outline_reach(symbol, strokes, linear, &measure),
@@ -2480,7 +2715,7 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
         let _preview =
             crate::placed_document::LayerMode::now().filter(|m| m.outline).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
         let past = |art: &Arc<Node>| art_reach_past(symbols, art_to_measure(art, overrides, strokes).into_owned(), linear, culls);
-        symbols.measure_art(symbol, past).unwrap_or(0.0)
+        measuring_kept_art(|| symbols.measure_art(symbol, past)).unwrap_or(0.0)
     };
     match culls {
         true => symbols.effects_reach(symbol, overrides, strokes, linear, &measure),
@@ -3468,6 +3703,159 @@ mod tests {
         }
     }
 
+    /// A blend of two triangles, each with a hard shadow 20 pt to the right, whose steps draw longer
+    /// miter spikes than either ([`steps_pass_keys`]).
+    fn spiked_blend() -> Node {
+        use vectorcraft_color::{Color, Paint};
+        let triangle = |id: u64, x: f64, half: f64, weight: f64, limit: f64| {
+            let points = [(x - half, 150.0), (x, 50.0), (x + half, 150.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+            let mut n = Node::path(NodeId(id), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), weight));
+            n.appearance.stroke_mut().unwrap().miter_limit = limit;
+            n.appearance.effects.push(shadow(20.0));
+            Arc::new(n)
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
+        let children = vec![triangle(1, 50.0, 8.75, 20.0, 2.0), triangle(2, 150.0, 26.8, 1.0, 20.0)];
+        Node::new(NodeId(3), NodeKind::Blend { children, spec: Box::new(spec) })
+    }
+
+    /// `art` in a Grid Repeat of 10 rows and 10 columns.
+    fn in_grid(art: Node) -> Node {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(art)], 10.0, 10.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+        (*rows, *cols) = (10, 10);
+        Node::new(NodeId(94), NodeKind::Repeat(spec))
+    }
+
+    /// The reach of the blend steps in `live` when measuring can make `limit` objects, and how many of
+    /// them it takes.
+    fn steps_within(symbols: &SymbolBoxes, live: &Node, limit: usize) -> (f64, usize) {
+        MEASURED_ART_LEFT.set(Some(limit));
+        let reach = blend_steps_reach(symbols, live, TypeArt::Live);
+        let left = MEASURED_ART_LEFT.take().expect("the measure around this one keeps the count");
+        (reach, limit - left)
+    }
+
+    /// One copy of each of three Grid Repeats inside one another is measured, not 100 copies of each,
+    /// and the art in them reaches as far as in one grid.
+    #[test]
+    fn grid_repeats_inside_one_another_are_measured_by_one_copy_of_each() {
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let one = in_grid(spiked_blend());
+        let (reach, made) = steps_within(&symbols, &one, MAX_MEASURED_ART);
+        assert!(reach > 20.0, "the steps pass the keys' shadows: {reach}");
+        // A copy of the blend and its keys, and the 9 steps with the keys.
+        assert!((11..100).contains(&made), "one grid makes {made} objects");
+        let nested = in_grid(in_grid(one));
+        let (nested_reach, nested_made) = steps_within(&symbols, &nested, MAX_MEASURED_ART);
+        assert!((nested_reach - reach).abs() < 1e-6, "{nested_reach} in three grids, {reach} in one");
+        assert!(nested_made < made + 100, "three grids make {nested_made} objects, one makes {made}");
+    }
+
+    /// The drop shadow of a copy that Flip Columns turns over falls to the same side as that of the
+    /// other copies, past the spikes that then point there.
+    #[test]
+    fn a_turned_over_copy_of_a_grid_repeat_is_measured_with_its_shadow() {
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        // The spikes point left, away from the shadows.
+        let mut blend = spiked_blend();
+        blend.transform(Affine::rotate_about(-std::f64::consts::FRAC_PI_2, craft_geom::Point::new(100.0, 100.0)), false);
+        let plain = in_grid(blend);
+        let mut flipped = plain.clone();
+        let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { flip_cols, .. }, .. }) = &mut flipped.kind else { panic!("a grid") };
+        *flip_cols = true;
+        let reach = |live: &Node| steps_within(&symbols, live, MAX_MEASURED_ART).0;
+        let (one_way, both_ways) = (reach(&plain), reach(&flipped));
+        assert!((both_ways - one_way - 20.0).abs() < 0.5, "{one_way} without Flip Columns, {both_ways} with it");
+        let nested = reach(&in_grid(flipped));
+        assert!((nested - both_ways).abs() < 1e-6, "{nested} in a grid, {both_ways} alone");
+    }
+
+    /// A grid in a copy that Flip Columns turns over starts at that copy's right side and still runs
+    /// to the right, two tiles past the box of a copy of three tiles.
+    #[test]
+    fn a_grid_in_a_turned_over_copy_is_measured_where_it_draws() {
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let row = |art: Node, columns: u32, flip: bool| {
+            let mut row = in_grid(art);
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, flip_cols, .. }, .. }) = &mut row.kind else { panic!("a grid") };
+            (*rows, *cols, *flip_cols) = (1, columns, flip);
+            row
+        };
+        let pitch = spiked_blend().geometric_bounds_with(&symbols).unwrap().width() + 10.0;
+        let reach = |flip: bool| steps_within(&symbols, &in_grid(row(row(spiked_blend(), 3, false), 2, flip)), MAX_MEASURED_ART).0;
+        let (plain, flipped) = (reach(false), reach(true));
+        assert!(plain < pitch, "{plain} without Flip Columns");
+        assert!(flipped > 1.5 * pitch, "{flipped} with Flip Columns, tiles {pitch} apart");
+    }
+
+    /// With no objects left to measure with, the box of a blend that aligns to its path still holds
+    /// the steps where the path places them.
+    #[test]
+    fn a_blend_on_a_spine_past_the_limit_keeps_room_for_its_steps() {
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let mut blend = spiked_blend();
+        let NodeKind::Blend { children, spec } = &mut blend.kind else { panic!("a blend") };
+        spec.orientation = vectorcraft_doc::BlendOrientation::AlignToPath;
+        for key in children {
+            Arc::make_mut(key).appearance.stroke_mut().unwrap().miter_limit = 1.0;
+        }
+        let drawn = placed_drawn_bounds(&symbols, &blend, TypeArt::Live).unwrap();
+        MEASURED_ART_LEFT.set(Some(0));
+        let estimate = placed_drawn_bounds(&symbols, &blend, TypeArt::Live);
+        assert_eq!(MEASURED_ART_LEFT.take(), Some(0));
+        let estimate = estimate.expect("a box past the limit");
+        assert!(estimate.inflate(1e-6, 1e-6).contains_rect(drawn), "{estimate:?}, {drawn:?}");
+    }
+
+    /// The reach kept for a symbol's art does not depend on what the measure around the first
+    /// instance has left.
+    #[test]
+    fn a_kept_reach_of_symbol_art_is_measured_with_a_count_of_its_own() {
+        let left = || MEASURED_ART_LEFT.get();
+        sharing_measured_art(|| {
+            MEASURED_ART_LEFT.set(Some(1));
+            measuring_kept_art(|| {
+                assert_eq!(left(), None);
+                sharing_measured_art(|| assert_eq!(left(), Some(MAX_MEASURED_ART)));
+            });
+            assert_eq!(left(), Some(1));
+        });
+        assert_eq!(left(), None);
+    }
+
+    /// The copies of Radial Repeats inside one another multiply, and all of them take from one count
+    /// of objects.
+    #[test]
+    fn live_objects_inside_one_another_share_one_count_of_measured_objects() {
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let radial = |art: Node| Node::new(NodeId(95), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(art)], 8, Some(200.0))));
+        let nested = in_grid(radial(radial(spiked_blend())));
+        let (_, made) = steps_within(&symbols, &nested, MAX_MEASURED_ART);
+        assert!(made > 8 * 8 * 9, "64 blends of 9 steps make {made} objects");
+        let (_, taken) = steps_within(&symbols, &nested, made / 2);
+        assert_eq!(taken, made / 2, "the measure stops at the limit");
+
+        // Enough for all of it gives the same reach. Without the steps, the reach leaves room for
+        // the longest spikes they could have, with the shadows around them.
+        let grid = in_grid(spiked_blend());
+        let (whole, made) = steps_within(&symbols, &grid, MAX_MEASURED_ART);
+        assert_eq!(steps_within(&symbols, &grid, made), (whole, made));
+        let (estimate, taken) = steps_within(&symbols, &grid, made - 1);
+        assert_eq!(taken, made - 1, "the blend does not fit");
+        assert!(estimate >= whole, "{estimate} without the steps, {whole} with them");
+
+        // A measure with none around it ends its count.
+        assert_eq!(blend_steps_reach(&symbols, &grid, TypeArt::Live), whole);
+        assert!(MEASURED_ART_LEFT.get().is_none());
+    }
+
     /// An instance draws the art of its symbol when that art itself is hidden, letters past the box of
     /// type on a path included.
     #[test]
@@ -3791,9 +4179,63 @@ mod tests {
         let doc = Document::new(200.0, 200.0);
         let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
         for (what, member) in [("the layer", &layer), ("a group around it", &group)] {
-            for baked in [false, true] {
-                let reach = member_reach(&doc.symbol_boxes(), member, true, TypeArt::Bent, baked);
+            for (baking, baked) in [(Baking::Apart, false), (Baking::Within, true)] {
+                let reach = member_reach(&doc.symbol_boxes(), member, true, TypeArt::Bent, baking);
                 assert_eq!(reach > 199.0, baked, "{what}, baked {baked}: {reach}");
+            }
+        }
+    }
+
+    /// In an envelope without Distort Appearance that holds one with it, a layer whose Preview is off
+    /// is measured with the effects in it only when it is in the inner envelope or around it, and not
+    /// beside it. The same goes in Outline view for the effects in the art of a symbol instance. In
+    /// symbol art the same layers count by the envelope in that art, not by the one beside the
+    /// instance. The effect moves a square 200 pt.
+    #[test]
+    fn an_envelope_that_bakes_effects_keeps_none_of_those_beside_it() {
+        let envelope = |id: u64, distort_appearance: bool, members: Vec<Node>| {
+            let [(_, mut envelope), ..] = live_holders(&members[0]);
+            envelope.id = NodeId(id);
+            let NodeKind::Envelope { content, options, .. } = &mut envelope.kind else { panic!("an envelope") };
+            *content = members.into_iter().map(Arc::new).collect();
+            options.distort_appearance = distort_appearance;
+            envelope
+        };
+        let layer = |member: Node| {
+            let mut layer = Node::layer(NodeId(3), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { preview, children, .. } = &mut layer.kind else { panic!("a layer") };
+            (*preview, *children) = (false, vec![Arc::new(member)]);
+            layer
+        };
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut moved = Node::group(NodeId(2), vec![Arc::new(square(1))]);
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(moved.clone()) });
+        let baked = layer(envelope(8, true, vec![moved.clone()]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Baked".into(), art: Arc::new(baked.clone()) });
+        let outlined = layer(moved);
+        let beside = Node::group(NodeId(9), vec![Arc::new(envelope(5, true, vec![square(6)])), Arc::new(outlined.clone())]);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Beside".into(), art: Arc::new(beside) });
+        let instance_of = |symbol: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let instance = instance_of("Moved");
+        let cases = [
+            ("a layer beside the envelope", false, vec![envelope(5, true, vec![square(6)]), outlined.clone()], false),
+            ("a layer in the envelope", false, vec![envelope(5, true, vec![square(6), outlined])], true),
+            ("a layer around the envelope", false, vec![baked], true),
+            ("a layer around an envelope in symbol art", false, vec![envelope(5, true, vec![square(6)]), instance_of("Baked")], true),
+            ("a layer beside an envelope in symbol art", false, vec![envelope(5, true, vec![square(6)]), instance_of("Beside")], false),
+            ("an envelope in symbol art in Outline view", true, vec![square(6), instance_of("Baked")], true),
+            ("a layer beside one there in Outline view", true, vec![square(6), instance_of("Beside")], false),
+            ("an instance beside the envelope", true, vec![envelope(5, true, vec![square(6)]), instance.clone()], false),
+            ("an instance in the envelope", true, vec![envelope(5, true, vec![square(6), instance])], true),
+        ];
+        for (what, outline, members, kept) in cases {
+            let outer = envelope(7, false, members);
+            let _mode = crate::placed_document::LayerMode { options: true, outline, images: false }.enter();
+            for culls in [false, true] {
+                let reach = live_content_reach(&doc.symbol_boxes(), &outer, culls, TypeArt::Live);
+                assert_eq!(reach > 199.0, kept, "{what}, culls {culls}: {reach}");
             }
         }
     }
