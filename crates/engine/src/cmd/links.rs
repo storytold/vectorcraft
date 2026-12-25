@@ -31,7 +31,7 @@ use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
-use vectorcraft_doc::links::{Align, Preserve, hash_bytes, path_separators};
+use vectorcraft_doc::links::{Align, LinkGiven, Preserve, ShownFile, hash_bytes, path_separators};
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::{
     Appearance, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Image",
             [],
             None,
-            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview]}",
+            "{ids: [canvas image ids], dataBase64: raster file bytes} replace the images with embedded pixels, keeping their ids and fitting their new aspect ratio inside their old bounds. Distorted images keep their corners. Color Settings' policies apply to the pixels, as file.place applies them to an embedded image. One undo step → {replaced: [ids], warnings?: [a .pcraft document read only as its reduced preview; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
             has_doc,
             replace_embedded
         ),
@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. One undo step → {embedded: [ids], missing: [ids]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation]}",
             has_doc,
             embed
         ),
@@ -202,6 +202,13 @@ fn linked(n: &Node) -> Option<(&LinkInfo, &str, Option<Shown>)> {
         NodeKind::PlacedDocument(p) => Some((&p.link, &p.key, Some((p.bounding, p.page_box)))),
         _ => None,
     }
+}
+
+/// Whether `node`, or anything it holds, its mask art included, links to a file.
+pub(crate) fn holds_link(node: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| found |= linked(n).is_some());
+    found
 }
 
 /// Every linked file of `d` with the ids of the objects showing it, wherever they are stored (for
@@ -2404,13 +2411,13 @@ fn replace_embedded(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let data = text_param(p, "dataBase64", C)?.ok_or_else(|| bad(C, "give dataBase64"))?;
     let bytes = vectorcraft_format::base64_decode(data).ok_or_else(|| bad(C, "bad dataBase64"))?;
-    let mut img = fileio::raster_image(&bytes)?;
+    let (mut img, kept_colors) = fileio::ImagePolicies::of(doc).embedded(fileio::raster_image(&bytes)?)?;
     img.blob = readable_and_kept(img.blob, kept_unread(&bytes), false)?;
-    let note = img.note.clone();
+    let warnings: Vec<String> = img.note.clone().into_iter().chain(kept_colors).collect();
     s.edit("Replace Image", |d, _| install_with(d, &ids, None, img, Some(Preserve::Fit), None, false))?;
     let mut out = json!({ "replaced": ids_json(&ids) });
-    if let Some(note) = note {
-        out["warnings"] = json!([note]);
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
 }
@@ -2658,7 +2665,9 @@ pub fn is_url(link: &str) -> bool {
 /// gray or missing names none: the SVG writes gray pixels colorized and leaves out an image
 /// without pixels. The images of the art the SVG writes (opacity masks included) and of the
 /// symbols, patterns and brushes that art uses, as Copy follows them, are checked: the SVG writes
-/// no other resource. A placed document's images are those of the art the SVG draws for it. Hidden
+/// no other resource. A placed document's images are those of the art the SVG draws for it, of the
+/// brushes of its file that this art is drawn with, and of the symbols and patterns those use, also
+/// when effects of `d` are applied already and only that art is left. Hidden
 /// layers and objects are written only with SVG Options › hidden layers kept (`hidden`), in the
 /// layers and in the symbols, patterns and graph designs alike, and template layers never. SVG Tiny
 /// 1.2 (`tiny`) writes no opacity masks ([`svg_written`]). Always `false` without read roots in
@@ -2667,21 +2676,100 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     if crate::file_access::current().is_none() {
         return false;
     }
-    if !d.has_placed() && !names_hidden_image(d, base, link) {
+    if !holds_placed_art(d) && !names_hidden_image(d, base, link) {
         return false;
     }
-    // The writer draws placed documents' art with the pixels their files hold.
-    let placed = d.with_placed_art();
-    let d = &*placed;
-    names_hidden_image(&svg_written_art(d, hidden, tiny).to_document(), base, link)
+    // The writer draws placed documents' art with the pixels their files hold, and its strokes with
+    // the brushes of those files.
+    let scoped = vectorcraft_brush::with_placed_brushes(d);
+    let (written, placed) = svg_written_with_placed(&scoped.with_placed_art(), hidden, tiny);
+    names_hidden_image(&holding(&written, placed), base, link)
 }
 
-/// The art and resources an SVG writes, from a document with its placed files already mounted. A
-/// symbol's art is written whatever the visibility of its root
-/// ([`vectorcraft_doc::symbol_overrides::root_shown`]).
+/// Does `d` hold a placed document, in the art of its stored brushes too, or is it drawn with the
+/// brushes of files that were placed in it and are mounted already?
+fn holds_placed_art(d: &Document) -> bool {
+    d.placed_resource_documents().next().is_some() || with_brush_art(d).has_placed()
+}
+
+/// The document of `written`, with `placed`, the art of placed files that it is drawn with, above
+/// its objects.
+fn holding(written: &super::clipboard::Clipboard, placed: Vec<Arc<Node>>) -> Document {
+    let mut doc = written.to_document();
+    doc.layers.extend(placed);
+    doc
+}
+
+/// Does an image of `d`, colorized or not, link a file that [`file_hidden`] keeps from the caller
+/// asking now, or keep a relative path that names folders its path does not? For art taken from
+/// placed files, whose relative paths start at the folders of those files; the links that `own`,
+/// the document those files are placed in, has itself are left out.
+fn links_hidden_image(d: &Document, own: &Document, base: LinkBase) -> bool {
+    fn names(path: &str) -> impl Iterator<Item = &str> {
+        path.split(['/', '\\']).filter(|name| !matches!(*name, "" | "."))
+    }
+    let more = |relative: &str, path: &str| {
+        let kept: Vec<_> = names(relative).skip_while(|name| *name == "..").collect();
+        !names(path).collect::<Vec<_>>().ends_with(&kept)
+    };
+    let hidden = |l: &LinkInfo| file_hidden(&l.path, base.doc) || l.relative.as_deref().is_some_and(|r| more(r, &l.path));
+    let mut kept = BTreeSet::new();
+    with_brush_art(own).visit_images(|_, im| kept.extend(im.link.as_ref().map(|l| (l.path.clone(), l.relative.clone()))));
+    let mut found = false;
+    with_brush_art(d).visit_images(|_, im| {
+        found |= im.link.as_ref().is_some_and(|l| hidden(l) && !kept.contains(&(l.path.clone(), l.relative.clone())));
+    });
+    found
+}
+
+/// Does a native file of `d` in a version that has no placed documents name the file of an image
+/// that the caller asking now may not be shown ([`links_hidden_image`])? It holds placed documents
+/// as groups of their art ([`vectorcraft_format::placed_as_groups`]). The images of `d` itself are
+/// those [`names_hidden_file`] checks. Always `false` without read roots in force.
+pub(crate) fn placed_groups_name_hidden_image(d: &Document, base: LinkBase) -> bool {
+    if crate::file_access::current().is_none() || !with_brush_art(d).has_placed() {
+        return false;
+    }
+    let mut groups = d.clone();
+    vectorcraft_format::placed_as_groups(&mut groups);
+    links_hidden_image(&groups, d, base)
+}
+
+/// Does the copy of the art of `d` that a file carries for other apps name the file of an image that
+/// the caller asking now may not be shown ([`links_hidden_image`]), in the art of a placed document?
+/// That copy holds placed documents as their art, hidden objects included, with the links of the
+/// images in it. An image in the symbols, patterns, brushes and opacity masks of that art counts
+/// too, also where the copy holds its pixels alone. The images of `d` itself are those
+/// [`names_hidden_file`] checks. Always `false` without read roots in force.
+pub(crate) fn placed_art_names_hidden_image(d: &Document, base: LinkBase) -> bool {
+    if crate::file_access::current().is_none() || !holds_placed_art(d) {
+        return false;
+    }
+    let scoped = vectorcraft_brush::with_placed_brushes(d);
+    let mounted = scoped.with_placed_art();
+    let view = with_brush_art(&mounted);
+    let mut art = vec![];
+    view.visit_placed(|n, _| art.push(vectorcraft_render::effects::expand_live_deep(Some(&mounted), n)));
+    let expanded = |n: &Node| Some(vectorcraft_render::effects::expand_live_deep(Some(&mounted), n));
+    let (written, placed) = super::clipboard::Clipboard::gather_with_placed(&mounted, art, &expanded);
+    links_hidden_image(&holding(&written, placed), d, base)
+}
+
+/// The art and resources an SVG writes, from a document with its placed files already mounted and
+/// their brushes named ([`vectorcraft_brush::with_placed_brushes`]). A symbol's art is written
+/// whatever the visibility of its root ([`vectorcraft_doc::symbol_overrides::root_shown`]).
 pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
+    svg_written_with_placed(d, hidden, tiny).0
+}
+
+/// [`svg_written_art`], and the art of placed files that its objects are drawn with but don't hold:
+/// that of the files' brushes, and of the placed documents inside live objects and brushes.
+fn svg_written_with_placed(d: &Document, hidden: bool, tiny: bool) -> (super::clipboard::Clipboard, Vec<Arc<Node>>) {
+    use super::clipboard::Clipboard;
+
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
-    let mut out = super::clipboard::Clipboard::gather(d, art);
+    let placed = |n: &Node| svg_written(d, n, hidden, tiny);
+    let (mut out, _) = Clipboard::gather_with_placed(d, art, &placed);
     let written = |n: &std::sync::Arc<Node>| {
         let empty = || Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
@@ -2701,7 +2789,7 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
     src.symbols = out.symbols;
     src.graph_designs = out.graph_designs;
     src.patterns = out.patterns;
-    super::clipboard::Clipboard::gather(&src, out.nodes)
+    Clipboard::gather_with_placed(&src, out.nodes, &placed)
 }
 
 /// [`svg_written_art`] of an SVG Tiny 1.2 file, before its raster effects become images and its
@@ -2721,6 +2809,8 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
         }
     }
 
+    // `bare`: outside those images, where the art of placed files has no masks either.
+    let gather = |src: &Document, nodes: Vec<Node>, bare: bool| Clipboard::gather_with_placed(src, nodes, &|n| svg_written(d, n, hidden, bare)).0;
     let masked = svg_written_art(d, hidden, false);
     let mut whole = d.clone();
     whole.symbols = masked.symbols;
@@ -2740,17 +2830,17 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
         drop_masks_outside_images(&whole, n, &mut images);
     }
     // Only the images in the resources that the remaining art uses are written.
-    let used = Clipboard::gather(&bare, nodes);
+    let used = gather(&bare, nodes, true);
     let mut reached = whole.clone();
     reached.symbols = used.symbols;
     reached.patterns = used.patterns;
     reached.graph_designs = used.graph_designs;
     resources(&mut reached, &mut images);
-    let drawn = Clipboard::gather(&whole, images);
+    let drawn = gather(&whole, images, false);
     restore(&mut bare.symbols, drawn.symbols, |s| &s.name);
     restore(&mut bare.patterns, drawn.patterns, |p| &p.name);
     restore(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
-    Clipboard::gather(&bare, used.nodes)
+    gather(&bare, used.nodes, true)
 }
 
 /// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an
@@ -2945,6 +3035,22 @@ pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
         }
     });
     (shows_placeholder, shows_preview)
+}
+
+/// The keys of the linked images of `d` that show a preview or a placeholder, their files not read,
+/// wherever they are stored.
+pub(crate) fn previewed_images(d: &Document) -> BTreeSet<String> {
+    let view = with_brush_art(d);
+    let mut keys = BTreeSet::new();
+    view.visit_stored(|n, _| {
+        if let Some((_, key, None)) = linked(n)
+            && previewing(&view, key)
+            && !keys.contains(key)
+        {
+            keys.insert(key.to_string());
+        }
+    });
+    keys
 }
 
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are
@@ -3441,7 +3547,12 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     vectorcraft_doc::cancel::check()?;
     if !reads.is_empty() {
         s.edit("Update Links", |d, _| {
-            editing_brush_art(d, |d| reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g))))
+            editing_brush_art(d, |d| {
+                let before = shown_files(d);
+                reads.into_iter().try_for_each(|(g, read)| install_read(d, &g.ids, read, None, Some(&g)))?;
+                note_given(d, before, |_, _| true);
+                Ok(())
+            })
         })?;
     }
     clear_markers(s, &updated)?;
@@ -3751,7 +3862,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     warnings.extend(unpreserved);
     if !reads.is_empty() {
-        s.edit("Relink", |d, _| editing_brush_art(d, |d| reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None))))?;
+        s.edit("Relink", |d, _| {
+            editing_brush_art(d, |d| {
+                let before = shown_files(d);
+                reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None))?;
+                note_given(d, before, |_, _| false);
+                Ok(())
+            })
+        })?;
     }
     not_found.sort();
     not_found.dedup();
@@ -4268,11 +4386,265 @@ fn go_to(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": id.0, "bounds": [b.x0, b.y0, b.x1, b.y1], "onCanvas": true }))
 }
 
-fn embed(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "links.embed";
-    let st = s.doc()?;
-    let doc = with_brush_art(&st.doc);
-    let kind = |id: &NodeId| stored(&doc, *id).map(|n| &n.kind);
+const EMBED: &str = "links.embed";
+
+/// The images of a `links.embed` that reads some of them from a file or converts them, with what reads
+/// and converts them on any thread ahead of the command ([`Session::prepare_embed`]).
+pub struct EmbedJob {
+    /// Every object the command embeds, in order.
+    ids: Vec<NodeId>,
+    /// The linked ones, with the files they link to.
+    links: EmbedLinks,
+    name: String,
+    /// The images the document shows with their own pixels, also those the policies leave as they
+    /// are: they can change before the images are embedded.
+    shown: Vec<RasterImage>,
+    /// The links of the images that show their preview.
+    files: Vec<Group>,
+    /// The files of the document its links are looked for from ([`LinkBase::of_files`]).
+    path: Option<String>,
+    links_from: Option<String>,
+    policies: fileio::ImagePolicies,
+}
+
+/// The file that `n` links to and what it shows of it.
+fn shown_file(n: &Node) -> Option<ShownFile> {
+    let (link, key, _) = linked(n)?;
+    Some(ShownFile { path: link.path.clone(), hash: link.hash.clone(), key: key.to_owned() })
+}
+
+/// Are `a` and `b` files at the same path, which can be spelled differently?
+fn same_file_path(a: &ShownFile, b: &ShownFile) -> bool {
+    super::findfiles::same_path(Path::new(&a.path), Path::new(&b.path))
+}
+
+/// Are `a` and `b` files at the same path with the same content?
+fn same_file(a: &ShownFile, b: &ShownFile) -> bool {
+    same_file_path(a, b) && if a.hash.is_some() && b.hash.is_some() { a.hash == b.hash } else { a.key == b.key }
+}
+
+/// Every linked object of `d`, wherever it is stored, with the file it links to. An id that several
+/// objects have gives the first one's, as [`stored`] finds it.
+pub(crate) fn shown_files(d: &Document) -> BTreeMap<NodeId, ShownFile> {
+    let mut files = BTreeMap::new();
+    with_brush_art(d).visit_stored(|n, _| {
+        if let Some(file) = shown_file(n) {
+            files.entry(n.id).or_insert(file);
+        }
+    });
+    files
+}
+
+/// After an edit of `d` changed the files of the links it had `before` ([`shown_files`]), notes
+/// which links are new ([`Document::link_given`]): each one that has another file now, unless `again`
+/// says that the edit read its first file again as the second.
+pub(crate) fn note_given(d: &mut Document, mut before: BTreeMap<NodeId, ShownFile>, again: impl Fn(&ShownFile, &ShownFile) -> bool) {
+    for (id, new) in shown_files(d) {
+        match before.remove(&id) {
+            Some(old) if same_file(&old, &new) => {}
+            Some(old) if again(&old, &new) => {
+                if d.link_given.get(id).is_none() {
+                    d.link_given.set(id, LinkGiven::File(old));
+                }
+            }
+            _ => d.link_given.set(id, LinkGiven::new()),
+        }
+    }
+}
+
+/// Gives `preview` the links that an edit made in `base`, which was `before`, for the objects that
+/// show the same file in both: the same edit made links of its own in `preview`, and either document
+/// can be the one that stays. Another object can have the id of one that only `base` holds.
+pub(crate) fn share_new_links(preview: &mut Document, base: &Document, before: &Document) {
+    let new = base.link_given.new_since(&before.link_given);
+    if new.is_empty() {
+        return;
+    }
+    let (in_base, in_preview) = (shown_files(base), shown_files(preview));
+    for (id, link) in new {
+        if in_base.get(&id).zip(in_preview.get(&id)).is_some_and(|(a, b)| same_file(a, b)) {
+            preview.link_given.set(id, link);
+        }
+    }
+}
+
+/// [`note_given`] for a data set applied to `d`: an image given the path it already had is read
+/// again, and one given another path has a new link.
+pub(crate) fn note_dataset_given(d: &mut Document, before: BTreeMap<NodeId, ShownFile>) {
+    note_given(d, before, same_file_path);
+}
+
+/// Notes that the objects linked to files in the subtree of object `id` of `d`, just placed or
+/// linked, have new links ([`Document::link_given`]).
+pub(crate) fn note_new_links(d: &mut Document, id: NodeId) {
+    let mut ids = vec![];
+    if let Some(n) = stored(d, id) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| ids.extend(linked(n).map(|_| n.id)));
+    }
+    ids.into_iter().for_each(|id| d.link_given.set(id, LinkGiven::new()));
+}
+
+/// The link object `id` of a document was given: the one noted ([`Document::link_given`]), else the
+/// link it holds. `None` when it links to no file. `doc` is the document's art ([`with_brush_art`]).
+fn link_given(doc: &Document, id: NodeId) -> Option<LinkGiven> {
+    let file = shown_file(stored(doc, id)?)?;
+    Some(doc.link_given.get(id).cloned().unwrap_or(LinkGiven::File(file)))
+}
+
+/// Are `a` and `b` one link?
+fn same_link(a: &LinkGiven, b: &LinkGiven) -> bool {
+    match (a, b) {
+        (LinkGiven::New(a), LinkGiven::New(b)) => a == b,
+        (LinkGiven::File(a), LinkGiven::File(b)) => same_file(a, b),
+        _ => false,
+    }
+}
+
+/// The linked objects an [`EmbedJob`] embeds, each with the link it had when the job was made.
+#[derive(Clone, Debug)]
+pub struct EmbedLinks(Vec<(NodeId, LinkGiven)>);
+
+impl EmbedLinks {
+    /// How many linked objects the job embeds.
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The objects that a document, whose art is `doc` ([`with_brush_art`]), links as it did when
+    /// the job was made ([`Session::still_linked`]).
+    fn left(&self, doc: &Document) -> Vec<NodeId> {
+        self.0.iter().filter(|(id, given)| link_given(doc, *id).is_some_and(|now| same_link(&now, given))).map(|(id, _)| *id).collect()
+    }
+}
+
+/// What an [`EmbedJob`] read, for the `links.embed` that follows ([`Session::hand_in_embed`]).
+pub struct EmbedRead {
+    links: EmbedLinks,
+    policies: fileio::ImagePolicies,
+    files: FileReads,
+    /// The files looked for, also those that could not be read.
+    tried: BTreeSet<(String, String)>,
+    /// Each image, by its key, and as the policies take it into the document.
+    made: BTreeMap<String, (RasterImage, EmbeddedImage)>,
+}
+
+/// The files read for images that show their preview, by the path and the content key of their link.
+type FileReads = BTreeMap<(String, String), FileRead>;
+
+/// An image as Color Settings' policies take it into a document, with what they warn of
+/// ([`fileio::ImagePolicies::embedded`]).
+type EmbeddedImage = (RasterImage, Option<String>);
+
+impl EmbedJob {
+    /// Every object the command embeds.
+    pub fn ids(&self) -> Vec<u64> {
+        ids_json(&self.ids)
+    }
+
+    /// The linked objects the command embeds, with the files they link to ([`Session::still_linked`]).
+    pub fn links(&self) -> &EmbedLinks {
+        &self.links
+    }
+
+    /// The name of the image it embeds ("photo.tif"), or how many there are ("3 images").
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Read the files and convert the images. A file that can't be read is left for the command to
+    /// report.
+    pub fn read(self) -> Result<EmbedRead> {
+        let (mut files, mut tried, mut reads) = (FileReads::new(), BTreeSet::new(), ImageReads::new());
+        let mut images = self.shown;
+        let base = LinkBase::of_files(self.path.as_deref(), self.links_from.as_deref());
+        for g in self.files {
+            crate::cancel::check()?;
+            tried.insert((g.link.path.clone(), g.key.clone()));
+            if let (Status::Ok | Status::Modified, Some(mut f)) = probe(&g, base)
+                && let Ok(read) = read_image(&mut f, &g.link, &mut reads)
+            {
+                if !read.1.blob.is_separated() {
+                    images.push(read.1.clone());
+                }
+                files.insert((g.link.path, g.key), read);
+            }
+        }
+        Ok(EmbedRead { made: made_by(&self.policies, images)?, links: self.links, policies: self.policies, files, tried })
+    }
+}
+
+/// Each of `images`, by its key, and as `policies` take it into a document.
+fn made_by(
+    policies: &fileio::ImagePolicies,
+    images: impl IntoIterator<Item = RasterImage>,
+) -> Result<BTreeMap<String, (RasterImage, EmbeddedImage)>> {
+    let mut made = BTreeMap::new();
+    for img in images {
+        if !made.contains_key(&img.key) {
+            let embedded = policies.embedded(img.clone())?;
+            made.insert(img.key.clone(), (img, embedded));
+        }
+    }
+    Ok(made)
+}
+
+impl EmbedRead {
+    /// What reads and converts, on any thread, the images that the objects still linked show in the
+    /// document of `st` now and that this has not made: those of files that Update Link or a data set
+    /// read again. `None` when there are none. The policies are those this was made for
+    /// ([`Self::follows`]).
+    pub fn left_to_make(&self, st: &crate::DocState) -> Option<EmbedJob> {
+        let doc = with_brush_art(&st.doc);
+        let ids = self.links.left(&doc);
+        let (mut shown, mut files) = (BTreeMap::new(), vec![]);
+        for g in groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()) {
+            if previewing(&st.doc, &g.key) {
+                if !self.tried.contains(&(g.link.path.clone(), g.key.clone())) {
+                    files.push(g);
+                }
+            } else if st.doc.images.get(&g.key).is_some_and(|blob| self.policies.rewrites(blob))
+                && let Some(img) = shown_image(&st.doc, &doc, &g).filter(|img| self.made(img).is_none())
+            {
+                shown.insert(g.key, img);
+            }
+        }
+        if shown.is_empty() && files.is_empty() {
+            return None;
+        }
+        let (path, links_from) = (st.path.clone(), st.links_from.clone());
+        let (links, policies) = (self.links.clone(), fileio::ImagePolicies::of(&st.doc));
+        Some(EmbedJob { ids, links, name: String::new(), shown: shown.into_values().collect(), files, path, links_from, policies })
+    }
+
+    /// This with what a job [`Self::left_to_make`] gave read as well.
+    pub fn with(mut self, more: Self) -> Self {
+        self.files.extend(more.files);
+        self.tried.extend(more.tried);
+        self.made.extend(more.made);
+        self
+    }
+
+    /// Whether the images are as `policies` take them into a document.
+    pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
+        !self.policies.differ_from(policies)
+    }
+
+    /// The same images as `policies` take them into a document, on any thread.
+    pub fn with_policies(self, policies: fileio::ImagePolicies) -> Result<Self> {
+        Ok(Self { made: made_by(&policies, self.made.into_values().map(|(img, _)| img))?, policies, ..self })
+    }
+
+    /// `img` as it was made, when it is one of the images.
+    fn made(&self, img: &RasterImage) -> Option<EmbeddedImage> {
+        self.made.get(&img.key).filter(|(own, _)| own.ppi == img.ppi && own.clip == img.clip).map(|(_, made)| made.clone())
+    }
+}
+
+/// The objects `links.embed` with `p` embeds in the document of `st`, whose art is `doc`
+/// ([`with_brush_art`]).
+fn embed_ids(st: &crate::DocState, doc: &Document, p: &Value) -> Result<Vec<NodeId>> {
+    const C: &str = EMBED;
+    let kind = |id: &NodeId| stored(doc, *id).map(|n| &n.kind);
     let linked = |id: &NodeId| match kind(id) {
         Some(NodeKind::Image(im)) => im.link.is_some(),
         Some(NodeKind::PlacedDocument(_)) => true,
@@ -4293,6 +4665,25 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(id) = ids.iter().find(|id| separated(id)) {
         return Err(bad(C, format!("object {}: {}", id.0, super::place::dcs::LINK_ONLY)));
     }
+    Ok(ids)
+}
+
+/// The image group `g` of `d` shows with its own pixels, not its preview.
+fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
+    let blob = d.images.get(&g.key)?;
+    let NodeKind::Image(im) = &stored(doc, *g.ids.first()?)?.kind else { return None };
+    let clip = fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd));
+    let ppi = fileio::ppi::resolution(&blob.bytes);
+    Some(RasterImage { key: g.key.clone(), blob: blob.clone(), width: im.width, height: im.height, ppi, clip, note: None })
+}
+
+fn embed(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = EMBED;
+    let handed = s.embed_hand_off.take();
+    let st = s.doc()?;
+    let doc = with_brush_art(&st.doc);
+    let kind = |id: &NodeId| stored(&doc, *id).map(|n| &n.kind);
+    let ids = embed_ids(st, &doc, p)?;
     // Placed documents become editable copies of their art: those whose file can be read.
     let (mut documents, mut missing) = (vec![], vec![]);
     for id in ids.iter().copied() {
@@ -4303,26 +4694,61 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| matches!(kind(id), Some(NodeKind::Image(_)))).collect();
     // Images showing their preview take their file's pixels first.
     let (mut done, mut reads) = (vec![], vec![]);
+    // Color Settings' policies apply to the images embedded: the ones they change, by old key.
+    let policies = fileio::ImagePolicies::of(&st.doc);
+    let mut handed = handed.filter(|read| read.follows(&policies));
+    let mut files = handed.as_mut().map(|read| std::mem::take(&mut read.files)).unwrap_or_default();
     let mut image_reads = ImageReads::new();
+    let take_in = |img: RasterImage| match handed.as_ref().and_then(|read| read.made(&img)) {
+        Some(made) => Ok(made),
+        None => policies.embedded(img),
+    };
+    let (mut recolored, mut warnings) = (BTreeMap::new(), Vec::<String>::new());
+    // The colors the color masks of those images hide, in the numbers of their new pixels.
+    let mut hidden = vec![];
+    let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
+        let mask = |id: &NodeId| stored(&doc, *id).and_then(Document::color_mask_of).filter(|m| !m.colors.is_empty());
+        ids.iter().filter_map(|id| Some((*id, policies.picked_colors(blob, &mask(id)?.colors)?))).collect()
+    };
     for g in groups(&st.doc, Some(&ids)) {
         if !previewing(&st.doc, &g.key) {
+            if !recolored.contains_key(&g.key)
+                && let Some(shown) = shown_image(&st.doc, &doc, &g)
+            {
+                let (made, note) = take_in(shown)?;
+                warnings.extend(note.filter(|note| !warnings.contains(note)));
+                recolored.insert(g.key.clone(), made);
+            }
+            // An image that keeps its own pixels keeps the colors its mask hides.
+            if recolored.get(&g.key).is_some_and(|made| made.key != g.key)
+                && let Some(blob) = st.doc.images.get(&g.key)
+            {
+                hidden.extend(hides(&g.ids, blob));
+            }
             done.extend(g.ids);
             continue;
         }
-        match probe(&g, LinkBase::of(st)) {
-            (Status::Ok | Status::Modified, Some(mut f)) => match read_image(&mut f, &g.link, &mut image_reads) {
-                // One showing its preview is a DCS file only its file tells.
-                Ok((_, img)) if img.blob.is_separated() => {
-                    return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
-                }
-                Ok(read) => {
-                    done.extend(&g.ids);
-                    reads.push((g.ids, read));
-                }
-                Err(_) => missing.extend(g.ids),
-            },
-            _ => missing.extend(g.ids),
+        // What was read ahead of the command is not read again.
+        let read = files.remove(&(g.link.path.clone(), g.key.clone())).or_else(|| match probe(&g, LinkBase::of(st)) {
+            (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
+            _ => None,
+        });
+        let Some((link, img)) = read else {
+            missing.extend(g.ids);
+            continue;
+        };
+        // One showing its preview is a DCS file only its file tells.
+        if img.blob.is_separated() {
+            return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
         }
+        let (own_key, own) = (img.key.clone(), img.blob.clone());
+        let (img, note) = take_in(img)?;
+        warnings.extend(note.filter(|note| !warnings.contains(note)));
+        if img.key != own_key {
+            hidden.extend(hides(&g.ids, &own));
+        }
+        done.extend(&g.ids);
+        reads.push((g.ids, (link, img)));
     }
     drop(doc);
     if !done.is_empty() || !documents.is_empty() {
@@ -4334,6 +4760,21 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 for id in &done {
                     if let Some(Node { kind: NodeKind::Image(im), .. }) = d.stored_node_mut(*id) {
                         im.link = None;
+                        if let Some(img) = recolored.get(&im.key) {
+                            im.key.clone_from(&img.key);
+                        }
+                    }
+                }
+                for (id, colors) in hidden {
+                    if let Some(n) = d.stored_node_mut(id)
+                        && let Some(mask) = &mut n.extras_mut().color_mask
+                    {
+                        mask.colors = colors;
+                    }
+                }
+                for (old, img) in recolored {
+                    if old != img.key {
+                        store_image(d, &img.key, img.blob, false);
                     }
                 }
                 documents.iter().try_for_each(|id| super::place::document::expand(d, *id, C))
@@ -4341,7 +4782,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     done.extend(documents);
-    Ok(json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) }))
+    let mut out = json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 /// The raster formats Unembed writes, by extension.
@@ -4450,8 +4895,15 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     write_file(&path, &bytes)?;
     let link = link_info(&path, &bytes);
     drop(doc);
-    s.edit("Unembed", |d, _| editing_brush_art(d, |d| install_with(d, &[id], Some(&link), img, Some(Preserve::Bounds), None, true)))?;
+    s.edit("Unembed", |d, _| editing_brush_art(d, |d| unembed_as(d, id, &link, img)))?;
     Ok(json!({ "id": id.0, "path": path }))
+}
+
+/// Embedded image `id` of `d` links to the file written for it (`link`), whose image is `img`.
+fn unembed_as(d: &mut Document, id: NodeId, link: &LinkInfo, img: RasterImage) -> Result<()> {
+    install_with(d, &[id], Some(link), img, Some(Preserve::Bounds), None, true)?;
+    note_new_links(d, id);
+    Ok(())
 }
 
 /// `links.unembed {ids?, folder}`: each embedded image of `ids` (`id` as `ids` of one; default: the
@@ -4516,11 +4968,8 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     }
     drop(doc);
     let done: Vec<Value> = reads.iter().map(|(id, (l, _))| json!({ "id": id.0, "path": l.path })).collect();
-    let edited = s.edit("Unembed", |d, _| {
-        editing_brush_art(d, |d| {
-            reads.into_iter().try_for_each(|(id, (link, img))| install_with(d, &[id], Some(&link), img, Some(Preserve::Bounds), None, true))
-        })
-    });
+    let edited =
+        s.edit("Unembed", |d, _| editing_brush_art(d, |d| reads.into_iter().try_for_each(|(id, (link, img))| unembed_as(d, id, &link, img))));
     if let Err(e) = edited {
         remove_written(&written);
         return Err(e);
@@ -4726,6 +5175,66 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
 }
 
 impl Session {
+    /// What reads and converts the images `links.embed` with `p` embeds in the active document ahead
+    /// of the command, on any thread. `None` when Color Settings' policies change none of them, and
+    /// when the command would refuse `p`: it then runs at once.
+    pub fn prepare_embed(&self, p: &Value) -> Option<EmbedJob> {
+        let st = self.active()?;
+        let policies = fileio::ImagePolicies::of(&st.doc);
+        if policies.keep_all() {
+            return None;
+        }
+        let doc = with_brush_art(&st.doc);
+        let ids = embed_ids(st, &doc, p).ok()?;
+        let images: Vec<Group> = groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect();
+        if !images.iter().any(|g| previewing(&st.doc, &g.key) || st.doc.images.get(&g.key).is_some_and(|blob| policies.rewrites(blob))) {
+            return None;
+        }
+        // `names`: the names of the files, by path.
+        let (mut shown, mut files, mut names) = (BTreeMap::new(), vec![], BTreeMap::new());
+        for g in images {
+            let (path, name) = (g.link.path.clone(), g.link.name().to_owned());
+            if previewing(&st.doc, &g.key) {
+                files.push(g);
+            } else {
+                let Some(img) = shown_image(&st.doc, &doc, &g) else { continue };
+                shown.insert(g.key, img);
+            }
+            names.insert(path, name);
+        }
+        let name = match names.len() {
+            0 => return None,
+            1 => names.pop_first()?.1,
+            n => format!("{n} images"),
+        };
+        let links = EmbedLinks(ids.iter().filter_map(|id| Some((*id, link_given(&doc, *id)?))).collect());
+        let (path, links_from) = (st.path.clone(), st.links_from.clone());
+        Some(EmbedJob { ids, links, name, shown: shown.into_values().collect(), files, path, links_from, policies })
+    }
+
+    /// The objects `links.embed` with `p` embeds in the active document as it is now. `None` when the
+    /// command would refuse `p`.
+    pub fn embed_targets(&self, p: &Value) -> Option<Vec<u64>> {
+        let st = self.active()?;
+        Some(ids_json(&embed_ids(st, &with_brush_art(&st.doc), p).ok()?))
+    }
+
+    /// The objects of `links` ([`EmbedJob::links`]) that the active document still links to the file
+    /// they were linked to when the job was made, also where Update Link found that file moved or
+    /// changed, or undo took such an update back. One relinked to a file at another path, or to the
+    /// same path after its file changed, is left out, also once it is relinked to the first file; it
+    /// counts again only when the relink is undone.
+    pub fn still_linked(&self, links: &EmbedLinks) -> Vec<u64> {
+        self.active().map_or_else(Vec::new, |st| ids_json(&links.left(&with_brush_art(&st.doc))))
+    }
+
+    /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor
+    /// converts again while the color settings are those they were made for. `None` drops what was
+    /// given and not used.
+    pub fn hand_in_embed(&mut self, read: Option<EmbedRead>) {
+        self.embed_hand_off = read;
+    }
+
     /// Checks the stored path used by Edit Original within the caller's file access scope.
     pub fn edit_original_file_exists(&self, path: &str) -> bool {
         let Some(st) = self.active() else { return false };

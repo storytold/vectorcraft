@@ -71,10 +71,10 @@ fn run_frame(
 
 /// A test fails when the app catches a panic in its background work, so it does not pass over it.
 #[test]
-#[should_panic(expected = "the app caught a panic: the pen wheel service failed")]
+#[should_panic(expected = "the app caught a panic: the pen use service failed")]
 fn a_test_frame_fails_on_a_panic_the_app_caught() {
     let mut app = app();
-    app.services.stylus_wheel = Some(Box::new(|_| panic!("the pen wheel service failed")));
+    app.services.pen_use = Some(Box::new(|_| panic!("the pen use service failed")));
     crate::testing::app_frame(&mut app, &crate::testing::ui_context(), egui::RawInput { screen_rect: Some(screen()), ..Default::default() });
 }
 

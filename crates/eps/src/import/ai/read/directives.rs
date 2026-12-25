@@ -146,7 +146,7 @@ impl<'a> Reader<'a> {
             // GUARDS: a definition's art takes the file's art styles and hands them back, so a
             // section inside it would replace the file's own.
             if self.subreader_depth == 0 {
-                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names);
+                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
                 self.read_arrowheads();
             }
             return Ok(());
@@ -720,7 +720,8 @@ impl<'a> Reader<'a> {
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
         // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
         let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
-        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        // No blend in a symbol waits for its type.
+        drop_commented_copies(&mut kids, &sub.hidden_ids, &Default::default());
         sub.keep_symbol_frames(&kids, head.pattern_space);
         let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
@@ -751,11 +752,12 @@ impl<'a> Reader<'a> {
         }
         let art = match (kids.len(), kids.pop()) {
             (1, Some(one)) => one,
-            (_, last) => Node::group(self.doc.alloc_id(), kids.into_iter().chain(last).map(Arc::new).collect()),
+            // An id of the art's own reader, as the ids of `head.parts` are.
+            (_, last) => Node::group(sub.doc.alloc_id(), kids.into_iter().chain(last).map(Arc::new).collect()),
         };
-        // The group a definition holds its art in, when it holds one object and isn't linked to a
-        // graphic style.
-        let linked = sub.style_links.iter().any(|(id, _)| *id == art.id);
+        // The group a definition holds its art in, when it holds one object, isn't linked to a
+        // graphic style and isn't a part that a dynamic symbol's instances may change.
+        let linked = sub.style_links.iter().any(|(id, _)| *id == art.id) || (dynamic && head.parts.iter().any(|(id, _)| *id == art.id));
         let art = match symbol_art_member(&art).filter(|_| !linked).cloned() {
             Some(m) => Arc::unwrap_or_clone(m),
             None => art,
@@ -765,6 +767,9 @@ impl<'a> Reader<'a> {
         self.reid_masks(&mut art, 0);
         self.remap_symbol_slots_and_styles(&read_art, &art, &mut sub);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
+        if !head.parts.is_empty() {
+            self.symbol_parts.insert(named.clone(), super::dynamic::part_paths(&read_art, head.parts));
+        }
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
