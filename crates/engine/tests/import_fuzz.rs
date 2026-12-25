@@ -413,6 +413,51 @@ proptest! {
     }
 
     #[test]
+    fn cdr_mutated_tile_fills_open_and_place_without_panicking(
+        two_color: bool,
+        size in prop::array::uniform2(prop_oneof![Just(0i32), Just(1), 200i32..200_000, Just(i32::MAX), any::<i32>()]),
+        start in prop::array::uniform2(0u16..120),
+        flags: u8,
+        inside: bool,
+        cut in 512usize..4096,
+        edits in prop::collection::vec((0usize..4096, any::<u8>()), 0..16),
+    ) {
+        use craft_cdr::synth::{self, Bitmap, V, chunk, list};
+        // Two shapes filled with the tiles of one two-color pattern or one bitmap.
+        let v = V(1300);
+        let inks = [synth::color(2, [0, 100, 0, 0]), synth::color(5, [0, 0, 255, 0])];
+        let fill = v.tiles(1, synth::Tile { picture: 9, size, start, stagger: 0, flags }, two_color.then_some(inks));
+        let picture = if two_color {
+            synth::bmpf(9, 8, &[vec![0b1010_0000], vec![0b0000_1111]])
+        } else {
+            synth::bmp(v, 9, &Bitmap { model: 5, bpp: 8, width: 3, height: 2, palette: vec![], rows: vec![vec![0, 128, 255], vec![1, 2, 3]] }, None)
+        };
+        let shape = |extra: Option<(u32, Vec<u8>)>, matrix| {
+            let mut args = vec![(20, 1u32.to_le_bytes().to_vec()), (30, v.rect(40.0, 40.0, 0.0))];
+            args.extend(extra);
+            synth::object(v, 1, &args, matrix)
+        };
+        let shapes = vec![shape(inside.then(|| synth::container(0x77)), None), shape(None, Some([0.0, 2.0, -2.0, 0.0, 10.0, 10.0]))];
+        let body = vec![
+            chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()),
+            list(b"doc ", vec![list(b"filt", vec![chunk(b"fild", fill)]), list(b"bmpt", vec![picture]), synth::clpt(vec![(0x77, vec![shape(None, None)])])]),
+            synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", shapes)]),
+        ];
+        let mut bytes = synth::riff(1300, &body);
+        let n = bytes.len();
+        for (at, b) in edits { bytes[at % n] = b; }
+        bytes.truncate(cut);
+        survive("CDR drawing with tile fills", || vectorcraft_engine::cmd::fileio::load("x.cdr", &bytes).ok().map(|l| l.doc))?;
+        let r = catch_quiet(|| {
+            let mut s = vectorcraft_engine::Session::new();
+            s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+            let p = json!({"name":"x.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)});
+            let _ = no_panic(s.execute("file.place", &p));
+        });
+        prop_assert!(r.is_ok(), "placing a CDR drawing with tile fills panicked: {:?}", r.err());
+    }
+
+    #[test]
     fn cdr_garbage_opens_and_places_without_panicking(tail in prop::collection::vec(any::<u8>(), 0..2048)) {
         let mut bytes = b"RIFF".to_vec();
         bytes.extend(((4 + tail.len()) as u32).to_le_bytes());

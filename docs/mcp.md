@@ -20759,17 +20759,26 @@ fills and outlines keep their colors, widths, caps, joins and dashes (an outline
 an outline behind the fill becomes a stroke below the fill, and an object without a fill or outline of its own
 takes its style's. A library color that the drawing stores with its
 name and values (version 13 and later, in a fill or an outline) becomes a spot swatch with its tint, and one stored
-only by its number opens as a black spot color. An object whose winding flag is set is filled with the nonzero rule, and
-any other with even-odd. Hidden and locked layers, groups and objects open hidden and locked; when layers of one name
+only by its number opens as a black spot color. A two-color pattern, bitmap or texture fill (version 6 and later) opens
+as a pattern swatch whose first tile starts at the bottom left corner of the object's box. A small two-color picture
+(up to 16,384 pixels and 4,096 rectangles) becomes a tile of paths in the file's two colors, and any other picture a
+tile of an embedded image, where a two-color picture's CMYK and spot colors become RGB with a warning; objects filled
+with the same picture and colors at similar tile sizes and proportions share the swatch, each at its own tile size.
+These limits are VectorCraft's own: a drawing makes at most 4,096 pattern swatches, a tile is at least
+0.01 pt on a side, one fill lays at most 10,000,000 tiles, and fills and placed bitmaps store at most
+1,073,741,824 pixels of 1-bit pictures again in other colors. A fill or bitmap past a limit is left out.
+An object whose winding flag is set is filled with the nonzero rule, and any other with even-odd.
+Hidden and locked layers, groups and objects open hidden and locked; when layers of one name
 merge and only some of them are hidden or locked, their art is hidden or locked object by object. Hidden guidelines go
 on a hidden layer named Hidden guides, and the other guides go on the top shown layer. A uniform
 transparency (version 7 and later) becomes the object's opacity, and its merge mode the object's blend mode.
 VectorCraft reads the stored value as the transparency in percent, 0 opaque and 100 clear, and a set winding flag as
 the nonzero rule; both are VectorCraft's own readings. Text, bitmaps, blends, contours, brush strokes, other objects the
-reader doesn't read yet, fountain, pattern, texture and PostScript fills, and outline arrowheads are left out, and
-lenses, other transparency and merge modes without a VectorCraft blend mode are not applied. The `warnings` of
-`document.open` name each of these kinds the drawing had, and say when damaged parts or parts past the import limits
-were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
+reader doesn't read yet, fountain, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
+without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
+changes with their object open as plain tiles, and lenses, other transparency and merge modes without a VectorCraft
+blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when
+damaged parts or parts past the import limits were left out. Drawings of versions after 27 are refused with a message, and so are packages that are
 encrypted, ZIP64 archives or split across files. VectorCraft doesn't write `.cdr` files. After a drawing opens with
 warnings, an export or Save As to its own path needs `acknowledgeLoss: true`.
 
