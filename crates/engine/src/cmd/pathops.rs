@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape as _, SubPath};
+use craft_geom::{Affine, BezPath, FillRule, Line, PathData, Rect, Shape as _, SubPath};
 use craft_pathops as po;
 use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
@@ -3364,33 +3364,70 @@ fn is_open_line(sp: &SubPath) -> bool {
     !sp.closed && sp.anchors.first().zip(sp.anchors.last()).is_some_and(|(a, b)| a.p.distance(b.p) >= po::DEFAULT_PRECISION)
 }
 
+/// A cutter with open lines ([`is_open_line`]).
+struct Lines {
+    /// The path and its fill rule.
+    path: PathData,
+    rule: FillRule,
+    /// Its open lines, and the outline of what its closed subpaths fill.
+    cuts: PathData,
+    /// The straight line between the ends of each open line, which closes it.
+    closings: Vec<Line>,
+}
+
+impl Lines {
+    /// The two sides of `part` when the cutter, closed, divides it and no line that closes it enters
+    /// `part`: then the drawn lines alone make the cut. The planar map leaves out the piece that some
+    /// curves cut off (#14849), and it refuses very complex paths.
+    fn closed_cut(&self, part: &PathData, outline: &BezPath) -> Option<[PathData; 2]> {
+        if self.closings.iter().any(|line| enters(*line, outline)) {
+            return None;
+        }
+        let side = |op| po::try_boolean(part, FillRule::NonZero, &self.path, self.rule, op, po::DEFAULT_PRECISION).ok().filter(|p| !p.is_empty());
+        Some([side(BoolOp::Difference)?, side(BoolOp::Intersect)?])
+    }
+}
+
+/// Whether `line` meets the closed `outline` or starts inside it.
+fn enters(line: Line, outline: &BezPath) -> bool {
+    outline.winding(line.p0) != 0 || outline.segments().any(|s| !s.intersect_line(line).is_empty())
+}
+
 /// The pieces of the area `rule` fills in `path`, cut along every line of `cutter`: one for each
 /// piece of a part that the cutter cuts in two or more, after one with the parts it doesn't. `None`
 /// when it cuts none.
-fn cut_along(path: &PathData, rule: FillRule, cutter: &PathData) -> std::result::Result<Option<Vec<PathData>>, String> {
+fn cut_along(path: &PathData, rule: FillRule, cutter: &Lines) -> std::result::Result<Option<Vec<PathData>>, String> {
     // Lines inside the fill, where the path crosses itself, don't cut it.
     let whole = po::try_normalize(path, rule).map_err(|e| e.to_string())?;
-    let shapes = [po::Shape::new(cutter.clone(), FillRule::NonZero, 1), po::Shape::new(whole.clone(), FillRule::NonZero, 0)];
-    let faces =
-        po::try_pathfinder_with(PathfinderOp::Divide, &shapes, po::DEFAULT_PRECISION).map_err(|e| format!("{e} to cut with the open path"))?;
+    let shapes = [po::Shape::new(cutter.cuts.clone(), FillRule::NonZero, 1), po::Shape::new(whole.clone(), FillRule::NonZero, 0)];
+    let faces = po::try_pathfinder_with(PathfinderOp::Divide, &shapes, po::DEFAULT_PRECISION);
+    let refused = faces.as_ref().err().map(|e| format!("{e} to cut with the open path"));
     let parts: Vec<(Rect, BezPath, PathData)> =
         super::draw2::components(&whole).into_iter().filter_map(|part| Some((part.bounds()?, part.to_bezpath(), part))).collect();
     let mut faces_of = vec![vec![]; parts.len()];
-    for face in faces.into_iter().filter(|face| face.key == 0) {
+    for face in faces.unwrap_or_default().into_iter().filter(|face| face.key == 0) {
         let Some(at) = po::interior_point(&face.path) else { continue };
         if let Some(part) = parts.iter().position(|(bounds, outline, _)| bounds.contains(at) && outline.winding(at) != 0) {
             // A line that runs into a loop of the cutter would stay in the outline around the loop.
             faces_of[part].push(po::try_normalize(&face.path, FillRule::NonZero).map_err(|e| e.to_string())?);
         }
     }
+    let reach = cutter.path.bounds().unwrap_or_default();
     let (mut uncut, mut pieces) = (vec![], vec![]);
-    for ((_, outline, part), faces) in parts.into_iter().zip(faces_of) {
+    for ((bounds, outline, part), faces) in parts.into_iter().zip(faces_of) {
         if faces.len() < 2 {
-            uncut.extend(part.subpaths);
+            let near = bounds.overlaps(reach);
+            match near.then(|| cutter.closed_cut(&part, &outline)).flatten() {
+                Some(sides) => pieces.extend(sides.iter().flat_map(super::draw2::components)),
+                None => match &refused {
+                    Some(e) if near => return Err(e.clone()),
+                    _ => uncut.extend(part.subpaths),
+                },
+            }
             continue;
         }
         let area: f64 = faces.iter().map(|face| face.to_bezpath().area().abs()).sum();
-        if (area - outline.area().abs()).abs() > po::DEFAULT_PRECISION * (part.length() + cutter.length()) {
+        if (area - outline.area().abs()).abs() > po::DEFAULT_PRECISION * (part.length() + cutter.cuts.length()) {
             return Err("the pieces don't add up to the object".into());
         }
         pieces.extend(faces);
@@ -3419,9 +3456,10 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
         let lines = if open.is_empty() {
             None
         } else {
-            let mut lines = po::try_normalize(&PathData::new(closed), crule).map_err(|e| EngineError::Other(failure(&e.to_string())))?;
-            lines.subpaths.extend(open);
-            Some(lines)
+            let mut cuts = po::try_normalize(&PathData::new(closed), crule).map_err(|e| EngineError::Other(failure(&e.to_string())))?;
+            let closings = open.iter().filter_map(|sp| Some(Line::new(sp.anchors.first()?.p, sp.anchors.last()?.p))).collect();
+            cuts.subpaths.extend(open);
+            Some(Lines { path: cpath.clone(), rule: crule, cuts, closings })
         };
         let cutter_pos = d.index_path(cutter_id).unwrap_or_default();
         let mut targets = vec![];

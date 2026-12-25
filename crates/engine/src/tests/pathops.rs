@@ -2543,6 +2543,8 @@ fn divide_objects_below_cuts_along_an_open_path() {
     near(divided(&[two], "M0 25L50 25"), &[100.0, 300.0, 400.0], "one of two parts; the other stays whole");
     let crossed = "M20 20h60v60h-60zM30 30h40v40h-40z";
     near(divided(&[crossed], "M0 50L100 50"), &[1800.0, 1800.0], "a fill with lines inside it");
+    // A curve that goes in and comes out on the left side, which the planar map misses (#14849).
+    near(divided(&["M40 10h20v80h-20z"], "M10 90C90 10 50 40 30 45"), &[200.3, 1399.7], "a curve that turns around inside");
     near(divided(&[SQUARE], "M50 20L50 80L20 80L20 20L50 20"), &[1800.0, 1800.0], "an open path whose ends meet");
 }
 
@@ -2559,6 +2561,41 @@ fn divide_objects_below_cuts_out_the_loop_of_an_open_path() {
     pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
     let expected = [(400.0, 80.0), (3200.0, 240.0 + 80.0)];
     assert!(pieces.len() == 2 && pieces.iter().zip(expected).all(|(a, b)| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.1), "{pieces:?}");
+}
+
+/// An object that is too complex to cut stays as it is, with a warning when the path cuts another one
+/// and an error when it doesn't.
+#[test]
+fn divide_objects_below_says_when_an_object_is_too_complex() {
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let complex = rect(&mut s, 0.0, 200.0, 100.0, 100.0);
+    s.edit("zigzag", |d, _| {
+        let segments = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS;
+        let edge = (0..=segments).map(|i| Point::new(100.0 * i as f64 / segments as f64, if i % 2 == 0 { 200.0 } else { 210.0 }));
+        let points: Vec<_> = edge.chain([Point::new(100.0, 300.0), Point::new(0.0, 300.0)]).collect();
+        let NodeKind::Path { path, .. } = &mut d.node_mut(complex).unwrap().kind else { panic!("expected a path") };
+        *path = PathData::single(SubPath::polyline(&points, true));
+        Ok(())
+    })
+    .unwrap();
+    let zigzag = node(&s, complex);
+    let line = |s: &mut Session| {
+        let id = s.execute("path.create", &json!({"d": "M50 -10L50 310"})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        NodeId(id.as_u64().unwrap())
+    };
+    line(&mut s);
+    let r = s.execute("object.path.divideObjectsBelow", &json!({})).unwrap();
+    assert_eq!(ids(&r).len(), 2, "the square is cut");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("an object was not cut")), "{r}");
+    assert!(s.doc().unwrap().doc.node(square).is_none() && node(&s, complex) == zigzag);
+    s.execute("select.set", &json!({"ids": ids(&r).iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let cutter = line(&mut s);
+    let e = s.execute("object.path.divideObjectsBelow", &json!({})).unwrap_err().to_string();
+    assert!(!e.contains("cuts no object below it"), "{e}");
+    assert!(s.doc().unwrap().doc.node(cutter).is_some() && node(&s, complex) == zigzag);
 }
 
 /// A path that cuts nothing stays, and the error says so.
