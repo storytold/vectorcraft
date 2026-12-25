@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use super::super::brush;
 use super::art::{four, sane, two};
 use super::containers::{depth, drop_commented_copies};
-use super::ops::{Dictionaries, show_members};
+use super::ops::Dictionaries;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
     Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
+use crate::import::ai::envelope::show_members;
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration, cancel};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
@@ -1053,9 +1054,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
-    /// checking envelopes, aligned dashes, the colors of drawn looks and groups with drawn looks put
-    /// back in them, listing the type beside type that lost its look, keeping placed PDFs in
-    /// symbols, cutting type into horizontal blocks and the styles of its runs
+    /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks and groups
+    /// with drawn looks put back in them, listing the type beside type that lost its look, keeping
+    /// placed PDFs in symbols, cutting type into horizontal blocks and the styles of its runs
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_state.totals = self.type_state.totals;
@@ -1064,6 +1065,7 @@ impl<'a> Reader<'a> {
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
+        sub.copy_checks = self.copy_checks;
         sub.look_comparisons = self.look_comparisons;
         sub.member_looks.left = self.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
@@ -1083,6 +1085,7 @@ impl<'a> Reader<'a> {
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
+        self.copy_checks = sub.copy_checks;
         self.look_comparisons = sub.look_comparisons;
         self.member_looks.left = sub.member_looks.left;
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
@@ -1751,6 +1754,30 @@ mod tests {
         let mut reader = Reader::new(b"");
         reader.define_brush_art(format!("(A)\n0 A\n{}", blend()).as_bytes());
         assert!(reader.blend_budget < super::super::types::BLEND_BUDGET, "a brush's blend");
+    }
+
+    /// Transform's copies in symbols' definitions are checked within what one import may draw.
+    #[test]
+    fn copies_in_symbol_definitions_spend_the_imports_checks() {
+        use crate::import::ai::CopyChecks;
+        use crate::import::ai::tests::{copied_once, copied_once_style};
+        // How many objects with a live Transform symbol `One` holds when it is read with `checks`
+        // left, and what is left after it.
+        let read = |checks: CopyChecks| {
+            let mut reader = Reader::new(b"");
+            reader.styles = crate::import::ai::style::art_styles(copied_once_style().as_bytes());
+            reader.copy_checks = checks;
+            reader.define_symbol(symbol_section("One", &copied_once()).as_bytes());
+            let mut live = 0;
+            for s in &reader.doc.symbols {
+                s.art.walk(&mut |n| live += usize::from(n.appearance.effects.iter().any(|e| e.id == "distort.transform")));
+            }
+            (live, reader.copy_checks)
+        };
+        let (live, left) = read(CopyChecks::ALL);
+        assert_eq!(live, 1);
+        assert_ne!(left, CopyChecks::ALL, "the definition's object took a check");
+        assert_eq!(read(CopyChecks::default()), (0, CopyChecks::default()), "with none left, it keeps its look");
     }
 
     /// Envelopes in symbols' definitions are checked within the import's one count of checks.

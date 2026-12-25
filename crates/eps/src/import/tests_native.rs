@@ -12661,6 +12661,32 @@ fn a_group_that_only_moves_keeps_its_members_stroke_live() {
     assert_eq!(d.layers[0].children().unwrap()[0].appearance.effects.len(), 1, "{notes:?}");
 }
 
+/// Under a Transform that makes copies, a stroke with one centered width array is checked against
+/// the look as without it: it takes one of the same checks, and widths unlike the look's keep the
+/// look, however wide the other stroke of the path and its copy is.
+#[test]
+fn centered_widths_of_a_path_with_copies_are_checked_against_its_look() {
+    // GUARDS: compared as copies alone, the widths took none of the strokes' checks.
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    let transform = "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         10 /Real (moveH_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n";
+    let style = tapered_style(3.0, &TAPER, Some(40.0)).replace(chain, &format!("{chain}{transform}"));
+    let drawn = |stroke: &vectorcraft_doc::StrokeLayer, x: f64| {
+        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), stroke, stroke.width, 0.01);
+        drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * outline))
+    };
+    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+        // The copy, under the path.
+        let look: String = [10.0, 0.0]
+            .map(|x| drawn(&tapered_stroke(40.0, &[]), x) + &drawn(&tapered_stroke(3.0, &look), x).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa"))
+            .concat();
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let file = native(&(style.clone() + &layer("Art", true, &tapered_object(&look))));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{notes:?}");
+    }
+}
+
 /// What a black stroke `width` units wide with dashes `dash` draws round the characters of the type
 /// `TILT` that [`dashed_type_file`] places, as look operators, with the characters as type before it.
 fn dashed_type_look(width: f64, dash: Option<vectorcraft_doc::Dash>) -> String {

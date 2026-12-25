@@ -1021,13 +1021,14 @@ impl Reader<'_> {
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
-/// array, no colors and no group with drawn looks put back in it against a drawn look, so it spends
-/// none of the import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`],
+/// array, no Transform's copies, no colors and no group with drawn looks put back in it against a
+/// drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
 /// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`]), which are the
 /// layers' reader's. It reads no placed PDF in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
-    (r.envelope_checks, r.dash_checks, r.look_comparisons, r.member_looks.left) = (0, 0, 0, 0);
+    r.make_no_checks();
     r.symbol_pdfs = SymbolPdfs::none();
     r
 }

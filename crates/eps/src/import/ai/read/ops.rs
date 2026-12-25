@@ -10,7 +10,7 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, ColorMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef, HashMap,
     HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V, obj, paint,
 };
-use crate::import::ai::envelope::WeighedStroke;
+use crate::import::ai::envelope::{WeighedStroke, show_members};
 use craft_geom::PathData;
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
@@ -1022,9 +1022,15 @@ impl<'a> Reader<'a> {
         let appearance = appearance.filter(|_| !self.unread.any_in(look));
         // A group with drawn looks put back in it is read only where it draws as its own drawn look:
         // the file can draw its effect unlike VectorCraft's on outlines. The check is paid for in
-        // [`super::member_looks::MAX_WORK`].
-        let appearance = appearance
-            .filter(|ap| put_back.as_ref().is_none_or(|p| !unread_around && put_back_alike(p, ap, look, ids, states, hidden, self.doc.alloc_id())));
+        // [`super::member_looks::MAX_WORK`], and its Transform's copies in
+        // [`crate::import::ai::CopyChecks`].
+        let appearance = appearance.filter(|ap| {
+            put_back.as_ref().is_none_or(|p| {
+                !unread_around
+                    && take_checks(object, ap, false, &mut self.dash_checks, &mut self.copy_checks)
+                    && put_back_alike(p, ap, look, ids, states, hidden, self.doc.alloc_id())
+            })
+        });
         // An image with a Warp is the object only where its live warp draws as its drawn look, and
         // while the import has a check left for it; otherwise its drawn look stays. So is a stroke
         // with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, within
@@ -1033,7 +1039,10 @@ impl<'a> Reader<'a> {
         // dashes waits over its drawn look until it is laid out
         // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
         // width array, whose widths between its points are VectorCraft's own, takes one of the same
-        // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]).
+        // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]). An
+        // object other than type whose Transform makes copies is checked the same way, within
+        // [`crate::import::ai::CopyChecks`]; with such a stroke, it takes a check of each kind for its
+        // one comparison.
         let mut dashed = None;
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => {
@@ -1051,12 +1060,11 @@ impl<'a> Reader<'a> {
                 };
                 alike.then_some(ap)
             }
-            Some(ap) if centered || aligns_dashes(&ap) => {
+            Some(ap) if centered || aligns_dashes(&ap) || (makes_copies(object, &ap) && put_back.is_none()) => {
                 let varied = if centered { varied_stroke(object, &ap) } else { None };
-                let alike = self.dash_checks > 0 && varied.is_some() == centered && {
-                    self.dash_checks -= 1;
-                    #[cfg(test)]
-                    crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
+                let checked = varied.is_some() == centered
+                    && take_checks(object, &ap, centered || aligns_dashes(&ap), &mut self.dash_checks, &mut self.copy_checks);
+                let alike = checked && {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let mut spent = crate::import::ai::envelope::Spent::default();
@@ -1755,15 +1763,16 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
 }
 
 /// Does `object` with `appearance` (an image's Warp, a stroke with dashes aligned to corners or
-/// one centered width array, or the effects of a group with drawn looks put back in it) draw as
-/// `look`, its drawn look, compared over all that it draws, effects included
-/// ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no other node has? Both
-/// are drawn shown, opaque and in the Normal mode; a hidden look is drawn with what it holds shown
-/// as it is once the look is ([`show_look_members`], by `own` and `joined`). With `varied`, the
-/// differences are weighed against the pixels where it shows: the stroke with a centered width
-/// array, or the looks put back in the group. Unless the look is on `%_` lines itself (`hidden`),
-/// the copies in it that are on `%_` lines (`hidden_ids`) are left out, but not the text slots of
-/// `kept_type` ([`strip`]).
+/// one centered width array, a Transform that makes copies, or the effects of a group with drawn
+/// looks put back in it) draw as `look`, its drawn look, compared over all that it draws, effects
+/// included ([`crate::import::ai::envelope::warped_alike`], or for copies
+/// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
+/// id no other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look and its
+/// object are drawn with what they hold shown as it is once they are ([`show_look_members`], by
+/// `own` and `joined`). With `varied`, the differences are weighed against the pixels where it
+/// shows: the stroke with a centered width array, or the looks put back in the group. Unless the
+/// look is on `%_` lines itself (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`)
+/// are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1785,10 +1794,41 @@ fn look_alike(
         strip(&mut plain, hidden_ids, kept_type);
     }
     show_look_members(&mut plain, own, joined);
+    show_look_members(&mut live, own, joined);
     for n in [&mut live, &mut plain] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent)
+    match crate::import::ai::transform_copies(appearance) {
+        0 => crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent),
+        copies => crate::import::ai::envelope::copied_alike(&live, &plain, copies, varied, layer, shared),
+    }
+}
+
+/// Is `object` with `appearance` an object other than type whose Transform makes copies?
+fn makes_copies(object: &Node, appearance: &Appearance) -> bool {
+    slot_of(object.name.as_deref()).is_none() && crate::import::ai::transform_copies(appearance) > 0
+}
+
+/// Take the checks that comparing `object` with `appearance` with its drawn look needs: one of
+/// `dash_checks` when `stroked` (it has a stroke with aligned dashes or one centered width array),
+/// and one of `copy_checks` when its Transform makes copies. Returns whether they were left; when
+/// they weren't, none is taken.
+fn take_checks(
+    object: &Node,
+    appearance: &Appearance,
+    stroked: bool,
+    dash_checks: &mut usize,
+    copy_checks: &mut crate::import::ai::CopyChecks,
+) -> bool {
+    if stroked && *dash_checks == 0 || makes_copies(object, appearance) && !copy_checks.take(object, appearance) {
+        return false;
+    }
+    if stroked {
+        *dash_checks -= 1;
+        #[cfg(test)]
+        crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
+    }
+    true
 }
 
 /// Group `object` with the drawn looks of members read live back in their places, when style `st`
@@ -1892,15 +1932,6 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke
     });
     let (Some((at, width)), None) = (varied.next(), varied.next()) else { return None };
     WeighedStroke::new(object, appearance, at, width)
-}
-
-/// Show every object in container `n`, at any depth.
-pub(super) fn show_members(n: &mut Node) {
-    for c in n.children_mut().into_iter().flatten() {
-        let c = Arc::make_mut(c);
-        c.visible = true;
-        show_members(c);
-    }
 }
 
 /// The effects a freeform gradient is read beside: they draw around or over the object's own outline.

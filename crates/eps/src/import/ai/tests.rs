@@ -13336,7 +13336,7 @@ fn an_object_with_a_distort_effect_that_draws_alike_comes_in_as_itself_with_it_l
 #[test]
 fn an_object_with_a_distort_effect_drawn_another_way_keeps_its_drawn_look() {
     // The look isn't the outline Pucker & Bloat or Zig Zag draws, a Free Distort whose corners
-    // aren't a parallelogram bends the curves differently, and Transform's copies paint as one path.
+    // aren't a parallelogram bends the curves differently, and Transform's copies lie elsewhere.
     let hidden_rect = rect_path(20.0, 20.0, 60.0, 50.0).replace('\n', "\n%_");
     let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_Bb\n%_{hidden_rect}f\n%_0 BB\n1 (Bent) XW\n", rect_path(16.0, 16.0, 64.0, 54.0));
     let bent = free_distort_keys([[25.0, 50.0], [65.0, 52.0], [20.0, 20.0], [60.0, 20.0]]);
@@ -13633,6 +13633,154 @@ fn a_group_with_a_transform_keeps_its_members_and_the_effect() {
 /// paints nothing.
 fn with_red_stroke(styles: &str) -> String {
     styles.replace("/StrokeStyle : 0 1 0 0 0 Xy\n0 0 Xd", "/StrokeStyle : 0 R\n0 1 1 0 1 0 0 XA\n0 1 0 0 0 Xy\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd")
+}
+
+/// Transform's entries for `copies` copies, each moved `step` pt to the right of the last.
+fn copied(copies: usize, step: f64) -> String {
+    format!("{step} /Real (moveH_Pts) ,\n{copies} /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n")
+}
+
+/// An object, `own` on `%_` lines, whose drawn look is `look`, with the style `Bent`.
+fn bent_object(look: &str, own: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n%_{}1 (Bent) XW\n", own.trim_end_matches('\n').replace('\n', "\n%_") + "\n")
+}
+
+/// The 40 × 30 pt square that [`bent_object`]s with copies draw, moved `x` pt to the right.
+fn copied_square(x: f64) -> String {
+    rect_path(20.0 + x, 20.0, 60.0 + x, 50.0)
+}
+
+/// The operators that fill in the blue of [`BLUE_FILL`] and stroke as [`with_red_stroke`] does.
+const BLUE_AND_RED: &str = "0 0 0 0 0 0 1 Xa\n0 1 1 0 1 0 0 XA\n10 M\n2 w\n";
+
+/// The look of [`copied_square`] with two copies 10 pt apart, filled and stroked: each copy's fill
+/// and stroke in turn, the last copy first and the square on top.
+fn copies_in_turn() -> String {
+    let squares = [20.0, 10.0, 0.0].map(|x| format!("{}b\n", copied_square(x)));
+    format!("{BLUE_AND_RED}{}", squares.concat())
+}
+
+#[test]
+fn a_transform_with_copies_is_live_where_it_draws_as_the_drawn_look() {
+    // GUARDS: a path, compound path or group whose Transform makes copies came in as its drawn look.
+    let filled = |copies, step| distort_styles("Adobe Transform", &copied(copies, step), BLUE_FILL);
+    let path = bent_object(&copies_in_turn(), &format!("{}f\n", copied_square(0.0)));
+    // A frame, its hole's subpath running the other way.
+    let frame = |x: f64| format!("*u\n{}f\n{}f\n*U\n", copied_square(x), rect_path(50.0 + x, 30.0, 30.0 + x, 40.0));
+    let frames = [20.0, 10.0, 0.0].map(frame).concat();
+    let compound = bent_object(&format!("0 0 0 0 0 0 1 Xa\n{frames}"), &frame(0.0));
+    // A red square under a blue one, copied together to the left.
+    let pair = |x: f64| {
+        let square = |color: &str, x: f64| format!("{color}{}f\n", rect_path(x, 20.0, x + 10.0, 30.0));
+        square(RED, 40.0 + x) + &square("0 0 0 0 0 0 1 Xa\n", 45.0 + x)
+    };
+    let pairs = [-10.0, -5.0, 0.0].map(pair).concat();
+    let group = bent_object(&pairs, &format!("0 Ae\nu\n{}U\n", pair(0.0)));
+    // One copy half as large again about the center, under the square.
+    let grown = format!(
+        "1.5 /Real (scaleH_Factor) ,\n1.5 /Real (scaleV_Factor) ,\n1 /Int (numCopies) ,\n{}",
+        "0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n"
+    );
+    let larger = format!("0 0 0 0 0 0 1 Xa\n{}f\n{}f\n", rect_path(10.0, 12.5, 70.0, 57.5), copied_square(0.0));
+    let grown_path = bent_object(&larger, &format!("{}f\n", copied_square(0.0)));
+    for (what, styles, art_, members, copies) in [
+        ("a filled and stroked path", with_red_stroke(&filled(2, 10.0)), &path, 0, 2),
+        ("a compound path", filled(2, 10.0), &compound, 2, 2),
+        ("a group", distort_styles("Adobe Transform", &copied(2, -5.0), None), &group, 2, 2),
+        ("a path copied larger", distort_styles("Adobe Transform", &grown, BLUE_FILL), &grown_path, 0, 1),
+    ] {
+        let r = read_ok(&format!("{styles}{}", layer(art_)));
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert_eq!(a[0].children().map_or(0, |c| c.len()), members, "{what}: the object, not its look: {a:#?}");
+        let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
+        assert_eq!((e.id.as_str(), e.params["copies"].as_i64()), ("distort.transform", Some(copies)), "{what}");
+    }
+}
+
+#[test]
+fn a_transform_with_copies_drawn_another_way_keeps_the_drawn_look() {
+    let own = format!("{}f\n", copied_square(0.0));
+    // Every fill under every stroke, as one path of the three squares paints.
+    let painted = |op: &str| [20.0, 10.0, 0.0].map(|x| format!("{}{op}\n", copied_square(x))).concat();
+    let together = format!("{BLUE_AND_RED}{}{}", painted("f"), painted("s"));
+    let elsewhere = format!("{BLUE_AND_RED}{}", [-20.0, -10.0, 0.0].map(|x| format!("{}b\n", copied_square(x))).concat());
+    let one_short = format!("{BLUE_AND_RED}{}", [10.0, 0.0].map(|x| format!("{}b\n", copied_square(x))).concat());
+    // Random's look: the file holds no seed to draw its amounts again.
+    let random = format!("{}1 /Bool (randomize) ,\n", copied(2, 10.0));
+    for (what, keys, look) in [
+        ("fills under strokes", copied(2, 10.0), together),
+        ("copies on the other side", copied(2, 10.0), elsewhere),
+        ("a copy missing", copied(2, 10.0), one_short),
+        ("Random", random, copies_in_turn()),
+    ] {
+        let styles = with_red_stroke(&distort_styles("Adobe Transform", &keys, BLUE_FILL));
+        let r = read_ok(&format!("{styles}{}", layer(&bent_object(&look, &own))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: the drawn look: {a:#?}");
+        assert!(a[0].appearance.effects.is_empty(), "{what}: {:?}", a[0].appearance);
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// One copy that the look doesn't draw is enough to keep the look, however many copies there are:
+/// here one of 60, a small part of all that is drawn.
+#[test]
+fn one_missing_copy_among_many_keeps_the_drawn_look() {
+    let square = |i: usize| format!("{}f\n", rect_path(14.0 * i as f64, 20.0, 14.0 * i as f64 + 10.0, 30.0));
+    let styles = distort_styles("Adobe Transform", &copied(60, 14.0), BLUE_FILL);
+    for (missing, live) in [(None, true), (Some(30), false)] {
+        let squares: String = (0..=60).rev().filter(|i| Some(*i) != missing).map(square).collect();
+        let r = read_ok(&format!("{styles}{}", layer(&bent_object(&format!("0 0 0 0 0 0 1 Xa\n{squares}"), &square(0)))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        assert_eq!(a[0].appearance.effects.len(), usize::from(live), "missing {missing:?}: {:?}", a[0].appearance);
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), live, "missing {missing:?}");
+    }
+}
+
+/// The objects whose Transform's copies one import checks against their looks are limited
+/// ([`MAX_COPY_CHECKS`]): past the limit, an object that would draw as its look keeps the look. The
+/// file has one more [`copied_once`] than that.
+#[test]
+fn copies_past_their_checks_keep_the_look() {
+    let styles = distort_styles("Adobe Transform", &copied(1, 10.0), BLUE_FILL);
+    let r = read_ok(&format!("{styles}{}", layer(&copied_once().repeat(MAX_COPY_CHECKS + 1))));
+    let a = art(&r.doc);
+    let live = a.iter().filter(|n| n.appearance.effects.iter().any(|e| e.id == "distort.transform")).count();
+    assert_eq!((a.len(), live), (MAX_COPY_CHECKS + 1, MAX_COPY_CHECKS));
+    let last = a.last().unwrap();
+    assert!(matches!(last.kind, NodeKind::Group { .. }) && last.appearance.effects.is_empty(), "the drawn look: {last:#?}");
+}
+
+/// The art style section of [`copied_once`]'s style, without its markers.
+pub(super) fn copied_once_style() -> String {
+    let styles = distort_styles("Adobe Transform", &copied(1, 10.0), BLUE_FILL);
+    styles.replace("%AI9_BeginArtStyles\n", "").replace("%AI9_EndArtStyles\n", "")
+}
+
+/// A square whose Transform makes a copy 10 pt to its right, with its drawn look.
+pub(super) fn copied_once() -> String {
+    let look = format!("0 0 0 0 0 0 1 Xa\n{}f\n{}f\n", copied_square(10.0), copied_square(0.0));
+    bent_object(&look, &format!("{}f\n", copied_square(0.0)))
+}
+
+/// Read for its locks alone, an object with copies keeps its drawn look, with the locks of the art
+/// in it.
+#[test]
+fn an_object_with_copies_read_for_its_locks_keeps_its_drawn_look() {
+    let object = copied_once().replacen("0 0 0 0 0 0 1 Xa\n", "0 0 0 0 0 0 1 Xa\n1 A\n", 1).replacen("U\n%_", "0 A\nU\n%_", 1);
+    let body = format!("{}{}", distort_styles("Adobe Transform", &copied(1, 10.0), BLUE_FILL), layer(&object));
+    let locked = |r: &Structure| {
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        (object.appearance.effects.len(), object.children().into_iter().flatten().map(|c| c.locked).collect::<Vec<_>>())
+    };
+    assert_eq!(locked(&read_ok(&body)), (1, vec![]), "the live path");
+    let locks = read_locks(stream(&body).as_bytes(), NameEncoding::default()).expect("the locks");
+    assert_eq!(locked(&locks), (0, vec![true, true]), "its look");
 }
 
 #[test]

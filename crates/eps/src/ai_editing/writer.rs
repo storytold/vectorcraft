@@ -221,6 +221,12 @@ struct Charges {
     kept_piece_stops: usize,
     /// The length of [`Writer::mesh_order`].
     meshes: usize,
+    /// The reader's checks left ([`Writer::checks_left`], [`Writer::copies_left`]), and those that
+    /// the definitions written took.
+    checks_left: usize,
+    kept_checks: usize,
+    copies_left: crate::import::CopyChecks,
+    kept_copies: crate::import::CopyChecks,
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +344,9 @@ pub(super) struct Writer<'a> {
     /// ([`Self::freeform_patches`], [`Self::piece_stops`]).
     definition_freeform_patches: usize,
     definition_piece_stops: usize,
+    /// The reader's checks that those definitions take ([`Self::checks_left`], [`Self::copies_left`]).
+    definition_checks: usize,
+    definition_copies: crate::import::CopyChecks,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -550,6 +559,12 @@ pub(super) struct Writer<'a> {
     /// How many more envelopes and images with a Warp may be written live: as many as the reader
     /// checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
     checks_left: usize,
+    /// How many more objects with a Transform that makes copies may be written live, and how much
+    /// those may hold: as much as the reader checks in one file.
+    copies_left: crate::import::CopyChecks,
+    /// How many more such objects may be drawn to see whether their last copy shows, and how much
+    /// they may hold: twice what the reader checks in one file, written or not.
+    copy_draws: crate::import::CopyChecks,
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
     read_samples: images::SampleCache,
@@ -717,6 +732,8 @@ impl<'a> Writer<'a> {
             mesh_order: vec![],
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
+            copies_left: crate::import::CopyChecks::ALL,
+            copy_draws: crate::import::CopyChecks::ALL.plus(crate::import::CopyChecks::ALL),
             objects: 0,
             painted: 0,
             undistorted: 0,
@@ -741,6 +758,8 @@ impl<'a> Writer<'a> {
             definition_objects: 0,
             definition_links: 0,
             definition_undistorted: 0,
+            definition_checks: 0,
+            definition_copies: crate::import::CopyChecks::default(),
             definition_symbol_nodes: 0,
             definition_freeform_patches: 0,
             definition_piece_stops: 0,
@@ -863,6 +882,10 @@ impl<'a> Writer<'a> {
             piece_stops: self.piece_stops,
             kept_piece_stops: self.definition_piece_stops,
             meshes: self.mesh_order.len(),
+            checks_left: self.checks_left,
+            kept_checks: self.definition_checks,
+            copies_left: self.copies_left,
+            kept_copies: self.definition_copies,
         }
     }
 
@@ -881,14 +904,17 @@ impl<'a> Writer<'a> {
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
+        self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
+        self.definition_copies = c.kept_copies.plus(c.copies_left.less(self.copies_left));
         self.painted = c.painted;
         self.mesh_order.truncate(c.meshes);
     }
 
     /// Art written since `c` as `lines` is not used: the objects, symbol art and anchors of copies
     /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
-    /// written with their graphic style, and the document's own meshes ([`Self::own_meshes`]) are given
-    /// back, except those of the definitions written since, and the images `lines` marks are emptied
+    /// written with their graphic style, the reader's checks taken, and the document's own meshes
+    /// ([`Self::own_meshes`]) are given back, except those of the definitions written since, and the
+    /// images `lines` marks are emptied
     /// (the others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose
     /// whole copies are all among them is no longer written whole ([`Self::whole_images`]), nor one
     /// whose previews are as a placed file ([`Self::placed_images`]). The warning of
@@ -901,6 +927,8 @@ impl<'a> Writer<'a> {
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
+        self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
+        self.copies_left = c.copies_left.less(self.definition_copies.less(c.kept_copies));
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
             if let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {

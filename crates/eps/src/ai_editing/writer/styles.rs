@@ -1236,23 +1236,39 @@ impl Writer<'_> {
         false
     }
 
+    /// What is left of the reader's checks of Transform's copies ([`crate::import::CopyChecks`]) once
+    /// `orig`, which isn't type (the reader checks none of type's copies) and has a style the reader
+    /// reads, is written with it. `None` when its copies don't fit, or the reader would keep its
+    /// drawn look because its last copy doesn't show ([`crate::import::last_copy_shows`]; so too once
+    /// drawing objects to see that has taken [`Self::copy_draws`]): it is written as its drawn look,
+    /// and its link to a graphic style counts as left out ([`STYLE_LINKS`]).
+    fn copies_after(&mut self, orig: &Node) -> Option<crate::import::CopyChecks> {
+        if crate::import::transform_copies(&orig.appearance) == 0 {
+            return Some(self.copies_left);
+        }
+        let left = self.copies_left.after_written(orig)?;
+        self.copy_draws = self.copy_draws.after_written(orig)?;
+        crate::import::last_copy_shows(orig, self.doc).then_some(left)
+    }
+
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
-    /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
-    /// when there isn't. The look of a group with Pathfinder effects is its [`pieces`].
-    /// Type is written so on the layers only, outside symbols' art, opacity masks
-    /// and the art of a graph written as a graph, and only when the text document holds its story
-    /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style. A style
-    /// is looked for once: the outlines the type is written as without one have its id. Type that
-    /// baking made into its outlines warns here when it is written as them. Other objects of a graph
-    /// written as a graph have no style either, outside its opacity masks' art.
+    /// one that the reader reads as its appearance ([`Self::object_style`]) with its copies
+    /// ([`Self::copies_after`]). False, writing nothing, when there isn't. The look of a group with
+    /// Pathfinder effects is its [`pieces`]. Type is written so on the layers only, outside symbols'
+    /// art, opacity masks and the art of a graph written as a graph, and only when the text document
+    /// holds its story ([`Self::styled_type`]), which is taken out again when it isn't written with a
+    /// style. A style is looked for once: the outlines the type is written as without one have its
+    /// id. Type that baking made into its outlines warns here when it is written as them. Other
+    /// objects of a graph written as a graph have no style either, outside its opacity masks' art.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
             if self.in_graph && self.hidden == 0 {
                 return false;
             }
             let Some(name) = self.object_style(n, orig) else { return false };
+            let Some(copies_left) = self.copies_after(orig) else { return false };
             let look = if vectorcraft_effects::has_pathfinder(orig) { pieces(n) } else { Cow::Borrowed(n) };
-            self.styled_object(&look, orig, &name, None);
+            self.styled_object(&look, orig, &name, None, copies_left);
             return true;
         };
         self.styled.remove(&orig.id);
@@ -1265,7 +1281,7 @@ impl Writer<'_> {
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let written = match (&name, &typed) {
-                (Some(name), Some(typed)) => self.styled_object(n, orig, name, Some(typed)),
+                (Some(name), Some(typed)) => self.styled_object(n, orig, name, Some(typed), self.copies_left),
                 _ => false,
             };
             if !written {
@@ -1322,8 +1338,9 @@ impl Writer<'_> {
     /// after writing: without room for the objects, the name or all the image's pixels, nothing is
     /// written (false), and the object counts neither as written with its graphic style nor as written
     /// with a brush on its stroke. An image written as an image takes one of the reader's checks
-    /// ([`Self::check_left`]).
-    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> bool {
+    /// ([`Self::check_left`]), and an object written leaves `copies_left` of those of Transform's
+    /// copies ([`Self::copies_after`]).
+    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>, copies_left: crate::import::CopyChecks) -> bool {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1341,9 +1358,10 @@ impl Writer<'_> {
         if !self.take_art(1 + own, long_text(name.len())) {
             return false;
         }
+        self.copies_left = copies_left;
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
-        let (checks, bound_before, assets) = (self.checks_left, self.bound.len(), self.asset_order.len());
+        let (bound_before, assets) = (self.bound.len(), self.asset_order.len());
         let (placed, was_typed, wrap_moved, deform) = (self.placed, self.typed, self.wrap_moved, self.deform);
         let (wrote_fixed, wrote_pattern, inner_scale) = (self.wrote_fixed, self.wrote_pattern, self.inner_scale);
         let root_entries = copied.then(|| self.root_entries.clone());
@@ -1455,7 +1473,7 @@ impl Writer<'_> {
             self.assets_back(assets);
             self.brush_set.live_written = live_brushes;
             (self.state, self.gs, self.block_start, self.block_end) = (state, gs, block_start, block_end);
-            (self.checks_left, self.windowed, self.clip) = (checks, windowed, clip.flatten());
+            (self.windowed, self.clip) = (windowed, clip.flatten());
             (self.placed, self.typed, self.wrap_moved, self.deform) = (placed, was_typed, wrap_moved, deform);
             (self.wrote_fixed, self.wrote_pattern, self.inner_scale) = (wrote_fixed, wrote_pattern, inner_scale);
             self.root_entries = root_entries.flatten();

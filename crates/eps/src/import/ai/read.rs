@@ -371,6 +371,17 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
     read_with(data, large_canvas, true, names)
 }
 
+/// [`read_over_page`] for the names and locks of the objects alone, which are put on the page's art:
+/// it checks no object against its drawn look, so each one the import would check keeps that look,
+/// the art the page draws too, and spends no checks a second time.
+pub(crate) fn read_locks(data: &[u8], names: NameEncoding) -> Result<Box<Structure>, String> {
+    with_known_black(|mode| {
+        let mut r = Reader::boxed(data, names, &[], mode);
+        r.make_no_checks();
+        r.read_as(false, true)
+    })
+}
+
 /// [`read_in`] (or [`read_over_page`] when `page_art`) for the program of a `.ai` in the legacy
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
@@ -436,6 +447,12 @@ impl<'a> Reader<'a> {
         let mut r = Box::new(Self::with_program_header(data, encoding, program_colors));
         r.set_color_model(mode.map(|m| m == ColorMode::Cmyk));
         r
+    }
+
+    /// Check no more objects against their drawn looks: each one that would be checked keeps its look.
+    fn make_no_checks(&mut self) {
+        (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
+        (self.look_comparisons, self.member_looks.left) = (0, 0);
     }
 
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
@@ -940,6 +957,9 @@ struct Reader<'a> {
     member_looks: member_looks::MemberLooks,
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
+    /// How many more objects with a Transform that makes copies this import may draw to check, and
+    /// how much those may hold ([`super::CopyChecks`]).
+    copy_checks: super::CopyChecks,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1363,6 +1383,7 @@ impl<'a> Reader<'a> {
             look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
+            copy_checks: super::CopyChecks::ALL,
             defs_only: false,
             mode_assumed: false,
             warped_type: Vec::new(),

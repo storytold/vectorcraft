@@ -291,7 +291,7 @@ pub fn layered_ai_with_mismatch(
         // The editing data's locks, read again only here (and only when its layers could be read):
         // the layers read below are spent on the editable document, which most files open as.
         if layers_read {
-            match ai::read_over_page(&data, false, names) {
+            match ai::read_locks(&data, names) {
                 Ok(layers) => {
                     let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
                     apply_private_layer_locks(&mut visible.layers, &private_layers);
