@@ -196,12 +196,14 @@ pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legac
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
+pub(crate) use ops::show_look_members;
 pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
+pub(crate) use types::default_black;
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster,
     SymbolHead, UnreadMarks,
@@ -331,6 +333,9 @@ pub struct Structure {
     /// The strokes of the outlines of lines on the file's page (`graphics::Out::line_strokes`): none
     /// until the importer sets them.
     pub line_strokes: HashMap<NodeId, Arc<Node>>,
+    /// The data compares otherwise once its color mode is known: the header gives none, and some paint
+    /// waited for its black until everything was read ([`with_known_black`]).
+    pub unset_black: bool,
     pub warnings: Vec<String>,
 }
 
@@ -376,30 +381,93 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
     read_with(data, large_canvas, true, names)
 }
 
+/// [`read_over_page`] for the names and locks of the objects alone, which are put on the page's art:
+/// it checks no object against its drawn look, so each one the import would check keeps that look,
+/// the art the page draws too, and spends no checks a second time.
+pub(crate) fn read_locks(data: &[u8], names: NameEncoding) -> Result<Box<Structure>, String> {
+    with_known_black(|mode| {
+        let mut r = Reader::boxed(data, names, &[], mode);
+        r.make_no_checks();
+        r.read_as(false, true)
+    })
+}
+
 /// [`read_in`] (or [`read_over_page`] when `page_art`) for the program of a `.ai` in the legacy
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
 pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, names, &[]);
-    r.legacy_ai = true;
-    r.read_as(large_canvas, page_art)
+    with_known_black(|mode| {
+        let mut r = Reader::boxed(data, names, &[], mode);
+        r.legacy_ai = true;
+        r.read_as(large_canvas, page_art)
+    })
 }
 
 fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    Reader::boxed(data, names, &[]).read_as(large_canvas, page_art)
+    with_known_black(|mode| Reader::boxed(data, names, &[], mode).read_as(large_canvas, page_art))
+}
+
+/// What `read` reads, given the color mode to take for a header that doesn't give one. Without
+/// either, the mode is known only once all the colors are read, and the reader has by then compared
+/// paints that wait for its black with those the data sets (the marks of a graph's series, the
+/// strokes of clipping paths, runs of legacy type). Data with such paints that also sets that black
+/// is read again in the mode found, so that they compare as they end up.
+///
+/// Clipping paths too many to nest that share a fill in one mode only are read as one on the layers,
+/// and the data is refused at the end of the reading when it is in the other mode: an error at the
+/// paths would come before the mode is known. A definition with such paths is left out of the first
+/// reading, so that its colors don't count toward a mode in which it can't be read, and the data is
+/// read again when it is in the mode the definition needs, also when the first reading failed at its
+/// end, as it does for art that uses that definition.
+///
+/// An EPS file included in another included one is read once, so that files inside one another don't
+/// double the readings at each level.
+fn with_known_black(read: impl Fn(Option<ColorMode>) -> Result<Box<Structure>, Unread>) -> Result<Box<Structure>, String> {
+    let once = art::included_depth() > 1;
+    let mode = match read(None) {
+        Ok(structure) if once || !structure.unset_black => return Ok(structure),
+        Ok(structure) => structure.doc.color_mode,
+        Err(Unread { again: Some(mode), .. }) if !once => mode,
+        Err(unread) => return Err(unread.error),
+    };
+    // A definition that only the second reading keeps can make it fail: the first one's result then
+    // stands. It isn't held meanwhile, so that two aren't in memory at once.
+    read(Some(mode)).or_else(|_| read(None)).map_err(|unread| unread.error)
+}
+
+/// Why data wasn't read.
+struct Unread {
+    error: String,
+    /// The color mode to read it again in ([`with_known_black`]).
+    again: Option<ColorMode>,
+}
+
+impl From<String> for Unread {
+    fn from(error: String) -> Self {
+        Self { error, again: None }
+    }
 }
 
 impl<'a> Reader<'a> {
-    /// [`Self::with_program_header`] on the heap. An included EPS file is read while the reader of the file
-    /// around it waits, one inside another, so a reader isn't kept on the stack.
+    /// [`Self::with_program_header`] on the heap, taking `mode` as the color mode when it is given
+    /// ([`with_known_black`]). An included EPS file is read while the reader of the file around it
+    /// waits, one inside another, so a reader isn't kept on the stack.
     #[inline(never)]
-    fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Box<Self> {
-        Box::new(Self::with_program_header(data, encoding, program_colors))
+    fn boxed(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named], mode: Option<ColorMode>) -> Box<Self> {
+        let mut r = Box::new(Self::with_program_header(data, encoding, program_colors));
+        r.set_color_model(mode.map(|m| m == ColorMode::Cmyk));
+        r
+    }
+
+    /// Check no more objects against their drawn looks: each one that would be checked keeps its look.
+    fn make_no_checks(&mut self) {
+        (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
+        (self.look_comparisons, self.member_looks.left) = (0, 0);
     }
 
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
     /// art replacing the objects not read when `page_art` ([`read_over_page`]).
-    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, String> {
+    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, Unread> {
         self.large_canvas = large_canvas.then_some(1.0);
         self.page_art = page_art;
         self.run()?;
@@ -408,7 +476,7 @@ impl<'a> Reader<'a> {
 
     /// [`Self::finish`], apart so that its stack isn't taken while [`Self::run`] reads.
     #[inline(never)]
-    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, String> {
+    fn finish_boxed(self: Box<Self>) -> Result<Box<Structure>, Unread> {
         (*self).finish().map(Box::new)
     }
 }
@@ -416,7 +484,7 @@ impl<'a> Reader<'a> {
 /// How many objects [`read`] counts against [`MAX_NODES`] in the editing data `data`.
 #[cfg(test)]
 pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
-    let mut r = Reader::with_names(data, NameEncoding::default());
+    let mut r = Reader::with_program_header(data, NameEncoding::default(), &[]);
     r.run()?;
     Ok(r.nodes)
 }
@@ -424,9 +492,9 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 /// [`read`] with room for `left` bytes of the styles of legacy type.
 #[cfg(test)]
 pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, NameEncoding::default(), &[]);
+    let mut r = Reader::boxed(data, NameEncoding::default(), &[], None);
     r.type_state.totals = legacy_text::TypeTotals::with_styles_left(left);
-    r.read_as(true, false)
+    r.read_as(true, false).map_err(|unread| unread.error)
 }
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
@@ -435,19 +503,21 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
 /// no creator line. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names
 /// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let header = Reader::header_of(ps, names);
-    let mut r = Reader::boxed(data, names, &header.custom_colors);
-    r.large_canvas = large_canvas.then_some(1.0);
-    r.page_art = page_art;
-    // A creator line of the editing data's own replaces this as it is read.
-    r.crops_are_artboards = header.crops_are_artboards;
-    // The program's custom colors have swatches of their names, which no gradient or pattern takes.
-    for n in &header.custom_colors {
-        r.global_names.reserve(&n.name);
-    }
-    r.run()?;
-    r.program_header(header);
-    r.finish_boxed()
+    with_known_black(|mode| {
+        let header = Reader::header_of(ps, names);
+        let mut r = Reader::boxed(data, names, &header.custom_colors, mode);
+        r.large_canvas = large_canvas.then_some(1.0);
+        r.page_art = page_art;
+        // A creator line of the editing data's own replaces this as it is read.
+        r.crops_are_artboards = header.crops_are_artboards;
+        // The program's custom colors have swatches of their names, which no gradient or pattern takes.
+        for n in &header.custom_colors {
+            r.global_names.reserve(&n.name);
+        }
+        r.run()?;
+        r.program_header(header);
+        r.finish_boxed()
+    })
 }
 
 /// Whether the marker `m` ends what began with `begin` and ends with `end`, `depth` of its kind open
@@ -549,7 +619,7 @@ type SwatchNames<'a> = (ShownNames, Option<&'a [u8]>, Option<f64>, obj::Names);
 /// first art styles section and the raster effects resolution, when the data has them, and the
 /// [`obj::Names`] to read the data with, which hold the document's color model and, in a CMYK
 /// document, the colors of its named colors, those only symbols' art has too
-/// ([`Reader::with_names`] adds the header and style colors).
+/// ([`Reader::with_program_header`] adds the header and style colors).
 fn swatch_names(data: &[u8], encoding: NameEncoding) -> SwatchNames<'_> {
     let (found, complete) = scan_swatch_names(data, encoding, None);
     if complete { found } else { scan_swatch_names(data, encoding, Some(true)).0 }
@@ -902,10 +972,16 @@ struct Reader<'a> {
     member_looks: member_looks::MemberLooks,
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
+    /// How many more objects with a Transform that makes copies this import may draw to check, and
+    /// how much those may hold ([`super::CopyChecks`]).
+    copy_checks: super::CopyChecks,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// The color mode is that of another document, until the header gives one: reading stops at a
+    /// header that gives the other mode ([`document::read_definitions`]).
+    mode_assumed: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The place of each of `warped_type`, by its slot's id.
@@ -973,6 +1049,18 @@ struct Reader<'a> {
     mesh: Option<(super::mesh::MeshReader, bool)>,
     /// [`Structure::mixed_inks`].
     mixed_inks: bool,
+    /// A paint that waited for the black of the color mode ([`types::UNSET_BLACK`]) was left out of
+    /// the art read because it differed from another ([`Self::clip_union`]).
+    unset_black_dropped: bool,
+    /// The modes of the layers' clipping paths read as one ([`Self::clip_intersection`]) before the
+    /// color mode was known.
+    clips_shared: types::SharedIn,
+    /// The modes in which definitions left out for such clipping paths can be read.
+    left_out_shared: types::SharedIn,
+    /// The data sets a fill or stroke to the black of a CMYK document ([`types::default_black`]).
+    cmyk_black_set: bool,
+    /// The data sets a fill or stroke to the black of an RGB document.
+    rgb_black_set: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
     /// The raster effects resolution the art styles' blurs are read at, found before the
@@ -1187,13 +1275,9 @@ impl<'a> Reader<'a> {
     /// get in the document and its art styles found first ([`swatch_names`]): the symbols defined
     /// before the art styles section use them too. The document's color model and the CMYK colors its
     /// named colors have are found first as well: an image or a mesh can use an ink before the art
-    /// that gives its CMYK values. Names that aren't UTF-8 are read in `encoding`.
-    fn with_names(data: &'a [u8], encoding: NameEncoding) -> Self {
-        Self::with_program_header(data, encoding, &[])
-    }
-
-    /// [`Self::with_names`] for editing data kept apart from its program, whose header gives the custom
-    /// colors `program_colors`: they count after those of the data's own header.
+    /// that gives its CMYK values. Names that aren't UTF-8 are read in `encoding`. For editing data kept
+    /// apart from its program, `program_colors` are the custom colors of the program's header: they
+    /// count after those of the data's own header.
     fn with_program_header(data: &'a [u8], encoding: NameEncoding, program_colors: &[Named]) -> Self {
         let mut r = Self::new(data);
         let (names, styles, ppi, colors) = swatch_names(data, encoding);
@@ -1317,7 +1401,9 @@ impl<'a> Reader<'a> {
             look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
+            copy_checks: super::CopyChecks::ALL,
             defs_only: false,
+            mode_assumed: false,
             warped_type: Vec::new(),
             warped_slots: HashMap::new(),
             dashed_type: Vec::new(),
@@ -1356,6 +1442,11 @@ impl<'a> Reader<'a> {
             unread_elsewhere: vec![],
             mesh: None,
             mixed_inks: false,
+            unset_black_dropped: false,
+            clips_shared: types::SharedIn::default(),
+            left_out_shared: types::SharedIn::default(),
+            cmyk_black_set: false,
+            rgb_black_set: false,
             cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,

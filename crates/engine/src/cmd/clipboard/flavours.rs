@@ -960,6 +960,12 @@ impl ArtRead {
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
+
+    /// Leaves the read's notes out of what the pastes of the art report, for a caller that shows
+    /// them another way.
+    pub fn keep_notes_out_of_pastes(&mut self) {
+        self.clip.read_warnings.clear();
+    }
 }
 
 /// Reads the bytes of one form of copied art.
@@ -1170,6 +1176,7 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
     if clip.is_empty() {
         return Err(bad(cmd, "the picture has no objects"));
     }
+    clip.read_warnings.clone_from(&loaded.warnings);
     Ok(clip)
 }
 
@@ -1210,10 +1217,11 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     };
     doc.type_measured.set(fonts);
     doc.drop_edit_modes();
-    let clip = Clipboard::from_document(&doc);
+    let mut clip = Clipboard::from_document(&doc);
     if clip.is_empty() {
         return Err(bad(C, format!("page {page} of the PDF has no objects")));
     }
+    clip.read_warnings.clone_from(&warnings);
     let count = s.load_clipboard(clip, p)?;
     Ok(json!({ "count": count, "warnings": warnings }))
 }
