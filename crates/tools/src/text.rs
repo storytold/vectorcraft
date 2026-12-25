@@ -324,6 +324,17 @@ pub struct TypeTool {
     /// The copied type that a paste of its plain text brings with its formatting (the `copy`
     /// option).
     clipboard: TypeFragment,
+    /// The copied type is the clipboard's and uses resources the document may lack (`clipboard` in
+    /// the `copy` option): `text.paste` pastes it, which adds them.
+    from_clipboard: bool,
+    /// The `text.paste` the tool asked for, until it has run ([`Tool::notify`]).
+    pasting: Option<Pasting>,
+    /// Where the edit was before the `text.paste` that just ran, until the tool has been told where
+    /// the edit went ([`PASTE_FOLLOWED`]).
+    pasted_from: Option<EditPlace>,
+    /// The pastes whose caret followed the text into another frame of the story, oldest first: where
+    /// the edit was before each and where it went, so that Undo and Redo move it between the two.
+    followed: Vec<(EditPlace, EditPlace)>,
     /// The list typed characters last started (`text.startList`), so that after Undo puts them back
     /// the caret goes on after them, and after Redo it goes back.
     listed: Option<TypedList>,
@@ -343,6 +354,34 @@ pub struct TypeTool {
     /// The other frames' layouts the last overlays drew ([`FrameLayouts`]): each overlays call
     /// keeps only the frames it draws.
     frames: Mutex<FrameLayouts>,
+}
+
+/// The command that pastes the clipboard's characters with their resources, and what the tool is
+/// told once it has run.
+const PASTE: &str = "text.paste";
+
+/// What the tool is told after [`PASTE`], once the engine has moved the edit to the frame that the
+/// pasted text ends in.
+const PASTE_FOLLOWED: &str = "text.pasteFollowed";
+
+/// Copied type on its way into the edited object through `text.paste`.
+struct Pasting {
+    id: NodeId,
+    /// The object's plain text before the paste.
+    text: String,
+    /// Where the replaced text ends.
+    end: usize,
+    /// Where the pasted text ends.
+    caret: usize,
+}
+
+/// Where the tool edited: the object, the caret, and the object's text.
+#[derive(Clone, Copy)]
+struct EditPlace {
+    id: NodeId,
+    caret: usize,
+    /// The hash of the object's plain text then.
+    text: u64,
 }
 
 /// How far (screen px) inside area type's frame, or on the characters' side of a path, a port still
@@ -676,6 +715,88 @@ impl TypeTool {
         out
     }
 
+    /// Replace the selection with the clipboard's characters and add the resources they use to the
+    /// document (`text.paste`), as an undo step of its own. The caret and the selection stay where
+    /// they are until the command has run ([`Self::pasted`]), so a paste that fails keeps them.
+    fn paste_with_resources(&mut self, cx: &ToolContext) -> Vec<Action> {
+        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else { return self.replace(cx, "", None) };
+        let text = t.plain_text();
+        let (start, end) = self.sel();
+        let (start, end) = (edit::floor_char(&text, start), edit::floor_char(&text, end));
+        let clear: Vec<u64> = self.story_others(cx).iter().map(|f| f.0).collect();
+        let mut out = self.commit();
+        self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, end });
+        out.push(Action::Exec(PASTE.into(), json!({"id": id.0, "start": start, "end": end, "clear": clear})));
+        out.push(Action::Notify(PASTE.into()));
+        out
+    }
+
+    /// `text.paste` put copied type into the edited object: the caret goes after it.
+    fn pasted(&mut self, cx: &ToolContext) {
+        let Some(paste) = self.pasting.take().filter(|p| self.editing == Some(p.id)) else { return };
+        let id = paste.id;
+        let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
+        self.caret = edit::floor_char(&text, paste.caret);
+        self.anchor = self.caret;
+        self.story.clear();
+        self.goal_x = None;
+        self.pasted_from = Some(EditPlace { id, caret: paste.end, text: text_hash(&paste.text) });
+        if text == paste.text {
+            self.known = Some((id, text));
+        } else {
+            self.note_edit(true, id, (&paste.text, paste.end), (&text, self.caret));
+        }
+    }
+
+    /// The edit is in the frame that the text pasted last ends in: when that is another frame than
+    /// the one pasted into, note it.
+    fn paste_followed(&mut self, cx: &ToolContext) {
+        let (Some(from), Some(id)) = (self.pasted_from.take(), self.editing) else { return };
+        let Some(text) = Self::text(cx, id).filter(|_| id != from.id).map(|t| text_hash(&t.plain_text())) else { return };
+        if self.followed.len() >= OWN_EDITS_MAX {
+            self.followed.remove(0);
+        }
+        self.followed.push((from, EditPlace { id, caret: self.caret, text }));
+        self.remember(cx);
+    }
+
+    /// After Undo of a paste whose caret followed the text into another frame, the edit goes back to
+    /// the frame pasted into, and after Redo to the other frame → whether it did. The texts of the
+    /// two frames before and after the step tell which paste it was.
+    fn follow_step(&mut self, cx: &ToolContext, undo: bool) -> bool {
+        let Some((id, known)) = &self.known else { return false };
+        let (id, was) = (*id, text_hash(known));
+        let now = |place: &EditPlace| Self::text(cx, place.id).is_some_and(|t| text_hash(&t.plain_text()) == place.text);
+        let step = self.followed.iter().rfind(|(from, to)| {
+            let (left, entered) = if undo { (to, from) } else { (from, to) };
+            // The steps that leave the pasted text where it is (a style given to it) stay in the frame.
+            (left.id, left.text) == (id, was) && now(entered) && !(undo && now(to))
+        });
+        let Some((from, to)) = step.copied() else { return false };
+        let entered = if undo { from } else { to };
+        if self.editing != Some(id) || !Self::is_selected(cx, entered.id) {
+            return false;
+        }
+        if let Some(e) = self.edits.iter_mut().rfind(|e| e.done == undo && e.id == from.id && e.before == from.text) {
+            e.done = !undo;
+        }
+        self.start_editing(entered.id, entered.caret);
+        self.remember(cx);
+        true
+    }
+
+    /// Whether `id` or a group or layer that holds it is selected.
+    fn is_selected(cx: &ToolContext, id: NodeId) -> bool {
+        let mut at = Some(id).filter(|i| cx.doc.node(*i).is_some());
+        while let Some(i) = at {
+            if cx.selection.contains(i) {
+                return true;
+            }
+            at = cx.doc.parent_of(i);
+        }
+        false
+    }
+
     /// The copied type as the edited object stores it: at the object's scale, linked only to
     /// paragraph styles the document has. Its inline graphics get the art bounds the document's
     /// symbols give them, which the `copy` option does not carry, so they equal the object's own.
@@ -868,12 +989,16 @@ impl TypeTool {
 
     /// After Undo or Redo, the caret goes to the end of the span the step changed in the edited
     /// text, with nothing selected. A step that leaves the text as it was (a formatting change)
-    /// leaves the caret and the selection where they are, within the text.
+    /// leaves the caret and the selection where they are, within the text. A paste that moved the
+    /// edit to another frame moves it back ([`Self::follow_step`]).
     fn after_history_step(&mut self, cx: &ToolContext, undo: bool) {
         self.stepped = true;
         self.story.clear();
         // The marked text of an IME was in the text before the step.
         self.preedit = None;
+        if self.follow_step(cx, undo) {
+            return;
+        }
         let Some(id) = self.editing else { return };
         let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
         match self.known.take() {

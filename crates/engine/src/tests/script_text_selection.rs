@@ -40,13 +40,18 @@ fn doc_with(text: &str) -> (Session, NodeId) {
 /// Two threaded area frames, the first one line high, with the text of each. The one paragraph of
 /// their story starts in the first and goes on in the second.
 fn threaded() -> (Session, (NodeId, String), (NodeId, String)) {
+    threaded_with("alpha beta gamma delta epsilon zeta eta theta")
+}
+
+/// [`threaded`] with the story `story`.
+fn threaded_with(story: &str) -> (Session, (NodeId, String), (NodeId, String)) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let mut area = |x: f64, width: f64, height: f64, text: &str| {
         let params = json!({"x": x, "y": 10, "text": text, "size": 12, "area": {"width": width, "height": height}});
         NodeId(s.execute("text.create", &params).unwrap()["id"].as_u64().unwrap())
     };
-    let a = area(10.0, 90.0, 18.0, "alpha beta gamma delta epsilon zeta eta theta");
+    let a = area(10.0, 90.0, 18.0, story);
     let b = area(150.0, 200.0, 200.0, "");
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     s.execute("text.thread.create", &json!({})).unwrap();
@@ -715,6 +720,36 @@ fn type_copied_as_objects_and_plain_pastes_take_the_attributes_of_the_text_aroun
     assert_eq!(out, [json!("Big xy")]);
 }
 
+/// Text from another document pasted at the end of a full frame flows into the next one, and the
+/// script's ranges after it move with the text.
+#[test]
+fn text_of_another_document_that_flows_into_the_next_frame_moves_the_ranges_after_it() {
+    // Only one of these words fits in the first frame, whichever follows it.
+    let (mut s, (_, first), (_, second)) = threaded_with("understanding understanding understanding");
+    assert_eq!(first.trim_end(), "understanding");
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let from = s.execute("text.create", &json!({"x": 20, "y": 100, "text": first, "size": 12})).unwrap()["id"].clone();
+    s.execute("charStyle.new", &json!({"name": "Accent", "attrs": {"size": 12}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Accent", "id": from})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    log(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.copy();");
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let n = first.chars().count();
+    // The first paste puts the same words over the first frame's own, and the second one leaves
+    // that frame as it is.
+    let out = log(
+        &mut s,
+        &format!(
+            "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], c = st.characters[{n}], was = c.contents;\
+             a.textRange.select(); app.paste(); var kept = a.contents; app.paste();\
+             vc.log([st.textRange.contents, a.contents == kept, c.start, c.contents == was]);"
+        ),
+    );
+    let twice = first.clone() + &first + &second;
+    assert_eq!(out, [json!([twice, true, 2 * n, true])]);
+    assert!(s.doc().unwrap().doc.char_styles.iter().any(|x| x.name == "Accent"));
+}
+
 #[test]
 fn a_failed_run_puts_the_cut_text_and_the_clipboard_back() {
     let (mut s, _) = doc_with("one two three");
@@ -758,6 +793,29 @@ fn text_selected_in_a_document_in_the_back_is_not_given_to_the_tool() {
     log(&mut s, "var d = app.documents[1]; d.textFrames[0].words[1].select(); app.activeDocument = d;");
     assert_eq!(s.tool_id(), "type");
     assert_eq!(in_tool(&s), (json!(id.0), json!(4), json!(7)));
+}
+
+/// A step that an `action.batch` plays on the data sets ends the text selection when it selects the
+/// text frame, which is the only selected object already, and a step that selects nothing keeps it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_step_of_a_data_set_batch_that_selects_the_text_frame_ends_the_text_selection() {
+    let (mut s, id) = doc_with("one two three");
+    s.execute("dataset.new", &json!({"name": "Row"})).unwrap();
+    let select = format!("{{command: 'select.set', params: {{ids: [{}]}}}}", id.0);
+    let list = "{command: 'select.savedList', params: {}}";
+    for (step, left) in [(select.as_str(), 0), (list, 1)] {
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let out = log(
+            &mut s,
+            &format!(
+                "{FRAME} t.words[1].select();\
+                 var r = vc.run('action.batch', {{source: 'datasets', commands: [{step}]}});\
+                 vc.log([r.failed, d.selection.length > 0, t.textSelection.length]);"
+            ),
+        );
+        assert_eq!(out, [json!([0, true, left])], "{step}");
+    }
 }
 
 /// Selecting text and reading the text selection of a long frame count the frame's text toward the

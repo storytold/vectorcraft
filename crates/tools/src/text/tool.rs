@@ -6,8 +6,12 @@ use super::{
     edit, json,
 };
 
-/// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`].
+/// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`], with
+/// `clipboard: true` beside its keys when `text.paste` is to paste it ([`TypeTool::from_clipboard`]).
 fn copy_option(v: &Value) -> Option<TypeFragment> {
+    if v.get("clipboard").is_some_and(|c| !c.is_boolean()) {
+        return None;
+    }
     if v.is_array() {
         let runs: Vec<TextRun> = serde_json::from_value(v.clone()).ok()?;
         return Some(TypeFragment { runs, ..Default::default() });
@@ -222,6 +226,9 @@ impl Tool for TypeTool {
         }
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
         if !committing && !s.is_empty() && s == self.clipboard.text() && !cx.paste_plain_text {
+            if self.from_clipboard {
+                return self.paste_with_resources(cx);
+            }
             let copied = self.copied_type(cx);
             return self.replace(cx, "", Some(copied));
         }
@@ -479,15 +486,10 @@ impl Tool for TypeTool {
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.after_typed_list(cx);
         self.after_outside_command(cx);
-        let Some(id) = self.editing else { return vec![] };
-        let mut cur = Some(id).filter(|i| cx.doc.node(*i).is_some());
-        while let Some(c) = cur {
-            if cx.selection.contains(c) {
-                return vec![];
-            }
-            cur = cx.doc.parent_of(c);
+        match self.editing {
+            Some(id) if !Self::is_selected(cx, id) => self.finish(cx),
+            _ => vec![],
         }
-        self.finish(cx)
     }
     /// After `text.create` / `text.createInPath` the engine selects the new object; edit it. After
     /// `edit.undo` / `edit.redo` the caret goes to where the step changed the edited text. After
@@ -501,6 +503,10 @@ impl Tool for TypeTool {
             self.after_relayout(cx, true);
         } else if what == "text.relayoutAfterCommand" {
             self.after_relayout(cx, false);
+        } else if what == super::PASTE {
+            self.pasted(cx);
+        } else if what == super::PASTE_FOLLOWED {
+            self.paste_followed(cx);
         } else if what.starts_with("batch.") {
             self.batch_notice(what);
         } else if what == "text.editNew"
@@ -647,6 +653,8 @@ impl Tool for TypeTool {
             "copy" => {
                 if let Some(copied) = copy_option(v) {
                     self.clipboard = copied;
+                    self.from_clipboard = v.get("clipboard") == Some(&Value::Bool(true));
+                    self.pasting = None;
                 }
             }
             "stopEditing" => {
@@ -682,7 +690,7 @@ impl Tool for TypeTool {
             "textSelection" => "{editing, anchor, caret} with whole numbers",
             "select" => "{start, end} with whole numbers",
             "missingFontEdit" => "{token, ok} with a whole number and true or false",
-            _ => "a list of text runs, or {runs, paras, ruby}",
+            _ => "a list of text runs, or {runs, paras, ruby, clipboard?} with `clipboard` true or false",
         };
         if ok { Ok(()) } else { Err(format!("`{key}` must be {shape}")) }
     }

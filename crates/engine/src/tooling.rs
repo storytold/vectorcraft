@@ -174,6 +174,17 @@ fn with_status(mut ui: Vec<UiRequest>, warnings: Vec<String>) -> Vec<UiRequest> 
     ui
 }
 
+/// The `warning` and the `warnings` of a command's reply as one status message, each once.
+fn warnings_of(reply: &Value) -> Option<UiRequest> {
+    let mut warnings: Vec<_> = reply.get("warning").and_then(Value::as_str).into_iter().collect();
+    for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    (!warnings.is_empty()).then(|| UiRequest::Status(warnings.join("; ")))
+}
+
 /// Requests from tools that only the frontend can fulfil.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiRequest {
@@ -3051,6 +3062,9 @@ impl Session {
         // A preview of these actions failed: the tool's later status messages, and the clearing of
         // one, describe a drawing that did not happen, so they are not applied.
         let mut failure = None;
+        // The frame a `text.paste` of these actions pasted into, and the byte of its story where the
+        // pasted text ends.
+        let mut pasted = None;
         for a in acts {
             if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held))
                 && let Err(error) = self.run_preview(&cmd, &p, &mut ui)
@@ -3142,16 +3156,10 @@ impl Session {
                     }
                     let roots = self.place_queue_roots.clone();
                     let result = crate::file_access::confine(roots.as_ref(), || self.execute(&cmd, &p))?;
-                    let mut warnings: Vec<_> = result.get("warning").and_then(Value::as_str).into_iter().collect();
-                    for warning in result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        if !warnings.contains(&warning) {
-                            warnings.push(warning);
-                        }
-                    }
-                    if !warnings.is_empty() {
-                        ui.push(UiRequest::Status(warnings.join("; ")));
-                    }
+                    ui.extend(warnings_of(&result));
                 }
+                // The typing the paste goes after was refused, so its range is not the document's.
+                Action::Exec(cmd, _) if cmd == "text.paste" && failure.is_some() => break,
                 Action::Exec(cmd, mut p) => {
                     self.leave_dialog_preview_for_direct_edit(&cmd)?;
                     // A click that draws (the Flare tool's, a shape the Shaper recognizes) leaves the
@@ -3159,12 +3167,13 @@ impl Session {
                     if !self.prefs.select_newly_drawn_objects {
                         keep_selection_on_shape_draw(&cmd, &mut p);
                     }
-                    // A command's warning (Crop Image's when the image couldn't be decoded) goes to the
-                    // status bar too.
+                    // A command's warnings (Crop Image's when the image couldn't be decoded, those of a
+                    // paste into type) go to the status bar too.
+                    let place = if cmd == "text.paste" { crate::cmd::paste_place(self, &p) } else { None };
                     let result = self.execute(&cmd, &p)?;
-                    if let Some(w) = result.get("warning").and_then(Value::as_str) {
-                        ui.push(UiRequest::Status(w.to_string()));
-                    }
+                    ui.extend(warnings_of(&result));
+                    let caret = result["caret"].as_u64().and_then(|caret| usize::try_from(caret).ok());
+                    pasted = place.zip(caret).map(|((id, before), caret)| (id, before + caret)).or(pasted);
                     if let Some(id) = result.get("id").and_then(Value::as_u64) {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, NodeId(id)));
                     }
@@ -3185,6 +3194,12 @@ impl Session {
                 Action::Notify(what) => {
                     let view = self.last_view;
                     self.with_tool_cx(view, |t, cx| t.notify(cx, &what));
+                    if what == "text.paste"
+                        && let Some((id, end)) = pasted.take()
+                    {
+                        crate::cmd::follow_paste(self, id, end)?;
+                        self.with_tool_cx(view, |t, cx| t.notify(cx, "text.pasteFollowed"));
+                    }
                 }
             }
         }

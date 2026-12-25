@@ -313,6 +313,7 @@ mod trap;
 mod trap_groups;
 mod turn_direction;
 mod turnedkeys;
+mod type_paste;
 mod typearea;
 pub(super) mod typeclip;
 mod typeglyphbounds;

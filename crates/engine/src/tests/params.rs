@@ -487,6 +487,7 @@ fn a_malformed_object_id_is_not_reported_as_missing() {
             ("text.reshapePath", id(), "id"),
             ("text.setPathHandle", id(), "id"),
             ("text.editRange", id(), "id"),
+            ("text.paste", id(), "id"),
             ("text.startList", id(), "id"),
             ("text.getRange", id(), "id"),
             ("text.setGlyphAlternate", id(), "id"),

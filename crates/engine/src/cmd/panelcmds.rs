@@ -1576,6 +1576,38 @@ pub(crate) fn select_story_range(s: &mut Session, id: NodeId, anchor: usize, car
     select_story_range_impl(s, id, anchor, caret, false).map(|_| ())
 }
 
+/// The frame that `text.paste` with the params `p` pastes into, and the bytes of its story's text in
+/// the frames before it that `clear` leaves their text.
+pub(crate) fn paste_place(s: &Session, p: &Value) -> Option<(NodeId, usize)> {
+    let id = p.get("id").and_then(Value::as_u64).map(NodeId)?;
+    let cleared: Vec<u64> = p.get("clear").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+    let before = story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !cleared.contains(&f.0)).map(|(_, n)| n).sum();
+    Some((id, before))
+}
+
+/// After the Type tool pasted into frame `id` with `text.paste`, its caret goes behind the pasted
+/// text, which ends at byte `at` of the story: threaded text flows again in the paste, so that place
+/// can be in another frame, which the tool then edits ([`keep_changed_selection`]). The journal holds
+/// the selection of that frame, as of a frame the tool picks with a click.
+pub(crate) fn follow_paste(s: &mut Session, id: NodeId, at: usize) -> Result<()> {
+    let options = s.tool_options();
+    if !s.tool_has_text_selection() || options["editing"].as_u64() != Some(id.0) {
+        return Ok(());
+    }
+    let start: usize = story_frames(s, id).iter().take_while(|(f, _)| *f != id).map(|(_, n)| n).sum();
+    if options["caret"].as_u64().is_some_and(|caret| usize::try_from(caret).is_ok_and(|caret| start + caret == at)) {
+        return Ok(());
+    }
+    let objects = |s: &Session| s.active().map(|st| st.selection.objects.clone());
+    let selected = objects(s);
+    keep_changed_selection(s, id, at, 0, false)?;
+    let now = objects(s);
+    if let Some(ids) = now.filter(|now| selected.as_ref() != Some(now)) {
+        s.execute("select.set", &json!({"ids": ids.iter().map(|f| f.0).collect::<Vec<_>>()}))?;
+    }
+    Ok(())
+}
+
 /// After a command changed the `bytes` bytes from byte `at` of the story that frame `id` belongs to, the
 /// Type tool selects them in the frame that holds the first of them, up to that frame's end, with the
 /// anchor at the end when `backward`. When it cannot edit that frame (hidden, locked or outside the
