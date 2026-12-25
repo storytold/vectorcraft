@@ -868,6 +868,39 @@ fn no_region_is_cut_for_a_mesh_without_room() {
     assert_eq!(cut(200), (1, 1, true));
 }
 
+/// A copy of a symbol's art whose opacity mask is a group with a Pathfinder effect and a shadow, which
+/// writes the group's pieces twice, has room for the anchors of the pieces once: it is written with the
+/// pieces and without the shadow. With room for one anchor less, the copy is left out whole.
+#[test]
+fn a_copy_without_room_for_a_masks_pieces_twice_keeps_them_once() {
+    // GUARDS: the anchors left out of the first try left the whole copy out.
+    let make = |shadow: bool| {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut effects = vec![fx("pathfinder.trim", serde_json::json!({}))];
+        effects.extend(shadow.then(drop_shadow));
+        let mask = stroked_with(&mut doc, true, effects);
+        let art = masked_square(&mut doc, mask);
+        add_symbol(&mut doc, "Leaf", art);
+        let n = isolated(&mut doc, "Leaf", 0.0);
+        put(&mut doc, n);
+        doc
+    };
+    let (plain, shadowed) = (make(false), make(true));
+    // The pieces of the copy's mask, whether its shadow is live, and whether art was left out.
+    let written = |doc: &Document, limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
+        let mask = mask_art_in(&crate::ai_alone(&out.program).unwrap().0.layers[0]);
+        let mask = mask.map(|m| (m.children().map_or(0, Vec::len), !m.appearance.effects.is_empty()));
+        (mask, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    let (Some((pieces, true)), false) = written(&shadowed, writer::MAX_COPIED_ANCHORS) else { panic!("the shadow is live in a copy") };
+    assert!(pieces > 1, "{pieces} pieces");
+    let once = (1..100).find(|&limit| !written(&plain, limit).1).expect("room for the plain copy");
+    assert_eq!(written(&plain, once), (Some((pieces, false)), false));
+    assert_eq!(written(&shadowed, once), (Some((pieces, false)), true));
+    assert_eq!(written(&shadowed, once - 1), (None, true));
+}
+
 /// A copy of a mesh far from the region it is cut to doesn't show, so without room for its 256
 /// patches no art counts as left out, as it does for one that shows.
 #[test]
@@ -941,6 +974,11 @@ fn copying(doc: &mut Document, kind: &str, anchors: usize) -> Node {
             masked.extras_mut().mask = Some(Box::new(OpacityMask::new(copied(art), true)));
             masked
         }
+        "styled mask" => {
+            let mut masked = copying(doc, "mask", anchors);
+            masked.appearance.effects = vec![drop_shadow()];
+            masked
+        }
         "nested" => {
             let repeat = repeat(doc, art);
             let group = group(doc, vec![repeat], false);
@@ -959,7 +997,7 @@ fn copying(doc: &mut Document, kind: &str, anchors: usize) -> Node {
 fn copies_made_by_effects_repeats_and_blends_stay_within_the_anchor_limit() {
     // GUARDS: these copies written as the document's own art, however many anchors they held.
     for (width, template) in [(400.0, false), (400.0, true), (20000.0, false)] {
-        for kind in ["path", "gradient", "group", "repeat", "repeater", "blend", "mask", "nested"] {
+        for kind in ["path", "gradient", "group", "repeat", "repeater", "blend", "mask", "styled mask", "nested"] {
             let case = format!("{kind}, {width} wide, template {template}");
             let mut doc = Document::new(width, 300.0);
             let own = polygon(&mut doc, 1000);
