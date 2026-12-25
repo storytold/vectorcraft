@@ -36,7 +36,10 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
-    /// How often previews had been taken back ([`crate::DocState::rollbacks`]) when the interaction was kept, or
+    /// How far [`crate::DocState::rollbacks`] advanced while commands ran with the preview set aside that is on show
+    /// again as it was ([`crate::Session::put_back_interaction`]): what the preview made kept its IDs.
+    pub(crate) resumed_rollbacks: u64,
+    /// How often previews had been taken back ([`Interaction::taken_back`]) when the interaction was kept, or
     /// [`Interaction::NOT_KEPT`]. A file read for a layer or group that only a preview has made shares it
     /// ([`crate::cmd::place::PlaceJob`]), to tell whether that layer or group stayed.
     pub(crate) kept_rollbacks: Arc<std::sync::atomic::AtomicU64>,
@@ -169,6 +172,12 @@ impl Interaction {
         self.kept_rollbacks.store(Self::NOT_KEPT, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// `rollbacks`, its document's [`crate::DocState::rollbacks`], without the advances that left this interaction's
+    /// preview on show as it was.
+    pub(crate) fn taken_back(&self, rollbacks: u64) -> u64 {
+        rollbacks.saturating_sub(self.resumed_rollbacks)
+    }
+
     /// Whether the preview on show is of character settings for new type.
     pub(crate) fn previews_new_type(&self) -> bool {
         self.preview.as_ref().is_some_and(|(id, _)| id == crate::cmd::newtype::ID)
@@ -252,6 +261,8 @@ pub(crate) struct HeldInteraction {
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// [`crate::DocState::rollbacks`] when the command began, before the preview was set aside.
+    pub(crate) rollbacks: u64,
     /// Stamps for objects set aside with the preview, restored only with that preview.
     pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and

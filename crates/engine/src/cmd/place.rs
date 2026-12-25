@@ -1433,7 +1433,7 @@ struct ParentState {
     /// (`DocState::history_restores`), had taken the document back.
     restores: [u64; 2],
     /// For a parent that only a preview has made, how often previews had been taken back
-    /// (`DocState::rollbacks`), and the count its interaction shares once it is kept
+    /// (`Interaction::taken_back`), and the count its interaction shares once it is kept
     /// (`Interaction::kept_rollbacks`): after that the parent keeps its id through later previews, as
     /// every other parent does.
     preview: Option<(u64, Arc<AtomicU64>)>,
@@ -1449,10 +1449,11 @@ struct ParentState {
 impl ParentState {
     fn new(st: &crate::DocState, parent: NodeId) -> Self {
         let layer = st.doc.symbol_edit.as_ref().map(|e| e.layer).filter(|l| st.doc.ancestry(parent).unwrap_or_default().contains(l));
+        let previewed = st.interaction.as_ref().filter(|it| it.doc.node(parent).is_none());
         Self {
             entries: (parent, st.symbol_entries_taken_back.len()),
             restores: [st.reverts, st.history_restores],
-            preview: st.interaction.as_ref().filter(|it| it.doc.node(parent).is_none()).map(|it| (st.rollbacks, it.kept_rollbacks.clone())),
+            preview: previewed.map(|it| (it.taken_back(st.rollbacks), it.kept_rollbacks.clone())),
             editing: layer.map(|l| (l, st.history.symbol_edit_return.entry)),
         }
     }
@@ -1464,9 +1465,13 @@ impl ParentState {
         let (shown, entry) = (st.doc.symbol_edit.as_ref().map(|e| e.layer), st.history.symbol_edit_return.entry);
         self.restores == [st.reverts, st.history_restores]
             && self.preview.as_ref().is_none_or(|(n, kept)| {
-                let open = st.interaction.as_ref().is_some_and(|it| Arc::ptr_eq(&it.kept_rollbacks, kept));
-                let kept = Some(kept.load(Ordering::Relaxed)).filter(|kept| !open && *kept != Interaction::NOT_KEPT);
-                *n == kept.unwrap_or(st.rollbacks)
+                let open = st.interaction.as_ref().filter(|it| Arc::ptr_eq(&it.kept_rollbacks, kept));
+                let now = match (open, kept.load(Ordering::Relaxed)) {
+                    (Some(it), _) => it.taken_back(st.rollbacks),
+                    (None, Interaction::NOT_KEPT) => st.rollbacks,
+                    (None, kept) => kept,
+                };
+                *n == now
             })
             && self.editing.is_none_or(|(layer, was)| shown == Some(layer) && (entry.is_none() || entry == was))
             && st.symbol_entries_taken_back.iter().skip(self.entries.1).all(|&next| self.entries.0.0 < next)
