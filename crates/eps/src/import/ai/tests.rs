@@ -9709,6 +9709,19 @@ fn the_transparency_after_a_compound_path_is_over_that_of_type_beside_its_paths(
     let a = art(&doc);
     let kinds: Vec<_> = clip_and_art(&a[0]).1.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
     assert_eq!(kinds, [(true, 0.125), (false, 0.25), (false, 1.0)]);
+    // One equal to the path's own is over the type's too, and one written for the layer is the layer's alone.
+    let cases = [
+        ("6 () XW\n".to_owned(), [0.5, 0.5], 1.0),
+        (format!("{half}6 () XW\n"), [0.25, 0.5], 1.0),
+        (format!("{half}7 () XW\n"), [0.5, 0.5], 0.5),
+        (format!("{half}6 () XW\n{half}7 () XW\n"), [0.25, 0.5], 0.5),
+    ];
+    for (state, [text, fill], layer_opacity) in cases {
+        let doc = legacy_read(&format!("{square}*u\n{grouped}{filled}*U\n{state}")).doc;
+        let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{state}: {:?}", doc.layers[0].kind) };
+        let kinds: Vec<_> = children[1..].iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity)).collect();
+        assert_eq!((kinds, doc.layers[0].opacity), (vec![(true, text), (false, fill), (false, 1.0)], layer_opacity), "{state}");
+    }
     // They don't, and the compound path is a group with the type: the opacity of that group, the type and the path. One
     // written for the layer is the layer's, also after the compound path's own.
     let bar = rect.replace("W\nn\n", "f\n");

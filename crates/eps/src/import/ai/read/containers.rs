@@ -514,6 +514,10 @@ impl<'a> Reader<'a> {
     /// Take the transparency of its paths off the last object, `id`, where that is a compound path that is a group with the
     /// type beside it ([`Reader::paths_beside_type`]): one written after the compound path, which the group has, replaces it.
     pub(super) fn replace_paths_transparency(&mut self, id: NodeId) {
+        // What a clipping path paints apart gets one written after it, also one equal to the path's own.
+        if let Some(paint) = self.type_paints.get_mut(&id) {
+            paint.replaced = paint.before.take();
+        }
         self.paths_undo = None;
         let Some(paths) = self.paths_beside_type.remove(&id) else { return };
         if let Some(group) = self.frames.last_mut().and_then(|f| f.children.last_mut()).filter(|n| n.id == id) {
@@ -526,6 +530,11 @@ impl<'a> Reader<'a> {
 
     /// Undo [`Self::replace_paths_transparency`] of `id` where the transparency written last did it: it was the layer's.
     pub(super) fn restore_paths_transparency(&mut self, id: NodeId) {
+        if let Some(paint) = self.type_paints.get_mut(&id)
+            && let Some(own) = paint.replaced.take()
+        {
+            paint.before = Some(own);
+        }
         let Some((_, paths)) = self.paths_undo.take().filter(|(of, _)| *of == id) else { return };
         let Some(group) = self.layers_object(id) else { return };
         for (i, state) in &paths {
@@ -3071,6 +3080,8 @@ pub(super) struct TypePaint {
     pub(super) under: Vec<Node>,
     /// Strokes, over the art.
     pub(super) over: Vec<Node>,
+    /// `before` until the transparency written last took its place ([`Reader::restore_paths_transparency`]).
+    replaced: Option<PartState>,
     /// The transparency the clipping path took from its last path, when it has any of that: not one written after it, which
     /// is also theirs.
     before: Option<PartState>,
