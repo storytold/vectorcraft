@@ -195,6 +195,7 @@ impl VectorcraftApp {
                 grab: None,
                 kept_copy: false,
                 carry_target: None,
+                type_places: Default::default(),
                 carry_cursor: None,
                 last_drag: None,
                 brush_rest: None,

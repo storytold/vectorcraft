@@ -374,24 +374,6 @@ impl Clipboard {
         Some(lines.join("\n"))
     }
 
-    /// The objects as a document whose one artboard is the box of their pictures: what they draw,
-    /// brush art and effects included ([`fileio::svg_art_page_bounds`]). Objects that draw nothing,
-    /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
-    /// also place a paste), with the note [`CUT_TO_VISUAL_BOUNDS`] when those leave out art. `None`
-    /// when there are no objects or their visual bounds have no area.
-    fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
-        let visual = self.bounds().filter(has_area)?;
-        let doc = self.to_document();
-        // The visual bounds, with room for rounding.
-        let whole = visual.inflate(0.01, 0.01);
-        let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
-            Some(drawn) if CanvasKind::Infinite.contains_rect(drawn) => (drawn, vec![]),
-            Some(drawn) if whole.union(drawn) != whole => (visual, vec![CUT_TO_VISUAL_BOUNDS.to_string()]),
-            _ => (visual, vec![]),
-        };
-        Some((fileio::with_single_artboard(doc, b, "Clipboard"), b, notes))
-    }
-
     /// The bytes of [`Self::text`], counted without making the text.
     pub(crate) fn text_len(&self) -> Option<usize> {
         let nodes = &self.nodes;
@@ -409,6 +391,24 @@ impl Clipboard {
             });
         }
         Some(bytes + objects - 1)
+    }
+
+    /// The objects as a document whose one artboard is the box of their pictures: what they draw,
+    /// brush art and effects included ([`fileio::svg_art_page_bounds`]). Objects that draw nothing,
+    /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
+    /// also place a paste), with the note [`CUT_TO_VISUAL_BOUNDS`] when those leave out art. `None`
+    /// when there are no objects or their visual bounds have no area.
+    fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
+        let visual = self.bounds().filter(has_area)?;
+        let doc = self.to_document();
+        // The visual bounds, with room for rounding.
+        let whole = visual.inflate(0.01, 0.01);
+        let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
+            Some(drawn) if CanvasKind::Infinite.contains_rect(drawn) => (drawn, vec![]),
+            Some(drawn) if whole.union(drawn) != whole => (visual, vec![CUT_TO_VISUAL_BOUNDS.to_string()]),
+            _ => (visual, vec![]),
+        };
+        Some((fileio::with_single_artboard(doc, b, "Clipboard"), b, notes))
     }
 
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
@@ -730,12 +730,16 @@ impl ImportedImage {
         [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| !t.policies.differ_from(policies)).cloned()
     }
 
-    /// The image as `policies` take it. An error when the work is canceled.
+    /// The image as `policies` take it. The pixels of one made here are kept for the first frame that
+    /// draws them ([`links::keep_pixels`]). An error when the work is canceled.
     fn taken(&self, policies: fileio::ImagePolicies) -> Result<Arc<TakenImage>> {
         if let Some(made) = self.made(&policies) {
             return Ok(made);
         }
         let (img, note) = policies.embedded(self.image.clone())?;
+        if img.key != self.image.key {
+            links::keep_pixels(&img.blob);
+        }
         let warnings = img.note.into_iter().chain(note).collect();
         let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings });
         *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken.clone());

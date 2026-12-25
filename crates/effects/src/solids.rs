@@ -3105,13 +3105,22 @@ fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
     let (shadow, surfaces) = art_for(doc, n, &n.appearance.effects[index..], &shapes, build, false, warning)?;
     let children = shadow.into_iter().chain(surfaces).collect();
-    let remaining = past_effect(&n.appearance.effects, index, n.id.0);
+    Some(built_group(n, index, children))
+}
+
+/// Group or layer `n` with `children`, the art its 3D effect at `index` builds, in place of its
+/// members, and the effects past that one, whose Pathfinder effects now combine that art
+/// ([`vectorcraft_doc::NodeExtras::object_pieces`]).
+pub(crate) fn built_group(n: &Node, index: usize, children: Vec<Arc<Node>>) -> Node {
     let mut art = n.clone();
     // The first piece of the art is drawn, unlike a Shaper group's first member.
     art.extras_mut().shaper = None;
     art.kind = NodeKind::Group { children, clip: false };
-    art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
-    Some(art)
+    art.appearance = Appearance { effects: past_effect(&n.appearance.effects, index, n.id.0), ..Default::default() }.into();
+    if let Some(extras) = art.extras_if_any() {
+        extras.object_pieces = false;
+    }
+    art
 }
 
 /// Where the graphics of the 3D effect of `n` (on the object itself with `item` `None`, else on its
