@@ -242,7 +242,9 @@ fn placed_art_stays_on_its_plates() {
             "Black" => [100, 0],
             _ => [0, 0],
         };
-        assert!(found.iter().zip(want).all(|(found, want)| (found - want).abs() <= 3), "{ink}: {found:?}, not {want:?}");
+        for (found, want) in found.into_iter().zip(want) {
+            assert!((found - want).abs() <= 3, "{ink}: {found}%, not {want}%");
+        }
     }
     assert_eq!(ink_at(&plate(&mut s, "postscript", "Red Ink", "Knockout").0, (50, 50)), 0, "the black knocks out");
 }
