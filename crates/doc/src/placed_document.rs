@@ -1459,56 +1459,105 @@ pub fn uses_resources(n: &Node) -> bool {
 
 fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
     let brush_owner = brush_owner.map(Arc::<str>::from);
-    let paint = |p: &mut Paint| {
-        if let Paint::Pattern { pattern, .. } = p {
-            *pattern = format!("{prefix}{pattern}");
-        }
+    map_resources(n, &mut |name, resource| match resource {
+        Resource::BrushOwner => {}
+        Resource::Named | Resource::Image => name.insert_str(0, prefix),
+    });
+    if let Some(owner) = &brush_owner {
+        each_mut(n, &mut |n| brushed_strokes(n, &mut |of| *of = Some(owner.clone())));
+    }
+}
+
+/// What a name in art that [`map_resources`] visits is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resource {
+    /// A symbol, a pattern or a placed file.
+    Named,
+    /// An image, a texture or an embedded font: a key in [`Document::images`].
+    Image,
+    /// The key of the placed file that a brushed stroke takes its brush from.
+    BrushOwner,
+}
+
+/// Calls `f` with the file whose brush it uses ([`crate::StrokeLayer::brush_placement`]), for each
+/// brushed stroke of `n` itself.
+fn brushed_strokes(n: &mut Node, f: &mut dyn FnMut(&mut Option<Arc<str>>)) {
+    let type_path = match &mut n.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
     };
-    each_mut(n, &mut |n| {
-        crate::swatches::node_paints_mut(n).for_each(paint);
-        if let Some(extras) = n.extras_if_any() {
-            extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(paint);
+    for item in n.appearance.items.iter_mut().chain(type_path.into_iter().flat_map(|a| &mut a.items)) {
+        if let AppearanceItem::Stroke(stroke) = item
+            && stroke.brush.is_some()
+        {
+            f(&mut stroke.brush_placement);
         }
-        if let Some(owner) = &brush_owner {
-            let type_path = match &mut n.kind {
-                NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
-                _ => None,
-            };
-            for item in n.appearance.items.iter_mut().chain(type_path.into_iter().flat_map(|a| &mut a.items)) {
-                if let AppearanceItem::Stroke(stroke) = item
-                    && stroke.brush.is_some()
-                {
-                    stroke.brush_placement = Some(owner.clone());
+    }
+}
+
+/// Calls `f` with each name by which `n`, its members and their opacity masks refer to a resource of
+/// the document, to change it.
+fn map_resources(n: &mut Node, f: &mut dyn FnMut(&mut String, Resource)) {
+    each_mut(n, &mut |n| {
+        let mut paint = |p: &mut Paint| {
+            if let Paint::Pattern { pattern, .. } = p {
+                f(pattern, Resource::Named);
+            }
+        };
+        crate::swatches::node_paints_mut(n).for_each(&mut paint);
+        if let Some(extras) = n.extras_if_any() {
+            extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(&mut paint);
+        }
+        brushed_strokes(n, &mut |owner| {
+            if let Some(key) = owner {
+                let mut name = key.to_string();
+                f(&mut name, Resource::BrushOwner);
+                if name != **key {
+                    *key = name.into();
                 }
             }
-        }
-        let remap_materials = |appearance: &mut crate::Appearance| {
-            appearance.map_material_texture_keys(|key| *key = format!("{prefix}{key}"));
-        };
-        remap_materials(&mut n.appearance);
+        });
+        n.appearance.map_material_texture_keys(|key| f(key, Resource::Image));
         match &mut n.kind {
             NodeKind::Text(t) => {
                 if let Some(paint) = t.type_path_paint.as_deref_mut() {
-                    remap_materials(paint);
+                    paint.map_material_texture_keys(|key| f(key, Resource::Image));
                 }
                 for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
-                    inline.symbol.insert_str(0, prefix);
+                    f(&mut inline.symbol, Resource::Named);
                 }
                 if let Some(fonts) = &mut t.file_fonts {
-                    fonts.map_keys(|key| *key = format!("{prefix}{key}"));
+                    fonts.map_keys(|key| f(key, Resource::Image));
                 }
             }
             NodeKind::Image(im) => {
-                im.key = format!("{prefix}{}", im.key);
+                f(&mut im.key, Resource::Image);
                 if let Some(m) = n.extras.0.as_deref_mut().and_then(|e| e.color_mask.as_deref_mut()) {
-                    (m.key, m.from) = (format!("{prefix}{}", m.key), format!("{prefix}{}", m.from));
+                    f(&mut m.key, Resource::Image);
+                    f(&mut m.from, Resource::Image);
                 }
             }
-            NodeKind::PlacedDocument(p) => p.key = format!("{prefix}{}", p.key),
-            NodeKind::SymbolInstance { symbol, .. } => *symbol = format!("{prefix}{symbol}"),
+            NodeKind::PlacedDocument(p) => f(&mut p.key, Resource::Named),
+            NodeKind::SymbolInstance { symbol, .. } => f(symbol, Resource::Named),
             _ => {}
         }
     });
+}
+
+/// `name`, of a resource of the file mounted under `from` or of one placed in it, or the key of one of
+/// these files, as it is when the file is mounted under `to`. `None` for other names.
+fn name_under(name: &str, from: &str, to: &str) -> Option<String> {
+    let mut rest = name;
+    loop {
+        // A resource of a file is under `placed:<key>/`, a copy without 9-slice guides under
+        // `placed:<key>.unsliced/`, and a file placed in the file has such a name as its key.
+        if let Some(within) = rest.strip_prefix(from)
+            && (within.starts_with('/') || within.starts_with(".unsliced/") || within.is_empty())
+        {
+            return Some(format!("{}{to}{within}", &name[..name.len() - rest.len()]));
+        }
+        rest = rest.strip_prefix(RESOURCE_PREFIX)?;
+    }
 }
 
 /// The name of the copy without 9-slice guides ([`show_unsliced`]) of a file's symbol `name`, whose
@@ -1788,6 +1837,9 @@ impl Document {
                 Arc::make_mut(&mut self.placed_reads.baked).remove(&p.key);
             }
             let Some(e) = read else { continue };
+            if let Some((source, original)) = source.zip(original.as_deref()) {
+                self.bake_alias(source, original, &p.key);
+            }
             add_resources(self, &e.doc, &p.key, &namespace);
             if let Some(links) = links {
                 relink_resources(self, &namespace, &links);
@@ -1837,6 +1889,27 @@ impl Document {
             }
         }
         incomplete
+    }
+
+    /// Shows what baking made of the art of the file that `source` mounts under `original`
+    /// ([`Self::bake_placed_art`]) for the same file mounted here under `key`, with the names that the
+    /// resources of the file have there. The images that baking made come with it from `source`, whose
+    /// pixels this document may have changed under their own keys.
+    fn bake_alias(&mut self, source: &Document, original: &str, key: &str) {
+        let Some(art) = source.placed_reads.baked.get(original) else { return };
+        let mut art = (**art).clone();
+        map_resources(&mut art, &mut |name, resource| {
+            if let Some(renamed) = name_under(name, original, key) {
+                *name = renamed;
+            } else if resource == Resource::Image
+                && let Some(blob) = source.images.get(name)
+            {
+                *name = format!("{RESOURCE_PREFIX}{key}.baked/{name}");
+                Arc::make_mut(&mut self.placed_reads.mounted).images.insert(name.clone());
+                self.images.insert(name.clone(), blob.clone());
+            }
+        });
+        self.bake_placed_art(key, art);
     }
 
     /// The read retained by this prepared document for the placement.
@@ -3458,6 +3531,60 @@ mod tests {
             assert!(!original.art_in(&node, Some(&plate)).is_empty(), "the ordinary placement still expands after eviction");
             assert!(!private.art_in(&node, Some(&plate)).is_empty(), "the mask placement still expands after eviction");
         }
+    }
+
+    /// A file mounted again under a private name shows its baked art there, with the names that the
+    /// resources of the file have under that name. An image that baking made keeps its pixels when the
+    /// document changed those under its own key.
+    #[test]
+    fn mounted_aliases_show_the_baked_art() {
+        let mut doc = Document::new(100.0, 100.0);
+        let placement = placed("baked-alias-source");
+        let blob = ImageBlob::new("application/json", b"nest".to_vec());
+        prime(&placement, blob.bytes.clone(), stub_loader(&placement, &blob.bytes).unwrap());
+        set_loader(stub_loader);
+        doc.images.insert(placement.key.clone(), blob);
+        doc.mount_placed_resources([placement.clone()]);
+        doc.images.insert("made".into(), ImageBlob::new("image/png", vec![7]));
+
+        let image = |id: u64, key: String| {
+            let pixels = ImageObject { key, width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(pixels))))
+        };
+        let instance = |id: u64, symbol: String| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY }));
+        let art = |key: &str, made: &str| {
+            let mut brushed =
+                Node::path(NodeId(64), craft_geom::PathData::default(), crate::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            for item in &mut brushed.appearance.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.brush = Some("Ink".into());
+                    stroke.brush_placement = Some(key.into());
+                }
+            }
+            let inner = PlacedDocument { key: format!("{}inner", prefix(key)), ..placement.clone() };
+            let children = vec![
+                image(60, format!("{}pic", prefix(key))),
+                image(61, made.into()),
+                instance(62, unsliced_name(&prefix(key), "Star")),
+                instance(65, format!("{}Star", prefix(&inner.key))),
+                Arc::new(Node::new(NodeId(63), NodeKind::PlacedDocument(Box::new(inner)))),
+                Arc::new(brushed),
+            ];
+            Node::group(NodeId(0), children)
+        };
+        doc.bake_placed_art(&placement.key, art(&placement.key, "made"));
+        let inner = format!("{}inner", prefix(&placement.key));
+        doc.bake_placed_art(&inner, Node::group(NodeId(0), vec![image(60, "made".into())]));
+
+        let mut plate = doc.clone();
+        plate.images.insert("made".into(), ImageBlob::new("image/png", vec![8]));
+        let alias = PlacedDocument { key: "baked-alias".into(), ..placement.clone() };
+        plate.mount_placed_aliases(&doc, [(placement.key.clone(), alias.clone())]);
+        assert_eq!(plate.placed_file_art(&alias.key), Some(art(&alias.key, "placed:baked-alias.baked/made")));
+        assert_eq!(*plate.images["placed:baked-alias.baked/made"].bytes, [7]);
+        assert_eq!(*plate.images["made"].bytes, [8]);
+        let inner = plate.placed_file_art("placed:baked-alias/inner").unwrap();
+        assert_eq!(inner, Node::group(NodeId(0), vec![image(60, "placed:placed:baked-alias/inner.baked/made".into())]));
     }
 
     #[test]

@@ -1170,7 +1170,8 @@ impl<'a> Walk<'a> {
             d
         });
         scratch.layers = vec![Arc::new(art)];
-        let baked = vectorcraft_effects::bake_document(scratch).and_then(|b| b.layers.into_iter().next());
+        // The document's bake has baked the art of the placed files already.
+        let baked = vectorcraft_effects::bake_document_leaving_files(scratch).and_then(|b| b.layers.into_iter().next());
         let art = std::mem::take(&mut scratch.layers).into_iter().next();
         baked.or(art).map(Arc::unwrap_or_clone).unwrap_or_else(|| Node::group(vectorcraft_doc::NodeId(0), vec![]))
     }

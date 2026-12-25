@@ -2743,6 +2743,115 @@ fn placed_documents_whose_art_is_not_used_leave_the_allowance_to_the_others() {
     }
 }
 
+/// The Repeater of a placed document that is only at 0% opacity takes what the Repeaters that draw leave
+/// of the allowance, and is baked when that is enough. One in an opacity mask draws, so it comes before
+/// those of the document.
+#[test]
+fn placed_documents_that_do_not_draw_take_the_allowance_last() {
+    let alone = doc_with(distorted_repeater(900));
+    let cost = repeater_cost(&alone, &distorted_repeater(900));
+    for in_mask in [true, false] {
+        let mut d = alone.clone();
+        let mut placed = placed_repeater(&mut d, "repeater-allowance-last", 701, Affine::IDENTITY);
+        let n = placed.clone();
+        let layer = d.layers[0].id;
+        let shown = if in_mask {
+            let mut masked = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(placed, true)));
+            masked
+        } else {
+            placed.opacity = 0.0;
+            placed
+        };
+        d.insert(Some(layer), 0, shown).unwrap();
+        // Whether the Repeater of the document and that of the file stay live.
+        for (room, live) in [(cost, (in_mask, !in_mask)), (100 * cost, (false, false))] {
+            let out = with_repeater_allowance(room, || bake(&d, None)).unwrap();
+            let own = matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_));
+            assert_eq!((own, found(&out, &n)), live, "in a mask: {in_mask}, room for {room}");
+        }
+    }
+}
+
+/// The instances in the art of a placed document have a count of their own: with room for the art of
+/// one, the instance in the file and the one in the document are both placed.
+#[test]
+fn the_instances_in_a_placed_document_leave_the_count_to_those_of_the_document() {
+    let mut d = doc_with(instance(910, "S", Affine::IDENTITY));
+    add_symbol(&mut d, "S", gradient_copies(800));
+    let each = bake(&d, Some((true, u64::MAX, ALL))).unwrap().node(NodeId(910)).map_or(0, |n| n.count_with_masks() as u64);
+    let mut file = Document::new(100.0, 100.0);
+    add_symbol(&mut file, "S", gradient_copies(800));
+    let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(900)), Arc::new(instance(920, "S", Affine::IDENTITY))]);
+    let n = placed_in(&mut d, "repeater-with-instance", 701, Affine::IDENTITY, (file, art));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    let out = bake(&d, Some((true, each, ALL))).unwrap();
+    assert!(!is_instance(&out, 910), "the instance of the document is placed");
+    assert_eq!(instances(out.baked_placed_art("repeater-with-instance").unwrap()), 0, "the instance of the file is placed");
+}
+
+/// How many symbol instances `n` holds.
+fn instances(n: &Node) -> usize {
+    let mut count = 0;
+    n.walk(&mut |n| count += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    count
+}
+
+/// The art of a placed document is baked for the deepest place that shows it: an instance in it whose
+/// baked art would draw too deep there stays an instance.
+#[test]
+fn placed_documents_are_baked_within_the_drawn_depth_of_their_deepest_place() {
+    for deep in [false, true] {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let mut file = Document::new(100.0, 100.0);
+        // The copies that its effect makes are one level deeper than the square.
+        add_symbol(&mut file, "S", in_groups(5000, 30, gradient_copies(5100)));
+        let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(900)), Arc::new(instance(920, "S", Affine::IDENTITY))]);
+        let n = placed_in(&mut d, "repeater-deep", 701, Affine::IDENTITY, (file, art));
+        let layer = d.layers[0].id;
+        if deep {
+            // The placed document is 2 + 3 × 31 = 95 deep here, the instance in it 97, and the square 128.
+            add_symbol(&mut d, "C", in_groups(3000, 30, n.clone()));
+            for (i, (name, next)) in [("A", "B"), ("B", "C")].into_iter().enumerate() {
+                let base = 1000 * (i as u64 + 1);
+                add_symbol(&mut d, name, in_groups(base, 30, instance(base + 100, next, Affine::IDENTITY)));
+            }
+            d.insert(Some(layer), 0, instance(910, "A", Affine::IDENTITY)).unwrap();
+        }
+        // The first place that shows the file is not the deepest.
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+        let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
+        assert!(!found(&out, &n), "deep: {deep}");
+        assert_eq!(instances(out.baked_placed_art("repeater-deep").unwrap()), usize::from(deep), "deep: {deep}");
+    }
+}
+
+/// Baked art of too many objects for a writer is left out. What its Repeaters took from the allowance
+/// is given back once.
+#[test]
+fn placed_art_left_out_for_its_size_gives_the_allowance_back_once() {
+    let budget = RepeaterBudget::enter();
+    let left = || REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let layer = d.layers[0].id;
+    for (id, key) in [(701, "repeater-left-out-1"), (702, "repeater-left-out-2")] {
+        let n = placed_repeater(&mut d, key, id, Affine::IDENTITY);
+        d.insert(Some(layer), 0, n).unwrap();
+    }
+    let mut d = d.with_placed_art().into_owned();
+    let mut files = PlacedFiles::of(&d);
+    files.too_many = 1;
+    let (mut drawn, before) = (std::mem::take(&mut files.drawn), left());
+    let second = drawn.split_off(1);
+    assert!(!files.bake(&mut d, drawn));
+    assert_eq!(left(), before, "given back");
+    assert!(!files.bake(&mut d, second));
+    assert!(left() < before, "not given back again");
+    assert!(d.baked_placed_art("repeater-left-out-1").is_none() && d.baked_placed_art("repeater-left-out-2").is_none());
+    drop(budget);
+}
+
 /// The copies of a distorted Repeater stay apart under a Pathfinder effect of the Repeater's own,
 /// which does nothing on a Repeater. Intersect would leave nothing of copies that lie apart.
 #[test]
