@@ -1694,7 +1694,7 @@ pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
         return f();
     }
     let _repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
-    let _charged = PlacementBudget { outer: PLACEMENT_BUDGET.replace(None), _number: BudgetNumber::start() };
+    let _charged = PlacementBudget(PLACEMENT_BUDGET.replace(None));
     let generated_left = GENERATED_LEFT.replace(None);
     let out = f();
     GENERATED_LEFT.set(generated_left);
