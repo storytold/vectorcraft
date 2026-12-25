@@ -1346,7 +1346,7 @@ antiAlias	Sharp	シャープ
 	Built-in presets don't change: New… starts an editable copy.	組み込みのプリセットは変更できません。「新規…」で編集できる複製を作成します。
 	Butt Cap	先端なし
 	Byte Order:	バイト順序:
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK カラーは元の値のままプリントされます。オフにすると、カラー設定も経由します。
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK カラーは元の値のままプリントされます。オフにすると、カラー設定も経由します。
 	Can't print these settings: see the Summary	この設定ではプリントできません。「サマリー」を確認してください
 	Cancel	キャンセル
 	Cancel Key Object	キーオブジェクトを解除
@@ -1511,7 +1511,7 @@ antiAlias	Sharp	シャープ
 	Compatible Gradient and Gradient Mesh Printing	互換性のあるグラデーションとグラデーションメッシュのプリント
 	Complement	補色
 	Complexity:	複雑さ:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	コンポジットカラーはこのプロファイルに変換されます。CMYK プロファイルの場合は、分版にも使用されます。
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	コンポジットカラーはこのプロファイルに変換されます。CMYK プロファイルの場合は、分版にも使用されます。
 	Compress (RLE)	圧縮 (RLE)
 	Compress text and line art	テキストとラインアートを圧縮
 	Compression:	圧縮:
@@ -2285,7 +2285,7 @@ antiAlias	Sharp	シャープ
 	Horizontal Plane	水平面
 	Horizontal Scale %	水平比率 %
 	Horizontal:	水平方向:
-	How colours outside the press's gamut are separated.	印刷機の色域外のカラーの分版方法です。
+	How colors outside the press's gamut are separated.	印刷機の色域外のカラーの分版方法です。
 	Hue	色相
 	Hyphenate	ハイフネーション
 	Hyphenation	ハイフネーション

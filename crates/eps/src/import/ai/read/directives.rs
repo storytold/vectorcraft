@@ -766,6 +766,8 @@ impl<'a> Reader<'a> {
             }
             return;
         }
+        // A dictionary between two objects is the first one's, not the symbol's.
+        let variant = head.variant.filter(|_| kids.len() == 1);
         let art = match (kids.len(), kids.pop()) {
             (1, Some(one)) => one,
             // An id of the art's own reader, as the ids of `head.parts` are.
@@ -790,6 +792,7 @@ impl<'a> Reader<'a> {
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
+        self.symbol_variants.extend(variant.map(|v| (named.clone(), v)));
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);

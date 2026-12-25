@@ -45,7 +45,8 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// Rasterize banding, coverage opacity and coverage bands, overprint preview settings, original mask source, document raster
 /// effects PPI, plate tables, neutral mark reference and visibility probe. A tile whose Rasterize images depended on the
 /// frame's band work also has the number of transparent Bitmap passes that hold it, so it never replaces a tile with all
-/// its bands.
+/// its bands. The last part is the template layers and guides left out ([`leaves_out`]): none for a tile that leaving them
+/// out does not change ([`view_can_change`]).
 type TileKey = (
     String,
     u64,
@@ -56,6 +57,7 @@ type TileKey = (
     (bool, u8),
     Option<(u8, bool)>,
     Option<u8>,
+    (bool, bool, bool),
 );
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failures, the contour fallback and Rasterize band
@@ -151,6 +153,9 @@ struct TileEntry {
     /// tile ([`draft_can_change`]). A tile drawn at stored quality that it cannot change is shown in
     /// draft frames too.
     draft_sensitive: bool,
+    /// Whether leaving out template layers and guides can change the tile ([`view_can_change`]). A
+    /// tile it cannot change serves every view.
+    view_sensitive: bool,
     editor_marks: bool,
     /// For a tile that holds the gray of a pattern nested too deep, how many tiles it was drawn
     /// inside ([`serves_depth`]).
@@ -448,6 +453,7 @@ fn rasterize(
         band_pixels,
         coverage_opacity: f.opts.coverage_opacity,
         coverage_bands: f.opts.coverage_bands,
+        leaves_out: leaves_out(f.opts),
     };
     #[cfg(test)]
     let before = crate::rasterize_band_fallbacks();
@@ -481,6 +487,70 @@ struct TileDraw<'a> {
     coverage_opacity: bool,
     /// Plan Rasterize bands as a coverage draw does ([`RenderOptions::coverage_bands`]).
     coverage_bands: bool,
+    /// The template layers and guides left out ([`leaves_out`]).
+    leaves_out: (bool, bool, bool),
+}
+
+/// What a frame drawn with `opts` leaves out of its art, its pattern tiles included:
+/// [`RenderOptions::skip_templates`], [`RenderOptions::hide_templates`] and
+/// [`RenderOptions::hide_guides`]. The first leaves out what the other two do, so it sets them too.
+fn leaves_out(opts: &RenderOptions) -> (bool, bool, bool) {
+    let skip = opts.skip_templates;
+    (skip, skip || opts.hide_templates, skip || opts.hide_guides)
+}
+
+/// Can what a frame leaves out ([`leaves_out`]) change what `art` draws in `doc`? It can when the art
+/// holds a template layer, a layer with Preview off or Dim Images on, a guide, or a colorized image
+/// that shows its white pixels clear on screen, itself or in its opacity masks and the symbols and
+/// patterns it shows. Placed documents, brush art, inline graphics and the art that 3D and plug-in
+/// effects show are not looked into: they count as if they held one.
+fn view_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
+    use crate::effects;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{AppearanceItem, NodeKind};
+    let (mut symbols, mut patterns) = (std::collections::HashSet::<&str>::new(), std::collections::HashSet::<&str>::new());
+    let mut left: Vec<&Node> = art.iter().map(|a| &**a).collect();
+    while let Some(n) = left.pop() {
+        let mut paints: Vec<&Paint> = n.appearance.items.iter().map(AppearanceItem::paint).collect();
+        let own = match &n.kind {
+            NodeKind::Layer { template, preview, dim_images, .. } => *template || !*preview || dim_images.is_some(),
+            NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::PlacedDocument(_) => true,
+            NodeKind::Text(t) => {
+                paints.extend(t.runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]));
+                paints.extend(t.type_path_appearance().into_iter().flat_map(|a| a.items.iter().map(AppearanceItem::paint)));
+                t.runs.iter().any(|r| r.inline.is_some())
+                    || t.type_path_appearance().is_some_and(|a| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())))
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                paints.extend(n.extras().symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten());
+                paints.extend(n.extras().repeater_color.as_deref());
+                if symbols.insert(symbol) {
+                    left.extend(doc.symbol(symbol).map(|s| &*s.art));
+                }
+                false
+            }
+            _ => false,
+        };
+        let shows_art = |n: &Node| effects::has_revolve(n) || effects::has_solid(n) || effects::has_plugin_effect(n);
+        if own
+            || n.extras().colorize_clear_on_screen
+            || shows_art(n)
+            || n.type_path_shape().is_some_and(|path| shows_art(&path))
+            || n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        {
+            return true;
+        }
+        for paint in paints {
+            if let Paint::Pattern { pattern, .. } = paint
+                && patterns.insert(pattern)
+            {
+                left.extend(doc.pattern(pattern).into_iter().flat_map(|p| p.art.iter().map(|a| &**a)));
+            }
+        }
+        left.extend(n.extras().mask.as_deref().map(|m| &*m.art));
+        left.extend(n.children().into_iter().flatten().map(|c| &**c));
+    }
+    false
 }
 
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
@@ -511,7 +581,9 @@ fn rasterize_as<T>(
         coverage_bands: tile.coverage_bands,
         overprint_preview: tile.overprint_preview,
         proof: proof.cloned(),
-        skip_templates: proof.is_some(),
+        skip_templates: tile.leaves_out.0 || proof.is_some(),
+        hide_templates: tile.leaves_out.1,
+        hide_guides: tile.leaves_out.2,
         ..Default::default()
     };
     r.draft_three_d(three_d_draft);
@@ -695,7 +767,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let params = (def.tile, def.tile_type, def.overlap);
     let plate_generation = f.plates.map(|plates| plates.generation);
     let rasterize_bands = crate::fx::draws_in_bands(f.opts);
-    let key_for = |draft: bool, bitmap_depth: Option<u8>| {
+    let view = leaves_out(f.opts);
+    let key_for = |draft: bool, bitmap_depth: Option<u8>, view: (bool, bool, bool)| {
         (
             name.to_string(),
             scale.to_bits(),
@@ -716,6 +789,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),
             bitmap_depth,
+            view,
         )
     };
     let cms = vectorcraft_color::cms::active();
@@ -745,7 +819,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             tiles.get(key, t).filter(|e| current(e)).map(|e| e.band_pixels.clone())
         })
     };
-    let lookup = |key: &TileKey| {
+    // `any_view`: only a tile that what a frame leaves out does not change.
+    let lookup = |key: &TileKey, any_view: bool| {
         if !keep {
             return None;
         }
@@ -763,7 +838,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let t = tiles.tick();
             tiles
                 .get(key, t)
-                .filter(|e| current(e))
+                .filter(|e| !(any_view && e.view_sensitive) && current(e))
                 .map(|e| (e, live.map_or_else(|| e.band_pixels.clone(), |live| e.band_pixels.standing_for(&live))))
                 .filter(|(e, band_pixels)| if e.band_work_fallback { charged.holds(band_pixels) } else { charged.admits(band_pixels) })
                 .map(|(e, band_pixels)| {
@@ -783,8 +858,14 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     };
     // The tile with all its bands when they fit, else the one this pass has drawn without some.
     let bitmap_depth = charged.bitmap_depth();
-    let find =
-        |draft: bool| lookup(&key_for(draft, None)).or_else(|| if rasterize_bands { lookup(&key_for(draft, Some(bitmap_depth))) } else { None });
+    // The tile kept for every view when leaving templates and guides out does not change it, else the
+    // one drawn for this view.
+    let in_view = |draft: bool, bitmap_depth: Option<u8>| {
+        let leaves_out_some = view != Default::default();
+        lookup(&key_for(draft, bitmap_depth, Default::default()), leaves_out_some)
+            .or_else(|| if leaves_out_some { lookup(&key_for(draft, bitmap_depth, view), false) } else { None })
+    };
+    let find = |draft: bool| in_view(draft, None).or_else(|| if rasterize_bands { in_view(draft, Some(bitmap_depth)) } else { None });
     // A tile drawn at stored quality that Low-quality 3D cannot change is shown in draft frames too;
     // only the others are drawn and kept apart for them.
     let still = find(false);
@@ -831,8 +912,10 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let still_in_draft = STILL_IN_DRAFT.with(std::cell::Cell::get);
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let grays = nesting_grays();
+            let view_sensitive = view_can_change(doc, &def.art);
+            let kept_view = if view_sensitive { view } else { Default::default() };
             let tile_id = {
-                let mut key = key_for(false, None);
+                let mut key = key_for(false, None, kept_view);
                 key.4.5 = (false, false);
                 let mut h = std::hash::DefaultHasher::new();
                 key.hash(&mut h);
@@ -841,7 +924,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             };
             // The charge of the tile kept in the other opacity mode.
             let other_mode = |bitmap_depth: Option<u8>| {
-                let mut key = key_for(images.3, bitmap_depth);
+                let mut key = key_for(images.3, bitmap_depth, kept_view);
                 key.4.5 = charged.other_mode(key.4.5);
                 kept_charge(&key)
             };
@@ -878,7 +961,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             r.stats.contour_fallbacks += fallbacks;
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
             let kept_depth = band_work_fallback.then_some(bitmap_depth);
-            let key = key_for(images.3, kept_depth);
+            let key = key_for(images.3, kept_depth, kept_view);
             let other = if in_coverage_pass && tile_id.coverage {
                 other_mode(kept_depth).or(other).or_else(|| Some(r.band_pixels.live_pass()))
             } else {
@@ -926,6 +1009,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     contour_fallbacks: fallbacks,
                     image_left_out,
                     draft_sensitive,
+                    view_sensitive,
                     editor_marks,
                     nested_at: (nesting_grays() != grays).then_some(depth),
                 };
