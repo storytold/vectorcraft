@@ -433,8 +433,12 @@ pub fn has_painted_effects(n: &Node) -> bool {
 /// Does `n` have a live-effect plug-in that paints what it returns ([`painted_plugin`]), its own or
 /// on a fill or stroke that paints? One on a hidden fill or stroke draws nothing.
 fn painting_plugin_draws(n: &Node) -> bool {
-    n.appearance.effects.iter().any(|e| painted_plugin(e).is_some())
-        || n.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(|e| painted_plugin(e).is_some()))
+    paints_pieces(&n.appearance.effects) || n.appearance.items.iter().any(|i| crate::paints(i) && paints_pieces(i.effects()))
+}
+
+/// Does the effect list `fx` have a live-effect plug-in that paints what it returns ([`painted_plugin`])?
+pub(crate) fn paints_pieces(fx: &[Effect]) -> bool {
+    fx.iter().any(|e| painted_plugin(e).is_some())
 }
 
 /// Is `n` type without inline graphics that has a fill or stroke of its own that paints and has a
@@ -849,6 +853,50 @@ impl Drop for PathShapes {
     fn drop(&mut self) {
         PATH_SHAPES.set(self.0);
     }
+}
+
+thread_local! {
+    /// Does an Outline Stroke effect run on the members being drawn ([`OutlinedMembers`])?
+    static OUTLINED_MEMBERS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, the members drawn with their own effects are those of a group, layer or live
+/// object with an Outline Stroke effect, or lie at any depth in one: the pieces that a path's fill
+/// becomes keep the path's stroke for that effect ([`keep_outlined_stroke`]).
+pub(crate) struct OutlinedMembers(bool);
+
+impl OutlinedMembers {
+    /// Draw the members of an object with `effects`, in the ones that already count.
+    pub(crate) fn enter(effects: &[Effect]) -> Self {
+        Self(OUTLINED_MEMBERS.replace(OUTLINED_MEMBERS.get() || outlines_stroke(effects)))
+    }
+
+    /// Are such members being drawn?
+    pub(crate) fn on() -> bool {
+        OUTLINED_MEMBERS.get()
+    }
+}
+
+impl Drop for OutlinedMembers {
+    fn drop(&mut self) {
+        OUTLINED_MEMBERS.set(self.0);
+    }
+}
+
+/// Give the paths under `art`, the pieces that a path with appearance `look` becomes, the path's
+/// stroke as a [`hidden_stroke`] where they have only fills, in [`OutlinedMembers`]: the Outline
+/// Stroke effect around them then takes the width it takes for the whole path.
+pub(crate) fn keep_outlined_stroke(look: &Appearance, art: &mut Node) {
+    if !OutlinedMembers::on() {
+        return;
+    }
+    let Some(stroke) = look.stroke().map(hidden_stroke) else { return };
+    for_each_leaf(art, &mut |piece| {
+        let items = &piece.appearance.items;
+        if !items.is_empty() && items.iter().all(AppearanceItem::is_fill) {
+            piece.appearance.items.push(stroke.clone());
+        }
+    });
 }
 
 /// Does the art of the symbol named `from` in `doc` hold an instance of the symbol named `to`, at
@@ -4073,6 +4121,8 @@ fn copied_raster_art(
                 hoist_copies(&mut art);
             }
             if items {
+                // The effects from `t` on, applied below, reshape the pieces.
+                let _outlined = OutlinedMembers::enter(n.appearance.effects.get(t..).unwrap_or_default());
                 transform_items(&mut art, doc);
             }
             let mut ran = source.appearance.effects.clone();
@@ -7334,6 +7384,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     leaf.appearance.contents_index = None;
     leaf.knockout = vectorcraft_doc::Knockout::Off;
     leaf.kind = NodeKind::Group { children: pieces, clip: false };
+    keep_outlined_stroke(&original.appearance, leaf);
 }
 
 /// Apply the visible geometry effects left on the fills or strokes of each path under `p` (a

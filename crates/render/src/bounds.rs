@@ -357,8 +357,10 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
-/// measures art without effects. The brush art of a clipping path, of a blend, envelope or repeat
-/// and of a placed document can reach past it ([`drawn_bounds_with_brush_art`]).
+/// measures art without effects, and type that can draw past that box (miter spikes, underline and
+/// strikethrough bars, letters outside its area or off its path) by its outlines. The brush art of a
+/// clipping path, of a blend, envelope or repeat and of a placed document can reach past it
+/// ([`drawn_bounds_with_brush_art`]).
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, drawn_bounds_with)
 }

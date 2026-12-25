@@ -1278,7 +1278,11 @@ fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
         Value::String(s) if effects::pixel::texture(s).is_some() => {}
         Value::Object(_) => {
             let bytes = fileio::source(v, cmd)?.bytes;
-            *v = json!(fileio::texture_image(&bytes).map_err(|e| bad(cmd, format!("textureImage: {e}")))?);
+            let texture = fileio::texture_image(&bytes).map_err(|e| match e {
+                EngineError::Cancelled => e,
+                e => bad(cmd, format!("textureImage: {e}")),
+            })?;
+            *v = json!(texture);
             if pick {
                 params["texture"] = json!(effects::pixel::LOADED);
             }
@@ -1446,7 +1450,8 @@ fn check_envelope_outlines(d: &Document, n: &Node, parent_knockout: bool) {
 /// resolution or a Rasterize effect's finer one, with whether they all paint below it (shadows
 /// and outer glows: the image then holds just them, and paints with their blend mode when they
 /// all use one). A group's or layer's image leaves out its members' raster effects, which are
-/// expanded with them. `None` when it has none.
+/// expanded with them, but its shadows and glows fall from what those effects paint too. `None`
+/// when it has none.
 /// `Err` when that image would take `budget` past its limits: the object then stays as it is.
 fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudget) -> std::result::Result<Option<(Node, bool)>, OverBudget> {
     let fx = rasterfx::raster_fx_below(n, row);
@@ -2068,9 +2073,12 @@ fn expanded_clip_alone(
 /// ([`has_seeded`]) expands before its ids change ([`expand_in_place`]), as [`expand_pieces`] does,
 /// and `members` gets what that expansion lists, by the copy's new id. `out` gets `n` unless
 /// `listed` says it is there.
+/// Any object with a 3D effect is replaced in the same way when each copy of its solids carries its
+/// raster effects: with the group of those copies ([`effects::expand_carrying_solids`]). What the
+/// solids of a placed document use of its file joins `d` ([`join_file_resources`]).
 /// Returns whether `n` changed; any other object stays as it is. `Err`, with `n` as it is, when
-/// such a copy still holds a random Transform effect after a partial expansion: its new ids would
-/// give that effect another seed.
+/// those resources can't join, or when such a copy still holds a random Transform effect after a
+/// partial expansion: its new ids would give that effect another seed.
 fn copies_carrying_raster(
     d: &mut Document,
     n: &mut Node,
@@ -2080,10 +2088,18 @@ fn copies_carrying_raster(
     (out, listed): (&mut Vec<Listed>, &mut bool),
     raster: &mut RasterBudget,
 ) -> std::result::Result<bool, OverBudget> {
-    if !carries_copies(n) {
-        return Ok(false);
+    let mut within = if carries_copies(n) { None } else { solids_document(d, n) };
+    let art =
+        if carries_copies(n) { effects::evaluate_container(Some(&*d), n) } else { effects::expand_carrying_solids(within.as_mut().unwrap_or(d), n) };
+    let Some(mut m) = art else { return Ok(false) };
+    let mut joined = None;
+    if let Some(within) = &mut within {
+        if !join_file_resources(d, within, &mut m) {
+            return Err(OverBudget);
+        }
+        joined = Some(vectorcraft_brush::library(d));
     }
-    let Some(mut m) = effects::evaluate_container(Some(&*d), n) else { return Ok(false) };
+    let brushes = joined.as_deref().unwrap_or(brushes);
     let mut seen = std::collections::HashSet::from([n.id]);
     for c in m.children_mut().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
         let c = Arc::make_mut(c);
@@ -2326,6 +2342,28 @@ pub(super) fn draws_solids(d: &Document, n: &Node) -> bool {
         || (effects::has_solid(n) && (effects::solid_art_in(Some(d), n).is_some() || effects::solid_art_drawn_in(Some(d), n).is_some()))
 }
 
+/// The copy of `d` that the solids of `n` are built in when `n` shows a placed document: it has the
+/// resources of the placed files ([`effects::three_d_document`]). `None` when `d` itself serves.
+fn solids_document(d: &Document, n: &Node) -> Option<Document> {
+    match effects::three_d_document(d, [n]) {
+        Cow::Owned(within) => Some(within),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+/// Bring the images, patterns, symbols, brushes and swatches that the members of `art`, solids built
+/// in `within` ([`solids_document`]), use into `d`. `false` when they can't join; `d` may have some of
+/// them then.
+fn join_file_resources(d: &mut Document, within: &mut Document, art: &mut Node) -> bool {
+    let Some(faces) = art.children_mut() else { return true };
+    d.raise_next_id(within.peek_next_id());
+    let mut nodes: Vec<Node> = faces.drain(..).map(Arc::unwrap_or_clone).collect();
+    super::place::adopt::take_file_names(d, within, &mut nodes);
+    let joined = super::place::adopt::adopt(d, within, &mut nodes, "Expand Appearance").is_ok();
+    faces.extend(nodes.into_iter().map(Arc::new));
+    joined
+}
+
 /// Can expanding `n` bring resources of a placed file into the document: does it, or an object in it
 /// that expands with it inside its Crop Marks, have a 3D effect and show a placed document?
 fn joins_resources(d: &Document, n: &Node) -> bool {
@@ -2404,8 +2442,6 @@ fn expanded_art(
             }
         }
     }
-    // (A symbol instance has become its art, a group.)
-    let container = is_container(&n);
     if let Some(m) = effects::crop_marks_art(&n) {
         let Ok(m) = expand_crop_marks(d, m, brushes, skip, out, listed_n, raster) else {
             leave(d, out, raster);
@@ -2431,13 +2467,15 @@ fn expanded_art(
     // Members of a group or layer that `expand_pieces` or `copies_carrying_raster` expanded, by id,
     // with what their expansion lists.
     let mut members = std::collections::HashMap::new();
+    // Found outside `try_complete`, so that art which draws no solids counts no failure.
+    let copied = carries_copies(&n) || (effects::solids_may_carry_raster(&n) && draws_solids(solids_document(d, &n).as_ref().unwrap_or(d), &n));
     // Raster effects whose image would go past the budget stay: so does the object, with what is
     // inside it and its color adjustments (a symbol instance stays an instance of its symbol), and
     // so does a group or layer whose copies or members keep a random Transform effect after a
     // partial expansion. Check live outlines in the raster pass as well as in the vector copies:
     // a surviving fill can produce an image even after its stroke failed.
     let image = raster.try_complete(|raster| {
-        changed |= copies_carrying_raster(d, &mut n, brushes, skip, &mut members, (out, &mut listed_n), raster)?;
+        changed |= copied && copies_carrying_raster(d, &mut n, brushes, skip, &mut members, (out, &mut listed_n), raster)?;
         let row = rasterfx::split_at(&n);
         raster_image(d, &n, row, raster).map(|image| (row, image))
     });
@@ -2445,6 +2483,12 @@ fn expanded_art(
         leave(d, out, raster);
         return None;
     };
+    // The brushes of placed files that the solids of those copies use have joined the library.
+    let copied_brushes = (copied && document_before.is_some()).then(|| vectorcraft_brush::library(d));
+    let brushes = copied_brushes.as_deref().unwrap_or(brushes);
+    // A symbol instance with a color adjustment has become its art, and an object whose solids have
+    // copies that carry its raster effects the group of those copies.
+    let container = is_container(&n);
     let mut v = n.clone();
     rasterfx::strip_raster_below(&mut v, row);
     let mut splits = row < n.appearance.items.len();
@@ -2473,10 +2517,7 @@ fn expanded_art(
             // The solids of an object that shows a placed document are built in a copy of `d` that
             // has the resources of its file.
             let in_3d = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && (effects::has_solid(&v) || effects::has_revolve(&v));
-            let mut within = in_3d.then(|| effects::three_d_document(d, [&v])).and_then(|within| match within {
-                Cow::Owned(within) => Some(within),
-                Cow::Borrowed(_) => None,
-            });
+            let mut within = if in_3d { solids_document(d, &v) } else { None };
             // Found outside `try_complete`, so that art which draws no solids counts no failure.
             let solids = in_3d && draws_solids(within.as_ref().unwrap_or(d), &v);
             let m = raster.try_complete(|raster| {
@@ -2531,15 +2572,11 @@ fn expanded_art(
                 return None;
             };
             // The images, patterns, symbols, brushes and swatches that the faces use join `d`.
-            if let (true, Some(within), Some(faces)) = (solids, &mut within, m.as_mut().and_then(|art| art.children_mut())) {
-                d.raise_next_id(within.peek_next_id());
-                let mut art: Vec<Node> = faces.drain(..).map(Arc::unwrap_or_clone).collect();
-                super::place::adopt::take_file_names(d, within, &mut art);
-                if super::place::adopt::adopt(d, within, &mut art, "Expand Appearance").is_err() {
+            if let (true, Some(within), Some(art)) = (solids, &mut within, m.as_mut()) {
+                if !join_file_resources(d, within, art) {
                     leave(d, out, raster);
                     return None;
                 }
-                faces.extend(art.into_iter().map(Arc::new));
                 joined = Some(vectorcraft_brush::library(d));
             }
             let brushes = joined.as_deref().unwrap_or(brushes);

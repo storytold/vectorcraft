@@ -5132,6 +5132,23 @@ fn type_from_the_text_document_takes_its_character_styles_attributes() {
     assert_eq!(style(2), (solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Some(18.0)), "the run's own colour");
 }
 
+/// Type the text document gives no colour, in its run, its styles or its base attributes, is black
+/// in the document's colour mode: black ink alone in CMYK, RGB black in RGB.
+#[test]
+fn type_from_the_text_document_without_a_colour_takes_the_black_of_the_colour_mode() {
+    use vectorcraft_color::Color;
+    let own_fill = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> ";
+    let doc = text_document(&[("Plain\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen(own_fill, "", 1);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0))), &doc);
+    for (model, black) in [(2, Color::cmyk(0.0, 0.0, 0.0, 1.0)), (1, Color::BLACK)] {
+        let art = art.replacen("%AI5_NumLayers: 2\n", &format!("%AI5_NumLayers: 2\n%AI9_ColorModel: {model}\n"), 1);
+        let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+        let texts = text_of(&r.document.layers[1]);
+        assert_eq!(texts.len(), 1, "color model {model}: {:?}", r.warnings);
+        assert_eq!(texts[0].runs[0].style.fill, vectorcraft_color::Paint::solid(black), "color model {model}");
+    }
+}
+
 /// The PostScript name and version of the face that type from a text document whose font record is
 /// `record` (in place of `/0 (Helvetica)`) is set in.
 fn face_set_from(record: &str) -> (String, String) {
@@ -9356,6 +9373,52 @@ fn a_painted_text_frame_too_short_for_its_type_keeps_its_size() {
     assert!(matches!(painted.as_slice(), [one] if is_at(one, at)), "{painted:?}");
 }
 
+/// The notes on the type made from the text document are given once for the file, each with the count
+/// of the text objects on the layers, in the opacity masks and in the symbols together.
+#[test]
+fn a_note_on_made_type_counts_the_layers_the_masks_and_the_symbols_together() {
+    let short = [30.0, 50.0, 80.0, 53.0];
+    let tall = [30.0, 50.0, 80.0, 70.0];
+    // How many text objects are on the layer, how many masks hold one, and how many symbols do.
+    for (at, on_layer, in_masks, in_symbols) in [
+        (short, 1, 2, 2),
+        (short, 1, 0, 0),
+        (short, 0, 1, 0),
+        (short, 0, 0, 1),
+        (short, 1, 0, 3),
+        // However many masks a file has, it has as many notes as a file with one.
+        (short, 0, 40, 0),
+        (tall, 1, 2, 2),
+    ] {
+        let what = format!("{at:?}: {on_layer} on the layer, {in_masks} masks, {in_symbols} symbols");
+        let object = framed_object(0, 0, at, RED_FILL, "n");
+        let defs: String = (0..in_symbols).map(|i| symbol_def(&format!("S{i}"), &object, 5)).collect();
+        let body = square(10, 10) + "\n" + &masked_by(&object).repeat(in_masks) + &object.repeat(on_layer);
+        // The paragraph has a Kinsoku set of the file's own.
+        let doc = area_document("Short", at).replacen("/0 << ", "/0 << /4 << /0 [ << /0 << /0 (House) >> >> ] >> ", 1);
+        let doc = doc.replacen("/5 << /0 0 >>", "/5 << /0 0 /27 0 >>", 1);
+        assert_eq!((doc.matches("(House)").count(), doc.matches("/27 0").count()), (1, 1), "{what}");
+        let layers = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{}", layer("Art", true, &body));
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&layers, &doc))).unwrap();
+
+        let mut made_in_symbols = vec![];
+        d.symbols.iter().for_each(|s| symbol_texts(&s.art, &mut made_in_symbols));
+        let mut made_on_layer = vec![];
+        symbol_texts(&d.layers[0], &mut made_on_layer);
+        assert_eq!((made_on_layer.len(), mask_texts(&d).len(), made_in_symbols.len()), (on_layer, in_masks, in_symbols), "{what}: {notes:?}");
+
+        let taller = (at == short).then(|| {
+            format!(
+                "area type in frames too short for a line of the font it shows in got taller frames ({}): their type wouldn't show otherwise",
+                on_layer + in_masks + in_symbols
+            )
+        });
+        let want: Vec<String> = taller.into_iter().chain([crate::import::ate::KINSOKU_SETS_LEFT_OUT.to_string()]).collect();
+        let on_type: Vec<String> = notes.iter().filter(|n| n.contains("too short for a line") || n.contains("Kinsoku")).cloned().collect();
+        assert_eq!(on_type, want, "{what}");
+    }
+}
+
 #[test]
 fn type_taken_from_the_page_keeps_its_frame_s_paint_once() {
     // GUARDS: without its story the type is the page's, which has no frame to paint; the page's own
@@ -12261,17 +12324,18 @@ fn warped_type_in_a_mask_of_masked_type_is_compared_with_its_look() {
     }
 }
 
-/// The copy of a clipping path's mask, on the path that keeps its fill, has the looks of its warped
-/// type: both masks come in alike, and their objects have ids of their own.
+/// The fills of a compound clipping path whose subpaths paint differently are a compound path of their
+/// own, with a copy of a subpath's mask. The copy has the looks of its warped type: both masks come in
+/// alike, and their objects have ids of their own.
 #[test]
 fn warped_type_in_a_copied_opacity_mask_is_compared_with_its_look() {
     let alike = plain_warped_look();
     let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
-    let red = "0 1 1 0 1 0 0 Xa\n";
+    let (red, blue) = ("0 1 1 0 1 0 0 Xa\n", "1 1 0 0 0 0 1 Xa\n");
     for (drawing, live) in [(alike.as_str(), true), (APART_LOOK, false)] {
         let masked = masked_by(&warped_in_mask(0, drawing, ""));
         let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
-        let (masks, notes) = warped_masks(&format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n"));
+        let (masks, notes) = warped_masks(&format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{blue}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n"));
         assert_eq!(masks.iter().map(|m| matches!(m.kind, NodeKind::Text(_))).collect::<Vec<_>>(), [live; 2], "{masks:#?}");
         assert_eq!(notes, looks_noted(if live { 0 } else { 2 }));
         let mut ids = vec![];
@@ -12396,7 +12460,7 @@ fn the_reads_apart_from_the_layers_check_no_aligned_dashes() {
     assert_eq!(checks(&|| drop(crate::ai_alone(&private(&data)))), 1);
     assert_eq!(checks(&|| drop(crate::import::ai::artboards(data.as_bytes(), &mut names()))), 0);
     assert_eq!(checks(&|| assert!(crate::import::ai::variables(data.as_bytes(), &mut names()).present)), 0);
-    assert_eq!(checks(&|| drop(crate::import::ai::palette(data.as_bytes(), &[], &mut names()))), 0);
+    assert_eq!(checks(&|| drop(crate::import::ai::palette(data.as_bytes(), &[], Default::default(), &mut names()))), 0);
 }
 
 /// A black stroke `width` units wide with butt caps, miter joins and width points `points` (their
@@ -12799,6 +12863,32 @@ fn a_group_that_only_moves_keeps_its_members_stroke_live() {
     let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
     assert_eq!(tapered_paths(&d), [vec![(8.0, Some(vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)]))]], "{notes:?}");
     assert_eq!(d.layers[0].children().unwrap()[0].appearance.effects.len(), 1, "{notes:?}");
+}
+
+/// Under a Transform that makes copies, a stroke with one centered width array is checked against
+/// the look as without it: it takes one of the same checks, and widths unlike the look's keep the
+/// look, however wide the other stroke of the path and its copy is.
+#[test]
+fn centered_widths_of_a_path_with_copies_are_checked_against_its_look() {
+    // GUARDS: compared as copies alone, the widths took none of the strokes' checks.
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    let transform = "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         10 /Real (moveH_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n";
+    let style = tapered_style(3.0, &TAPER, Some(40.0)).replace(chain, &format!("{chain}{transform}"));
+    let drawn = |stroke: &vectorcraft_doc::StrokeLayer, x: f64| {
+        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), stroke, stroke.width, 0.01);
+        drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * outline))
+    };
+    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+        // The copy, under the path.
+        let look: String = [10.0, 0.0]
+            .map(|x| drawn(&tapered_stroke(40.0, &[]), x) + &drawn(&tapered_stroke(3.0, &look), x).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa"))
+            .concat();
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let file = native(&(style.clone() + &layer("Art", true, &tapered_object(&look))));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{notes:?}");
+    }
 }
 
 /// What a black stroke `width` units wide with dashes `dash` draws round the characters of the type

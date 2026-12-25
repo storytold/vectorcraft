@@ -1,7 +1,7 @@
 use craft_geom::{Affine, BezPath, Point, Rect, Vec2, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextObject};
 
 use super::*;
 
@@ -821,11 +821,10 @@ fn pattern_auto_corners_join_a_curve_into_the_corner() {
     let l = track.len();
     for kind in AUTO {
         let out = stroke_pieces(&Document::new(1.0, 1.0), &auto_corner_brush(Some(kind), Some(kind)), &bp, &stroke(1.0));
-        let mut s = 0.25;
-        while s < l - 0.25 {
+        for quarter in 1..(4.0 * l).ceil() as u32 - 1 {
+            let s = 0.25 * f64::from(quarter);
             let q = track.map(s, 0.0);
             assert!(out.iter().any(|n| covers(n, q)), "{kind:?}: the band is filled at {s:.2} of {l:.2} ({q:?})");
-            s += 0.25;
         }
     }
 }
@@ -846,7 +845,7 @@ fn pattern_auto_corners_after_a_curve_meet_across_the_band() {
     for kind in [CornerSource::AutoCentered, CornerSource::AutoBetween] {
         let out = stroke_pieces(&Document::new(1.0, 1.0), &auto_corner_brush(Some(kind), Some(kind)), &bp, &stroke(1.0));
         let mut s = corner - 3.0;
-        while s < corner + 3.0 {
+        for _ in 0..120 {
             for j in -19..=19 {
                 let y = j as f64 / 10.0;
                 let q = track.map(s, y);
@@ -2039,6 +2038,26 @@ fn stored_brush_art_owner_names_a_repeated_name_as_listed() {
     StoredArt::read(&d).mount(&mut d);
     let names: Vec<&serde_json::Value> = d.mounted_art.iter().map(|(_, o)| &o["name"]).collect();
     assert_eq!(names, ["Dots", "Dots 2"]);
+}
+
+/// `is_bristle` and `is_listed` answer as `find` does: a repeated name goes by its first brush, the numbered name by
+/// the later one, and a name the library does not have is no Bristle brush.
+#[test]
+fn is_bristle_goes_by_the_brush_the_name_finds() {
+    let bristle = |name: &str| Brush { name: name.into(), kind: BrushKind::Bristle(Bristle::default()) };
+    let dots = |name: &str| Brush { name: name.into(), ..scatter_brush(0.0) };
+    let mut d = Document::new(100.0, 100.0);
+    assert!(is_bristle(&d, "Bristle Round"), "the default library");
+    assert!(!is_bristle(&d, "Charcoal"));
+    d.unknown.insert(DOC_KEY.into(), json!([dots("Mop"), bristle("Mop"), bristle("Hair"), dots("Hair"), dots("Hair Dots")]));
+    for (name, expected) in
+        [("Mop", false), ("Mop 2", true), ("Hair", true), ("Hair 2", false), ("Hair Dots", false), ("Hair 3", false), ("Ha", false)]
+    {
+        assert_eq!(is_bristle(&d, name), expected, "{name}");
+        let found = find(&d, name);
+        assert_eq!(is_listed(&d, name), found.is_some(), "{name}: listed");
+        assert_eq!(found.is_some_and(|b| matches!(b.kind, BrushKind::Bristle(_))), expected, "{name}: find");
+    }
 }
 
 /// Storing a library whose brush art holds an image gives that art ids of its own, so mounting it
@@ -3545,6 +3564,78 @@ fn sanitize_keeps_values_within_their_ranges() {
     assert_eq!((c.angle, c.roundness, c.size, c.variation), (180.0, 0.0, 1296.0, [180.0, 0.0, 2.0]));
     let BrushKind::Bristle(b) = &b.kind else { panic!() };
     assert_eq!((b.size, b.length, b.density), (0.1, 300.0, 1.0));
+}
+
+/// Brush art of type in `style` with `space_before` above it: once in a group and once in the
+/// opacity mask of a rectangle beside it.
+fn grouped_and_masked_type(style: &CharStyle, space_before: f64) -> Node {
+    let text = |id| {
+        let mut t = TextObject::point(Point::ZERO, "abc", style.clone());
+        t.para.space_before = space_before;
+        Node::new(NodeId(id), NodeKind::Text(Box::new(t)))
+    };
+    let masked = rect_art(10.0, 4.0).with_mask(Some(Box::new(OpacityMask::new(text(2), true))));
+    Node::group(NodeId(3), vec![Arc::new(text(1)), Arc::new(masked)])
+}
+
+/// A stored library whose Scatter and Art brushes hold `art`, and whose Pattern brush holds it in
+/// each of its five tiles.
+fn library_of(art: &Node) -> serde_json::Value {
+    json!([
+        {"name": "s", "type": "scatter", "art": art},
+        {"name": "a", "type": "art", "art": art},
+        {"name": "p", "type": "pattern", "side": art, "outer_corner": art, "inner_corner": art, "start": art, "end": art},
+    ])
+}
+
+/// The type in a stored brush's art opens with its values within their ranges, in every place a
+/// brush holds art and in the opacity masks there.
+#[test]
+fn type_in_stored_brush_art_is_kept_within_its_ranges() {
+    use vectorcraft_doc::MAX_COORD;
+
+    let style = CharStyle { size: -4.0, h_scale: 1e9, aki_left: 5000.0, small_caps: Some(500.0), ..Default::default() };
+    let mut doc = Document::new(100.0, 100.0);
+    doc.unknown.insert(DOC_KEY.into(), library_of(&grouped_and_masked_type(&style, 1e12)));
+    let mut found = 0;
+    for brush in library(&doc) {
+        for art in brush.art() {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    found += 1;
+                    let st = &t.runs[0].style;
+                    let kept = (st.size, st.h_scale, st.aki_left, st.small_caps, t.para.space_before);
+                    let want = (CharStyle::default().size, MAX_COORD, vectorcraft_doc::text::MAX_AKI, Some(200.0), MAX_COORD);
+                    assert_eq!(kept, want, "{}", brush.name);
+                }
+            });
+        }
+    }
+    // Two texts in each of the seven pieces of art.
+    assert_eq!(found, 14);
+}
+
+/// Values within their ranges come out of a stored brush's art exactly as they were saved.
+#[test]
+fn type_in_range_in_stored_brush_art_stays_exact() {
+    let style = CharStyle { size: 12.345, h_scale: 87.5, aki_left: 125.5, small_caps: Some(71.25), ..Default::default() };
+    let art = grouped_and_masked_type(&style, 3.75);
+    let lib = parse_library(&library_of(&art));
+    let kept: Vec<&Node> = lib.iter().flat_map(Brush::art).collect();
+    assert_eq!(kept, [&art; 7]);
+}
+
+/// A stroke's own brush options change the brush's settings and leave its art shared with the
+/// brush in the library.
+#[test]
+fn stroke_options_leave_the_brush_art_shared() {
+    let brush = art_brush(grouped_and_masked_type(&CharStyle::default(), 0.0), ArtScale::Stretch);
+    let own = brush.with_stroke_options(json!({"width": 1e9}).as_object().unwrap()).unwrap();
+    let BrushKind::Art(a) = &own.kind else { panic!("an art brush") };
+    assert_eq!(a.width, ArtBrush::WIDTH_RANGE.1);
+    let (before, after) = (brush.art()[0].children().unwrap(), a.art.children().unwrap());
+    assert_eq!(before.len(), after.len());
+    assert!(Arc::ptr_eq(&before[0], &after[0]) && Arc::ptr_eq(&before[1], &after[1]));
 }
 
 /// Hue Shift's key colour defaults to the art's most used colour.
