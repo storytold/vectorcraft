@@ -431,7 +431,10 @@ fn load_into(
             }
             embed = true;
             let comp = fileio::psd_chosen_comp(&src.bytes, opts.layer_comp.as_ref()).map_err(|e| bad(cmd, e))?;
-            match fileio::psd_layers(&src.bytes, opts.hidden_layers, comp.as_ref()) {
+            let read = fileio::psd_layers(&src.bytes, opts.hidden_layers, comp.as_ref());
+            // A canceled read isn't layers that can't be read.
+            vectorcraft_doc::cancel::check()?;
+            match read {
                 Ok(Some((doc, mut warnings))) => match psd_groups(doc) {
                     Some((art, natural)) => {
                         *slices_out = psd_slices(slices_from, natural, &mut warnings);
