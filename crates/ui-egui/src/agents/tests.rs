@@ -144,6 +144,21 @@ fn without_the_flag_connect_agents_lets_agents_into_the_window() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+// AI Integrations run with no settings, as the Command Palette and a toolbar button run it, opens
+// Preferences on its page; with settings it sets them and opens nothing.
+#[test]
+fn ai_integrations_without_settings_opens_its_preferences_page() {
+    let base = folders("page");
+    let (mut app, saved) = app_with_agents(&base, AgentSwitch::fixed(false, true));
+    crate::menus::invoke(&mut app, "prefs.agents", json!({"allowAgentControl": false}));
+    assert_eq!(saved.lock().unwrap().len(), 1, "{}", app.ui.status);
+    assert_eq!(crate::prefs_dialog::page(&app), None);
+    crate::menus::invoke(&mut app, "prefs.agents", json!({}));
+    assert_eq!(crate::prefs_dialog::page(&app), Some(super::PAGE_TITLE));
+    assert_eq!(saved.lock().unwrap().len(), 1, "opening the page saves nothing");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // Turning agents off in another window on the same settings folder stops this window's link on its
 // next pass, before it serves another request.
 #[test]
