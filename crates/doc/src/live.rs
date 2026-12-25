@@ -74,8 +74,10 @@ pub use expand::{
     mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work, subtree_has_live, warp_piece_corners, with_generation_budget,
     with_inner_placement_work, with_placement_work, without_second_charge,
 };
+pub use expand::{RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    expanded_clip_group, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces,
+    expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned,
+    placement_counts_anchors, placement_size, warp_image_pieces,
 };
 #[cfg(test)]
 use mesh::grid_eval;
@@ -1641,6 +1643,29 @@ mod tests {
         let piece = Arc::make_mut(&mut children[0]);
         piece.extras_mut().warp_piece = false;
         assert!(piece.knockout_outline().is_none());
+    }
+
+    /// The group of a mesh-warped image's pieces leaves out the image's visible Pathfinder effect,
+    /// which does nothing on an image, and keeps the hidden one.
+    #[test]
+    fn mesh_warp_image_leaves_out_the_images_pathfinder_effect() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        for masked in [false, true] {
+            assert_eq!(mesh_warp_image(&n, &im, &|p| p, 2, false, masked).appearance.effects, kept, "masked {masked}");
+        }
     }
 
     /// A bending map moves the pieces of a mesh-warped image with the pixels at their corners, so that

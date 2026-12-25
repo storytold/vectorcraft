@@ -684,6 +684,19 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
     assert!(marquee(&d, Rect::new(45.0, -5.0, 55.0, 5.0), None, true).contains(&art_id));
 }
 
+/// The region of a clipping path with live effects, which is kept, has all the copies of a Repeat
+/// where the room for copies is limited, and takes none of that room.
+#[test]
+fn a_clipping_paths_region_is_whole_without_room_for_copies() {
+    set_clip_region(moved_clip_region);
+    let source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut clip = Node::new(NodeId(2), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(source)], 5.0, 5.0)));
+    clip.appearance.effects.push(test_move());
+    let (region, made) = crate::live::with_copy_room(0, || clip_region(&clip));
+    assert!(region.is_some_and(|r| r.is_some()));
+    assert_eq!(made, crate::live::CopiesMade::default());
+}
+
 /// The pointer moving over empty canvas past more clip groups with live effects than the regions
 /// kept measures each group's box once: the boxes are kept for every clip group.
 #[test]

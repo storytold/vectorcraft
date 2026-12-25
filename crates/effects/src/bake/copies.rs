@@ -13,7 +13,7 @@ use vectorcraft_doc::live::{is_drawn_live, own_anchors, replaces_instance, with_
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::{NESTED_DROPPED, NESTED_NODES, REPEATER_LEFT, item_effects, needs_bake, needs_own_bake};
+use super::{GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, REPEATER_LEFT, item_effects, needs_bake, needs_own_bake};
 use crate::reshape::geometry_makes_copies;
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
@@ -171,20 +171,31 @@ fn holds_members(n: &Node) -> bool {
         && !(n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| copies_art(clip)))
 }
 
-/// What the bakes of one document have spent of their limits so far.
+/// What the bakes of one document have spent of their limits so far, and how many groups lost their
+/// effects in them ([`super::group_effects_left_out`]).
 struct Spent {
     repeaters: Option<usize>,
+    hidden_repeaters: usize,
+    effects_lost: u64,
     nested: u64,
     dropped: u64,
 }
 
 impl Spent {
     fn now() -> Self {
-        Self { repeaters: REPEATER_LEFT.get(), nested: NESTED_NODES.get(), dropped: NESTED_DROPPED.get() }
+        Self {
+            repeaters: REPEATER_LEFT.get(),
+            hidden_repeaters: HIDDEN_REPEATERS.get(),
+            effects_lost: GROUP_EFFECTS_LOST.get(),
+            nested: NESTED_NODES.get(),
+            dropped: NESTED_DROPPED.get(),
+        }
     }
 
     fn put_back(&self) {
         REPEATER_LEFT.set(self.repeaters);
+        HIDDEN_REPEATERS.set(self.hidden_repeaters);
+        GROUP_EFFECTS_LOST.set(self.effects_lost);
         NESTED_NODES.set(self.nested);
         NESTED_DROPPED.set(self.dropped);
     }
