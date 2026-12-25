@@ -9701,7 +9701,7 @@ fn in_paragraph_styles(size: (f64, f64), styles: &[(&str, serde_json::Value)], p
     let mut doc = Document::new(size.0, size.1);
     doc.para_styles = styles
         .iter()
-        .map(|(name, attrs)| vectorcraft_doc::TextStyleDef { name: name.to_string(), attrs: attrs.as_object().unwrap().clone() })
+        .map(|(name, attrs)| vectorcraft_doc::TextStyleDef::new(name.to_string(), attrs.as_object().unwrap().clone()))
         .collect::<Vec<_>>()
         .into();
     let lines: Vec<String> = (0..paras.len()).map(|i| format!("Line {i}")).collect();
@@ -10437,7 +10437,7 @@ fn patterned_type_in_a_patterned_character_style_keeps_its_pattern_and_style() {
     let dots = patterned("Dots", Affine::translate((3.0, 7.0)));
     let mut doc = named_patterns(&["Dots"], vec![]);
     let attrs = json!({"fill": dots, "stroke": dots, "tracking": 5.0});
-    doc.char_styles = vec![vectorcraft_doc::TextStyleDef { name: "Body".into(), attrs: attrs.as_object().unwrap().clone() }].into();
+    doc.char_styles = vec![vectorcraft_doc::TextStyleDef::new("Body", attrs.as_object().unwrap().clone())].into();
     let run =
         vectorcraft_doc::CharStyle { style_name: Some("Body".into()), fill: dots.clone(), stroke: dots, tracking: 5.0, ..style(24.0, Color::BLACK) };
     let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", run));
@@ -25796,6 +25796,160 @@ fn dynamic_symbols_and_their_instance_changes_survive_a_round_trip() {
     assert_eq!(got, want);
     assert_ne!(got[0], got[1]);
     assert!(got[2].is_empty());
+}
+
+/// A document with symbols "Dot", "Star" and dynamic "Card" (a group of an empty path when `empty`,
+/// an instance of Dot and a square), and "Card variant", Card with Star in Dot's place, which its
+/// one instance draws.
+fn variant_doc(empty: bool) -> Document {
+    variant_doc_at(empty, Affine::translate((-20.0, 0.0)))
+}
+
+/// [`variant_doc`] with the instance of Dot placed by `xf`.
+fn variant_doc_at(empty: bool, xf: Affine) -> Document {
+    let path = |doc: &mut Document| empty.then(|| Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0)));
+    variant_doc_with(path, false, xf)
+}
+
+/// [`variant_doc_at`] with Card a group of the object that `first` makes, when it makes one, the
+/// instance of Dot and the square: a clipping group when `clip`.
+fn variant_doc_with(first: impl FnOnce(&mut Document) -> Option<Node>, clip: bool, xf: Affine) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    for (name, r) in [("Dot", Rect::new(-10.0, -10.0, 10.0, 10.0)), ("Star", Rect::new(-5.0, -5.0, 5.0, 5.0))] {
+        let art = square(&mut doc, r, LEAF);
+        doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let nested = instance(&mut doc, "Dot", xf);
+    let beside = square(&mut doc, Rect::new(0.0, -10.0, 20.0, 10.0), LEAF);
+    let mut kids: Vec<Node> = first(&mut doc).into_iter().collect();
+    let at = vec![kids.len() as u32];
+    kids.extend([nested, beside]);
+    let art = Arc::new(group(&mut doc, kids, clip));
+    let swaps = vec![vectorcraft_doc::SymbolSwap { path: at, symbol: "Star".into(), scale: [0.5, 0.5] }];
+    let own = doc.art_with_swaps(&art, &swaps);
+    let own = Arc::new(doc.reid(&own));
+    doc.symbols.push(Symbol { dynamic: true, name: "Card".into(), art });
+    doc.symbols.push(Symbol { dynamic: true, name: "Card variant".into(), art: own });
+    doc.set_symbol_variant("Card variant", Some(&vectorcraft_doc::SymbolVariant { of: "Card".into(), swaps }));
+    let layer = doc.layers[0].id;
+    let i = instance(&mut doc, "Card variant", Affine::translate((50.0, 50.0)));
+    doc.insert(Some(layer), usize::MAX, i).unwrap();
+    doc
+}
+
+/// An instance whose nested symbol is replaced comes back so: it draws the variant, which still
+/// belongs to its base symbol.
+#[test]
+fn a_replaced_nested_symbol_survives_a_round_trip() {
+    let doc = variant_doc(false);
+    let back = read_back(&doc);
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert_eq!(back.symbol_variants(), doc.symbol_variants());
+    assert_eq!(back.listed_symbols().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Dot", "Star", "Card"]);
+    let kids = back.layers[0].children().unwrap();
+    assert!(matches!(&kids[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Card variant"));
+    // The art worked out again from the record places Star as the art that was read does.
+    let art = |name: &str| back.symbols.iter().find(|s| s.name == name).unwrap().art.clone();
+    let star = |art: &Node| match &art.children().unwrap()[0].kind {
+        NodeKind::SymbolInstance { symbol, xf } => (symbol.clone(), xf.as_coeffs()),
+        _ => panic!("an instance"),
+    };
+    let again = star(&back.art_with_swaps(&art("Card"), &back.symbol_variant("Card variant").unwrap().swaps));
+    assert_eq!(again, star(&art("Card variant")));
+    assert_eq!(again, ("Star".to_string(), [0.5, 0.0, 0.0, 0.5, -20.0, 0.0]));
+}
+
+/// A replacement stays linked where its matrix takes more decimals than the file keeps.
+#[test]
+fn a_replacement_at_a_rounded_place_survives_a_round_trip() {
+    let doc = variant_doc_at(false, Affine::translate((-20.0 / 3.0, 1.0 / 7.0)) * Affine::rotate(0.3) * Affine::scale(1.0 / 3.0));
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert_eq!(read_back(&doc).symbol_variants(), doc.symbol_variants());
+}
+
+/// A record that would place the replacement elsewhere than the variant's art does leaves an
+/// ordinary symbol, which draws as the file does.
+#[test]
+fn a_record_that_does_not_match_the_art_leaves_an_ordinary_symbol() {
+    let mut doc = variant_doc(false);
+    let mut v = doc.symbol_variant("Card variant").unwrap();
+    v.swaps[0].scale = [1.0, 1.0];
+    doc.set_symbol_variant("Card variant", Some(&v));
+    assert!(program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    match &own.art.children().unwrap()[0].kind {
+        NodeKind::SymbolInstance { symbol, xf } => assert_eq!((symbol.as_str(), xf.as_coeffs()), ("Star", [0.5, 0.0, 0.0, 0.5, -20.0, 0.0])),
+        _ => panic!("an instance"),
+    }
+}
+
+/// A record whose base symbol is static in the file leaves an ordinary symbol, which draws as the
+/// file does.
+#[test]
+fn a_record_of_a_static_symbol_leaves_an_ordinary_symbol() {
+    let mut doc = variant_doc(false);
+    doc.symbols.iter_mut().find(|s| s.name == "Card").unwrap().dynamic = false;
+    assert!(program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    assert!(matches!(&own.art.children().unwrap()[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Star"));
+}
+
+/// The record is the symbol's only in the dictionary after its whole art: one after the first of two
+/// objects leaves an ordinary symbol.
+#[test]
+fn a_record_after_one_of_two_objects_is_not_the_symbols() {
+    let doc = variant_doc(false);
+    let p = program(&doc);
+    let start = p.find("%AI14_BeginSymbol\n(Card variant)\n").unwrap();
+    let start = start + p[start..].find("\nu\n").unwrap() + 1;
+    let end = start + p[start..].find("%AI10_EndSymbol").unwrap();
+    // The art's group goes, and its dictionary moves behind the instance, the group's first object.
+    let (objects, record) = p[start + "u\n".len()..end].rsplit_once("U\n%_/ArtDictionary :\n").unwrap();
+    assert!(record.contains("VectorCraftSymbolVariant"), "{record}");
+    let (instance, beside) = objects.split_once("9 () XW\n").unwrap();
+    let moved = format!("{}{instance}%_/ArtDictionary :\n{record}{beside}{}", &p[..start], &p[end..]);
+    let (back, _) = crate::ai_alone(moved.as_bytes()).unwrap();
+    assert!(back.symbol_variants().is_empty());
+    let own = back.listed_symbols().find(|s| s.name == "Card variant").unwrap();
+    let kids = own.art.children().unwrap();
+    assert_eq!(kids.len(), 2);
+    assert!(matches!(&kids[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Star"));
+}
+
+/// The reader leaves empty paths out of a symbol's art, so a replacement after one would name
+/// another object: the variant is written as an ordinary symbol, which draws the same.
+#[test]
+fn a_replacement_whose_path_would_move_leaves_an_ordinary_symbol() {
+    let doc = variant_doc(true);
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert!(!program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    assert!(back.listed_symbols().any(|s| s.name == "Card variant"));
+}
+
+/// The two fills of a clipping path are written as paths before the other objects of its group, so a
+/// replacement in the group would name another object: the variant is written as an ordinary symbol.
+/// Under an unpainted clipping path it keeps its record.
+#[test]
+fn a_replacement_in_a_clipping_group_keeps_its_record_only_in_its_place() {
+    for (fills, kept) in [(0, true), (2, false)] {
+        let clip = |doc: &mut Document| {
+            let mut clip = clipping(doc, shapes::rectangle(Rect::new(-30.0, -10.0, 20.0, 10.0)));
+            let fill = Appearance::basic(solid(LEAF), Paint::None, 0.0).items[0].clone();
+            clip.appearance = Appearance { items: vec![fill; fills], ..Appearance::default() }.into();
+            Some(clip)
+        };
+        let doc = variant_doc_with(clip, true, Affine::translate((-20.0, 0.0)));
+        assert_eq!(doc.symbol_variants().len(), 1);
+        let p = program(&doc);
+        assert!(p.contains("(Card variant)"), "{fills} fills: {p}");
+        assert_eq!(p.contains("VectorCraftSymbolVariant"), kept, "{fills} fills: {p}");
+    }
 }
 
 /// A document with one instance of dynamic symbol "Leaf", whose art is `art`, with changes `overrides`.

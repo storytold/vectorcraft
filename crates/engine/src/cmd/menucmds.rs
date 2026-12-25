@@ -1011,7 +1011,7 @@ pub(crate) fn rasterize_art(
             n
         })
         .collect();
-    // What the art draws, its geometry effects applied.
+    // What the art draws, its geometry effects and brushes applied.
     let (each, draws) = vectorcraft_render::effects::stroke::without_lobe_fallback(|| rasterize_bounds(doc, &nodes));
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;

@@ -62,6 +62,46 @@ fn three_artboards_give_four_files() {
     assert!(vectorcraft_format::sniff(&bytes_of(&r["files"][3]["dataBase64"])));
 }
 
+/// The documents that Save writes for the artboards of [`three_boards`] after `change` on its layer.
+fn board_files(change: impl Fn(&mut vectorcraft_doc::Node)) -> [vectorcraft_doc::Document; 3] {
+    let mut s = three_boards();
+    s.edit("Change", |d, _| {
+        change(Arc::make_mut(&mut d.layers[0]));
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("file.saveCopy", &json!({"separateArtboards": true})).unwrap();
+    [1, 2, 3].map(|i| vectorcraft_format::load(&bytes_of(&r["files"][i]["dataBase64"])).unwrap())
+}
+
+/// An artboard's file holds the art that a Transform effect draws on the artboard: the object with
+/// the effect, or every object of the layer with it.
+#[test]
+fn artboard_files_hold_the_art_that_an_effect_moves_onto_them() {
+    let effect = || vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true };
+    let [_, b, c] = board_files(|layer| Arc::make_mut(&mut layer.children_mut().unwrap()[0]).appearance.effects.push(effect()));
+    assert_eq!((objects(&b), objects(&c)), (2, 1), "the effect of the first object");
+    let [_, b, c] = board_files(|layer| layer.appearance.effects.push(effect()));
+    assert_eq!((objects(&b), objects(&c)), (3, 3), "the effect of the layer");
+}
+
+/// An artboard's file keeps the clipping path of a clipping layer that is off the artboard, so no
+/// other object of the layer becomes its clipping path.
+#[test]
+fn artboard_files_keep_the_clipping_path_of_a_layer() {
+    let [_, b, _] = board_files(|layer| layer.set_clips(true));
+    let layer = &b.layers[0];
+    let bounds: Vec<_> = layer.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap().x0).collect();
+    assert!(layer.clips());
+    assert_eq!(bounds, [10.0, 210.0]);
+    // The clipping path alone is left out: it would widen the bounds of the file's art.
+    let [a, b, _] = board_files(|layer| {
+        layer.set_clips(true);
+        layer.children_mut().unwrap().truncate(1);
+    });
+    assert_eq!((objects(&a), objects(&b)), (1, 0));
+}
+
 #[test]
 fn ai_files_save_each_artboard_too_and_reopen_editable() {
     let dir = Folder::new("separate-ai");
