@@ -27,6 +27,7 @@ mod kept_layouts;
 mod kern_order;
 mod kerning_before;
 mod ligature_carets;
+mod path_effects;
 mod path_joins;
 mod recently_added;
 pub(crate) mod regular_style;
