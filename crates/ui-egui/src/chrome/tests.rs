@@ -3599,14 +3599,39 @@ fn the_selection_options_menu_shows_only_with_the_selection_tool() {
     assert!(!shows(&mut bar), "no document is open");
 }
 
-/// A narrow bar leaves the Selection Options menu out before Snapping, and every width that shows it shows Stroke.
+/// With nothing selected and with a rectangle selected, a narrow bar leaves Snapping out before the Selection Options
+/// menu.
 #[test]
-fn the_selection_options_menu_leaves_a_narrow_bar_before_snapping() {
+fn the_selection_options_menu_stays_on_a_narrow_bar_after_snapping() {
     let (mut bar, _language) = selection_tool_bar();
-    let seen = control_bar_widths(&mut bar, &["Selection Options", "Snapping", "Stroke:"]);
-    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows them all");
-    assert!(seen.iter().any(|s| !s[0] && s[1]), "some width shows Snapping without it");
-    assert!(seen.iter().all(|s| !s[0] || s[1] && s[2]), "it shows only with Snapping and Stroke");
+    for case in ["nothing selected", "a rectangle"] {
+        if case == "a rectangle" {
+            bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        }
+        let seen = control_bar_widths(&mut bar, &["Selection Options", "Snapping", "Stroke:"]);
+        assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{case}: a wide bar shows them all");
+        assert!(seen.iter().any(|s| s[0] && !s[1]), "{case}: some width shows it without Snapping");
+        assert!(seen.iter().all(|s| !s[1] || s[0]), "{case}: Snapping shows only with it");
+        assert!(seen.iter().all(|s| !s[0] || s[2]), "{case}: it shows only with Stroke");
+    }
+}
+
+/// With a rectangle selected, the Selection Options menu takes no room from the Align buttons or the Transform fields:
+/// every width that shows it shows them too, and it stays after the Opacity field leaves.
+#[test]
+fn the_selection_options_menu_leaves_before_align_and_transform() {
+    let (mut bar, _language) = selection_tool_bar();
+    bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let [x, y, w, h] = BAR_FIELDS;
+    let names = ["Selection Options", "Opacity:", "Horizontal Align Left", "Transform", "Reference point", x, y, w, h];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
+    for s in &seen {
+        assert!(!s[0] || s[2..].iter().all(|shown| *shown), "it shows only with {:?}: {s:?}", &names[2..]);
+        assert!(!s[1] || s[0], "Opacity shows only with it: {s:?}");
+    }
+    assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows it without Opacity");
+    assert!(seen.iter().any(|s| !s[0] && s[2..].iter().all(|shown| *shown)), "some width shows {:?} without it", &names[2..]);
 }
 
 /// The Selection tool's hint, with and without a Repeater's handles, names the key that switches the selection box's

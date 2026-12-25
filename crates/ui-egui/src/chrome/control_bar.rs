@@ -24,7 +24,7 @@ use crate::panels::stroke as stroke_panel;
 pub(crate) mod rank {
     /// The Select Similar button and its menu: the first to leave.
     pub const SELECT_SIMILAR: u8 = 1;
-    /// The Snapping menu and the Selection tool's Selection Options menu: Selection Options leaves first.
+    /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
     /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.
@@ -37,7 +37,8 @@ pub(crate) mod rank {
     /// Options, Document Setup, an image's Edit Original.
     pub const DETAIL: u8 = 7;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
-    /// can show without them.
+    /// can show without them. The Selection tool's Selection Options menu leaves right after Opacity, so it takes no
+    /// room from a selected shape's Align buttons and Transform fields.
     pub const OPACITY: u8 = 8;
     /// The inline reference point for an object, or the full set of artboard fields.
     pub const FIELDS: u8 = 9;
