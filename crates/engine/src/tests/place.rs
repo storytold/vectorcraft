@@ -629,6 +629,31 @@ fn a_file_read_for_a_parent_whose_kept_preview_was_rolled_back_is_not_placed() {
     assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
 }
 
+/// A command from outside a tool's drag that puts the drag's preview back, keeps it and then panics takes
+/// the group the preview made away again: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_whose_set_aside_preview_was_kept_and_rolled_back_is_not_placed() {
+    let mut s = session();
+    s.begin_interaction("Group").unwrap();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    let parent = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+    let read = read_for(&mut s, &parent);
+    let r = s.outside_interaction("test.panic", &json!({}), |s| {
+        s.run_guarded("test.panic", |s| {
+            s.put_back_interaction();
+            s.commit_interaction()?;
+            s.run_nested(|_| panic!("boom"))
+        })
+    });
+    assert!(matches!(r, Err(crate::EngineError::Internal { .. })), "the panic is returned as an internal error");
+    assert!(!s.in_interaction(), "the command kept the preview before it panicked");
+    assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "the next group takes the id");
+    let before = snapshot(&s);
+    let err = s.place_read(read).unwrap_err();
+    assert!(err.to_string().contains("the id may name another layer or group"), "{err}");
+    assert!(snapshot(&s) == before, "nothing placed, selected or journaled");
+}
+
 /// An undo group's one step can enter symbol editing and make a group outside the symbol's layer.
 /// Leaving symbol editing with no change takes that step back: a file read for the group goes nowhere,
 /// even when a new group has its id.

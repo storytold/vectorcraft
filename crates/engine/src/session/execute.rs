@@ -930,9 +930,15 @@ impl Session {
         let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
         let repeater_last = self.repeater_last.clone();
+        // An interaction set aside for the command is in no snapshot.
+        let held = self.held_interaction.as_ref().map(|held| held.interaction.kept_rollbacks.clone());
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                // The command may have kept that interaction, and the rollback takes back what it made.
+                if let Some(kept) = held {
+                    kept.store(crate::Interaction::NOT_KEPT, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.swatch_renames = swatch_renames;
                 self.repeater_last = repeater_last;
                 self.depth = 0;
