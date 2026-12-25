@@ -759,7 +759,8 @@ impl<'p> Builder<'p> {
     }
 
     /// The object `only` of a group with the opacity, blend mode and mask of the group. In an isolated
-    /// group its fill or stroke blends, inside an object that isolates it ([`isolates_inside`]).
+    /// group its fill or stroke blends or overprints, inside an object that isolates it
+    /// ([`isolates_inside`]).
     fn folded(&mut self, only: &Node, opacity: f32, blend: BlendMode, mask: Option<OpacityMask>, isolate: bool) -> Node {
         let mut only = only.clone();
         if isolate {
@@ -3493,29 +3494,31 @@ fn hides_all_below(n: &Arc<Node>) -> bool {
 
 /// Whether the path `n`, alone in an isolated group, draws the same without the group when it isolates
 /// blending and its fills and strokes take its blend mode: one in Normal whose own fills and strokes
-/// blend ([`Builder::blends_rows`]) or are painted with one of `cells`, or one with a single fill or
-/// stroke. A fill and a stroke that take the blend mode would also blend with each other. A path that
-/// isolates already keeps the blend mode of its fill apart from its own.
+/// overprint, blend ([`Builder::blends_rows`]) or are painted with one of `cells`, or one with a single
+/// fill or stroke. A fill and a stroke that take the blend mode would also blend with each other. A path
+/// that isolates already keeps the blend mode of its fill apart from its own.
 fn isolates_inside(n: &Arc<Node>, cells: &CellBlends) -> bool {
+    let alone = std::slice::from_ref(n);
     matches!(n.kind, NodeKind::Path { .. })
         && if n.blend == BlendMode::Normal {
-            n.blends_through() || holds_blending_cell(std::slice::from_ref(n), cells)
+            n.blends_through() || holds_blending_cell(alone, cells) || children_overprint(alone)
         } else {
             !n.isolate && n.appearance.items.len() == 1
         }
 }
 
-/// Whether a visible fill or stroke among `children` overprints, characters' and colorized
-/// images' too, directly or through children that don't isolate. In an isolated group an
+/// Whether a colorized image among `children` overprints, or a visible fill or stroke, characters'
+/// too, directly or through children, of an object that doesn't isolate. In an isolated group an
 /// overprinting object is drawn on the group's empty backdrop, so it covers the inks of the art
 /// below the group that it does not paint; without isolation it leaves them.
 fn children_overprint(children: &[Arc<Node>]) -> bool {
     children.iter().any(|c| {
-        c.visible
-            && (c.colorize_overprints()
-                || c.appearance.items.iter().any(|i| i.visible() && i.overprint())
+        let inside = || {
+            c.appearance.items.iter().any(|i| i.visible() && i.overprint())
                 || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
-                || (!c.isolate && c.children().is_some_and(|ch| children_overprint(ch))))
+                || c.children().is_some_and(|ch| children_overprint(ch))
+        };
+        c.visible && (c.colorize_overprints() || (!c.isolate && inside()))
     })
 }
 

@@ -1,4 +1,35 @@
-use super::{Deserialize, Point, Serialize, Vec2};
+use craft_geom::{Affine, kurbo};
+
+use super::{BezPath, Deserialize, Overlay, Point, Serialize, Vec2};
+
+/// The outline of a brush tip about its center, in document units: the circle of `radius` about the
+/// origin through `map`, which has no translation. A tool gives it to the pointer
+/// ([`Tool::pointer_ring`](super::Tool::pointer_ring)), so the ring and the pointer's center mark
+/// move together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TipRing {
+    pub radius: f64,
+    pub map: Affine,
+}
+
+impl TipRing {
+    /// The outline with its center at `at`.
+    pub(crate) fn path(self, at: Point) -> BezPath {
+        // A tolerance relative to the radius: four arcs at any size or zoom.
+        let circle = kurbo::Shape::to_path(&kurbo::Circle::new(Point::ORIGIN, self.radius), 0.1 * self.radius.max(1e-6));
+        Affine::translate(at.to_vec2()) * self.map * circle
+    }
+
+    /// The outline at `at` as canvas feedback, black on a white halo as the pointer's ring is: for
+    /// a tip that is not at the pointer, and a window that shows no painted pointer.
+    pub fn overlays(self, at: Point) -> Vec<Overlay> {
+        let path = self.path(at);
+        vec![
+            Overlay::Path { path: path.clone(), color: [0xff, 0xff, 0xff], width: 3.0, dashed: false },
+            Overlay::Path { path, color: [0, 0, 0], width: 1.0, dashed: false },
+        ]
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cursor {
@@ -150,11 +181,11 @@ pub enum Cursor {
     /// the path. Also while a stroke is drawn back near its start, where releasing the mouse button
     /// closes the path. The paintbrush with a ring.
     PaintbrushClose,
-    /// The Blob Brush tool: a dot at the brush's centre, the tool drawing the tip's outline round
-    /// it on the canvas.
+    /// The Blob Brush tool: a dot at the pointer while the tool gives no [`TipRing`], else the
+    /// ring with its center marked.
     BlobBrush,
-    /// The Eraser tool: a dot at the tip's centre, the tool drawing the tip's outline round it on
-    /// the canvas.
+    /// The Eraser tool: a dot at the pointer while the tool gives no [`TipRing`], else the ring
+    /// with its center marked.
     Eraser,
     /// The Smooth tool.
     Smooth,

@@ -2903,6 +2903,7 @@ fn an_eraser_drag_in_whole_pixels_leaves_a_smooth_cut() {
     // Steps of 1 to 5 pixels along a slightly bent line.
     let mut points: Vec<(f64, f64)> = vec![];
     let mut x = 0.0_f64;
+    #[allow(clippy::while_float, reason = "each step is 1 to 5 of the 360 pixels")]
     while x < 360.0 {
         let y = 90.0 * x / 360.0 + 7.0 * (x / 40.0).sin();
         points.push((415.0 + x.round() / ZOOM, 160.0 + y.round() / ZOOM));

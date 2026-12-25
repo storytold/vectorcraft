@@ -15,6 +15,7 @@ pub mod objects;
 mod private;
 pub(crate) mod resources;
 mod table;
+mod type_paste;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
