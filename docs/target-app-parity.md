@@ -1095,6 +1095,8 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Artboard deletion keys keep artwork and the first of an all-selected set;
 
+- Fit to Artwork Bounds holds the brush art of brushed strokes ([Fit to Artwork Bounds and brush art](progress/fit-artboard-holds-brush-art.md)), score unchanged;
+
 - Artboard Options' Show Center Mark and Show Cross Hairs draw on the canvas only (exports and print leave them out), regression-tested;
 
 - Artboard Options' Show Video Safe Areas and Video Ruler Pixel Aspect Ratio (per artboard, native format) are done ([video display options](#evidence-what-ships-today-by-area)), score unchanged;
