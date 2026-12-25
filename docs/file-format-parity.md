@@ -538,9 +538,13 @@ private editing data. VectorCraft:
   own mapping.
   Legacy `.ai` type set in rendering modes 4 to 7 (`Tr`, text used as a mask) is a clipping path of its
   clipping group, as a `W` path is, and the mode lasts into later text objects. The frames of type in linked
-  areas are one clipping path, a group that clips to the letters in all of them. Type in wraparound text or in a
-  compound path doesn't clip, with a warning, and neither does type in linked areas that is painted (modes 4 to 6, or
-  a painted frame), past VectorCraft's limits, or in the art of an opacity mask, a symbol or a pattern. A `Tr`
+  areas are one clipping path, a group that clips to the letters in all of them. Type in a compound path clips with
+  the compound path's paths by its fill rule, as a group or a compound shape whose type stays editable. Type in
+  wraparound text doesn't clip, with a warning. Neither does type in a compound path that is past VectorCraft's
+  limits, directly in the art of a symbol, a pattern or a brush, in a clipping group in another compound path, with a
+  clipping group of several paths or a compound path that has an opacity mask in it, or in a symbol where several paths
+  cut the letters, nor type in linked areas that is painted (modes 4 to 6, or a painted frame), past VectorCraft's
+  limits, or in a compound path or the art of an opacity mask, a symbol or a pattern. A `Tr`
   operand that is not a whole number from 0 to 9 leaves the mode as it was.
   Legacy `.ai` placed EPS files in the version 7 form (`` ` `` … `~` with no `%AI5_BeginPlace`) are read like
   other placed files without a preview: as the page's art in their box. Graphs (`%_Gs` … `%_GS`) come in as their

@@ -21,6 +21,8 @@ pub(super) struct MultiMask {
     linked: bool,
     /// What each copy of the mask adds to the objects read ([`copy_weight`]).
     weight: usize,
+    /// The strokes of a mask made of type and paths, which each layer has a copy of over its masked objects.
+    strokes: Vec<Node>,
     /// How many frames were open when the masked objects started in the frame they go in; 0
     /// outside the layers, until a layer starts.
     depth: usize,
@@ -136,7 +138,7 @@ impl Reader<'_> {
         }
         self.end_path_quietly();
         let (start, clips) = self.frames.last().map_or((0, 0), masked_from);
-        self.multi_mask = Some(MultiMask { mask: None, linked: false, weight: 0, depth: self.frames.len(), start, clips });
+        self.multi_mask = Some(MultiMask { mask: None, linked: false, weight: 0, strokes: Vec::new(), depth: self.frames.len(), start, clips });
         Ok(())
     }
 
@@ -186,23 +188,26 @@ impl Reader<'_> {
         let linked = thread.is_some();
         // The mask's fill paints once, where its path is, under the objects masked after it: it stays a path of its own
         // among them, and the copies of the mask in each layer it covers have no fill.
-        if let Some(fill) = self.fill_apart(&mut mask)? {
-            let Some(f) = self.frames.last_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
-            f.children.insert(at, fill);
-            for i in &mut clips {
-                if *i >= at {
-                    *i += 1;
-                }
-            }
+        let mut fills: Vec<Node> = self.fill_apart(&mut mask)?.into_iter().collect();
+        // So do the fills of a mask made of type and paths, which paints nothing itself. The frames of its area type are
+        // under all the masked objects, which start after them.
+        let paint = self.type_paint_of(&mask)?;
+        fills.extend(paint.under);
+        let behind = paint.behind.len();
+        let Some(f) = self.frames.last_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
+        for i in &mut clips {
+            *i += if *i >= at { behind + fills.len() } else { behind };
         }
-        if let Some(f) = self.frames.last_mut() {
-            f.clips.append(&mut clips);
-        }
+        f.children.splice(at..at, fills);
+        f.children.splice(start..start, paint.behind);
+        f.clips.append(&mut clips);
         let areas = if linked { mask.children().map_or(1, Vec::len) } else { 1 };
-        let weight = copy_weight(&mask, areas);
+        let weight = paint.over.iter().fold(copy_weight(&mask, areas), |sum, n| sum.saturating_add(copy_weight(n, 1)));
         if let Some(m) = self.multi_mask.as_mut() {
             m.linked = linked;
+            m.start = start + behind;
             m.weight = weight;
+            m.strokes = paint.over;
             m.mask = Some(mask);
         }
         self.after_object = false;
@@ -304,8 +309,11 @@ impl Reader<'_> {
             }
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
             let group = self.joined(NodeKind::Group { children, clip: true });
+            let strokes = self.multi_mask.as_ref().map(|m| m.strokes.clone()).unwrap_or_default();
+            let strokes: Vec<Node> = strokes.into_iter().map(|n| self.mask_copy(n)).collect();
             if let Some(f) = self.frames.last_mut() {
                 f.children.push(group);
+                f.children.extend(strokes);
             }
             self.warn(PER_LAYER);
         }

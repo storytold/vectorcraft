@@ -763,8 +763,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance or text that
-    /// was never updated whose art is one clipping path ([`Reader::legacy_clip`]), theirs too, and
+    /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance, text that
+    /// was never updated whose art is one clipping path or a compound clipping path that is type alone
+    /// ([`Reader::legacy_clip`]), theirs too, and
     /// right after a gradient mesh's `/End X!`, a blend's record or a plug-in group's `XP` (before
     /// their `Xd` and `6 () XW`), theirs, unless the layer's `LB` follows: then it is the layer's
     /// ([`Self::last_object_before_layer_state`]).
