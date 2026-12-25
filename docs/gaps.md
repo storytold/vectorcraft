@@ -695,7 +695,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
   Dutch, Danish, Finnish, Bulgarian, Turkish and Russian have break points, and German, Polish, Portuguese and
   Italian have them in builds that embed their patterns; other languages break at the patterns of their
-  installed Language pack, and stay whole without one apart from the Exceptions list (#394, #4947, #4936).
+  installed Language pack, and stay whole without one apart from the Exceptions list. Sanskrit, Nepali, Konkani,
+  Maithili, Bhojpuri and Kashmiri, written in Devanagari, take no break points from a pack and break only at the
+  Exceptions list (#394, #4947, #4936).
 - **Done (2026-11-20):** Properties panel Quick Actions include contextual text actions when live type is selected: Create Outlines (`type.createOutlines`), Retype (`ui.retype`), and Find and Replace… (`ui.findAndReplace`), while retaining standard actions (Arrange: Bring to Front, Lock) and suppressing path-only actions (Offset Path, Simplify) for type-only selections. Tests in `crates/ui-egui/src/panels/properties/tests.rs`.
 - **Done (2026-11-19):** Links panel row context menu: right-clicking a link row presents an item context menu offering Relink…, Go To Link, Update Link, Edit Original, Show in Folder, and Embed Image / Unembed…; right-clicking an unselected row selects it first, preserving selection if already part of a multi-selection. Tests in `crates/ui-egui/src/panels/tests_links.rs`.
 - **Done (2026-11-18, #8592):** Layers panel guide and blend spine row context menus: right-clicking a ruler guide row shows Hide / Show, Lock / Unlock, Release Guides, Delete and Locate Object / Locate Layer (selecting an unselected editable guide or preserving a multi-guide selection); right-clicking a blend spine row selects the blend and shows Select, Blend Options…, Reverse Spine, Reverse Front to Back, Expand, Release and Locate Object / Locate Layer. Tests in `crates/ui-egui/src/panels/layers/tests.rs`.

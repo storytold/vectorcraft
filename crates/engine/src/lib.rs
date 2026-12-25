@@ -49,6 +49,7 @@ use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
 use vectorcraft_tools::{PaintDefaults, Tool};
 
+pub use cmd::FONT_REFLOW_SELECTION_WARNING;
 pub use cmd::clipboard::{Clipboard, SourceLayer};
 pub use cmd::create::{constrain_click, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};

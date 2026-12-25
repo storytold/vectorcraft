@@ -60,7 +60,7 @@ impl Language {
             // A tag that is no language, and an empty one, which craft-proof reads as English.
             ProofLang::Other => Self::None,
             lang if lang.is_english() => Self::None,
-            lang => Self::Proof(lang),
+            lang => Self::Proof(proof::regional(lang, tag)),
         }
     }
 }

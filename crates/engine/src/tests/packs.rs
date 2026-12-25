@@ -216,6 +216,42 @@ fn a_story_in_linked_frames_flows_again_when_its_pack_changes() {
     assert_eq!(st.history.undo.len(), steps, "no undo step");
 }
 
+/// Removing a pack while the Type tool types keeps the typing as its own undo step, and the caret
+/// follows its text into the second frame: what is typed next goes right after it.
+#[test]
+fn typing_goes_on_after_the_same_letter_when_a_pack_change_moves_it_to_another_frame() {
+    let _turn = packs_lock();
+    let root = folder("typing");
+    let _reset = Reset(root.clone());
+    let store = packs::font_store_in(root.clone());
+    write_swedish_pack(&store.packs_dir());
+    packs::set_backend(Some(store));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    let made =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Het huizenblok en de fiets", "size": 24, "area": {"width": 128, "height": 68}}));
+    let first = made.unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [first], "language": "Swedish", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    let second = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 128, "height": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok en de", "fiets"], "Het huizen-, blok en de");
+    s.execute("select.set", &json!({"ids": [first]})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let caret = "Het huizenblok en".len();
+    s.set_tool_option("textSelection", &json!({"editing": first, "anchor": caret, "caret": caret}));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.tool_text("i", ViewInfo::default()).unwrap();
+    assert!(s.typing_in_progress());
+    s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the typing is its own undo step");
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok", "eni de fiets"], "the pack removed");
+    assert_eq!(s.tool_options()["editing"], second, "the Type tool edits the frame that holds the caret's text");
+    s.tool_text("l", ViewInfo::default()).unwrap();
+    s.keep_typing().unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok", "enil de fiets"], "typed after the same letter");
+}
+
 /// A stand-in for the font store: it lists a Dutch pack and installs it by writing its files.
 struct Fake {
     dir: PathBuf,

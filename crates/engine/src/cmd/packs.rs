@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Install Language Pack",
             [],
             None,
-            "{locale: language tag (a pack's locale from proof.packs, like nl or pt-br)} downloads the pack, checks its sha256 and installs it; spelling in that language uses it at once, in every open document, and so does hyphenation when the pack has patterns that the language reads (see hyphenation in proof.packs). Needs downloading on, which only the person using a Craft app can turn on. Refused under automation roots (the store is outside them). Opens nothing. In the desktop app it runs in the background → {locale, started: true}: follow it with proof.packs (installing, then installed or errors); elsewhere it returns once installed → {locale, installed: true, warning?: string (the selected characters moved to another frame of their thread, so nothing is selected)}",
+            "{locale: language tag (a pack's locale from proof.packs, like nl or pt-br)} downloads the pack, checks its sha256 and installs it; spelling in that language uses it at once, in every open document, and so does hyphenation when the pack has patterns that the language reads (see hyphenation in proof.packs). Needs downloading on, which only the person using a Craft app can turn on. Refused under automation roots (the store is outside them). Opens nothing. In the desktop app it runs in the background → {locale, started: true}: follow it with proof.packs (installing, then installed or errors); elsewhere it keeps typing in progress as its own undo step and returns once installed → {locale, installed: true, warning?: string (the selected characters moved within their thread to where they cannot be selected, so nothing is selected)}",
             always,
             install
         ),
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Language Pack",
             [],
             None,
-            "{locale} removes the installed pack (not while it installs; refused under automation roots); that language is no longer checked or hyphenated with it → {locale, installed: false, warning?: string (as in proof.installPack)}",
+            "{locale} removes the installed pack (not while it installs; refused under automation roots); that language is no longer checked or hyphenated with it, and typing in progress is kept as its own undo step first → {locale, installed: false, warning?: string (as in proof.installPack)}",
             always,
             remove
         ),
@@ -117,6 +117,10 @@ fn not_confined(command: &str) -> Result<()> {
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
     let locale = locale_param(p, "proof.installPack")?;
     not_confined("proof.installPack")?;
+    // An install in the background reaches a document once its typing has ended.
+    if !packs::runs_in_background() {
+        super::variablecmds::settle_typing(s)?;
+    }
     let before = super::font_reflow_selection(s);
     match packs::install(&locale).map_err(EngineError::Other)? {
         Outcome::Started => Ok(json!({"locale": locale, "started": true})),
@@ -136,6 +140,8 @@ fn laid_out_again(s: &mut Session, before: Option<(NodeId, usize, usize)>, mut r
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let locale = locale_param(p, "proof.removePack")?;
     not_confined("proof.removePack")?;
+    // Typing in progress is its own undo step, so the caret follows its text into another frame.
+    super::variablecmds::settle_typing(s)?;
     let before = super::font_reflow_selection(s);
     packs::remove(&locale).map_err(EngineError::Other)?;
     Ok(laid_out_again(s, before, json!({"locale": locale, "installed": false})))

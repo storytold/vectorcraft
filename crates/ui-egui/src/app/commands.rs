@@ -58,7 +58,7 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
             };
             // An automatically reported font-selection warning stands beside the batch's first
             // step warning. A batch's own warning still takes precedence over its steps.
-            let font_reselection = "The selected characters moved to another frame when the fonts changed. Select them again.";
+            let font_reselection = vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING;
             let pending_font_warning =
                 first.take_if(|(warnings, _)| v["warning"].as_str() == Some(font_reselection) && warnings.as_slice() == [font_reselection]);
             for (result, step) in results.iter().zip(steps) {
@@ -154,7 +154,7 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
 fn a_batch_status_keeps_a_later_font_reselection_warning() {
     use serde_json::json;
 
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     let params = json!({"commands": [
         {"command": "dataset.select"},
         {"command": "text.rescanFonts"},
@@ -194,7 +194,7 @@ fn a_batch_status_keeps_a_later_font_reselection_warning() {
 fn a_batch_status_keeps_first_step_warning_with_pending_font_reselection() {
     use serde_json::json;
 
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     let params = json!({"commands": [
         {"command": "dataset.select"},
         {"command": "object.expand"},

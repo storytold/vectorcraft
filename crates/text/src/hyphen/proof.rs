@@ -10,19 +10,47 @@
 //! pattern file over 64 MB, and a pack's patterns give no break points for a word of more than 4,096
 //! characters. The Bulgarian, Turkish and Russian rules break such a word.
 
+use craft_proof::PackLocale;
 use craft_proof::hyphen::{Patterns, ProofLang, Source, installed_run_breaks, word_breaks_in};
 use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 
-/// The language whose rules or patterns `lang` shares: German for Swiss German and Portuguese for
-/// European Portuguese, which craft-proof keeps as languages of their own. Any other language is
-/// itself.
-fn family(lang: ProofLang) -> ProofLang {
-    match lang {
-        ProofLang::Pack(l) if l.primary() == "de" => ProofLang::De,
-        ProofLang::Pack(l) if l.primary() == "pt" => ProofLang::Pt,
-        other => other,
+/// `lang`, the language craft-proof reads `tag` as, with the region and script that craft-proof
+/// leaves out of Turkish, Bulgarian, Russian, Polish, Italian and the other languages it has a name
+/// of its own for: `tr-CY` reads the pack for `tr-cy` before the one for `tr`.
+pub(super) fn regional(lang: ProofLang, tag: &str) -> ProofLang {
+    let code = lang.code();
+    let Some(rest) = tag.find(['-', '_']).and_then(|at| tag.get(at..)) else { return lang };
+    if code.is_empty() {
+        return lang;
     }
+    match PackLocale::new(&format!("{code}{rest}")) {
+        Some(locale) if locale.as_str() != code => ProofLang::Pack(locale),
+        _ => lang,
+    }
+}
+
+/// The language whose rules or patterns `lang` shares: Turkish for the Turkish of Cyprus, German
+/// for Swiss German ([`regional`]). Any other language is itself.
+fn family(lang: ProofLang) -> ProofLang {
+    let ProofLang::Pack(locale) = lang else { return lang };
+    match ProofLang::from_tag(Some(locale.primary())) {
+        ProofLang::Pack(_) | ProofLang::Other => lang,
+        family => family,
+    }
+}
+
+/// The language whose pack is read after `lang`'s own: its [`family`], or `lang` without its region
+/// (`sv` for `sv-FI`, `sr-Latn` for `sr-Latn-RS`). `None` when it has neither.
+fn without_region(lang: ProofLang) -> Option<ProofLang> {
+    let family = family(lang);
+    if family != lang {
+        return Some(family);
+    }
+    let ProofLang::Pack(locale) = lang else { return None };
+    let (rest, last) = locale.as_str().rsplit_once('-')?;
+    let is_region = |c: fn(&u8) -> bool, len: usize| last.len() == len && last.bytes().all(|b| c(&b));
+    if is_region(u8::is_ascii_alphabetic, 2) || is_region(u8::is_ascii_digit, 3) { PackLocale::new(rest).map(ProofLang::Pack) } else { None }
 }
 
 /// The pattern file of a pattern language, `None` for any other language.
@@ -39,7 +67,7 @@ fn patterns(lang: ProofLang) -> Option<&'static Patterns> {
 /// Whether the language has break points in this build without a Language pack: the rule languages
 /// always, the pattern languages when their patterns are embedded.
 pub(super) fn available(lang: ProofLang) -> bool {
-    matches!(lang, ProofLang::Bg | ProofLang::Tr | ProofLang::Ru) || patterns(lang).is_some_and(|p| !p.is_empty())
+    matches!(family(lang), ProofLang::Bg | ProofLang::Tr | ProofLang::Ru) || patterns(lang).is_some_and(|p| !p.is_empty())
 }
 
 /// Whether the language is one of the four that hyph-utf8 patterns hyphenate, which are known to be
@@ -85,7 +113,8 @@ fn fits(lang: ProofLang, word: &str) -> Option<&'static [Source]> {
 /// Character-index candidates for one language, before the paragraph's limits; empty when the
 /// word isn't in the language's script, or when neither an installed pack nor the language's own
 /// rules give it any. The letters on each side of an apostrophe hyphenate by themselves. Letters
-/// that the pack's patterns don't cover are left to the language's own rules.
+/// that the patterns of a region's pack don't cover are left to the pack of the language without a
+/// region, and then to the language's own rules.
 pub(super) fn points(word: &str, lang: ProofLang) -> Vec<usize> {
     if !reads_pack_patterns(lang) {
         return vec![];
@@ -94,7 +123,8 @@ pub(super) fn points(word: &str, lang: ProofLang) -> Vec<usize> {
     let mut out = vec![];
     let mut start = 0;
     for part in word.split(super::is_apostrophe) {
-        let points = installed_run_breaks(part, lang).unwrap_or_else(|| own_points(part, lang, own));
+        let of_packs = installed_run_breaks(part, lang).or_else(|| installed_run_breaks(part, without_region(lang)?));
+        let points = of_packs.unwrap_or_else(|| own_points(part, family(lang), own));
         out.extend(points.into_iter().map(|p| start + p));
         start += part.chars().count() + 1;
     }

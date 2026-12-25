@@ -141,6 +141,38 @@ fn a_tag_with_a_region_or_a_script_finds_its_pack() {
     }
 }
 
+/// With a pack for the region and one for the language installed, type in the region breaks at its own
+/// pack's points, and type without a region or in another one at the language's.
+#[test]
+fn a_regions_own_pack_comes_before_the_languages() {
+    let _turn = serial();
+    let packs = Packs::new("regions");
+    for language in ["tr-CY", "tr_TR"] {
+        assert_eq!(points("öğrenci", language), [2, 5], "{language}: the rules, with no pack");
+    }
+    for (language, region, elsewhere, word, patterns, by_language, regional, by_region) in [
+        ("tr", "tr-CY", "tr-TR", "kardeş", "ka1rdeş", [2], "kard1eş", [4]),
+        ("de", "de-AT", "de-DE", "silben", "si1lben", [2], "silb1en", [4]),
+        ("pt", "pt_BR", "pt-PT", "computador", "co1mputador", [2], "comp1utador", [4]),
+        ("hr", "hr-BA", "hr-HR", "planina", "pl1anina", [2], "plan1ina", [4]),
+    ] {
+        packs.install(language, Some(patterns));
+        packs.install(&region.to_ascii_lowercase().replace('_', "-"), Some(regional));
+        assert_eq!(points(word, region), by_region, "{region}: its own pack");
+        for tag in [language, elsewhere] {
+            assert_eq!(points(word, tag), by_language, "{tag}: the language's pack");
+        }
+    }
+    // Letters the region's pack doesn't know.
+    assert_eq!(points("öğrenci", "tr-CY"), [2, 5], "no pack knows them: the rules");
+    packs.install("tr", Some("öğr1enci"));
+    assert_eq!(points("öğrenci", "tr-CY"), [3], "the pack for tr knows them");
+    packs.install("sv", Some("hui1zen1blok"));
+    packs.install("sv-fi", Some("fi1ets"));
+    assert_eq!(points("fiets", "sv-FI"), [2], "sv-FI: its own pack");
+    assert_eq!(points("huizenblok", "sv-FI"), [3, 6], "the pack for sv knows its letters");
+}
+
 /// Languages with break points bundled in VectorCraft keep them with a pack installed, and a pack's
 /// patterns add none in a language that craft-proof breaks between aksharas.
 #[test]

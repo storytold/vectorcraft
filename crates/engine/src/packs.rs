@@ -138,6 +138,11 @@ pub fn run_in_background(on: bool) {
     BACKGROUND.store(on, Ordering::Relaxed);
 }
 
+/// Whether installs run on a thread of their own ([`run_in_background`]).
+pub(crate) fn runs_in_background() -> bool {
+    BACKGROUND.load(Ordering::Relaxed)
+}
+
 /// Goes up each time the installed packs change ([`crate::Session::poll_language_packs`]).
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
