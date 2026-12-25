@@ -520,7 +520,12 @@ pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
     let painted = n.appearance.stroked_bounds_by(bounds, |st| {
         let width = drawn_width(st, px, closed);
         let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
-        StrokeLayer { width, align, ..st.clone() }.bounds_on(&path, bounds)
+        let drawn = StrokeLayer { width, align, ..st.clone() };
+        let along = drawn.bounds_on(&path, bounds);
+        // The curves of a stroke thinner than a pixel are drawn as lines ([`crate::stroke::outline`]),
+        // which can meet at a sharper corner than the curves do.
+        let lines = (width < px).then(|| crate::stroke::thin_line(&crate::effects::stroke::stroke_pieces(&path, st).line, st, width)).flatten();
+        lines.map_or(along, |lines| along.union(drawn.bounds_on(&lines, bounds)))
     });
     // A stroke that does not need the path's shape is measured at its own weight, up to half an
     // output pixel less than it draws.

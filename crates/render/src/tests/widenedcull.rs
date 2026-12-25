@@ -135,6 +135,36 @@ fn a_miter_from_an_object_outside_the_view_is_drawn() {
     }
 }
 
+/// A thin stroke's curves are drawn as lines, which can meet at a sharper corner than the curves do.
+/// The box of the stroke holds the longer miter there, and a tile that only that miter reaches into
+/// draws it.
+#[test]
+fn a_miter_between_the_lines_of_a_thin_curve_is_drawn() {
+    let opts = on_white();
+    let d = page(|d| {
+        let mut n = corner(d, 150.0);
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            // From the corner, the second segment curves back over the first.
+            path.subpaths[0].anchors[1].h_out = Point::new(62.0, 50.7);
+            path.subpaths[0].anchors[2] = Anchor { h_in: Point::new(68.0, 49.0), ..Anchor::corner(Point::new(72.0, 38.0)) };
+        }
+        n
+    });
+    let n = &d.layers[0].children().unwrap()[0];
+    let drawn = vectorcraft_doc::StrokeLayer { width: 0.5, ..n.appearance.stroke().unwrap().clone() };
+    let curves = n.stroke_path().unwrap();
+    let outline = crate::stroke::outline(&curves, &drawn, 0.5, 0.25).bounding_box();
+    // The miter of the curves ends at x 44.7, and that of the lines at x 31.6.
+    let of_curves = drawn.bounds_on(&curves, n.geometric_bounds().unwrap());
+    assert!(of_curves.x0 > 44.0 && outline.x0 < 35.0, "{of_curves:?}, drawn {outline:?}");
+    let measured = crate::changed::widened_box(n, 1.0).unwrap();
+    assert!(measured.contains_rect(outline), "{measured:?} holds {outline:?}");
+
+    let whole = Renderer::new().render(&d, PAGE, PAGE, Affine::IDENTITY, &opts);
+    assert!(whole.pixel(39, 50)[0] < 230, "the miter reaches pixel (39, 50): {:?}", whole.pixel(39, 50));
+    assert_tiles_match(&mut Renderer::new(), &d, Affine::IDENTITY, &opts, &whole, "a thin curve's corner");
+}
+
 /// `count` black squares, 8 pt wide and 10 pt apart, below the corner in the one layer.
 fn with_squares(count: u32) -> Document {
     let mut d = page(|d| corner(d, 100.0));
