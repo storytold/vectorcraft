@@ -15166,6 +15166,8 @@ fn groups_with_effects_nest_one_deep() {
 fn a_group_of_type_whose_art_style_passes_the_object_limit_keeps_its_members() {
     let build = |effects: &[vectorcraft_doc::Effect]| {
         let (mut doc, members) = effect_group_members();
+        // The definition of a symbol that no object uses takes room after the group.
+        doc.symbols.clear();
         let art = members.into_iter().filter(|(k, _)| matches!(*k, "point type" | "an embedded image" | "a path with a feather")).map(|(_, n)| n);
         let art = art.collect();
         let held = with_effects(group(&mut doc, art, false), effects);

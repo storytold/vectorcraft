@@ -292,9 +292,12 @@ impl Writer<'_> {
 
     /// Mesh `m`, object `id`, to be written with an art style ([`Self::with_style`]), which only art
     /// that isn't cut to a clipping object is; `None` when it is written as its drawn look
-    /// ([`Self::mesh_art`]) or there is no room for it.
-    pub(super) fn styled_mesh(&self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
-        let record = self.mesh_art(id, m)?.record?;
+    /// ([`Self::mesh_art`]) or, with the limit's warning, there is no room for it.
+    pub(super) fn styled_mesh(&mut self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
+        let Some(record) = self.mesh_art(id, m)?.record else {
+            self.warn(super::OBJECT_LIMIT);
+            return None;
+        };
         Some(StyledMesh { id, patches: patch_objects(m), record })
     }
 
