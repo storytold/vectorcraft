@@ -8,27 +8,27 @@ use vectorcraft_doc::{ImageObject, Node, NodeKind, TextObject};
 use super::links::png;
 use crate::*;
 
-const RED: [u8; 3] = [220, 30, 30];
-const BLUE: [u8; 3] = [30, 60, 220];
+pub(super) const RED: [u8; 3] = [220, 30, 30];
+pub(super) const BLUE: [u8; 3] = [30, 60, 220];
 /// An inline graphic's character.
 pub(super) const ART: char = '\u{FFFC}';
 /// The warning about a document's text boxes.
-const BOXES: &str = "the Word document's text boxes were placed after its text";
+pub(super) const BOXES: &str = "the Word document's text boxes were placed after its text";
 
 /// The Transitional and Strict forms of the start of each namespace name.
-const TRANSITIONAL: [&str; 3] = [
+pub(super) const TRANSITIONAL: [&str; 3] = [
     "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     "http://schemas.openxmlformats.org/drawingml/2006/",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 ];
-const STRICT: [&str; 3] = [
+pub(super) const STRICT: [&str; 3] = [
     "http://purl.oclc.org/ooxml/wordprocessingml/main",
     "http://purl.oclc.org/ooxml/drawingml/",
     "http://purl.oclc.org/ooxml/officeDocument/relationships",
 ];
 
 /// The main part of a Word document with `body` inside `w:body`.
-fn main_part(body: &str) -> String {
+pub(super) fn main_part(body: &str) -> String {
     let [w, d, r] = TRANSITIONAL;
     format!(
         r#"<w:document xmlns:w="{w}" xmlns:wp="{d}wordprocessingDrawing" xmlns:a="{d}main" xmlns:pic="{d}picture" xmlns:r="{r}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}</w:body></w:document>"#
@@ -37,7 +37,7 @@ fn main_part(body: &str) -> String {
 
 /// A Word document's package: the main part `main`, its picture relationships (`id`, `target`; a
 /// target with `:` is outside the package) and the parts `media`.
-fn package(main: &str, rels: &[(&str, &str)], media: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn package(main: &str, rels: &[(&str, &str)], media: &[(&str, &[u8])]) -> Vec<u8> {
     let rels: String = rels
         .iter()
         .map(|(id, target)| {
@@ -58,7 +58,7 @@ fn with_picture(body: &str) -> Vec<u8> {
 
 /// The `pic:pic` element of the relationship `id`, with `crop` in its fill and `turn` on its
 /// transform, `w` by `h` points.
-fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
+pub(super) fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
     let (cx, cy) = (w * 12_700, h * 12_700);
     format!(
         r#"<pic:pic><pic:blipFill><a:blip r:embed="{id}"/>{crop}<a:stretch/></pic:blipFill><pic:spPr><a:xfrm {turn}><a:ext cx="{cx}" cy="{cy}"/></a:xfrm></pic:spPr></pic:pic>"#
@@ -66,7 +66,7 @@ fn pic(id: &str, (w, h): (u32, u32), crop: &str, turn: &str) -> String {
 }
 
 /// `graphic` in a drawing `w` by `h` points: `wp:inline` or `wp:anchor`.
-fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
+pub(super) fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
     let (cx, cy) = (w * 12_700, h * 12_700);
     format!(
         r#"<w:drawing><wp:{kind}><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Drawing"/><a:graphic><a:graphicData>{graphic}</a:graphicData></a:graphic></wp:{kind}></w:drawing>"#
@@ -74,13 +74,13 @@ fn frame(kind: &str, graphic: &str, (w, h): (u32, u32)) -> String {
 }
 
 /// The DrawingML form `choice` and the VML form `fallback` of a drawing as alternate content.
-fn alternate(choice: &str, fallback: &str) -> String {
+pub(super) fn alternate(choice: &str, fallback: &str) -> String {
     format!(r#"<mc:AlternateContent><mc:Choice Requires="wps">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"#)
 }
 
 /// A DrawingML group `size` points holding `inside`, whose shapes are placed in units `units`
 /// points wide and high in all, with `turn` on its transform.
-fn group(turn: &str, size: (u32, u32), units: (u32, u32), inside: &str) -> String {
+pub(super) fn group(turn: &str, size: (u32, u32), units: (u32, u32), inside: &str) -> String {
     let [cx, cy, across, down] = [size.0, size.1, units.0, units.1].map(|v| v * 12_700);
     format!(
         r#"<wpg:grpSp><wpg:grpSpPr><a:xfrm {turn}><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/><a:chOff x="0" y="0"/><a:chExt cx="{across}" cy="{down}"/></a:xfrm></wpg:grpSpPr>{inside}</wpg:grpSp>"#
@@ -93,7 +93,7 @@ fn text_box(inside: &str) -> String {
 }
 
 /// A drawing of a DrawingML text box holding the paragraphs `inside`.
-fn boxed(inside: &str) -> String {
+pub(super) fn boxed(inside: &str) -> String {
     frame("anchor", &text_box(inside), (40, 40))
 }
 
@@ -103,30 +103,30 @@ fn vml_boxed(style: &str, inside: &str) -> String {
 }
 
 /// The picture of the relationship `id` inline in the text, `size` points.
-fn inline(id: &str, size: (u32, u32)) -> String {
+pub(super) fn inline(id: &str, size: (u32, u32)) -> String {
     frame("inline", &pic(id, size, "", ""), size)
 }
 
-fn run(inside: &str) -> String {
+pub(super) fn run(inside: &str) -> String {
     format!("<w:r>{inside}</w:r>")
 }
 
-fn words(text: &str) -> String {
+pub(super) fn words(text: &str) -> String {
     run(&format!(r#"<w:t xml:space="preserve">{text}</w:t>"#))
 }
 
-fn paragraph(runs: &str) -> String {
+pub(super) fn paragraph(runs: &str) -> String {
     format!("<w:p>{runs}</w:p>")
 }
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     s
 }
 
 /// The type `docx` places in `s`, and the command's warnings.
-fn place(s: &mut Session, docx: &[u8]) -> (TextObject, Vec<String>) {
+pub(super) fn place(s: &mut Session, docx: &[u8]) -> (TextObject, Vec<String>) {
     let r = s.execute("file.place", &json!({"name": "letter.docx", "dataBase64": vectorcraft_format::base64_encode(docx)})).unwrap();
     assert_eq!(r["format"], "docx");
     let warnings = r["warnings"].as_array().map_or(vec![], |w| w.iter().filter_map(Value::as_str).map(str::to_string).collect());
@@ -608,14 +608,19 @@ fn a_picture_in_a_group_is_scaled_turned_and_flipped_with_it() {
         // A length with a unit isn't in the group's units.
         vml(r#"style="width:100pt;height:50pt" coordsize="7,7""#, "", "width:30pt;height:15pt"),
     ];
-    let runs: Vec<String> = drawings.iter().map(|d| run(&frame("inline", d, (100, 100)))).chain(vml.iter().map(|v| run(v))).collect();
+    // A picture turned by 30 degrees in a stretched group is stretched along its own sides, to 30 by
+    // 20 points, and not skewed.
+    let slanted = frame("inline", &group("", (100, 100), (200, 100), &picture(r#"rot="1800000""#)), (100, 100));
+    let drawings = drawings.iter().map(|d| frame("inline", d, (100, 100)));
+    let runs: Vec<String> = drawings.chain(vml).chain([slanted]).map(|d| run(&d)).collect();
     let body: String = runs.iter().map(|r| paragraph(r)).collect();
     let (t, warnings) = place(&mut s, &with_picture(&body));
     assert_eq!(warnings, Vec::<String>::new());
     let art = drawn(&t);
     let sizes = [(30.0, 10.0), (60.0, 10.0), (10.0, 60.0), (20.0, 30.0), (20.0, 60.0), (60.0, 20.0), (20.0, 5.0), (40.0, 50.0), (30.0, 15.0)];
-    assert_eq!(art.len(), sizes.len());
-    for ((bounds, _), size) in art.iter().zip(sizes) {
+    let slanted = (30.0 * 0.75_f64.sqrt() + 10.0, 15.0 + 20.0 * 0.75_f64.sqrt());
+    assert_eq!(art.len(), sizes.len() + 1);
+    for ((bounds, _), size) in art.iter().zip(sizes.into_iter().chain([slanted])) {
         assert_size(*bounds, size);
     }
     let names: Vec<String> = shown(&t).iter().map(|n| n.to_string()).collect();
@@ -1019,7 +1024,7 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// A metafile of `kind`: a rectangle, 60 by 40 points.
-fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
+pub(super) fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
     vectorcraft_metafile::export(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 60.0, 40.0), kind).unwrap().bytes

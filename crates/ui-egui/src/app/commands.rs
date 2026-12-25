@@ -17,10 +17,10 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
-/// template and Revert replies list import and color-policy warnings, and so do the replies of the commands that
-/// embed linked images and replace embedded ones. Link updates and paste commands list image and swatch
-/// warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width Tab Titles setting.
-/// Direct saves include warnings from the save and any omitted draft.
+/// template, library graphic and Revert replies list import and color-policy warnings, and so do the replies of
+/// the commands that embed linked images and replace embedded ones. Link updates and paste commands list image and
+/// swatch warnings, and `prefs.import` warns when the build cannot show the imported Regular-Width Tab Titles
+/// setting. Direct saves include warnings from the save and any omitted draft.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -31,6 +31,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.newFromTemplate"
             | "file.newProfiles.applyDefaults"
             | "file.revert"
+            | "library.editGraphic"
             | "links.embed"
             | "links.replaceEmbedded"
             | "links.update"
@@ -399,7 +400,7 @@ impl VectorcraftApp {
         self.run_command(id, params, false)
     }
 
-    /// Run an export command for a browser download and discard its journal entry.
+    /// Run a command and discard its journal entry: an export for a browser download, or a font scan that nobody chose.
     pub(crate) fn run_for_download(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_command(id, params, true)
     }
@@ -540,6 +541,10 @@ impl VectorcraftApp {
     fn execute_engine_command(&mut self, id: &str, params: &Value, for_download: bool) -> Result<Value, String> {
         let at = self.session.journal.len();
         let result = crate::print::execute_listing_printers(self, id, params);
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "text.rescanFonts" && result.is_ok() {
+            self.fonts_panel.command_scanned();
+        }
         // Remove the provisional entry before counting recorded steps.
         if for_download && result.is_ok() {
             let _ = self.session.take_back_journaled(at, id);

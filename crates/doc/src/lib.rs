@@ -52,7 +52,7 @@ pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
     EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS,
-    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art,
+    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art, keeps_slices,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
@@ -104,7 +104,7 @@ pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::{ArtChange, SymbolBoxes};
+pub use symbols::{ArtChange, EmptyInstances, SymbolBoxes, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
