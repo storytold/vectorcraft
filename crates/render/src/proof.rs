@@ -342,7 +342,7 @@ pub(crate) fn generated_three_d(doc: &Document, opts: &RenderOptions, art: &Arc<
     if !visible.iter().any(|plate| plate == "Black") {
         // Black shading that overprints leaves the plates under it as they are, also at its edges.
         // Objects whose art is made later keep their paints for it.
-        let later = |n: &Node| evaluated(n) || how.separates_art(n);
+        let later = |n: &Node| evaluated(n) || how.separates_art(n) || crate::fx::draws_from_whole_color(&n.appearance.effects);
         if own || !later(&source) {
             hide_generated_black(Arc::make_mut(&mut source), &later);
         }
@@ -439,16 +439,44 @@ fn restore_type_path_source(mapped: &mut Node, source: Option<&vectorcraft_doc::
     }
 }
 
+/// Give the fills and strokes of `placed` and of its members the colors that they have in `source`,
+/// the same object before it was placed and separated. Gradients and patterns stay where `placed`
+/// has them.
+pub(crate) fn take_source_colors(placed: &mut Node, source: &Node) {
+    for (item, source) in placed.appearance.items.iter_mut().zip(&source.appearance.items) {
+        match (item.paint_mut(), source.paint()) {
+            (Paint::Gradient(own), Paint::Gradient(source)) => {
+                own.gradient.clone_from(&source.gradient);
+                let points = own.freeform.iter_mut().flat_map(|f| &mut f.points);
+                for (own, source) in points.zip(source.freeform.iter().flat_map(|f| &f.points)) {
+                    own.color = source.color;
+                }
+            }
+            // A plate changes a pattern's tile and not the paint that shows it.
+            (Paint::Pattern { .. }, Paint::Pattern { .. }) => {}
+            (own, source) => own.clone_from(source),
+        }
+    }
+    for (own, source) in placed.children_mut().into_iter().flatten().zip(source.children().into_iter().flatten()) {
+        take_source_colors(Arc::make_mut(own), source);
+    }
+}
+
 /// Hide the black shading that 3D (Classic) effects overprint, which they multiply over a face and
-/// darken along its seams. The members of `node` that `later` accepts stay as they are.
+/// darken along its seams. The members of `node` that `later` accepts stay as they are, and so do
+/// strokes with a brush and fills and strokes with an effect that reads whole colors, whose art is
+/// separated once it is made.
 fn hide_generated_black(node: &mut Node, later: &dyn Fn(&Node) -> bool) {
     let black = |overprint: bool, blend: BlendMode, paint: &Paint| {
         overprint && blend != BlendMode::Normal && matches!(paint, Paint::Solid { color: Color::Gray { .. }, swatch: None, .. })
     };
     for item in &mut node.appearance.items {
+        if crate::fx::draws_from_whole_color(item.effects()) {
+            continue;
+        }
         match item {
             AppearanceItem::Fill(layer) if black(layer.overprint, layer.blend, &layer.paint) => layer.visible = false,
-            AppearanceItem::Stroke(layer) if black(layer.overprint, layer.blend, &layer.paint) => layer.visible = false,
+            AppearanceItem::Stroke(layer) if layer.brush.is_none() && black(layer.overprint, layer.blend, &layer.paint) => layer.visible = false,
             _ => {}
         }
     }

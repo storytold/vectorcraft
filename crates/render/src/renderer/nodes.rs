@@ -668,6 +668,29 @@ impl Renderer {
         (background, fill, stroke)
     }
 
+    /// The parts of clipping path `clip` ([`Self::clip_paint_of`]) that frame `f` draws: in
+    /// Separations Preview, a part drawn through 3D art has its own colors until that art is made.
+    fn clip_parts(&mut self, f: &Frame, clip: &Arc<Node>) -> ClipPaintParts {
+        let (mut background, mut fill, mut stroke) = self.clip_paint_of(clip);
+        if self.separates_art(f, clip, true) {
+            // The parts of a clipping path in its own colors: those without a 3D effect of their own
+            // separate here.
+            for part in [&mut background, &mut fill, &mut stroke].into_iter().flatten() {
+                if let Some(made) = self.separated_arts(f, f.doc, std::slice::from_ref(part), true).0.pop() {
+                    *part = made;
+                }
+            }
+        } else if let Some(part) = &mut background
+            && self.separates_art(f, part, true)
+            && let Some(source) = f.unseparated_node(clip.id).and_then(|source| source.clip_paint().background)
+        {
+            // A type path with a 3D effect that type clips with: its art separates once it is made,
+            // so it is made in the type path's own colors.
+            crate::proof::take_source_colors(Arc::make_mut(part), &source);
+        }
+        (background, fill, stroke)
+    }
+
     /// Cached BezPath of a path or compound path node (its bounds cached with it, see
     /// [`Self::bounds_of`]).
     fn path_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<Arc<BezPath>> {
@@ -1150,25 +1173,7 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let (mut background, mut fill, mut stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
-                if let Some(clip) = children.first() {
-                    if self.separates_art(f, clip, true) {
-                        // The parts of a clipping path in its own colors: those without a 3D
-                        // effect of their own separate here.
-                        for part in [&mut background, &mut fill, &mut stroke].into_iter().flatten() {
-                            if let Some(made) = self.separated_arts(f, f.doc, std::slice::from_ref(part), true).0.pop() {
-                                *part = made;
-                            }
-                        }
-                    } else if let Some(part) = &mut background
-                        && self.separates_art(f, part, true)
-                        && let Some(source) = f.unseparated_node(clip.id).and_then(|source| source.clip_paint().background)
-                    {
-                        // A type path with a 3D effect that type clips with: its art separates once
-                        // it is made, so it is made in the type path's own colors.
-                        *part = Arc::new(source);
-                    }
-                }
+                let (background, fill, stroke) = children.first().map(|clip| self.clip_parts(f, clip)).unwrap_or_default();
                 let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
                 if let Some(background) = &background {
                     self.draw_clip_part(ctx, f, background, &mut shared);
@@ -1313,7 +1318,7 @@ impl Renderer {
         !f.opts.outline
             && f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
             && crate::node_checks::repaints_symbol(n)
-            && self.doc_inputs(f.doc).three_d.symbol(symbol)
+            && self.doc_inputs(f.doc).three_d(f.doc).symbol(symbol)
     }
 
     fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[(Rect, f64)]>> {

@@ -824,9 +824,33 @@ fn separations_preview_separates_the_3d_frame_of_clipping_type_once() {
     let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
     let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
     let as_path = plate(&page_with(d.clone(), frame), "Magenta");
-    let as_type = plate(&page_with(d, group), "Magenta");
+    let as_type = plate(&page_with(d.clone(), group.clone()), "Magenta");
     // At the center of the frame.
     let at = 50 * 100 + 45;
     assert!(as_path[at] < 200, "the frame is drawn: {}", as_path[at]);
     assert_eq!(as_type[at], as_path[at]);
+
+    // An instance of a symbol of it draws the frame where the instance is.
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Framed".into(), art: Arc::new(group) });
+    let moved = Affine::translate((40.0, 0.0));
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Framed".into(), xf: moved });
+    let as_symbol = plate(&page_with(d, instance), "Magenta");
+    assert_eq!(as_symbol[at + 40], as_path[at], "the frame moves with the instance");
+    // Left of the middle of where the frame was, and outside where it is.
+    assert_eq!(as_symbol[50 * 100 + 40], 255, "the frame leaves its place");
+}
+
+/// A brushed stroke in overprinting gray keeps its brush art on the plates of the art's inks when an
+/// object beside it is drawn through 3D art.
+#[test]
+fn separations_preview_keeps_the_brush_art_of_an_overprinting_gray_stroke_beside_3d_art() {
+    let mut d = spot_page();
+    let mark = square(&mut d, spot("Blue Ink"), None);
+    let mut line = marked_line(&mut d, mark, vectorcraft_brush::Colorization::None, 50.0, Paint::solid(Color::Gray { k: 1.0 }));
+    line.appearance.stroke_mut().unwrap().overprint = true;
+    let block = square(&mut d, spot("Red Ink"), Some("threeD.extrude"));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(block), Arc::new(line)]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let blue = plate(&page_with(d, group), "Blue Ink");
+    assert!(blue.iter().filter(|v| **v < 5).count() > 300, "the brush art shows full Blue Ink");
 }

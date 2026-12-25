@@ -607,7 +607,7 @@ impl Renderer {
             }
             held
         });
-        held.alone().unwrap_or_else(|| self.doc_inputs(f.doc).three_d.held_by(&held))
+        held.alone().unwrap_or_else(|| self.doc_inputs(f.doc).three_d(f.doc).held_by(&held))
     }
 
     /// `arts`, made from an object in its own colors ([`Self::separates_art`]), on the visible plates

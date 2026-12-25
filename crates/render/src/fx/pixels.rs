@@ -1245,7 +1245,7 @@ impl Renderer {
                     raster_ppi,
                     plugins,
                     placed_documents,
-                    three_d: crate::node_checks::ThreeDDefinitions::of(doc),
+                    three_d: std::sync::OnceLock::new(),
                     _held: (art, pixels, Arc::downgrade(&cms)),
                 })
             }

@@ -1,13 +1,15 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
 use super::renderer::PlacedOutline;
 use super::work::{ImageCharge, RasterCharge, RasterWork, ShortShadow};
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
-    Rect, Size, Weak, effects,
+    Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, Document, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point,
+    RasterFx, Rect, Size, Weak, effects,
 };
+use crate::node_checks::ThreeDDefinitions;
 use crate::pattern::Nesting;
 
 /// What [`Renderer::raster_fx`] paints effects around.
@@ -709,8 +711,8 @@ pub(crate) struct DocInputs {
     /// Whether a pattern's or a symbol's art, or an opacity mask there, holds a placed document,
     /// whose art can have plug-in effects.
     pub(super) placed_documents: bool,
-    /// The symbols and patterns whose art holds a 3D effect.
-    pub(crate) three_d: crate::node_checks::ThreeDDefinitions,
+    /// [`Self::three_d`], found when Separations Preview first needs it.
+    pub(super) three_d: OnceLock<ThreeDDefinitions>,
     /// Weak references to the values whose addresses the hashes hold: a weak reference keeps the
     /// allocation, not the value, so no other value gets one of those addresses while these
     /// inputs are kept.
@@ -718,6 +720,12 @@ pub(crate) struct DocInputs {
 }
 
 impl DocInputs {
+    /// The symbols and patterns whose art holds a 3D effect. `doc` is the document these inputs
+    /// were found in, or one with the same art.
+    pub(crate) fn three_d(&self, doc: &Document) -> &ThreeDDefinitions {
+        self.three_d.get_or_init(|| ThreeDDefinitions::of(doc))
+    }
+
     /// Whether `self` and `other` were made from the same patterns and symbols: their names,
     /// tilings and art.
     pub(crate) fn same_art(&self, other: &DocInputs) -> bool {

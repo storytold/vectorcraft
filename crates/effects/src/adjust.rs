@@ -455,10 +455,17 @@ pub fn adjust(
             }
         }
     }
+    let top_fill = n.appearance.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
     for (i, item) in n.appearance.items.iter().enumerate() {
-        if let Some(map) = color_map(item.effects())
-            && let Some(it) = m.get_or_insert_with(|| n.clone()).appearance.items.get_mut(i)
+        let Some(map) = color_map(item.effects()) else { continue };
+        let changed = m.get_or_insert_with(|| n.clone());
+        // The top fill stains a symbol instance, whose brushed strokes take the stain from before a plate.
+        if top_fill == Some(i)
+            && let Some(stain) = changed.extras_if_any().and_then(|e| e.plate_stain.as_deref_mut())
         {
+            map_paint(stain, &map, swatches);
+        }
+        if let Some(it) = changed.appearance.items.get_mut(i) {
             map_paint(it.paint_mut(), &map, swatches);
             // A brush makes its art from the paint the stroke had before a separation plate changed it.
             if let AppearanceItem::Stroke(st) = it
@@ -692,6 +699,13 @@ mod tests {
         assert_eq!(source(&adjusted(&group).children().unwrap()[0]), "#00ff00");
         line.appearance.stroke_mut().unwrap().effects.push(turn());
         assert_eq!(source(&adjusted(&line)), "#00ff00");
+
+        // The stain that an instance gives the brushed strokes of its symbol follows its fill.
+        let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+        instance.appearance.fill_mut().unwrap().effects.push(turn());
+        instance.extras_mut().plate_stain = Some(Box::new(red()));
+        assert_eq!(adjusted(&instance).extras().plate_stain.as_deref().unwrap().color().unwrap().to_hex(), "#00ff00");
     }
 
     #[test]
