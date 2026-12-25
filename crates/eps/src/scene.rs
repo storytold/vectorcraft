@@ -2,7 +2,7 @@
 //! space (the page's first operator maps it onto PostScript's y-up space). Mirrors the PDF
 //! writer's walk, without transparency.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -11,11 +11,15 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
+    Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
+    SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
+use vectorcraft_pdf::CmykImages;
 
+use crate::print::HALFTONE_KEYS;
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
 use crate::ps::{self, clip_op, fill_op, push_nums, push_path, push_unpainted};
 use crate::{EpsOptions, Level, Overprint};
@@ -30,6 +34,12 @@ const MAX_STEPS: usize = 1024;
 const MIN_BAND: f64 = 0.25;
 /// Largest image written (pixels).
 const MAX_IMAGE_PIXELS: u64 = 1 << 26;
+/// Most pairs of contours compared to tell whether a shape's contours overlap.
+const MAX_CONTOUR_PAIRS: usize = 1 << 22;
+/// Most pairs of lines compared to tell whether a shape's contours cross themselves.
+const MAX_LINE_PAIRS: usize = 1 << 26;
+/// Smallest longer side a shape is united at (points).
+const UNITED_SIZE: f64 = 1000.0;
 
 const TRANSPARENCY: &str =
     "transparency (opacity, blending modes, opacity masks, see-through gradients) is written opaque: EPS has none, flatten it first";
@@ -52,6 +62,9 @@ const CONIC_WEDGES: &str = "conic gradients are written as solid wedges (EPS has
 const DIAMOND_QUADRANTS: &str = "diamond gradients are written as four linear gradients (EPS has no diamond shading)";
 const SPREAD_CAPPED: &str =
     "gradients that repeat or reflect are written with at most 256 runs of their stops (at most 16384 stops); they pad past those";
+const IMAGE_GRADIENTS_KNOCK_OUT: &str =
+    "overprinting freeform and contour gradients knock out the process inks below them when the output device separates the page";
+const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
@@ -59,6 +72,9 @@ const MAX_DEVICE_N: usize = 32;
 /// The warning for a missing pattern on a separation's plate, where gray is the plate's own ink.
 pub(crate) const MISSING_PATTERN_OFF_PLATE: &str = "fills and strokes with a missing pattern are left out of plates";
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
+pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+const PATTERN_OFF_PLATE: &str =
+    "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
@@ -260,7 +276,7 @@ enum Ink {
 struct SpotInk {
     /// The swatch's name.
     name: String,
-    /// The colorant the space names ([`Scene::colorant_name`]).
+    /// The colorant the space names ([`colorant_name`]).
     colorant: String,
     /// The ink's CMYK equivalent at 100%.
     cmyk: [f32; 4],
@@ -294,8 +310,8 @@ fn overprinted(inks: &[[f32; 3]], tints: &[f32]) -> [f32; 3] {
     inks.iter().zip(tints).fold([1.0; 3], |left, (ink, tint)| std::array::from_fn(|j| left[j] * (1.0 - tint * (1.0 - ink[j]))))
 }
 
-/// One drawing of an overprinting colorized image: the name of the color space it is drawn in
-/// and the amount of each of that space's inks ([`Scene::overprint_passes`]).
+/// One drawing of an overprinting solid paint or colorized image: the name of the color space it is
+/// drawn in and the amount of each of that space's inks ([`Scene::overprint_passes`]).
 struct InkPass {
     space: String,
     values: Vec<f32>,
@@ -332,6 +348,132 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
+/// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
+/// over a letter) or one crosses itself (the middle of a five-pointed star drawn in one stroke),
+/// even-odd would count what is covered twice as outside, so such a shape is united first.
+/// The flag is false when the union could not be made or verified; the clip then takes the
+/// unverified union, or without one the shape as it is.
+pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect) -> (BezPath, bool) {
+    let mut outside = frame.to_path(0.1);
+    if rule != FillRule::NonZero || !(contours_overlap(shape, MAX_CONTOUR_PAIRS) || crosses_itself(shape, MAX_LINE_PAIRS)) {
+        outside.extend(shape.iter());
+        return (outside, true);
+    }
+    let united = united(shape);
+    outside.extend(united.as_ref().map_or(shape, |(path, _)| path).iter());
+    (outside, united.is_some_and(|(_, verified)| verified))
+}
+
+/// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
+/// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
+/// object) is united enlarged.
+fn united(shape: &BezPath) -> Option<(BezPath, bool)> {
+    let b = shape.bounding_box();
+    let scale = (UNITED_SIZE / b.width().max(b.height())).max(1.0);
+    if !scale.is_finite() {
+        return None;
+    }
+    let large = PathData::from_bezpath(&(Affine::scale(scale) * shape));
+    let (rule, precision) = (FillRule::NonZero, craft_pathops::DEFAULT_PRECISION);
+    let checked = craft_pathops::try_boolean_checked(&large, rule, &PathData::default(), rule, craft_pathops::BoolOp::Union, precision).ok();
+    let verified = checked.is_some();
+    let mut out = checked.or_else(|| craft_pathops::try_normalize(&large, rule).ok())?.to_bezpath();
+    out.apply_affine(Affine::scale(1.0 / scale));
+    (!out.elements().is_empty()).then_some((out, verified))
+}
+
+/// Do the boxes of two contours of `shape` that run in the same direction overlap? (A counter
+/// runs against the contour it is in.) Past `max_pairs` compared pairs they are taken to overlap.
+pub(crate) fn contours_overlap(shape: &BezPath, max_pairs: usize) -> bool {
+    let mut contours: Vec<(f64, Rect)> = PathData::from_bezpath(shape)
+        .subpaths
+        .into_iter()
+        .map(|sp| {
+            let contour = PathData::new(vec![sp]).to_bezpath();
+            (contour.area(), contour.bounding_box())
+        })
+        .collect();
+    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
+    let mut pairs = 0;
+    contours.iter().enumerate().any(|(i, (area, a))| {
+        contours.iter().skip(i + 1).take_while(|(_, b)| b.x0 < a.x1).any(|(other, b)| {
+            pairs += 1;
+            pairs > max_pairs || (area * other > 0.0 && a.intersect(*b).area() > 0.0)
+        })
+    })
+}
+
+/// Does a contour of `shape`, closed as a fill closes it, cross or touch itself? Its curves are
+/// compared as lines that keep to within 1/10,000 of the shape's size. Past `max_pairs` compared
+/// pairs of lines it is taken to.
+pub(crate) fn crosses_itself(shape: &BezPath, max_pairs: usize) -> bool {
+    let b = shape.bounding_box();
+    let tolerance = b.width().max(b.height()) * 1e-4;
+    if !(tolerance > 0.0 && tolerance.is_finite()) {
+        return false;
+    }
+    let mut contours: Vec<Vec<Point>> = vec![];
+    kurbo::flatten(shape, tolerance, |el| match el {
+        kurbo::PathEl::MoveTo(p) => contours.push(vec![p]),
+        kurbo::PathEl::LineTo(p) => {
+            if let Some(contour) = contours.last_mut()
+                && contour.last() != Some(&p)
+            {
+                contour.push(p);
+            }
+        }
+        _ => {}
+    });
+    let mut pairs = 0;
+    contours.iter_mut().any(|points| {
+        while points.len() > 1 && points.first() == points.last() {
+            points.pop();
+        }
+        let count = points.len();
+        let ends = points.iter().zip(points.iter().cycle().skip(1));
+        let mut lines: Vec<(usize, kurbo::Line)> = ends.map(|(a, b)| kurbo::Line::new(*a, *b)).enumerate().collect();
+        lines.sort_unstable_by(|(_, a), (_, b)| a.p0.x.min(a.p1.x).total_cmp(&b.p0.x.min(b.p1.x)));
+        lines.iter().enumerate().any(|(k, (i, a))| {
+            let right = a.p0.x.max(a.p1.x);
+            lines.iter().skip(k + 1).take_while(|(_, b)| b.p0.x.min(b.p1.x) <= right).any(|(j, b)| {
+                pairs += 1;
+                let apart = i.abs_diff(*j);
+                // Neighbors meet at the point they share.
+                pairs > max_pairs || (apart > 1 && apart + 1 < count && lines_meet(*a, *b))
+            })
+        })
+    })
+}
+
+/// Do lines `a` and `b` cross or touch?
+fn lines_meet(a: kurbo::Line, b: kurbo::Line) -> bool {
+    // Whether both ends of `line` lie strictly on one side of the line through `through`.
+    let beside = |through: kurbo::Line, line: kurbo::Line| {
+        let side = |p: Point| (through.p1 - through.p0).cross(p - through.p0);
+        side(line.p0) * side(line.p1) > 0.0
+    };
+    overlaps(a.bounding_box(), b.bounding_box()) && !beside(a, b) && !beside(b, a)
+}
+
+/// The colorant name spot swatch `name` of `doc` is written under: its own name, except that `All`
+/// (every plate in PostScript) and `None` (no plate) become `All Spot` and `None Spot`, numbered
+/// `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches. On a page that the
+/// output device separates (`in_rip`) the names in [`HALFTONE_KEYS`] change the same way.
+pub(crate) fn colorant_name(doc: &Document, name: &str, in_rip: bool) -> String {
+    if name != "All" && name != "None" && !(in_rip && HALFTONE_KEYS.contains(&name)) {
+        return name.to_string();
+    }
+    let taken = |c: &str| doc.swatches_iter().any(|s| s.spot && s.name == c);
+    let mut colorant = format!("{name} Spot");
+    let mut n = 2;
+    while taken(&colorant) {
+        colorant = format!("{name} Spot {n}");
+        n += 1;
+    }
+    colorant
+}
+
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
@@ -352,6 +494,9 @@ pub(crate) struct Scene<'a> {
     spots: Vec<SpotInk>,
     /// DeviceN color spaces defined in the setup (`VCdn<i>`), as their definitions.
     device_n: Vec<String>,
+    /// The name of each color space of several inks that [`Self::device_n_space`] defined → its
+    /// colorants: process inks (indices into CMYK), then spot inks (indices into `spots`).
+    device_n_inks: HashMap<String, (Vec<usize>, Vec<usize>)>,
     warnings: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
     /// Objects left to look at for the raster effects warning.
@@ -391,8 +536,18 @@ pub(crate) struct Scene<'a> {
     /// The document is a separation's plate: every color is the gray of one ink's coverage
     /// ([`Self::on_plate`]).
     plate: bool,
-    /// The gradient being painted overprints on a plate: where it is paper white it puts none of
-    /// the plate's ink down, and the plate below it is left as it is ([`Self::inked_spans`]).
+    /// The output device separates the page into inks ([`Self::in_rip`]).
+    in_rip: bool,
+    /// That page's CMYK images are separated again ([`Self::separating_cmyk_images`]).
+    separates_cmyk_images: bool,
+    /// The ink amounts of that page's CMYK images, made for the first one.
+    cmyk_images: OnceCell<CmykImages>,
+    /// The job was canceled while the plates of an image were read: nothing more is drawn, and
+    /// [`crate::print::print`] discards the page.
+    canceled: bool,
+    /// The gradient being painted overprints on a plate, or in one ink of a page that the output
+    /// device separates: where it is paper white it puts none of the plate's ink down, and the
+    /// plate below it is left as it is ([`Self::inked_spans`]).
     keep_below: bool,
     /// While a gradient along or across a stroke or a composite print job is written: a gradient
     /// that mixes a spot ink with colors written in RGB is written in process colors, without the
@@ -400,6 +555,9 @@ pub(crate) struct Scene<'a> {
     process_rgb_mixes: bool,
     /// Overprinting is on in the page's graphics state ([`Self::overprint_on`]).
     overprinting: bool,
+    /// The art being drawn is the brush art of a stroke that overprints, on a page that the output
+    /// device separates: every paint in it overprints ([`Self::brush_art`]).
+    brush_overprints: bool,
     /// The print job's fonts: type in a solid fill is shown through them (`None`: drawn as
     /// outlines).
     fonts: Option<&'a RefCell<FontJob>>,
@@ -423,6 +581,7 @@ impl<'a> Scene<'a> {
             setup: String::new(),
             spots: vec![],
             device_n: vec![],
+            device_n_inks: HashMap::new(),
             warnings: vec![],
             brushes: Default::default(),
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
@@ -441,9 +600,14 @@ impl<'a> Scene<'a> {
             painted: 0,
             undistorted_groups: false,
             plate: false,
+            in_rip: false,
+            separates_cmyk_images: false,
+            cmyk_images: OnceCell::new(),
+            canceled: false,
             keep_below: false,
             process_rgb_mixes: false,
             overprinting: false,
+            brush_overprints: false,
             fonts: None,
             used: UsedGlyphs::new(),
             used_order: vec![],
@@ -468,6 +632,24 @@ impl<'a> Scene<'a> {
     /// mixes a spot ink with colors written in RGB is in process colors, as no plate is made of it.
     pub fn on_composite(mut self, composite: bool) -> Self {
         self.process_rgb_mixes = composite;
+        self
+    }
+
+    /// This scene drawing a page that the output device separates into inks when `in_rip` is true.
+    /// Process colors are written in CMYK, gray ones too, so a plate's transfer function reaches
+    /// every process ink. An overprinting process color is written in the inks it puts down only:
+    /// painting in DeviceCMYK replaces the four process inks, those it has none of included
+    /// (PostScript Language Reference, third edition, 4.8.5).
+    pub fn in_rip(mut self, in_rip: bool) -> Self {
+        self.in_rip = in_rip;
+        self.cmyk |= in_rip;
+        self
+    }
+
+    /// This scene separating CMYK images again when `separate` is true, on a page that the output
+    /// device separates ([`crate::print::PrintJob::separate_cmyk_images`]).
+    pub fn separating_cmyk_images(mut self, separate: bool) -> Self {
+        self.separates_cmyk_images = separate;
         self
     }
 
@@ -560,6 +742,7 @@ impl<'a> Scene<'a> {
     fn process(&self, c: &Color) -> Ink {
         match *c {
             Color::Cmyk { c, m, y, k } => Ink::Process(Space::Cmyk, [c, m, y, k].map(unit)),
+            Color::Gray { k } if self.in_rip => Ink::Process(Space::Cmyk, [0.0, 0.0, 0.0, unit(k)]),
             // Grey is ink coverage; PostScript's grey is lightness.
             Color::Gray { k } => Ink::Process(Space::Gray, [unit(1.0 - k), 0.0, 0.0, 0.0]),
             _ if self.cmyk => Ink::Process(Space::Cmyk, self.cms.to_cmyk(c, self.cms.settings().intent).map(unit)),
@@ -603,7 +786,7 @@ impl<'a> Scene<'a> {
             let sw = doc.swatch(name).filter(|s| s.spot)?;
             let color = doc.linked_color(sw.paint.color()?, true);
             let cmyk = self.cms.to_cmyk(&color, self.cms.settings().intent).map(unit);
-            let colorant = self.colorant_name(name);
+            let colorant = colorant_name(doc, name, self.in_rip);
             let rgb = self.rgb_alternate(&color, &colorant);
             let spot = SpotInk { name: name.to_string(), colorant, cmyk, rgb };
             let _ = writeln!(self.setup, "/VCsp{i} [/Separation {} cvn {}] def", ps::string(&spot.colorant), spot.alternate());
@@ -634,24 +817,34 @@ impl<'a> Scene<'a> {
             return None;
         }
         let sw = self.doc.swatch(name).filter(|s| s.spot)?;
-        self.rgb_alternate(&self.doc.linked_color(sw.paint.color()?, true), &self.colorant_name(name))
+        self.rgb_alternate(&self.doc.linked_color(sw.paint.color()?, true), &colorant_name(self.doc, name, self.in_rip))
     }
 
-    /// The colorant name spot swatch `name` is written under: its own name, except that `All`
-    /// (every plate in PostScript) and `None` (no plate) become `All Spot` and `None Spot`,
-    /// numbered `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches.
-    fn colorant_name(&self, name: &str) -> String {
-        if name != "All" && name != "None" {
-            return name.to_string();
+    /// Draw with `draw` in solid paint `p`: once in its color, or, for a process color overprinting
+    /// on a page that the output device separates, once in each color space of the inks it puts
+    /// down ([`Self::overprint_passes`]), not at all when it puts none down. White that Discard
+    /// White Overprint knocks out does so in the tiles of an overprinting pattern too.
+    fn draw_solid(&mut self, p: &Paint, draw: impl Fn(&mut Self)) {
+        let Paint::Solid { color, swatch, tint } = p else { return };
+        if self.in_rip && self.overprinting && !self.overprints(true, p) {
+            let ink = self.solid(color, swatch.as_deref(), *tint);
+            self.knocked_out(|s| {
+                s.set_ink(ink);
+                draw(s);
+            });
+            return;
         }
-        let taken = |c: &str| self.doc.swatches_iter().any(|s| s.spot && s.name == c);
-        let mut colorant = format!("{name} Spot");
-        let mut n = 2;
-        while taken(&colorant) {
-            colorant = format!("{name} Spot {n}");
-            n += 1;
+        if let Some(passes) = (self.in_rip && self.overprinting).then(|| self.overprint_passes(p)).flatten() {
+            for InkPass { space, values, .. } in passes {
+                let n = values.len();
+                self.set_comps(&GradientSpace::Inks(space, n), &values);
+                draw(self);
+            }
+            return;
         }
-        colorant
+        let ink = self.solid(color, swatch.as_deref(), *tint);
+        self.set_ink(ink);
+        draw(self);
     }
 
     fn set_ink(&mut self, ink: Ink) {
@@ -673,14 +866,23 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Whether a fill or stroke of `paint` marked to overprint (`overprint`) does: not when it is
-    /// paper white with Discard White Overprint in Output (Document Setup); a spot white still
-    /// overprints ([`Self::spot_ink`]). On a plate the colors are already the plate's coverage, and
-    /// the plate's document has already turned overprinting off for each white the setting knocks
-    /// out, so white is not checked there.
+    /// Draw with `draw` while overprinting, which is on, is off.
+    fn knocked_out(&mut self, draw: impl FnOnce(&mut Self)) {
+        self.overprint_off(true);
+        draw(self);
+        self.line("true op");
+        self.overprinting = true;
+    }
+
+    /// Whether a fill or stroke of `paint` marked to overprint (`overprint`), or in the brush art of
+    /// a stroke that is ([`Self::brush_overprints`]), does: not when it is paper white with Discard
+    /// White Overprint in Output (Document Setup); a spot white still overprints
+    /// ([`Self::spot_ink`]). On a plate the colors are already the plate's coverage, and the plate's
+    /// document has already turned overprinting off for each white the setting knocks out, so white
+    /// is not checked there.
     fn overprints(&self, overprint: bool, paint: &Paint) -> bool {
         let discarded = !self.plate && self.doc.setup.discard_white_overprint && vectorcraft_doc::overprint::is_white(paint) && !self.spot_ink(paint);
-        overprint && !discarded
+        (overprint || self.brush_overprints) && !discarded
     }
 
     /// Whether `paint` is a tint above 0% of a spot swatch with a solid color, which the page writes
@@ -711,7 +913,7 @@ impl<'a> Scene<'a> {
     // ---------- objects ----------
 
     fn node(&mut self, n: &Node, force: bool) {
-        if !force && !n.visible {
+        if self.canceled || (!force && !n.visible) {
             return;
         }
         // An object at opacity 0 draws nothing; EPS has no opacity, so writing it would paint it.
@@ -777,11 +979,16 @@ impl<'a> Scene<'a> {
                         let discarded = !self.plate
                             && vectorcraft_doc::overprint::is_white(p)
                             && vectorcraft_doc::overprint::DiscardWhite::of(self.doc).discards(p);
-                        let on = self.overprint_on(n.colorize_overprints() && !discarded);
-                        // Inside an overprinting pattern fill the image overprints with its tiles.
-                        let overprinting = self.overprinting;
-                        self.colorized_image(im, blob, p, overprinting, n.colorize_opaque(), n.extras().pixelated);
-                        self.overprint_off(on);
+                        let pixelated = n.extras().pixelated;
+                        if self.in_rip && self.overprinting && discarded {
+                            self.knocked_out(|s| s.colorized_image(im, blob, p, false, n.colorize_opaque(), pixelated));
+                        } else {
+                            let on = self.overprint_on((n.colorize_overprints() || self.brush_overprints) && !discarded);
+                            // Inside an overprinting pattern fill the image overprints with its tiles.
+                            let overprinting = self.overprinting;
+                            self.colorized_image(im, blob, p, overprinting, n.colorize_opaque(), pixelated);
+                            self.overprint_off(on);
+                        }
                     }
                     _ => self.image(ImageKey::Placed(im.key.clone()), blob, (im.width, im.height), im.xf, n.extras().pixelated),
                 }
@@ -973,12 +1180,10 @@ impl<'a> Scene<'a> {
         let on = self.overprint_on(overprint);
         match p {
             Paint::None => {}
-            Paint::Solid { color, swatch, tint } => {
-                let ink = self.solid(color, swatch.as_deref(), *tint);
-                self.set_ink(ink);
-                push_path(&mut self.body, bp);
-                self.body.push_str(fill_op(rule));
-            }
+            Paint::Solid { .. } => self.draw_solid(p, |s| {
+                push_path(&mut s.body, bp);
+                s.body.push_str(fill_op(rule));
+            }),
             _ => {
                 self.line("q");
                 push_path(&mut self.body, bp);
@@ -998,7 +1203,7 @@ impl<'a> Scene<'a> {
         if stop.plates.is_some() {
             self.warn("a contour gradient's first-stop fallback cannot preserve mixed inks");
         }
-        let (body, setup, spots) = (self.body.len(), self.setup.len(), self.spots.len());
+        let (body, setup, spots, device_n) = (self.body.len(), self.setup.len(), self.spots.len(), self.device_n.len());
         let ink = self.solid(&stop.color, stop.swatch.as_deref(), stop.tint);
         if self.plate && overprint && matches!(ink, Ink::Process(space, values) if space.paper(&values[..space.n()])) {
             self.warn("a contour gradient could not be rasterized and its first stop puts no ink on the plate");
@@ -1006,15 +1211,17 @@ impl<'a> Scene<'a> {
         }
         let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
         let on = self.overprint_on(self.overprints(overprint, &paint));
-        self.set_ink(ink);
-        push_path(&mut self.body, bp);
-        self.body.push_str(fill_op(rule));
+        self.draw_solid(&paint, |s| {
+            push_path(&mut s.body, bp);
+            s.body.push_str(fill_op(rule));
+        });
         self.overprint_off(on);
         if self.size() > self.max_body {
-            // Keep the other rows and discard any spot definition introduced by this fallback.
+            // Keep the other rows and discard any ink definition introduced by this fallback.
             self.body.truncate(body);
             self.setup.truncate(setup);
             self.spots.truncate(spots);
+            self.device_n.truncate(device_n);
             self.warn("a contour gradient was left out because its first-stop fallback exceeds the EPS page size limit");
             return;
         }
@@ -1040,23 +1247,45 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
                 Some(def) => {
-                    for inst in def.instances_in(*xf, area) {
-                        self.node(&inst, true);
+                    let tiles = def.instances_in(*xf, area);
+                    if tiles.is_empty() && def.exceeds_tile_limit(*xf, area) {
+                        self.dense_pattern(def, bounds, area);
+                    }
+                    let slices = vectorcraft_effects::TileSlices::new(doc, def, *xf, Vec2::ZERO);
+                    for inst in &tiles {
+                        // A full page takes no more tiles, so their symbols are not cut either.
+                        let cut = if self.size() < self.max_body { slices.cut(inst) } else { None };
+                        self.node(cut.as_ref().unwrap_or(inst), true);
                     }
                 }
                 None if self.plate => self.warn(MISSING_PATTERN_OFF_PLATE),
                 None => {
                     self.warn(MISSING_PATTERN);
-                    self.set_ink(Ink::Process(Space::Gray, [0.5, 0.0, 0.0, 0.0]));
-                    self.rect_fill(area);
+                    self.draw_solid(&Paint::solid(Color::Gray { k: 0.5 }), |s| s.rect_fill(area));
                 }
             },
-            Paint::Solid { color, swatch, tint } => {
-                let ink = self.solid(color, swatch.as_deref(), *tint);
-                self.set_ink(ink);
-                self.rect_fill(area);
-            }
+            Paint::Solid { .. } => self.draw_solid(p, |s| s.rect_fill(area)),
             Paint::None => {}
+        }
+    }
+
+    /// Fill `area` with one paint for pattern `def`, which needs more tiles than a fill places.
+    fn dense_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect) {
+        match def.stand_in_paint(self.plate) {
+            Some((Paint::None, _)) => {}
+            // Gray on a plate is the plate's own ink, which the art may not use.
+            None if self.plate => self.warn(PATTERN_OFF_PLATE),
+            found => {
+                self.warn(PATTERN_TILES);
+                let (p, overprint) = found.unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+                // Overprinting paper white puts no ink on the plate.
+                if self.plate && (overprint || self.keep_below) && vectorcraft_doc::overprint::is_white(&p) {
+                    return;
+                }
+                let on = self.overprint_on(self.overprints(overprint, &p));
+                self.paint_area(&p, bounds, area);
+                self.overprint_off(on);
+            }
         }
     }
 
@@ -1097,6 +1326,8 @@ impl<'a> Scene<'a> {
             return;
         }
         let w = stroke::for_writer(bp, rule, st);
+        // Type's bounds leave out an underline under trailing spaces.
+        let reach = w.reach(st, bounds.union(bp.bounding_box()));
         let sided = match w.side {
             Some(StrokeAlign::Inside) => {
                 self.line("q");
@@ -1105,10 +1336,11 @@ impl<'a> Scene<'a> {
                 true
             }
             Some(StrokeAlign::Outside) => {
-                // Everything outside the path: a frame around all the stroke reaches plus the
-                // path, even-odd.
-                let mut outside = w.reach(st, bounds).inflate(1.0, 1.0).to_path(0.1);
-                outside.extend(bp.iter());
+                // Everything outside the path, in a frame around all the stroke reaches.
+                let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0));
+                if !exact {
+                    self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
+                }
                 self.line("q");
                 push_path(&mut self.body, &outside);
                 self.body.push_str(clip_op(FillRule::EvenOdd));
@@ -1121,18 +1353,16 @@ impl<'a> Scene<'a> {
                 let on = self.overprint_on(overprint);
                 self.line_style(st, *width);
                 match &st.paint {
-                    Paint::Solid { color, swatch, tint } => {
-                        let ink = self.solid(color, swatch.as_deref(), *tint);
-                        self.set_ink(ink);
-                        push_path(&mut self.body, bp);
-                        self.line("S");
-                    }
+                    p @ Paint::Solid { .. } => self.draw_solid(p, |s| {
+                        push_path(&mut s.body, bp);
+                        s.line("S");
+                    }),
                     p => {
                         // A gradient within the stroke: the stroke's outline as a clip.
                         self.line("q");
                         push_path(&mut self.body, bp);
                         self.line("strokepath W");
-                        self.paint_overprinting(overprint, p, paint_bounds, w.reach(st, bounds));
+                        self.paint_overprinting(overprint, p, paint_bounds, reach);
                         self.line("Q");
                     }
                 }
@@ -1253,23 +1483,33 @@ impl<'a> Scene<'a> {
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
         budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
-        let (art, _) = vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, plate, Default::default(), &mut budget);
+        // On a page that the output device separates, brush colors separate as the art's do, once,
+        // from the paint the stroke was given, and all of an overprinting stroke's art overprints.
+        let convert = doc.brush_plate.as_ref().filter(|_| self.in_rip);
+        let given = convert.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
+        let source = given.as_ref().unwrap_or(st);
+        let (art, _) = vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, source, plate, Default::default(), &mut budget);
         if budget.left_out {
             self.warn(BRUSH_ART_LEFT_OUT);
         }
         self.note_item(st.opacity, st.blend);
         self.nest += 1;
-        for piece in &art {
-            self.node(piece, false);
+        let overprints = std::mem::replace(&mut self.brush_overprints, self.in_rip && st.overprint);
+        for mut piece in art {
+            if let Some(convert) = convert {
+                convert.convert(&mut piece);
+            }
+            self.node(&piece, false);
         }
+        self.brush_overprints = overprints;
         self.nest -= 1;
         true
     }
 
     // ---------- type ----------
 
-    /// Type as glyph outlines: the object's own fills and strokes below and above the
-    /// characters, each run's fill and stroke in text space.
+    /// Type as glyph outlines with their underline and strikethrough bars: the object's own fills
+    /// and strokes below and above the characters, each run's fill and stroke in text space.
     fn text(&mut self, n: &Node, t: &TextObject) {
         if !invertible(t.xf) {
             return;
@@ -1286,9 +1526,13 @@ impl<'a> Scene<'a> {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
         let tb = t.xf.transform_rect_bbox(layout.bounds);
+        let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty()).then(|| {
             let mut all = layout.to_bezpath();
+            for (_, bar) in &bars {
+                all.extend(bar.iter());
+            }
             all.apply_affine(t.xf);
             all
         });
@@ -1302,6 +1546,7 @@ impl<'a> Scene<'a> {
         self.region = t.xf.inverse().transform_rect_bbox(region);
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
+        let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             // With the job's fonts, a run in a solid fill shows its glyphs through them; `art`
@@ -1326,11 +1571,12 @@ impl<'a> Scene<'a> {
                     self.node(&art, true);
                 }
             }
-            // Ruby (furigana) glyphs in their base text's run's paint, as the canvas draws them.
-            for (_, g) in ruby.of(i) {
-                bp.extend(g.outline.iter());
+            // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
+            // strikethrough bars, as the canvas draws them.
+            for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
+                bp.extend(outline.iter());
                 if fonts.is_some() {
-                    art.extend(g.outline.iter());
+                    art.extend(outline.iter());
                 }
             }
             if bp.elements().is_empty() {
@@ -1393,13 +1639,16 @@ impl<'a> Scene<'a> {
     /// job's fonts in solid paint `p`: each glyph at its own place, through a font made for its
     /// size and slant.
     fn show(&mut self, glyphs: &[(usize, f64, &vectorcraft_text::PositionedGlyph)], p: &Paint, overprint: bool) {
-        let Paint::Solid { color, swatch, tint } = p else { return };
         if glyphs.is_empty() {
             return;
         }
         let on = self.overprint_on(overprint);
-        let ink = self.solid(color, swatch.as_deref(), *tint);
-        self.set_ink(ink);
+        self.draw_solid(p, |s| s.show_glyphs(glyphs));
+        self.overprint_off(on);
+    }
+
+    /// The operators that show `glyphs` ([`Self::show`]) in the current color.
+    fn show_glyphs(&mut self, glyphs: &[(usize, f64, &vectorcraft_text::PositionedGlyph)]) {
         let mut current: Option<(String, [f64; 4])> = None;
         for (face, upem, g) in glyphs {
             // Font units (y up) → text space: the glyph's own map after the flip to y down.
@@ -1418,7 +1667,6 @@ impl<'a> Scene<'a> {
             push_nums(&mut self.body, &[e, f]);
             let _ = writeln!(self.body, "moveto <{:02x}> show", g.gid & 0xff);
         }
-        self.overprint_off(on);
     }
 
     // ---------- gradients ----------
@@ -1489,6 +1737,18 @@ impl<'a> Scene<'a> {
                 }
             }
         }
+        // On a page that the output device separates, a stop in Registration prints on every plate:
+        // the document's spot inks take part too, but one named like a process ink prints on that
+        // ink's plate.
+        let registration =
+            |s: &vectorcraft_color::GradientStop| self.in_rip && s.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION) && s.tint > 0.0;
+        if g.stops.iter().zip(&reached).any(|(s, &r)| r && registration(s)) {
+            for n in doc.spot_ink_names() {
+                if !names.contains(&n) && vectorcraft_doc::inks::spot_color(doc, &n).is_some() {
+                    names.push(n);
+                }
+            }
+        }
         if names.is_empty() {
             return None;
         }
@@ -1514,6 +1774,7 @@ impl<'a> Scene<'a> {
             let mut v = vec![0.0; 4 + names.len()];
             match spot_of(s) {
                 _ if !r => {}
+                _ if self.in_rip && s.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION) => v.fill(unit(s.tint)),
                 Some(n) => {
                     if let Some(i) = names.iter().position(|m| *m == n) {
                         v[4 + i] = unit(s.tint);
@@ -1589,15 +1850,17 @@ impl<'a> Scene<'a> {
         }
         let mut colorants: Vec<String> = process.iter().map(|&i| PROCESS_PLATES[i].to_string()).collect();
         let mut weights: Vec<[f32; 4]> = process.iter().map(|&i| [0, 1, 2, 3].map(|j| if i == j { 1.0 } else { 0.0 })).collect();
-        let spots: Vec<String> = names.iter().map(|n| self.colorant_name(n)).collect();
+        let spots: Vec<String> = names.iter().map(|n| colorant_name(self.doc, n, self.in_rip)).collect();
         for (i, name) in spots.iter().enumerate() {
             if PROCESS_PLATES.contains(&name.as_str()) || name == "All" || name == "None" || spots[..i].contains(name) {
                 return None;
             }
         }
+        let mut spot_inks = vec![];
         let mut lights: Vec<[f32; 3]> = vec![];
         for name in names {
             let i = self.spot_space(name)?;
+            spot_inks.push(i);
             let spot = self.spots.get(i)?;
             colorants.push(spot.colorant.clone());
             weights.push(spot.cmyk);
@@ -1643,7 +1906,27 @@ impl<'a> Scene<'a> {
                 i
             }
         };
-        Some(GradientSpace::Inks(format!("VCdn{i}"), n))
+        let space = format!("VCdn{i}");
+        // A name can be defined again: `contour_fallback` drops the definitions of art left out.
+        self.device_n_inks.insert(space.clone(), (process.to_vec(), spot_inks));
+        Some(GradientSpace::Inks(space, n))
+    }
+
+    /// The color space of component `i` of `space` alone, when `space` holds several inks.
+    fn ink_space(&mut self, space: &GradientSpace, i: usize) -> Option<GradientSpace> {
+        let name = match space {
+            GradientSpace::Process(Space::Cmyk) => self.process_separation(i),
+            // Spot inks written in RGB: a page that the output device separates is in CMYK.
+            GradientSpace::Process(_) | GradientSpace::Overprint(_) => return None,
+            GradientSpace::Inks(name, _) => {
+                let (process, spots) = self.device_n_inks.get(name)?;
+                match process.get(i).copied() {
+                    Some(ink) => self.process_separation(ink),
+                    None => format!("VCsp{}", spots.get(i - process.len())?),
+                }
+            }
+        };
+        Some(GradientSpace::Inks(name, 1))
     }
 
     /// The process color space a gradient's stops are written in, and its stops in it (midpoints
@@ -1707,25 +1990,52 @@ impl<'a> Scene<'a> {
             return self.gradient(&paint, bounds, area);
         }
         let (space, stops) = self.gradient_stops(&g.gradient);
+        if !(self.in_rip && self.overprinting) {
+            return self.gradient_in(g, &geom, area, &space, &stops);
+        }
+        // Overprinting on a page that the output device separates, it leaves the ink below where
+        // it puts none down, as on a plate.
+        let keep = std::mem::replace(&mut self.keep_below, true);
+        if space.n() == 1 {
+            self.gradient_in(g, &geom, area, &space, &stops);
+        }
+        // In each ink it puts down alone: DeviceCMYK replaces all four process inks, and a DeviceN
+        // space all of its own.
+        for i in (0..space.n()).filter(|&i| space.n() > 1 && stops.iter().any(|(_, c)| c.get(i).is_some_and(|v| *v > 0.0))) {
+            let Some(ink) = self.ink_space(&space, i) else { continue };
+            let amounts: Stops = stops.iter().map(|(o, c)| (*o, vec![c.get(i).copied().unwrap_or(0.0)])).collect();
+            self.gradient_in(g, &geom, area, &ink, &amounts);
+        }
+        self.keep_below = keep;
+    }
+
+    /// [`Self::gradient`] placed as `geom`, with its stops `stops` in `space`.
+    fn gradient_in(
+        &mut self,
+        g: &GradientPaint,
+        geom: &vectorcraft_color::GradientGeom,
+        area: Rect,
+        space: &GradientSpace,
+        stops: &[(f64, Vec<f32>)],
+    ) {
         if !stops.windows(2).any(|w| w[1].0 > w[0].0) {
             if let Some((_, c)) = stops.first().filter(|(_, c)| !(self.keep_below && space.paper(c))) {
-                self.set_comps(&space, c);
+                self.set_comps(space, c);
                 self.rect_fill(area);
             }
             return;
         }
-        let space = &space;
         let smooth = self.o.level == Level::Three && !self.o.compatible_gradients;
-        let spans = if g.gradient.kind == GradientKind::Conic { None } else { self.inked_spans(space, &stops, smooth) };
+        let spans = if g.gradient.kind == GradientKind::Conic { None } else { self.inked_spans(space, stops, smooth) };
         match g.gradient.kind {
-            GradientKind::Conic => self.conic_steps(&geom, area, space, &stops, &g.gradient),
+            GradientKind::Conic => self.conic_steps(geom, area, space, stops, &g.gradient),
             GradientKind::Diamond => {
                 // Its levels are diamonds about the center, the square's edge at 1.
                 let Some(frame) = geom.diamond_frame() else {
                     // Without a frame it is its color at 1 everywhere; overprinting on a plate,
                     // paper white there leaves the ink below.
-                    if !(self.keep_below && frameless_color(&stops).is_some_and(|c| space.paper(c))) {
-                        self.diamond_quadrants(&geom, area, space, &stops, smooth);
+                    if !(self.keep_below && frameless_color(stops).is_some_and(|c| space.paper(c))) {
+                        self.diamond_quadrants(geom, area, space, stops, smooth);
                     }
                     return;
                 };
@@ -1734,12 +2044,12 @@ impl<'a> Scene<'a> {
                     self.line("q");
                     let clipped = self.clip_rings(spans, area.inflate(1.0, 1.0), level);
                     if clipped {
-                        self.diamond_quadrants(&geom, area, space, &stops, smooth);
+                        self.diamond_quadrants(geom, area, space, stops, smooth);
                     }
                     self.line("Q");
                     return;
                 }
-                self.diamond_quadrants(&geom, area, space, &stops, smooth);
+                self.diamond_quadrants(geom, area, space, stops, smooth);
             }
             GradientKind::Radial => {
                 let r = geom.length().max(1e-6);
@@ -1753,9 +2063,9 @@ impl<'a> Scene<'a> {
                 let level = |t: f64| (t > 0.0).then(|| kurbo::Circle::new(f + (c - f) * t, r * t).to_path(0.01));
                 if spans.as_ref().is_none_or(|spans| self.clip_rings(spans, local.inflate(1.0, 1.0), level)) {
                     if smooth {
-                        self.shading(3, space, &[f.x, f.y, 0.0, c.x, c.y, r], &stops);
+                        self.shading(3, space, &[f.x, f.y, 0.0, c.x, c.y, r], stops);
                     } else {
-                        self.radial_steps(f, c, r, local, space, &stops);
+                        self.radial_steps(f, c, r, local, space, stops);
                     }
                 }
                 self.line("Q");
@@ -1768,11 +2078,11 @@ impl<'a> Scene<'a> {
                 if let Some(spans) = &spans {
                     self.line("q");
                     if self.clip_strips(spans, s, e, area) {
-                        self.linear(s, e, area, space, &stops, smooth);
+                        self.linear(s, e, area, space, stops, smooth);
                     }
                     self.line("Q");
                 } else {
-                    self.linear(s, e, area, space, &stops, smooth);
+                    self.linear(s, e, area, space, stops, smooth);
                 }
             }
         }
@@ -2075,9 +2385,18 @@ impl<'a> Scene<'a> {
         }
         let scale = self.doc.raster_effects_ppi / 72.0;
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-        let Some(mut raster) =
-            vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
-        else {
+        let sampled = |channels: &dyn Fn(&Color) -> [f32; 3]| {
+            vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, channels).ok()
+        };
+        // On a page that the output device separates, the samples are inks: cyan, magenta and
+        // yellow here, black in a raster of its own.
+        let (cms, intent) = (self.cms.clone(), self.cms.settings().intent);
+        let inks = |c: &Color| cms.to_cmyk(c, intent).map(unit);
+        let cmy = |c: &Color| {
+            let [c, m, y, _] = inks(c);
+            [c, m, y]
+        };
+        let Some(mut raster) = sampled(if self.in_rip { &cmy } else { &Color::to_rgb })? else {
             return Some(());
         };
         if self.plate && overprint {
@@ -2098,7 +2417,15 @@ impl<'a> Scene<'a> {
         if !invertible(place) {
             return None;
         }
-        let image = self.encode_image(&raster.rgba, raster.width.into(), raster.height.into())?;
+        let (width, height) = (raster.width.into(), raster.height.into());
+        let image = if self.in_rip {
+            let black = sampled(&|c| [inks(c)[3]; 3])??;
+            let cells = raster.rgba.as_chunks::<4>().0.iter().zip(black.rgba.as_chunks::<4>().0);
+            let samples: Vec<u8> = cells.flat_map(|([c, m, y, a], [k, ..])| [*c, *m, *y, *k, *a]).collect();
+            self.encode_inks(&samples, width, height)?
+        } else {
+            self.encode_image(&raster.rgba, width, height)?
+        };
         // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
         // rectangular image never puts down paper in the corners or through a hole.
         let mask = if self.o.level == Level::Two {
@@ -2112,6 +2439,9 @@ impl<'a> Scene<'a> {
             None
         };
         let on = self.overprint_on(overprint);
+        if self.in_rip && self.overprinting {
+            self.warn(IMAGE_GRADIENTS_KNOCK_OUT);
+        }
         if let Some(mask) = &mask {
             self.line("q");
             self.clip_path(mask, FillRule::NonZero);
@@ -2149,6 +2479,9 @@ impl<'a> Scene<'a> {
         if self.size().saturating_add(64) > self.max_body {
             self.warn(TOO_LARGE);
             return;
+        }
+        if self.in_rip && self.overprinting {
+            self.warn(IMAGE_GRADIENTS_KNOCK_OUT);
         }
         let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_FIELD_PX / long);
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_FIELD_PX) as u16;
@@ -2319,7 +2652,19 @@ impl<'a> Scene<'a> {
                 {
                     self.encodes += 1;
                 }
-                let code = self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height()));
+                if self.in_rip && blob.is_some_and(|b| !b.spot_plates().is_empty()) {
+                    self.warn(DCS_SPOTS);
+                }
+                let Ok(plates) = blob.filter(|_| self.in_rip).map_or(Ok(None), ImageBlob::separated_cancellable) else {
+                    self.canceled = true;
+                    return;
+                };
+                let inks = if plates.is_none() { blob.and_then(|b| self.cmyk_samples(b)) } else { None };
+                let code = match (plates, inks) {
+                    (Some(plates), _) => self.encode_plates(&plates),
+                    (None, Some((samples, w, h))) => self.encode_inks(&samples, w, h),
+                    (None, None) => self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height())),
+                };
                 let code = if pixelated { code.map(ImageCode::pixelated) } else { code };
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
@@ -2337,6 +2682,49 @@ impl<'a> Scene<'a> {
         if let Some(i) = encoded {
             self.place_image(i, place);
         }
+    }
+
+    /// CMYK image `blob` on a page that the output device separates, as the pixels of
+    /// [`Self::encode_inks`] with their width and height. `None` on other pages, and for images that
+    /// hold no ink amounts or are too large, which [`Self::decode_image`] reads or reports.
+    fn cmyk_samples(&mut self, blob: &ImageBlob) -> Option<(Vec<u8>, u32, u32)> {
+        let (w, h) = if self.in_rip { blob.header_size()? } else { return None };
+        if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+            return None;
+        }
+        let images = self.cmyk_images.get_or_init(|| CmykImages::new(self.cms.clone(), self.cms.settings().intent, self.separates_cmyk_images));
+        let (inks, warning) = images.read(blob)?;
+        if let Some(w) = warning {
+            self.warn(w);
+        }
+        let samples = inks.data.as_chunks::<4>().0.iter().flat_map(|[c, m, y, k]| [*c, *m, *y, *k, 255]).collect();
+        Some((samples, inks.width, inks.height))
+    }
+
+    /// The plates of a placed DCS file as one CMYK image: its process plates as they are, over them
+    /// its spot plates in process colors, the document's swatch of the ink's name when it has one.
+    fn encode_plates(&mut self, plates: &Separated) -> Option<ImageCode> {
+        if u64::from(plates.width) * u64::from(plates.height) > MAX_IMAGE_PIXELS {
+            self.warn(LARGE_IMAGE);
+            return None;
+        }
+        let (doc, cms) = (self.doc, self.cms.clone());
+        let intent = cms.settings().intent;
+        let equivalent = |p: &InkPlate| match doc.swatch(&p.name).and_then(|w| Some((w.paint.color()?, w.spot))) {
+            Some((c, spot)) => {
+                // The document's conversion separates a CMYK color again without Preserve Numbers.
+                let fill = Paint::solid(doc.linked_color(c, spot));
+                let mut swatch = Node::path(NodeId(0), PathData::default(), Appearance::basic(fill, Paint::None, 0.0));
+                if let Some(plate) = &doc.brush_plate {
+                    plate.convert(&mut swatch);
+                }
+                swatch.appearance.fill_paint().color().map_or(p.cmyk, |c| cms.to_cmyk(&c, intent).map(unit))
+            }
+            None => p.cmyk,
+        };
+        let [c, m, y, k] = vectorcraft_color::cms::PROCESS_PLATES.map(|plate| plates.coverage_as(plate, &|_| false, &equivalent));
+        let samples: Vec<u8> = c.iter().zip(&m).zip(y.iter().zip(&k)).flat_map(|((c, m), (y, k))| [*c, *m, *y, *k, 255]).collect();
+        self.encode_inks(&samples, plates.width, plates.height)
     }
 
     /// Keep `code` for the placements that draw it: its index in `codes`.
@@ -2390,11 +2778,11 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// The color spaces an overprinting colorized image of `paint` is drawn in, each with the
-    /// amounts of its inks, when `paint` is a CMYK or gray process color (gray is black ink): at
-    /// Level 3 one DeviceN space of the process inks it puts down, at Level 2 a Separation space
-    /// for each of them. No pass when it puts no ink down. `None` for another paint, which is drawn
-    /// as it is without overprinting.
+    /// The color spaces an overprinting colorized image of `paint`, or art in that solid paint on a
+    /// page that the output device separates, is drawn in, each with the amounts of its inks, when
+    /// `paint` is a CMYK or gray process color (gray is black ink): at Level 3 one DeviceN space of
+    /// the process inks it puts down, at Level 2 a Separation space for each of them. No pass when
+    /// it puts no ink down. `None` for another paint, which is drawn as it is without overprinting.
     fn overprint_passes(&mut self, paint: &Paint) -> Option<Vec<InkPass>> {
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let c = match self.solid(color, swatch.as_deref(), *tint) {
@@ -2650,7 +3038,8 @@ impl<'a> Scene<'a> {
         std::mem::replace(&mut self.body, body)
     }
 
-    /// Image `blob` as RGBA pixels; `None` (with a warning) when it can't be written.
+    /// Image `blob` as RGBA pixels in sRGB, converted from the profile it embeds; `None` (with a
+    /// warning) when it can't be written.
     fn decode_image(&mut self, blob: Option<&ImageBlob>) -> Option<image::RgbaImage> {
         let too_large = |w: u32, h: u32| w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS;
         if blob.is_some_and(|b| vectorcraft_doc::header_size(&b.bytes).is_some_and(|(w, h)| too_large(w, h))) {
@@ -2658,7 +3047,8 @@ impl<'a> Scene<'a> {
             return None;
         }
         let Some(img) = blob.and_then(|blob| {
-            vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8)).ok().flatten().map(|(img, _)| img)
+            let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8)).ok()??;
+            Some(vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()))
         }) else {
             self.warn(UNDECODED);
             return None;
@@ -2791,7 +3181,7 @@ impl<'a> Scene<'a> {
 /// height, and with `opaque` the pixels' own alpha (`None` when every pixel is opaque). An opaque
 /// image keeps darkness separate from alpha so conversion precedes flattening over paper.
 /// Another image's coverage is also its alpha, so it has none of its own.
-fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
+pub(crate) fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
     if !opaque {
         return blob.coverage().map(|(w, h, coverage)| (w, h, coverage, None));
     }

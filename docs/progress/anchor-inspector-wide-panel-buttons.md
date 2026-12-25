@@ -1,0 +1,1 @@
+The Anchor Inspector's full-width buttons (Make Smooth, Make Corner, Equalize Handles, Remove Points, Keep Shape, Apply to Selected Anchors and Set Corners…) end inside the panel at every width, at the same edge as the fields above them. In a wide panel they ran past the right edge and were cut off.

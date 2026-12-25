@@ -3,8 +3,10 @@
 //! CMYK images are drawn from their inks, and an image without a usable gray or RGB profile keeps
 //! its samples as they are.
 
+use std::sync::Arc;
+
 use image::DynamicImage;
-use vectorcraft_color::cms::{IccProfile, Intent};
+use vectorcraft_color::cms::{Cms, IccProfile, Intent};
 
 /// The converter processes this many pixels at a time.
 const RUN: usize = 4096;
@@ -35,6 +37,15 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
     let space = if color { *b"RGB " } else { *b"GRAY" };
     let icc = icc.filter(|icc| crate::cmyk::valid_icc(icc, space))?;
     Some((icc, IccProfile::from_bytes(None, icc).ok()?))
+}
+
+/// The color settings that turn the inks of a file into RGB: the active ones, with `icc`, the
+/// profile the file embeds, as their CMYK space when it is a well-formed CMYK profile
+/// ([`crate::cmyk::valid_icc`]) with a usable transform. The active ones alone otherwise.
+pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
+    let active = vectorcraft_color::cms::active();
+    let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
+    own.map_or(active, Arc::new)
 }
 
 /// How image-derived artwork reads RGB or gray samples in the active document. A matching

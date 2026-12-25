@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use vectorcraft_color::Swatch;
 use vectorcraft_color::cms::{Cms, CmykLut, lab};
 use vectorcraft_doc::cmyk::Inks;
-use vectorcraft_doc::{ImageBlob, ImageObject};
+use vectorcraft_doc::{ImageBlob, ImageObject, WidthProfile};
 
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
@@ -1393,10 +1393,10 @@ fn trace_with_limits(
         #[cfg(test)]
         CMYK_DECODES.with(|n| n.set(n.get() + 1));
         let decoded = if cmyk_canvas_size(&c.blob) {
-            vectorcraft_doc::cmyk::extra_samples_tiff_inks(&c.blob.bytes)
-                .map_err(|e| EngineError::Other(e.into()))?
-                .map(|(inks, alpha)| (inks, Some(alpha)))
-                .or_else(|| c.blob.cmyk().map(|inks| (inks, None)))
+            match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&c.blob.bytes).map_err(|e| EngineError::Other(e.into()))? {
+                Some((inks, alpha)) => Some((inks, Some(alpha))),
+                None => c.blob.try_cmyk().map_err(|e| EngineError::Other(e.to_string()))?.map(|inks| (inks, None)),
+            }
         } else {
             None
         };
@@ -1582,6 +1582,55 @@ fn outlined_seam(tp: &mut tr::TracedPath) {
     if let Some(width) = tp.stroke.take() {
         tp.path = craft_pathops::outline_stroke(&tp.path, width, craft_pathops::Cap::Butt, craft_pathops::Join::Round, 4.0);
     }
+}
+
+/// How far (raster pixels) a side of a traced stroke's width profile may stray from the width traced.
+const PROFILE_SLACK: f64 = 0.15;
+
+/// The width profile of the traced stroke `tp` (`None` for one width), with few enough points to
+/// edit. `xf` takes raster pixels to the document. Unless it scales `alike` in every direction,
+/// some parts of the path grow more than others, and the widths keep their places on it.
+fn traced_profile(tp: &tr::TracedPath, xf: craft_geom::Affine, alike: bool) -> Result<Option<WidthProfile>> {
+    let Some(width) = tp.stroke.filter(|_| !tp.widths.is_empty()) else { return Ok(None) };
+    let places = if alike { vec![] } else { tp.path.subpaths.first().map(|sp| moved_places(sp, xf)).unwrap_or_default() };
+    let place = |t: f64| {
+        let i = places.partition_point(|p| p.0 < t);
+        match (i.checked_sub(1).and_then(|i| places.get(i)), places.get(i)) {
+            (Some(&(a, x)), Some(&(b, y))) if b > a => x + (y - x) * (t - a) / (b - a),
+            // The ends stay where they are.
+            _ => t,
+        }
+    };
+    let sides: Vec<_> = tp.widths.iter().map(|&(t, factor)| (place(t), factor, factor)).collect();
+    // Half of a stroke's width is on each side of its path.
+    crate::cmd::addons::sparse_profile(&sides, PROFILE_SLACK / (width / 2.0)).map(Some)
+}
+
+/// Points along `sp`, each by its share of the path's length before and after `xf`.
+fn moved_places(sp: &craft_geom::SubPath, xf: craft_geom::Affine) -> Vec<(f64, f64)> {
+    use craft_geom::ParamCurve;
+    /// Enough for a traced curve, which turns less than half way round.
+    const STEPS: usize = 32;
+    let (mut before, mut after) = (0.0, 0.0);
+    let mut places = vec![(0.0, 0.0)];
+    for i in 0..sp.segment_count() {
+        let c = sp.segment(i);
+        let mut last = c.p0;
+        for k in 1..=STEPS {
+            let p = c.eval(k as f64 / STEPS as f64);
+            before += last.distance(p);
+            after += (xf * last).distance(xf * p);
+            last = p;
+            places.push((before, after));
+        }
+    }
+    if !(before > 0.0 && after > 0.0 && before.is_finite() && after.is_finite()) {
+        return vec![];
+    }
+    for p in &mut places {
+        *p = (p.0 / before, p.1 / after);
+    }
+    places
 }
 
 /// An Image Trace made away from its command, off the UI thread (#3098). [`TraceRun::prepare`]
@@ -1772,6 +1821,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let mut traced = Vec::with_capacity(res.paths.len());
         for tp in res.paths {
             let paint = paint_of(&tp);
+            let profile = traced_profile(&tp, xf, seam_unit.is_some())?;
             let path = tp.path.transformed(xf);
             let mut n = shape_node(d, path, None);
             // Shapes: a path the tracer found to be a shape is that live shape.
@@ -1786,6 +1836,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                     items: vec![AppearanceItem::Stroke(StrokeLayer {
                         cap: if tp.square_caps { LineCap::Square } else { LineCap::Round },
                         join: LineJoin::Round,
+                        profile,
                         ..StrokeLayer::new(paint, width * unit)
                     })],
                     ..Default::default()
@@ -3486,6 +3537,7 @@ mod cmyk_tests {
             color,
             pixels: 1,
             stroke: None,
+            widths: vec![],
             shape: None,
             gradient,
             square_caps: false,
@@ -3503,6 +3555,37 @@ mod cmyk_tests {
         for stop in &paint.gradient.stops {
             assert!(matches!(stop.color, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k } if k > 0.0), "{:?}", stop.color);
         }
+    }
+
+    #[test]
+    fn a_traced_width_profile_keeps_its_places_on_a_stretched_image() {
+        // Two sides of a square, narrowest at the corner.
+        let mut path = craft_geom::BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((100.0, 0.0));
+        path.line_to((100.0, 100.0));
+        let tp = tr::TracedPath {
+            path: craft_geom::PathData::from_bezpath(&path),
+            color: [0; 3],
+            pixels: 1,
+            stroke: Some(10.0),
+            widths: vec![(0.0, 1.0), (0.5, 0.25), (1.0, 0.75)],
+            shape: None,
+            gradient: None,
+            square_caps: false,
+        };
+        let narrowest = |xf: craft_geom::Affine, alike: bool| {
+            let points = super::traced_profile(&tp, xf, alike).unwrap().unwrap().points;
+            assert_eq!((points[0], points[points.len() - 1]), ((0.0, 1.0, 1.0), (1.0, 0.75, 0.75)));
+            points.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap()
+        };
+        assert_eq!(narrowest(craft_geom::Affine::scale(2.0), true), (0.5, 0.25, 0.25));
+        // The side three times as long takes three quarters of the path.
+        let (t, left, right) = narrowest(craft_geom::Affine::scale_non_uniform(3.0, 1.0), false);
+        assert!((t - 0.75).abs() < 1e-6 && left == 0.25 && right == 0.25, "{t} {left} {right}");
+        // A stroke of one width has no profile.
+        let even = tr::TracedPath { widths: vec![], ..tp.clone() };
+        assert!(super::traced_profile(&even, craft_geom::Affine::IDENTITY, true).unwrap().is_none());
     }
 
     #[test]

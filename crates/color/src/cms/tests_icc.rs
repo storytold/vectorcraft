@@ -797,16 +797,16 @@ fn relative_colorimetric_maps_black_to_the_black_of_the_perceptual_table() {
 }
 
 /// The file of a built-in press has the black of that press, though its version 4 tables start at
-/// zero and not at the reference medium's black. So has one of an earlier version, with somewhat
-/// different tables.
+/// zero and not at the reference medium's black. So has a file whose inks show as somewhat different
+/// colors, which is not recognized as that press.
 #[test]
 fn the_file_of_a_builtin_press_keeps_its_black() {
     let rel = Intent::RelativeColorimetric;
     let current = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    let mut earlier = current.clone();
+    let mut similar = current.clone();
     let slightly = craft_cms::Curve::Gamma(1.001);
-    earlier.b2a[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 4]));
-    for (file, profile, same) in [("current", current, true), ("earlier", earlier, false)] {
+    similar.a2b[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 3]));
+    for (file, profile, same) in [("current", current, true), ("similar", similar, false)] {
         let press = IccProfile::from_profile(None, profile).unwrap();
         assert_eq!(press.builtin_cmyk().is_some(), same, "{file}");
         let printed = |inks: &[f32]| lab::srgb_to_lab(press.to_srgb(inks, rel).unwrap()).l;
@@ -844,8 +844,11 @@ fn inks_stay_as_they_are_between_spaces_with_one_profile() {
     for gamma in [0.8, 1.3] {
         let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
         profile.description = "Bent".into();
-        let [l, a, b] = [gamma, 1.0, 1.0].map(craft_cms::Curve::Gamma);
-        profile.b2a[1].as_mut().unwrap().stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![l, a, b]));
+        // Bent in the table's own input curves: a file has no room for curves before them.
+        let table = profile.b2a[1].as_mut().unwrap();
+        let Some(craft_cms::pipeline::Stage::Curves(curves)) = table.stages.first_mut() else { panic!("{:?}", table.kind) };
+        let lightness = curves[0].clone();
+        curves[0] = craft_cms::Curve::Table((0..4096).map(|i| lightness.eval((i as f32 / 4095.0).powf(gamma))).collect());
         let bytes = IccProfile::from_profile(None, profile.with_encoded_bytes()).unwrap().bytes().unwrap();
         let loaded = || Cms::new(&ColorSettings { bpc: true, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
         let (source, dest) = (loaded(), loaded());

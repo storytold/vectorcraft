@@ -542,14 +542,15 @@ const LIVE_KEPT: usize = 4;
 
 /// Most size the evaluations [`live_art`] keeps on one thread add up to ([`art_size`]), and the
 /// shapes [`image_paint`] keeps (each shape and its path elements). Art larger than this is not
-/// kept.
-const LIVE_KEPT_SIZE: usize = 250_000;
+/// kept. [`Node::evaluated_clip`] keeps as much of its own.
+pub(crate) const LIVE_KEPT_SIZE: usize = 250_000;
 
-/// The size of `art` for [`LIVE_KEPT_SIZE`]: its objects and the anchors of their paths.
-fn art_size(art: &[Node]) -> usize {
+/// The size of `art` for [`LIVE_KEPT_SIZE`]: its objects and the anchors they store
+/// ([`Node::own_anchors`]).
+pub(crate) fn art_size(art: &[Node]) -> usize {
     let mut size = 0usize;
     for n in art {
-        n.walk(&mut |c| size = size.saturating_add(1 + c.path_data().map_or(0, |p| p.anchor_count())));
+        n.walk(&mut |c| size = size.saturating_add(1 + c.own_anchors()));
     }
     size
 }
@@ -941,24 +942,26 @@ fn evaluated_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Op
     Some((art, reach))
 }
 
-/// Is `n` an object whose art [`drawn`] evaluates: a path or compound path, or a group or layer with
-/// geometry effects or fills and strokes of its own, which paint its members as their effects draw
-/// them?
+/// Is `n` an object whose art [`drawn`] evaluates: a path or compound path, an Intertwine group with
+/// geometry effects of its own, or a group or layer with geometry effects or fills and strokes of
+/// its own, which paint its members as their effects draw them?
 fn evaluates(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { guide, .. } => !guide,
         NodeKind::Compound { .. } => true,
         NodeKind::Text(_) => has_own_effects(n) && n.type_path_shape().is_some(),
         NodeKind::Group { .. } | NodeKind::Layer { .. } => !n.appearance.items.is_empty() || has_own_effects(n),
+        NodeKind::Intertwine { .. } => has_own_effects(n),
         _ => false,
     }
 }
 
 /// The art path or compound path `n` draws with its geometry effects ([`drawn`]) in Preview, or
-/// group or layer `n` with geometry effects or fills and strokes of its own: `None` in outline
-/// (`outline`, where the canvas draws no effects), for other objects, and when no geometry effect
-/// changes what it draws. Also `None` for a clip group or layer whose art holds only its clipping
-/// path and that path's strokes, not the art it clips: its members are then tested one by one.
+/// group, layer or Intertwine group `n` with geometry effects of its own, or group or layer `n` with
+/// fills and strokes of its own: `None` in outline (`outline`, where the canvas draws no effects),
+/// for other objects, and when no geometry effect changes what it draws. Also `None` for a clip group
+/// or layer whose art holds only its clipping path and that path's strokes, not the art it clips: its
+/// members are then tested one by one.
 fn drawn_art(symbols: &SymbolBoxes, n: &Node, outline: bool) -> Option<Rc<Vec<Node>>> {
     if outline {
         return None;
@@ -1944,8 +1947,7 @@ fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
     });
     let placed = Rc::new(PlacedBlend { node: placed, transforms });
     // The blend as stored and its placed copy, keys and spine.
-    let spine = spec.spine.as_ref().map_or(0, |s| s.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
-    let size = art_size(std::slice::from_ref(n)).saturating_add(spine).saturating_mul(2);
+    let size = art_size(std::slice::from_ref(n)).saturating_mul(2);
     if size <= LIVE_KEPT_SIZE {
         PLACED.with_borrow_mut(|kept| {
             while kept.len() >= PLACED_KEPT || kept.iter().map(|e| e.2).sum::<usize>().saturating_add(size) > LIVE_KEPT_SIZE {
@@ -4426,8 +4428,9 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
     {
         return None;
     }
-    // A group whose own geometry effects reshape its members hits where that art is drawn.
-    if matches!(n.kind, NodeKind::Group { .. })
+    // A group or Intertwine group whose own geometry effects reshape its members hits where that art
+    // is drawn.
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Intertwine { .. })
         && let Some(art) = drawn_art(symbols, n, opt.outline)
     {
         let _off = DrawnOff::set();
@@ -4727,8 +4730,9 @@ impl FindPart<'_> {
 }
 
 /// What a click at `p` hits of symbol instance `n`'s art where the canvas draws it: its
-/// outlines in Outline view, and in Preview its strokes and the art that the live geometry effects of a
-/// clipping path in it show past the art's box. `None` for an instance of a missing symbol, of a
+/// outlines in Outline view, and in Preview its strokes, the letters that stand out of the frames or
+/// away from the paths of its type, and the art that the live geometry effects of a clipping path in
+/// it show past the art's box. `None` for an instance of a missing symbol, of a
 /// symbol that holds an instance of itself or nests too deep ([`SymbolBoxes::art`]), and of art past
 /// the 9-slice object limit ([`InstanceArt::of`]), when `p` is outside the instance's reach
 /// ([`Node::reach_bounds_with`], with the layers of its art whose Preview is off: [`with_outlined`])
@@ -6306,7 +6310,8 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 }
             }
             // A symbol instance is touched by its box, and outside it where the live geometry
-            // effects of a clipping path in its art show the art, or where the geometry effects of
+            // effects of a clipping path in its art show the art, where letters in its art paint
+            // outside their frames or away from their paths, or where the geometry effects of
             // its active fill or stroke reshape the art ([`painted_touches`]). In the art of another
             // instance walked outside that instance's box, it is touched only by its own art
             // ([`ArtOnly`]) and those shapes.
@@ -6424,17 +6429,18 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     }
     /// Does `probe` touch the art of symbol instance `n` placed as the canvas draws it, as
     /// it touches a group of that art? Only for art whose clipping paths have live geometry effects
-    /// ([`SymbolBoxes::art`]), or for any art while [`ArtOnly`] is on, and only when `probe` meets the
-    /// instance's reach ([`Node::reach_bounds_with`], [`with_outlined`]): elsewhere the art lies
-    /// within the instance's box, except in layers whose Preview is off, which are then touched
-    /// alone ([`outlined_touches`]). Not once the marquee has placed as many objects of symbol art
-    /// as [`ArtWalk`] allows.
+    /// ([`SymbolBoxes::art`]), for art with letters that can paint outside the frames or away from
+    /// the paths of their type ([`SymbolBoxes::letters_leave`]), or for any art while [`ArtOnly`] is
+    /// on, and only when `probe` meets the instance's reach ([`Node::reach_bounds_with`],
+    /// [`with_outlined`]): elsewhere the art lies within the instance's box, except in layers whose
+    /// Preview is off, which are then touched alone ([`outlined_touches`]). Not once the marquee has
+    /// placed as many objects of symbol art as [`ArtWalk`] allows.
     fn instance_art_touches(n: &Node, s: &SymbolBoxes, probe: &Probe, rules: Rules, outline: bool) -> bool {
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
         if !s.places_art(symbol) {
             return false;
         }
-        let whole = outline || s.art(symbol).is_some_and(|a| a.reshaped.is_some() || ArtOnly::on());
+        let whole = outline || s.art(symbol).is_some_and(|a| a.reshaped.is_some() || ArtOnly::on()) || s.letters_leave(n);
         if !whole && !s.outlines_a_layer(symbol) {
             return false;
         }

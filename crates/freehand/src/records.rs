@@ -760,7 +760,7 @@ fn composite(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 fn read_nodes(x: &mut Ctx<'_, '_>, count: u32) -> Result<Vec<Node3>, Error> {
     let n = usize::try_from(count).unwrap_or(usize::MAX);
     let need = n.saturating_mul(27);
-    if n > x.limits.max_items || x.nodes.saturating_add(n) > x.limits.max_items || (n >= 1024 && need > x.c.remaining()) {
+    if x.nodes.saturating_add(n) > x.limits.max_nodes || (n >= 1024 && need > x.c.remaining()) {
         return Err("the FreeHand file claims more path nodes than can be read".into());
     }
     x.nodes += n;
@@ -1306,11 +1306,17 @@ fn symbol_library(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
-fn new_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+/// The head both blend records share. The lists hold the blended objects, then the paths of the
+/// first object and those of the last.
+fn blend_lists(x: &mut Ctx<'_, '_>) -> Result<[u32; 3], Error> {
     let _style = x.c.id()?;
     let _parent = x.c.id()?;
     x.c.skip(8)?;
-    let lists = [x.c.id()?, x.c.id()?, x.c.id()?];
+    Ok([x.c.id()?, x.c.id()?, x.c.id()?])
+}
+
+fn new_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+    let lists = blend_lists(x)?;
     x.c.skip(26)?;
     Ok(Rec::Blend { lists })
 }
@@ -1425,16 +1431,14 @@ fn master_matrix(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
+/// A blend of groups: a [`new_blend`] record with a six-byte entry for each path in its last two
+/// lists.
 fn multi_blend(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let count = u32::from(x.c.u16()?);
-    let _ = x.c.id()?;
-    x.c.skip(8)?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
+    let lists = blend_lists(x)?;
     let tail = mul_size(count, 6, x.limits.max_decompressed)?.saturating_add(32);
     x.c.skip(tail)?;
-    Ok(Rec::None)
+    Ok(Rec::Blend { lists })
 }
 
 fn blend_object(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1542,6 +1546,21 @@ mod tests {
         let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
         assert!(matches!(custom(&mut ctx), Ok(Rec::Fill(FillRec::Custom { color: 0x1_0F00, width: None }))));
         assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
+
+    #[test]
+    fn a_blend_of_groups_with_extended_ids_leaves_the_next_record_aligned() {
+        for (parent, lists) in [(5, [6, 7, 8]), (0x1_0F00, [0x1_0F01, 7, 0x1_0F02])] {
+            for paths in [0, 1, 102] {
+                let mut bytes = crate::synth::multi_blend(parent, lists, paths);
+                bytes.extend_from_slice(&[0, 0, 0, 7]);
+                let mut cursor = Cur::new(&bytes);
+                let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, items: 0 };
+                let Ok(Rec::Blend { lists: read }) = read_one(&mut ctx, "MultiBlend") else { panic!("{parent} {paths}") };
+                assert_eq!(read, lists, "{parent} {paths}");
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{parent} {paths}");
+            }
+        }
     }
 
     #[test]

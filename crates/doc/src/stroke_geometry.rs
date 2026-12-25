@@ -14,13 +14,15 @@
 //!   fallback report for commands that bake the outline;
 //! - [`enlarged_for_writer`]: a stroke shown larger than its own space, outlined at about the size
 //!   it is shown at;
-//! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
+//! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke;
+//! - [`stretched`]: lines a file draws under a transform, as strokes or as their outlines.
 
 mod dash;
 mod enlarged;
 mod expand;
 mod gradient;
 mod outline;
+pub mod stretched;
 mod width;
 
 use std::borrow::Cow;
@@ -30,9 +32,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::arrow;
+use crate::segment_length::segment_length;
 use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
@@ -42,6 +45,7 @@ pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
+pub(crate) use outline::{Corner, corner_outline_hit, corner_outline_hit_segment, flattened_starts, flattens_to_a_line};
 pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
     trimmed_stroke_hit, trimmed_stroke_hit_segment, try_outline_region, written_region,
@@ -536,7 +540,7 @@ pub(crate) fn line_outline_pieces(line: &BezPath, st: &StrokeLayer, width: f64, 
         let (mut count, mut run) = (0, 0.0);
         for (i, s) in segs.iter().enumerate() {
             count += 1;
-            run += s.arclen(arclen_accuracy);
+            run += segment_length(s, arclen_accuracy);
             let full = (count >= per && run >= width) || (count >= MAX_RUN_SEGMENTS && run >= MIN_SPLIT_WIDTH);
             if full && i + 1 < n {
                 cuts.push(i + 1);
@@ -714,5 +718,7 @@ mod tests_fit;
 mod tests_gradient;
 #[cfg(test)]
 mod tests_reach;
+#[cfg(test)]
+mod tests_stretched;
 #[cfg(test)]
 mod tests_union;
