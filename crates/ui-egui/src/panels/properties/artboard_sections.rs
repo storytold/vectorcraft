@@ -556,9 +556,10 @@ mod tests {
     }
 
     /// Include Locked and Hidden, between Move and Scale Artwork with Artboard, sets the preference without an undo step
-    /// and follows a change made elsewhere. It is dimmed while Move Artwork with Artboard is off.
+    /// and follows a change made elsewhere. It works while either of the two is on. While both are off it is dimmed and
+    /// its description gives the reason.
     #[test]
-    fn include_locked_and_hidden_sets_the_preference_while_the_art_moves() {
+    fn include_locked_and_hidden_sets_the_preference_while_the_art_moves_or_scales() {
         let name = "Include Locked and Hidden";
         let mut panel = Panel::new(three_boards(&[0]), draw);
         panel.room(egui::vec2(800.0, 900.0));
@@ -576,12 +577,18 @@ mod tests {
         panel.frame();
         assert_eq!(panel.toggled(name), Some(Mixed::Same(false)), "the box follows a change made elsewhere");
 
-        panel.click("Move Artwork with Artboard");
-        assert!(!panel.enabled(name));
-        panel.click(name);
-        assert!(!on(&panel), "a click on the dimmed box changes nothing");
-        panel.click("Move Artwork with Artboard");
-        assert!(panel.enabled(name));
+        let reason = "Turn on Move Artwork with Artboard or Scale Artwork with Artboard to use this option.";
+        for (moves, scales) in [(true, false), (true, true), (false, true), (false, false)] {
+            for (key, value) in [("moveArt", moves), ("scaleArt", scales)] {
+                panel.app().run("tool.setOption", json!({"key": key, "value": value})).unwrap();
+            }
+            panel.frame();
+            let (works, was) = (moves || scales, on(&panel));
+            assert_eq!(panel.enabled(name), works, "move {moves}, scale {scales}");
+            assert_eq!(panel.description(name).as_deref() == Some(reason), !works, "move {moves}, scale {scales}");
+            panel.click(name);
+            assert_eq!(on(&panel) != was, works, "a click with move {moves}, scale {scales}");
+        }
     }
 
     /// The Convert to Artboards Offset under Global shows the preference in the General unit. A typed length is a draft

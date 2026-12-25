@@ -3736,8 +3736,9 @@ fn the_artboard_tool_s_control_bar_follows_its_two_groups() {
 }
 
 /// While the Artboard tool is in use, the Control bar has Include Locked and Hidden between Move and Scale Artwork
-/// with Artboard. A click sets the preference, and the box follows a change made elsewhere. It is dimmed, and a
-/// click leaves the preference as it is, while Move Artwork with Artboard is off.
+/// with Artboard. A click sets the preference, and the box follows a change made elsewhere. It works while either
+/// of the two is on. While both are off it is dimmed, a click leaves the preference as it is, and the tooltip gives
+/// the reason.
 #[test]
 fn the_artboard_tool_s_control_bar_includes_locked_and_hidden_art() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -3764,11 +3765,21 @@ fn the_artboard_tool_s_control_bar_includes_locked_and_hidden_art() {
     assert!(bar.checked(&target), "the box follows a change made elsewhere");
     assert!(!bar.tree().is_disabled_key(target.node));
 
+    bar.click("Scale Artwork with Artboard").settle();
     bar.click("Move Artwork with Artboard").settle();
+    bar.click(name).settle();
+    assert!(!on(&bar), "a click sets the preference with Scale Artwork with Artboard alone");
+
+    bar.click("Scale Artwork with Artboard").settle();
     let target = bar.named(name);
-    assert!(bar.tree().is_disabled_key(target.node), "dimmed while Move Artwork with Artboard is off");
+    assert!(bar.tree().is_disabled_key(target.node), "dimmed while neither option is on");
     bar.click_on(&target).settle();
-    assert!(on(&bar), "a click on the dimmed box changes nothing");
+    assert!(!on(&bar), "a click on the dimmed box changes nothing");
+    bar.frame(vec![egui::Event::PointerGone]).settle();
+    bar.frame(vec![egui::Event::PointerMoved(target.rect.center())]);
+    bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+    let reason = "Turn on Move Artwork with Artboard or Scale Artwork with Artboard to use this option.";
+    assert!(bar.texts().iter().any(|t| t.text == reason), "the tooltip gives the reason: {:?}", bar.texts());
 }
 
 /// A Control bar that runs out of room leaves Include Locked and Hidden out before the Snapping menu and before Move and

@@ -99,14 +99,17 @@ fn tool_check(app: &mut VectorcraftApp, ui: &mut Ui, key: &str, label: &'static 
 }
 
 /// Include Locked and Hidden: the preference `moveLockedWithArtboard`, which Preferences › General also has.
-/// It is dimmed, showing the preference's value, while Move Artwork with Artboard is off; the preference then
-/// still decides whether Scale Artwork with Artboard scales locked and hidden art.
+/// Move Artwork with Artboard and Scale Artwork with Artboard both follow it. While both are off it is dimmed,
+/// showing the preference's value, and its tooltip gives the reason.
 fn locked_art_option(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = app.session.prefs.move_locked_with_artboard;
+    let name = tl!("Include Locked and Hidden");
+    let unused =
+        (!move_art(app) && !scale_art(app)).then(|| tl!("Turn on Move Artwork with Artboard or Scale Artwork with Artboard to use this option."));
     let check = Checkbox::new(Bind::given(on))
-        .label(tl!("Include Locked and Hidden"))
-        .tooltip(tl!("Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does."))
-        .enabled(move_art(app));
+        .label(name)
+        .tooltip(tl!("Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does."));
+    let check = super::repeater::dimmed_for(check, name, unused);
     if let Some(next) = check.show(ui).events.landed().cloned().filter(|next| *next != on)
         && let Err(e) = app.run("prefs.set", json!({ "key": "moveLockedWithArtboard", "value": next }))
     {
