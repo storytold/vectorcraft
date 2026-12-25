@@ -439,7 +439,19 @@ fn active_target<'a>(cx: &ToolContext<'a>) -> Option<&'a NodeId> {
 /// row is active, which any art in the selected objects stands for, else the appearance owner of the art hit.
 /// An ordinary member selection also selects the compound's paint for this purpose.
 pub(super) fn selected_paint_at<'a>(cx: &ToolContext<'a>, p: Point) -> Option<Cow<'a, Node>> {
-    let options = cx.hit_options();
+    selected_paint_at_in(cx, p, cx.hit_options())
+}
+
+/// [`selected_paint_at`] counting the art as painted: an Outline view, a layer in Outline mode and
+/// the path-only selection preferences do not hide its fill. Freeform points sit on the painted
+/// fill, so its annotator adds one wherever the fill is.
+pub(super) fn selected_paint_at_painted<'a>(cx: &ToolContext<'a>, p: Point) -> Option<Cow<'a, Node>> {
+    let options =
+        vectorcraft_doc::hit::HitOptions { outline: false, path_only: false, type_path_only: false, ignore_layer_preview: true, ..cx.hit_options() };
+    selected_paint_at_in(cx, p, options)
+}
+
+fn selected_paint_at_in<'a>(cx: &ToolContext<'a>, p: Point, options: vectorcraft_doc::hit::HitOptions) -> Option<Cow<'a, Node>> {
     let tol = options.tol;
     let hit = hit_test(cx.doc, p, options)?;
     let objects = &cx.selection.objects;
