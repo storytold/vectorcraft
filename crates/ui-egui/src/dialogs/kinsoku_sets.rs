@@ -522,6 +522,8 @@ impl StackDialog for KinsokuDialog {
         Some(fields)
     }
 
+    super::batch::sets_all_or_none!(sets, selected, cats, base, code, into, keys, held, problem);
+
     fn set_json_field(&mut self, _ctx: &Context, field: &str, value: Value) -> Result<(), String> {
         match field {
             "sets" => {
