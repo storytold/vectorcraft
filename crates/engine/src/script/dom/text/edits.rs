@@ -12,10 +12,11 @@
 //!   puts the copy directly after the range. No space or paragraph break is added.
 //! - Both give the range of the text in its new place. The range they were called on keeps its text
 //!   after `duplicate`, and is empty, where the text was, after `move`. A range that starts or ends
-//!   at the place does not take the text in. When the new text flows out of the text frame it was
-//!   put into, the result is a range of the frame's story. As after other edits, a frame's ranges
-//!   are stale once text flows into or out of the frame, and a story's ranges once its text is
-//!   edited through a frame's range, or the other way around.
+//!   at the place does not take the text in, and a range the place is inside does, also the range
+//!   that is duplicated. When the new text flows out of the text frame it was put into, the result
+//!   is a range of the frame's story. As after other edits, a frame's ranges are stale once text
+//!   flows into or out of the frame, and a story's ranges once its text is edited through a frame's
+//!   range, or the other way around.
 //! - The paragraph after the place, and the one after the text a move takes away, keep their own
 //!   attributes.
 //! - Moving a range to its own start or end changes nothing, and a place inside it is refused.
@@ -28,10 +29,10 @@
 
 use std::rc::Rc;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_doc::{ParaStyle, TypeFragment};
 use vectorcraft_js::{Data, HostError};
-use vectorcraft_text::thread::distribute_fragment;
+use vectorcraft_text::thread::{distribute_fragment, joins_later};
 use vectorcraft_text::{FontDb, edit};
 
 use super::super::{
@@ -40,31 +41,31 @@ use super::super::{
 use super::lists::{LAYOUT_CHARGE, this_point, this_story_point};
 use super::threads::{self, charged_frames, spans_of, story_text};
 use super::{How, Index, STALE_RANGE, range_ref, refuse_protected, text_of, text_placement};
-use crate::NodeId;
+use crate::{DocState, NodeId};
 
 /// The text of a text frame, or of a story of two or more frames, as it is now.
-struct Whole {
+pub(super) struct Whole {
     /// The text frame, or the frame the story was read from.
-    item: Item,
+    pub(super) item: Item,
     /// Whether it is the text of the story, not of one frame.
-    story: bool,
+    pub(super) story: bool,
     /// The frames of the story `item` is a frame of, in thread order.
-    frames: Vec<NodeId>,
-    index: Rc<Index>,
+    pub(super) frames: Vec<NodeId>,
+    pub(super) index: Rc<Index>,
     /// The generation of the ranges made of it now.
     stamp: u64,
     /// The bytes of the story's text before this text.
-    before: usize,
+    pub(super) before: usize,
 }
 
 /// A range of a [`Whole`], as bytes of the story's text.
-struct Place {
-    whole: Whole,
-    start: usize,
-    end: usize,
+pub(super) struct Place {
+    pub(super) whole: Whole,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
-fn whole(h: &Host, item: Item, story: bool) -> std::result::Result<Whole, HostError> {
+pub(super) fn whole(h: &Host, item: Item, story: bool) -> std::result::Result<Whole, HostError> {
     with_doc(h, item.doc, |_, st| {
         let (index, stamp) = if story { threads::observe(h, st, item.id)? } else { super::observe(h, st, item.id)? };
         let frames = charged_frames(h, st, item.id)?;
@@ -74,7 +75,7 @@ fn whole(h: &Host, item: Item, story: bool) -> std::result::Result<Whole, HostEr
 }
 
 /// The place of the text range `d`, or of all the text of the text frame `d`.
-fn place_of(h: &Host, d: &Data) -> std::result::Result<Place, HostError> {
+pub(super) fn place_of(h: &Host, d: &Data) -> std::result::Result<Place, HostError> {
     let (item, story, (index, s, e, _)) = if handle_of(d, "StoryRange").is_some() {
         let r = threads::span_of(h, d, &["StoryRange"])?;
         (r.story, true, threads::resolve(h, r)?)
@@ -105,7 +106,7 @@ fn point_place(h: &Host, d: &Data) -> std::result::Result<Option<Place>, HostErr
 }
 
 /// The place of the text range `this`.
-fn this_place(h: &Host, a: &[Data]) -> std::result::Result<Place, HostError> {
+pub(super) fn this_place(h: &Host, a: &[Data]) -> std::result::Result<Place, HostError> {
     match arg(a, 0) {
         d if handle_of(d, "TextFrame").is_some() => Err(HostError::Type("this is not a TextRange".into())),
         d => place_of(h, d),
@@ -201,7 +202,7 @@ pub(super) fn one_step<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::re
 /// Records for the ranges of `w`, its text as it was before the edit, that `removed` bytes at byte
 /// `at` of the story's text became `inserted`. A frame that did not hold those bytes records
 /// nothing: its ranges are stale when the edit changed its text all the same.
-fn note(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
+pub(super) fn note(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
     let text = &w.index.text;
     let Some(at) = at.checked_sub(w.before) else { return Ok(()) };
     let (Some(kept), Some(gone)) = (text.get(..at), text.get(at..at + removed)) else { return Ok(()) };
@@ -211,7 +212,7 @@ fn note(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How
 
 /// A new range of bytes `a..b` of the story's text: a range of `w`'s text when it holds them now,
 /// else one of its story.
-fn range_at(h: &Host, w: &Whole, a: usize, b: usize) -> Answer {
+pub(super) fn range_at(h: &Host, w: &Whole, a: usize, b: usize) -> Answer {
     let mut now = whole(h, w.item, w.story)?;
     if !now.story && (a < now.before || b > now.before + now.index.text.len()) {
         now = whole(h, w.item, true)?;
@@ -292,7 +293,7 @@ fn resized(old: &str, mut new: &str) -> Option<Vec<(usize, usize, usize)>> {
 // ---- duplicate and move ----
 
 /// The text of `p` with its attributes, at the size it has in the document.
-fn copied(h: &Host, p: &Place) -> TypeFragment {
+pub(super) fn copied(h: &Host, p: &Place) -> TypeFragment {
     with_doc(h, p.whole.item.doc, |_, st| {
         let mut all = TypeFragment::default();
         for (f, x, y) in spans_of(st, &p.whole.frames) {
@@ -307,18 +308,36 @@ fn copied(h: &Host, p: &Place) -> TypeFragment {
     })
 }
 
+/// The `text.editRange` params that put `f` in place of bytes `a..b` of the text of `frame`, one of
+/// the story's `frames`, and take the text out of the frames `clear`, and whether that changes the
+/// type. The attributes of its paragraphs join the text around it as those of type pasted there do.
+pub(super) fn pasted(
+    st: &DocState,
+    frames: &[NodeId],
+    frame: NodeId,
+    (a, b): (usize, usize),
+    f: TypeFragment,
+    clear: &[NodeId],
+) -> Option<(Value, bool)> {
+    let t = text_of(st, frame)?;
+    // The last paragraph goes on in the later frames that keep their text.
+    let later = frames.iter().skip_while(|f| **f != frame).skip(1).filter(|f| !clear.contains(f)).filter_map(|f| text_of(st, *f));
+    let continues = joins_later(later);
+    let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
+    let mut after = t.clone();
+    let end = edit::paste_range(&mut after, a, b, &f, continues);
+    let changed = !clear.is_empty() || after != *t;
+    let paras: Vec<_> = after.paragraphs_in(a, end).map(|i| after.para_at(i)).collect();
+    let clear: Vec<u64> = clear.iter().map(|f| f.0).collect();
+    Some((json!({"id": frame.0, "start": a, "end": b, "runs": f.runs, "paras": paras, "ruby": after.ruby, "clear": clear}), changed))
+}
+
 /// Puts `f` at byte `at` of the story's text, in the frame `id` that takes text there and whose text
-/// starts at byte `x` ([`receiver`]), with `text.editRange`. The attributes of its paragraphs join
-/// the text around it as those of type pasted there do.
+/// starts at byte `x` ([`receiver`]), with `text.editRange` ([`pasted`]).
 fn insert(h: &Host, w: &Whole, (id, x): (NodeId, usize), at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
-        let (t, at) = (text_of(st, id)?, at.checked_sub(x)?);
-        let next = w.frames.iter().skip_while(|f| **f != id).nth(1).and_then(|f| text_of(st, *f));
-        let f = t.fragment_from_document_at(f, at.saturating_sub(1));
-        let mut after = t.clone();
-        let end = edit::paste_range(&mut after, at, at, &f, next.is_some_and(|n| n.first_para_continues));
-        let paras: Vec<_> = after.paragraphs_in(at, end).map(|i| after.para_at(i)).collect();
-        Some(json!({"id": id.0, "start": at, "end": at, "runs": f.runs, "paras": paras, "ruby": after.ruby}))
+        let at = at.checked_sub(x)?;
+        pasted(st, &w.frames, id, (at, at), f, &[]).map(|(params, _)| params)
     });
     command(h, "text.editRange", &params.ok_or_else(|| HostError::Error(STALE_RANGE.into()))?)?;
     Ok(())

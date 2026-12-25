@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile, normalize_profile_start};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, SymbolBoxes, WidthProfile, normalize_profile_start};
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
-    PinSet, arap, closed_stroke, collect_points, has_closed_subpath, mesh_for, project_node, runs_round, smooth_closed_start, stroke_owner,
-    warp_from_rest, warp_node_with,
+    PinSet, arap, bounds_in_perspective, closed_stroke, collect_points_with, has_closed_subpath, mesh_for, project_node_with, runs_round,
+    smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
 };
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};

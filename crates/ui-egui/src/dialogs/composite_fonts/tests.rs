@@ -590,6 +590,16 @@ fn sample_fields_are_set_and_checked() {
     assert_eq!((after["zoom"].as_u64(), after["sample"].as_bool(), after["lineXHeight"].as_bool()), (Some(400), Some(true), Some(false)));
 }
 
+/// A refused batch keeps the custom character that is picked.
+#[test]
+fn a_refused_batch_keeps_the_picked_character() {
+    let mut app = app();
+    open(&mut app).unwrap();
+    dialog(&mut app, |d| d.picked_char = Some(0));
+    crate::dialogs::batch::refused_in::<CompositeFontsDialog>(&app, &[("sample", json!(true)), ("zoom", json!(30))]);
+    assert_eq!(dialog(&mut app, |d| (d.picked_char, d.json_fields().unwrap()["sample"].clone())), (Some(0), json!(false)));
+}
+
 /// The sample's lines: the em box and ICF box of the face the Kanji are set in (a face without
 /// ideographs centers its em box 0.38 em above the baseline), the cap height and x-height of the
 /// Roman part's face raised by its baseline and scaled by its vertical scale, the lowest descent
