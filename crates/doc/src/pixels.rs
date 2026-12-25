@@ -468,7 +468,7 @@ impl ImageBlob {
             return gray(false, false);
         }
         use image::{ExtendedColorType as E, ImageDecoder as _};
-        let reader = image::ImageReader::new(Cursor::new(self.bytes.as_slice())).with_guessed_format().ok()?;
+        let reader = image::ImageReader::new(crate::cmyk::shown_image(&self.bytes)?).with_guessed_format().ok()?;
         match reader.into_decoder().ok()?.original_color_type() {
             E::L1 => gray(true, false),
             E::La1 => gray(true, true),

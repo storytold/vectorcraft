@@ -2870,7 +2870,7 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
         return None;
     }
     use tiff::tags::{Tag, Type, ValueBuffer};
-    let mut d = tiff::decoder::Decoder::new(std::io::Cursor::new(blob.bytes.as_slice())).ok()?;
+    let mut d = tiff::decoder::Decoder::new(vectorcraft_doc::cmyk::shown_image(&blob.bytes)?).ok()?;
     let mut ifd = d.image_ifd();
     let entry = ifd.find_entry(Tag::ImageDescription)?;
     if entry.field_type() != Type::ASCII || entry.count() > (MAX_PNG_CLIP + CLIP_KEYWORD.len() + 2) as u64 {

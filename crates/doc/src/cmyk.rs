@@ -213,6 +213,9 @@ pub(crate) struct ShownPage {
 /// that is not a reduced copy or a mask of another, or the first directory's when there is none.
 /// Reads only the directories; `None` for other bytes and a first directory that can't be read.
 pub(crate) fn shown_page(bytes: &[u8]) -> Option<ShownPage> {
+    if !bytes.starts_with(b"II") && !bytes.starts_with(b"MM") {
+        return None;
+    }
     let info = craft_image_codecs::tiff_info(bytes).ok()?;
     let page = info.default_page()?;
     let ifd = usize::try_from(info.pages.get(page)?.ifd_offset).ok()?;
@@ -237,12 +240,12 @@ pub const MAX_JPEG_TILE_PIXELS: u64 = 1 << 22;
 /// segment passed over or a strip offset read): VectorCraft's own limit.
 const MAX_JPEG_HEADER_STEPS: u64 = 1 << 24;
 
-/// The width and height of an image of TIFF or BigTIFF `bytes` that is too large for the decoder:
-/// their first image, which a decoder of the file opens, or the one they are shown as (the
-/// first that is not a reduced copy or a mask). An image is too large when it has more strips or
-/// tiles than the `tiff` decoder can count: strips per plane times planes past `u32::MAX`, or tiles
-/// per plane times planes past `usize::MAX`. A file that stores one plane per channel
-/// (PlanarConfiguration 2) has a plane for each channel; other files have one. The decoder
+/// The width and height of the image TIFF or BigTIFF `bytes` are shown as when it is too large for
+/// the decoder. The images before it, reduced copies and masks, are not opened and don't count. An
+/// image is too large when it has more strips or tiles than the `tiff` decoder can count: strips
+/// per plane times planes past `u32::MAX`, or tiles per plane times planes past `usize::MAX`. A file
+/// that stores one plane per channel (PlanarConfiguration 2) has a plane for each channel; other
+/// files have one. The decoder
 /// multiplies these counts without a check, which panics where overflow checks are on. Such an
 /// image, when it is at least a pixel wide, claims at least 2^32 samples.
 /// It also gives them for an image with more than [`MAX_TIFF_CHUNKS`] strips or tiles, counted from
@@ -263,11 +266,6 @@ const MAX_JPEG_HEADER_STEPS: u64 = 1 << 24;
 /// the last entry of a field type the decoder knows, as the decoder does. `None` for other images
 /// and for bytes that aren't a TIFF.
 pub fn oversized_tiff(bytes: &[u8]) -> Option<(u32, u32)> {
-    oversized_directory(bytes, None).or_else(|| oversized_directory(bytes, Some(later_shown_page(bytes)?.ifd)))
-}
-
-/// [`oversized_tiff`] of the image whose directory is at `ifd`, or of the first image without one.
-fn oversized_directory(bytes: &[u8], ifd: Option<usize>) -> Option<(u32, u32)> {
     let le = bytes.starts_with(b"II");
     let head = bytes.get(..4)?;
     // A BigTIFF counts and points with 8 bytes where a TIFF uses 4, so its entries are 20 bytes.
@@ -302,8 +300,8 @@ fn oversized_directory(bytes: &[u8], ifd: Option<usize>) -> Option<(u32, u32)> {
             _ => 0,
         }
     };
-    let ifd = match ifd {
-        Some(ifd) => ifd,
+    let ifd = match shown_page(bytes) {
+        Some(page) => page.ifd,
         None => usize::try_from(word(if big { 8 } else { 4 })?).ok()?,
     };
     let entries = if big { u64_at(ifd)? } else { u64::from(u16_at(ifd)?) };
@@ -487,9 +485,9 @@ pub fn exif_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
     decoded().or_else(tagged).filter(|o| *o != Orientation::NoTransforms)
 }
 
-/// TIFF bytes as a reader sees them with some of them replaced: each patch is an offset and the
-/// bytes read there instead, one to four, in order of offset without overlaps. The file is not
-/// copied. Without patches, any file as it is.
+/// TIFF bytes as a reader sees them with some of them replaced. Each patch replaces one to four
+/// bytes at its offset. Patches are in order of offset without overlaps. The file is not copied.
+/// Without patches, any file as it is.
 pub struct Patched<'a> {
     bytes: Cursor<&'a [u8]>,
     patches: Vec<(usize, Vec<u8>)>,
@@ -560,22 +558,32 @@ impl std::io::Seek for Patched<'_> {
     }
 }
 
-/// TIFF `bytes` read with the image they are shown as ([`shown_page`]) as their first: the header's
-/// offset of the first directory replaced with that of the image's. A decoder opens that image
-/// without reading the ones before it, whose pixels it may not know how to read. `None` for a
-/// BigTIFF and bytes that aren't a TIFF.
+/// TIFF or BigTIFF `bytes` read with the shown image ([`shown_page`]) first. The header's first
+/// directory offset is replaced with that image's directory offset. Returns `None` for other
+/// formats or when the directory can't be read.
 fn shown_first(bytes: &[u8]) -> Option<Patched<'_>> {
-    if !is_tiff(bytes) {
-        return None;
-    }
-    let ifd = u32::try_from(shown_page(bytes)?.ifd).ok()?;
-    let offset = if bytes.starts_with(b"II") { ifd.to_le_bytes() } else { ifd.to_be_bytes() };
-    Some(Patched { bytes: Cursor::new(bytes), patches: vec![(4, offset.to_vec())] })
+    let big = match bytes.get(..4) {
+        Some(b"II*\0" | b"MM\0*") => false,
+        Some(b"II+\0" | b"MM\0+") => true,
+        _ => return None,
+    };
+    let le = bytes.starts_with(b"II");
+    let ifd = shown_page(bytes)?.ifd;
+    let patches = if big {
+        let ifd = ifd as u64;
+        let offset = if le { ifd.to_le_bytes() } else { ifd.to_be_bytes() };
+        vec![(8, offset[..4].to_vec()), (12, offset[4..].to_vec())]
+    } else {
+        let ifd = u32::try_from(ifd).ok()?;
+        let offset = if le { ifd.to_le_bytes() } else { ifd.to_be_bytes() };
+        vec![(4, offset.to_vec())]
+    };
+    Some(Patched { bytes: Cursor::new(bytes), patches })
 }
 
-/// Encoded image `bytes` for the image decoder, which opens only the first image of a TIFF: one
-/// shown as a later image than its first, after a reduced copy or a mask, is read with that image
-/// as its first. Other files are read as they are. Returns `None` for an [`oversized_tiff`].
+/// Encoded image `bytes` for a decoder. TIFF and BigTIFF files are read with the shown image
+/// first. Other formats and TIFF files whose directory can't be read are given as they are.
+/// Returns `None` for an [`oversized_tiff`].
 pub fn shown_image(bytes: &[u8]) -> Option<Patched<'_>> {
     if oversized_tiff(bytes).is_some() {
         return None;
@@ -3076,6 +3084,7 @@ mod tests {
         let blob = ImageBlob::new("image/tiff", rgb);
         assert!(!blob.is_cmyk());
         assert_eq!(blob.cmyk(), None);
+        assert_eq!(blob.gray_source(), None);
     }
 
     /// A reduced copy whose colors the decoder doesn't know leaves the image after it readable, with
@@ -3097,6 +3106,25 @@ mod tests {
         assert_eq!(tiff_icc_profile(&file), Some(vec![2; 9]));
     }
 
+    /// A BigTIFF is read with the image after a reduced copy first.
+    #[test]
+    fn a_bigtiff_is_read_from_the_image_after_a_reduced_copy() {
+        use tiff::encoder::colortype::Gray8;
+        use tiff::tags::Tag;
+
+        let mut file = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new_big(&mut file).unwrap();
+            let mut copy = enc.new_image::<Gray8>(1, 1).unwrap();
+            copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+            copy.write_data(&[10]).unwrap();
+            enc.write_image::<Gray8>(2, 1, &[20, 30]).unwrap();
+        }
+        let file = file.into_inner();
+        let mut d = tiff::decoder::Decoder::new(shown_image(&file).unwrap()).unwrap();
+        assert_eq!(d.dimensions().unwrap(), (2, 1));
+    }
+
     /// The image after a reduced copy is held to the decoder's limits before the decoder opens it.
     #[test]
     fn an_oversized_image_after_a_reduced_copy_is_refused() {
@@ -3115,6 +3143,24 @@ mod tests {
         assert!(tiff_decoder(&file).is_none());
         assert!(shown_image(&file).is_none());
         assert_eq!(ImageBlob::new("image/tiff", file).pixel_size(), None);
+    }
+
+    /// A reduced copy past the strip limit is not opened, so it does not stop the full image.
+    #[test]
+    fn a_reduced_copy_with_too_many_strips_leaves_the_full_image_readable() {
+        let mut file = pages(|enc| {
+            add_page::<GrayExtra8>(enc, &PageTags { subfile: 1, extra: &[2], ..PageTags::default() }, &[10, 128]);
+            add_page::<GrayExtra8>(enc, &PageTags { extra: &[2], ..PageTags::default() }, &[20, 255, 30, 64]);
+        });
+        // Give the first directory u32::MAX rows, with one row per strip.
+        let ifd = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+        let entries = usize::from(u16::from_le_bytes([file[ifd], file[ifd + 1]]));
+        let at = |tag: u16| (0..entries).map(|i| ifd + 2 + 12 * i).find(|&e| file[e..e + 2] == tag.to_le_bytes()).unwrap() + 8;
+        let (height, rows) = (at(257), at(278));
+        file[height..height + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        file[rows..rows + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(oversized_tiff(&file), None);
+        assert_eq!(extra_samples_tiff_rgba(&file, |_| [0.0; 3]).expect("reads").into_raw(), [20, 20, 20, 255, 30, 30, 30, 64]);
     }
 
     /// A JPEG of four components whose progressive frame header declares `w` × `h` pixels, with a

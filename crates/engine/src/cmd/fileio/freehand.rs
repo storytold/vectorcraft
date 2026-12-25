@@ -478,7 +478,7 @@ fn tiff_color_map_is_gray(file: &[u8]) -> Option<bool> {
     use tiff::tags::{IfdPointer, Tag};
     let info = craft_image_codecs::tiff_info(file).ok()?;
     let page = info.pages.get(info.default_page()?)?;
-    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(file)).ok()?;
+    let mut decoder = tiff::decoder::Decoder::new(vectorcraft_doc::cmyk::shown_image(file)?).ok()?;
     let directory = decoder.read_directory(IfdPointer(page.ifd_offset)).ok()?;
     // Three values for each index of at most 16 bits; a longer map is not read.
     let values = directory.get(Tag::ColorMap)?.count();
