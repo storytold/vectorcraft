@@ -128,7 +128,7 @@ is not.
 ## Provenance and clean-room
 
 FreeHand has no file-format specification we can use. The initial reader was built from a
-written description of the format. Later FreeHand 9, 10 and MX compatibility adjustments were
+written description of the format. Later FreeHand 8, 9, 10 and MX compatibility adjustments were
 checked by inspecting existing files locally. All fixtures checked into this repository are synthetic.
 
 * **No FreeHand or Adobe software.** FreeHand and Adobe applications were never downloaded,
@@ -140,8 +140,13 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   `85ac573dae4dd4569dc4ad2e12b3a4b80fb4a5c2`) and re-described in our own words before this Rust
   was written. No code was translated or copied.
 * **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
-  collection of MX files their owners supplied for local testing. Those files are not in this
-  repository.
+  collection of MX files their owners supplied for local testing. The record sizes of version 8 were
+  checked against one drawing copied as clipboard data. Those files are not in this repository.
+* **Attribute lists in version 8.** `ElemPropLst` and `StylePropLst` start with the number of pairs
+  there is room for, then the number of pairs, as in version 9. The reference leaves the first number
+  out of version 8. It comes from a drawing copied as FreeHand 8 clipboard data, whose 79 records line up
+  only with it. All of that drawing's lists are full. The room left in a list that is not full is
+  skipped, as it is in the other version 8 lists, but no such list was available to check.
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. No version 8 file with a placed
   image was available to check.
