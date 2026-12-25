@@ -1204,6 +1204,27 @@ fn values_shapes_share_are_refused_past_the_limits_only() {
     assert_eq!(rects(&d), 2000);
 }
 
+/// A long paint counts for each shape that takes it from the group around it, and the way to the
+/// element a `<tref>` names for each `<tref>`. Shapes that share a short paint import.
+#[test]
+fn long_values_and_searches_for_text_are_refused_past_the_limits_only() {
+    let refused = |body: &str| import_with(&svg(body), &ImportOptions::default()).unwrap_err();
+    let filled = |bytes: usize, shapes: usize| {
+        let shapes = r#"<rect width="60" height="60"/>"#.repeat(shapes);
+        format!(r#"<g fill="{:<bytes$}">{shapes}</g>"#, "red")
+    };
+    // 1 MiB counts as 32,768 elements read.
+    let err = refused(&filled(1 << 20, 50_000_000 / 32_768 + 1));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&filled(100, 2000)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 2000);
+
+    // The title is behind 60,000 elements, which 30,000 `<tref>`s are looked for in.
+    let texts = format!("{}<title id='t'>a</title>", "<text><tref href='#t'/></text>".repeat(30_000));
+    let err = refused(&texts);
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+}
+
 /// An SVG image in a pattern counts each time the pattern is used, and one beside it once.
 #[test]
 fn an_svg_image_in_a_pattern_counts_at_each_use() {
