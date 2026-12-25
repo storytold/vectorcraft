@@ -8,6 +8,7 @@ use super::{
     TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
+use crate::import_reach::GlyphInk;
 use crate::import_scan::{ImageScope, TextKnockout, hash128};
 use kurbo::{Point, Vec2};
 use vectorcraft_doc::miter_limit_in_range;
@@ -305,13 +306,28 @@ impl GlyphRun {
 
     /// A box round all it paints: a stroke's sharpest join and square cap included, as wide as its
     /// matrix makes the line in any direction.
-    fn reach(&self) -> Rect {
+    pub(super) fn reach(&self) -> Rect {
         let stroke = self.stroke.as_ref().map_or(0.0, |p| {
             let join = if p.line_join == kurbo::Join::Miter { miter_limit_in_range(p.miter_limit as f64) } else { 1.0 };
             let most = stretch(self.ctm).unwrap_or_else(|| mean_scale(self.ctm));
             line_width(p, most) / 2.0 * join.max(std::f64::consts::SQRT_2)
         });
         kurbo::Shape::bounding_box(&self.path).inflate(stroke, stroke)
+    }
+
+    /// The most elements of the outline of a glyph whose stroke is outlined ([`Self::ink`]).
+    const MAX_INK_ELEMENTS: usize = 256;
+
+    /// What the glyphs, or the stroke over them, paint; a dashed stroke counts as a solid one.
+    pub(super) fn ink(&self) -> GlyphInk {
+        let outline = (self.path.elements().len() <= Self::MAX_INK_ELEMENTS).then(|| match &self.stroke {
+            None => Some(self.path.clone()),
+            Some(p) => {
+                let solid = StrokeProps { dash_array: Default::default(), ..p.clone() };
+                stroke_outline(&(self.ctm.inverse() * &self.path), self.ctm, &solid, true)
+            }
+        });
+        GlyphInk::new(self.reach(), outline.flatten())
     }
 }
 
@@ -471,9 +487,9 @@ pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
 /// A stroke over a glyph filled before it (fill and stroke rendering), held with the stroke pass
 /// it is part of ([`Builder::hold_stroke`]): the glyph's font, placement, opacity and text, the
 /// stroke, whether it overprints, the glyph's outline as drawn (kept as for a line of type kept
-/// as outlines; none for a glyph set upright or one of an ActualText span), whether it is one of
-/// an ActualText span, and the first glyph filled so it may go over, as its line's place among
-/// the parked lines and the open one and its index in the line's filled glyphs.
+/// as outlines; none for a glyph that shows nothing), whether it is one of an ActualText span, and
+/// the first glyph filled so it may go over, as its line's place among the parked lines and the open
+/// one and its index in the line's filled glyphs.
 pub(super) struct HeldStroke {
     pub(super) font: u128,
     pub(super) at: super::Placement,
@@ -733,6 +749,8 @@ pub(super) struct Builder<'p> {
     pub(super) cover_corners_left: usize,
     /// How many more open frames may be looked through ([`Builder::art_below`]).
     pub(super) below_frames_left: usize,
+    /// How many more pairs of lines of glyphs may be compared ([`Builder::under_strokes`]).
+    pub(super) line_pairs_left: usize,
     pub(super) open_groups: OpenGroups,
     /// The groups with nothing of their own that are among the art of the open knockout groups because
     /// their objects may show through each other, and the optional content group of each object

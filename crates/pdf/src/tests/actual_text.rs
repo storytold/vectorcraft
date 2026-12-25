@@ -547,6 +547,22 @@ fn actual_text_vertical_column_keeps_replacement_once() {
         }
     });
     assert_eq!(columns, [("AB".to_string(), true, 1.0, false, vec![128.0 / 255.0])]);
+    // One over a glyph of the column alone is a column of that glyph's text, where the glyph is.
+    for (modes, character, down) in [([2, 0], "x", 0.0), ([0, 2], "y", 20.0)] {
+        let [first, second] = modes;
+        let content = format!("/G gs 1 0 0 rg 0 0 1 RG /Span << /ActualText (xy) >> BDC {first} Tr <0001> Tj {second} Tr <0002> Tj EMC");
+        let bytes = custom_pdf(&content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &extra);
+        let (mut columns, mut tops) = (vec![], vec![]);
+        import_with_report(&bytes, &ImportOptions::default()).unwrap().document.walk(|n| {
+            if let NodeKind::Text(text) = &n.kind {
+                columns.push((text.plain_text(), text.vertical, n.opacity, text.first_style().has_stroke()));
+                tops.push(text.xf.translation());
+            }
+        });
+        assert_eq!(columns, [("xy".to_string(), true, 1.0, false), (character.to_string(), true, 128.0 / 255.0, true)], "{content}");
+        let off = tops[1] - tops[0] - kurbo::Vec2::new(0.0, down);
+        assert!(off.hypot() < 0.05, "{content}: {tops:?}");
+    }
     // Columns as long, of the same letters, are spaced alike: the space the first one ends with,
     // which no glyph draws, takes none of its length.
     let content = "/Span << /ActualText (AB AB) >> BDC <00010002> Tj 100 0 Td <00010002> Tj EMC";
@@ -603,12 +619,42 @@ fn kept_glyph(c: char) -> (u32, f64) {
 /// A page showing `content` in Source Serif 4 ([`kept_glyph`]) as a TrueType font with
 /// WinAnsiEncoding.
 fn kept_pdf(content: &str) -> Vec<u8> {
+    kept_pdf_with(content, "")
+}
+
+/// [`kept_pdf`], with these `resources` beside the font.
+fn kept_pdf_with(content: &str, resources: &str) -> Vec<u8> {
     let widths = (32u8..=126).map(|c| kept_glyph(char::from(c)).1.to_string()).collect::<Vec<_>>().join(" ");
     let font = format!(
         "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSerif9-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
     );
     let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 32 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec();
-    custom_pdf(content, font.as_bytes(), "", &[descriptor, stream("", &crate::tests::live_text::uninstalled_serif())])
+    custom_pdf(content, font.as_bytes(), resources, &[descriptor, stream("", &crate::tests::live_text::uninstalled_serif())])
+}
+
+/// A see-through stroke over the later glyphs of a span is type with their characters alone, each
+/// where the file puts it, as those of the filled type below are: the kerning between them is kept.
+#[test]
+fn a_stroke_over_part_of_a_span_keeps_its_characters_in_place() {
+    let content = "/G gs /Span << /ActualText (xabc) >> BDC 0 Tr (x) Tj 2 Tr [(a) -300 (b) 100 (c)] TJ EMC";
+    let bytes = kept_pdf_with(content, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>");
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["xabc", "abc"], "{:?}", report.warnings);
+    // From the origin of the `x` on, in points: 20-point type, kerned in thousandths of an em.
+    let advance = |c: char| kept_glyph(c).1 * 0.02;
+    let a = advance('x');
+    let b = a + advance('a') + 6.0;
+    let c = b + advance('b') - 2.0;
+    for text in texts(&report) {
+        let plain = text.plain_text();
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        for (character, want) in [('a', a), ('b', b), ('c', c)] {
+            let byte = plain.find(character).unwrap();
+            let glyph = layout.glyphs.iter().find(|g| g.byte == byte).unwrap();
+            let at = (text.xf * glyph.origin).x - 20.0;
+            assert!((at - want).abs() < 0.05, "{character} of {plain:?} is {at} points on, not {want}");
+        }
+    }
 }
 
 /// A page showing `content` in Source Serif 4 ([`kept_glyph`]) written vertically (a Type 0 font,
