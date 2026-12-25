@@ -13072,7 +13072,11 @@ fn a_group_with_zig_zag_comes_in_as_itself_where_its_look_has_that_outline() {
     let moved_member = member.replace(&blue_once, &open_path(BLUE, &[[25.0, 50.0], [65.0, 50.0]]));
     let shaded = group.replace(BLUE, "Bb\n1 (G) 40 50 0 40 1 0 0 1 0 0 Bg\n").replace("F\nU\n", "F\n0 BB\nU\n");
     let red_other = open_path(RED, &other_way(20.0));
+    // The members' outlines with each other's fills.
+    let swapped = format!("{}{}", open_path(BLUE, &once(20.0)), open_path(RED, &once(50.0)));
     for (what, styles, look, object) in [
+        ("fills swapped between members", &zig, &swapped, &group),
+        ("members painted in the other order", &zig, &format!("{blue_once}{red_once}"), &group),
         ("ridges the other way", &zig, &format!("{red_other}{blue_once}"), &group),
         ("a member left out", &zig, &red_once, &group),
         ("a group in a group, ridges the other way", &zig, &format!("{red_other}{blue_once}"), &plain_inner),

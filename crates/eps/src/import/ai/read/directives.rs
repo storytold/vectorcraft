@@ -318,25 +318,52 @@ impl<'a> Reader<'a> {
 
     /// The large canvas scale the file declares before its layers, for a definition read now: the
     /// declaration can come after the definitions, which the document draws at that scale all the
-    /// same. What is left to read is searched once, up to the first layer, without the documents it
-    /// includes (a placed file declares a scale of its own).
+    /// same. What is left to read is searched once, up to the first layer or the end of the page,
+    /// without the documents it includes (a placed file declares a scale of its own) and the
+    /// sections whose comments [`Self::comment`] doesn't read.
     fn scale_for_definitions(&mut self) -> f64 {
         if let Some(scale) = self.definitions_scale {
             return scale;
         }
-        let (mut scale, mut included) = (self.canvas_scale, 0_usize);
-        for line in self.lex.rest().split(|b| matches!(b, b'\r' | b'\n')) {
+        // The marker of line `line`; one with no `%` has none.
+        let marker_of = |line: &[u8]| {
+            let comment = line.strip_prefix(b"%_").unwrap_or(line).strip_prefix(b"%")?;
+            // More than the longest marker takes.
+            let head = String::from_utf8_lossy(comment.get(..64).unwrap_or(comment));
+            Some(marker(&head).to_owned())
+        };
+        let mut scale = self.canvas_scale;
+        let mut lines = self.lex.rest().split(|b| matches!(b, b'\r' | b'\n'));
+        let mut unended = false;
+        while let Some(line) = lines.next() {
             let line = line.strip_prefix(b"%_").unwrap_or(line);
-            if line.starts_with(b"%%BeginDocument") {
-                included += 1;
-            } else if line.starts_with(b"%%EndDocument") {
-                included = included.saturating_sub(1);
-            } else if included > 0 {
-                continue;
-            } else if line.starts_with(b"%AI5_BeginLayer") {
+            if line.starts_with(b"%AI5_BeginLayer") {
                 break;
-            } else if let Some(v) = line.strip_prefix(CANVAS_SCALE) {
+            }
+            if let Some(v) = line.strip_prefix(CANVAS_SCALE) {
                 scale = std::str::from_utf8(v).ok().and_then(canvas_scale_in).unwrap_or(scale);
+                continue;
+            }
+            let Some(m) = marker_of(line) else { continue };
+            let versioned = m.starts_with("Alternate_Content");
+            let (begin, end) = match m.as_str() {
+                "%PageTrailer" | "%Trailer" => break,
+                "%BeginDocument" => ("%BeginDocument", "%EndDocument"),
+                "%BeginProlog" => ("", "%EndProlog"),
+                "%BeginResource" => ("", "%EndResource"),
+                "BeginPalette" => ("", "EndPalette"),
+                _ if versioned && !unended => ("Begin_Content_if_version_gt", "End_Versioned_Content"),
+                m => match SKIPPED.iter().find(|(b, _)| *b == m) {
+                    Some(section) => *section,
+                    None => continue,
+                },
+            };
+            let after = lines.clone();
+            let mut depth = 0;
+            let ends = lines.any(|l| marker_of(l).is_some_and(|m| super::closes(begin, end, &mut depth, &m)));
+            // Versioned content that doesn't end is read, as the reader reads it.
+            if versioned && !ends {
+                (lines, unended) = (after, true);
             }
         }
         self.definitions_scale = Some(scale);
@@ -1905,6 +1932,22 @@ mod tests {
         assert_eq!(live(0.0, &after(late, false, false)), (true, true), "the exact look, the scale left to the caller");
         let past = "%%BeginDocument: a\n%AI24_LargeCanvasScale: 1\n%AI5_BeginLayer\n%%EndDocument\n%AI24_LargeCanvasScale: 10\n%AI5_BeginLayer\n";
         assert_eq!(live(0.1, &after(past, true, false)), (false, false), "declared after an included document");
+        // Not the scale in a section whose comments the reader doesn't read, which comes after the
+        // file's own here. Versioned content that doesn't end is read.
+        for (begin, end) in [
+            ("%%BeginResource: procset a", "%%EndResource"),
+            ("%%BeginProlog", "%%EndProlog"),
+            ("%AI5_BeginPalette", "%AI5_EndPalette"),
+            ("%AI14_BeginSymbol", "%AI14_EndSymbol"),
+            ("%AI17_Alternate_Content", "%AI17_End_Versioned_Content"),
+        ] {
+            let inside = format!("%AI24_LargeCanvasScale: 10\n{begin}\n%AI24_LargeCanvasScale: 1\n{end}\n%AI5_BeginLayer\n");
+            assert_eq!(Reader::new(inside.as_bytes()).scale_for_definitions(), 10.0, "in {begin}");
+            let past = format!("{begin}\n%AI24_LargeCanvasScale: 1\n{end}\n%AI24_LargeCanvasScale: 10\n%AI5_BeginLayer\n");
+            assert_eq!(Reader::new(past.as_bytes()).scale_for_definitions(), 10.0, "past {begin}");
+        }
+        let unended = b"%AI17_Alternate_Content\n%AI24_LargeCanvasScale: 10\n%AI5_BeginLayer\n";
+        assert_eq!(Reader::new(unended).scale_for_definitions(), 10.0, "versioned content that doesn't end");
         // Not the scale of an included document, or one in the middle of a line or out of range.
         for other in [
             "%%BeginDocument: a\n%AI24_LargeCanvasScale: 10\n%%EndDocument\n",
