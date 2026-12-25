@@ -488,7 +488,8 @@ fn a_blending_element_under_another_comes_back_with_its_blend_mode() {
 }
 
 /// Members of a group in a knockout group that blend with each other still do when the file is opened:
-/// they don't become elements that knock each other out.
+/// they don't become elements that knock each other out. Only an isolated knockout group is isolated
+/// in the file.
 #[test]
 fn members_that_blend_in_an_element_still_blend_when_it_comes_back() {
     for isolate in [false, true] {
@@ -502,6 +503,7 @@ fn members_that_blend_in_an_element_still_blend_when_it_comes_back() {
         group.isolate = isolate;
         let d = page(d, group);
         let (svg, back) = round_trip(&d);
+        assert_eq!(svg.contains("isolation"), isolate, "{svg}");
         assert_eq!(outline(&back.layers[0]), "Neutral[o On[o Off[o o]]]", "{svg}");
         assert_same_picture(&d, &back, &svg);
     }

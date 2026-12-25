@@ -366,9 +366,8 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
-        // The tile takes no part in a knockout group around the object, and no mask's backdrop is in it.
+        // The tile takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        let over_backdrop = std::mem::take(&mut self.over_backdrop);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
@@ -386,7 +385,6 @@ impl Writer<'_> {
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
         self.knockout = knockout;
-        self.over_backdrop = over_backdrop;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
         self.instance_xf = saved_instance_xf;
@@ -939,7 +937,7 @@ impl Writer<'_> {
             inner.opacity = 1.0;
             inner.blend = BlendMode::Normal;
             // The filter's group isolates what is in it.
-            self.warn_knockout_blends(n, isolated);
+            self.warn_lost_blends(n, isolated);
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));

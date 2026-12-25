@@ -247,7 +247,6 @@ fn write(
         knockout_levels: 0,
         knockout_through: false,
         wrapped: false,
-        over_backdrop: false,
         blends_inside: Default::default(),
         anonymous: false,
         suppress_identity: false,
@@ -447,8 +446,9 @@ pub(crate) const KNOCKOUT: &str = "data-vc-knockout";
 /// What a `<g>` marked with [`KNOCKOUT`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum KnockoutMark {
-    /// The `<g>` around the elements of the group. Export isolates every knockout group; `isolate`
-    /// is the group's own setting (Isolate Blending).
+    /// The `<g>` around the elements of the group. `isolate` is the group's own setting (Isolate
+    /// Blending). Export also isolates a group without it when it can't write the elements to blend
+    /// with the art below.
     Group { isolate: bool },
     /// The `<g>` around the clipped elements and what the clipping path paints outside the clip, of
     /// a clip group whose own setting isn't to isolate.
@@ -556,9 +556,6 @@ struct Writer<'a> {
     /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
     /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
     wrapped: bool,
-    /// Whether the art of an opacity mask is being written that a rectangle goes behind, for a mask
-    /// that is inverted or doesn't clip. Knockout groups in it stay isolated from the rectangle.
-    over_backdrop: bool,
     /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
     /// kept with it, so no other one takes the address.
     blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,

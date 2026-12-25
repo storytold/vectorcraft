@@ -79,7 +79,7 @@ impl Importer {
     }
 
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
-    /// group, which SVG always isolates.
+    /// group, which export can isolate in the file without that setting.
     fn marked_isolation(&self, g: &usvg::Group) -> Option<bool> {
         match self.knockout_mark(g)? {
             KnockoutMark::Group { isolate } => Some(isolate),

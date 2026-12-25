@@ -42,8 +42,6 @@ pub(super) struct SymbolKey {
     name: String,
     appearance: SymbolAppearance,
     nesting: Option<u32>,
-    /// It is for [`Writer::over_backdrop`].
-    over_backdrop: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -522,6 +520,10 @@ pub(super) struct BlendsInside {
     /// The one that all the paint in the object blends with: drawing the object with it, and
     /// without it inside, looks the same.
     sole: Option<BlendMode>,
+    /// Whether one of them is in a knockout group in the object.
+    knockout: bool,
+    /// Whether one of them is in an object with an opacity mask in the object.
+    masked: bool,
 }
 
 /// An object to write in a group that SVG isolates, such as a `<g mask>` ([`Writer::lifted`]).
@@ -1153,7 +1155,8 @@ impl Writer<'_> {
 
     /// An object with an opacity mask: `<g mask="url(#…)">` around the unmasked object. The mask
     /// art goes in `<defs>`; no-clip adds a white backdrop and invert a colour-inverting filter.
-    fn masked(&mut self, n: &Node, m: &OpacityMask) {
+    /// `isolated`: `n` has nothing below it ([`Writer::wrapped`]).
+    fn masked(&mut self, n: &Node, m: &OpacityMask, isolated: bool) {
         if self.tiny() {
             self.warn(TINY_MASKS);
             let mut bare = n.clone();
@@ -1163,7 +1166,7 @@ impl Writer<'_> {
         // A `<g mask>` isolates what is in it from the art below: the blend mode of the object, or the
         // one that all its paint has, goes on it.
         let Lifted { node: mut bare, blend, lost } = self.lifted(n);
-        if lost && n.visible && !self.over_nothing() {
+        if lost && !isolated && n.visible && !self.over_nothing() {
             self.warn(MASK_BLENDS);
         }
         bare.extras_mut().mask = None;
@@ -1216,8 +1219,25 @@ impl Writer<'_> {
     fn blends_in(&self, n: &Node) -> BlendsInside {
         #[cfg(test)]
         BLEND_VISITS.with(|count| count.set(count.get() + 1));
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            let any = n.appearance.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal);
+            return BlendsInside { any, sole: if any { self.sole_blend(n) } else { None }, knockout: false, masked: false };
+        }
         let any = n.blends_through_with(&mut |c| self.blends_of(c).any);
-        BlendsInside { any, sole: if any { self.sole_blend(n) } else { None } }
+        let mut found = BlendsInside { any, sole: None, knockout: false, masked: false };
+        if !any {
+            return found;
+        }
+        found.sole = self.sole_blend(n);
+        for c in n.children().into_iter().flatten().filter(|c| c.visible && !c.isolate) {
+            let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+            if masked || c.is_container() {
+                let inner = self.blends_of(c);
+                found.knockout |= inner.knockout || (inner.any && written_as_knockout(c, false));
+                found.masked |= inner.masked || (inner.any && masked);
+            }
+        }
+        found
     }
 
     /// [`Self::blends_in`] of `a`, kept for a container.
@@ -1258,13 +1278,20 @@ impl Writer<'_> {
         self.knockout && !self.knockout_through
     }
 
-    /// Warns when `n` is a knockout group that SVG isolates and the canvas doesn't, and something in
-    /// it blends. An `isolated` one has nothing below it ([`Writer::wrapped`]).
-    pub(super) fn warn_knockout_blends(&mut self, n: &Node, isolated: bool) {
+    /// Warns when SVG isolates `n` and the canvas doesn't, and something blends in it that is a
+    /// knockout group, or in a knockout group or an object with an opacity mask in it. An `isolated`
+    /// one has nothing below it ([`Writer::wrapped`]).
+    pub(super) fn warn_lost_blends(&mut self, n: &Node, isolated: bool) {
         // SVG Tiny has no blend modes.
-        let blends = !isolated && !n.isolate && n.visible && written_as_knockout(n, self.knockout) && !self.tiny() && !self.over_nothing();
-        if blends && self.blends_in(n).any {
+        if isolated || n.isolate || !n.visible || self.tiny() || self.over_nothing() {
+            return;
+        }
+        let (found, isolates) = (self.blends_in(n), svg_isolates(n));
+        if (found.any && written_as_knockout(n, self.knockout)) || (found.knockout && isolates) {
             self.warn(KNOCKOUT_BLENDS);
+        }
+        if found.masked && isolates {
+            self.warn(MASK_BLENDS);
         }
     }
 
@@ -1321,12 +1348,10 @@ impl Writer<'_> {
         let knockout = std::mem::take(&mut self.knockout);
         let saved_levels = std::mem::take(&mut self.knockout_levels);
         let shared_masks = std::mem::take(&mut self.shared_masks);
-        let over_backdrop = std::mem::replace(&mut self.over_backdrop, backdrop && !isolated);
         // Nothing is below the art on the canvas.
         self.wrapped = true;
         let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&m.art));
         self.wrapped = false;
-        self.over_backdrop = over_backdrop;
         self.shared_masks = shared_masks;
         self.knockout = knockout;
         self.knockout_levels = saved_levels;
@@ -1394,9 +1419,12 @@ impl Writer<'_> {
 
     /// [`Self::holds_blend`] of `art`, but for what blends only inside something written as an
     /// isolated group ([`css::transparency`], [`Self::group_props`]), which doesn't reach the art
-    /// below `art`.
+    /// below `art`. A knockout group is one when it is `art` itself, with nothing below it, and has no
+    /// opacity mask, whose group can take its blend mode ([`Self::lifted`]). The blend modes in
+    /// another one can reach the art below ([`Self::blending_knockout`]).
     fn blends_with_backdrop(&self, art: &Node) -> bool {
-        let isolates = |n: &Node| n.isolate || n.knocks_out(false);
+        let knocks_out = art.knocks_out(false) && art.extras().mask.as_deref().is_none_or(|m| m.disabled);
+        let isolates = |n: &Node| n.isolate || knocks_out && std::ptr::eq(n, art);
         let found = |n: &Node| n.blend != BlendMode::Normal || !isolates(n) && blends_inside(n);
         self.holds_in(&[art], self.opts.hidden_layers, found, |n| !isolates(n))
     }
@@ -1690,7 +1718,7 @@ impl Writer<'_> {
     /// blends under an element that hides it, when its blend mode can't go on its mask's group or it
     /// shares a mask with others.
     fn blending_knockout(&mut self, n: &Node, children: &[Arc<Node>], wrapped: bool) -> Option<BlendingKnockout> {
-        let isolated = wrapped || n.isolate || n.opacity < 1.0 || n.blend != BlendMode::Normal || self.over_nothing() || self.over_backdrop;
+        let isolated = wrapped || n.isolate || n.opacity < 1.0 || n.blend != BlendMode::Normal || self.over_nothing();
         if isolated || !n.knocks_out(self.knockout) || self.tiny() || !self.blends_in(n).any {
             return None;
         }
@@ -2277,7 +2305,7 @@ impl Writer<'_> {
     fn unclipped_group(&mut self, n: &Node, children: &[Arc<Node>], isolated: bool) {
         let blending = self.blending_knockout(n, children, isolated);
         if blending.is_none() {
-            self.warn_knockout_blends(n, isolated);
+            self.warn_lost_blends(n, isolated);
         }
         let id = self.id_attr(n);
         // Isolation would keep its elements from blending with the art below the group.
@@ -2304,7 +2332,7 @@ impl Writer<'_> {
         if let Some(m) = n.extras().mask.as_deref()
             && !m.disabled
         {
-            return self.masked(n, m);
+            return self.masked(n, m, isolated);
         }
         if has_raster(&n.appearance.effects) {
             return self.filtered(n, isolated);
@@ -2328,7 +2356,7 @@ impl Writer<'_> {
                 self.def(1, "</clipPath>");
                 let id = self.id_attr(n);
                 let a = self.attrs(&self.group_props(n));
-                self.warn_knockout_blends(n, isolated);
+                self.warn_lost_blends(n, isolated);
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
@@ -2601,9 +2629,7 @@ impl Writer<'_> {
         let nesting = (appearance != SymbolAppearance::Base
             && *self.symbol_has_placements.entry(sym.name.clone()).or_insert_with(|| has_symbol_placements(&sym.art)))
         .then_some(self.symbol_nest);
-        // Art that blends is written differently over the backdrop of a mask.
-        let over_backdrop = self.over_backdrop && self.holds_blend(&[&sym.art]);
-        let key = SymbolKey { name: sym.name.clone(), appearance, nesting, over_backdrop };
+        let key = SymbolKey { name: sym.name.clone(), appearance, nesting };
         let trim = stroke::trims_inner_lobes();
         let mut painted = None;
         if !self.symbols.contains_key(&key) {
