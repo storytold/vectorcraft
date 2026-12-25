@@ -9,8 +9,8 @@ use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeId, NodeKind,
-    OpacityMask, PatternDef, StrokeAlign, Symbol, TextKind, TextObject,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, ForeignAttribute, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeId,
+    NodeKind, ObjectAttributes, OpacityMask, PatternDef, StrokeAlign, Symbol, TextKind, TextObject,
 };
 use vectorcraft_svg::{ExportOptions, ObjectIds, Profile, Styling, editing, export, export_full, export_with_report, import_with_report};
 use vectorcraft_testkit::raster::{Image, render_artboard};
@@ -1118,10 +1118,16 @@ fn import_leaves_out_only_the_isolated_group_the_mask_names() {
 }
 
 /// The isolated group that the mask's flags name stays when another app wrote attributes on it that
-/// import keeps, and has them.
+/// import keeps, and has them with their names and values.
 #[test]
 fn an_isolated_group_in_a_mask_keeps_the_attributes_of_other_apps() {
-    for attribute in [r#"data-owner="plan""#, r#"class="plan""#, r#"onclick="plan()""#, r#"xmlns:p="urn:plotter" p:pen="2""#] {
+    let pen = ForeignAttribute { ns: "urn:plotter".into(), prefix: "p".into(), name: "pen".into(), value: "2".into() };
+    for (attribute, want) in [
+        (r#"data-owner="plan""#, ObjectAttributes { data: vec![("owner".into(), "plan".into())], ..Default::default() }),
+        (r#"class="plan""#, ObjectAttributes { classes: vec!["plan".into()], ..Default::default() }),
+        (r#"onclick="plan()""#, ObjectAttributes { events: vec![("onclick".into(), "plan()".into())], ..Default::default() }),
+        (r#"xmlns:p="urn:plotter" p:pen="2""#, ObjectAttributes { foreign: vec![pen], ..Default::default() }),
+    ] {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
               <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="40" height="40" data-vectorcraft-mask="noclip isolated">
@@ -1131,8 +1137,9 @@ fn an_isolated_group_in_a_mask_keeps_the_attributes_of_other_apps() {
         );
         let (d, _) = import_with_report(&svg).unwrap();
         let [m] = &masks(&d)[..] else { panic!("one mask: {svg}") };
-        let kept = m.art.extras().attrs.as_ref().map(|a| a.data.len() + a.classes.len() + a.events.len() + a.foreign.len());
-        assert_eq!((m.art.isolate, kept), (true, Some(1)), "{svg}");
+        assert!(m.art.isolate, "{svg}");
+        let kept = m.art.extras().attrs.as_deref().unwrap_or_else(|| panic!("attributes: {svg}"));
+        assert_eq!((&kept.data, &kept.classes, &kept.events, &kept.foreign), (&want.data, &want.classes, &want.events, &want.foreign), "{svg}");
     }
 }
 
