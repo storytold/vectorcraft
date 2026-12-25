@@ -1374,6 +1374,40 @@ pub(super) fn character_ranges(s: &Session) -> Vec<(NodeId, usize, usize)> {
     story.into_iter().filter(holds_text).map(|id| (id, 0, usize::MAX)).collect()
 }
 
+/// The type objects whose whole text lies in its range in `ranges`. A graph keeps an edit of a label's
+/// characters for its kind of label only when the edit takes the label's whole text.
+pub(super) fn wholly_selected(doc: &Document, ranges: &[(NodeId, usize, usize)]) -> Vec<NodeId> {
+    let whole = |&&(id, start, end): &&(NodeId, usize, usize)| {
+        start == 0 && matches!(doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(t)) if end >= vectorcraft_text::edit::runs_len(&t.runs))
+    };
+    ranges.iter().filter(whole).map(|(id, _, _)| *id).collect()
+}
+
+/// Keep the gradient that all characters of graph label `id` have on their fill (or stroke) for its
+/// kind of label, also when the label already had it. A kept stroke has a weight when the label's
+/// has one. Returns whether what the graph keeps changed.
+fn keep_label_gradient(d: &mut Document, id: NodeId, stroke: bool) -> bool {
+    let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { return false };
+    let paint = |st: &vectorcraft_doc::CharStyle| if stroke { st.stroke.clone() } else { st.fill.clone() };
+    let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
+    let Some(first) = styles.next() else { return false };
+    let (kept, weighed) = (paint(first), first.stroke_width > 0.0);
+    if !matches!(kept, Paint::Gradient(_)) || styles.any(|st| paint(st) != kept) {
+        return false;
+    }
+    let kept = unplaced(&kept);
+    super::graph::capture_label_styles(d, &[id], &|st| {
+        if stroke {
+            if weighed {
+                run_stroke_weight(st);
+            }
+            st.stroke = kept.clone();
+        } else {
+            st.fill = kept.clone();
+        }
+    })
+}
+
 /// Whether gradient edit `cmd` with params `p` changes the strokes of the characters selected with
 /// the Type tool: the `stroke` param, else the proxy in front. None when it does not edit the
 /// characters: none are selected, or `p` names objects, a row or a type path, or edits the defaults only.
@@ -1390,8 +1424,9 @@ pub(super) fn characters_edit_stroke(s: &Session, p: &Value, cmd: &str) -> Resul
 /// Run `f` on the fill (or stroke, `stroke`) of the characters selected with the Type tool, in one
 /// undo step that is made only when something changes. The typing session ends first. `f` takes the
 /// paint, the box (text space) an unplaced gradient on it fits and the map from text space to the
-/// document. With `weigh`, a stroke without a weight gets 1 pt before `f` runs. Returns the type
-/// objects, and whether anything changed.
+/// document. With `weigh`, for an edit that gives a whole gradient, a stroke without a weight gets 1 pt
+/// before `f` runs, and a graph keeps the gradient of a wholly selected label that already had it.
+/// Returns the type objects, and whether anything changed.
 pub(super) fn edit_characters(
     s: &mut Session,
     stroke: bool,
@@ -1402,6 +1437,7 @@ pub(super) fn edit_characters(
     super::textedit::editing_range(s)?;
     let ids: Vec<NodeId> = ranges.iter().map(|(id, _, _)| *id).collect();
     let before = s.doc()?.doc.clone();
+    let whole = wholly_selected(&before, &ranges);
     let outer_suppression = std::mem::replace(&mut s.suppress_step_subject, true);
     let edited = super::overprint::edit_counted(s, "Gradient", |d| {
         for &(id, start, end) in &ranges {
@@ -1421,7 +1457,13 @@ pub(super) fn edit_characters(
             done?;
             super::typecmd::refresh_bounds(t);
         }
-        let labels = super::graph::capture_label_changes(&before, d, &ids, false, None);
+        let mut labels = super::graph::capture_label_changes(&before, d, &whole, false, None);
+        // An edit of one stop or point can leave the paint out, so it is kept only when it changed the label.
+        for id in &whole {
+            if weigh || d.node(*id) != before.node(*id) {
+                labels |= keep_label_gradient(d, *id, stroke);
+            }
+        }
         Ok(super::appearance::count_changed(d, &before, &ids) + usize::from(labels))
     });
     s.suppress_step_subject = outer_suppression;

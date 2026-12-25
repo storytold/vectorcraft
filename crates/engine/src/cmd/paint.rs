@@ -1338,13 +1338,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         // When the type comes out as it was, the document and its undo history stay as they are.
         let before = s.doc()?.doc.clone();
         // The graph labels whose whole text takes the paint: a graph keeps it for their kind of label.
-        let whole: Vec<NodeId> = ranges
-            .iter()
-            .filter(|(id, a, b)| {
-                *a == 0 && matches!(before.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if *b >= vectorcraft_text::edit::runs_len(&t.runs))
-            })
-            .map(|(id, _, _)| *id)
-            .collect();
+        let whole = super::gradient::wholly_selected(&before, &ranges);
         let outer_suppression = std::mem::replace(&mut s.suppress_step_subject, true);
         let edited = super::overprint::edit_counted(s, if fill { "Fill Color" } else { "Stroke Color" }, |d| {
             for &(id, a, b) in &ranges {
