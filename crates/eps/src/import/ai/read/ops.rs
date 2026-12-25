@@ -1090,11 +1090,10 @@ impl<'a> Reader<'a> {
             }
             other => other,
         };
-        let waits =
-            in_mask && appearance.as_ref().is_some_and(|ap| put_back.is_some() || centered || aligns_dashes(ap) || is_warped_image(object, ap));
+        let waits = in_mask && appearance.as_ref().is_some_and(|ap| put_back.is_some() || centered || draws_apart(object, ap));
         // A look with type of its own can't be kept aside, as its type is filled in where the look is, nor
-        // can one that there is no room for ([`Reader::looks_room`]): it stays in the object's place, and
-        // the note counts it.
+        // can one that the looks of the objects in it can't be put back in or that there is no room for
+        // ([`takes_room`]): it stays in the object's place, and the note counts it.
         let look_stays = waits && (holds_type(look) || masks_with_text_slot(look, 0) || !takes_room(look, &self.masked_looks, &mut self.looks_room));
         self.drawn_looks += usize::from(look_stays && hidden);
         let appearance = appearance.filter(|_| !look_stays);
@@ -1829,6 +1828,13 @@ fn is_warped_image(object: &Node, appearance: &Appearance) -> bool {
     matches!(object.kind, NodeKind::Image(_)) && appearance.effects.iter().any(|e| e.id.starts_with("warp."))
 }
 
+/// Can VectorCraft draw `object` with `appearance`, whatever the widths of its strokes are, a little apart
+/// from its drawn look: with dashes aligned to corners, as an image with a Warp or with the copies of a
+/// Transform?
+fn draws_apart(object: &Node, appearance: &Appearance) -> bool {
+    aligns_dashes(appearance) || is_warped_image(object, appearance) || makes_copies(object, appearance)
+}
+
 /// `look`, the drawn look of an object that came in with its appearance in a mask, as it can take the
 /// object's place ([`Reader::masked_looks`]): without the `copies` in it that are on `%_` lines, when it
 /// isn't itself, but with the text slots kept ([`strip`]), shown as `own` and `joined` say
@@ -1848,13 +1854,14 @@ fn waiting_look(
     with_looks_back(look, waiting)
 }
 
-/// Is there room for `look`, a drawn look, with the drawn looks in `waiting` of the objects in it back in
-/// their places? What it holds then is worked out before any of it is copied, and taken off `room`
-/// ([`Reader::looks_room`]). A look can hold an object in several places, in mask art that others share,
-/// and each has a copy of the object's look, which can hold such art too. A look that is too large for
-/// the room takes what is left, so that no more are gone through.
+/// Can `look`, a drawn look, have the drawn looks in `waiting` of the objects in it back in their places,
+/// and is there room for it then? None can take the place of an object where that would change what holds
+/// it ([`takes_looks`]). What the look holds with them is worked out before any of it is copied, and taken
+/// off `room` ([`Reader::looks_room`]). A look can hold an object in several places, in mask art that
+/// others share, and each has a copy of the object's look, which can hold such art too. A look that is too
+/// large for the room takes what is left, so that no more are gone through.
 fn takes_room(look: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize) -> bool {
-    if *room == 0 {
+    if *room == 0 || !waiting.is_empty() && !takes_looks(look, waiting, 0) {
         return false;
     }
     let left = room.checked_sub(weight_with_looks(look, waiting));
@@ -1862,9 +1869,30 @@ fn takes_room(look: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, r
     left.is_some()
 }
 
-/// `look`, the drawn look of warped type, as [`with_looks_back`] gives it. Without `room` for that
-/// ([`takes_room`]) it is as it was read: the objects in it that have a look in `waiting` stay, and are
-/// compared where the look comes in.
+/// Can another object take the place of each object with a look in `waiting` that `n` or an opacity mask in
+/// it holds, with what holds the object staying what it is? Not where the object clips its group or is a
+/// part of a compound path ([`crate::import::ai::envelope::can_go`]).
+fn takes_looks(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, depth: usize) -> bool {
+    let goes = |at: usize, c: &Node| crate::import::ai::envelope::can_go(n, at) || !waiting.contains_key(&c.id);
+    n.extras().mask.as_deref().is_none_or(|m| object_takes_looks(&m.art, waiting, depth + 1))
+        && n.children().into_iter().flatten().enumerate().all(|(at, c)| goes(at, c) && object_takes_looks(c, waiting, depth + 1))
+}
+
+/// [`takes_looks`] for object `n`, which its look in `waiting` replaces when it has one: only the opacity
+/// mask that the look takes over stays then, as [`LooksBack::object`] has it.
+fn object_takes_looks(n: &Node, waiting: &std::collections::BTreeMap<NodeId, Node>, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    match waiting.get(&n.id) {
+        Some(look) => crate::import::ai::envelope::mask_for(n, look).is_none_or(|m| object_takes_looks(&m.art, waiting, depth + 1)),
+        None => takes_looks(n, waiting, depth),
+    }
+}
+
+/// `look`, the drawn look of warped type, as [`with_looks_back`] gives it. When its objects can't have
+/// their looks in `waiting` in their places, or there is no `room` for that ([`takes_room`]), it is as it
+/// was read: those objects stay, and are compared where the look comes in.
 fn with_looks_in_room(look: Node, waiting: &std::collections::BTreeMap<NodeId, Node>, room: &mut usize) -> Node {
     if holds_waiting(&look, waiting, 0) && takes_room(&look, waiting, room) {
         return with_looks_back(look, waiting);
@@ -3176,6 +3204,53 @@ mod tests {
         assert_eq!(first(&with_looks_in_room(look.clone(), &waiting, &mut room)), inner.id);
         let mut plenty = MAX_NODES;
         assert_eq!(first(&with_looks_in_room(look, &waiting, &mut plenty)), waiting[&inner.id].id);
+    }
+
+    /// The look of an object is put back in a look only where another object can take its place. An object
+    /// that clips its group or is a part of a compound path stays, in a mask of the look too, and nothing
+    /// is taken off the room.
+    #[test]
+    fn looks_are_not_put_back_where_objects_clip_or_are_parts_of_a_compound_path() {
+        let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+        let waiting = std::collections::BTreeMap::from([(NodeId(1), Node::group(NodeId(10), vec![square(11, black())]))]);
+        let clipped = |ids: [u64; 2]| NodeKind::Group { children: ids.map(|id| square(id, black())).to_vec(), clip: true };
+        let compound = NodeKind::Compound { children: vec![square(1, black()), square(2, black())], rule: FillRule::NonZero };
+        for (what, kind, want, holds) in [
+            ("clips", clipped([1, 2]), [1, 2], true),
+            ("part of a compound path", compound, [1, 2], true),
+            ("clipped", clipped([2, 1]), [2, 10], false),
+        ] {
+            for in_mask in [false, true] {
+                let held = Arc::new(Node::new(NodeId(3), kind.clone()));
+                let look = if in_mask {
+                    let mut n = Node::clone(&square(4, black()));
+                    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(&held), true)));
+                    Node::group(NodeId(5), vec![Arc::new(n)])
+                } else {
+                    Node::group(NodeId(5), vec![held])
+                };
+                let mut room = MAX_NODES;
+                assert_eq!(takes_room(&look, &waiting, &mut room), !holds, "{what}, {in_mask}");
+                assert_eq!(room == MAX_NODES, holds, "{what}, {in_mask}");
+                let back = with_looks_in_room(look, &waiting, &mut room);
+                let child = &back.children().unwrap()[0];
+                let held = if in_mask { &child.extras().mask.as_ref().unwrap().art } else { child };
+                let ids: Vec<u64> = held.children().unwrap().iter().map(|n| n.id.0).collect();
+                assert_eq!(ids, want, "{what}, {in_mask}");
+            }
+        }
+
+        // What an object that its own look replaces holds is gone with it, but for its mask.
+        let clips = |id: u64| Node::new(NodeId(id), clipped([1, 2]));
+        let mut masked = Node::clone(&square(6, black()));
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(clips(8), true)));
+        let mut waiting = waiting;
+        waiting.insert(NodeId(6), Node::group(NodeId(60), vec![square(61, black())]));
+        for (n, takes) in [(clips(6), true), (masked, false)] {
+            let look = Node::group(NodeId(5), vec![Arc::new(n)]);
+            let mut room = MAX_NODES;
+            assert_eq!(takes_room(&look, &waiting, &mut room), takes, "{look:#?}");
+        }
     }
 
     /// A character's pattern that the type's space can't place with finite numbers stays as it was

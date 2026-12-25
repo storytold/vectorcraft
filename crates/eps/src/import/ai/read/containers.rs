@@ -919,12 +919,14 @@ impl<'a> Reader<'a> {
     /// Clipping path `n`'s fills as a path of their own, taken off `n`; `None` when it has no fill. The path keeps `n`'s
     /// transparency, visibility, lock, opacity mask and perspective plane, and none of its other attributes. The new path
     /// counts toward the objects read ([`fill_weight`]), with what [`Self::copy_slots`] copies for the text slots in its
-    /// mask, before it is made; an error past the limit.
+    /// mask, before it is made; an error past the limit. A drawn look kept for `n` ([`Reader::masked_looks`]) is dropped:
+    /// it draws the fill too, so it can't be compared with either of them.
     pub(super) fn fill_apart(&mut self, n: &mut Node) -> Result<Option<Node>, String> {
         let is_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(_));
         if !n.appearance.items.iter().any(is_fill) {
             return Ok(None);
         }
+        self.masked_looks.remove(&n.id);
         let weight = fill_weight(n, &|id| self.slot_weight(id));
         self.count_copies(weight)?;
         let mut kind = n.kind.clone();
@@ -3245,6 +3247,45 @@ mod tests {
         reader.nodes = MAX_NODES - one;
         assert!(reader.fill_apart(&mut outer).is_err());
         assert_eq!(reader.slot_frames.len(), 2);
+    }
+
+    /// A clipping path whose fill is made a path of its own has no drawn look kept for it any more, as the look draws the
+    /// fill too. One without a fill keeps its look, and so do the objects in the path's opacity mask, for the fill's
+    /// copy of the mask too.
+    #[test]
+    fn a_path_whose_fill_goes_apart_has_no_look_kept() {
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+        for ends in [true, false] {
+            let mut reader = Reader::new(&[]);
+            let mut path = |fills: bool| {
+                let kind = NodeKind::Path { path: square.clone(), rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+                let mut n = Node::new(reader.doc.alloc_id(), kind);
+                let mut painted = vectorcraft_doc::Appearance::basic(black(), black(), 1.0);
+                if !fills {
+                    painted.items.remove(0);
+                }
+                n.appearance = painted.into();
+                let look = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
+                reader.masked_looks.insert(n.id, look);
+                n
+            };
+            let (mut filled, stroked, leaf) = (path(true), path(false), path(false));
+            let (filled_id, kept) = (filled.id, [stroked.id, leaf.id]);
+            filled.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(leaf, true)));
+            assert!(reader.masked_looks.contains_key(&filled_id));
+            if ends {
+                let (compound, fill) = reader.end_compound(vec![filled, stroked], &GState::default(), true, false).unwrap();
+                assert!(compound.is_some() && fill.is_some());
+            } else {
+                let (children, clips) = reader.clip_union(vec![filled, stroked], &[0, 1]).unwrap();
+                assert_eq!((children.len(), clips), (2, true));
+            }
+            assert!(!reader.masked_looks.contains_key(&filled_id), "{ends}");
+            assert!(kept.iter().all(|id| reader.masked_looks.contains_key(id)), "{ends}");
+            // The third is for the object in the fill's copy of the mask.
+            assert_eq!(reader.masked_looks.len(), 3, "{ends}");
+        }
     }
 
     /// Two objects can share the art of one opacity mask. In a copy of both each has mask art of its own, and the type in

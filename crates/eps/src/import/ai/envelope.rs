@@ -1064,9 +1064,9 @@ pub struct WarpedType {
     pub(super) dash_checks: usize,
     /// The objects other than type in the art of opacity masks that VectorCraft may draw a little apart
     /// from their drawn looks, by id, each with that look: those with dashes aligned to corners or a
-    /// centered width array, images with a Warp and groups with drawn looks put back in them. Whether a
-    /// mask shows, and so whether the page shows the difference, is known once the layers are read
-    /// ([`Self::settle_masked`]).
+    /// centered width array, those whose Transform makes copies, images with a Warp and groups with drawn
+    /// looks put back in them. Whether a mask shows, and so whether the page shows the difference, is known
+    /// once the layers are read ([`Self::settle_masked`]).
     pub(super) masked: BTreeMap<NodeId, Node>,
     pub(super) envelopes: Vec<TypedEnvelope>,
     pub(super) checks: usize,
@@ -1587,7 +1587,7 @@ fn holds_one_of(n: &Node, masked: &BTreeMap<NodeId, Node>) -> bool {
 }
 
 /// The opacity mask of `whole`, which `look`, its drawn look, takes with its place unless it has masks.
-fn mask_for(whole: &Node, look: &Node) -> Option<Box<OpacityMask>> {
+pub(super) fn mask_for(whole: &Node, look: &Node) -> Option<Box<OpacityMask>> {
     let mut masked = false;
     look.walk(&mut |n| masked |= n.extras().mask.is_some());
     whole.extras().mask.clone().filter(|_| !masked)
@@ -2007,14 +2007,6 @@ fn alike_within(
     within_share(&x, &y, region, pages, spent, false)
 }
 
-/// Where an object that draws in `reach` and `drawn`, its drawn art, are compared: `None` when either
-/// draws nowhere or they are too large to compare.
-fn compared_region(reach: Option<Rect>, drawn: &Node) -> Option<Rect> {
-    let region = reach?.union(drawn.visual_bounds()?).inflate(2.0, 2.0);
-    let fits = region.is_finite() && region.width() > 0.0 && region.height() > 0.0 && region.width().max(region.height()) <= 1e6;
-    fits.then_some(region)
-}
-
 /// Do `live`, an object of a mask that shows, and `drawn`, its drawn look, differ within what `spent`
 /// leaves of each of `pages` they are on ([`within_share`])? They were compared more closely when they
 /// were read. Both are drawn on `layer`, as [`drawn_alike`] draws them. What an object that `stays`
@@ -2023,9 +2015,8 @@ fn alike_on_pages(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>,
     if !paints(live, 0) && !paints(drawn, 0) {
         return true;
     }
-    let x = alone(live, layer, shared);
-    let reach = craft_geom::union_opt(live.visual_bounds(), vectorcraft_render::effect_bounds(&x.symbol_boxes(), live));
-    compared_region(reach, drawn).is_some_and(|region| within_share(&x, &alone(drawn, layer, shared), region, pages, spent, stays))
+    let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
+    within_share(&alone(live, layer, shared), &alone(drawn, layer, shared), region, pages, spent, stays)
 }
 
 /// Do `x` and `y`, which draw in `region`, differ on each of `pages` they are on within what `spent`

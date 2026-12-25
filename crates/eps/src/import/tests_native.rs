@@ -12849,17 +12849,36 @@ fn masked_looks_noted(n: usize) -> Vec<String> {
     if n == 0 { vec![] } else { vec![format!("{}: {n}", crate::import::ai::MASKED_LOOKS_DRAWN)] }
 }
 
+/// An art style section with style `Dashed`: a black stroke 2 units wide without dashes, under a Transform
+/// that makes a copy 10 points to the right, and what it draws along [`aligned_dash_path`], as look
+/// operators.
+fn copied_stroke() -> (String, String) {
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    let transform = "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         10 /Real (moveH_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n";
+    let solid = aligned_dash_style().replace("1 /Bool (BSDashAdj)", "0 /Bool (BSDashAdj)").replace("[6 4 ]0 d", "[]0 d");
+    let style = solid.replace(chain, &format!("{chain}{transform}"));
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+    (stroke.cap, stroke.join, stroke.miter_limit) = (vectorcraft_doc::LineCap::Butt, vectorcraft_doc::LineJoin::Miter, 10.0);
+    let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &stroke, 2.0, 0.01);
+    // The copy, under the path.
+    let drawn = [10.0, 0.0].map(|x| drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * outline.clone())));
+    (style, drawn.concat().replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa"))
+}
+
 /// Objects in masks that show share what they may differ from their drawn looks by on the page: each look
 /// here has a box of 4 × 18 pixels more, 32 to 34 of which have neighbors that differ too, where the page
 /// allows 80, so the third object comes in as its look, with the note. On a hidden object or in a disabled
 /// mask the page doesn't show the difference, and all of them keep their appearance.
 #[test]
 fn objects_in_opacity_masks_share_what_the_page_allows() {
-    let dashed = format!("u\n{}\nU\n9 () XW\n0 0 0 1 0 0 0 XA\n2 w\n20 80 m\n80 80 L\n80 30 L\nS\n1 (Dashed) XW\n", aligned_dash_look(true));
+    let dashed = |look: &str| format!("u\n{look}\nU\n9 () XW\n0 0 0 1 0 0 0 XA\n2 w\n20 80 m\n80 80 L\n80 30 L\nS\n1 (Dashed) XW\n");
     let keys = "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
     let outline = tapered_outline();
+    let (copying, copied) = copied_stroke();
     for (what, styles, object) in [
-        ("aligned dashes", aligned_dash_style(), dashed),
+        ("aligned dashes", aligned_dash_style(), dashed(&aligned_dash_look(true))),
+        ("a Transform's copies", copying, dashed(&copied)),
         ("widths", tapered_style(8.0, &TAPER, None), tapered_object(&tapered_look(8.0, &TAPER))),
         ("a group's effect", tapered_and_bent_styles("Adobe Transform", keys), bent_group(&about_center(&outline, &outline, 0.5, 0.0))),
     ] {
