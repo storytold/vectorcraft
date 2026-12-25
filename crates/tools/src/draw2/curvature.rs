@@ -28,7 +28,7 @@ use vectorcraft_doc::{NodeId, Selection};
 
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
+use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The command that edits a selected path.
 const EDIT: &str = "path.curvatureEdit";
@@ -613,6 +613,16 @@ impl CurvatureTool {
         self.pts.iter().position(|(q, _)| q.distance(p) <= tol)
     }
 
+    /// Where the point that a press at `p` takes is: one of the path being drawn ([`Self::hit_point`]),
+    /// or with none an anchor of a selected path ([`Self::press_selected`]).
+    fn point_under(&self, cx: &ToolContext, p: Point) -> Option<Point> {
+        if self.active(cx).is_some() {
+            return self.hit_point(cx, p).and_then(|i| self.pts.get(i)).map(|(at, _)| *at);
+        }
+        let (id, si, ai) = anchor_in(cx, editable_paths(cx), p, point_tol(cx))?;
+        subpath(cx, id, si)?.anchors.get(ai).map(|a| a.p)
+    }
+
     fn reset(&mut self) {
         self.pts.clear();
         self.closed = false;
@@ -725,6 +735,13 @@ impl Tool for CurvatureTool {
             PointerKind::Move => {
                 let (on, from) = self.leave(cx).unzip();
                 self.hover = Some(self.snap.hover(cx, p, on.as_slice(), from.as_ref()));
+                // A press on a point takes it, not the whole pixel beside it.
+                if cx.smart_guides
+                    && cx.snaps_to_pixel(PixelOp::Drawing)
+                    && let Some(at) = self.point_under(cx, p)
+                {
+                    self.snap.label(at, "anchor");
+                }
                 vec![]
             }
             PointerKind::Down => {

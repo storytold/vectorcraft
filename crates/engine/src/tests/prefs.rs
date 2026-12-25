@@ -313,6 +313,19 @@ fn set_normalizes_strings_labels_and_colours() {
     assert!(!s.prefs.scale_strokes);
 }
 
+/// Contrast starts at Standard and takes High and System by id or label.
+#[test]
+fn contrast_takes_standard_high_and_system() {
+    let mut s = Session::new();
+    assert_eq!(s.prefs.ui_contrast, "standard");
+    for (value, saved) in [("System", "system"), ("high", "high"), ("system", "system"), ("Standard", "standard")] {
+        s.execute("prefs.set", &json!({"key": "uiContrast", "value": value})).unwrap();
+        assert_eq!(s.prefs.ui_contrast, saved);
+    }
+    assert!(s.execute("prefs.set", &json!({"key": "uiContrast", "value": "auto"})).is_err());
+    assert_eq!(s.prefs.ui_contrast, "standard");
+}
+
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();
@@ -3654,6 +3667,31 @@ fn settling_a_deferred_preview_keeps_its_warning() {
     let mut s = deferred_bloat("Bloat", false, "selection");
     let r = s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(r, json!({"undone": "Bloat", "name": "Bloat"}));
+}
+
+/// Preparing a print job changes nothing in the document, so a drag whose preview Real-time Drawing
+/// off left unapplied goes on: the reply has no warning, and Undo then settles the drag and reports
+/// its preview's warning.
+#[test]
+fn preparing_a_print_job_leaves_a_deferred_preview_to_its_drag() {
+    use vectorcraft_tools::Action;
+    let mut s = deferred_bloat("Bloat", true, "selection");
+    let (command, params) = s.doc().unwrap().interaction.as_ref().unwrap().preview.clone().unwrap();
+    s.cancel_interaction().unwrap();
+    s.apply_actions(vec![Action::Begin("Bloat".into()), Action::Preview(command, params)]).unwrap();
+    let (doc, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+
+    let (_, r) = s.prepare_print(&json!({}), None).unwrap();
+    assert!(r.get("warning").is_none() && r.get("previewWarning").is_none(), "nothing was settled: {r}");
+    let st = s.doc().unwrap();
+    assert!(st.interaction.as_ref().is_some_and(|it| it.preview.is_some()), "the drag still has its preview");
+    assert!(std::sync::Arc::ptr_eq(&st.doc, &doc), "the document is as it was");
+    assert_eq!(st.history.undo.len(), steps);
+
+    let r = s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(r["undone"], "Bloat", "{r}");
+    assert!(r["previewWarning"].as_str().is_some_and(|w| w.contains("type")), "{r}");
+    assert_eq!(r["previewWarning"], r["warning"], "{r}");
 }
 
 /// Typing kept as its own step when a tool's drag begins, or when a Cmd press lends the Selection

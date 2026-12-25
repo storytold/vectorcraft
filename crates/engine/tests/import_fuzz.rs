@@ -25,6 +25,7 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_engine::cmd::clipboard;
 use vectorcraft_testkit::catch_quiet;
 use vectorcraft_testkit::fixtures::rich_session;
 
@@ -824,6 +825,19 @@ proptest! {
     }
 
     #[test]
+    fn freehand_mutated_blends_render_and_export(edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16)) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::blend_of_groups(8);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated blend", &bytes)?, Some(0));
+    }
+
+    #[test]
     fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
         let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
         prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
@@ -934,6 +948,7 @@ fn freehand_cubics(items: &[vectorcraft_freehand::Item]) -> usize {
         .map(|item| match item {
             vectorcraft_freehand::Item::Group(kids) => freehand_cubics(kids),
             vectorcraft_freehand::Item::ClipGroup { clip, children } => freehand_path_cubics(clip) + freehand_cubics(children),
+            vectorcraft_freehand::Item::Blend { ends, .. } => freehand_cubics(&ends[..]),
             vectorcraft_freehand::Item::Path(path) | vectorcraft_freehand::Item::Compound(path) => freehand_path_cubics(path),
             vectorcraft_freehand::Item::Text(_) | vectorcraft_freehand::Item::Image(_) => 0,
         })
@@ -1931,6 +1946,13 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
         ] {
             if let Some(item) = got[list].get(0) {
                 let _ = no_panic(s.execute("library.use", &json!({"library": lib, "kind": kind, "item": item[key]})));
+                // Opened for editing, changed and saved back into the library, then closed.
+                if kind == "graphic" && no_panic(s.execute("library.editGraphic", &json!({"library": lib, "item": item[key]}))).is_ok() {
+                    let _ = no_panic(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})));
+                    let _ = no_panic(s.execute("document.save", &json!({})));
+                    let closed = no_panic(s.execute("file.close", &json!({})));
+                    assert!(closed.is_ok(), "the graphic's document closes: {closed:?}");
+                }
                 let to = json!({"library": lib, "kind": kind, "item": item[key], "group": got["groups"][0]["name"]});
                 let _ = no_panic(s.execute("library.moveItem", &to));
                 // Next to the last item of its kind, whatever group that is in.
@@ -3709,6 +3731,29 @@ proptest! {
         paste_from_elsewhere("clipboard.importEps", json!({"dataBase64": mutated_b64(SAMPLE.get_or_init(foreign_eps_sample).clone(), cut, &edits)}))?;
     }
 
+    /// Damaged FreeHand clipboard data: Paste reads it as an error or as objects.
+    #[test]
+    fn pasted_freehand_data_never_panics(version in 8u8..=11, cut in 0usize..8_000, edits in prop::collection::vec((0usize..8_000, any::<u8>()), 0..12)) {
+        let bytes = vectorcraft_freehand::synth::demo_at(version);
+        paste_from_elsewhere("clipboard.importFreeHand", json!({"dataBase64": mutated_b64(bytes, cut, &edits)}))?;
+    }
+
+    /// Any bytes read on a paste's thread as a type of art another app copies: an error or objects,
+    /// and the checks of what was read hold.
+    #[test]
+    fn art_read_from_any_bytes_never_panics(
+        mime in prop::sample::select(vec![clipboard::FREEHAND_9, clipboard::AICB, clipboard::EPS, clipboard::EMF]),
+        head in prop::sample::select(vec![&b""[..], b"AGD4", b"%!PS-Adobe-3.0\n%AI3_TemplateBox: 0 0 0 0\n%%EndComments\n%%EndSetup\n", b"\xC5\xD0\xD3\xC6"]),
+        tail in prop::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let bytes = [head, &tail].concat();
+        let r = catch_quiet(|| {
+            // The read turns a reader's panic into an internal error.
+            let _ = no_panic(clipboard::read_art(mime, &bytes).map(|read| json!([read.is_preview(), read.is_picture()])));
+        });
+        prop_assert!(r.is_ok(), "{mime}: panicked: {:?}", r.err());
+    }
+
     /// Hostile PostScript programs: operators in any order with any operands, opened and placed;
     /// as files in the legacy Illustrator format too (the creator line is what turns on its
     /// documented `u` … `U` groups), the groups unbalanced, deep and among clips; in a layer, which
@@ -4077,7 +4122,10 @@ fn arb_ps_token() -> impl Strategy<Value = String> {
             "statusdict /product get (V) anchorsearch", "systemdict /version get cvr", "statusdict begin",
             // CID-keyed fonts found by name over predefined CMaps, horizontal and vertical.
             "/Ryumin-Light-90ms-RKSJ-H", "/Ryumin-Light-EUC-V", "/Ryumin-Light-H", "/GBT-EUC-H", "/KSCms-UHC-V", "/UniJIS-UTF16-V",
-            "[/Ryumin-Light]", "composefont", "<93fa967b8540fd0d41>", "<c7d1a4a4467c>"
+            "[/Ryumin-Light]", "composefont", "<93fa967b8540fd0d41>", "<c7d1a4a4467c>",
+            // CID-keyed fonts the file only names over Identity CMaps, and their character collections.
+            "/Ryumin-Light-Identity-H", "/STSong-Light--Identity-V", "/Identity-H", "<0cd4ffff0022005f>", "/CIDSystemInfo",
+            "<< /Registry (Adobe) /Ordering (Japan1) /Supplement 0 >>", "/CIDFontType", "/CIDFont", "defineresource"
         ])
         .prop_map(str::to_string),
     ]
@@ -6178,6 +6226,24 @@ proptest! {
         survive("hostile .ai variable library values", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
+    /// A `.ai` whose variable library holds a graph value of rows of any length, with cells that are
+    /// labels, numbers, blanks or neither, then is damaged and, half the time, cut short.
+    #[test]
+    fn ai_graph_values_never_panic(
+        cut in prop::option::of(0usize..60_000),
+        edits in prop::collection::vec((0usize..60_000, prop::sample::select(vec!['0', '1', '9', ' ', '\n', '(', ')', '\\', '/', ':', ';', ',', '%', '_', 'Z'])), 0..4),
+        header in prop::collection::vec(prop::sample::select(vec!["", "Sales", "a \"b\",\n", "2025"]), 0..6),
+        cells in prop::collection::vec(prop::collection::vec(prop::sample::select(vec!["", "1", "-2.5e300", "nan", "a \"b\",\n", " 7 "]), 0..6), 0..6),
+    ) {
+        use vectorcraft_testkit::ai;
+        let rows: Vec<&[&str]> = cells.iter().map(Vec::as_slice).collect();
+        let library = ai::sample_variable_sets("none", &[ai::xml_element("v_graph", &[], &[ai::graph_data(&header, &rows)])]);
+        let data = ai::editing_data(100.0, 100.0, &format!("{}{}", ai::variable_library_data(&library), ai::layer("L", "0 g\n10 10 m\n20 20 L\nS\n")));
+        let text = mutate_text(&data, cut.unwrap_or(usize::MAX), &edits);
+        let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
+        survive("hostile .ai graph value", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
+    }
+
     /// A `.ai` whose variable library binds objects by XML ids that repeat, name nothing, are empty
     /// or are shared by several objects (a group and its path), with traits of every kind, then is
     /// damaged: every object bound is one of the opened document's.
@@ -7770,6 +7836,12 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "/RTransformMatrix",
             "5 /Int (AI13PatternRegistrationType) ,",
             "; (AI19SymbolAppearanceMap) ,",
+            "; (AI19SymbolOverriddenSymbolMap) ,",
+            "1 /Bool (AI19SymbolAppearanceOverride) ,",
+            "%_/ArtDictionary :",
+            "/Dictionary :",
+            "(P1) /String (AI19SymbolIDKey) ,",
+            "/GObjRef : (Look) /ArtStyle ; (P1) ,",
         ])
         .prop_map(str::to_string),
     ]
@@ -8371,6 +8443,7 @@ const SCRIPT_PIECES: &[&str] = &[
     "#target acme",
     "//@include 'a.jsxinc'",
     "#includepath 'x;..'",
+    "#engine '$lib'",
     "#pragma",
     "app",
     "activeDocument",
@@ -9084,6 +9157,11 @@ deep_files! {
     // PDF: clips inside clips (saved states never restored); arrays in arrays as an operand and as
     // an object; dictionaries in dictionaries as a resource and inline; marked content never ended.
     pdf_clips_in_clips: "clips.pdf", deep_pdf(&format!("{} 0 0 5 5 re f", "q 0 0 50 50 re W n ".repeat(20_000)), "<< >>");
+    pdf_clips_in_clips_of_a_knockout_group: "knockout.pdf", {
+        let clips = "-20 0 m 120 0 l 50 140 l h W n ".repeat(20_000);
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >>";
+        handmade_pdf_with("/X0 Do", "<< /XObject << /X0 5 0 R >> >>", "[0 0 100 100]", &[packed(form, &format!("0 0 100 100 re f {clips} 40 40 5 5 re f"))])
+    };
     pdf_arrays_in_an_operand: "arrays.pdf", deep_pdf(&format!("BT {}{} TJ ET 0 0 5 5 re f", "[".repeat(100_000), "]".repeat(100_000)), "<< >>");
     pdf_arrays_in_an_object: "boxes.pdf", handmade_pdf("0 0 5 5 re f", "<< >>", &format!("{}0 0 100 100{}", "[".repeat(100_000), "]".repeat(100_000)));
     pdf_dictionaries_in_resources: "dicts.pdf", deep_pdf("0 0 5 5 re f", &format!("{}{}", "<< /A ".repeat(50_000), ">> ".repeat(50_000)));

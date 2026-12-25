@@ -273,6 +273,7 @@ fn count_cubics(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Group(kids) => count_cubics(kids),
             Item::ClipGroup { clip, children } => path_cubics(clip) + count_cubics(children),
+            Item::Blend { ends, .. } => count_cubics(&ends[..]),
             Item::Path(path) | Item::Compound(path) => path_cubics(path),
             Item::Text(_) | Item::Image(_) => 0,
         })
@@ -285,6 +286,7 @@ fn count_paths(items: &[Item]) -> usize {
         .map(|item| match item {
             Item::Path(_) => 1,
             Item::Group(kids) | Item::ClipGroup { children: kids, .. } => count_paths(kids),
+            Item::Blend { ends, .. } => count_paths(&ends[..]),
             Item::Compound(_) | Item::Text(_) | Item::Image(_) => 0,
         })
         .sum()
@@ -513,6 +515,7 @@ fn has_path(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Path(_) => true,
         Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_path(kids),
+        Item::Blend { ends, .. } => has_path(&ends[..]),
         Item::Compound(_) | Item::Text(_) | Item::Image(_) => false,
     })
 }
@@ -666,6 +669,7 @@ fn text_of(doc: &crate::Document) -> String {
                     }
                 }
                 Item::Group(kids) | Item::ClipGroup { children: kids, .. } => walk(kids, out),
+                Item::Blend { ends, .. } => walk(&ends[..], out),
                 Item::Path(_) | Item::Compound(_) | Item::Image(_) => {}
             }
         }
@@ -785,6 +789,38 @@ fn a_drawing_with_many_records_reads_its_far_ids() {
     }
 }
 
+/// The triangle is stored after the blend, so it only comes back right when the reader took the
+/// whole blend record.
+#[test]
+fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
+    for version in 8..=11u8 {
+        let doc = read(&synth::blend_of_groups(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let start = |item: &Item| match item {
+            Item::Path(path) => path.subpaths[0].start,
+            other => panic!("v{version}: {other:?}"),
+        };
+        let [Item::Blend { ends, steps: 3 }, triangle] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let [Item::Group(first), Item::Group(second)] = &**ends else { panic!("v{version}: {ends:?}") };
+        let starts = |items: &[Item]| items.iter().map(start).collect::<Vec<_>>();
+        assert_eq!(starts(first), [[10.0, 80.0], [10.0, 60.0]], "v{version}");
+        assert_eq!(starts(second), [[100.0, 80.0], [100.0, 60.0]], "v{version}");
+        assert_eq!(start(triangle), [0.0, 100.0], "v{version}");
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+/// Path nodes have a limit of their own. A drawing can hold more of them than the reader may
+/// visit objects.
+#[test]
+fn path_nodes_do_not_spend_the_object_budget() {
+    let bytes = synth::many_paths(4, 32);
+    let limits = Limits { max_nodes: 128, max_items: 64, ..Limits::default() };
+    let doc = read(&bytes, limits).expect("128 nodes in four paths");
+    assert_eq!(count_cubics(&doc.layers[0].items), 128);
+    let err = read(&bytes, Limits { max_nodes: 127, ..limits }).expect_err("one node past the limit");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read");
+}
+
 #[test]
 fn a_compound_path_that_names_itself_keeps_its_own_paths() {
     let doc = read(&synth::cyclic_compound(), Limits::default()).expect("a drawing");
@@ -803,7 +839,7 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 16);
+    assert_eq!(seeds.len(), 17);
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }

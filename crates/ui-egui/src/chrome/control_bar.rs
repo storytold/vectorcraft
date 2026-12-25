@@ -141,14 +141,18 @@ fn corner_radius(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = tl!("Corner Radius:");
     let lengths = crate::canvas::general_lengths(app);
     let target = crate::panels::corner_target(app, &picked.corners);
-    let mut edit = None;
+    let (mut edit, mut draft) = (None, None);
     group(ui, rank::GROUP, |ui| {
         crate::panels::corners_link(app, ui);
         let number = NumberField::length(label, Bind::given(picked.radius), lengths).edit_target(target).show(ui);
+        draft = Some((number.edit.response.id, number.invalid));
         keep_events(&mut edit, number.edit);
     });
     if let Some(edit) = edit {
         crate::panels::apply_picked_radius(app, &picked, &edit);
+    }
+    if let Some((field, unreadable)) = draft {
+        crate::panels::note_radius_draft(app, field, unreadable);
     }
 }
 

@@ -51,6 +51,7 @@ mod tileedge;
 mod typeedges;
 mod viewraster;
 mod widelayer;
+mod widenedcull;
 mod widthzoom;
 mod words;
 
@@ -133,6 +134,25 @@ fn a_raster_that_does_not_fit_the_memory_is_refused() {
     let long = (MAX_RASTER_SIDE + 1, 1);
     assert_eq!(limit(long, Some(1024)), limit((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024)));
     assert_ne!(limit(long, Some(1024)), limit(long, None));
+}
+
+/// An image drawn in tiles is limited by its file, beside the export's other files, and not by its
+/// sides. The memory is given, so the outcome doesn't depend on the computer that runs the test.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_tiled_image_is_limited_by_the_memory_its_file_takes() {
+    use crate::options::check_tiled_memory;
+    let check = |(w, h), held_gib: u64, gib: Option<u64>| check_tiled_memory(w, h, held_gib << 30, gib.map(|g| g << 30));
+    // An A4 page at 4000 ppi, 1547 megapixels.
+    let page = (33_071, 46_772);
+    assert_eq!(check(page, 0, Some(8)), Ok(()));
+    assert!(check(page, 3, Some(8)).unwrap_err().contains("fewer artboards"), "the export's other files take the room");
+    assert!(check(page, 0, Some(4)).unwrap_err().contains("megapixels"));
+    assert!(check(page, 0, None).is_err(), "unknown memory");
+    assert_eq!(check((MAX_RASTER_SIDE * 2, 100), 0, None), Ok(()), "a side alone is no limit");
+    assert_eq!(check((16_384, 16_384), 0, Some(1)), Ok(()), "what every computer could export still passes");
+    assert!(check((16_384, 16_384), 6, Some(8)).unwrap_err().contains("fewer artboards"), "the other files took all of the room");
+    assert!(check((70_000, 70_000), 0, Some(1024)).is_err(), "more than a TIFF holds");
 }
 
 #[test]

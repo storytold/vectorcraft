@@ -201,6 +201,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 ui.layers_ui.filter.clone(),
                 ui.layers_ui.rename,
                 ui.layers_ui.target_anchor,
+                (ui.layers_ui.handed(), prefs.arrow_keys_nudge_after_layers_click),
                 st.map(|st| {
                     (
                         st.reverts,

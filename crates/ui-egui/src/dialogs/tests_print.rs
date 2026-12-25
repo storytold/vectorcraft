@@ -1478,12 +1478,15 @@ fn a_sent_print_shows_a_warning_when_linked_art_uses_its_preview() {
         crate::background::wait_all(&mut app);
         assert_eq!(sent.lock().unwrap().len(), 2);
         let warning = "linked image output as its preview";
-        assert!(reply["warnings"].to_string().contains(warning), "{reply}");
         assert!(app.ui.status.contains(warning), "shared: {shared}, status: {:?}", app.ui.status);
         let (status, notes) = app.ui.status_notes.as_ref().unwrap();
         assert_eq!(&app.ui.status, status);
-        assert_eq!(notes, &crate::io::notes_of(&reply));
-        assert!(notes.len() > 1, "{notes:?}");
+        assert!(notes.len() > 1 && notes[0].contains(warning), "{notes:?}");
+        if shared {
+            assert!(reply.get("warnings").is_none(), "the worker composes the job after the reply: {reply}");
+        } else {
+            assert_eq!(notes, &crate::io::notes_of(&reply));
+        }
 
         let refused = app.run("file.print", json!({"printer": "Offline"}));
         if shared {
@@ -2134,6 +2137,60 @@ fn a_spot_inks_icon_converts_it_to_process_and_back() {
     call_raw(&mut app, "ui.click", json!({"control": {"name": "Keep Gold as spot"}}));
     pump(&mut app);
     assert_eq!(inks(&app), json!([{"name": "Gold", "print": true, "convertToProcess": false}]));
+}
+
+/// With every ink off the preview is refused, and the inks are still listed: one of them can be turned on again.
+#[test]
+fn the_inks_stay_listed_when_none_is_set_to_print() {
+    for mode in ["separations", "inRipSeparations"] {
+        let (mut app, _) = app();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "section", json!("Output"));
+        set(&mut app, "output.mode", json!(mode));
+        pump(&mut app);
+        for ink in ["Cyan", "Magenta", "Yellow", "Black"] {
+            press_control(&mut app, json!({"name": ink, "role": "CheckBox"}));
+        }
+        let printed = |app: &VectorcraftApp| {
+            let inks = fields(app)["output"]["inks"].as_array().cloned().unwrap_or_default();
+            inks.iter().map(|ink| (ink["name"].as_str().unwrap().to_string(), ink["print"] == true)).collect::<Vec<_>>()
+        };
+        let off = ["Cyan", "Magenta", "Yellow", "Black"].map(|ink| (ink.to_string(), false));
+        assert_eq!(printed(&app), off, "{mode}");
+        press_control(&mut app, json!({"name": "Black", "role": "CheckBox"}));
+        assert_eq!(printed(&app)[3], ("Black".to_string(), true), "{mode}");
+    }
+}
+
+/// Mode › In-RIP Separations lists the document's inks as Separations does, prints one page a sheet and dims Print as
+/// Bitmap.
+#[test]
+fn in_rip_separations_list_the_inks_and_print_one_page_a_sheet() {
+    let (mut app, jobs) = app();
+    app.run("swatch.new", json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // Print as Bitmap takes input in composite output only.
+    set(&mut app, "advanced.printAsBitmap", json!(true));
+    set(&mut app, "section", json!("Output"));
+    set(&mut app, "output.mode", json!("inRipSeparations"));
+    pump(&mut app);
+    press(&mut app, "Convert Gold to process");
+    assert_eq!(fields(&app)["output"]["inks"], json!([{"name": "Gold", "print": true, "convertToProcess": true}]));
+    set(&mut app, "output.overprintBlack", json!(true));
+    assert_eq!(fields(&app)["output"]["overprintBlack"], true);
+    assert_eq!(super::print::shown_plate(&app), None, "the preview shows the composite page");
+    press(&mut app, "Advanced");
+    assert!(try_set(&mut app, "advanced.printAsBitmap", json!(false)).is_err(), "Print as Bitmap is for composite output");
+    assert_eq!(bitmap_rows(&mut app).0, Some(false), "its resolution too");
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog");
+    let back = vectorcraft_pdf::import(&jobs.borrow()[0].2).unwrap();
+    assert_eq!(back.artboards.len(), 3, "a page for each artboard");
+    let mut images = 0;
+    back.walk(|n| images += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))));
+    assert_eq!(images, 0, "the art prints as it is");
 }
 
 #[test]
@@ -2995,7 +3052,7 @@ fn a_note_starts_at_the_controls_of_its_section() {
     let intent = panel.value_role("Rendering intent", Role::COMBO_BOX).expect("the menu's value");
     let menu = panel.painted(&intent);
     let menu = menu.first().unwrap_or_else(|| panic!("the menu's {intent:?} is painted: {:?}", panel.texts()));
-    let note = panel.painted("How colours outside the press's gamut are separated.");
+    let note = panel.painted("How colors outside the press's gamut are separated.");
     let note = note.first().unwrap_or_else(|| panic!("the note is painted: {:?}", panel.texts()));
     assert!((note.left() - menu.left()).abs() <= 1.0, "the note {note:?} starts at the menu's text {menu:?}");
 }

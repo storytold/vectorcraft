@@ -301,6 +301,7 @@ pub(crate) const NOT_FILES: &[(&str, &str)] = &[
     ("text.createInPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
 ];
 
@@ -400,17 +401,28 @@ pub(crate) fn check_allowlist(m: &vectorcraft_plugins::Manifest) -> (Vec<&str>, 
 
 /// Why panel `m` may not have command `id` run with `args` in answer to one of its events
 /// (`plugin.panelEvent`), or `None` when it may: its `commandAllowlist` names the command, a
-/// plug-in may call it ([`denied`]), and `args` names no plug-in ([`names_plugin`]) and no file or
-/// folder ([`names_file`]), as for a filter's call ([`call`]).
+/// plug-in may call it with `args` ([`refuses`]), as for a filter's call ([`call`]).
 pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &Value) -> Option<&'static str> {
     if !m.allows_call(id) {
         return Some("its manifest's `commandAllowlist` doesn't list it");
     }
     match super::find_command(id) {
         None => Some("no command has that id"),
-        Some(spec) if refused_call(spec, id, args) => Some("a plug-in may not call it"),
+        Some(spec) if refuses(spec, args) => Some("a plug-in may not call it"),
         Some(_) => None,
     }
+}
+
+/// May a plug-in not call `spec` with `args`: never ([`denied`]), or because `args` name a plug-in
+/// ([`names_plugin`]) or a file or folder ([`names_file`]), or change a library of the app, as the
+/// `library.` commands do ([`super::library::writes_library`])?
+fn refuses(spec: &CommandSpec, args: &Value) -> bool {
+    // A path grant does not authorize creating persistent constraints through a Pen hint.
+    denied(spec).is_some()
+        || (spec.id.starts_with("path.") && args.get("penRelation").is_some())
+        || names_plugin(spec.id, args)
+        || names_file(spec.id, args)
+        || super::library::writes_library(spec.id, args)
 }
 
 /// Does params text `text` name the key `key`: `key:` or `key?:`, not as the end of a longer word?
@@ -452,11 +464,6 @@ fn names_file(id: &str, args: &Value) -> bool {
 /// Param keys whose value names an effect or a command (`id` is `effect.apply`'s other name for
 /// `effect`).
 const PLUGIN_KEYS: &[&str] = &["effect", "effects", "id", "command", "commands"];
-
-fn refused_call(spec: &CommandSpec, id: &str, args: &Value) -> bool {
-    // A path grant cannot create persistent constraints through the Pen's inference hint.
-    denied(spec).is_some() || (id.starts_with("path.") && args.get("penRelation").is_some()) || names_plugin(id, args) || names_file(id, args)
-}
 
 /// Does `args`, the arguments of a call of command `id`, name a plug-in anywhere: an effect or a
 /// command ([`PLUGIN_KEYS`]) whose id starts with `plugin.`, at any depth? A call that does is
@@ -520,10 +527,10 @@ impl Calls {
 }
 
 /// Makes plug-in call `id` with `args` in `s` → its result, or why it didn't run or failed. A
-/// command a plug-in may never call ([`denied`]), one whose args name a plug-in, one that changes
-/// which documents are open or active or ends the run's edit, and one that changes the document for
-/// a plug-in without `doc.write` are refused, and so is every call of a plug-in without `doc.read`:
-/// a command's result describes the document.
+/// command a plug-in may not call with these args ([`refuses`]), one that changes which documents
+/// are open or active or ends the run's edit, and one that changes the document for a plug-in
+/// without `doc.write` are refused, and so is every call of a plug-in without `doc.read`: a
+/// command's result describes the document.
 pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std::result::Result<Value, CallFailure> {
     let refused = || CallFailure { code: CALL_DENIED_COMMAND, why: EngineError::Other("a plug-in may not call this command".into()).to_string() };
     if !run.may_read {
@@ -532,7 +539,7 @@ pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std:
     let Some(spec) = super::find_command(id) else {
         return Err(CallFailure { code: CALL_UNKNOWN_COMMAND, why: super::params::unknown_command(id).to_string() });
     };
-    if refused_call(spec, id, args) {
+    if refuses(spec, args) {
         return Err(refused());
     }
     let before = s.active().map(|d| d.doc.clone());
@@ -1044,6 +1051,26 @@ mod tests {
         assert!(names_file("object.move", &json!({"endArrow": {"Custom": {"path": "/tmp/x"}}})));
     }
 
+    /// A plug-in may make swatches with `swatch.new`, but not put them in a library: every value of
+    /// `addToLibrary` and `newLibrary` that asks for one, or that the command refuses, is refused.
+    #[test]
+    fn a_plugin_makes_swatches_but_changes_no_library() {
+        use serde_json::json;
+        let Some(spec) = crate::cmd::find_command("swatch.new") else { panic!("no command swatch.new") };
+        for args in [
+            json!({"color": "#336699", "addToLibrary": true}),
+            json!({"color": "#336699", "addToLibrary": "Brand"}),
+            json!({"color": "#336699", "newLibrary": "Brand"}),
+            json!({"color": "#336699", "newLibrary": ""}),
+            json!({"color": "#336699", "addToLibrary": 1}),
+        ] {
+            assert!(refuses(spec, &args), "{args}");
+        }
+        for args in [json!({"color": "#336699"}), json!({"color": "#336699", "addToLibrary": false, "newLibrary": null})] {
+            assert!(!refuses(spec, &args), "{args}");
+        }
+    }
+
     /// A file key under deep nesting is found, and the walk doesn't recurse.
     #[test]
     fn a_file_key_is_found_under_deep_nesting() {
@@ -1056,9 +1083,6 @@ mod tests {
         std::mem::forget(deep);
     }
 
-    /// A call reads no file even when a param the checks above don't know carries its path: the
-    /// command runs with no file readable. Run as an ordinary request, the same texture loads.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn path_grants_do_not_let_plugins_create_parametric_rules() {
         use serde_json::json;
@@ -1074,6 +1098,9 @@ mod tests {
         assert!(!super::super::parametric::Sketch::present(&s.active().unwrap().doc));
     }
 
+    /// A call reads no file even when a param the checks above don't know carries its path: the
+    /// command runs with no file readable. Run as an ordinary request, the same texture loads.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_confined_call_reads_no_file() {
         use serde_json::json;

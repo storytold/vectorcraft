@@ -127,15 +127,18 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         fired.source == FireSource::Key
             && fired.phase != FirePhase::Release
             && !app.window_stopped()
-            && crate::canvas::busy_tool(app)
+            && (crate::canvas::busy_tool(app) || crate::panels::retype::scan::dragging(app))
             && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
     };
     if waits(app) && crate::doc_windows::current_stopped(app) {
         app.end_canvas_work();
+        if crate::panels::retype::scan::dragging(app) {
+            crate::panels::retype::scan::escape(app);
+        }
     }
     if waits(app) {
         let active = app.session.tool_id().to_owned();
-        if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
+        if command.id.strip_prefix("tool:") == Some(active.as_str()) && !crate::canvas::press_held(app) {
             app.select_tool(&active);
         }
         return;
@@ -347,6 +350,13 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
     if crate::canvas::font_comparison::cancel(app) {
         return;
     }
+    if crate::canvas::context_widget::close(app) {
+        return;
+    }
+    // The Retype panel's scan mode runs in place of the tool, so it ends before the tool gets the key.
+    if crate::panels::retype::scan::escape(app) {
+        return;
+    }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.
     let view = app.view_info();
     if app.session.tool_claims_key(ToolKey::Escape, view) {
@@ -360,9 +370,11 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
 /// In a floating panel's OS window, the keys none of its controls took, which production's palette windows passed
 /// on to the main window: Escape ends one thing as there ([`escape`]), Enter goes to the canvas tool unless
 /// Presentation Mode is on or Home covers the document, and a Copy or Cut that the window's labels leave unused
-/// can run on the art ([`leave_to_labels`]).
+/// can run on the art ([`leave_to_labels`]). The keys the Layers panel holds after a click in its rows, and an arrow
+/// pressed then, run first ([`crate::panels::layers::keys`]).
 pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     leave_to_labels(app, ctx);
+    crate::panels::layers::keys(app, ctx);
     escape(app, ctx);
     if keys::with_window_intents(ctx, false, |window| window.take(Intent::Submit))
         && app.ui.screen_mode != 3
@@ -566,8 +578,12 @@ fn menu_target(c: &CommandRef) -> Option<(String, serde_json::Value)> {
 }
 
 /// What a click on the menu bar's or the canvas menu's row `c` runs ([`crate::menus::click_target`]): a "…" row with
-/// params opens its dialog on them (Clean Up…). `None` for a command that no menu fired.
+/// params opens its dialog on them (Clean Up…). A key given to such a row runs the same
+/// ([`crate::shortcut_editor::item_row_target`]). `None` for a command that neither fired.
 fn clicked_row(app: &VectorcraftApp, source: FireSource, c: &CommandRef) -> Option<(String, serde_json::Value)> {
+    if source == FireSource::Key {
+        return crate::shortcut_editor::item_row_target(&c.id, &c.params);
+    }
     if source != FireSource::Menu || c.params.as_object().is_none_or(serde_json::Map::is_empty) {
         return None;
     }
