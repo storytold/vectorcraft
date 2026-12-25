@@ -673,6 +673,10 @@ impl HiddenArt {
         Self(HIDDEN_ART.replace(true))
     }
 
+    pub(crate) fn on() -> bool {
+        HIDDEN_ART.get()
+    }
+
     /// The art of `bake`, which outlines strokes for an envelope to bend; `None` in hidden art when
     /// the caller requires complete outlines and one of them is not.
     pub(crate) fn bake(bake: impl FnOnce() -> Option<vectorcraft_doc::Node>) -> Option<vectorcraft_doc::Node> {

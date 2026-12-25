@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
@@ -32,6 +33,9 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 
 /// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
 pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
+
+/// The effects of its own that a live object draws with (see [`Hooks::live_effects`]).
+pub type LiveEffectsHook<'a> = &'a dyn Fn(&Node) -> Vec<crate::Effect>;
 
 /// A value held while the members of an object are evaluated (see [`Hooks::enter_member`]).
 pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any>>;
@@ -104,6 +108,9 @@ pub struct Hooks<'a> {
     /// also gets the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without
     /// that hook).
     pub live_member: Option<LiveMemberHook<'a>>,
+    /// The effects that a live object or placed document in the contents of an envelope draws with,
+    /// of those it has (without this hook, all of them).
+    pub live_effects: Option<LiveEffectsHook<'a>>,
     /// Asked about each object that is or holds a live object inside the art that
     /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that
     /// [`Self::live_member`] gives as art. What it returns is dropped once the object's members
@@ -313,42 +320,141 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
-/// The plain art of `n`, a live object or placed document that an envelope bends, on its own or in
-/// a group whose appearance is baked first ([`expanded_group_hooks`]), with `n`'s own effects,
-/// which apply as those of type and symbol instances do ([`carry_look`]). They follow the
-/// distortion effects that a Repeater's group keeps from its boundary. In a clipping path the art
-/// has only its shape, without `n`'s effects.
+/// The plain art of `n`, a live object or placed document that an envelope bends
+/// ([`expanded_group_hooks`]), with `n`'s own effects, which apply as those of type and symbol
+/// instances do ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps
+/// from its boundary. In a clipping path the art has only its shape, without `n`'s effects.
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
     if !hooks.clipping && !n.appearance.effects.is_empty() {
-        group.appearance.effects.extend(n.appearance.effects.iter().cloned());
+        let own = hooks.live_effects.map_or_else(|| n.appearance.effects.clone(), |h| h(n));
+        group.appearance.effects.extend(own);
     }
     group
 }
 
-/// Take the mark of type's glyph outlines ([`crate::NodeExtras::type_outlines`]) off the groups in
-/// `art`, made of group or layer `n`, whose ids marked groups in `n` have: an earlier Expand made
-/// those of type. The outlines that making `art` gave live type keep theirs.
-fn unmark_stored_outlines(n: &Node, art: &mut Node) {
-    fn unmark(art: &mut Node, stored: &HashSet<NodeId>) {
-        if art.extras().type_outlines && stored.contains(&art.id) {
+/// The marked glyph outlines of type in some art and in the art of the symbols it shows, by the ids
+/// of the document they come from. An id names one object only within its own document, so each
+/// placed document has its own.
+#[derive(Default)]
+struct OutlineMarks {
+    /// The ids of the groups marked as type's glyph outlines.
+    stored: HashSet<NodeId>,
+    /// The ids of the type.
+    live: HashSet<NodeId>,
+    /// The marks in the art of each placed document, by the id of the object that places it.
+    placed: HashMap<NodeId, Rc<OutlineMarks>>,
+    /// All of these together, when there are placed documents, for the art of an object without an
+    /// id, such as a step of a blend: nothing tells which document it came from.
+    generated: Option<Rc<OutlineMarks>>,
+}
+
+/// A placed document, under the key it has in the document that shows it, and its file's resources.
+type InFile<'a> = Option<(&'a crate::PlacedDocument, &'a crate::Document)>;
+
+impl OutlineMarks {
+    /// The marks in `n`, art of `doc` or of the file `within` that `doc` shows. `files` has those of
+    /// the placed documents read already, by their keys, and none for one that is being read.
+    fn of(n: &Node, doc: Option<&crate::Document>, within: InFile, files: &mut HashMap<String, Rc<Self>>) -> Self {
+        let mut marks = Self::default();
+        marks.add(n, doc, within, &mut HashSet::new(), files);
+        marks.stored.retain(|id| !marks.live.contains(id));
+        if !marks.placed.is_empty() {
+            let mut all = Self { stored: marks.stored.clone(), placed: marks.placed.clone(), ..Self::default() };
+            for file in marks.placed.values() {
+                all.stored.extend(&file.stored);
+                for (id, inner) in &file.placed {
+                    all.placed.entry(*id).or_insert_with(|| Rc::clone(inner));
+                }
+            }
+            // An id that is type's in one of them keeps the mark, so that its strokes keep their weight.
+            let typed = |id: &NodeId| marks.live.contains(id) || marks.placed.values().any(|file| file.live.contains(id));
+            all.stored.retain(|id| !typed(id));
+            marks.generated = Some(Rc::new(all));
+        }
+        marks
+    }
+
+    /// Add those in `n` and in the symbols it shows. `seen` has the names of the symbols added.
+    fn add(
+        &mut self,
+        n: &Node,
+        doc: Option<&crate::Document>,
+        within: InFile,
+        seen: &mut HashSet<String>,
+        files: &mut HashMap<String, Rc<Self>>,
+    ) {
+        let (mut instances, mut placed) = (vec![], vec![]);
+        crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
+            NodeKind::Text(_) => {
+                self.live.insert(c.id);
+            }
+            NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
+            NodeKind::PlacedDocument(p) => placed.push((c.id, within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer)))),
+            _ if c.extras().type_outlines => {
+                self.stored.insert(c.id);
+            }
+            _ => {}
+        });
+        let symbols = within.map(|(_, file)| file).or(doc);
+        for name in instances {
+            if let Some(symbol) = symbols.and_then(|d| d.symbols.iter().find(|s| s.name == name))
+                && seen.insert(name)
+            {
+                self.add(&symbol.art, doc, within, seen, files);
+            }
+        }
+        for (id, p) in placed {
+            let marks = match files.get(&p.key) {
+                Some(marks) => Rc::clone(marks),
+                None => {
+                    let (Some(read), _) = p.art_read(doc) else { continue };
+                    files.insert(p.key.clone(), Rc::default());
+                    let marks = Rc::new(Self::of(&read.art, doc, Some((&p, &read.doc)), files));
+                    files.insert(p.key.clone(), Rc::clone(&marks));
+                    marks
+                }
+            };
+            if !(marks.is_empty() && marks.live.is_empty()) {
+                self.placed.insert(id, marks);
+            }
+        }
+    }
+
+    /// Are there no marked outlines?
+    fn is_empty(&self) -> bool {
+        self.stored.is_empty() && self.placed.values().all(|file| file.is_empty())
+    }
+
+    /// Take the marks off the groups in `art` that had them. `placed` is the id of the object whose
+    /// placed document has these marks, when `art` is directly in the group of its art: the root of
+    /// the file's art has that id as well.
+    fn remove_from(&self, art: &mut Node, placed: Option<NodeId>) {
+        let (marks, placed) = match self.placed.get(&art.id) {
+            Some(file) if placed != Some(art.id) => (&**file, Some(art.id)),
+            _ => (self.generated.as_deref().filter(|_| art.id == NodeId(0)).unwrap_or(self), None),
+        };
+        if art.extras().type_outlines && marks.stored.contains(&art.id) {
             art.extras_mut().type_outlines = false;
         }
         if let Some(mask) = art.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            unmark(Arc::make_mut(&mut mask.art), stored);
+            // The mask of a placed document is art of the document that places it.
+            self.remove_from(Arc::make_mut(&mut mask.art), None);
         }
         for c in art.children_mut().into_iter().flatten() {
-            unmark(Arc::make_mut(c), stored);
+            marks.remove_from(Arc::make_mut(c), placed);
         }
     }
-    let mut stored = HashSet::new();
-    crate::swatches::walk_with_masks(n, &mut |c| {
-        if c.extras().type_outlines {
-            stored.insert(c.id);
-        }
-    });
-    if !stored.is_empty() {
-        unmark(art, &stored);
+}
+
+/// Take the mark of type's glyph outlines ([`crate::NodeExtras::type_outlines`]) off the groups in
+/// `art`, made of group, layer, symbol instance or placed document `n`, that marked groups in `n`
+/// became, or those in the art of the symbols and placed documents it shows: an earlier Expand made
+/// those of type. The outlines that making `art` gave live type keep theirs.
+fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut Node) {
+    let marks = OutlineMarks::of(n, symbols, None, &mut HashMap::new());
+    if !marks.is_empty() {
+        marks.remove_from(art, None);
     }
 }
 
@@ -407,7 +513,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         // Baking a group or layer outlines the type in it, whose strokes keep their own weight
         // (#6644). Outlines already in its members are plain art.
         if !d.type_outlines && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-            unmark_stored_outlines(n, &mut o);
+            unmark_stored_outlines(n, w.hooks.symbols, &mut o);
             return Warper { type_outlines: true, ..*d }.map_generated(&o, before);
         }
         return d.map_generated(&o, before);
@@ -438,14 +544,23 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         }
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
             if let Some(d) = deeper
-                && let Some(o) = w.hooks.outline_node(n)
+                && let Some(mut o) = w.hooks.outline_node(n)
             {
+                if d.type_outlines && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    unmark_stored_outlines(n, w.hooks.symbols, &mut o);
+                }
                 let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
                 return d.map_generated(&carry_look(n, o), before);
             }
         }
         // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_member(n, w.hooks), before),
+        NodeKind::PlacedDocument(_) => {
+            let mut art = expanded_member(n, w.hooks);
+            if w.type_outlines {
+                unmark_stored_outlines(n, w.hooks.symbols, &mut art);
+            }
+            return w.map_generated(&art, before);
+        }
         _ => {}
     }
     map_plain_node(n, w)
@@ -1141,39 +1256,21 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
 /// [`Hooks::live_member`] gives as the art they draw with them.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, Keep::default())
-}
-
-/// [`expand_deep_hooks`], with the group each live object in `n` becomes carrying the object's own
-/// effects ([`expanded_member`]), except in a clipping path. With `keep_meshes`, the gradient meshes
-/// and distorted images in `n` stay as they are.
-pub fn expand_deep_with_effects_hooks(n: &Node, hooks: Hooks, keep_meshes: bool) -> Node {
-    expand_deep_drawing(n, hooks, Keep { effects: true, meshes: keep_meshes, ..Default::default() })
+    expand_deep_drawing(n, hooks, false)
 }
 
 /// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
 pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, Keep { mounted: true, ..Default::default() })
+    expand_deep_drawing(n, hooks, true)
 }
 
-/// What [`expand_deep_drawing`] keeps of the live art it evaluates.
-#[derive(Clone, Copy, Default)]
-struct Keep {
-    /// The mounted placements, for a writer that draws them in local space.
-    mounted: bool,
-    /// The own effects of live objects, on the groups they become ([`expanded_member`]).
-    effects: bool,
-    /// The gradient meshes and distorted images among the members.
-    meshes: bool,
-}
-
-fn expand_deep_drawing(n: &Node, hooks: Hooks, keep: Keep) -> Node {
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     if hooks.skips(n) {
         return n.clone();
     }
     let _hidden = hooks.enter_if_hidden(n);
     let _generating = Generating::enter();
-    if keep.mounted
+    if keep_mounted
         && let NodeKind::PlacedDocument(p) = &n.kind
         && hooks.symbols.and_then(|doc| doc.mounted_placement(p)).is_some()
     {
@@ -1181,7 +1278,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep: Keep) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
-        let g = if keep.effects { expanded_member(n, hooks) } else { expanded_group_hooks(n, hooks) };
+        let g = expanded_group_hooks(n, hooks);
         if !Generating::charge(g.count()) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         }
@@ -1202,9 +1299,6 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep: Keep) -> Node {
             // A distorted image with fills, strokes or effects of its own stays an image: whoever
             // draws the art draws it with them, as it draws a distorted image anywhere else.
             if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
-                continue;
-            }
-            if keep.meshes && (matches!(c.kind, NodeKind::Mesh(_)) || c.is_distorted_image()) {
                 continue;
             }
             if subtree_has_drawn_live(c) {

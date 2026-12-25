@@ -626,8 +626,16 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
 /// [`Hooks::enter_member`] for `n`: [`later_effects_of`], and while the live objects in a group or
 /// layer that takes the shapes of its members are evaluated, envelopes give the shapes of their
 /// paths ([`PathShapes`]).
-fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
+pub(crate) fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
     let (later, shapes) = (later_effects_of(n), PathShapes::for_members_of(n));
+    (later.is_some() || shapes.is_some()).then(|| Box::new((later, shapes)) as Box<dyn std::any::Any>)
+}
+
+/// [`enter_member`] while a live member of a group or layer is evaluated to be drawn
+/// ([`crate::live::expand_live_deep_showing`]). Under a group or layer whose own fills and strokes
+/// alone take the shapes of its members, envelopes still bend what they draw.
+pub(crate) fn enter_shown_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
+    let (later, shapes) = (later_effects_of(n), crate::group::has_pathfinder(n).then(PathShapes::enter));
     (later.is_some() || shapes.is_some()).then(|| Box::new((later, shapes)) as Box<dyn std::any::Any>)
 }
 
@@ -2165,6 +2173,178 @@ fn live_member_art(
     art
 }
 
+/// Group or layer `n`, whose geometry effects an envelope bends with its art
+/// ([`crate::bake_container_appearance`]), with these live objects among its members, at any depth
+/// of its groups and layers outside clipping paths, and in the opacity masks that move with those,
+/// as the art they draw with their own effects:
+/// - each envelope, and each live object that holds one, other than a distorted Repeater. The
+///   envelope's art also bends the symbol instances in it and its strokes with a gradient along or
+///   across them, as [`crate::expand_live_deep`] gives it. In a group that takes the shapes of its
+///   members ([`PathShapes`]) only the symbol instances become art, and all of them stay as they are
+///   while strokes are marked ([`MarkedStrokes`]).
+/// - without `visible_only`, each hidden live object with visible effects of its own, still hidden.
+///   The effects of `n` can then reshape it and leave its raster effects on it.
+///
+/// With `visible_only`, objects that do not draw stay as they are, except the root of the art of an
+/// enabled mask, which draws also when it is hidden. `None` when `n` has no such member, and inside
+/// [`MAX_HOOK_DEPTH`](vectorcraft_doc::live::MAX_HOOK_DEPTH) of these calls. Inside another call it
+/// is also `None` for a group that shows a symbol whose art holds an instance of itself
+/// ([`places_itself`]), which would go on without end.
+pub(crate) fn container_members_as_art(doc: Option<&Document>, n: &Node, visible_only: bool) -> Option<Node> {
+    thread_local! {
+        /// How many calls are running, one inside another.
+        static CONTAINERS: Cell<u32> = const { Cell::new(0) };
+    }
+    struct Running(u32);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            CONTAINERS.set(self.0);
+        }
+    }
+    /// Is `n` a live object with an envelope whose art is made here?
+    fn bends(n: &Node) -> bool {
+        if !vectorcraft_doc::live::is_live(n) || marks_strokes() || matches!(&n.kind, NodeKind::Repeat(r) if r.distorted()) {
+            return false;
+        }
+        let (mut envelope, mut instance) = (false, false);
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            envelope |= matches!(c.kind, NodeKind::Envelope { .. });
+            instance |= matches!(c.kind, NodeKind::SymbolInstance { .. });
+        });
+        envelope && (instance || !PathShapes::on())
+    }
+    fn gives_art(n: &Node, visible_only: bool) -> bool {
+        if bends(n) {
+            return n.visible || !visible_only;
+        }
+        !visible_only && !n.visible && vectorcraft_doc::live::is_live(n) && n.appearance.effects.iter().any(|e| e.visible)
+    }
+    fn holds_any(n: &Node, visible_only: bool) -> bool {
+        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || (visible_only && (!n.visible || n.is_template())) {
+            return false;
+        }
+        let _shapes = PathShapes::for_members_of(n);
+        n.children().is_some_and(|ch| ch.iter().skip(usize::from(n.clips())).any(|c| gives_art(c, visible_only) || holds_any(c, visible_only)))
+    }
+    fn expand(doc: Option<&Document>, n: &mut Node, visible_only: bool, nodes: &SymbolNodes) {
+        let _shapes = PathShapes::for_members_of(n);
+        // Their raster effects also follow the Transform effects of the groups around them.
+        let _later = later_effects_of(n);
+        let clip = usize::from(n.clips());
+        for c in n.children_mut().into_iter().flatten().skip(clip) {
+            let _hidden = c.draws_nothing().then(crate::HiddenArt::enter);
+            if gives_art(c, visible_only) {
+                let art = if bends(c) {
+                    bent_member_art(doc, c, visible_only, nodes)
+                } else {
+                    art_with_own_effects(doc, doc, c, None, &outline_text, (nodes, &[], None))
+                };
+                if let Some(art) = art {
+                    *c = Arc::new(Node { visible: c.visible, ..art });
+                }
+            } else if holds_any(c, visible_only) {
+                expand(doc, Arc::make_mut(c), visible_only, nodes);
+            }
+        }
+    }
+    let running = CONTAINERS.get();
+    let masked = |n: &Node| !marks_strokes() && has_moving_mask(n, MaskScope::default(), false, 0, None);
+    if running >= vectorcraft_doc::live::MAX_HOOK_DEPTH || !(masked(n) || holds_any(n, visible_only)) {
+        return None;
+    }
+    if running > 0 && doc.is_some_and(|doc| places_itself(doc, n, &mut vec![], &mut HashSet::new())) {
+        return None;
+    }
+    CONTAINERS.set(running + 1);
+    let _running = Running(running);
+    let nodes = SymbolNodes::default();
+    let mut out = n.clone();
+    expand(doc, &mut out, visible_only, &nodes);
+    // The art made above can have masks of its own, such as those of the copies in a repeat.
+    if masked(&out) {
+        let outlined = |art: &Node| {
+            // The root of a mask that draws does so even when it is hidden.
+            let shown = visible_only && !crate::HiddenArt::on();
+            // The art is itself a member that can be an envelope.
+            let root = Node { visible: art.visible || shown, ..art.clone() };
+            let mut held = Node::group(NodeId(0), vec![Arc::new(root)]);
+            if !holds_any(&held, visible_only) {
+                return art.clone();
+            }
+            expand(doc, &mut held, visible_only, &nodes);
+            held.children().and_then(|c| c.first()).map_or_else(|| art.clone(), |c| Node { visible: art.visible, ..(**c).clone() })
+        };
+        outline_moving_masks(&mut out, MaskScope::default(), false, 0, None, &outlined);
+    }
+    Some(out)
+}
+
+/// Does `n` show a symbol whose art holds an instance of itself, at any depth of the symbols placed
+/// in it, opacity masks included? `open` has the symbols that the art `n` is in is shown by, and
+/// `done` those that end. More symbols inside one another than
+/// [`MAX_DEPTH`](vectorcraft_doc::depth::MAX_DEPTH) count as one that holds itself.
+fn places_itself(doc: &Document, n: &Node, open: &mut Vec<String>, done: &mut HashSet<String>) -> bool {
+    let mut names = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+            names.push(symbol.clone());
+        }
+    });
+    names.into_iter().any(|name| {
+        if done.contains(&name) {
+            return false;
+        }
+        if open.contains(&name) || open.len() >= vectorcraft_doc::depth::MAX_DEPTH {
+            return true;
+        }
+        let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) else { return false };
+        open.push(name.clone());
+        let itself = places_itself(doc, &symbol.art, open, done);
+        open.pop();
+        done.insert(name);
+        itself
+    })
+}
+
+/// The art that `n`, a live object in a group or layer whose effects reshape its members, draws with
+/// the effects of its own, its envelopes bending what they bend and draw
+/// ([`crate::live::expand_live_deep_showing`]). A distorted Repeater is evaluated in one step with its
+/// boundary's effects, which are part of its own art, and the symbols in it become their art
+/// ([`crate::live::outline_showing`]).
+pub(crate) fn bent_member_art(doc: Option<&Document>, n: &Node, visible_only: bool, nodes: &SymbolNodes) -> Option<Node> {
+    let distorted = matches!(&n.kind, NodeKind::Repeat(r) if r.distorted());
+    if distorted {
+        let outline = |c: &Node| crate::live::outline_showing(doc, c);
+        return art_with_own_effects(doc, doc, n, None, &outline, (nodes, &[], None));
+    }
+    let drawn = {
+        let _entered = enter_member(n);
+        Some(crate::live::expand_live_deep_showing(doc, n, visible_only, nodes))
+    };
+    art_with_own_effects(doc, doc, n, drawn.as_ref(), &outline_text, (nodes, &[], None))
+}
+
+/// Take the mark of a symbol's art ([`vectorcraft_doc::NodeExtras::symbol_art`]) off the groups in
+/// `n`, once the fills and strokes of the groups around them have painted.
+pub(crate) fn unmark_symbol_art(n: &mut Node) {
+    fn unmark(n: &mut Node) {
+        if let Some(extras) = n.extras_if_any() {
+            extras.symbol_art = false;
+            if let Some(mask) = extras.mask.as_mut() {
+                unmark(Arc::make_mut(&mut mask.art));
+            }
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            unmark(Arc::make_mut(c));
+        }
+    }
+    let mut marked = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| marked |= c.extras().symbol_art);
+    if marked {
+        unmark(n);
+    }
+}
+
 /// The art of live object `n` with the effects of its own, as [`live_member_art`] gives it,
 /// without charging the art the effects add. `evaluated` is `n` already evaluated, when it is given.
 fn art_with_own_effects(
@@ -2198,6 +2378,15 @@ fn art_with_own_effects(
 /// live objects draw flat with one.
 fn builds_solid(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Blend { .. }) && (crate::has_solid(n) || crate::has_revolve(n))
+}
+
+/// The effects of live object or placed document `n` that the art an envelope bends draws with
+/// ([`vectorcraft_doc::live::Hooks::live_effects`]), those that [`art_with_own_effects`] applies: no
+/// Pathfinder effects, 3D effects for a blend only, and no geometry effects for an Intertwine.
+pub(crate) fn live_effects(n: &Node) -> Vec<vectorcraft_doc::Effect> {
+    let (solid, takes_geometry) = (builds_solid(n), !matches!(n.kind, NodeKind::Intertwine { .. }));
+    let draws = |id: &str| !crate::is_pathfinder(id) && (solid || !crate::is_three_d(id)) && (takes_geometry || !is_geometry(id));
+    n.appearance.effects.iter().filter(|e| draws(&e.id)).cloned().collect()
 }
 
 /// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that a blend's
@@ -3819,7 +4008,8 @@ pub(crate) fn linking_design_masks<T>(
 /// the masks of paths, compound paths, groups and layers, as [`each_linked_mask_mut`] reaches them,
 /// and with `h` those of images, and of the symbol instances in the art of masks that move through
 /// `h`. A mask in an inline graphic that live evaluation leaves out counts as a dropped graphic
-/// ([`noting_refusals`]).
+/// ([`noting_refusals`]). The art of a disabled mask, and of the masks of an object that draws
+/// nothing, does not draw ([`crate::HiddenArt`]).
 fn outline_moving_masks(
     n: &mut Node,
     outer: MaskScope,
@@ -3832,10 +4022,12 @@ fn outline_moving_masks(
         return;
     }
     let scope = outer.at(n);
+    let _hidden = n.draws_nothing().then(crate::HiddenArt::enter);
     noting_refusals(n.extras().inline_art, || {
         if outlines_mask_of(n, own, depth, h)
             && let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| scope.moves(m))
         {
+            let _hidden = m.disabled.then(crate::HiddenArt::enter);
             let mut art = outlined(&m.art);
             outline_moving_masks(&mut art, scope.mask_art(), true, depth + 1, h, outlined);
             m.art = Arc::new(art);
@@ -8126,5 +8318,25 @@ mod row_effect_transfer_tests {
             assert_eq!(visited.get(), 0, "repeated placement reuses its dependency result");
         }
         assert_eq!(transfer.places_symbol("Missing", "First", &|_| true), Some(false));
+    }
+
+    /// A symbol holds itself when its art shows it through other symbols or an opacity mask, and not
+    /// when its art shows another symbol twice.
+    #[test]
+    fn a_symbol_that_holds_itself_is_told_from_one_shown_twice() {
+        let instance = |name: &str| Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let group = |names: &[&str]| Node::group(NodeId(2), names.iter().map(|name| Arc::new(instance(name))).collect());
+        let mut masked = group(&[]);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(instance("Masked"), true)));
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, art) in
+            [("Leaf", group(&[])), ("Twice", group(&["Leaf", "Leaf"])), ("First", group(&["Second"])), ("Second", group(&["First"])), ("Masked", masked)]
+        {
+            doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        for (name, itself) in [("Leaf", false), ("Twice", false), ("First", true), ("Second", true), ("Masked", true), ("Missing", false)] {
+            assert_eq!(places_itself(&doc, &instance(name), &mut vec![], &mut HashSet::new()), itself, "{name}");
+        }
+        assert!(!places_itself(&doc, &group(&["Twice", "Leaf"]), &mut vec![], &mut HashSet::new()));
     }
 }

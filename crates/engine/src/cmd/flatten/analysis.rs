@@ -634,6 +634,15 @@ impl Scratch {
         !transparent
     }
 
+    /// [`Self::report`] when `n` is a group or layer whose appearance could not be baked before an
+    /// envelope bent it.
+    fn report_failed_container(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) {
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        if container && !self.preserve_strokes && !self.preparing && self.failed_bakes.contains(&n.id) {
+            self.report(n, output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
+        }
+    }
+
     /// Where the opacity mask of `n` shows art that could not be baked before the current live
     /// object bent it, inside what `n` paints. Masks are drawn whole, so [`Self::plain_in`] does not
     /// visit their art. A path without paint and effects shows nothing through its mask. Nor does an
@@ -803,12 +812,10 @@ impl Scratch {
                     }
                 }
             }
-            // A group whose appearance could not be baked before an envelope bent it.
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if !self.preserve_strokes && !self.preparing && self.failed_bakes.contains(&n.id) => {
-                self.report(n, output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
+            _ => {
+                self.report_failed_container(n, output);
                 None
             }
-            _ => None,
         };
         let placed_preparation = self.preparing && matches!(n.kind, NodeKind::PlacedDocument(_));
         let mut m = match made {

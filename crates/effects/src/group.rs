@@ -873,11 +873,12 @@ pub fn has_container_appearance(n: &Node) -> bool {
 /// objects evaluated; a compound shape as its area, with the symbol instances among its members
 /// as their symbols' art from `doc`; a clip group or clipping layer (`n` itself or one among its
 /// members) as the region its clipping path clips to ([`crate::clip::clip_outline`]), so members
-/// it hides add nothing. Images, other symbol instances and guides add nothing. A Repeat counts the
+/// it hides add nothing. Images, other symbol instances, their art
+/// ([`vectorcraft_doc::NodeExtras::symbol_art`]) and guides add nothing. A Repeat counts the
 /// Repeats in the art of `doc`'s symbols that its instances show toward its instance budget.
 pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
     fn push(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>) {
-        if !n.visible {
+        if !n.visible || n.extras().symbol_art {
             return;
         }
         match &n.kind {

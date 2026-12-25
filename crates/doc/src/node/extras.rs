@@ -247,6 +247,11 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The group holds the art of a symbol instance that an envelope bends in a group or layer whose
+    /// own fills and strokes paint the shapes of its members: they paint nothing for it, as for the
+    /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
+    /// mark.
+    pub symbol_art: bool,
     /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
     /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
     /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
@@ -323,6 +328,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    symbol_art: false,
     slicing_box: None,
     layout_box: None,
 };
