@@ -19,7 +19,8 @@ use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point
 use super::expand::corners_of;
 use super::{OUTLINE_TOL, kink, segments, subpaths, tangent, unit};
 
-/// [`super::width_outline`] with inner lobes left out if `trim` is set, and whether any were found.
+/// [`super::width_outline`] with inner lobes left out if `trim` is set, and whether any were left
+/// out or, without `trim`, painted.
 pub(super) fn width_outline(bp: &BezPath, width: f64, profile: &WidthProfile, st: &StrokeLayer, tol: f64, trim: bool) -> (BezPath, bool) {
     outline_spans(bp, (&[], &[]), width, profile, st, tol, trim)
 }
@@ -91,7 +92,7 @@ pub(super) fn width_outline_near(
 
 /// [`width_outline`] of pieces of longer subpaths: subpath `i` of `bp` covers the fractions
 /// `spans[i]` of the subpath it was cut from (see [`Dashed::spans`](super::Dashed::spans));
-/// subpaths without a span are whole. Also reports whether any subpath had an inner lobe.
+/// subpaths without a span are whole. Reports lobes as [`width_outline`] does.
 pub(super) fn outline_spans(
     bp: &BezPath,
     (spans, span_closed): (&[(f64, f64)], &[bool]),
@@ -867,6 +868,17 @@ struct Ctx<'a> {
     trim: bool,
 }
 
+/// What becomes of a part of a side past the crossings of a tight turn ([`Side::finish`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Past {
+    /// It is too short to matter and stays in the side's outline, running backward.
+    Stays,
+    /// It becomes a contour of its own, painted with the rest of the stroke.
+    Painted,
+    /// It is left out: the side turns at the crossing and the part is not painted.
+    LeftOut,
+}
+
 /// One side of a subpath's outline, in the direction of travel.
 struct Side {
     /// The outline's points, each marked when it is sharp there.
@@ -893,14 +905,13 @@ impl Side {
     /// lies past the crossing is wound against the rest of the stroke. The side then turns at the
     /// crossing, and the part past it becomes a contour wound like the rest. Its crossings move
     /// up to `tol` toward the path along their outline lines, overlapping within the side's painted
-    /// area. A part is left as it is unless `trims` accepts it: `trims(from, to, length)` gets the
-    /// first and last points of the path the part lies between and how far its outline runs
-    /// backward.
+    /// area. `past(from, to, length)` says what becomes of a part: it gets the first and last points
+    /// of the path the part lies between and how far its outline runs backward.
     fn finish(
         self,
         closed: bool,
         sign: f64,
-        trims: &mut dyn FnMut(usize, usize, f64) -> bool,
+        past: &mut dyn FnMut(usize, usize, f64) -> Past,
         tol: f64,
         far: &mut Vec<Vec<(Point, bool)>>,
     ) -> Vec<(Point, bool)> {
@@ -933,15 +944,19 @@ impl Side {
         for (from, to) in runs {
             let mut rim = vec![of(from).1[of(from).1.len() - 1]];
             rim.extend((from + 1..=to).map(|i| of(i).1[0]));
-            if !trims(from, to, rim.windows(2).map(|w| w[0].0.distance(w[1].0)).sum::<f64>()) {
+            let past = past(from, to, rim.windows(2).map(|w| w[0].0.distance(w[1].0)).sum::<f64>());
+            if past == Past::Stays {
                 centers[from..to].fill(None);
+                continue;
+            }
+            let line: Vec<Point> = centers[from..to].iter().flatten().copied().collect();
+            kept[from..to].copy_from_slice(&corners_of(&line, tol / 2.0));
+            if past == Past::LeftOut {
                 continue;
             }
             if let [first, .., last] = rim.as_mut_slice() {
                 (first.1, last.1) = (true, true);
             }
-            let line: Vec<Point> = centers[from..to].iter().flatten().copied().collect();
-            kept[from..to].copy_from_slice(&corners_of(&line, tol / 2.0));
             rim.extend(line.into_iter().enumerate().rev().filter(|(i, _)| kept[from + i]).map(|(i, x)| {
                 let toward = of(from + i).0 - x;
                 let distance = toward.hypot();
@@ -1058,7 +1073,8 @@ impl<'a> Ctx<'a> {
         self.sample_tol().max(1e-9) / self.half.max(1e-12)
     }
 
-    /// Append the subpath's outline and report whether any inner lobes were left out.
+    /// Append the subpath's outline and report whether any inner lobes were left out or, without
+    /// trimming, painted.
     fn subpath(&self, out: &mut BezPath, flat: &Flat, segs: &[PathSeg], closed_flags: (bool, bool), span: (f64, f64), lobes_by: Lobes) -> bool {
         let closed = closed_flags.0;
         let distances = chord_distances(&flat.pts, closed);
@@ -1166,31 +1182,40 @@ impl<'a> Ctx<'a> {
             }
         }
         let mut far = Vec::new();
-        let cutoff = if self.trim { OUTLINE_TOL } else { self.tol };
+        let mut left_out = false;
         let pos = if matches!(lobes_by, Lobes::Cutoff) { Vec::new() } else { source_positions(flat, &pts, closed) };
         let at = |i: usize| pos.get(i).copied().unwrap_or_default();
         let record = matches!(lobes_by, Lobes::Record(_));
-        // Whether to leave out the part of side `side` (0 left, 1 right) between points `from`
-        // and `to` whose outline runs backward by `length`.
-        let mut trims = |side: usize, from: usize, to: usize, length: f64| match &mut lobes_by {
-            Lobes::Cutoff => length > cutoff,
-            Lobes::Spans(decided) => decided.overlaps(side, at(from), at(to)),
-            Lobes::Record(lobes) => {
-                lobes[side].push(Lobe { from: at(from), to: at(to), length });
-                false
+        // What becomes of the part of side `side` (0 left, 1 right) between points `from` and `to`
+        // whose outline runs backward by `length`. One that trimming keeps is painted as it is
+        // without trimming: running backward, it would leave a hole in the stroke.
+        let mut past = |side: usize, from: usize, to: usize, length: f64| {
+            let trimmed = match &mut lobes_by {
+                Lobes::Cutoff => self.trim && length > OUTLINE_TOL,
+                Lobes::Spans(decided) => decided.overlaps(side, at(from), at(to)),
+                Lobes::Record(lobes) => {
+                    lobes[side].push(Lobe { from: at(from), to: at(to), length });
+                    return Past::Stays;
+                }
+            };
+            if trimmed {
+                left_out = true;
+                Past::LeftOut
+            } else if length > self.tol {
+                Past::Painted
+            } else {
+                Past::Stays
             }
         };
-        let lpts = l.finish(closed, 1.0, &mut |from, to, length| trims(0, from, to, length), self.tol, &mut far);
-        let rpts = r.finish(closed, -1.0, &mut |from, to, length| trims(1, from, to, length), self.tol, &mut far);
+        let lpts = l.finish(closed, 1.0, &mut |from, to, length| past(0, from, to, length), self.tol, &mut far);
+        let rpts = r.finish(closed, -1.0, &mut |from, to, length| past(1, from, to, length), self.tol, &mut far);
         if record {
             return false;
         }
         // The parts past the crossings are the inner lobes of tight turns.
-        let lobes = !far.is_empty();
-        if !self.trim {
-            for rim in far {
-                polygon(out, rim.into_iter(), self.tol);
-            }
+        let lobes = if self.trim { left_out } else { !far.is_empty() };
+        for rim in far {
+            polygon(out, rim.into_iter(), self.tol);
         }
         if closed {
             polygon(out, lpts.into_iter(), self.tol);
@@ -1716,6 +1741,72 @@ mod tests {
             assert_eq!(trimmed.winding(lobe), 0, "tolerance {tol}");
             assert_ne!(trimmed.winding(Point::new(0.12, 0.012)), 0, "tolerance {tol}");
         }
+    }
+
+    /// Curves along three quarters of a circle of radius `r` around the origin, from the point right
+    /// of it through those below and left of it to the one above.
+    fn three_quarter_arc(r: f64) -> BezPath {
+        let c = 0.5523 * r;
+        BezPath::from_svg(&format!("M{r} 0 C{r} {c} {c} {r} 0 {r} C-{c} {r} -{r} {c} -{r} 0 C-{r} -{c} -{c} -{r} 0 -{r}")).unwrap()
+    }
+
+    /// The inner side of these strokes runs backward by at most 0.0083, which is too short to trim.
+    /// Outlined finely, the lobe is painted as it is with trimming off.
+    #[test]
+    fn a_lobe_too_short_to_trim_is_painted_at_a_fine_tolerance() {
+        let arc = three_quarter_arc(0.002);
+        let st = capped(LineCap::Butt);
+        let uniform = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        let taper = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.9, 0.9)] };
+        for profile in [&uniform, &taper] {
+            // The lobe is on the right side of one path and the left side of the other.
+            for path in [&arc, &arc.reverse_subpaths()] {
+                let (swept, found) = super::width_outline(path, 0.0075, profile, &st, 0.0001, false);
+                let (trimmed, left_out) = super::width_outline(path, 0.0075, profile, &st, 0.0001, true);
+                assert!(found && !left_out, "the stroke has a lobe, which stays");
+                assert_eq!(trimmed, swept);
+                // Between the center and the arc, where the lobe lies over the rest of the stroke.
+                for p in [Point::new(0.0007, 0.0007), Point::new(-0.0007, -0.0007)] {
+                    assert_ne!(trimmed.winding(p), 0, "{p:?} is painted");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cropped_lobe_too_short_to_trim_is_painted_at_a_fine_tolerance() {
+        let mut path = three_quarter_arc(0.002);
+        path.line_to((1.0, -0.002));
+        path.line_to((2.0, -0.002));
+        let profile = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        let st = capped(LineCap::Butt);
+        let near = Rect::new(-0.01, -0.01, 0.01, 0.01);
+        let outline = |trim: bool| width_outline_near(&path, 0.0075, &profile, &st, 0.0001, near, trim).unwrap();
+        let trimmed = outline(true);
+        assert_eq!(trimmed, outline(false));
+        assert_ne!(trimmed.winding(Point::new(-0.0007, -0.0007)), 0);
+    }
+
+    /// Around arcs of radius 0.006 and 0.0185, the inner side of a stroke 0.04 wide runs backward
+    /// by 0.066 and 0.007. Trimming leaves out only the first lobe.
+    #[test]
+    fn trimming_one_lobe_of_a_subpath_keeps_a_shorter_one() {
+        let (tight, wide) = (0.006, 0.0185);
+        let mut path = three_quarter_arc(tight);
+        // On to the top of the second circle, and around it from there.
+        path.line_to((0.2, -tight));
+        let turn = kurbo::Affine::rotate(-std::f64::consts::FRAC_PI_2);
+        path.extend((kurbo::Affine::translate((0.2, wide - tight)) * turn * three_quarter_arc(wide)).iter().skip(1));
+        let profile = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        let st = capped(LineCap::Butt);
+        let contours = |trim: bool| {
+            let (outline, lobes) = super::width_outline(&path, 0.04, &profile, &st, 0.0001, trim);
+            assert!(lobes);
+            subpaths(&outline).into_iter().map(|(r, _)| outline.elements()[r].to_vec()).collect::<Vec<_>>()
+        };
+        let (swept, trimmed) = (contours(false), contours(true));
+        assert_eq!((swept.len(), trimmed.len()), (3, 2), "the outline and its lobes");
+        assert_eq!(trimmed[0], swept[1], "the lobe of the wide arc stays");
     }
 
     #[test]

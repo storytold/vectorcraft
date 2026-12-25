@@ -691,7 +691,9 @@ fn a_nine_slice_instance_with_a_guide_outside_its_art_is_written_as_drawn() {
     assert!(back.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE).is_none());
     let mut boxes = vec![];
     back.walk(|n| {
-        if let NodeKind::Path { path, .. } = &n.kind {
+        if let NodeKind::Path { path, .. } = &n.kind
+            && n.appearance.has_drawn_fill()
+        {
             boxes.extend(path.bounds());
         }
     });

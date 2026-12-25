@@ -450,6 +450,7 @@ fn read_opened(
     doc.layers.clear();
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
+    b.strokes_in_range = opts.strokes_in_range;
     // The art of a group that is off (drawn as `all_on` turned it on) or doesn't print mustn't
     // show or print on its page's layer.
     b.unsure = route && ocgs.list.iter().any(|g| (all_on && !g.on) || !g.print);
@@ -500,6 +501,7 @@ fn read_opened(
         let view = b.place_page(ab, shown, ai.then(|| crate::pages::boxes(page, xf)));
         // The first id of this page's art.
         let first_id = b.next;
+        b.pages.starts.push(vectorcraft_doc::NodeId(first_id));
         #[cfg(any(test, feature = "read-count"))]
         crate::import_scan::FORM_CONTENT_WALKED.set(0);
         let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
@@ -650,7 +652,7 @@ fn read_opened(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines);
+            crate::import_lines::rebuild(art, &b.lines, &b.pages);
         }
         doc.layers.push(Arc::new(layer));
     }
@@ -876,6 +878,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if n.visual_bounds().is_some_and(|r| !contains(page_box, r)) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
+                b.pages.clips.insert(n.id);
                 clipped = true;
             }
         }

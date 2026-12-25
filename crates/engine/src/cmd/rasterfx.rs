@@ -848,7 +848,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
         NodeKind::Layer { children, clip, .. } => children.insert(usize::from(*clip).min(children.len()), Arc::new(image)),
         _ => {
             let mut inner = m.clone();
-            inner.id = d.alloc_id();
+            d.set_fresh_id(&mut inner);
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
             (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
@@ -945,6 +945,7 @@ fn placed_symbol(d: &Document, n: &Node) -> Option<Node> {
     let mut art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
     art.transform(*xf, false);
     let mut g = n.clone();
+    g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
     g.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
     Some(g)
 }
@@ -1319,7 +1320,8 @@ fn inks_for(out: &mut Document, which: Which) {
 }
 
 /// A copy of `doc` with [`staged`] applied in its layers, symbol definitions and pattern tiles,
-/// `None` when nothing changes.
+/// `None` when nothing changes. Its placed files are mounted, so that the images are drawn with the
+/// images, symbols and patterns of those files.
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let holds = doc.layers.iter().any(|n| holds_stage(n))
         || doc.symbols.iter().any(|s| holds_stage(&s.art))
@@ -1327,7 +1329,7 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     if !holds {
         return None;
     }
-    let mut out = doc.clone();
+    let mut out = doc.with_placed_art().into_owned();
     inks_for(&mut out, report.which);
     let mut changed = false;
     if let Some(layers) = staged_all(&mut out, &doc.layers, report) {
@@ -1429,7 +1431,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
         return None;
     }
-    let shown = symbol_roots_shown(doc);
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);
@@ -1833,6 +1836,27 @@ mod tests {
             s.execute("layer.target", &json!({"id": id.0})).unwrap();
             s.execute("effect.expandAppearance", &json!({})).unwrap();
             assert_type_clip_art(&doc, &s.doc().unwrap().doc);
+        }
+    }
+
+    /// The groups that stand in for a symbol instance while its raster effects become images and
+    /// while transparency is flattened take its effects without its Pathfinder effect.
+    #[test]
+    fn placed_symbols_leave_out_an_instances_pathfinder_effect() {
+        use vectorcraft_doc::{Document, Effect, Node, NodeId, Symbol};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let art = Node::path(NodeId(800), square, vectorcraft_doc::Appearance::default_art());
+        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: std::sync::Arc::new(art) });
+        let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        for id in ["pathfinder.add", "stylize.dropShadow"] {
+            n.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true });
+        }
+        for group in [super::placed_symbol(&d, &n), crate::cmd::flatten::instance_group(&d, &n)] {
+            let group = group.unwrap();
+            assert!(matches!(group.kind, NodeKind::Group { .. }));
+            assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
         }
     }
 

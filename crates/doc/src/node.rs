@@ -35,7 +35,7 @@ pub use attributes::{
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
 pub use clip::{ClipPaint, Intersector, Uniter};
-pub use extras::{ClipPaintBounds, Extras, ExtrasMut, NodeExtras};
+pub use extras::{ClipPaintBounds, Extras, ExtrasMut, NodeExtras, ShapeSource};
 pub use figure::Figure;
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};

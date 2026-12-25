@@ -992,7 +992,6 @@ pub(crate) mod testutil {
             slices_locked: false,
             auto_add_delete: true,
             select_new_art: true,
-            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_start_arrow: false,
             selection_tolerance: 3.0,
@@ -1005,6 +1004,7 @@ pub(crate) mod testutil {
             double_click_isolate: true,
             double_click_adds_anchor: false,
             paintbrush_click_dot: false,
+            corner_tool_last_radius: false,
             select_behind: true,
             behind_armed: false,
             highlight_anchors: true,
@@ -1012,6 +1012,9 @@ pub(crate) mod testutil {
             snap_tolerance: 2.0,
             handles_multiple: true,
             cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
+            // The engine has shown each preview a tool asked for, copies included.
+            copy_shown: true,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,
@@ -1023,8 +1026,7 @@ pub(crate) mod testutil {
             alignment_guides: true,
             anchor_path_labels: true,
             measurement_labels: true,
-            measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: addons::measure_inspect::DIVISIONS,
             transform_tools_guides: true,
             spacing_guides: true,
             drawing_spacing_guides: false,
@@ -1044,6 +1046,7 @@ pub(crate) mod testutil {
             precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
+            interaction_base: None,
         }
     }
 
