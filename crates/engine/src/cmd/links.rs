@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unembed",
             [],
             None,
-            "{id?: an embedded image (default: the one selected), path?, ids?: [image ids] (instead of id; one id is the same as id), folder?} write the image's pixels to the file at path and link the image to it, keeping its bounds (an image changed by Perspective Distort or Free Distort keeps its corners). The image is written as stored (PNG, JPEG, GIF, WebP or TIFF; as PNG when that format is not one of VectorCraft's raster file formats) when path has no extension or names the stored format, and converted when path ends in another of .png/.jpg/.jpeg/.gif/.webp/.tif/.tiff/.bmp. Written as stored (here and with folder), an image from a PSD or PSB file keeps the clip group of the clipping path that file names, and the file written keeps the path, so Open, Place, Relink and Update Links read the file with that clip group (drawn through a distorted image's corners); a converted file holds no clipping path, and the clip group becomes a plain group. A clipping mask released, edited or made in the document stays as it is, in either case. One undo step → {id, path}; no path → {name, dataBase64} (nothing changes: there is no file to link to). With folder: write each embedded image of ids or id (default: the selected embedded images) to a new file in folder, as stored (as PNG when that format is not one of VectorCraft's raster file formats), named after the image (characters a file name can't hold become _; Image when nothing is left), with Name 2 … Name 99 when the name is taken; a file already there is never replaced. Linked images among ids are left as they are. Each image links to its file and keeps its bounds (a distorted image its corners). One undo step (undo does not remove the files); when a file can't be written, the files this call wrote are removed and nothing changes → {unembedded: [{id, path}], skipped: [ids of linked images]}; id with ids, path with folder, and ids of more or fewer than one image without folder are errors",
+            "{id?: an embedded image (default: the one selected), path?, ids?: [image ids] (instead of id; one id is the same as id), folder?} write the image's pixels to the file at path and link the image to it, keeping its bounds (an image changed by Perspective Distort or Free Distort keeps its corners). The image is written as stored (PNG, JPEG, GIF, WebP or TIFF; as PNG when that format is not one of VectorCraft's raster file formats) when path has no extension or names the stored format, and converted when path ends in another of .png/.jpg/.jpeg/.gif/.webp/.tif/.tiff/.bmp (a CMYK image keeps its inks in a TIFF and has the colors the canvas shows in the other formats). Written as stored (here and with folder), an image from a PSD or PSB file keeps the clip group of the clipping path that file names, and the file written keeps the path, so Open, Place, Relink and Update Links read the file with that clip group (drawn through a distorted image's corners); a converted file holds no clipping path, and the clip group becomes a plain group. A clipping mask released, edited or made in the document stays as it is, in either case. One undo step → {id, path}; no path → {name, dataBase64} (nothing changes: there is no file to link to). With folder: write each embedded image of ids or id (default: the selected embedded images) to a new file in folder, as stored (as PNG when that format is not one of VectorCraft's raster file formats), named after the image (characters a file name can't hold become _; Image when nothing is left), with Name 2 … Name 99 when the name is taken; a file already there is never replaced. Linked images among ids are left as they are. Each image links to its file and keeps its bounds (a distorted image its corners). One undo step (undo does not remove the files); when a file can't be written, the files this call wrote are removed and nothing changes → {unembedded: [{id, path}], skipped: [ids of linked images]}; id with ids, path with folder, and ids of more or fewer than one image without folder are errors",
             has_doc,
             unembed
         ),
@@ -4893,11 +4893,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
 /// The raster formats Unembed writes, by extension.
 const UNEMBED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp"];
 
-/// Encoded image `bytes` re-encoded in the format of extension `ext` (JPEG without alpha). The file
-/// carries the ICC profile the image embeds. GIF and BMP have no place for one, so an image with a
-/// profile is converted from it to sRGB there, and so is a gray one in JPEG, which is written in RGB.
-/// A `colorized` image keeps its numbers in every format: they are the tints of its paint.
-fn convert_image(bytes: &[u8], ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
+/// Embedded image `blob` re-encoded in the format of extension `ext` (JPEG without alpha or
+/// metadata). The file carries the ICC profile the image embeds. GIF and BMP have no place for one,
+/// so an image with a profile is converted from it to sRGB there, and so is a gray one in JPEG,
+/// which is written in RGB. A `colorized` image keeps its numbers in every format: they are the
+/// tints of its paint. A CMYK image keeps its inks in a TIFF; the other formats get the colors the
+/// canvas shows, through the profile the image embeds with `cmyk_profile`
+/// ([`vectorcraft_render::cmyk_rgba`]), with the image's resolution, EXIF and XMP but not that
+/// profile. Where its inks can't be read whole, the pixels are the decoder's own, as on the canvas.
+fn convert_image(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, cmyk_profile: bool) -> std::result::Result<Vec<u8>, String> {
     use craft_image_codecs::{ChannelLayout, Format, Image, SampleType};
 
     let format = match ext.to_ascii_lowercase().as_str() {
@@ -4913,7 +4917,19 @@ fn convert_image(bytes: &[u8], ext: &str, colorized: bool) -> std::result::Resul
     opts.limits.max_alloc = vectorcraft_doc::MAX_RASTER_ALLOC;
     opts.limits.max_width = u32::MAX;
     opts.limits.max_height = u32::MAX;
-    let img = vectorcraft_doc::decode::decode_stored(bytes, &opts).map_err(|e| e.to_string())?;
+    let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| e.to_string());
+    let shown = if format == Format::Tiff { None } else { vectorcraft_render::cmyk_rgba(blob, cmyk_profile) };
+    let img = match shown {
+        Some((width, height, rgba)) => {
+            let mut img = Image::from_raw(width, height, ChannelLayout::Rgba, SampleType::U8, rgba).map_err(|e| e.to_string())?;
+            img.meta.dpi = vectorcraft_doc::ppi::resolution(&blob.bytes).map(|(x, y)| (x as f32, y as f32));
+            if let Ok(source) = decoded {
+                (img.meta.exif, img.meta.xmp, img.meta.text) = (source.meta.exif, source.meta.xmp, source.meta.text);
+            }
+            img
+        }
+        None => decoded?,
+    };
     let (width, height) = img.dimensions();
     let own = matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba);
     let converts = || !colorized && vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), own).is_some();
@@ -4980,9 +4996,9 @@ fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
 
 /// The bytes of embedded image `blob` in the format of extension `ext`: its own bytes when it is
 /// stored in that format, else converted ([`convert_image`]).
-fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool) -> std::result::Result<Vec<u8>, String> {
+fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, cmyk_profile: bool) -> std::result::Result<Vec<u8>, String> {
     let same = fileio::format(ext).is_some_and(|f| f.mime == blob.mime);
-    if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext, colorized) }
+    if same { Ok(blob.bytes.to_vec()) } else { convert_image(blob, ext, colorized, cmyk_profile) }
 }
 
 /// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
@@ -5032,7 +5048,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
         _ => stored.to_string(),
     };
     let colorized = n.extras().colorize.is_some();
-    let bytes = unembed_bytes(blob, &ext, colorized).map_err(|e| bad(C, e))?;
+    let bytes = unembed_bytes(blob, &ext, colorized, vectorcraft_render::shows_embedded_profile(&doc, n)).map_err(|e| bad(C, e))?;
     let Some(path) = path else {
         let name = n.display_name();
         let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
@@ -5099,7 +5115,7 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
             continue;
         }
         let blob = st.doc.images.get(&im.key).filter(|b| !b.is_proxy()).ok_or_else(|| bad(C, "the image's pixels aren't in the document"))?;
-        embedded.push((id, n.display_name(), blob));
+        embedded.push((id, n.display_name(), blob, vectorcraft_render::shows_embedded_profile(&doc, n)));
     }
     match (embedded.is_empty(), skipped.first()) {
         (true, Some(id)) => return Err(bad(C, format!("image {} is linked already", id.0))),
@@ -5112,11 +5128,11 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     // read leave no file behind.
     let mut written: Vec<String> = vec![];
     let mut reads = Vec::with_capacity(embedded.len());
-    let wrote = embedded.iter().try_for_each(|(id, name, blob)| {
+    let wrote = embedded.iter().try_for_each(|(id, name, blob, profile)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
         // Its own format, or PNG: both keep the numbers and the profile.
-        let bytes = unembed_bytes(blob, ext, true).map_err(|e| bad(C, e))?;
+        let bytes = unembed_bytes(blob, ext, true, *profile).map_err(|e| bad(C, e))?;
         let name = format!("{}.{ext}", unembed_stem(name));
         let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()))?;
         let path = write_numbered(&dir, &name, &bytes)?;
@@ -5547,8 +5563,8 @@ mod tests {
         let img = Image::from_u8(8, 8, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc.clone()));
         let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
         assert!(shown[0].abs_diff(numbers[0]) > 8 || shown[1].abs_diff(numbers[1]) > 8 || shown[2].abs_diff(numbers[2]) > 8, "{:?}", &shown[..4]);
-        let source = encode(&img, Format::Png, &Default::default()).unwrap();
-        let written = |ext: &str| craft_image_codecs::decode(&convert_image(&source, ext, false).unwrap()).unwrap();
+        let source = vectorcraft_doc::ImageBlob::png(encode(&img, Format::Png, &Default::default()).unwrap());
+        let written = |ext: &str| craft_image_codecs::decode(&convert_image(&source, ext, false, false).unwrap()).unwrap();
         for ext in ["png", "tif", "webp", "jpg"] {
             let out = written(ext);
             assert_eq!(out.icc.as_deref(), Some(&icc[..]), "{ext}");
@@ -5573,9 +5589,9 @@ mod tests {
         use vectorcraft_color::cms;
         let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
         let img = Image::from_u8(8, 8, ChannelLayout::Rgb, [200u8, 40, 90].repeat(64)).unwrap().with_icc(Some(icc));
-        let source = encode(&img, Format::Png, &Default::default()).unwrap();
+        let source = vectorcraft_doc::ImageBlob::png(encode(&img, Format::Png, &Default::default()).unwrap());
         let [converted, kept] =
-            [false, true].map(|colorized| craft_image_codecs::decode(&convert_image(&source, "bmp", colorized).unwrap()).unwrap());
+            [false, true].map(|colorized| craft_image_codecs::decode(&convert_image(&source, "bmp", colorized, false).unwrap()).unwrap());
         assert_eq!(converted.layout(), ChannelLayout::Rgb);
         assert!(converted.to_rgba8()[0].abs_diff(200) > 4, "{:?}", &converted.to_rgba8()[..4]);
         assert_eq!(kept.to_rgba8()[..4], [200, 40, 90, 255]);

@@ -185,6 +185,82 @@ fn unembed_writes_the_bytes_and_links_to_them() {
     assert!(s.execute("links.unembed", &json!({"id": id.0, "path": dir.file("photo.psd")})).is_err(), "not a format it writes");
 }
 
+/// A CMYK image unembedded to a format without inks has the colors it had on the canvas, there and
+/// in the document that links to the file. A PNG, WebP or BMP keeps the image's resolution, and no
+/// file has its CMYK profile. A TIFF keeps the inks.
+#[test]
+fn unembed_of_a_cmyk_image_keeps_its_colors_in_another_format() {
+    use vectorcraft_color::cms;
+    let dir = Folder::new("unembed-cmyk");
+    let inks = vectorcraft_doc::cmyk::Inks::new(8, 8, [255, 0, 0, 0].repeat(64)).unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let pic = dir.file("cyan.tif");
+    write(&pic, &vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc_at(&inks, Some(&icc), Some((300.0, 300.0))).unwrap().bytes);
+    let mut s = session();
+    let id = place_embedded(&mut s, &pic);
+    let blob = |s: &Session| {
+        let key = image(s, id).key;
+        s.doc().unwrap().doc.images[&key].clone()
+    };
+    let placed = blob(&s);
+    assert!(placed.cmyk_icc_profile().is_some(), "the image embeds its profile");
+    let doc = &s.doc().unwrap().doc;
+    let (_, _, shown) = vectorcraft_render::cmyk_rgba(&placed, vectorcraft_render::shows_embedded_profile(doc, doc.node(id).unwrap())).unwrap();
+    for (ext, tolerance, keeps_ppi) in [("png", 0, true), ("webp", 0, true), ("bmp", 0, true), ("jpg", 4, false)] {
+        let path = dir.file(&format!("out.{ext}"));
+        run(&mut s, "links.unembed", json!({"id": id.0, "path": path}));
+        let written = blob(&s);
+        assert!(!written.is_cmyk(), "{ext}");
+        let (.., got) = written.rgba().unwrap();
+        assert_eq!(got.len(), shown.len(), "{ext}");
+        assert!((0..4).all(|i| got[i].abs_diff(shown[i]) <= tolerance), "{ext}: {:?}, not {:?}", &got[..4], &shown[..4]);
+        let file = std::fs::read(&path).unwrap();
+        if keeps_ppi {
+            let (x, y) = vectorcraft_doc::ppi::resolution(&file).unwrap_or_else(|| panic!("{ext}: no resolution"));
+            assert!((x - 300.0).abs() < 0.1 && (y - 300.0).abs() < 0.1, "{ext}: {x} x {y} ppi");
+        }
+        assert_eq!(craft_image_codecs::embedded_icc(&file).ok().flatten(), None, "{ext}: no CMYK profile on RGB pixels");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "links.unembed", json!({"id": id.0, "path": dir.file("copy.tif")}));
+    assert_eq!(blob(&s).cmyk().map(|inks| inks.data[..4].to_vec()), Some(vec![255, 0, 0, 0]));
+}
+
+/// A CMYK TIFF that ends before its last strip shows as far as it goes, through the ordinary
+/// decoder. Unembed to another format writes the same pixels.
+#[test]
+fn unembed_of_a_cut_cmyk_image_writes_what_the_canvas_shows() {
+    let dir = Folder::new("unembed-cmyk-cut");
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut tiff = tiff::encoder::TiffEncoder::new(&mut out).unwrap();
+    let mut strips = tiff.new_image::<tiff::encoder::colortype::CMYK8>(8, 8).unwrap();
+    strips.rows_per_strip(4).unwrap();
+    strips.write_data(&[255u8, 0, 0, 0].repeat(64)).unwrap();
+    let mut bytes = out.into_inner();
+    // The offset of the second strip, in the table that tag 273 points to, moves past the end.
+    let long = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let ifd = long(&bytes, 4);
+    let tag = (0..usize::from(bytes[ifd])).map(|i| ifd + 2 + i * 12).find(|&e| bytes[e..e + 2] == 273u16.to_le_bytes()).unwrap();
+    assert_eq!(long(&bytes, tag + 4), 2, "two strips");
+    let second = long(&bytes, tag + 8) + 4;
+    let past = u32::try_from(bytes.len() + 1024).unwrap();
+    bytes[second..second + 4].copy_from_slice(&past.to_le_bytes());
+    let cut = vectorcraft_doc::ImageBlob::new("image/tiff", bytes);
+    assert!(cut.is_cmyk() && vectorcraft_render::cmyk_rgba(&cut, false).is_none(), "its inks can't be read whole");
+    let shown = cut.rgba().unwrap();
+
+    let pic = dir.file("photo.png");
+    write(&pic, &png(8, 8, RED));
+    let mut s = session();
+    let id = place_embedded(&mut s, &pic);
+    let key = image(&s, id).key;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.insert(key, cut);
+    let path = dir.file("out.bmp");
+    run(&mut s, "links.unembed", json!({"id": id.0, "path": path}));
+    let written = vectorcraft_doc::ImageBlob::new("image/bmp", std::fs::read(&path).unwrap());
+    assert_eq!(written.rgba().unwrap(), shown);
+}
+
 /// An embedded image whose pixels can't be read (a document stores its bytes without decoding
 /// them) is not unembedded, and no file is written.
 #[test]
