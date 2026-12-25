@@ -181,7 +181,7 @@ fn text_and_drawings_are_placed_from_one_form() {
         ),
         (alternate(&[choice("wps", &["<w:lastRenderedPageBreak/><w:t/>", &damaged].concat()), fallback(vml)]), ART.to_string(), vec![]),
         (alternate(&[choice("new", &[unread, &picture].concat())]), ART.to_string(), vec![]),
-        (alternate(&[choice("new", &[unread, &damaged].concat()), fallback("")]), String::new(), vec![left_out]),
+        (alternate(&[choice("new", &[unread, &damaged].concat()), fallback("")]), String::new(), vec![left_out.clone()]),
         (alternate(&[choice("new", unread), fallback(&b)]), "B".to_string(), vec![]),
         // A picture inside an element that isn't read isn't the form's, nor does that element hide it.
         (alternate(&[choice("new", &[&ruby[..], &damaged].concat()), fallback(&b)]), "B".to_string(), vec![]),
@@ -194,12 +194,31 @@ fn text_and_drawings_are_placed_from_one_form() {
         (alternate(&[choice("new", &alternate(&[choice("new", ""), fallback(&picture)])), fallback(&b)]), ART.to_string(), vec![]),
         // A Choice whose `Requires` is no list of prefixes isn't taken for its drawings.
         (alternate(&[choice("", &picture), fallback(&b)]), "B".to_string(), vec![]),
-        // Text in a form of a form counts.
+        // Text in a form of a form counts when that form is the one that would be taken.
         (
             alternate(&[choice("new", &alternate(&[choice("wps", &[&a[..], &picture].concat())])), fallback(&[vml, &b[..]].concat())]),
             format!("{ART}B"),
             vec![],
         ),
+        (alternate(&[choice("new", &alternate(&[choice("wps", &a), fallback(&picture)])), fallback(&b)]), "B".to_string(), vec![]),
+        (alternate(&[choice("new", &alternate(&[choice("wps", &picture), fallback(&a)])), fallback(&b)]), ART.to_string(), vec![]),
+        (alternate(&[choice("new", &alternate(&[choice("new", &a), fallback(&picture)])), fallback(&b)]), ART.to_string(), vec![]),
+        // It isn't placed when the picture before it can't be read, at any depth.
+        (alternate(&[choice("new", &alternate(&[choice("wps", &damaged), fallback(&a)])), fallback(&b)]), "B".to_string(), vec![]),
+        (
+            alternate(&[choice("new", &alternate(&[choice("wps", &alternate(&[choice("wps", &damaged), fallback(&a)]))])), fallback(&b)]),
+            "B".to_string(),
+            vec![],
+        ),
+        (alternate(&[choice("new", &alternate(&[choice("wps", &damaged), fallback(&a)])), fallback("")]), String::new(), vec![left_out]),
+        // Nor is the picture of a form after it.
+        (
+            alternate(&[choice("new", &alternate(&[choice("wps", &damaged), choice("w16se", &a), fallback(&picture)])), fallback(&b)]),
+            "B".to_string(),
+            vec![],
+        ),
+        // The text after such a form is.
+        (alternate(&[choice("new", &damaged), fallback(&alternate(&[choice("wps", &damaged), fallback(&a)]))]), "A".to_string(), vec![]),
     ];
     for (i, (forms, expected, told)) in cases.into_iter().enumerate() {
         let (t, warnings) = placed(&paragraph(&run(&["<w:t>.</w:t>", &forms].concat())), &[]);

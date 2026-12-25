@@ -12,7 +12,9 @@
 //! - A form that holds only drawings or symbols none of which can be read isn't taken, so that the
 //!   next one can be. When none is taken, what is left out is that of the first such form.
 //! - A Choice of other namespaces that holds only drawings is taken when one of them can be read. The
-//!   forms in it are read by these rules too.
+//!   forms in it are read by these rules too, but nothing other than its drawings is placed: it holds
+//!   only drawings when each alternate content in it has a form of drawings before its first form of
+//!   something else that could be taken, and that form isn't taken even when no drawing can be read.
 //! - Elements that aren't read, such as a page break, empty text or the mark of a comment, don't count
 //!   in either. Field characters and the marks of notes do.
 
@@ -48,8 +50,14 @@ pub(super) fn requires(element: &str, name: &str, value: &str, scope: &Scope) ->
     Some(list.map_or("", |uris| if uris.into_iter().all(is_read) { READ } else { OTHER }).to_string())
 }
 
-pub(super) fn is_alternate(n: &El) -> bool {
+fn is_alternate(n: &El) -> bool {
     n.name == "mc:AlternateContent"
+}
+
+/// Does a form of what is inside a run of `n` hold a field character? The text after it can then be a
+/// field's instructions or not, depending on the drawings and symbols that can be read.
+pub(super) fn field_in_form(n: &El) -> bool {
+    n.descendants().filter(|n| is_alternate(n)).flat_map(forms).flat_map(El::elements).any(|c| c.name == "w:fldChar")
 }
 
 /// The forms of the alternate content `n`, in the file's order.
@@ -58,30 +66,13 @@ pub(super) fn forms(n: &El) -> impl Iterator<Item = &El> {
 }
 
 /// Is `form` the Fallback, or a Choice whose namespaces are all read?
-pub(super) fn is_read(form: &El) -> bool {
+fn is_read(form: &El) -> bool {
     form.name == "mc:Fallback" || form.attr("Requires") == Some(READ)
 }
 
 /// Is `form`, a form of what is inside a run, a Choice of other namespaces that holds only drawings?
 fn is_drawn(form: &El) -> bool {
     form.attr("Requires") == Some(OTHER) && drawings(form).is_some_and(|n| n > 0)
-}
-
-/// The forms of the alternate content `n` of a run that [`Reader::alternate`] can take. Which one it
-/// takes can depend on the drawings and symbols in them that can be read.
-pub(super) fn candidates(n: &El) -> impl Iterator<Item = &El> {
-    let (mut taken, mut tried) = (false, false);
-    forms(n).filter(move |form| {
-        let read = is_read(form);
-        if taken || !(read || is_drawn(form)) {
-            return false;
-        }
-        // One with something that is read whatever it holds is taken, and an empty one is when no form
-        // is tried before it.
-        taken = read && (form.elements().any(always_read) || !tried && drawings(form) == Some(0));
-        tried = true;
-        true
-    })
 }
 
 /// The child elements of `n`, with those of the form taken in the place of alternate content.
@@ -120,10 +111,18 @@ impl<'a> Reader<'a> {
         let (mut held, mut first) = (Held::Nothing, None);
         for form in forms(n) {
             let read = if is_read(form) {
+                // Only drawings are placed of a Choice of other namespaces that this is in, and none of
+                // the forms after this one.
+                if self.only_drawings && drawings(form).is_none() {
+                    break;
+                }
                 self.run_content(form, chars)
             } else if !self.skipped(&chars) && is_drawn(form) {
+                let outer = std::mem::replace(&mut self.only_drawings, true);
+                let read = self.run_content(form, chars);
+                self.only_drawings = outer;
                 // It isn't taken when the forms in it place nothing.
-                self.run_content(form, chars).max(Held::Unread)
+                read.max(Held::Unread)
             } else {
                 continue;
             };
@@ -154,15 +153,40 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// How many drawings `form` holds, those in the forms of alternate content in it included; None when
-/// it holds anything else that [`Reader::run_content`] reads.
+/// How many drawings `form` holds, those of alternate content in it included; None when it holds
+/// anything else that [`Reader::run_content`] reads.
 fn drawings(form: &El) -> Option<usize> {
     form.elements().try_fold(0, |n, c| match c.name.as_str() {
         "w:drawing" | "w:pict" | "w:object" => Some(n + 1),
-        "mc:AlternateContent" => forms(c).try_fold(n, |n, form| Some(n + drawings(form)?)),
+        "mc:AlternateContent" => Some(n + alternate_drawings(c)?),
         "w:sym" | "w16se:symEx" => None,
         _ => (!always_read(c)).then_some(n),
     })
+}
+
+/// How many drawings the forms of the alternate content `n` hold that can be taken before one that
+/// holds anything else; None when that one is the first that can be.
+fn alternate_drawings(n: &El) -> Option<usize> {
+    let mut found = 0;
+    for form in forms(n) {
+        let read = is_read(form);
+        if !read && form.attr("Requires") != Some(OTHER) {
+            continue;
+        }
+        match drawings(form) {
+            Some(n) => {
+                found += n;
+                // An empty form is taken when it is the first.
+                if read && found == 0 {
+                    break;
+                }
+            }
+            None if read => return (found > 0).then_some(found),
+            // A Choice of other namespaces with anything else isn't taken.
+            None => {}
+        }
+    }
+    Some(found)
 }
 
 /// Is `c`, an element of a run, one that [`Reader::run_content`] reads whatever it holds, unlike a

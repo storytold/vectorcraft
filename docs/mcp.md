@@ -17410,7 +17410,7 @@ level is `1.2`, and in a list that starts at `1.1`, the next number of the first
 table rows and cells deleted with Track Changes, field instructions, shapes, charts, headers and footers are left
 out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
-100,000 paragraphs or runs (those of its text boxes and notes and blank ones that are left out included) or 10,000 text
+100,000 paragraphs or stretches of text in one formatting (those of its text boxes and notes and blank ones that are left out included) or 10,000 text
 boxes are refused, except that a document whose numbering part is too large, nested too deep or damaged is placed
 without its lists, with a warning, one whose notes can't be read is placed without them, and one whose font table can't be
 read has its symbols placed without it, as below. A document that names a numbering,
@@ -17434,16 +17434,17 @@ cells, runs, run properties or what a run holds, one form is read, in the format
 whose `Requires` names only namespaces that are read, else the `mc:Fallback`. Those are the namespaces of the document's
 text and drawings, of its shapes, groups and drawing canvases, and of extended symbols. When there is no such form, or
 it is empty, nothing is placed. In a run, a form that holds only drawings or symbols that can't be read leaves its place
-to the next form, and a Choice of other namespaces that holds only drawings is taken when one of them can be read;
-these two rules are VectorCraft's own. A Choice is never taken when its `Requires` names no prefix, more than 16 or one
-that isn't declared.
+to the next form, and a Choice of other namespaces that holds only drawings is taken when one of them can be read.
+Alternate content inside such a Choice counts by the forms that would be taken there: text in a later one, which stands
+for its pictures, neither rules the Choice out nor is placed from it. These rules are VectorCraft's own. A Choice is
+never taken when its `Requires` names no prefix, more than 16 or one that isn't declared.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
 comes right after it, and blank paragraphs at its end are left out. Where the text goes is VectorCraft's own rule, and
 `warnings` says that text boxes were placed after the text. A text box anchored in hidden or deleted text or in a
-field's instructions is left out with that text, and so is a hidden one. A text box or picture that the file holds in two
-forms (`mc:AlternateContent`) is placed once.
+field's instructions is left out with that text, and so is a hidden one. Of a text box or picture that the file holds in
+several forms (`mc:AlternateContent`), at most one form is placed.
 
 The footnotes, then the endnotes, of a Word document are placed after its text and text boxes with their formatting, in
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
@@ -17457,9 +17458,10 @@ the text of a note, was left out, and when the footnotes or the endnotes were le
 damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB unpacked, in that
 order: a notes part that doesn't fit in what the parts before it leave is left out. With a main text's part of 4 MiB and
 notes parts of 7 MiB each, the footnotes are placed and the endnotes are left out. A notes part that the text doesn't
-refer to, or that is itself left out for its size, takes none of the 16 MiB. A reference in deleted text, or in a run
-with its own hidden formatting, doesn't count as one here, and neither does one in a form of alternate content that isn't
-taken; a reference that a style hides or that is in a field's instructions does.
+refer to, or that is itself left out for its size, takes none of the 16 MiB. References in hidden or deleted text, in a
+field's instructions and in a form of `mc:AlternateContent` that isn't taken don't count here; one in the form that would
+be taken if a picture couldn't be read does, even when the picture is placed. Every reference counts in a document that
+holds a field character in a form of what is in a run.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol

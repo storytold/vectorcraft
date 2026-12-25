@@ -3,9 +3,8 @@
 //!
 //! - The main part's relationships name the footnotes part (`w:footnotes`) and the endnotes part
 //!   (`w:endnotes`), else `footnotes.xml` and `endnotes.xml` next to it. A part is opened only when
-//!   the main part refers to its notes in text that isn't deleted, in a form of it that is read
-//!   ([`super::alternate`]) and in a run that isn't itself hidden, and a part that can't be read is
-//!   left out with a warning.
+//!   the main part refers to its notes in text that is read ([`Reader::refers`]), and a part that
+//!   can't be read is left out with a warning.
 //! - `w:footnoteReference` and `w:endnoteReference` refer to a note by its `w:id`. Their marks count
 //!   1, 2, 3 and i, ii, iii through the document, and `w:footnoteRef` and `w:endnoteRef` in the note
 //!   show the same mark. A reference with `w:customMarkFollows` isn't counted: its mark is the text
@@ -23,8 +22,8 @@ use std::collections::HashMap;
 
 use vectorcraft_doc::text::NumberStyle;
 
-use super::alternate::{candidates, contents, forms, is_alternate, is_read};
-use super::{Archive, El, Reader, attr, child, font_name, local, on, parse, part, reason, relationship};
+use super::alternate::field_in_form;
+use super::{Archive, El, Reader, attr, font_name, local, parse, part, reason, relationship};
 
 /// The names and the numbering of footnotes or endnotes.
 struct Kind {
@@ -54,12 +53,16 @@ pub(super) struct Part {
 /// An error is why the part can't be read.
 pub(super) type Parts = [Option<Result<Part, String>>; KINDS.len()];
 
-/// The notes parts that the main part `main`, parsed as `doc`, refers to. Together with the main part
-/// they can unpack to `most` bytes.
-pub(super) fn read(zip: &Archive, main: &str, doc: &El, most: usize, cmd: &str) -> Parts {
+/// The kinds of notes, in the order of [`KINDS`], that a text refers to ([`Reader::refers`]).
+pub(super) type Referred = [bool; KINDS.len()];
+
+/// The notes parts that the main part `main` refers to, of the kinds `referred`. Together with the main
+/// part they can unpack to `most` bytes.
+pub(super) fn read(zip: &Archive, main: &str, referred: Referred, most: usize, cmd: &str) -> Parts {
     let mut left = most.saturating_sub(zip.size(main).unwrap_or_default());
+    let mut referred = referred.into_iter();
     KINDS.map(|kind| {
-        refers(doc, kind.reference, Within::Text).then(|| {
+        referred.next().unwrap_or_default().then(|| {
             let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
             let name = relationship(zip, main, kind.notes, cmd).map_err(reason)?.unwrap_or_else(|| format!("{folder}{}.xml", kind.notes));
             // The name is kept as short as a font's.
@@ -76,48 +79,6 @@ pub(super) fn read(zip: &Archive, main: &str, doc: &El, most: usize, cmd: &str) 
             }
             Ok(Part { name, doc })
         })
-    })
-}
-
-/// Where alternate content is, which tells the form of it that is read.
-#[derive(Clone, Copy)]
-enum Within {
-    /// Among paragraphs, table rows and cells, or runs.
-    Text,
-    Run,
-    /// In a drawing, outside its text boxes.
-    Drawing,
-}
-
-/// Does `n` hold a `reference` to a note, one in text that was deleted or moved away, in a run that its
-/// own properties hide or in a form of alternate content that isn't taken aside? One that is left out
-/// for another reason, such as a hidden style, a field's instructions or a form of a drawing, counts:
-/// that is known once the text is read.
-fn refers(n: &El, reference: &str, within: Within) -> bool {
-    n.elements().any(|c| {
-        if is_alternate(c) {
-            return match within {
-                Within::Text => forms(c).find(|form| is_read(form)).is_some_and(|form| refers(form, reference, within)),
-                Within::Run => candidates(c).any(|form| refers(form, reference, within)),
-                Within::Drawing => forms(c).any(|form| refers(form, reference, within)),
-            };
-        }
-        let marked = |props: &str, mark: &str| child(c, props).is_some_and(|p| child(p, mark).is_some());
-        let inside = match local(c) {
-            Some("del" | "moveFrom") => return false,
-            Some("tr") if marked("trPr", "del") => return false,
-            Some("tc") if marked("tcPr", "cellDel") => return false,
-            Some("r") => {
-                if child(c, "rPr").and_then(|p| contents(p).filter(|p| local(p) == Some("vanish")).last()).is_some_and(on) {
-                    return false;
-                }
-                Within::Run
-            }
-            Some("drawing" | "pict" | "object") => Within::Drawing,
-            Some("txbxContent") => Within::Text,
-            _ => within,
-        };
-        local(c) == Some(reference) || refers(c, reference, inside)
     })
 }
 
@@ -232,6 +193,35 @@ fn id(n: &El) -> Option<i64> {
 }
 
 impl<'a> Reader<'a> {
+    /// The kinds of notes that `body`, the main text, refers to where it is read: not in hidden or
+    /// deleted text or in a field's instructions, for example. The text is read for this in a reader of
+    /// its own with these styles, which tell the hidden text. Pictures aren't read there, so a reference
+    /// in the form of a drawing that is shown when its picture can't be counts too. Every reference
+    /// counts when a form in a run holds a field character, since that form tells which text is a
+    /// field's instructions.
+    pub(super) fn refers(&self, body: &'a El) -> Referred {
+        let held = KINDS.map(|kind| body.descendants().any(|n| local(n) == Some(kind.reference)));
+        if held == Referred::default() || field_in_form(body) {
+            return held;
+        }
+        let mut text = Reader {
+            styles: self.styles.clone(),
+            default_run: self.default_run,
+            default_style: self.default_style.clone(),
+            default_char_style: self.default_char_style.clone(),
+            ..Reader::default()
+        };
+        text.block(body, 0);
+        text.text_boxes();
+        // That reader can come to a limit first, since it has no fonts and no pictures: what it read of
+        // the text doesn't tell then.
+        if text.full {
+            return held;
+        }
+        // It has no notes, so each reference that is read is one to no note.
+        text.notes.lists.map(|list| list.unfound)
+    }
+
     /// Ends the text read and reads the notes it refers to, each followed by the text boxes anchored
     /// in it.
     pub(super) fn place_notes(&mut self, cmd: &str) {
@@ -269,7 +259,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MAX_FILES, MAX_PARAGRAPHS, MAX_PART, W, import, import_within, pictures};
+    use super::super::{MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, W, child, import, import_within, pictures};
     use super::*;
     use crate::cmd::fileio::zip;
     use crate::tests_links::png;
@@ -343,8 +333,7 @@ mod tests {
         let [foot, end] = KINDS.map(|k| format!(r#"<w:{0} xmlns:w="{1}"><w:{2} w:id="1"><w:p/></w:{2}></w:{0}>"#, k.notes, W[0], k.note));
         let zip = zip::store(&[("word/document.xml", &main), ("word/footnotes.xml", &foot), ("word/endnotes.xml", &end)]).unwrap();
         let zip = Archive::open(&zip, MAX_FILES).unwrap();
-        let doc = parse(&main, "word/document.xml", "test").unwrap();
-        let held = |most: usize| read(&zip, "word/document.xml", &doc, most, "test").map(|part| part.unwrap().is_ok());
+        let held = |most: usize| read(&zip, "word/document.xml", [true, true], most, "test").map(|part| part.unwrap().is_ok());
         let all = main.len() + foot.len() + end.len();
         assert_eq!(held(MAX_PART), [true, true]);
         assert_eq!(held(all), [true, true]);
@@ -353,13 +342,21 @@ mod tests {
         assert_eq!(held(main.len()), [false, false]);
     }
 
-    /// A notes part that only deleted text, or a run with its own hidden formatting, refers to is not
-    /// opened, so its bytes are left for the endnotes. A reference that isn't left out there counts.
+    /// A notes part that only text that isn't read refers to is not opened, so its bytes are left for
+    /// the endnotes. A reference in text that is read counts.
     #[test]
-    fn references_in_deleted_and_hidden_text_do_not_open_a_notes_part() {
+    fn references_in_text_that_is_not_read_do_not_open_a_notes_part() {
         let run = |props: &str| format!(r#"<w:r>{props}<w:footnoteReference w:id="1"/></w:r>"#);
         let table = |row: &str, cell: &str| format!("<w:tbl><w:tr>{row}<w:tc>{cell}<w:p>{}</w:p></w:tc></w:tr></w:tbl>", run(""));
         let hidden = |vanish: &str| format!("<w:p>{}</w:p>", run(&format!("<w:rPr>{vanish}</w:rPr>")));
+        let field = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+        let boxed = |props: &str, p: &str| format!("<w:p><w:r>{props}<w:pict><w:txbxContent>{p}</w:txbxContent></w:pict></w:r></w:p>");
+        let styles = format!(
+            r#"<w:styles xmlns:w="{}"><w:style w:type="character" w:styleId="Hidden"><w:rPr><w:vanish/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Note"><w:rPr><w:vanish/></w:rPr></w:style></w:styles>"#,
+            W[0]
+        );
+        let mut reader = Reader::default();
+        reader.styles(&parse(&styles, "word/styles.xml", "test").unwrap());
         let opened = |body: &str| {
             let main =
                 format!(r#"<w:document xmlns:w="{}"><w:body>{body}<w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#, W[0]);
@@ -368,7 +365,8 @@ mod tests {
             let zip = Archive::open(&zip, MAX_FILES).unwrap();
             let doc = parse(&main, "word/document.xml", "test").unwrap();
             // The main part and one notes part fit.
-            let [foot, end] = read(&zip, "word/document.xml", &doc, main.len() + foot.len().max(end.len()), "test");
+            let referred = reader.refers(child(&doc, "body").unwrap());
+            let [foot, end] = read(&zip, "word/document.xml", referred, main.len() + foot.len().max(end.len()), "test");
             assert_eq!(foot.is_some(), end.unwrap().is_err(), "{body}");
             foot.is_some()
         };
@@ -379,6 +377,11 @@ mod tests {
             table("", "<w:tcPr><w:cellDel/></w:tcPr>"),
             hidden("<w:vanish/>"),
             hidden(r#"<w:vanish w:val="0"/><w:vanish/>"#),
+            hidden(r#"<w:rStyle w:val="Hidden"/>"#),
+            format!(r#"<w:p><w:pPr><w:pStyle w:val="Note"/></w:pPr>{}</w:p>"#, run("")),
+            format!("<w:p>{}{}{}{}</w:p>", field("begin"), run(""), field("separate"), field("end")),
+            boxed("<w:rPr><w:vanish/></w:rPr>", &format!("<w:p>{}</w:p>", run(""))),
+            boxed("", &hidden("<w:vanish/>")),
         ] {
             assert!(!opened(&left_out), "{left_out}");
         }
@@ -388,24 +391,26 @@ mod tests {
             table("<w:trPr/>", "<w:tcPr/>"),
             hidden(r#"<w:vanish w:val="0"/>"#),
             hidden(r#"<w:vanish/><w:vanish w:val="false"/>"#),
-            hidden(r#"<w:rStyle w:val="Hidden"/>"#),
+            hidden(r#"<w:rStyle w:val="Hidden"/><w:vanish w:val="0"/>"#),
+            format!("<w:p>{}{}{}{}</w:p>", field("begin"), field("separate"), run(""), field("end")),
+            boxed("", &format!("<w:p>{}</w:p>", run(""))),
         ] {
             assert!(opened(&kept), "{kept}");
         }
     }
 
     /// A reference in a form of alternate content that isn't taken doesn't open a notes part. One in a
-    /// form that is taken when the drawings or symbols before it can't be read does, and so does one in
-    /// a text box.
+    /// text box does, and so does one in a form that is taken when the symbols or pictures before it
+    /// can't be read: pictures aren't read here.
     #[test]
     fn references_in_forms_that_are_not_taken_do_not_open_a_notes_part() {
         let refers = |inside: &str| {
             let xml = format!(
-                r#"<w:document xmlns:w="{}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:new="urn:new">{inside}</w:document>"#,
+                r#"<w:document xmlns:w="{}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:new="urn:new"><w:body>{inside}</w:body></w:document>"#,
                 W[0]
             );
             let doc = parse(&xml, "word/document.xml", "test").unwrap();
-            KINDS.map(|kind| refers(&doc, kind.reference, Within::Text))
+            Reader::default().refers(child(&doc, "body").unwrap())
         };
         let forms = |forms: &[(&str, &str)]| {
             let form = |(prefix, inside): &(&str, &str)| match *prefix {
@@ -414,11 +419,15 @@ mod tests {
             };
             format!("<mc:AlternateContent>{}</mc:AlternateContent>", forms.iter().map(form).collect::<String>())
         };
-        let (foot, end) = ("<w:footnoteReference/>", "<w:endnoteReference/>");
+        let (foot, end) = (r#"<w:footnoteReference w:id="1"/>"#, r#"<w:endnoteReference w:id="1"/>"#);
         let run = |inside: &str| format!("<w:p><w:r>{inside}</w:r></w:p>");
         let (foot_run, end_run) = (run(foot), run(end));
         let symbol = format!("<w:sym/>{foot}");
         let boxed = format!("<w:pict><w:txbxContent>{foot_run}</w:txbxContent></w:pict>");
+        // A field that starts in the Fallback of a picture, and a reference after it.
+        let field =
+            [forms(&[("w", "<w:pict><v:shape><v:imagedata/></v:shape></w:pict>"), ("", r#"<w:fldChar w:fldCharType="begin"/>"#)]), foot.to_string()]
+                .concat();
         let hidden = |vanish: &str| format!("<w:p><w:r><w:rPr><w:vanish/>{vanish}</w:rPr>{foot}</w:r></w:p>");
         let cases = [
             ("the first of two that are read", run(&forms(&[("w", foot), ("", end)])), [true, false]),
@@ -428,10 +437,12 @@ mod tests {
             ("after a symbol", run(&forms(&[("w", "<w:sym/>"), ("", end)])), [false, true]),
             ("after an empty one after a symbol", run(&forms(&[("w", "<w:sym/>"), ("w", ""), ("", end)])), [false, true]),
             ("with a symbol", run(&forms(&[("w", &symbol), ("", end)])), [true, false]),
-            ("a drawing of other namespaces", run(&forms(&[("new", &boxed), ("", end)])), [true, true]),
+            ("a drawing of other namespaces", run(&forms(&[("new", &boxed), ("", end)])), [true, false]),
+            ("after a picture", run(&forms(&[("new", "<w:pict><v:shape><v:imagedata/></v:shape></w:pict>"), ("", end)])), [false, true]),
+            ("after a field character of a form that may not be taken", run(&field), [true, false]),
             ("a drawing without a list of prefixes", run(&forms(&[(" ", &boxed), ("", end)])), [false, true]),
             ("a form in a form", run(&forms(&[("w", &forms(&[("new", foot), ("", end)]))])), [false, true]),
-            ("forms of a drawing", run(&format!("<w:pict>{}</w:pict>", forms(&[("new", &boxed), ("", end)]))), [true, true]),
+            ("forms of a drawing", run(&format!("<w:pict>{}</w:pict>", forms(&[("new", &boxed), ("", end)]))), [true, false]),
             ("paragraphs", forms(&[("new", &foot_run), ("w", &end_run), ("", &foot_run)]), [false, true]),
             ("paragraphs of a text box", run(&boxed.replace(&foot_run, &forms(&[("new", &foot_run), ("", &end_run)]))), [false, true]),
             ("a run shown by a form of its properties", hidden(&forms(&[("w", r#"<w:vanish w:val="0"/>"#)])), [true, false]),
@@ -440,6 +451,20 @@ mod tests {
         for (case, inside, expected) in cases {
             assert_eq!(refers(&inside), expected, "{case}");
         }
+    }
+
+    /// The references after the place where reading the text for them comes to a limit count too.
+    #[test]
+    fn references_past_a_limit_open_their_notes_part() {
+        let referred = |boxes: usize| {
+            let boxes = "<w:txbxContent/>".repeat(boxes);
+            let reference = r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#;
+            let main =
+                format!(r#"<w:document xmlns:w="{}"><w:body><w:p><w:r><w:pict>{boxes}</w:pict></w:r></w:p>{reference}</w:body></w:document>"#, W[0]);
+            Reader::default().refers(child(&parse(&main, "part", "test").unwrap(), "body").unwrap())
+        };
+        assert_eq!(referred(1), [true, false]);
+        assert_eq!(referred(MAX_BOXES + 1), [true, false]);
     }
 
     /// However often the text and the notes refer to a note, it is read once.
