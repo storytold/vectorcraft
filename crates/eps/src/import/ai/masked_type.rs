@@ -159,14 +159,15 @@ pub(super) fn with_looks_in(n: &Node, looks: &mut HashMap<NodeId, Node>) -> Opti
 
 /// Puts each of `looks` in the place of the object with its id in `n`, or of `n` itself where `whole`, with
 /// what the object keeps ([`take_place`]), and returns how many it put in. `n` is a copy with ids of its
-/// own, which shares no art. An object whose place takes no other ([`can_go`]) stays, and one that an
-/// object replaced here held is gone with it.
+/// own, which shares no art and is `depth` deep in the document. An object whose place takes no other
+/// ([`can_go`]), or whose look would go past the depth limit there ([`fits`]), stays, and one that an object
+/// replaced here held is gone with it.
 pub(super) fn put_looks_in(n: &mut Node, whole: bool, looks: &mut HashMap<NodeId, Node>, depth: usize) -> usize {
     if looks.is_empty() || depth > MAX_DEPTH {
         return 0;
     }
     let mut put = 0;
-    if let Some(mut look) = looks.remove(&n.id).filter(|_| whole) {
+    if let Some(mut look) = looks.remove(&n.id).filter(|look| whole && fits(look, depth)) {
         take_place(&mut look, n);
         look.id = n.id;
         // The mark is the mask's.

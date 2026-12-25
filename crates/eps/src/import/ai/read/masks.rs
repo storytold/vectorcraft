@@ -304,7 +304,8 @@ impl Reader<'_> {
                 return Err("a multi-layer mask's operators are out of order".into());
             };
             let mut mask = self.mask_copy(read.clone());
-            self.copy_slots(&read, &mut mask, false);
+            // In a group of its own with the masked objects.
+            self.copy_slots(&read, &mut mask, false, self.nesting() + 2);
             if linked && let Some(frames) = mask.children() {
                 let thread: Vec<NodeId> = frames.iter().rev().map(|n| n.id).collect();
                 if let [first, ..] = thread.as_slice() {

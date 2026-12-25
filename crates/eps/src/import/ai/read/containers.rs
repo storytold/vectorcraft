@@ -531,7 +531,7 @@ impl<'a> Reader<'a> {
 
     /// How deep in the document the objects the open frames hold are, less one: a dictionary adds no level, and an
     /// opacity mask's art is two under the frames around the object it masks.
-    fn nesting(&self) -> usize {
+    pub(super) fn nesting(&self) -> usize {
         self.frames
             .iter()
             .map(|f| match f.kind {
@@ -944,11 +944,13 @@ impl<'a> Reader<'a> {
         if hidden {
             self.hidden_ids.insert(fill.id);
         }
+        // How deep what the fill holds is: the container that `n` clips is one under the open frames, and the fill is in it.
+        let inside = self.nesting() + 3;
         // A compound clipping path's subpaths: copies with ids of their own, linked to the same swatches, that don't clip.
         for c in fill.children_mut().into_iter().flatten() {
             let mut copy = self.doc.reid(c);
             self.reid_masks(&mut copy, 0);
-            self.copy_slots(c, &mut copy, false);
+            self.copy_slots(c, &mut copy, false, inside);
             if let NodeKind::Path { clipping, .. } = &mut copy.kind {
                 *clipping = false;
             }
@@ -966,7 +968,7 @@ impl<'a> Reader<'a> {
         if let Some(mut mask) = n.extras().mask.clone() {
             let mut art = self.doc.reid(&mask.art);
             self.reid_masks(&mut art, 0);
-            self.copy_slots(&mask.art, &mut art, true);
+            self.copy_slots(&mask.art, &mut art, true, inside);
             mask.art = Arc::new(art);
             fill.extras_mut().mask = Some(mask);
         }
@@ -1008,17 +1010,18 @@ impl<'a> Reader<'a> {
     /// of warped type that those of `read` have, and the objects of opacity masks in `copy` the looks kept for
     /// those of `read` ([`Reader::masked_looks`]). A look's copy has ids of its own too. An object whose look has
     /// no room for a copy comes in as that look in `copy`, and the note on drawn looks counts it. So does `copy`
-    /// itself only where it is all of a mask's art (`whole`).
-    pub(super) fn copy_slots(&mut self, read: &Node, copy: &mut Node, whole: bool) {
+    /// itself only where it is all of a mask's art (`whole`). `copy` goes at least `depth` deep in the document: an
+    /// object whose look would go past the depth limit there stays, with no look kept.
+    pub(super) fn copy_slots(&mut self, read: &Node, copy: &mut Node, whole: bool, depth: usize) {
         let mut drawn = self.copy_masked_looks(read, copy);
         if holds_text_slot(read, 0) || masks_with_text_slot(read, 0) {
-            self.copy_type(read, copy);
+            self.copy_type(read, copy, depth);
         }
-        self.drawn_looks += put_looks_in(copy, whole, &mut drawn, 0);
+        self.drawn_looks += put_looks_in(copy, whole, &mut drawn, depth);
     }
 
     /// [`Self::copy_slots`] for the text slots of `copy`.
-    fn copy_type(&mut self, read: &Node, copy: &Node) {
+    fn copy_type(&mut self, read: &Node, copy: &Node, depth: usize) {
         fn copied<T: Clone>(of: &mut HashMap<NodeId, T>, from: NodeId, to: NodeId) {
             if let Some(v) = of.get(&from).cloned() {
                 of.insert(to, v);
@@ -1063,7 +1066,7 @@ impl<'a> Reader<'a> {
             let mut look = self.doc.reid(&read);
             self.reid_masks(&mut look, 0);
             let mut drawn = self.copy_masked_looks(&read, &look);
-            self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, 0);
+            self.drawn_looks += put_looks_in(&mut look, false, &mut drawn, depth);
             self.warped_slots.insert(slot, self.warped_type.len());
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
@@ -3376,7 +3379,7 @@ mod tests {
         reader.dashed_type = dashed;
         let mut copy = reader.doc.reid(&read);
         reader.reid_masks(&mut copy, 0);
-        reader.copy_slots(&read, &mut copy, false);
+        reader.copy_slots(&read, &mut copy, false, 1);
         let mut seen = HashSet::new();
         for (i, c) in copy.children().unwrap().iter().enumerate() {
             let in_mask = c.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
@@ -3427,7 +3430,7 @@ mod tests {
         let read = Node::group(reader.doc.alloc_id(), masked);
         let mut copy = reader.doc.reid(&read);
         reader.reid_masks(&mut copy, 0);
-        reader.copy_slots(&read, &mut copy, false);
+        reader.copy_slots(&read, &mut copy, false, 1);
         for (i, c) in copy.children().unwrap().iter().enumerate() {
             let in_mask = c.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
             let [leaf, typed] = in_mask.as_slice() else { panic!("{in_mask:#?}") };
@@ -3444,12 +3447,14 @@ mod tests {
 
     /// The looks kept for copied objects take of the room for kept looks. Here there is room for one more, so the
     /// object in the second copy of the mask art comes in as its look, with its own id, name and opacity, and the
-    /// note on drawn looks counts it. Where the object clips the art, no other can take its place, and it stays.
+    /// note on drawn looks counts it. Where the object clips the art, no other can take its place, and it stays, as it
+    /// does where the look would go past the depth limit: its path is four levels under the copy.
     #[test]
     fn a_copied_object_without_room_for_its_look_comes_in_as_the_look() {
         // GUARDS: the copies of kept looks took nothing off the room.
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
-        for clips in [false, true] {
+        const DEEPEST: usize = vectorcraft_doc::MAX_DEPTH - 4;
+        for (clips, depth, stays) in [(false, DEEPEST, false), (true, DEEPEST, true), (false, DEEPEST + 1, true)] {
             let mut reader = Reader::new(&[]);
             let mut path = || Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
             let (mut leaf, beside, drawn) = (path(), path(), path());
@@ -3469,14 +3474,15 @@ mod tests {
             reader.reid_masks(&mut copy, 0);
             let leaf_of = |n: &Node| n.extras().mask.as_ref().unwrap().art.children().unwrap()[0].clone();
             let before: Vec<NodeId> = copy.children().unwrap().iter().map(|n| leaf_of(n).id).collect();
-            reader.copy_slots(&read, &mut copy, false);
+            reader.copy_slots(&read, &mut copy, false, depth);
+            let what = format!("clips: {clips}, depth: {depth}");
             let after: Vec<Arc<Node>> = copy.children().unwrap().iter().map(|n| leaf_of(n)).collect();
-            assert_eq!(after.iter().map(|n| n.id).collect::<Vec<_>>(), before, "clips: {clips}");
-            assert!(after.iter().all(|n| (n.name.as_deref(), n.opacity) == (Some("Leaf"), 0.5)), "clips: {clips}: {after:#?}");
+            assert_eq!(after.iter().map(|n| n.id).collect::<Vec<_>>(), before, "{what}");
+            assert!(after.iter().all(|n| (n.name.as_deref(), n.opacity) == (Some("Leaf"), 0.5)), "{what}: {after:#?}");
             let live: Vec<bool> = after.iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
-            assert_eq!(live, [true, clips], "clips: {clips}: {after:#?}");
-            assert_eq!([0, 1].map(|i| reader.masked_looks.contains_key(&before[i])), [true, false], "clips: {clips}");
-            assert_eq!((reader.looks_room, reader.drawn_looks), (0, usize::from(!clips)), "clips: {clips}");
+            assert_eq!(live, [true, stays], "{what}: {after:#?}");
+            assert_eq!([0, 1].map(|i| reader.masked_looks.contains_key(&before[i])), [true, false], "{what}");
+            assert_eq!((reader.looks_room, reader.drawn_looks), (0, usize::from(!stays)), "{what}");
         }
     }
 
