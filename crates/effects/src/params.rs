@@ -345,9 +345,11 @@ pub(crate) fn check_returned_effects() {
 /// effect without a `precision` gets the precision it evaluates with, scaled. Values are scaled
 /// as stored, out of range or not, so a scale and its inverse restore them; evaluation applies
 /// each effect's range. For Mosaic Tiles and Patchwork, `_scaled` stores how far past their ranges
-/// this takes the sizes they draw, and evaluation goes as far.
+/// this takes the sizes they draw, and evaluation goes as far. The raster effects stored on a
+/// Transform effect scale too ([`crate::raster::pin_transforms`]).
 pub fn scale_effect(e: &mut Effect, s: f64) {
     let Some(info) = catalog_index().get(e.id.as_str()) else { return };
+    crate::raster::scale_stored(e, s);
     let merged = merged_params(&e.id, &e.params);
     let relative = util::flag(&merged, "relative", false);
     let mut keys: Vec<&str> = info.lengths.keys(relative).collect();
@@ -387,7 +389,9 @@ pub fn is_geometry(id: &str) -> bool {
         && id != CROP_MARKS
         && id != crate::addons::halftone::HALFTONE
         && !is_three_d(id)
-        && (catalog_index().contains_key(id) || vectorcraft_plugins::effect::plugin_id(id).is_some())
+        && (catalog_index().contains_key(id)
+            || vectorcraft_plugins::effect::plugin_id(id).is_some()
+            || vectorcraft_doc::open_fills::is_part_effect(id))
 }
 
 /// Does this effect reshape geometry without supplying painted result pieces of its own?
@@ -414,6 +418,24 @@ pub fn has_plugin_effect(n: &Node) -> bool {
 pub fn has_painted_plugin_effect(n: &Node) -> bool {
     let painted = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some_and(vectorcraft_plugins::effect::paints_output);
     n.appearance.effects.iter().any(painted) || n.appearance.items.iter().any(|i| i.effects().iter().any(painted))
+}
+
+/// Does `n` have a visible effect, its own, a fill's or stroke's or its type path's, that can draw
+/// another shape for another color or opacity of what it is on? A plug-in is given the paints, a 3D
+/// effect casts no shadow from fully transparent art, and Pathfinder, Vector Halftone and an unknown
+/// effect count too. Raster effects, color adjustments, Crop Marks and the built-in geometry effects
+/// do not.
+pub fn has_effect_shaped_by_paint(n: &Node) -> bool {
+    let shaped = |e: &Effect| {
+        let id = e.id.as_str();
+        let built_in = is_geometry(id) && vectorcraft_plugins::effect::plugin_id(id).is_none();
+        e.visible && !(built_in || is_raster(id) || is_adjustment(id) || id == CROP_MARKS)
+    };
+    let type_path = match &n.kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.type_path_appearance(),
+        _ => None,
+    };
+    std::iter::once(&*n.appearance).chain(type_path).any(|ap| ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(shaped))
 }
 
 /// Is a live-effect plug-in that paints the pieces it returns installed?

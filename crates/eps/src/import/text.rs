@@ -716,6 +716,13 @@ impl Interp<'_> {
         self.alloc(256 * std::mem::size_of::<Obj>())?;
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
+        // Finding the font is counted as laying out type in it is (`set_text_in`), and the encoding
+        // and this dictionary against the memory.
+        self.spend(300)?;
+        self.spend_bytes(text.len())?;
+        // The names in it are copies of the font's.
+        self.alloc((256 * std::mem::size_of::<Obj>() + 1024).saturating_add(text.len().saturating_mul(8)))?;
+        font.borrow_mut().insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
         Ok(font)
     }
 
@@ -1083,8 +1090,7 @@ impl Interp<'_> {
                         if kept {
                             super::file_fonts::mark(&mut t);
                         }
-                        let clips = self.g.clips.clone();
-                        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips);
+                        self.push_type(t);
                     }
                 }
                 pen += *d;
@@ -1139,8 +1145,7 @@ impl Interp<'_> {
                 if kept {
                     super::file_fonts::mark(&mut t);
                 }
-                let clips = self.g.clips.clone();
-                if self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
+                if self.push_type(t)
                     && let Some(after) = self.out.drawn.get_mut(start..)
                 {
                     after.rotate_right(1);
@@ -1149,6 +1154,19 @@ impl Interp<'_> {
         }
         self.g.cur = Some(self.xf() * (at + total));
         Ok(())
+    }
+
+    /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
+    /// characters are placed in the type's own space. Whether it was added.
+    fn push_type(&mut self, mut t: TextObject) -> bool {
+        let to_type = t.xf.inverse();
+        if to_type.is_finite() {
+            for run in &mut t.runs {
+                run.style.transform_placed_paints(to_type);
+            }
+        }
+        let clips = self.g.clips.clone();
+        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
     }
 
     /// The glyph outlines of point type `t` added to the current path (`charpath`).

@@ -116,8 +116,9 @@ pub fn unlink_paint(paint: &mut Paint) {
 pub const STYLES_EXT: &str = "vcstyles";
 
 /// The version of the `.vcstyles` files [`write`] writes. Version 2: a positive Twist angle turns
-/// clockwise ([`crate::twist`]).
-const STYLES_VERSION: u32 = crate::twist::TWIST_CLOCKWISE_SINCE;
+/// clockwise ([`crate::twist`]). Version 3: Pucker & Bloat moves an anchor its whole amount of the
+/// way to the center ([`crate::pucker_bloat`]).
+const STYLES_VERSION: u32 = 3;
 
 /// The file: a header around the library.
 #[derive(Serialize, Deserialize)]
@@ -167,15 +168,19 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 }
 
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
-/// an app that turned Twist counterclockwise: its Twist angles are negated.
+/// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
+/// has its Pucker & Bloat amounts halved.
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
         return Err(format!("not a graphic style library (format `{}`)", f.format));
     }
     let mut lib = f.library;
-    if f.version < STYLES_VERSION {
+    if f.version < crate::twist::TWIST_CLOCKWISE_SINCE {
         crate::twist::negate_library(&mut lib);
+    }
+    if f.version < STYLES_VERSION {
+        crate::pucker_bloat::halve_library(&mut lib);
     }
     if lib.name.trim().is_empty() {
         lib.name = name.into();
@@ -387,8 +392,8 @@ fn hand_drawn() -> Vec<GraphicStyle> {
             vec![F(fill("#bde0fe")), S(round("#3a5a9b", 1.5))],
             vec![fx("distort.zigZag", json!({"size": 3.0, "relative": false, "ridges": 5, "points": "smooth"}))],
         ),
-        style("Puffy", vec![F(fill("#ffc8dd")), S(round("#c9184a", 1.5))], vec![fx("distort.puckerBloat", json!({"amount": 25.0}))]),
-        style("Starburst", vec![F(fill("#ffbe0b")), S(stroke("#fb5607", 1.0))], vec![fx("distort.puckerBloat", json!({"amount": -40.0}))]),
+        style("Puffy", vec![F(fill("#ffc8dd")), S(round("#c9184a", 1.5))], vec![fx("distort.puckerBloat", json!({"amount": 12.5}))]),
+        style("Starburst", vec![F(fill("#ffbe0b")), S(stroke("#fb5607", 1.0))], vec![fx("distort.puckerBloat", json!({"amount": -20.0}))]),
     ]
 }
 
@@ -420,22 +425,22 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Charcoal Shade",
-            vec![F(fill("#666666"))],
+            vec![F(fill("#666666")), S(stroke("#1c1c1c", 6.0))],
             vec![fx("sketch.charcoal", json!({"thickness": 3.0, "detail": 3.0, "lightDarkBalance": 55.0}))],
         ),
         style(
             "Ink Contour",
-            vec![F(fill("#d9e2df")), S(stroke("#26323b", 1.0))],
-            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 24.0, "lightIntensity": 8.0}))],
+            vec![F(fill("#d9e2df")), S(stroke("#26323b", 2.0))],
+            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 0.0, "lightIntensity": 0.0}))],
         ),
         style(
             "Wet Ink",
-            vec![F(fill("#637b85"))],
-            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 20.0}))],
+            vec![F(fill("#637b85")), S(stroke("#c4d2d4", 8.0))],
+            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 0.0}))],
         ),
         style(
             "Fine Pen",
-            vec![F(fill("#d8d4c6"))],
+            vec![F(fill("#8f8b80"))],
             vec![fx("sketch.graphicPen", json!({"strokeLength": 6.0, "lightDarkBalance": 55.0, "strokeDirection": "rightDiagonal"}))],
         ),
     ]
@@ -492,8 +497,8 @@ fn textures() -> Vec<GraphicStyle> {
         ),
         style(
             "Damp Paper",
-            vec![F(fill("#4895ef")), S(stroke("#3f37c9", 1.0))],
-            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 55.0, "contrast": 60.0}))],
+            vec![F(fill("#3a78c2")), S(stroke("#1f2f66", 4.0))],
+            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 50.0, "contrast": 50.0}))],
         ),
     ]
 }

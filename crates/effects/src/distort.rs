@@ -6,7 +6,7 @@ use craft_pathops::addons::pathtools::insert_at;
 use serde_json::Value;
 
 use crate::util::{
-    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
+    catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, smooth_points,
 };
 use crate::warp::map_version;
 
@@ -57,34 +57,20 @@ pub(crate) fn free_distort_corners(b: Rect, p: &Value) -> [Point; 4] {
     c.map(|q| Point::new(b.x0 + q.x * w, b.y0 + q.y * h))
 }
 
-/// Pucker & Bloat: anchors move toward (bloat) or away from (pucker) the centre, handles the
-/// opposite way.
+/// Pucker & Bloat: each anchor moves `amount` percent of its way to the center of `b` (away from it
+/// for a negative amount, Pucker), and each handle as far the other way. A straight segment's
+/// handles lie on its anchors, so it bends too.
 pub fn pucker_bloat(path: &PathData, b: Rect, amount: f64) -> PathData {
     let a = amount.clamp(-200.0, 200.0) / 100.0;
     if a == 0.0 {
         return path.clone();
     }
     let c = b.center();
-    // Lines have retracted handles: give them handles at 1/3 before distorting so they bulge.
-    {
-        let mut res = path.clone();
-        for (si, sp) in res.subpaths.iter_mut().enumerate() {
-            let n = sp.anchors.len();
-            let segs = sp.segment_count();
-            let orig = &path.subpaths[si];
-            for i in 0..segs {
-                let cub = seg_cubic(orig, i);
-                let j = (i + 1) % n;
-                sp.anchors[i].h_out = cub.p1;
-                sp.anchors[j].h_in = cub.p2;
-            }
-            for an in &mut sp.anchors {
-                let p = an.p;
-                *an = Anchor::with_handles(p.lerp(c, a * 0.5), an.h_in.lerp(c, -a * 0.5), an.h_out.lerp(c, -a * 0.5));
-            }
-        }
-        res
+    let mut res = path.clone();
+    for an in res.subpaths.iter_mut().flat_map(|sp| &mut sp.anchors) {
+        *an = Anchor::with_handles(an.p.lerp(c, a), an.h_in.lerp(c, -a), an.h_out.lerp(c, -a));
     }
+    res
 }
 
 /// Most points Roughen resamples one segment into.
@@ -309,8 +295,9 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
-/// (the reference point lies on them; `seed` for Random), whatever Transform Objects says. Each
-/// copy applies it once more to the last.
+/// (the reference point lies on them, with the room of the raster effects before the effect that `p`
+/// holds, [`crate::raster::reference_box`]; `seed` for Random), whatever Transform Objects says.
+/// Each copy applies it once more to the last.
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
     // The share (0..1) of value `k` applied.
@@ -318,7 +305,7 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let moved = |key: &str, k: u64| num(p, key, 0.0).clamp(-MAX_MOVE, MAX_MOVE) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = craft_geom::reference_point(b, num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
+    let o = craft_geom::reference_point(crate::raster::reference_box(b, p, seed), num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
     // Reflect X flips the x coordinates (left to right), Reflect Y the y coordinates.
     Affine::translate(Vec2::new(moved("moveH", 2), moved("moveV", 3)) + o)
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())
