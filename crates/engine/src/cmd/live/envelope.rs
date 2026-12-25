@@ -66,13 +66,14 @@ pub(super) fn rows_cols(p: &Value, cmd: &str, default: (u32, u32)) -> Result<(u3
 }
 
 pub(super) fn env_make_warp(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = warp_kind(p, "object.envelope.makeWithWarp", None)?;
+    const C: &str = "object.envelope.makeWithWarp";
+    let kind = warp_kind(p, C, None)?;
     let roots = roots_param(s, p)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
     let defaults = envelope_defaults(s);
-    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, |id, content| envelope(id, content, kind, defaults)))?;
+    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, C, |id, content| envelope(id, content, kind, defaults)))?;
     Ok(json!({ "id": id.0 }))
 }
 
@@ -95,7 +96,7 @@ pub(super) fn env_make_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let src = live::envelope_content_bounds(&nodes).ok_or_else(|| bad(C, "selection has no bounds"))?;
     let kind = EnvelopeKind::Mesh { rows, cols, points: live::grid_points(src, rows, cols), handles: vec![] };
     let defaults = envelope_defaults(s);
-    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, |id, content| envelope(id, content, kind, defaults)))?;
+    let id = s.edit("Make Envelope", |d, sel| wrap(d, sel, &roots, C, |id, content| envelope(id, content, kind, defaults)))?;
     Ok(json!({ "id": id.0 }))
 }
 
@@ -122,7 +123,7 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let defaults = envelope_defaults(s);
     let id = s.edit("Make Envelope", |d, sel| {
         d.keep_template_sources(&roots, |d| {
-            let id = wrap(d, sel, &content, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
             d.remove(top)?;
             Ok(id)
         })

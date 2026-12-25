@@ -282,7 +282,7 @@ fn story_paragraphs(h: &Host, a: &[Data]) -> Answer {
 // ---- the text of a story of two or more frames ----
 
 /// Each of `frames`, in thread order, with the bytes of the story's text it holds.
-pub(super) fn frame_spans(st: &DocState, frames: &[NodeId]) -> Vec<(NodeId, usize, usize)> {
+pub(super) fn spans_of(st: &DocState, frames: &[NodeId]) -> Vec<(NodeId, usize, usize)> {
     let mut at = 0;
     let span = |f: &NodeId| {
         let n: usize = text_of(st, *f).map_or(0, |t| t.runs.iter().map(|r| r.text.len()).sum());
@@ -411,10 +411,10 @@ pub(super) fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>,
     })
 }
 
-/// Records an edit the model made to the story: `removed` units at `at` replaced by `inserted`, as
-/// `how` says. When the text is not what that edit gives, every earlier range goes stale. The ranges
-/// of the same story read from its other frames record the edit too, when they knew the text before
-/// it.
+/// Records an edit the model made to the story: `removed` units at `at` replaced by `inserted`,
+/// which with [`How::Cut`] is what stays of them. When the text is not what that edit gives, every
+/// earlier range goes stale. The ranges of the same story read from its other frames record the edit
+/// too, when they knew the text before it.
 pub(super) fn record(
     h: &Host,
     story: Item,
@@ -469,12 +469,12 @@ pub(super) fn record(
 }
 
 /// The frames of the story in thread order, each with the bytes of the story's text it holds.
-pub(super) fn story_spans(h: &Host, story: Item) -> std::result::Result<Vec<(NodeId, usize, usize)>, HostError> {
+pub(super) fn frame_spans(h: &Host, story: Item) -> std::result::Result<Vec<(NodeId, usize, usize)>, HostError> {
     with_doc(h, story.doc, |_, st| {
         if text_of(st, story.id).is_none() {
             return Err(HostError::Error(STALE_STORY.into()));
         }
-        Ok(frame_spans(st, &charged_frames(h, st, story.id)?))
+        Ok(spans_of(st, &charged_frames(h, st, story.id)?))
     })
 }
 
@@ -538,13 +538,22 @@ pub(super) fn taking(
 /// `text.editRange`: the frames before the one an edit changes keep their text, so `a` stays in
 /// place while the frames after it flow again. New text goes into the frame [`taking`] gives, in the
 /// character style of the character before it. Throws `Cannot edit`, with nothing changed, when a
-/// frame that holds some of the text or takes it in is protected as for an edit of its own text,
-/// unless `checked` says that the caller has made sure of the frames that held the text before its
-/// edit.
-pub(super) fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str, mut checked: bool) -> std::result::Result<(), HostError> {
+/// frame that holds some of the text or takes it in is protected as for an edit of its own text.
+pub(super) fn replace(h: &Host, story: Item, a: usize, b: usize, insert: &str) -> std::result::Result<(), HostError> {
+    replace_in(h, story, a, b, insert, false)
+}
+
+/// Takes bytes `a..b` out of the story's text, as [`replace`] does, after the caller checked the
+/// frames that held them: a frame they flowed into since may be protected.
+pub(super) fn take_out(h: &Host, story: Item, a: usize, b: usize) -> std::result::Result<(), HostError> {
+    replace_in(h, story, a, b, "", true)
+}
+
+/// [`replace`], with no check of the frames when they are `checked`.
+fn replace_in(h: &Host, story: Item, a: usize, mut b: usize, insert: &str, mut checked: bool) -> std::result::Result<(), HostError> {
     let added = |style: CharStyle| [TextRun { text: insert.into(), style, inline: None }];
     loop {
-        let spans = story_spans(h, story)?;
+        let spans = frame_spans(h, story)?;
         // The style of the character before new text that goes into the frame after it.
         let mut style = None;
         let target = if b > a {
@@ -597,7 +606,7 @@ fn write_contents(h: &Host, r: StorySpan, value: &Data) -> Answer {
         return Ok(Data::Undefined);
     }
     let (s, e) = (index.text[..a].encode_utf16().count(), index.text[..b].encode_utf16().count());
-    one_step(h, r.story, |h| replace(h, r.story, a, b, &insert, false))?;
+    one_step(h, r.story, |h| replace(h, r.story, a, b, &insert))?;
     record(h, r.story, &index, s, e - s, &insert, How::Replaced)?;
     Ok(Data::Undefined)
 }
@@ -777,7 +786,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     if !contents.is_empty() {
         let (lead, trail) = super::kept_apart(part, &index.text, b, &contents);
         let insert = format!("{lead}{contents}{trail}");
-        replace(h, r.story, b, b, &insert, false)?;
+        replace(h, r.story, b, b, &insert)?;
         record(h, r.story, &index, at, 0, &insert, How::Replaced)?;
         start += lead.encode_utf16().count();
     }

@@ -190,14 +190,14 @@ fn touched(spans: &[(usize, usize)], s: usize, e: usize) -> std::ops::Range<usiz
 enum How<'a> {
     /// New text takes the place of the removed text.
     Replaced,
+    /// Only these stretches of the replaced text are taken out, and the rest of it stays.
+    Cut(&'a Rc<words::Gaps>),
     /// `duplicate`, `move` or `app.paste` put the text there: a range that starts or ends at the
     /// place does not take it in.
     Placed,
     /// Every character stays, and only these change their length: the place of each in the new
     /// text, and its length before and after.
     Resized(&'a [(usize, usize, usize)]),
-    /// Only these words are taken out of the replaced text, and the new text is the rest of it.
-    Removed(&'a Rc<words::Gaps>),
 }
 
 struct Edit {
@@ -207,7 +207,7 @@ struct Edit {
     inserted: usize,
     /// [`How::Placed`].
     placed: bool,
-    /// The words the edit took out of the replaced text, when the rest of it stays.
+    /// The words the edit took out of the replaced text, when the rest of it stays ([`How::Cut`]).
     gaps: Option<Rc<words::Gaps>>,
     /// The number of words this edit and the ones before it took out that way.
     words: usize,
@@ -262,9 +262,9 @@ struct Log {
 }
 
 impl Log {
-    /// Records an edit the model made: `removed` units at `at` replaced by `inserted` units, as
-    /// `how` says. Past [`MAX_EDITS`] edits, or as many words taken out, the oldest edits are
-    /// dropped, and ranges made before them go stale.
+    /// Records an edit the model made: `removed` units at `at` replaced by `inserted` units, as `how`
+    /// says. Past [`MAX_EDITS`] edits, or as many words taken out with [`How::Cut`], the oldest edits
+    /// are dropped, and ranges made before them go stale.
     fn push(&mut self, at: usize, removed: usize, inserted: usize, how: How<'_>) {
         let (placed, gaps) = match how {
             How::Resized(characters) => {
@@ -275,7 +275,7 @@ impl Log {
             }
             How::Placed => (true, None),
             How::Replaced => (false, None),
-            How::Removed(gaps) => (false, Some(gaps.clone())),
+            How::Cut(gaps) => (false, Some(gaps.clone())),
         };
         self.stamp += 1;
         let count = |e: &Edit| e.gaps.as_ref().map_or(0, |g| g.count());
@@ -476,8 +476,9 @@ pub(super) fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result
     Ok(())
 }
 
-/// Records an edit the model made to the frame: `removed` units at `at` replaced by `inserted`, as
-/// `how` says. When the text is not what that edit gives, every earlier range goes stale.
+/// Records an edit the model made to the frame: `removed` units at `at` replaced by `inserted`,
+/// which with [`How::Cut`] is what stays of them. When the text is not what that edit gives, every
+/// earlier range goes stale.
 fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
     with_doc(h, item.doc, |_, st| {
         let t = text_of(st, item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
