@@ -12,13 +12,78 @@ use super::apply::{
     apply, apply_with_repeat_placement, group_clip_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
     see_through_clip_layers,
 };
+use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::{Targets, target_roots};
 use super::{
-    BTreeSet, Color, Deserialize, Document, EngineError, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad, effects, json,
-    str_param,
+    BTreeSet, Color, Deserialize, Document, EngineError, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad,
+    effects, json, str_param,
 };
 use crate::cmd::switch_or;
+
+/// The images whose see-through pixels a file without transparency writes over white
+/// ([`FlattenOptions::over_white`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverWhite {
+    /// The file leaves fully clear pixels out with a mask (EPS at PostScript Level 3), so only
+    /// partly transparent ones are written over white.
+    masks_clear: bool,
+    /// The keys of the images with pixels written over white.
+    keys: BTreeSet<String>,
+    /// Those of `keys` with grayscale or 1-bit pixels, which a solid colorize paint draws in its ink.
+    gray: BTreeSet<String>,
+    /// The keys of the images looked at.
+    checked: BTreeSet<String>,
+}
+
+impl OverWhite {
+    /// The images of `doc` for a file that masks fully clear pixels out when `masks_clear`. An
+    /// error when the operation is canceled.
+    pub(crate) fn of(doc: &Document, masks_clear: bool) -> Result<Self> {
+        let mut found = Self { masks_clear, ..Self::default() };
+        for (key, blob) in &doc.images {
+            vectorcraft_doc::cancel::check()?;
+            found.look_at(key, blob);
+        }
+        Ok(found)
+    }
+
+    /// Looks at the images of `doc` not looked at yet. Images don't change under their keys.
+    pub(super) fn extend(&mut self, doc: &Document) {
+        for (key, blob) in &doc.images {
+            if !self.checked.contains(key) {
+                self.look_at(key, blob);
+            }
+        }
+    }
+
+    fn look_at(&mut self, key: &str, blob: &ImageBlob) {
+        self.checked.insert(key.to_owned());
+        let whitened = if self.masks_clear { ImageBlob::has_partial_transparency } else { ImageBlob::has_transparency };
+        if blob.mime != "image/jpeg" && whitened(blob) {
+            self.keys.insert(key.to_owned());
+            if blob.gray_source().is_some() {
+                self.gray.insert(key.to_owned());
+            }
+        }
+    }
+
+    /// `n` shows one of these images, itself or inside. A grayscale image colorized with a solid
+    /// paint isn't counted: the file writes it in its ink.
+    fn drawn_by(&self, n: &Node) -> bool {
+        if self.keys.is_empty() || !n.visible {
+            return false;
+        }
+        let NodeKind::Image(im) = &n.kind else {
+            return n.children().is_some_and(|children| children.iter().any(|c| self.drawn_by(c)));
+        };
+        // A color mask that applies replaces the pixels.
+        let masked = Document::color_mask_of(n).filter(|m| m.made_for(im) && self.checked.contains(&m.key));
+        let shown = masked.map_or(&im.key, |m| &m.key);
+        let inked = self.gray.contains(shown) && matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }));
+        self.keys.contains(shown) && !inked
+    }
+}
 
 /// Object → Flatten Transparency settings: a preset's, adjusted by the command's params.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,6 +115,10 @@ pub struct FlattenOptions {
     /// amounts). `None` for ordinary flattening. Not a preset option.
     #[serde(skip)]
     pub no_transparency: Option<BTreeSet<String>>,
+    /// Flattening for a file whose images can't fade (EPS): the see-through pixels that the file
+    /// writes over white count as transparency where other art is under them. Not a preset option.
+    #[serde(skip)]
+    pub over_white: Option<OverWhite>,
     /// The file writes a colorized image in its colorize paint (EPS), so a colorize paint by
     /// itself doesn't count as transparency. Not a preset option.
     #[serde(skip)]
@@ -122,6 +191,7 @@ impl FlattenOptions {
             preserve_alpha: false,
             preserve_overprints: true,
             no_transparency: None,
+            over_white: None,
             keeps_colorize: false,
             overprinting_colorize: HashMap::new(),
             converts_process: false,
@@ -234,9 +304,9 @@ impl FlattenOptions {
     /// The visible images under object `root` of `d` (itself included) that
     /// [`Self::keeps_overprinting_colorize`] accepts under `white`, added to `out` with their image
     /// keys. Hidden objects and everything inside them are left out, and so are images inside a
-    /// knockout group or a clip group or clipping layer, the groups and layers around `root`
-    /// included: those stay transparency, which knocks out and clips as the groups do. `pixels`:
-    /// as [`Self::keeps_overprinting_colorize`] says.
+    /// knockout group, a blend object whose steps knock each other out, a clip group or a clipping
+    /// layer, the groups and layers around `root` included: those stay transparency, which knocks
+    /// out and clips as the groups do. `pixels`: as [`Self::keeps_overprinting_colorize`] says.
     pub(crate) fn overprinting_colorize_of(
         &self,
         d: &Document,
@@ -249,7 +319,7 @@ impl FlattenOptions {
         let ancestry = d.ancestry(root).unwrap_or_default();
         let (mut knockout, mut inside) = (false, false);
         for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id)) {
-            knockout = a.knocks_out(knockout);
+            knockout = members_knock_out(a, knockout);
             inside |= knockout || a.clips();
         }
         self.overprinting_colorize_under(d, n, white, (knockout, inside), pixels, out);
@@ -276,7 +346,7 @@ impl FlattenOptions {
         {
             out.insert(n.id, im.key.clone());
         }
-        let knockout = n.knocks_out(knockout);
+        let knockout = members_knock_out(n, knockout);
         let inside = inside || knockout || n.clips();
         for c in n.children().into_iter().flatten() {
             self.overprinting_colorize_under(d, c, white, (knockout, inside), pixels, out);
@@ -299,8 +369,18 @@ impl FlattenOptions {
     }
 
     /// `n` shows an image whose see-through pixels count as transparency.
-    pub(super) fn draws_see_through_image(&self, n: &Node) -> bool {
-        self.no_transparency.as_ref().is_some_and(|keys| draws_image(n, keys))
+    pub(crate) fn draws_see_through_image(&self, n: &Node) -> bool {
+        self.no_transparency.as_ref().is_some_and(|keys| draws_image(n, keys)) || self.over_white.as_ref().is_some_and(|w| w.drawn_by(n))
+    }
+
+    /// Whether the file writes fully clear pixels white too ([`Self::over_white`]).
+    pub(super) fn whitens_clear_pixels(&self) -> bool {
+        self.over_white.as_ref().is_some_and(|w| !w.masks_clear)
+    }
+
+    /// The keys of the images whose see-through pixels count as transparency, when they do.
+    pub(super) fn see_through_keys(&self) -> Option<&BTreeSet<String>> {
+        self.no_transparency.as_ref().or_else(|| self.over_white.as_ref().map(|w| &w.keys))
     }
 
     /// Whether a group's image is opaque and shaped by a clipping path alone: in a file without
@@ -322,6 +402,15 @@ impl FlattenOptions {
     }
 }
 
+/// Whether the members of `n`, in a group whose members knock each other out when `enclosing`, knock
+/// each other out: those of a knockout group, and the steps of a blend object whose knockout shows.
+fn members_knock_out(n: &Node, enclosing: bool) -> bool {
+    match n.kind {
+        NodeKind::Blend { .. } => n.knockout.resolve(enclosing) && vectorcraft_doc::blend::knockout_shows(n),
+        _ => n.knocks_out(enclosing),
+    }
+}
+
 const SELECT_OBJECTS: &str = "Flatten Transparency: select objects to flatten";
 
 pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
@@ -337,7 +426,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     settle_typing(s)?;
     let targets = target_roots(s, p)?;
     let revision = s.doc()?.revision;
-    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o))?;
+    let mut unread = 0;
+    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut unread))?;
     // Planning can encounter a fallback even when there is no edit to apply.
     if s.doc()?.revision == revision
         && let Some(fields) = out.as_object_mut()
@@ -345,11 +435,19 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warning");
         fields.remove("warningDetails");
     }
+    // A placed document whose file can't be read stays linked, also when nothing else changes.
+    if let Some(warning) = unread_warning(unread) {
+        let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
+        details.push(json!(warning));
+        out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+        out["warningDetails"] = json!(details);
+    }
     Ok(out)
 }
 
-/// Plan and apply the flattening using the current trimming setting.
-fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions) -> Result<Value> {
+/// Plan and apply the flattening using the current trimming setting. `unread` takes how many
+/// placed documents an outline option could not look into.
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, unread: &mut usize) -> Result<Value> {
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
     let mut roots = named.clone();
@@ -375,6 +473,8 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             .collect::<Vec<_>>()
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
+    // For a plan that changes nothing; applying one counts what the opened files leave.
+    *unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         return Ok(json!({ "ids": named.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
@@ -384,7 +484,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // The same groups, with the same ids, as in `src`, which the plan is made of.
         group_clip_layers(d, vec![], &clip_layers);
         let out = if let Some(planned) = planned {
-            apply(d, sel, planned, &o, placed)?
+            apply(d, sel, planned, &o, placed, unread)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
@@ -392,7 +492,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
             let planned = plan_placed_sources(d, &roots, &o, true)?;
             warnings = planning_warnings();
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();
@@ -521,7 +621,7 @@ impl<'a> Painters<'a> {
             .iter()
             .filter(|i| i.visible())
             .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.width.max(1.0) + 8.0),
+                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.brush_weight().max(1.0) + 8.0),
                 _ => None,
             })
             .fold(0.0_f64, f64::max);
