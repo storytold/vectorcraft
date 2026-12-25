@@ -512,7 +512,7 @@ fn rasterize_keeps_a_plug_in_effect_safe_mode_skips() {
     let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.raster", "effect", "{}"), &output)).unwrap();
     s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 20, "height": 50})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 20, "height": 50})).unwrap()["id"].as_u64().unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     s.execute("effect.apply", &json!({"effect": "plugin.test.sm.raster"})).unwrap();
 
@@ -523,9 +523,11 @@ fn rasterize_keeps_a_plug_in_effect_safe_mode_skips() {
     assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "nothing changes");
 
     safe_mode::set_active(None);
-    let image = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
-    let (width, height) = (image["width"].as_u64().unwrap(), image["height"].as_u64().unwrap());
-    assert!(width > height, "the image shows the wide triangle, not the tall rectangle: {image}");
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(vectorcraft_doc::NodeId(art)).is_none(), "the image replaces the object");
+    let page = vectorcraft_render::Renderer::new().render(doc, 200, 200, craft_geom::Affine::IDENTITY, &Default::default());
+    assert!(page.pixel(65, 25)[3] > 128, "the image shows the triangle, which reaches past the rectangle");
 }
 
 /// In Safe Mode, Expand Appearance refuses a group whose raster effect makes an image of a plain

@@ -2122,9 +2122,9 @@ fn clear_nonpainting_row_effects(n: &mut Node, keep_clips: bool) {
 
 /// Take the art out of `n` that cannot draw, with its effects: the objects in it that are hidden or at 0%
 /// opacity, but for clipping paths and the members of compound shapes and live objects, and the effects
-/// of rows that do not paint, but for those of clipping paths. An object or row at 0% opacity stays as it is in a knockout group, where it
-/// removes the art below it, and in an object that draws with its shape ([`draws_member_shapes`]).
-/// `keep_clear` tells whether `n` is in one of those.
+/// of rows that do not paint, but for those of clipping paths. An object or row at 0% opacity stays as it
+/// is in a knockout group, where it removes the art below it, and in an object that draws with its shape
+/// ([`draws_member_shapes`]). `keep_clear` tells whether `n` is in one of those.
 pub(crate) fn drop_hidden_art(n: &mut Node, keep_clear: bool) {
     fn visit(n: &mut Node, knockout: bool, in_shapes: bool) {
         if !knockout && !in_shapes {
@@ -2908,6 +2908,25 @@ mod tests {
             drop_hidden_art(&mut n, false);
             assert_eq!(n.children().unwrap().len(), if shaper { 2 } else { 1 }, "shaper: {shaper}");
         }
+    }
+
+    /// A clipping path clips by what the effects of its fills give, whatever they paint, so it keeps the
+    /// effects that unpainted fills of the art it clips lose.
+    #[test]
+    fn a_clipping_path_keeps_the_effects_of_its_unpainted_fills() {
+        use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+
+        let effect = Effect { id: "distort.roughen".into(), params: serde_json::json!({}), visible: true };
+        let fill = FillLayer { effects: vec![effect], ..FillLayer::new(vectorcraft_color::Paint::None) };
+        let path = |id| {
+            let look = Appearance { items: vec![AppearanceItem::Fill(fill.clone())], ..Default::default() };
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let mut n = Node::group(NodeId(1), vec![]);
+        n.kind = NodeKind::Group { children: vec![path(2), path(3)], clip: true };
+        drop_hidden_art(&mut n, false);
+        let left: Vec<usize> = n.children().unwrap().iter().map(|c| c.appearance.items[0].effects().len()).collect();
+        assert_eq!(left, [1, 0], "the clipping path, then the art it clips");
     }
 
     #[test]
