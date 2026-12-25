@@ -6270,11 +6270,6 @@ impl Spine {
     pub fn anchor_length(&self, i: usize) -> Option<f64> {
         self.anchors.get(i).copied()
     }
-    /// The points of the polyline the spine is flattened to, at least two, each with the arc length
-    /// there.
-    pub fn flattened(&self) -> impl Iterator<Item = (f64, Point)> + '_ {
-        self.cum.iter().copied().zip(self.pts.iter().copied())
-    }
     /// Arc length of the point of the spine nearest `p`. An open spine's end segments run on past
     /// its ends as lines, so the result is below 0 before the start and above [`Spine::length`]
     /// beyond the end. With `from`, the arc length of an earlier point a drag followed, each point
