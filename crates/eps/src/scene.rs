@@ -12,6 +12,7 @@ use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::pattern::{NESTED_OFF_PLATE_WARNING, NESTED_WARNING};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
@@ -76,6 +77,7 @@ const MAX_DEVICE_N: usize = 32;
 pub(crate) const MISSING_PATTERN_OFF_PLATE: &str = "fills and strokes with a missing pattern are left out of plates";
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
 pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+/// The warning for such a fill that is left out of a separation's plate.
 const PATTERN_OFF_PLATE: &str =
     "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
@@ -543,6 +545,8 @@ pub(crate) struct Scene<'a> {
     max_body: usize,
     /// Symbols and brush art being written inside one another.
     nest: u32,
+    /// Pattern tiles being written inside one another ([`Self::tiles`]).
+    pattern_depth: u32,
     /// How many paths, compound paths, type objects and images the page holds so far, a clipping
     /// path's region not counted.
     painted: usize,
@@ -615,6 +619,7 @@ impl<'a> Scene<'a> {
             tile_work: TileWork::default(),
             max_body: MAX_BODY,
             nest: 0,
+            pattern_depth: 0,
             painted: 0,
             undistorted_groups: false,
             plate: false,
@@ -1314,10 +1319,13 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => self.field_image(g, bounds, area),
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
+                Some(def) if def.nests_too_deep(*xf, self.pattern_depth) => {
+                    self.one_paint_pattern(def, bounds, area, [NESTED_WARNING, NESTED_OFF_PLATE_WARNING]);
+                }
                 Some(def) => {
                     let offsets = def.offsets_placed(*xf, area);
                     if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
-                        self.dense_pattern(def, bounds, area, (PATTERN_TILES, PATTERN_OFF_PLATE));
+                        self.one_paint_pattern(def, bounds, area, [PATTERN_TILES, PATTERN_OFF_PLATE]);
                     } else if self.tiles_fit(def, *xf, offsets.len()) {
                         self.tiles(def, *xf, &offsets);
                     } else {
@@ -1326,7 +1334,7 @@ impl<'a> Scene<'a> {
                         if on_page.len() < offsets.len() && self.tiles_fit(def, *xf, on_page.len()) {
                             self.tiles(def, *xf, &on_page);
                         } else {
-                            self.dense_pattern(def, bounds, area, (TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE));
+                            self.one_paint_pattern(def, bounds, area, [TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE]);
                         }
                     }
                 }
@@ -1377,6 +1385,7 @@ impl<'a> Scene<'a> {
     /// brush art and symbols take the pattern's scale with it.
     fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
         let (region, placed) = (self.region, self.placed);
+        self.pattern_depth += 1;
         for &o in offsets {
             if self.size() >= self.max_body {
                 self.warn(TOO_LARGE);
@@ -1401,19 +1410,21 @@ impl<'a> Scene<'a> {
                 self.line("Q");
             }
         }
+        self.pattern_depth -= 1;
         (self.region, self.placed) = (region, placed);
     }
 
-    /// Fill `area` with one paint for pattern `def`, whose tiles aren't written, and warn with `flat`,
-    /// or with `left_out` where a plate has nothing to fill it with.
-    fn dense_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect, (flat, left_out): (&str, &str)) {
+    /// Fill `area` with one paint for pattern `def`, whose tiles aren't written: it is nested too
+    /// deep, needs more tiles than a fill places, or its tiles hold too much. The first of the warnings
+    /// is for the paint, and the second for a fill left out of a plate.
+    fn one_paint_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect, [written, left_out]: [&str; 2]) {
         let doc = self.doc;
         match def.stand_in_paint(self.plate, &|st| self.brushes.stroke(doc, st).is_some()) {
             Some(found) if found.paint.is_none() => {}
             // Gray on a plate is the plate's own ink, which the art may not use.
             None if self.plate => self.warn(left_out),
             found => {
-                self.warn(flat);
+                self.warn(written);
                 let vectorcraft_doc::StandIn { paint: p, overprint, blend, opacity } =
                     found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
                 // Overprinting paper white puts no ink on the plate.
@@ -1554,12 +1565,13 @@ impl<'a> Scene<'a> {
         self.region = larger.transform_rect_bbox(region);
         self.placed = placed * larger.inverse();
         match area {
-            Some(area) => {
+            // In a tile drawn larger than its art, the area is outlined as fine as the tile shows it.
+            Some(area) if max_stretch(placed) <= max_stretch(xf) * (1.0 + 1e-6) => {
                 self.note_item(st.opacity, st.blend);
                 let overprint = self.overprints(st.overprint, &st.paint);
                 self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), st.paint_bounds(bounds), overprint);
             }
-            None => enlarged.outlined(|| self.stroke(&enlarged.path, FillRule::NonZero, st, bounds)),
+            _ => enlarged.outlined(|| self.stroke(&enlarged.path, FillRule::NonZero, st, bounds)),
         }
         (self.region, self.placed) = (region, placed);
         self.line("Q");
@@ -3175,7 +3187,8 @@ impl<'a> Scene<'a> {
         std::mem::replace(&mut self.body, body)
     }
 
-    /// Image `blob` as RGBA pixels; `None` (with a warning) when it can't be written.
+    /// Image `blob` as RGBA pixels in sRGB, converted from the profile it embeds; `None` (with a
+    /// warning) when it can't be written.
     fn decode_image(&mut self, blob: Option<&ImageBlob>) -> Option<image::RgbaImage> {
         let too_large = |w: u32, h: u32| w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS;
         if blob.is_some_and(|b| vectorcraft_doc::header_size(&b.bytes).is_some_and(|(w, h)| too_large(w, h))) {
@@ -3183,7 +3196,8 @@ impl<'a> Scene<'a> {
             return None;
         }
         let Some(img) = blob.and_then(|blob| {
-            vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8)).ok().flatten().map(|(img, _)| img)
+            let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8)).ok()??;
+            Some(vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()))
         }) else {
             self.warn(UNDECODED);
             return None;
@@ -3316,7 +3330,7 @@ impl<'a> Scene<'a> {
 /// height, and with `opaque` the pixels' own alpha (`None` when every pixel is opaque). An opaque
 /// image keeps darkness separate from alpha so conversion precedes flattening over paper.
 /// Another image's coverage is also its alpha, so it has none of its own.
-fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
+pub(crate) fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
     if !opaque {
         return blob.coverage().map(|(w, h, coverage)| (w, h, coverage, None));
     }

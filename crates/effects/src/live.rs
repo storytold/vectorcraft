@@ -6,6 +6,7 @@
 //! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
 //! Pattern Fills the pattern tiles do; the effects in a placed document's art follow its placement.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
@@ -29,20 +30,41 @@ pub fn text_outliner() -> Outliner<'static> {
 /// Pathfinder operations the symbol instances among their members. The group around the art takes
 /// the instance's box angle, and the art's boxes turn with it, as Break Link turns them.
 pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    outline_object_within(doc, n, None)
+}
+
+/// [`outline_object`], with `None` for an instance whose art `fits` turns down. Before the art is
+/// placed, it gets the objects of the symbol's art, and then the most that 9-slice guides can make of
+/// them.
+pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Option<&dyn Fn(u64) -> bool>) -> Option<Node> {
     match &n.kind {
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
             let sym = doc.symbols.iter().find(|s| s.name == *symbol)?;
-            let mut source_count = 0;
-            if !live::reserve_placement_work(|| {
-                source_count = sym.art.count_with_masks();
-                source_count.saturating_add(1)
-            }) {
+            let counted = OnceCell::new();
+            let source_count = || *counted.get_or_init(|| sym.art.count_with_masks());
+            let shown = || vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            // Art that `fits` turns down is not placed, so it takes no placement work. The instance's
+            // own colors can change how many pieces the guides make.
+            let fitting = match fits {
+                Some(fits) => {
+                    if !live::reserve_placement_work(|| 0) || !fits(source_count() as u64) {
+                        return None;
+                    }
+                    let art = shown();
+                    if doc.symbol_slice_map(symbol, *xf).is_some_and(|map| !fits(map.most_placed(&art, doc))) {
+                        return None;
+                    }
+                    Some(art)
+                }
+                None => None,
+            };
+            if !live::reserve_placement_work(|| source_count().saturating_add(1)) {
                 return None;
             }
-            let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            let art = fitting.unwrap_or_else(shown);
             let mut art = doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, |most| {
-                live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
+                fits.is_none_or(|fits| fits(most)) && live::reserve_placement_work(|| most.saturating_sub(source_count() as u64) as usize)
             })?;
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
@@ -55,10 +77,13 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
 }
 
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
-/// its paints and clipping geometry.
+/// its paints and clipping geometry. An image or gradient mesh with geometry effects becomes one path
+/// of its reshaped region; an image with a fill or stroke of its own that paints a shape
+/// ([`crate::has_item_geometry`]) stays an image, as that path would not paint it.
 pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
     match n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
+        NodeKind::Image(_) | NodeKind::Mesh(_) if !crate::has_item_geometry(n) => crate::clip::with_clip_effects_applied(n),
         _ => None,
     }
 }
@@ -75,7 +100,8 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
 /// path, the art gives the region the canvas clips to: type as its glyphs alone, with the width of
 /// its strokes for an Outline Stroke effect ([`crate::reshape::clipping_glyph_region`]), strokes and
 /// pattern fills left as paint, placed documents as their frames, and symbol instances, which add
-/// nothing to it, as they are.
+/// nothing to it, as they are. The patterns and unlinked masks of the instances' art are rebased to
+/// `origin` ([`rebase_materialized_art`]).
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
@@ -86,7 +112,13 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         }
         Some(placed)
     };
-    let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
+    let tiles = |name: &str, xf: Affine, region: Rect| {
+        let doc = doc?;
+        let def = doc.pattern(name)?;
+        let slices = crate::placed::TileSlices::new(doc, def, xf);
+        let tiles = def.instances_in_for_warp(xf, region)?;
+        Some(tiles.into_iter().map(|t| slices.cut(&t, Affine::translate(-origin)).unwrap_or(t)).collect())
+    };
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
     let placed_art = |file: &FileArt<'_>| crate::placed::live_art(doc, file);
@@ -203,6 +235,10 @@ pub fn expanded_clipping_live_group(doc: &Document, n: &Node, frame_placed: bool
     let free = (0..=used.len()).find(|i| !used.contains(i)).unwrap_or_default();
     let prefix = format!("{KEPT}{free}:");
     let appearance = |n: &Node| {
+        // The shapes an image's own fills and strokes paint would add to the region its frame gives.
+        if matches!(n.kind, NodeKind::Image(_)) && crate::has_item_geometry(n) {
+            return None;
+        }
         let mut instances = false;
         // Only 3D effects draw the art of the instances in their object.
         if crate::has_solid(n) || crate::has_revolve(n) {

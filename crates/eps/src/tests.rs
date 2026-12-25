@@ -759,6 +759,39 @@ fn a_pattern_stroke_is_written_as_its_filled_outline() {
     assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
 }
 
+/// The 9-slice guides of a symbol in a pattern's tile cut its instance at the size it has in the
+/// pattern, whatever the scale the pattern is painted at: the corner scales with the pattern.
+#[test]
+fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
+        let d = doc_with(|d| {
+            let mut square = |side: f64, color: Color| {
+                Arc::new(path(d, shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Paint::solid(color), Paint::None, 0.0))
+            };
+            let squares = vec![square(100.0, blue), square(10.0, red)];
+            let art = Node::group(d.alloc_id(), squares);
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+            d.set_symbol_nine_slice("Panel", Some(Default::default()));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale(in_tile) });
+            let mut def = vectorcraft_doc::PatternDef::new("panels", vec![Arc::new(instance)]);
+            def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
+            d.patterns.push(def);
+            let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
+            // Only the first tile reaches the shape.
+            vec![path(d, shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let read = import_with(&out.bytes, false).unwrap().document;
+        let mut widths = vec![];
+        read.walk(|n| {
+            let painted = n.appearance.fill().is_some_and(|f| f.paint == Paint::solid(red));
+            widths.extend(n.path_data().filter(|_| painted).and_then(|p| p.bounds()).map(|b| b.width()));
+        });
+        assert!(widths.len() == 1 && (widths[0] - corner).abs() < 0.01, "{in_tile} in the tile, painted at {scale}: {widths:?}");
+    }
+}
+
 /// A pattern fill or stroke that needs more tiles than a fill places is written in its art's color,
 /// with a warning, instead of as nothing; one the limit allows keeps its tiles without a warning.
 #[test]
@@ -2010,6 +2043,28 @@ fn image_doc(img: &image::RgbaImage, scale: f64) -> Document {
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, n).unwrap();
     d
+}
+
+/// An image tagged with an RGB profile is written in the colors it shows, which carry no profile:
+/// the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is sRGB 128. EPS and older `.ai`
+/// files alike.
+#[test]
+fn tagged_images_are_written_in_srgb() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let img = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![109; 3]).unwrap().with_icc(Some(icc));
+    let encode = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &encode).unwrap();
+    let mut d = image_doc(&image::RgbaImage::new(1, 1), 40.0);
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let eps = ps::inflate(&image_data(&page), 1 << 20).unwrap();
+    let ai = String::from_utf8(export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes).unwrap();
+    let hex = ai.split_once("XI\n%").and_then(|(_, rest)| rest.lines().next()).unwrap();
+    let ai: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    for (what, px) in [("EPS", eps), (".ai", ai)] {
+        assert_eq!(px.len(), 3, "{what}: {px:?}");
+        assert!(px[0].abs_diff(128) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(128) <= 1, "{what}: {px:?}");
+    }
 }
 
 /// The image data after the first image procedure, ASCII85-decoded.

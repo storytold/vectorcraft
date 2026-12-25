@@ -16,8 +16,11 @@ use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::stroke_geometry::{Slice, gradient_slices};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
 
+use super::copies::anchor_count;
+use super::meshes::patch_objects;
 use super::paints::{SPREAD, curve_as_stops, writable_gradient};
 use super::{MAX_NEST, Writer, Xy};
+use crate::ai_editing::AiVersion;
 
 pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are written as gradient meshes, and gradients along or across strokes as pieces of the stroke filled with linear gradients, in the editing data for other apps";
 
@@ -56,7 +59,7 @@ impl Writer<'_> {
         }
         let b = painted_box(bounds)?;
         let freeform = g.freeform_on(b).into_owned();
-        if self.v14 && see_through(&freeform) {
+        if !self.version.holds(15) && see_through(&freeform) {
             return None;
         }
         let geom = GradientGeom { start: b.origin(), end: Point::new(b.x1, b.y1), aspect: 1.0, focal: None };
@@ -67,10 +70,10 @@ impl Writer<'_> {
     /// gradient mesh, of transparency `xy`. False, writing nothing, when the mesh would not read
     /// back as it is or there is no room for it ([`Self::fitted_art`]).
     pub(super) fn freeform_art(&mut self, path: &PathData, rule: FillRule, g: &GradientPaint, xy: Xy) -> bool {
-        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_fits(m)) else {
+        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_writable(m)) else {
             return false;
         };
-        let Some(left) = self.freeform_patches.checked_sub(mesh.rows as usize * mesh.cols as usize) else { return false };
+        let Some(left) = self.freeform_patches.checked_sub(patch_objects(&mesh)) else { return false };
         let Some(art) = self.fitted_art(path, rule, vec![Node::new(NodeId(0), NodeKind::Mesh(mesh))]) else { return false };
         self.freeform_patches = left;
         (self.wrote_gradient_art, self.wrote_freeform) = (true, true);
@@ -155,8 +158,9 @@ impl Writer<'_> {
     /// The members of the group that [`Self::clipped_art`] writes `art` in: the clipping path
     /// `path` (filled by `rule`) and `art`, or in art cut to a clipping object what that object and
     /// `path` cut out of the paths of `art`. `None`, with a warning, when the group and its members
-    /// don't all fit within the object limit ([`Self::take_objects`]): some of the pieces alone
-    /// would leave part of the shape unpainted, where its average color may still fit.
+    /// don't all fit within the limits on objects and, in a copy of art, on the anchors of copies
+    /// ([`Self::take_art`]): some of the pieces alone would leave part of the shape unpainted, where
+    /// its average color may still fit.
     fn fitted_art(&mut self, path: &PathData, rule: FillRule, art: Vec<Node>) -> Option<Vec<Arc<Node>>> {
         let members: Vec<Arc<Node>> = if self.clip.is_some() {
             let region = self.cut(path, rule);
@@ -177,11 +181,15 @@ impl Writer<'_> {
             }
             std::iter::once(clip).chain(art).map(Arc::new).collect()
         };
-        // The group is an object too.
+        // The group is an object too, and a mesh counts as its patches.
         let count = members.iter().fold(1_usize, |n, m| {
-            n.saturating_add(m.path_data().map_or(1, |p| super::object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())))
+            n.saturating_add(match &m.kind {
+                NodeKind::Mesh(mesh) => patch_objects(mesh),
+                _ => m.path_data().map_or(1, |p| super::object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count())),
+            })
         });
-        if self.objects.saturating_add(count) > self.max_objects {
+        let anchors = members.iter().filter_map(|m| m.path_data()).fold(0_usize, |n, p| n.saturating_add(anchor_count(&p.subpaths)));
+        if !self.has_art_room(count, anchors) {
             self.warn(super::OBJECT_LIMIT);
             return None;
         }
@@ -215,15 +223,15 @@ impl Writer<'_> {
 }
 
 /// Is `n` painted with a freeform gradient or a gradient along or across its stroke, which this
-/// module may write as a group of its own? A freeform gradient that overprints, and in version 14
-/// data (`v14`) one with a see-through point, is always its average color ([`Writer::freeform_kept`]).
-/// One without points of its own gets them on the box it paints, so it may be art there whatever its
-/// stops' opacities.
-pub(super) fn holds_gradient_art(n: &Node, v14: bool) -> bool {
+/// module may write as a group of its own? A freeform gradient that overprints, and in the data of a
+/// `version` before 15 one with a see-through point, is always its average color
+/// ([`Writer::freeform_kept`]). One without points of its own gets them on the box it paints, so it
+/// may be art there whatever its stops' opacities.
+pub(super) fn holds_gradient_art(n: &Node, version: AiVersion) -> bool {
     super::visible_items(n).iter().any(|i| {
         let freeform = matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform
             && !i.overprint()
-            && !(v14 && g.freeform.as_ref().is_some_and(see_through)));
+            && !(!version.holds(15) && g.freeform.as_ref().is_some_and(see_through)));
         freeform || matches!(i, AppearanceItem::Stroke(s) if s.path_gradient().is_some())
     })
 }
@@ -386,6 +394,31 @@ mod tests {
         let part = linked_span(&g, 0.0, 0.6);
         let stops: Vec<(Color, Option<&str>)> = part.stops.iter().map(|s| (s.color, s.swatch.as_deref())).collect();
         assert_eq!(stops, [(RED, Some("Red Ink")), (RED, Some("Red Ink")), (BLUE, None), (BLUE, None)]);
+    }
+
+    /// In a copy of art, a stroke whose pieces have more anchors than there is room for is its outline
+    /// in its average color, and no art is left out. With room for just those anchors it is its pieces.
+    #[test]
+    fn a_stroke_without_room_for_the_anchors_of_its_pieces_is_its_average_color() {
+        // GUARDS: the pieces that fit were written, and the copy was left out for the others.
+        let doc = Document::new(200.0, 100.0);
+        let path = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0));
+        let stroked = Node::path(NodeId(0), path, Appearance { items: vec![AppearanceItem::Stroke(along(4.0))], ..Default::default() });
+        // The anchors written with room for `room`, whether the stroke is its pieces and whether it is
+        // its average color.
+        let copy = |room: usize| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            (w.copied, w.max_copied_anchors) = (1, room);
+            w.node(&stroked);
+            assert_eq!((w.left_out, w.missing_anchors), (0, 0), "room for {room}");
+            let warned = |text: &str| w.warnings.iter().any(|x| x == text);
+            (w.copied_anchors, warned(GRADIENT_ART), warned(super::super::GRADIENTS))
+        };
+        let (all, ..) = copy(super::super::MAX_COPIED_ANCHORS);
+        assert_eq!(copy(all), (all, true, false));
+        let (outline, pieces, average) = copy(all - 1);
+        assert!(outline > 0 && outline < all, "{outline} anchors of {all}");
+        assert_eq!((pieces, average), (false, true));
     }
 
     /// The mesh patches and piece stops of an opacity mask's art are free again when the mask is

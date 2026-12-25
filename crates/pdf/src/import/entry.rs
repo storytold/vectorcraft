@@ -59,6 +59,11 @@ pub(super) const CLIPS_LEFT_OUT: &str =
 pub(super) const GLYPHS_PARTED: &str =
     "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
 
+/// Warning: the objects of a see-through group over other art of its knockout group became elements of
+/// that group.
+pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
+     its objects hide each other where they overlap";
+
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
 pub(super) fn max_objects() -> usize {
@@ -550,11 +555,19 @@ fn read_opened(
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
         let placed = ai && !scan.shadings.is_empty();
-        let counted = (tied || placed) && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len());
+        // The see-through text is matched to the paths drawn too, when what the walk found of it
+        // depends on the path after it: the interpreter leaves out some paths the walk counts, as of
+        // a shading it can't read.
+        let varies = scan.see_through_text_varies();
+        let count = || drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone()));
+        let drawn = (tied || placed || varies).then(count).flatten();
+        let counted = (tied || placed) && drawn == Some(scan.paints.len());
         scan.shadings_placed = counted;
         if !(tied && counted) {
             scan.inks.clear();
         }
+        // Without a count the page's see-through text is told as one, the same as before each path.
+        scan.match_see_through_text(drawn);
         if route {
             let mut seen = HashSet::new();
             let marked: Vec<usize> = scan.tags.iter().filter_map(|(_, g)| g.map(|g| top_group(g, &ocgs))).filter(|g| seen.insert(*g)).collect();

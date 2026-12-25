@@ -105,9 +105,11 @@ pub(crate) fn contains(outer: Rect, inner: Rect) -> bool {
 }
 
 /// How a soft mask drawing `art` acts: `alpha` for an alpha mask, `backdrop` the luminance outside
-/// the art, `inverted` when its transfer function inverts it. `page`: the area masks cover.
+/// the art, `inverted` when its transfer function inverts it. `page`: the area masks cover. The bottom
+/// object stays art with `keep_bottom`.
 pub(crate) fn mask_spec(
     mut art: Vec<Arc<Node>>,
+    keep_bottom: bool,
     alpha: bool,
     backdrop: f32,
     inverted: bool,
@@ -136,6 +138,7 @@ pub(crate) fn mask_spec(
             invert = !invert;
         }
         if art.len() > 1
+            && !keep_bottom
             && let Some(first) = art.first()
             && first.blend == BlendMode::Normal
             && let Some((c, a)) = cover(first, page)

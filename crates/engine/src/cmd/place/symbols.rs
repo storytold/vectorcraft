@@ -16,6 +16,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, InstancePieces, NineSliceMap, Node, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes, SymbolNineSlice,
+    name_template_sources, name_template_sources_in,
 };
 use vectorcraft_render::effects::scale_effect;
 
@@ -35,6 +36,7 @@ use weight::weight;
 /// and the instances get a copy under a free name. Art scaled unevenly can give a symbol with
 /// 9-slice guides, and the symbols that show it, different copies depending on how its instances
 /// are turned and sized. Art that needs too many distinct fits or too much additional symbol art is an error for `cmd`.
+/// Template Repeaters keep the art of a dynamic symbol's changed instances ([`name_changed_sources`]).
 pub(super) fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) -> Result<()> {
     fit_all(src, nodes, &[m], &mut Spent::default(), cmd).map(|_| ())
 }
@@ -100,6 +102,7 @@ pub(super) fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affi
     spent.placements += placements.len();
     let several = spent.placements > 1;
     let placements: Vec<Option<Placement>> = placements.iter().map(|m| Placement::of(*m)).collect();
+    name_changed_sources(src, nodes);
     let Some(first) = placements.iter().flatten().next().filter(|_| !src.symbols.is_empty()) else { return Ok(fitted) };
     let mut fitter = Fitter::new(src, first);
     fitter.copied.clone_from(&spent.copied);
@@ -208,6 +211,28 @@ pub(super) fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affi
         rename_instances(n, &renames);
     }
     Ok(fitted)
+}
+
+/// Name the unnamed sources of Template Repeaters that draw a variant after its base symbol
+/// ([`name_template_sources`]), in `nodes` and in the symbols, patterns and brushes of their document
+/// `src`: the document the art goes to gets the variants as ordinary symbols.
+fn name_changed_sources(src: &mut Document, nodes: &mut [Node]) {
+    let bases = src.variant_bases();
+    if bases.is_empty() {
+        return;
+    }
+    let base = |name: &str| bases.get(name).map(String::as_str);
+    nodes.iter_mut().for_each(|n| name_template_sources(n, &base));
+    let patterns = src.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    src.symbols.iter_mut().map(|s| &mut s.art).chain(patterns).for_each(|art| name_template_sources_in(art, &base));
+    if src.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
+        let own = vectorcraft_brush::library(src);
+        let mut named = own.clone();
+        named.iter_mut().flat_map(|b| b.art_mut()).for_each(|n| name_template_sources(n, &base));
+        if named != own {
+            vectorcraft_brush::store(src, &named);
+        }
+    }
 }
 
 /// A name of its own for a copy of each symbol of `originals`, not one of `taken`: the symbol's

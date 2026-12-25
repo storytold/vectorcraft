@@ -45,6 +45,7 @@ pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices, written_slices_placed};
+pub(crate) use outline::{Corner, corner_outline_hit, corner_outline_hit_segment, flattened_starts, flattens_to_a_line};
 pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, contour_region_placed, for_writer, for_writer_placed, is_plain, is_plain_along,
     is_plain_along_placed, outline_region, outline_region_placed, outline_region_untrimmed, placed_width_scale, trimmed_stroke_hit,

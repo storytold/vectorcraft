@@ -223,6 +223,8 @@ pub(crate) struct Scene<'a> {
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
     nest: u32,
+    /// Pattern tiles being written inside one another.
+    pattern_depth: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
     tiles_left: usize,
     /// What the pattern tiles in the file may still hold.
@@ -262,6 +264,7 @@ impl<'a> Scene<'a> {
             brushes: Default::default(),
             opacity: 1.0,
             nest: 0,
+            pattern_depth: 0,
             tiles_left: MAX_TILES,
             tile_work: TileWork::default(),
             gradient_px_left: MAX_GRADIENT_PIXELS,
@@ -624,40 +627,45 @@ impl<'a> Scene<'a> {
                     self.flat_fill(bp, rule, paint, opacity);
                 }
             }
-            Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
-                let doc = self.doc;
+            Paint::Pattern { pattern, xf }
+                if self.clips && self.doc.pattern(pattern).is_some_and(|def| def.nests_too_deep(*xf, self.pattern_depth)) =>
+            {
+                self.stand_in_fill(bp, rule, pattern, opacity, vectorcraft_doc::pattern::NESTED_WARNING);
+            }
+            Paint::Pattern { pattern, xf }
+                if self.clips
+                    && self.nest < MAX_NEST
+                    && self.tiles_left > 0
+                    && let Some(def) = self.doc.pattern(pattern) =>
+            {
                 let area = bp.bounding_box().intersect(self.region);
-                let def = doc.pattern(pattern);
-                let offsets = def.map(|def| def.offsets_placed(*xf, area)).unwrap_or_default();
-                let count = offsets.len().saturating_mul(def.map_or(0, |def| shown_art(def).count()));
+                let offsets = def.offsets_placed(*xf, area);
+                let count = offsets.len().saturating_mul(shown_art(def).count());
                 if count > self.tiles_left {
                     self.tiles_left = 0;
                     return self.stand_in_fill(bp, rule, pattern, opacity, TOO_MANY_TILES);
                 }
                 // One fill past the limit takes nothing from what the others have left.
-                if offsets.is_empty() && doc.pattern(pattern).is_some_and(|def| def.exceeds_tile_limit(*xf, area)) {
+                if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
                     return self.stand_in_fill(bp, rule, pattern, opacity, DENSE_PATTERNS);
                 }
-                if let Some(def) = def
-                    && !self.tiles_fit(def, *xf, offsets.len())
-                {
+                if !self.tiles_fit(def, *xf, offsets.len()) {
                     return self.stand_in_fill(bp, rule, pattern, opacity, TILES_TOO_DETAILED);
                 }
                 self.tiles_left -= count;
                 let mut tiles: Vec<Tile<'_>> = Vec::with_capacity(count);
-                if let Some(def) = def {
-                    for o in offsets {
-                        let m = *xf * def.instance_xf(o);
-                        tiles.extend(shown_art(def).map(|art| (m, art)));
-                    }
+                for o in offsets {
+                    let m = *xf * def.instance_xf(o);
+                    tiles.extend(shown_art(def).map(|art| (m, art)));
                 }
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = def.filter(|def| tiles_apart(def)).map(|def| shown_art(def).count());
+                let per_tile = tiles_apart(def).then(|| shown_art(def).count());
                 let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
+                self.pattern_depth += 1;
                 let merged = if let Some(per_tile) = per_tile {
                     self.try_merge_tiles(&tiles, per_tile)
                 } else {
@@ -666,6 +674,7 @@ impl<'a> Scene<'a> {
                     self.whole_tiles = whole;
                     false
                 };
+                self.pattern_depth -= 1;
                 self.nest -= 1;
                 if self.painted > painted {
                     self.warn(if merged { PATTERN_SHAPES } else { PATTERN_TILES });
@@ -684,11 +693,9 @@ impl<'a> Scene<'a> {
 
     /// The paint that stands in for pattern `name` where its tiles aren't written: gray for a missing
     /// one and for art without a color to take. `None` for art that paints nothing.
-    fn stand_in(&mut self, name: &str) -> Option<vectorcraft_doc::StandIn> {
+    fn stand_in(&self, name: &str) -> Option<vectorcraft_doc::StandIn> {
         let doc = self.doc;
-        let brushes = &self.brushes;
-        let brushed = |st: &StrokeLayer| brushes.stroke(doc, st).is_some();
-        let found = doc.pattern(name).and_then(|def| def.stand_in_paint(false, &brushed));
+        let found = doc.pattern(name).and_then(|def| def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some()));
         Some(found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))))).filter(|found| !found.paint.is_none())
     }
 
@@ -947,8 +954,9 @@ impl<'a> Scene<'a> {
         self.paint(Op::Image { image: img, xf, opacity: self.opacity.clamp(0.0, 1.0) });
     }
 
-    /// Image `im`'s pixels (scaled down to what a metafile stores), `None` with a warning when it
-    /// has none or can't be decoded.
+    /// Image `im`'s pixels in sRGB, converted from the profile it embeds, as a metafile carries none
+    /// (scaled down to what a metafile stores). `None` with a warning when it has none or can't be
+    /// decoded.
     fn decoded(&mut self, im: &ImageObject) -> Option<Arc<Image>> {
         let key = im.key.as_str();
         if let Some(i) = self.images.get(key).cloned() {
@@ -962,7 +970,7 @@ impl<'a> Scene<'a> {
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
             .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
-            .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), i.to_rgba8()))
+            .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i)))
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)
             .map(Arc::new);

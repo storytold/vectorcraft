@@ -290,6 +290,30 @@ fn emf_clips_gradients_and_images() {
     assert_eq!((count(&k, 35), count(&k, 36)), (3, 3));
 }
 
+/// An image in an embedded RGB profile is written with the colors it shows, as a metafile has no
+/// place for the profile.
+#[test]
+fn an_image_with_a_profile_is_written_in_srgb() {
+    use vectorcraft_color::cms;
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let numbers = [200u8, 40, 90, 255];
+    let img = craft_image_codecs::Image::from_u8(4, 4, craft_image_codecs::ChannelLayout::Rgba, numbers.repeat(16)).unwrap();
+    let img = img.with_icc(Some(icc));
+    let shown: [u8; 4] = vectorcraft_doc::source_icc::shown_rgba8(&img)[..4].try_into().unwrap();
+    assert_ne!(shown, numbers);
+    let tagged = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let written = |bytes: Vec<u8>, kind: Kind| {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let n = image_node(&mut d, bytes, 4, 4, Affine::scale(10.0));
+        add(&mut d, n);
+        export(&d, d.artboards[0].rect, kind).unwrap().bytes
+    };
+    for kind in [Kind::Emf, Kind::Wmf] {
+        assert!(written(tagged.clone(), kind) == written(png(4, 4, shown), kind), "the colors shown");
+        assert!(written(tagged.clone(), kind) != written(png(4, 4, numbers), kind), "not the numbers");
+    }
+}
+
 #[test]
 fn emf_reports_the_flat_color_fallback_for_a_contour_gradient() {
     let gradient = Gradient { kind: vectorcraft_color::GradientKind::Contour, ..Gradient::default() };
@@ -1445,6 +1469,31 @@ fn a_pattern_in_a_tile_is_written_where_the_canvas_draws_it() {
     }
 }
 
+/// The fifth pattern in the tiles of others is written in the color of its art, red from x = 0 to 4 in
+/// every 10, with the warning.
+#[test]
+fn a_pattern_nested_too_deep_is_written_as_one_color() {
+    use craft_geom::kurbo::Shape;
+    let page = || shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+    for (levels, between) in [(4, false), (5, true)] {
+        let mut d = doc_with(40.0, 40.0, vec![path(page(), pattern("1"), Paint::None, 0.0)]);
+        for level in 1..levels {
+            let mut def = PatternDef::new(&level.to_string(), vec![Arc::new(path(page(), pattern(&(level + 1).to_string()), Paint::None, 0.0))]);
+            def.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+            d.patterns.push(def);
+        }
+        let stripe = path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 10.0)), red(), Paint::None, 0.0);
+        let mut def = PatternDef::new(&levels.to_string(), vec![Arc::new(stripe)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(def);
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let drawn = [2.0, 7.0].map(|x| fills(&ops).iter().any(|(path, _)| path.contains(Point::new(x, 25.0))));
+        assert_eq!(drawn, [true, between], "{levels} levels");
+        let warned = warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING);
+        assert_eq!(warned, levels == 5, "{levels} levels: {warnings:?}");
+    }
+}
+
 /// A fill that needs more tiles than one fill places is written as the pattern's color, with the
 /// warning, and the pattern fill after it still gets its tiles.
 #[test]
@@ -1691,6 +1740,28 @@ fn pattern_tiles_that_stay_apart_are_one_shape_for_each_part() {
     let bytes = emf(&d).bytes;
     let k = kinds(&emf_records(&bytes));
     assert_eq!((count(&k, 62), count(&k, 33)), (2, 2), "FILLPATH and SAVEDC records");
+}
+
+/// The 9-slice guides of a symbol in a pattern's tile cut its instance at the size it has in the
+/// pattern, whatever the scale the pattern is painted at: the corner scales with the pattern.
+#[test]
+fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
+    for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
+        let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
+        // Only the first tile reaches the shape.
+        let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]);
+        let square = |side: f64, fill| Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, side, side)), fill, Paint::None, 0.0));
+        let art = Node::group(NodeId(0), vec![square(100.0, blue()), square(10.0, red())]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale(in_tile) });
+        let mut def = PatternDef::new("panels", vec![Arc::new(instance)]);
+        def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
+        d.patterns.push(def);
+        let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let boxes: Vec<_> = fills(&ops).into_iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).map(|(path, _)| path.control_box()).collect();
+        assert!(boxes.len() == 1 && (boxes[0].x1 - corner).abs() < 1e-6, "{in_tile} in the tile, painted at {scale}: {boxes:?}");
+    }
 }
 
 /// Art reaching past its tile overlaps the next tile's, so the tiles keep their own shapes and

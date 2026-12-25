@@ -1036,7 +1036,7 @@ impl<'a> MaskArt<'a> {
         loop {
             if let Some((source, mut symbol)) = self.pending.pop() {
                 keep_mask_art(&mut symbol.art, self);
-                d.copy_symbol_natural_size(self.doc, &source, &symbol.name);
+                d.copy_symbol_placement(self.doc, &source, &symbol.name);
                 for field in SYMBOL_METADATA {
                     if let Some(entries) = d.unknown.get_mut(field).and_then(Value::as_object_mut)
                         && let Some(value) = entries.get(&source).cloned()

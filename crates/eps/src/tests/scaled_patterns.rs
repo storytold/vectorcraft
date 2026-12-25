@@ -274,6 +274,35 @@ fn a_freeform_gradient_in_a_stretched_tile_keeps_the_resolution_of_the_page() {
     assert!(page.contains("/Width 40 /Height 3 "), "{page}");
 }
 
+/// The same for type: its own scale counts too. A "W" of 1 pt drawn 100 times as large, in a tile
+/// drawn at a tenth of its size, is about 10 pt wide on the page.
+#[test]
+fn a_freeform_gradient_on_scaled_type_in_a_tile_keeps_the_resolution_of_the_page() {
+    let fill = freeform(&[(0.2, -0.3, Color::rgb8(255, 0, 0)), (0.8, -0.3, Color::rgb8(0, 0, 255))]);
+    let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "W", vectorcraft_doc::CharStyle { size: 1.0, fill, ..Default::default() });
+    t.xf = Affine::translate((0.0, 100.0)) * Affine::scale(100.0);
+    let mut d = tiled(stroked, Affine::scale(0.1));
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 200.0, 200.0), vec![Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(t))))]);
+    let page = page_of(&d, &opts(&d));
+    let width = page.split("/Width ").nth(1).and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok()).unwrap();
+    assert!((5..=20).contains(&width), "{width} pixels across: {page}");
+}
+
+/// Type whose own scale is tiny is written, with the digits of that scale, in a tile that enlarges it
+/// to about 20 pt on the page.
+#[test]
+fn type_with_a_tiny_scale_in_an_enlarged_tile_is_written() {
+    let style = vectorcraft_doc::CharStyle { size: 1000.0, fill: red(), ..Default::default() };
+    let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+    t.xf = Affine::translate((3e-4, 8e-4)) * Affine::scale(5.432e-7);
+    let mut d = tiled(stroked, Affine::scale(4e4));
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-3, 1e-3), vec![Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(t))))]);
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("[0.0000005432 0 0 0.0000005432 0.0003 0.0008] cm"), "{page}");
+}
+
 /// A linear gradient's bands lean with the tile that is stretched: its vector stays across them.
 #[test]
 fn a_legacy_file_keeps_the_bands_of_a_gradient_in_a_stretched_tile() {

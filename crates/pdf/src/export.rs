@@ -71,7 +71,8 @@ pub(crate) struct Exporter<'a> {
     /// ([`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
     warnings: Vec<String>,
-    images: HashMap<String, Option<Image>>,
+    /// The images made so far (`None`: left out), by what they were made from.
+    images: HashMap<images::ImageKey, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
     /// While a part a clipping path paints is drawn: the opacity masks its parts share
@@ -83,7 +84,7 @@ pub(crate) struct Exporter<'a> {
     piece_image: Option<images::PieceImage>,
     /// Soft masks for seam checks on distorted images, keyed by the cached image. An opaque mask
     /// has a `None` entry.
-    mask_alphas: HashMap<String, crate::images::WrittenAlpha>,
+    mask_alphas: HashMap<images::ImageKey, crate::images::WrittenAlpha>,
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
@@ -195,7 +196,7 @@ pub(crate) struct Exporter<'a> {
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,
-    /// Tiling patterns being drawn inside tiling patterns ([`Self::tiling`]).
+    /// Pattern tiles being drawn inside pattern tiles ([`Self::tile_instances`]).
     pattern_depth: u32,
     /// What the pattern tiles written one by one may still hold.
     pub(crate) tile_work: vectorcraft_effects::TileWork,

@@ -4,12 +4,13 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
+use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Tok, Unit, V, obj,
 };
 use crate::import::ai::NameEncoding;
+use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
 
 /// `%AI5_RulerUnits` → [`Unit`] (Illustrator 7 spec table 3; centimeters is 4; pixels is 6 in later files).
@@ -40,11 +41,20 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
 }
 
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
-/// gives it when `taken` holds the document's swatch and colour group names; `taken` takes the
-/// name returned.
-fn free_swatch_name(taken: &mut std::collections::HashSet<String>, base: &str) -> String {
+/// gives it when `taken` holds the document's swatch and colour group names (or its pattern names,
+/// for a pattern), a long `base` cut to make room for the number ([`obj::numbered_name`]); `taken`
+/// takes the name returned. `next` has the number to try first for each [`obj::numbered_stem`]
+/// numbered before.
+fn free_swatch_name(taken: &mut std::collections::HashSet<String>, next: &mut HashMap<String, usize>, base: &str) -> String {
     let name = if taken.contains(base) {
-        (2..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n)).unwrap_or_else(|| base.to_string())
+        let next = next.entry(obj::numbered_stem(base).to_string()).or_insert(2);
+        loop {
+            let name = obj::numbered_name(base, *next);
+            *next += 1;
+            if !taken.contains(&name) {
+                break name;
+            }
+        }
     } else {
         base.to_string()
     };
@@ -564,15 +574,13 @@ pub struct PaletteSwatches {
 /// variant (`Pattern 1 2`). The art of each pattern paints with the names they got. Also the names
 /// changed, old to new. The same `defined` and `have` always give the same names.
 fn beside(mut defined: Vec<PatternDef>, have: &[PatternDef]) -> (Vec<PatternDef>, std::collections::BTreeMap<String, String>) {
-    let mut renamed = std::collections::BTreeMap::new();
-    let mut taken: std::collections::BTreeSet<String> = have.iter().chain(&defined).map(|p| p.name.clone()).collect();
-    let tries = taken.len() + 2;
+    let (mut renamed, mut next) = (std::collections::BTreeMap::new(), HashMap::new());
+    let mut taken: std::collections::HashSet<String> = have.iter().chain(&defined).map(|p| p.name.clone()).collect();
     for d in &mut defined {
         if !have.iter().any(|p| p.name == d.name) {
             continue;
         }
-        let Some(name) = (2..=tries).map(|i| format!("{} {i}", d.name)).find(|n| !taken.contains(n)) else { continue };
-        taken.insert(name.clone());
+        let name = free_swatch_name(&mut taken, &mut next, &d.name);
         renamed.insert(std::mem::replace(&mut d.name, name.clone()), name);
     }
     if !renamed.is_empty() {
@@ -585,19 +593,35 @@ fn beside(mut defined: Vec<PatternDef>, have: &[PatternDef]) -> (Vec<PatternDef>
     (defined, renamed)
 }
 
-/// The names of the objects in `art` and what they hold, masks included.
+/// The names of the swatches and patterns `paint` is linked to, those of its gradient stops included.
+fn paint_links(paint: &Paint) -> Vec<&str> {
+    match paint {
+        Paint::None => vec![],
+        Paint::Solid { swatch, .. } => swatch.as_deref().into_iter().collect(),
+        Paint::Gradient(g) => g.swatch.as_deref().into_iter().chain(g.gradient.stops.iter().filter_map(|s| s.swatch.as_deref())).collect(),
+        Paint::Pattern { pattern, .. } => vec![pattern.as_str()],
+    }
+}
+
+/// The names of the objects in `art` and what they hold, masks included, and of the swatches and
+/// patterns their paints are linked to.
 fn art_names<'a>(art: impl IntoIterator<Item = &'a Node>) -> Vec<&'a str> {
+    use vectorcraft_doc::swatches::{graph_paints, node_paints, override_paints};
     let mut stack: Vec<&Node> = art.into_iter().collect();
     let mut names = vec![];
     while let Some(n) = stack.pop() {
         stack.extend(n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| &**c));
         names.extend(n.name.as_deref());
+        names.extend(node_paints(n).chain(override_paints(n)).chain(graph_paints(n)).flat_map(paint_links));
+        if let NodeKind::Mesh(mesh) = &n.kind {
+            names.extend(mesh.points.iter().filter_map(|p| p.swatch.as_deref()));
+        }
     }
     names
 }
 
 /// The names read for the patterns `added` that the patterns don't show as their own: those
-/// `renamed` replaced, and the names of the objects of their art.
+/// `renamed` replaced, and the names in their art ([`art_names`]).
 fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections::BTreeMap<String, String>) -> Vec<&'a str> {
     let shown: std::collections::HashSet<&str> = added.iter().map(|p| p.name.as_str()).collect();
     let mut names: Vec<&str> = renamed.iter().filter(|(_, new)| shown.contains(new.as_str())).map(|(old, _)| old.as_str()).collect();
@@ -664,7 +688,7 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
     let used: Vec<&str> = swatches
         .iter()
         .chain(groups.iter().flat_map(|g| &g.swatches))
-        .map(|s| s.name.as_str())
+        .flat_map(|s| std::iter::once(s.name.as_str()).chain(paint_links(&s.paint)))
         .chain(groups.iter().map(|g| g.name.as_str()))
         .chain(added.iter().map(|p| p.name.as_str()))
         .chain(pattern_names_read(&added, &renamed))
@@ -854,7 +878,7 @@ pub fn graphic_styles(
     let swatches = r.referenced_file_swatches(linked);
     let used: Vec<&str> = styles
         .iter()
-        .map(|s| s.name.as_str())
+        .flat_map(|s| std::iter::once(s.name.as_str()).chain(s.appearance.items.iter().flat_map(|item| paint_links(item.paint()))))
         .chain(shown.patterns.iter().map(|p| p.name.as_str()))
         .chain(swatches.iter().map(|s| s.name.as_str()))
         .chain(pattern_names_read(&shown.patterns, &renamed))
@@ -892,8 +916,10 @@ fn style_list_has_content(data: &[u8]) -> bool {
 
 /// The symbols of a `.ai` file's editing data, as [`symbols`] reads them.
 pub struct Symbols {
-    /// The symbols in the Symbols panel's order, each with its Symbol Options › Registration.
-    pub symbols: Vec<(Symbol, vectorcraft_doc::SymbolRegistration)>,
+    /// The symbols in the Symbols panel's order, each with its Symbol Options.
+    pub symbols: Vec<(Symbol, crate::symbol_guides::Options)>,
+    /// The warning when a symbol whose 9-slice guides are on doesn't have them.
+    pub guides_warning: Option<String>,
     /// The image blobs the symbols' art shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
     /// The global and spot colors the symbols' art is linked to, as swatches, as [`read`] adds
@@ -921,6 +947,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     if r.doc.symbols.is_empty() {
         return None;
     }
+    let guides_warning = crate::symbol_guides::settle(&mut r.doc, &r.symbol_guides);
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
@@ -950,8 +977,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     let symbols = std::mem::take(&mut shown.symbols)
         .into_iter()
         .map(|s| {
-            let reg = r.doc.symbol_registration(&s.name);
-            (s, reg)
+            let options = crate::symbol_guides::Options::of(&r.doc, &s.name);
+            (s, options)
         })
         .collect::<Vec<_>>();
     let used: Vec<&str> = symbols
@@ -961,7 +988,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
+    Some(Symbols { symbols, guides_warning, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
 }
 
 impl Reader<'_> {
@@ -1227,6 +1254,23 @@ fn text_wrap(o: &Obj, scale: f64) -> Option<TextWrap> {
 }
 
 impl<'a> Reader<'a> {
+    /// The export type and 9-slice guides of the symbol being defined ([`crate::symbol_guides`]), in
+    /// the dictionary after its art.
+    fn symbol_options(&mut self, o: &Obj) {
+        let Some(head) = self.symbol.as_mut().filter(|_| self.frames.len() == 1) else { return };
+        if typed(o, crate::symbol_guides::EXPORT_TYPE_KEY, "Int") == Some(f64::from(crate::symbol_guides::GRAPHIC)) {
+            head.graphic = true;
+        }
+        if boolean(o, crate::symbol_guides::ENABLED_KEY) == Some(true) {
+            // Another value among the first four leaves no usable grid: the numbers after it would
+            // take the places of other guides.
+            head.guides = Some(match o.get(crate::symbol_guides::GRID_KEY) {
+                Some([V::Num(left), V::Num(right), V::Num(top), V::Num(bottom), ..]) => Some([*left, *right, *top, *bottom]),
+                _ => None,
+            });
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1249,11 +1293,20 @@ impl<'a> Reader<'a> {
         {
             head.registration = Some(*r);
         }
+        self.symbol_options(o);
         if self.frames.len() == 1
             && let Some(head) = self.symbol.as_mut()
             && o.nums(crate::ai_editing::DYNAMIC_KEY).first().is_some_and(|v| *v != 0.0)
         {
             head.dynamic = true;
+        }
+        // Read after the art's one object ([`Self::define_symbol`] leaves it out of art with another).
+        if self.frames.len() == 1
+            && self.after_object
+            && let Some(head) = self.symbol.as_mut()
+            && let Some(bytes) = o.text(crate::ai_editing::VARIANT_KEY).and_then(|text| crate::ai_editing::hex_decode(&text))
+        {
+            head.variant = serde_json::from_slice(&bytes).ok();
         }
         if self.frames.len() == 1
             && let Some(head) = self.symbol.as_mut()
@@ -1319,7 +1372,7 @@ impl<'a> Reader<'a> {
                 {
                     Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
                 }
-                self.count_linked_frames(|| copy_weight(&value.art, 1))?;
+                self.count_linked_frames(|| copy_weight(&value.art, 1, &|_| 0))?;
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
@@ -1690,9 +1743,9 @@ impl<'a> Reader<'a> {
                 _ => None,
             })
             .collect();
-        let mut renamed = HashMap::new();
+        let (mut renamed, mut next) = (HashMap::new(), HashMap::new());
         for swatch in clashes {
-            let name = free_swatch_name(&mut taken, &swatch.name);
+            let name = free_swatch_name(&mut taken, &mut next, &swatch.name);
             renamed.insert(swatch.name.clone(), name.clone());
             doc.swatches.push(Swatch { name, ..swatch });
         }
@@ -1700,7 +1753,7 @@ impl<'a> Reader<'a> {
             if !painted.insert(pattern.clone()) {
                 continue;
             }
-            let name = free_swatch_name(&mut taken, &pattern);
+            let name = free_swatch_name(&mut taken, &mut next, &pattern);
             doc.swatches.push(Swatch { paint: Paint::Pattern { pattern, xf: Affine::IDENTITY }, name, global: false, spot: false });
         }
         renamed
@@ -1891,6 +1944,7 @@ impl<'a> Reader<'a> {
         // in data VectorCraft wrote.
         if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
+            crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
         // The active artboard, when it is not the first (the default).
         let active = self.active_board.filter(|i| *i > 0 && *i < self.artboards.len());
@@ -2125,10 +2179,11 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            symbol_guides: self.symbol_guides,
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
-            type_left_plain: self.type_left_plain,
+            type_left_plain: self.type_left_plain.into_iter().map(|(slot, beside)| TypeLeftPlain { slot, beside }).collect(),
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
@@ -2264,6 +2319,11 @@ const MAX_LIBRARY_BINDINGS: usize = 100_000;
 const MAX_LIBRARY_DATASETS: usize = 1_000;
 const MAX_LIBRARY_NAME: usize = 255;
 const MAX_LIBRARY_BYTES: usize = 8 << 20;
+/// The most XML nodes in the `data` elements of graph values that are read, and the most bytes of the
+/// graph values kept. They are counted apart from the caps above, so that graph values take no room
+/// from the names and the other values.
+const MAX_LIBRARY_GRAPH_NODES: usize = 1_000_000;
+const MAX_LIBRARY_GRAPH_BYTES: usize = 8 << 20;
 
 /// The variable library in `o` or the dictionaries it holds: XML nodes (`/XMLNode`), each with its
 /// name (`xmlnode-nodename`), value (`xmlnode-nodevalue`), type (`xmlnode-nodetype`: 1 an element, 2
@@ -2277,11 +2337,11 @@ const MAX_LIBRARY_BYTES: usize = 8 << 20;
 /// whose value is the object's XML id (`/XMLUIDREF`); a variable bound to several objects is
 /// declared once for each, with the same name and trait. In a data set, the element named after a
 /// variable holds its value: `p` elements of text, one paragraph each; a `/Bool` text, whether its
-/// objects show; a linked file's URL (`file://`) or path. Graph values aren't read. What is
-/// malformed, repeated or past the caps (a declaration, a data set, a value, a setting, a second
-/// `variableSet`) is left out and counted; a library past [`MAX_LIBRARY_NODES`] isn't read. Text
-/// that isn't UTF-8 is read in the encoding of `names`, which gets a note on each such name of a
-/// variable or a data set.
+/// objects show; a linked file's URL (`file://`) or path; a graph's `data` element
+/// ([`LibraryWalk::graph_value`]). What is malformed, repeated or past the caps (a declaration, a
+/// data set, a value, a setting, a second `variableSet`) is left out and counted; a library past
+/// [`MAX_LIBRARY_NODES`] isn't read. Text that isn't UTF-8 is read in the encoding of `names`, which
+/// gets a note on each such name of a variable or a data set.
 fn variable_library(o: &Obj, names: &mut obj::Names) -> VariableRead {
     let Some(sets) = find_variable_sets(o, 0) else { return VariableRead::default() };
     let mut legacy = HashMap::new();
@@ -2477,6 +2537,8 @@ fn doc_ref(o: &Obj) -> Option<Option<String>> {
 struct LibraryWalk {
     nodes: usize,
     bytes: usize,
+    graph_nodes: usize,
+    graph_bytes: usize,
     bindings: Vec<BindingRef>,
     bindings_skipped: usize,
     skipped: usize,
@@ -2628,7 +2690,7 @@ impl LibraryWalk {
     }
 
     /// The value of a variable of `kind` that the element `el` holds: `Ok(None)` when it holds none,
-    /// `Err` when it can't be read (graph values aren't read).
+    /// `Err` when it can't be read.
     fn value(&mut self, el: &Obj, kind: VariableKind) -> Result<Option<DataValue>, ()> {
         let children = self.children(el).ok_or(())?;
         if children.is_empty() {
@@ -2681,13 +2743,126 @@ impl LibraryWalk {
                 }
                 DataValue::Image(linked_path(&text).ok_or(())?)
             }
-            VariableKind::Graph | VariableKind::Unknown => return Err(()),
+            VariableKind::Graph => return self.graph_value(&children),
+            VariableKind::Unknown => return Err(()),
         };
         let len = match &value {
             DataValue::Text(s) | DataValue::Image(s) | DataValue::Graph(s) => s.len(),
             DataValue::Visible(_) => 1,
         };
         if self.keep(len) { Ok(Some(value)) } else { Err(()) }
+    }
+
+    /// The graph value of an element with the child nodes `children`: the `data` element Save Variable
+    /// Library writes, as nodes. Its `propertyRow` holds a corner cell and then the names of the
+    /// series, and each `row` of its `values` the row's category in a first `value` whose `key` is
+    /// `name`, then its numbers. The graph has categories when a row's name isn't blank or is marked
+    /// `type="string"`. Labels are read as they are; a number is read without the white space round
+    /// it, and one that is empty, marked `type="string"` or not finite is a blank. Other elements in
+    /// them are passed over. The value is the CSV that capturing a graph with that data gives
+    /// ([`drop_blank_data`], [`value_csv`]). `Ok(None)` without rows and series, and when `children` are
+    /// only white space. `Err` for another element than `data`, for a cell that holds more than text,
+    /// for more than a graph value holds, and past the caps on the library's graph values.
+    fn graph_value(&mut self, children: &[&Obj]) -> Result<Option<DataValue>, ()> {
+        let elements: Vec<&Obj> = children.iter().copied().filter(|c| !is_node(c, 3.0)).collect();
+        let data = match elements.as_slice() {
+            [data] if is_element(data, "data") => *data,
+            [] if children.iter().all(|t| matches!(xml_value(t, "xmlnode-nodevalue"), Some(XmlValue::Text(t)) if t.trim().is_empty())) => {
+                return Ok(None);
+            }
+            _ => return Err(()),
+        };
+        let mut room = MAX_GRAPH_CSV;
+        let mut series: Option<Vec<String>> = None;
+        let mut has_categories = false;
+        let (mut categories, mut rows) = (vec![], vec![]);
+        for part in self.graph_children(data)? {
+            if is_element(part, "propertyRow") && series.is_none() {
+                let mut names = vec![];
+                for cell in self.graph_elements(part, "value", MAX_GRAPH_SERIES + 1)? {
+                    names.push(self.graph_cell(cell, &mut room)?);
+                }
+                // The corner cell.
+                names.drain(..names.len().min(1));
+                series = Some(names);
+                continue;
+            }
+            if !is_element(part, "values") {
+                continue;
+            }
+            for row in self.graph_elements(part, "row", MAX_GRAPH_CATEGORIES - rows.len())? {
+                let mut category = String::new();
+                let mut numbers = vec![];
+                for (i, cell) in self.graph_elements(row, "value", MAX_GRAPH_SERIES + 1)?.into_iter().enumerate() {
+                    let text = self.graph_cell(cell, &mut room)?;
+                    let string = xml_attribute(cell, "type").as_deref() == Some("string");
+                    if i == 0 && xml_attribute(cell, "key").as_deref() == Some("name") {
+                        has_categories |= string || !text.is_empty();
+                        category = text;
+                    } else {
+                        let number = text.trim_matches([' ', '\t', '\n', '\r']).parse::<f64>().ok();
+                        numbers.push(number.filter(|n| !string && n.is_finite()));
+                    }
+                }
+                categories.push(category);
+                rows.push(numbers);
+            }
+        }
+        let mut series = series.unwrap_or_default();
+        if !has_categories {
+            categories.clear();
+        }
+        drop_blank_data(&mut series, &mut categories, &mut rows);
+        if rows.is_empty() && series.is_empty() {
+            return Ok(None);
+        }
+        // Every cell takes at least a separator or a line break, each row as long as the longest.
+        let cells = rows.len().saturating_mul(rows.iter().map(Vec::len).max().unwrap_or(0));
+        if self.graph_bytes.saturating_add(cells) > MAX_LIBRARY_GRAPH_BYTES {
+            return Err(());
+        }
+        let csv = value_csv(series, categories, rows).ok_or(())?;
+        let bytes = self.graph_bytes.saturating_add(csv.len());
+        if bytes > MAX_LIBRARY_GRAPH_BYTES {
+            return Err(());
+        }
+        self.graph_bytes = bytes;
+        Ok(Some(DataValue::Graph(csv)))
+    }
+
+    /// The child nodes of the XML node `o` of a graph value, in order. `Err` when they aren't an array,
+    /// and when the library's graph values have more nodes than [`MAX_LIBRARY_GRAPH_NODES`] with them.
+    fn graph_children<'o>(&mut self, o: &'o Obj) -> Result<Vec<&'o Obj>, ()> {
+        let list = o.obj("xmlnode-children").filter(|c| c.ty == "Array").ok_or(())?;
+        let nodes = self.graph_nodes.saturating_add(list.items().count());
+        if nodes > MAX_LIBRARY_GRAPH_NODES {
+            return Err(());
+        }
+        self.graph_nodes = nodes;
+        Ok(list.items().collect())
+    }
+
+    /// The child elements `name` of `o`, in order. `Err` for more than `most`.
+    fn graph_elements<'o>(&mut self, o: &'o Obj, name: &str, most: usize) -> Result<Vec<&'o Obj>, ()> {
+        let mut children = self.graph_children(o)?;
+        children.retain(|c| is_element(c, name));
+        if children.len() <= most { Ok(children) } else { Err(()) }
+    }
+
+    /// The text of `cell`, a `value` element of a graph value, taken off the `room` left for the
+    /// value's text. `Err` when it holds anything but text, or has more text than that.
+    fn graph_cell(&mut self, cell: &Obj, room: &mut usize) -> Result<String, ()> {
+        let mut out = String::new();
+        for t in self.graph_children(cell)? {
+            match (is_node(t, 3.0), xml_value(t, "xmlnode-nodevalue")) {
+                (true, Some(XmlValue::Text(text))) => {
+                    *room = room.checked_sub(text.len()).ok_or(())?;
+                    out.push_str(&text);
+                }
+                _ => return Err(()),
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -2736,6 +2911,47 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    /// The names in art are those of its objects and of what their paints are linked to: a swatch, a
+    /// gradient, the swatches of its stops, and a pattern, in a mask's art and in what a group holds
+    /// too.
+    #[test]
+    fn names_in_art_are_those_of_objects_and_paint_links() {
+        use vectorcraft_color::Color;
+        use vectorcraft_color::gradient::{Gradient, GradientKind, GradientPaint, GradientStop};
+        use vectorcraft_doc::Appearance;
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let mut stop = GradientStop::new(0.0, red);
+        stop.swatch = Some("Stop".into());
+        let sky = GradientPaint { swatch: Some("Sky".into()), ..GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop])) };
+        let ink = Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 };
+        let filled = |id: u64, paint: Paint| Node::path(NodeId(id), Default::default(), Appearance::basic(paint, Paint::None, 0.0));
+        let mut named = filled(1, Paint::Gradient(Box::new(sky)));
+        named.name = Some("Cloud".into());
+        named.extras_mut().mask = Some(Box::new(OpacityMask::new(filled(2, ink), false)));
+        let dots = filled(3, Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
+        let group = Node::group(NodeId(4), vec![Arc::new(named), Arc::new(dots)]);
+        let mut names = art_names([&group]);
+        names.sort_unstable();
+        assert_eq!(names, ["Cloud", "Dots", "Ink", "Sky", "Stop"]);
+    }
+
+    /// Patterns whose names the page's patterns have take free numbers, also where long names that
+    /// start alike share them.
+    #[test]
+    fn patterns_beside_the_pages_take_free_numbers() {
+        let long = "x".repeat(1003);
+        let pattern = |name: &String| PatternDef::new(name, vec![]);
+        for (stem, given) in [(long.as_str(), [4, 5]), ("Dots", [2, 2])] {
+            let names = [2, 3].map(|i| format!("{stem} {i}"));
+            let patterns: Vec<PatternDef> = names.iter().map(pattern).collect();
+            let (defined, renamed) = beside(patterns.clone(), &patterns);
+            let base = |name: &str| if stem == long { stem.to_string() } else { name.to_string() };
+            let want = [format!("{} {}", base(&names[0]), given[0]), format!("{} {}", base(&names[1]), given[1])];
+            assert_eq!(defined.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), want);
+            assert_eq!(renamed.into_iter().collect::<Vec<_>>(), names.into_iter().zip(want).collect::<Vec<_>>());
+        }
+    }
 
     /// A crop area's numbers may be split across strings anywhere, in a number too. An entry of
     /// another form, without area or with numbers that aren't finite is no artboard, and a pixel
