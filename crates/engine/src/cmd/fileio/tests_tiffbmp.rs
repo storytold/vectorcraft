@@ -443,18 +443,22 @@ fn a_file_that_cannot_be_decoded_again_keeps_its_colors_with_a_note() {
     let file = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
     let under = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
     let pixels = |read: &load::ReadFile| read.document().images.values().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>();
-    let mut read = cms::with_active(under(cms::GENERIC_CMYK), || read_for_open("see-through.tif", &file, None, &json!({}), false, false)).unwrap();
-    let first = pixels(&read);
-    assert_eq!(first.len(), 1);
-    read.lose_bytes();
-    cms::with_active(under(cms::DEVICE_CMYK), || {
-        assert!(read.read_left(), "to decode again");
-        read.finish_read().unwrap();
-        assert!(!read.read_left(), "it isn't tried again");
-        assert!(pixels(&read) == first, "the colors of the first read");
-        let r = open_read(&mut Session::new(), read).unwrap();
-        assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count(), 1, "{r}");
-    });
+    // The file can't be read any more, or there wasn't the memory to keep it.
+    for kept in [Some(vec![]), None] {
+        let mut read =
+            cms::with_active(under(cms::GENERIC_CMYK), || read_for_open("see-through.tif", &file, None, &json!({}), false, false)).unwrap();
+        let first = pixels(&read);
+        assert_eq!(first.len(), 1);
+        read.keep_bytes(kept);
+        cms::with_active(under(cms::DEVICE_CMYK), || {
+            assert!(read.read_left(), "to decode again");
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "it isn't tried again");
+            assert!(pixels(&read) == first, "the colors of the first read");
+            let r = open_read(&mut Session::new(), read).unwrap();
+            assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count(), 1, "{r}");
+        });
+    }
 }
 
 #[test]

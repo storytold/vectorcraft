@@ -1428,7 +1428,9 @@ pub struct ReadFile {
 /// settings they go through changed before it opens ([`ReadFile::decode_again`]).
 struct InkFile {
     name: String,
-    bytes: Vec<u8>,
+    /// `None` when there wasn't the memory to keep them: the file then opens in the colors it was
+    /// decoded in.
+    bytes: Option<Vec<u8>>,
     /// What was left to do once it was decoded.
     rest: Rest,
     /// The color settings the inks last went through.
@@ -1436,25 +1438,27 @@ struct InkFile {
 }
 
 impl InkFile {
-    /// The file `name` (`bytes`) that `loaded` was decoded from. `None` when no inks became RGB, or
-    /// when there isn't the memory to keep the file, which then opens in the colors it was decoded in.
+    /// The file `name` (`bytes`) that `loaded` was decoded from. `None` when no inks became RGB.
     fn of(name: &str, bytes: &[u8], loaded: &Loaded, rest: Rest) -> Option<Self> {
         let inks = loaded.inks.clone()?;
         let mut kept = Vec::new();
-        kept.try_reserve_exact(bytes.len()).ok()?;
-        kept.extend_from_slice(bytes);
-        Some(Self { name: name.to_owned(), bytes: kept, rest, inks })
+        let bytes = kept.try_reserve_exact(bytes.len()).is_ok().then(|| {
+            kept.extend_from_slice(bytes);
+            kept
+        });
+        Some(Self { name: name.to_owned(), bytes, rest, inks })
     }
 }
 
 /// The color settings that turn the inks of `doc`, read from a raster image file, into RGB where they
 /// can't be kept: with the CMYK profile an answer assigned the document, as its other inks show
-/// through it, else the working ones.
-fn ink_settings(doc: &Document) -> std::sync::Arc<vectorcraft_color::cms::Cms> {
-    match crate::cmd::colormgmt::doc_profiles(doc).1 {
-        Some(cmyk) => vectorcraft_color::cms::for_document(None, Some(&cmyk)),
-        None => vectorcraft_color::cms::working(),
-    }
+/// through it, else the working ones. Also whether that profile, if any, is the one they hold: the
+/// working ones stand in for a profile that is no longer loaded.
+fn ink_settings(doc: &Document) -> (std::sync::Arc<vectorcraft_color::cms::Cms>, bool) {
+    let Some(cmyk) = crate::cmd::colormgmt::doc_profiles(doc).1 else { return (vectorcraft_color::cms::working(), true) };
+    let through = vectorcraft_color::cms::for_document(None, Some(&cmyk));
+    let assigned = through.settings().cmyk == cmyk;
+    (through, assigned)
 }
 
 /// A document tagged with an RGB or CMYK profile as it was read, to apply Color Settings' policies
@@ -1606,10 +1610,10 @@ impl ReadFile {
         &self.loaded.doc
     }
 
-    /// Empty the bytes kept to decode the file again, so that this fails.
-    pub(crate) fn lose_bytes(&mut self) {
+    /// Put `bytes` in place of those kept to decode the file again.
+    pub(crate) fn keep_bytes(&mut self, bytes: Option<Vec<u8>>) {
         if let Some(source) = &mut self.source {
-            source.bytes.clear();
+            source.bytes = bytes;
         }
     }
 }
@@ -1926,24 +1930,27 @@ impl ReadFile {
     }
 
     /// The color settings the inks of a raster image file go through now, when it was decoded through
-    /// others that give them other colors.
-    fn inks_changed(&self) -> Option<std::sync::Arc<vectorcraft_color::cms::Cms>> {
+    /// others that give them other colors, and whether they hold the profile an answer assigned
+    /// ([`ink_settings`]).
+    fn inks_changed(&self) -> Option<(std::sync::Arc<vectorcraft_color::cms::Cms>, bool)> {
         let source = self.source.as_ref()?;
-        let through = ink_settings(&self.loaded.doc);
-        source.inks.changed(&through).then_some(through)
+        let (through, assigned) = ink_settings(&self.loaded.doc);
+        source.inks.changed(&through).then_some((through, assigned))
     }
 
     /// Decode a raster image file again when the color settings its inks went through changed, and
     /// leave the rest to do as after the first time → whether it did. The answer to its profile
     /// question stays the answer to the question it was given to. A cancel, an error, leaves the file
-    /// as it was. When the file can't be decoded again, such as for lack of memory, it keeps the
-    /// colors it was decoded in, with a note ([`OLD_INK_COLORS`]).
+    /// as it was. When the file can't be decoded again, such as for lack of memory, or the profile its
+    /// answer assigned is no longer loaded, it keeps the colors it was decoded in, with a note
+    /// ([`OLD_INK_COLORS`]).
     fn decode_again(&mut self) -> Result<bool> {
-        let (Some(through), Some(source)) = (self.inks_changed(), self.source.as_mut()) else { return Ok(false) };
+        let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_mut()) else { return Ok(false) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
-        let loaded = load_through(&source.name, &source.bytes, &opts, &through);
+        let bytes = source.bytes.as_ref().filter(|_| assigned);
+        let loaded = bytes.map(|bytes| load_through(&source.name, bytes, &opts, &through));
         vectorcraft_doc::cancel::check()?;
-        let Ok(loaded) = loaded else {
+        let Some(Ok(loaded)) = loaded else {
             self.source = None;
             self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
             if let Some(decoded) = &mut self.decoded {
