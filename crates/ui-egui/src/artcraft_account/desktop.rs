@@ -15,13 +15,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use craft::artcraft_account::generate::Folders;
 use craft::artcraft_account::{
-    AccountConfig, ArtCraftAccount, CancelToken, EndReason, Error, ErrorKind, SaveFailed, SavedSignIn, Secret, Session, SessionCheck, SignInStore,
-    StillOpen, SuiteStore, WaitState, WebPage as Address,
+    Account as Person, AccountConfig, ArtCraftAccount, CancelToken, EndReason, Error, ErrorKind, SaveFailed, SavedSignIn, Secret, Session,
+    SessionCheck, SignInStore, StillOpen, SuiteStore, WaitState, WebPage as Address,
 };
 use craft::artcraft_ui::{
-    Account, AccountAction, AccountName, AccountNotices, AccountPage, Approval, Balance, IdentityDialog, Installation, LastBalance, SignInDialog,
-    SignInProblem, SignInRequest, SignInStage, SignOutDialog, SignOutRequest, SignedIn, SignedOut, UserCode, WaitTrouble, WebPage,
+    Account, AccountAction, AccountName, AccountNotices, AccountPage, Approval, Balance, IdentityDialog, Installation, LastBalance, PermissionRow,
+    SignInDialog, SignInProblem, SignInRequest, SignInStage, SignOutDialog, SignOutRequest, SignedIn, SignedOut, UserCode, WaitTrouble, WebPage,
 };
 use craft::i18n::{DateTime, TimeZone};
 use craft::suite_account::{Keychain, Store, TokenStore};
@@ -172,6 +173,18 @@ pub struct ArtCraftHost {
     pub open_page: OpenPage,
     /// Which apps share the sign-in.
     pub installation: Installation,
+    /// Where generated pictures and their records are kept. Without it no picture can be made.
+    pub folders: Option<Folders>,
+}
+
+/// The sign-in the last reading loaded, which the Generate Image panel makes pictures with.
+#[derive(Clone)]
+pub(crate) struct Login {
+    /// The account as the store names it.
+    pub(crate) person: Person,
+    /// Tells this session from a newer one of the same account.
+    pub(crate) secret: Secret,
+    pub(crate) session: Session,
 }
 
 /// An account as the shared list names it.
@@ -210,6 +223,8 @@ enum News {
     Listed(Who),
     /// A reading found this session in the store.
     Held(Secret),
+    /// The session a reading found can be used.
+    Ready(Login),
     Read(Found),
     /// The request was made: its code and the time it has, and the link to approve it at.
     Waiting(Approval, Secret),
@@ -234,6 +249,8 @@ enum News {
     /// Every session that was left open was tried; the ones still open came as [`News::LeftOpen`].
     TriedAll,
     SignedOut,
+    /// The person signed out and asked to remove the descriptions, and some are still on this computer.
+    DescriptionsLeft,
     /// The store holds another sign-in than the one the person asked to sign out, so nothing was signed out.
     Replaced,
     /// The sign-out did not finish; whether that is because ArtCraft could not be told.
@@ -357,13 +374,33 @@ struct SigningOut {
     tried: Option<SavedSignIn>,
 }
 
+/// A place that shows the account: the Preferences page or the Generate Image panel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    Page,
+    Panel,
+}
+
+/// When a place was last drawn.
+#[derive(Default)]
+struct Seen {
+    /// The pass it was drawn in, and whether its window had the focus.
+    drawn: Option<u64>,
+    focused: bool,
+}
+
 /// The window's account state.
 pub struct Runtime {
     /// `None` until the first reading.
-    account: Option<Account>,
+    pub(crate) account: Option<Account>,
     /// The identifier of the account in `account`, or of the last one there.
     shown: Option<String>,
-    notices: AccountNotices,
+    /// The sign-in of the account, once a reading has loaded it.
+    pub(crate) login: Option<Login>,
+    /// What the person asked for in the Generate Image panel that the Preferences page does.
+    wanted: Option<AccountAction>,
+    /// What was said about the account, in the page and in the panel.
+    pub(crate) notices: AccountNotices,
     updates: (Sender<Update>, Receiver<Update>),
     last_job: u64,
     /// Sign-ins and sign-outs whose threads still run, given up or not: quitting waits for them a moment.
@@ -375,9 +412,8 @@ pub struct Runtime {
     last: Option<(String, u64, DateTime)>,
     /// General errors in a row while reading the balance.
     failures: u32,
-    /// The pass the page was last drawn in, and whether its window had the focus.
-    drawn: Option<u64>,
-    focused: bool,
+    page: Seen,
+    panel: Seen,
     /// The account another Craft app signed in to, while the page says so.
     from_other_app: Option<String>,
     sign_in: Option<SignIn>,
@@ -388,7 +424,7 @@ pub struct Runtime {
     /// Sessions the store may have lost ([`News::Displaced`]).
     displaced: Vec<Displaced>,
     /// The shared list could not be read, and no account is known from before.
-    unread: bool,
+    pub(crate) unread: bool,
     ending: Option<Ending>,
     /// The approval link Copy Link put on the clipboard.
     copied: Option<Secret>,
@@ -403,6 +439,8 @@ impl Default for Runtime {
         Self {
             account: None,
             shown: None,
+            login: None,
+            wanted: None,
             notices: AccountNotices::default(),
             updates: channel(),
             last_job: 0,
@@ -411,8 +449,8 @@ impl Default for Runtime {
             read_at: None,
             last: None,
             failures: 0,
-            drawn: None,
-            focused: false,
+            page: Seen::default(),
+            panel: Seen::default(),
             from_other_app: None,
             sign_in: None,
             sign_out: None,
@@ -446,6 +484,11 @@ impl Runtime {
         self.last_job
     }
 
+    /// Whether the balance is being read.
+    pub(crate) fn is_reading(&self) -> bool {
+        self.read.is_some()
+    }
+
     /// The running sign-in, when `job` is its number.
     fn sign_in_of(&mut self, job: u64) -> Option<&mut SignIn> {
         self.sign_in.as_mut().filter(|sign_in| sign_in.job == job)
@@ -468,12 +511,12 @@ impl Runtime {
 }
 
 /// Whether the person at the keyboard is acting, and not a script, a control request or injected input.
-fn by_person(app: &VectorcraftApp) -> bool {
+pub(crate) fn by_person(app: &VectorcraftApp) -> bool {
     !app.automation_is_acting() && vectorcraft_engine::file_access::current().is_none()
 }
 
 /// The host, while the person has ArtCraft on.
-fn host(app: &VectorcraftApp) -> Option<ArtCraftHost> {
+pub(crate) fn host(app: &VectorcraftApp) -> Option<ArtCraftHost> {
     app.services.artcraft.clone().filter(|_| app.ui.artcraft.on)
 }
 
@@ -507,7 +550,9 @@ fn read(host: &ArtCraftHost, failed_before: bool, cancel: &CancelToken, report: 
     report.send(News::Held(saved.session.clone()));
     // Another Craft app can have signed someone else in since the list was read. The balance is this session's.
     let Some(who) = Who::new(saved.account.id.clone(), &saved.account.username) else { return Found::Nobody(SignedOut::NotAccepted) };
+    let (person, secret) = (saved.account.clone(), saved.session.clone());
     let Ok(Some(session)) = Session::load(&FirstRead::giving(&*host.store, saved)) else { return Found::Nobody(SignedOut::NotAccepted) };
+    report.send(News::Ready(Login { person, secret, session: session.clone() }));
     if cancel.is_cancelled() {
         return Found::Unread;
     }
@@ -666,7 +711,7 @@ fn sign_out(host: &ArtCraftHost, here_only: bool, shown: Option<&str>, tried: Op
 }
 
 /// Reads the sign-in and the balance, unless a reading runs. `asked`: the person asked for it.
-fn start_reading(app: &mut VectorcraftApp, ctx: &Context, asked: bool) {
+pub(crate) fn start_reading(app: &mut VectorcraftApp, ctx: &Context, asked: bool) {
     let Some(host) = host(app) else { return };
     let runtime = &mut app.artcraft_account;
     if runtime.read.is_some() {
@@ -688,10 +733,19 @@ fn start_reading(app: &mut VectorcraftApp, ctx: &Context, asked: bool) {
 }
 
 /// Drops a reading that runs and starts another, after a change that makes its answer old.
-fn read_anew(app: &mut VectorcraftApp, ctx: &Context) {
+pub(crate) fn read_anew(app: &mut VectorcraftApp, ctx: &Context) {
     app.artcraft_account.read = None;
     app.artcraft_account.failures = 0;
     start_reading(app, ctx, true);
+}
+
+/// Reads the balance again after a picture was charged. A reading that runs began before that, so it is dropped. A
+/// sign-in under way is read when it is saved.
+pub(crate) fn read_after_charge(app: &mut VectorcraftApp, ctx: &Context) {
+    if app.artcraft_account.sign_in.is_none() {
+        app.artcraft_account.read = None;
+        start_reading(app, ctx, false);
+    }
 }
 
 /// Shows what the reading `asked` for found.
@@ -700,6 +754,7 @@ fn show_found(app: &mut VectorcraftApp, found: Found, asked: bool) {
         Found::Nobody(why) => {
             // A session that was there and has ended came as [`News::Held`] before.
             sort_displaced(&mut app.artcraft_account, None);
+            app.artcraft_account.login = None;
             // An account this app knew is gone from the list: another Craft app signed out.
             let gone = why == SignedOut::ByChoice && !app.ui.artcraft.known.is_empty();
             if gone {
@@ -719,6 +774,7 @@ fn show_found(app: &mut VectorcraftApp, found: Found, asked: bool) {
             if asked && matches!(runtime.account, Some(Account::Locked(_))) {
                 runtime.notices.still_locked();
             }
+            runtime.login.take_if(|login| login.person.id != who.id);
             runtime.shown = Some(who.id);
             runtime.account = Some(Account::Locked(who.name));
         }
@@ -864,6 +920,11 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
                 sort_displaced(&mut app.artcraft_account, Some(&held));
             }
         }
+        News::Ready(login) => {
+            if reading.is_some() {
+                app.artcraft_account.login = Some(login);
+            }
+        }
         News::Read(found) => {
             if let Some(asked) = reading {
                 app.artcraft_account.read = None;
@@ -900,6 +961,7 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
                 runtime.sign_in = None;
             }
             runtime.from_other_app = None;
+            runtime.login = None;
             runtime.shown = Some(who.id);
             // Turned off while it was being saved: the page reads it when ArtCraft is on again.
             runtime.account = app.ui.artcraft.on.then(|| Account::SignedIn(SignedIn::new(who.name, Balance::Loading)));
@@ -927,11 +989,17 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
             runtime.failures = 0;
             runtime.last = None;
             runtime.from_other_app = None;
+            runtime.login = None;
             runtime.account = Some(Account::SignedOut(SignedOut::ByChoice));
             match sign_out_dialog(app, nested, job) {
                 Some(dialog) => dialog.finish(),
                 None => app.status(tl!("Signed out of ArtCraft.")),
             }
+        }
+        News::DescriptionsLeft => {
+            app.status(tl!(
+                "Signed out of ArtCraft. Descriptions of pictures that are not done, or that could not be removed, stay on this computer."
+            ));
         }
         News::Replaced => {
             if let Some(dialog) = sign_out_dialog(app, nested, job) {
@@ -1111,11 +1179,16 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     prefs_dialog::with_nested(app, |app, mut nested| {
         if nested.is_none() {
             // The next Preferences window counts its passes from the start.
-            app.artcraft_account.drawn = None;
-            app.artcraft_account.focused = false;
+            app.artcraft_account.page = Seen::default();
         }
         while let Ok(update) = app.artcraft_account.updates.1.try_recv() {
             take(app, nested.as_deref_mut(), ctx, update);
+        }
+        if let Some(action) = app.artcraft_account.wanted.take()
+            && let Some(nested) = nested.as_deref_mut()
+            && let Some(host) = host(app)
+        {
+            act(app, nested, ctx, host.installation, action);
         }
         settle(app, nested);
     });
@@ -1156,10 +1229,21 @@ pub(crate) fn answers(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &C
     if let Some(out) = runtime.sign_out.as_ref().filter(|out| out.job.is_none())
         && let Some(request) = nested.get_mut_by_id::<SignOutDialog>(out.dialog).and_then(SignOutDialog::take_request)
     {
-        // This app keeps no descriptions or picture list, so there is nothing to forget besides the sign-in.
         let here_only = matches!(request, SignOutRequest::RemoveHere { .. });
+        let forget = matches!(request, SignOutRequest::SignOut { forget: true, .. } | SignOutRequest::RemoveHere { forget: true, .. });
         let (shown, tried) = (out.shown.clone(), out.tried.clone());
-        let job = runtime.start(ctx, move |report| report.send(sign_out(&host, here_only, shown.as_deref(), tried)));
+        let job = runtime.start(ctx, move |report| {
+            let account = tried.as_ref().map(|tried| tried.account.id.clone()).or_else(|| shown.clone());
+            let news = sign_out(&host, here_only, shown.as_deref(), tried);
+            let left = match (forget, &news, &host.folders, account) {
+                (true, News::SignedOut, Some(folders), Some(account)) => !crate::artcraft_generate::forget_pictures(folders, &account),
+                _ => false,
+            };
+            report.send(news);
+            if left {
+                report.send(News::DescriptionsLeft);
+            }
+        });
         runtime.finishing.insert(job);
         if let Some(out) = &mut runtime.sign_out {
             out.job = Some(job);
@@ -1184,6 +1268,7 @@ fn sign_in_answers(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Cont
             let name = sign_in.name.take();
             // A reading that runs now would answer for the account before.
             app.artcraft_account.read = None;
+            app.artcraft_account.login = None;
             app.artcraft_account.account = name.map(|name| Account::SignedIn(SignedIn::new(name, Balance::Loading)));
             return;
         }
@@ -1256,27 +1341,72 @@ pub(super) fn page(app: &mut VectorcraftApp, nested: &mut DialogHost, ui: &mut U
             "This app does not use ArtCraft now. Turn it on to sign in and see your credits. A sign-in saved on this computer stays until you sign out."
         );
         Text::new(off).shade(Shade::Muted).show(ui);
+        let running = crate::artcraft_generate::finishing(app);
+        if running > 0 {
+            let still = crate::i18n::tn(running, "{n} picture is still being finished.", "{n} pictures are still being finished.");
+            Text::new(still).shade(Shade::Muted).show(ui);
+        }
         return None;
     };
     Divider::horizontal().show(ui);
-    read_when_due(app, ui.ctx());
+    read_when_due(app, ui.ctx(), Place::Page);
     let runtime = &mut app.artcraft_account;
     let Some(account) = &runtime.account else {
-        if runtime.unread {
-            Text::new(tl!("This computer's list of signed-in accounts could not be read.")).show(ui);
-            if Button::new(tl!("Try Again")).show(ui).clicked() && by_person(app) {
-                start_reading(app, ui.ctx(), true);
-            }
-            return None;
-        }
-        Text::new(tl!("Checking your ArtCraft sign-in…")).shade(Shade::Muted).show(ui);
+        not_read(app, ui);
         return None;
     };
-    let action = AccountPage::new(crate::os_window::name(), account, host.installation, &mut runtime.notices).show(ui)?;
-    if !by_person(app) {
-        return None;
+    let signed_in = matches!(account, Account::SignedIn(_));
+    let action = AccountPage::new(crate::os_window::name(), account, host.installation, &mut runtime.notices).show(ui);
+    if signed_in && let Some(shown) = crate::artcraft_generate::permission(app) {
+        let today = DateTime::from_system(SystemTime::now(), TimeZone::Local).date;
+        if PermissionRow::new(shown, today).show(ui) && by_person(app) {
+            crate::artcraft_generate::forbid(app, ui.ctx());
+        }
     }
+    let action = action.filter(|_| by_person(app))?;
     act(app, nested, ui.ctx(), host.installation, action)
+}
+
+/// What stands in place of the account until a reading has found it.
+pub(crate) fn not_read(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if !app.artcraft_account.unread {
+        Text::new(tl!("Checking your ArtCraft sign-in…")).shade(Shade::Muted).show(ui);
+        return;
+    }
+    Text::new(tl!("This computer's list of signed-in accounts could not be read.")).show(ui);
+    if Button::new(tl!("Try Again")).show(ui).clicked() && by_person(app) {
+        start_reading(app, ui.ctx(), true);
+    }
+}
+
+/// Does what the person asked for about the account in the Generate Image panel. Signing in and out go on in the page.
+pub(crate) fn act_from_panel(app: &mut VectorcraftApp, ctx: &Context, action: AccountAction) {
+    match action {
+        AccountAction::SignIn | AccountAction::UseAnother | AccountAction::SignOut => {
+            prefs_dialog::go_to(app, super::PAGE);
+            app.artcraft_account.wanted = Some(action);
+            ctx.request_repaint();
+        }
+        AccountAction::Refresh | AccountAction::TryAgain => start_reading(app, ctx, true),
+        AccountAction::Open(page) => open_site(app, page),
+        AccountAction::AiIntegrations if app.agents.is_some() => prefs_dialog::go_to(app, crate::agents::PAGE_TITLE),
+        AccountAction::AiIntegrations => app.status(tl!("AI Integrations is not available in this window.")),
+        _ => {}
+    }
+}
+
+/// Opens `page` of ArtCraft's website.
+fn open_site(app: &mut VectorcraftApp, page: WebPage) {
+    let address = match page {
+        WebPage::BuyCredits => Address::BuyCredits.address(),
+        WebPage::AboutCredits => Address::AboutCredits.address(),
+        WebPage::Website => Address::Account.address(),
+        WebPage::Help => Address::Help.address(),
+        WebPage::CreateAccount => Address::CreateAccount.address(),
+        WebPage::DesktopApp => DESKTOP_APP,
+        _ => return,
+    };
+    app.open_url(address);
 }
 
 /// Does what the person asked for on the page. Returns the page they asked to go to.
@@ -1292,23 +1422,15 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
         AccountAction::UseAnother => begin_sign_in(app, nested, ctx, true),
         AccountAction::SignOut => {
             if app.artcraft_account.sign_out.is_none() {
-                let dialog = nested.open(SignOutDialog::new(crate::os_window::name(), installation));
+                let (running, not_private) = crate::artcraft_generate::unfinished(app);
+                let dialog = SignOutDialog::new(crate::os_window::name(), installation).picture_running(running).not_private(not_private > 0);
+                let dialog = nested.open(dialog);
                 let shown = app.artcraft_account.shown.clone();
                 app.artcraft_account.sign_out = Some(SigningOut { dialog, job: None, shown, tried: None });
             }
         }
         AccountAction::Refresh | AccountAction::TryAgain => start_reading(app, ctx, true),
-        AccountAction::Open(page) => {
-            let address = match page {
-                WebPage::BuyCredits => Address::BuyCredits.address(),
-                WebPage::Website => Address::Account.address(),
-                WebPage::Help => Address::Help.address(),
-                WebPage::CreateAccount => Address::CreateAccount.address(),
-                WebPage::DesktopApp => DESKTOP_APP,
-                _ => return None,
-            };
-            app.open_url(address);
-        }
+        AccountAction::Open(page) => open_site(app, page),
         AccountAction::AiIntegrations => {
             if app.agents.is_some() {
                 return Some(crate::agents::PAGE_TITLE);
@@ -1321,7 +1443,7 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
 }
 
 /// Turns ArtCraft on or off in this app, at once. Off gives up what is under way and forgets what was read; the sign-in
-/// itself stays on the computer.
+/// itself stays on the computer, and pictures that were started are still finished.
 fn turn(app: &mut VectorcraftApp, on: bool) {
     app.ui.artcraft.on = on;
     app.prefs_changed = true;
@@ -1330,23 +1452,33 @@ fn turn(app: &mut VectorcraftApp, on: bool) {
     runtime.read = None;
     runtime.read_at = None;
     runtime.account = None;
+    runtime.login = None;
+    runtime.wanted = None;
     runtime.last = None;
     runtime.failures = 0;
     runtime.unread = false;
     runtime.from_other_app = None;
     runtime.notices = AccountNotices::default();
+    if !on {
+        crate::artcraft_generate::close_panel(app);
+    }
 }
 
-/// Reads the sign-in when the page opens or its window comes back to the front, at most every [`READ_AGAIN_SECS`]. A
+/// Reads the sign-in when `place` opens or its window comes back to the front, at most every [`READ_AGAIN_SECS`]. A
 /// pass that automation drives reads nothing.
-fn read_when_due(app: &mut VectorcraftApp, ctx: &Context) {
+pub(crate) fn read_when_due(app: &mut VectorcraftApp, ctx: &Context, place: Place) {
     let (pass, focused, now) = (ctx.cumulative_pass_nr(), ctx.input(|input| input.focused), ctx.input(|input| input.time));
     let person = by_person(app);
     let runtime = &mut app.artcraft_account;
-    let opened = runtime.drawn.replace(pass).is_none_or(|drawn| pass > drawn + 1);
-    let was_focused = std::mem::replace(&mut runtime.focused, focused);
+    let seen = match place {
+        Place::Page => &mut runtime.page,
+        Place::Panel => &mut runtime.panel,
+    };
+    let opened = seen.drawn.replace(pass).is_none_or(|drawn| pass > drawn + 1);
+    let was_focused = std::mem::replace(&mut seen.focused, focused);
     let back = focused && !was_focused;
-    if opened && !runtime.left_open.is_empty() {
+    // The page offers to end it.
+    if place == Place::Page && opened && !runtime.left_open.is_empty() {
         runtime.left_open_told = false;
     }
     let rested = runtime.read_at.is_none_or(|at| now - at >= READ_AGAIN_SECS);

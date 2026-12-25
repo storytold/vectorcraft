@@ -25,7 +25,9 @@ mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::{answers, tick};
+pub(crate) use desktop::{
+    Login, Place, act_from_panel, answers, by_person, host, not_read, read_after_charge, read_anew, read_when_due, start_reading, tick,
+};
 
 /// The Preferences page's id (its English title), beside the categories of the engine's preference table.
 pub const PAGE: &str = "ArtCraft Account";
@@ -101,9 +103,9 @@ pub(crate) fn page(app: &mut VectorcraftApp, nested: &mut DialogHost, ui: &mut U
     go_to
 }
 
-/// The web's page: a link to the desktop app.
+/// The web's page, and what the Generate Image panel shows there: a link to the desktop app.
 #[cfg(target_arch = "wasm32")]
-fn web_page(app: &mut VectorcraftApp, ui: &mut Ui) {
+pub(crate) fn web_page(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::artcraft_ui::{Account, AccountAction, AccountNotices, AccountPage, Installation, SignedOut, WebPage};
 
     let account = Account::SignedOut(SignedOut::ByChoice);

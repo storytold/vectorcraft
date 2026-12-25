@@ -316,6 +316,8 @@ impl VectorcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             artcraft_account: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            artcraft_generate: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             font_library: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -672,11 +674,11 @@ impl VectorcraftApp {
     }
 
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
-    /// it waits for a running script to be asked and for a file dialog's sheet. While files are being
-    /// written in the background the window stays, and Quit goes on in a later frame
-    /// ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge being computed and asks
-    /// about unsaved documents. With nothing to ask, the window closes and no recovery copies are
-    /// left behind. After Quit Without Waiting it closes at once and the copies stay.
+    /// it waits for a running script to be asked and for a file dialog's sheet, and asks about a picture
+    /// being made with ArtCraft. While files are being written in the background the window stays, and
+    /// Quit goes on in a later frame ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge
+    /// being computed and asks about unsaved documents. With nothing to ask, the window closes and no
+    /// recovery copies are left behind. After Quit Without Waiting it closes at once and the copies stay.
     pub fn close_decision(&mut self) -> CloseDecision {
         if self.close_waits.quit_now() {
             return CloseDecision::Close;
@@ -690,6 +692,10 @@ impl VectorcraftApp {
         }
         if self.file_sheet_open() {
             self.status(file_asks::busy());
+            return CloseDecision::Hold;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::artcraft_generate::asks_to_quit(self) {
             return CloseDecision::Hold;
         }
         if unsaved::quit_waits(self) {
@@ -892,6 +898,8 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
         crate::artcraft_account::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::artcraft_generate::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));

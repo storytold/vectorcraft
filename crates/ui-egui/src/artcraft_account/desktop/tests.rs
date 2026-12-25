@@ -280,6 +280,7 @@ impl Rig {
                 opens.load(Ordering::SeqCst)
             }),
             installation: Installation::Shared,
+            folders: None,
         };
         let services = Services { artcraft: Some(artcraft), clipboard: Some(clipboard), ..Default::default() };
         let app = crate::testing::windowed(VectorcraftApp::new(Engine::new(), services));
@@ -766,7 +767,7 @@ fn preferences_opened_again_reads_again_and_offers_the_open_session_again() {
     rig.jobs_end();
     assert!(rig.app.ui.status.contains("could not be ended"), "{}", rig.app.ui.status);
     // As the closed window left it, had it drawn the page many times.
-    rig.app.artcraft_account.drawn = Some(u64::MAX - 1);
+    rig.app.artcraft_account.page.drawn = Some(u64::MAX - 1);
     rig.settle();
     prefs_dialog::open(&mut rig.app, Some(PAGE));
     rig.see("it could not be ended");

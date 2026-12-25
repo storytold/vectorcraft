@@ -433,6 +433,15 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     app.prefs = Some(Box::new(w));
 }
 
+/// Opens the window on `page`, or turns the open one to it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn go_to(app: &mut VectorcraftApp, page: &'static str) {
+    match &mut app.prefs {
+        Some(window) => window.go_to = Some(page),
+        None => open(app, Some(page)),
+    }
+}
+
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };

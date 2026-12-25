@@ -1733,6 +1733,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
         "ui.find" => match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(Ok(found)) if crate::artcraft_generate::hides(app, &found) => err(craft::automation::access::NO_CONTROL),
             Some(r) => wrap(r),
             None => err(format!("unknown method `{method}`")),
         },

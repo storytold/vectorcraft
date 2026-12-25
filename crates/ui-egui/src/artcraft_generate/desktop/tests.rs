@@ -1,0 +1,873 @@
+//! Window › Generate Image, over a stand-in for the picture service and one for the shared sign-in. Nothing here asks the
+//! live service, the browser or this computer's password storage.
+
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use craft::artcraft_account::generate::SaveProblem;
+use craft::artcraft_account::{AccountConfig, ArtCraftAccount, Clock, SavedSignIn, SignInStore};
+use craft::artcraft_ui::{AccountName, Installation, ModelKey};
+use craft::quit::CloseAnswer;
+use craft::ui::dialog::HostedUnsavedChangesDialog;
+use craft::ui::shell::embed::CloseDecision;
+use egui::accesskit::{Action, ActionRequest, NodeId, Role, TreeId, TreeUpdate};
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+use vectorcraft_doc::NodeKind;
+use vectorcraft_engine::Session as Engine;
+
+use super::*;
+use crate::Services;
+use crate::artcraft_account::{ArtCraftHost, SharedSignIn};
+
+const SESSION: &str = "needle-session.signed_value";
+const DESCRIPTION: &str = "A red fox in the snow";
+const CHECK: &str = "/v1/session";
+const CREDITS: &str = "/v1/credits/namespace/artcraft";
+const MODELS: &str = "/v1/omni_gen/models/image?catalog_version=3";
+const COST: &str = "/v1/omni_gen/cost/image";
+const GENERATE: &str = "/v1/omni_gen/generate/image";
+const JOB: &str = "/v1/jobs/job/needle_job";
+const PRIVATE: &str = "/v1/media_files/visibility/needle_media";
+const RECENT: &str = "/v1/jobs/session";
+const FILE: &str = "/needle/file.png";
+
+/// A broken test ends after this instead of never.
+const GIVE_UP: Duration = Duration::from_secs(20);
+
+/// An answer: its status and its body. `None` cuts the connection.
+type Reply = Option<(u16, Vec<u8>)>;
+
+fn ok(body: &Value) -> Reply {
+    Some((200, body.to_string().into_bytes()))
+}
+
+/// The state of the one job.
+fn job(status: &Value, result: &Value) -> Reply {
+    ok(&json!({"success": true, "state": {"job_token": "needle_job", "status": status, "maybe_result": result}}))
+}
+
+fn failed() -> Reply {
+    job(&json!({"status": "complete_failure", "progress_percentage": 0}), &Value::Null)
+}
+
+fn picture() -> Vec<u8> {
+    let mut png = Vec::new();
+    let pixels = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba([(x * 4) as u8, (y * 4) as u8, 160, 255]));
+    pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    png
+}
+
+/// The files in `folder` and below it.
+fn files_in(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().map(|entry| entry.unwrap().path()) {
+        if entry.is_dir() { found.extend(files_in(&entry)) } else { found.push(entry) }
+    }
+    found
+}
+
+/// The stand-in service on a free port of this computer.
+struct Service {
+    address: String,
+    folder: tempfile::TempDir,
+    /// The path and the body of every request.
+    asked: Mutex<Vec<(String, String)>>,
+    /// The next request for a path waits for its answer here.
+    held: Mutex<Vec<(&'static str, Receiver<Reply>)>>,
+    price: Mutex<u64>,
+    /// The stages of the records on the disk when a paid request came.
+    stages: Mutex<Vec<String>>,
+    /// The window that is woken when a request comes.
+    window: Mutex<Option<Context>>,
+}
+
+impl Service {
+    fn start() -> Arc<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let service = Arc::new(Self {
+            address: format!("http://{}", listener.local_addr().unwrap()),
+            folder: tempfile::tempdir().unwrap(),
+            asked: Mutex::default(),
+            held: Mutex::default(),
+            price: Mutex::new(5),
+            stages: Mutex::default(),
+            window: Mutex::default(),
+        });
+        let answers = Arc::clone(&service);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let service = Arc::clone(&answers);
+                std::thread::spawn(move || service.serve(stream));
+            }
+        });
+        service
+    }
+
+    fn folders(&self) -> Folders {
+        Folders { records: self.folder.path().join("records"), pictures: self.folder.path().join("pictures") }
+    }
+
+    /// Holds the next request for `path` until the test sends its answer.
+    fn hold(&self, path: &'static str) -> Sender<Reply> {
+        let (send, held) = channel();
+        self.held.lock().unwrap().push((path, held));
+        send
+    }
+
+    fn bodies(&self, path: &str) -> Vec<String> {
+        self.asked.lock().unwrap().iter().filter(|(asked, _)| asked == path).map(|(_, body)| body.clone()).collect()
+    }
+
+    fn count(&self, path: &str) -> usize {
+        self.bodies(path).len()
+    }
+
+    fn total(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    /// The saved pictures.
+    fn pictures(&self) -> Vec<PathBuf> {
+        files_in(&self.folders().pictures)
+    }
+
+    fn note_stages(&self) {
+        for file in files_in(&self.folders().records) {
+            let record = std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if let Some(stage) = record.as_ref().and_then(|record| record["stage"].as_str()) {
+                self.stages.lock().unwrap().push(stage.to_owned());
+            }
+        }
+    }
+
+    fn usual(&self, path: &str) -> Reply {
+        match path {
+            CHECK => ok(&json!({"success": true, "logged_in": true, "user": {"user_token": "user_1", "username": "mira"}})),
+            CREDITS => ok(&json!({"success": true, "free_credits": 0, "monthly_credits": 312, "banked_credits": 200, "sum_total_credits": 512})),
+            MODELS => ok(&json!({"success": true, "providers": [], "models": [{
+                "model": "nano_banana_3", "full_name": "Three", "text_prompt_supported": true,
+                "aspect_ratio_options": ["square", "wide_sixteen_by_nine"], "aspect_ratio_default": "square",
+                "resolution_options": ["one_k", "two_k"], "resolution_default": "one_k",
+            }]})),
+            COST => ok(&json!({"success": true, "cost_in_credits": *self.price.lock().unwrap(), "is_free": false, "is_unlimited": false})),
+            GENERATE => ok(&json!({"success": true, "inference_job_token": "needle_job"})),
+            JOB => {
+                let links = json!({"cdn_url": format!("{}{FILE}", self.address)});
+                let media = json!({"entity_type": "media_file", "entity_token": "needle_media", "media_links": links});
+                job(&json!({"status": "complete_success", "progress_percentage": 100}), &media)
+            }
+            FILE => Some((200, picture())),
+            PRIVATE => ok(&json!({"success": true})),
+            RECENT => ok(&json!({"success": true, "jobs": []})),
+            _ => Some((404, json!({"success": false}).to_string().into_bytes())),
+        }
+    }
+
+    /// Answers one request. A client that goes away early is not a fault.
+    fn serve(&self, mut stream: TcpStream) -> Option<()> {
+        stream.set_read_timeout(Some(GIVE_UP)).ok()?;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).ok()?;
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).ok()?;
+        let length = head.lines().filter_map(|line| line.split_once(':')).find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        let mut body = vec![0; length.and_then(|(_, length)| length.trim().parse().ok()).unwrap_or(0)];
+        stream.read_exact(&mut body).ok()?;
+        let path = head.split(' ').nth(1)?.to_owned();
+        if path == GENERATE {
+            self.note_stages();
+        }
+        self.asked.lock().unwrap().push((path.clone(), String::from_utf8(body).ok()?));
+        if let Some(window) = &*self.window.lock().unwrap() {
+            window.request_repaint();
+        }
+        let held = {
+            let mut held = self.held.lock().unwrap();
+            held.iter().position(|(at, _)| *at == path).map(|at| held.remove(at).1)
+        };
+        let (status, body) = held.map_or_else(|| self.usual(&path), |held| held.recv().unwrap_or(None))?;
+        let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        stream.write_all(&[head.into_bytes(), body].concat()).ok()
+    }
+}
+
+/// Time that moves only when the account code pauses.
+#[derive(Default)]
+struct TestClock(Mutex<Duration>);
+
+impl Clock for TestClock {
+    fn now(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+
+    fn pause(&self, time: Duration, cancel: Option<&CancelToken>) {
+        if !cancel.is_some_and(CancelToken::is_cancelled) {
+            *self.0.lock().unwrap() += time;
+        }
+    }
+}
+
+/// The stand-in for the shared sign-in.
+struct Kept(Mutex<Option<SavedSignIn>>);
+
+impl Kept {
+    /// Signed in as mira.
+    fn mira() -> Self {
+        Self(Mutex::new(Some(SavedSignIn::new(Person::new("user_1", "mira"), Secret::new(SESSION)))))
+    }
+}
+
+impl SignInStore for Kept {
+    fn get(&self) -> Result<Option<SavedSignIn>, Error> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn set(&self, saved: &SavedSignIn) -> Result<(), Error> {
+        *self.0.lock().unwrap() = Some(saved.clone());
+        Ok(())
+    }
+
+    fn delete(&self) -> Result<(), Error> {
+        *self.0.lock().unwrap() = None;
+        Ok(())
+    }
+
+    fn exclusive(&self, work: &mut dyn FnMut()) -> Result<(), Error> {
+        work();
+        Ok(())
+    }
+}
+
+impl SharedSignIn for Kept {
+    fn usable(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn listed(&self) -> Result<Option<(String, String)>, Error> {
+        Ok(self.0.lock().unwrap().as_ref().map(|saved| (saved.account.id.clone(), saved.account.username.clone())))
+    }
+}
+
+fn artcraft_at(address: &str, kept: Kept, folders: Option<Folders>) -> ArtCraftHost {
+    let mut config = AccountConfig::new(address.to_owned());
+    config.clock = Arc::new(TestClock::default());
+    ArtCraftHost {
+        account: ArtCraftAccount::new(config).unwrap(),
+        store: Arc::new(kept),
+        open_page: Arc::new(|_| false),
+        installation: Installation::Shared,
+        folders,
+    }
+}
+
+/// Gives `app` an account whose panel shows the form, for tests of every panel. Nobody answers at the service's address,
+/// and nobody's sign-in is kept, so nothing is asked.
+pub(crate) fn open_sample(app: &mut VectorcraftApp) {
+    app.services.artcraft = Some(artcraft_at("http://127.0.0.1:9", Kept(Mutex::default()), None));
+    app.artcraft_account.account = Some(Account::SignedIn(SignedIn::new(AccountName::new("mira").unwrap(), Balance::Known(512))));
+}
+
+/// The app with its stand-ins.
+struct Rig {
+    app: VectorcraftApp,
+    service: Arc<Service>,
+    /// Says that a thread or the interface asked for another frame.
+    woken: Receiver<()>,
+}
+
+impl Rig {
+    /// The app after a start, with mira signed in at `service` and the panel closed.
+    fn started(service: Arc<Service>) -> Self {
+        let artcraft = artcraft_at(&service.address, Kept::mira(), Some(service.folders()));
+        let services = Services { artcraft: Some(artcraft), ..Default::default() };
+        let app = crate::testing::windowed(VectorcraftApp::new(Engine::new(), services));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let (wake, woken) = channel();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = wake.send(());
+        });
+        *service.window.lock().unwrap() = Some(ctx);
+        Self { app, service, woken }
+    }
+
+    /// With a drawing, a description in the open panel and its price on Generate.
+    fn ready() -> Self {
+        let mut rig = Self::started(Service::start());
+        rig.app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+        rig.app.artcraft_generate.draft.description = DESCRIPTION.to_owned();
+        rig.see("Generate for 5 credits");
+        rig
+    }
+
+    /// With a picture being made, whose state the returned sender answers for.
+    fn making() -> (Self, Sender<Reply>) {
+        let mut rig = Self::ready();
+        let state = rig.service.hold(JOB);
+        rig.click("Generate for 5 credits");
+        rig.click("Send for 5 credits");
+        rig.see("Making your picture...");
+        (rig, state)
+    }
+
+    /// One frame of the whole app, `later` seconds after the one before.
+    fn frame(&mut self, later: f64, events: Vec<Event>) -> TreeUpdate {
+        let ctx = self.app.ui_ctx.clone().unwrap();
+        // The buttons that wait before they take a press count only in a window that reports its place and the focus.
+        let place = Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+        let window = egui::ViewportInfo { focused: Some(true), inner_rect: Some(place), ..Default::default() };
+        let raw = RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, window)).collect(),
+            events,
+            time: Some(ctx.input(|input| input.time) + later),
+            screen_rect: Some(place),
+            focused: true,
+            ..Default::default()
+        };
+        let out = crate::testing::part_frame(&mut self.app, &ctx, raw, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+        out.platform_output.accesskit_update.unwrap()
+    }
+
+    /// Frames until the layout holds still.
+    fn settle(&mut self) -> TreeUpdate {
+        for _ in 0..5 {
+            self.frame(0.1, vec![]);
+        }
+        self.frame(0.1, vec![])
+    }
+
+    /// Runs the app until `done`, one report of a thread or a request at a time.
+    #[track_caller]
+    fn until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
+        let end = Instant::now() + GIVE_UP;
+        loop {
+            self.settle();
+            if done(self) {
+                return;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.woken.recv_timeout(left).is_err() {
+                panic!("{what} never came: {:?}", self.words());
+            }
+            while self.woken.try_recv().is_ok() {}
+        }
+    }
+
+    fn words(&mut self) -> Vec<String> {
+        named(&self.settle()).into_iter().map(|(_, _, name, _)| name).collect()
+    }
+
+    fn says(&mut self, part: &str) -> bool {
+        self.words().iter().any(|name| name.contains(part))
+    }
+
+    /// Waits until the window says `part`.
+    #[track_caller]
+    fn see(&mut self, part: &str) {
+        self.until(part, |rig| rig.says(part));
+    }
+
+    /// The buttons named `name`, in the order they are drawn: one in a dialog comes after what it covers.
+    #[track_caller]
+    fn buttons(&mut self, name: &str) -> Vec<(NodeId, Pos2)> {
+        let tree = self.settle();
+        let found: Vec<_> = named(&tree).into_iter().filter(|(_, role, label, _)| *role == Role::Button && label == name).collect();
+        assert!(!found.is_empty(), "no button is named `{name}`: {:?}", self.words());
+        found.into_iter().map(|(id, _, _, at)| (id, at)).collect()
+    }
+
+    /// The person's own click on the last button named `name`.
+    #[track_caller]
+    fn click(&mut self, name: &str) {
+        let at = self.buttons(name).last().unwrap().1;
+        self.click_at(at);
+    }
+
+    fn click_at(&mut self, at: Pos2) {
+        // Past the moment in which a new button takes no press.
+        self.frame(2.0, vec![Event::PointerMoved(at)]);
+        self.settle();
+        for pressed in [true, false] {
+            self.frame(0.05, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        self.settle();
+    }
+
+    /// A screen reader's press of the button named `name`.
+    #[track_caller]
+    fn screen_reader_click(&mut self, name: &str) {
+        self.frame(2.0, vec![]);
+        let target_node = self.buttons(name).last().unwrap().0;
+        let press = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node, data: None };
+        self.frame(0.1, vec![Event::AccessKitActionRequest(press)]);
+        self.settle();
+    }
+
+    /// The answer to the control request `method`.
+    fn control(&mut self, method: &str, params: Value) -> craft::automation::Reply {
+        let ctx = self.app.ui_ctx.clone().unwrap();
+        let (request, _reply) = craft::automation::ControlRequest::new(method, params);
+        let reply = crate::control::handle(&mut self.app, &ctx, &request);
+        self.settle();
+        reply
+    }
+
+    /// An agent's click on the button named `name`, by its name and by its place.
+    #[track_caller]
+    fn agent_click(&mut self, name: &str) {
+        self.frame(2.0, vec![]);
+        let at = self.buttons(name).last().unwrap().1;
+        let _ = self.control("ui.click", json!({"control": {"name": name}}));
+        let _ = self.control("ui.click", json!({"x": at.x, "y": at.y}));
+    }
+
+    fn undo_steps(&self) -> usize {
+        self.app.session.active().unwrap().history.undo.len()
+    }
+
+    /// The name of each image in the active drawing, and whether it is embedded.
+    fn images(&self) -> Vec<(Option<String>, bool)> {
+        let mut found = Vec::new();
+        self.app.session.active().unwrap().doc.walk(|node| {
+            if let NodeKind::Image(image) = &node.kind {
+                found.push((node.name.clone(), image.link.is_none()));
+            }
+        });
+        found
+    }
+
+    fn quits(&self) -> bool {
+        self.app.ui.status == "quit"
+    }
+}
+
+/// The controls on screen: the role and the name of each, and where it is.
+fn named(tree: &TreeUpdate) -> Vec<(NodeId, Role, String, Pos2)> {
+    let of = |(id, node): &(NodeId, egui::accesskit::Node)| {
+        let bounds = node.bounds()?;
+        let name = node.label().or_else(|| node.value())?.trim().to_owned();
+        Some((*id, node.role(), name, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)))
+    };
+    tree.nodes.iter().filter_map(of).collect()
+}
+
+#[test]
+fn one_press_sends_one_request_and_the_saved_picture_is_placed_in_one_step() {
+    let mut rig = Rig::ready();
+    let state = rig.service.hold(JOB);
+    rig.click("Generate for 5 credits");
+    assert!(rig.says("Send to ArtCraft?"));
+    assert_eq!(rig.service.count(GENERATE), 0, "the person has not answered yet");
+    rig.click("Send for 5 credits");
+    rig.see("Making your picture...");
+    assert_eq!(*rig.service.stages.lock().unwrap(), ["sending"], "the record is on the disk before the request");
+    let sent = rig.service.bodies(GENERATE);
+    let sent: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(sent["prompt"], DESCRIPTION);
+
+    state.send(rig.service.usual(JOB)).unwrap();
+    rig.see("Your picture is ready.");
+    assert_eq!(rig.service.pictures().len(), 1);
+    assert_eq!(rig.service.count(PRIVATE), 1);
+    assert!(rig.images().is_empty(), "it is placed only when the person asks");
+    let before = rig.undo_steps();
+    let place = rig.buttons("Place")[0].1;
+    rig.click_at(place);
+    rig.until("the placed picture", |rig| !rig.images().is_empty());
+    assert_eq!(rig.images(), [(Some("Picture.png".to_owned()), true)]);
+    assert_eq!(rig.undo_steps(), before + 1);
+    assert_eq!(rig.service.count(GENERATE), 1);
+}
+
+#[test]
+fn a_price_that_changed_is_shown_and_nothing_is_sent() {
+    let mut rig = Rig::ready();
+    rig.click("Generate for 5 credits");
+    *rig.service.price.lock().unwrap() = 6;
+    rig.click("Send for 5 credits");
+    rig.see("Generate for 6 credits");
+    assert_eq!(rig.service.count(GENERATE), 0);
+}
+
+#[test]
+fn a_request_without_an_answer_is_asked_about_and_not_sent_again() {
+    let mut rig = Rig::ready();
+    let answer = rig.service.hold(GENERATE);
+    rig.click("Generate for 5 credits");
+    rig.click("Send for 5 credits");
+    rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+    answer.send(None).unwrap();
+    rig.see("Did ArtCraft start this picture?");
+
+    // Nor after the next start.
+    let mut rig = Rig::started(rig.service);
+    rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+    rig.see("Did ArtCraft start this picture?");
+    assert_eq!(rig.service.count(GENERATE), 1);
+}
+
+#[test]
+fn automation_can_neither_generate_nor_answer_and_a_screen_reader_can() {
+    let mut rig = Rig::ready();
+    rig.agent_click("Generate for 5 credits");
+    assert!(rig.app.artcraft_generate.question.is_none());
+    let found = rig.control("ui.find", json!({"name": "Generate for 5 credits"}));
+    assert!(matches!(found, craft::automation::Reply::Done(answer) if answer["ok"] != json!(true)), "the panel is not described");
+
+    rig.screen_reader_click("Generate for 5 credits");
+    assert!(rig.says("Send to ArtCraft?"));
+    rig.agent_click("Send for 5 credits");
+    assert!(rig.app.artcraft_generate.question.is_some(), "the question stays open");
+    assert_eq!(rig.app.artcraft_generate.sending, 0);
+    assert_eq!(rig.service.count(GENERATE), 0);
+
+    rig.screen_reader_click("Send for 5 credits");
+    rig.see("Your picture is ready.");
+    assert_eq!(rig.service.count(GENERATE), 1);
+}
+
+#[test]
+fn a_closed_panel_and_another_drawing_lose_no_picture() {
+    let (mut rig, state) = Rig::making();
+    let first = place::active_drawing(&rig.app).unwrap();
+    rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
+    state.send(rig.service.usual(JOB)).unwrap();
+    rig.until("the picture", |rig| rig.app.ui.status.contains("Your picture is ready."));
+    let [file] = &rig.service.pictures()[..] else { panic!("one picture is saved") };
+
+    rig.app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let bytes = place::bytes(file).unwrap();
+    assert!(place::place(&mut rig.app, &bytes, first, false).is_err(), "the drawing it was meant for is not the active one");
+    assert!(rig.images().is_empty());
+    rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+    rig.see("Recent Pictures");
+    assert!(rig.says(DESCRIPTION) && file.is_file());
+}
+
+/// A picture larger than the artboard is placed as large as the artboard allows.
+#[test]
+fn a_large_picture_is_placed_inside_the_artboard() {
+    let mut rig = Rig::started(Service::start());
+    rig.app.run("file.new", json!({"width": 40, "height": 20})).unwrap();
+    let file = rig.service.folder.path().join("large.png");
+    std::fs::write(&file, picture()).unwrap();
+    let drawing = place::active_drawing(&rig.app).unwrap();
+    place::place(&mut rig.app, &place::bytes(&file).unwrap(), drawing, false).unwrap();
+    let mut placed = Vec::new();
+    rig.app.session.active().unwrap().doc.walk(|node| {
+        if let NodeKind::Image(image) = &node.kind {
+            let corner = |x: u32, y: u32| image.xf * craft::behavior::kurbo::Point::new(f64::from(x), f64::from(y));
+            placed.push((corner(0, 0), corner(image.width, image.height)));
+        }
+    });
+    let [(from, to)] = placed[..] else { panic!("one image is placed: {placed:?}") };
+    assert!(from.x >= -0.01 && from.y >= -0.01 && to.x <= 40.01 && to.y <= 20.01, "{from:?} to {to:?}");
+}
+
+#[test]
+fn quitting_asks_about_a_picture_and_the_next_start_finishes_it() {
+    let mut rig = Rig::ready();
+    let (answer, state) = (rig.service.hold(GENERATE), rig.service.hold(JOB));
+    rig.click("Generate for 5 credits");
+    rig.click("Send for 5 credits");
+    rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+    assert!(matches!(rig.app.close_decision(), CloseDecision::Hold), "while it is sent");
+    assert!(rig.says("Quit VectorCraft"));
+    rig.click("Cancel");
+    assert!(!rig.quits());
+
+    answer.send(rig.service.usual(GENERATE)).unwrap();
+    rig.see("Making your picture...");
+    assert!(matches!(rig.app.close_decision(), CloseDecision::Hold), "while it is made");
+    rig.click("Quit");
+    assert!(rig.quits());
+
+    // The next start goes on with it while the panel is closed.
+    let service = Arc::clone(&rig.service);
+    rig.app.artcraft_generate.work.cancel();
+    drop((rig, state));
+    let mut rig = Rig::started(service);
+    rig.until("the picture", |rig| rig.app.ui.status.contains("Your picture is ready."));
+    assert_eq!((rig.service.pictures().len(), rig.service.count(GENERATE)), (1, 1));
+}
+
+#[test]
+fn quitting_asks_about_the_picture_before_any_drawing_closes() {
+    let (mut rig, _state) = Rig::making();
+    rig.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let answer = |rig: &mut Rig, answer: CloseAnswer| {
+        let ctx = rig.app.ui_ctx.clone().unwrap();
+        rig.app.dialogs().unwrap().with(|host| {
+            host.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(answer);
+            assert!(host.confirm::<HostedUnsavedChangesDialog>(&ctx));
+        });
+        rig.settle();
+    };
+    assert!(matches!(rig.app.close_decision(), CloseDecision::Hold));
+    assert!(rig.says("Quit VectorCraft") && rig.app.closing.is_none(), "the drawing waits for the first answer");
+    rig.click("Quit");
+    assert!(rig.app.closing.is_some(), "then the drawing with changes is asked about");
+    answer(&mut rig, CloseAnswer::Cancel);
+    assert!(rig.app.session.active().is_some() && !rig.quits());
+
+    // The first answer was for the Quit that was canceled.
+    assert_eq!(rig.app.run("app.quit", json!({})).unwrap(), json!({"pending": "generateImageQuit"}));
+    rig.settle();
+    rig.click("Quit");
+    answer(&mut rig, CloseAnswer::DontSave);
+    assert!(rig.quits());
+    assert!(matches!(rig.app.close_decision(), CloseDecision::Close), "the window that closes asks nothing more");
+}
+
+#[test]
+fn a_picture_is_not_placed_under_an_open_dialog() {
+    let mut rig = Rig::ready();
+    let file = rig.service.folder.path().join("small.png");
+    std::fs::write(&file, picture()).unwrap();
+    rig.click("Generate for 5 credits");
+    assert!(rig.says("Send to ArtCraft?"));
+    let drawing = place::active_drawing(&rig.app).unwrap();
+    let id = JobId::parse(&"0".repeat(32)).unwrap();
+    rig.app.artcraft_generate.placing = Some(Placing { id, trace: false, drawing, read: Some(place::bytes(&file)) });
+    rig.settle();
+    assert!(rig.images().is_empty());
+    rig.click("Cancel");
+    assert_eq!(rig.images().len(), 1);
+}
+
+#[test]
+fn a_list_read_before_the_picture_was_ready_does_not_undo_that() {
+    let (mut rig, state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let open = rig.app.artcraft_generate.open.as_mut().unwrap();
+    // A reading is under way when the news of the picture comes.
+    (open.readings, open.stale) = (1, false);
+    let making = open.list.jobs[0].clone();
+    state.send(rig.service.usual(JOB)).unwrap();
+    rig.see("Your picture is ready.");
+    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    rig.app.artcraft_generate.used = None;
+
+    let old = Listing { jobs: vec![making], unreadable: 0, permission: None, low_told: None };
+    take_open(&mut rig.app, &ctx, "user_1", News::Listed(Ok(old), None));
+    let is_ready = |rig: &Rig| matches!(rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].state, JobState::Ready { .. });
+    assert!(is_ready(&rig));
+    rig.until("the next reading", |rig| rig.app.artcraft_generate.open.as_ref().unwrap().readings == 0);
+    assert!(is_ready(&rig) && rig.app.artcraft_generate.used.is_none(), "it is told once");
+}
+
+#[test]
+fn of_two_readings_at_once_neither_brings_back_the_permission() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.artcraft_generate.open.as_ref().unwrap().records.allow(Permission::Always, SystemTime::now(), Actor::Person).unwrap();
+    read_list(&mut rig.app, &ctx);
+    rig.until("the permission", |rig| rig.app.artcraft_generate.open.as_ref().unwrap().list.permission.is_some());
+
+    let old = rig.app.artcraft_generate.open.as_ref().unwrap().list.permission;
+    rig.app.artcraft_generate.open.as_mut().unwrap().readings += 1;
+    forbid(&mut rig.app, &ctx);
+    rig.until("the change", |rig| rig.app.artcraft_generate.open.as_ref().unwrap().readings == 1);
+    let old = Listing { jobs: vec![], unreadable: 0, permission: old, low_told: None };
+    take_open(&mut rig.app, &ctx, "user_1", News::Listed(Ok(old), None));
+    assert!(rig.app.artcraft_generate.open.as_ref().unwrap().list.permission.is_none());
+}
+
+#[test]
+fn a_second_try_for_a_picture_does_not_replace_the_one_that_runs() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let open = rig.app.artcraft_generate.open.as_mut().unwrap();
+    let job = open.list.jobs[0].clone();
+    open.again.insert(job.id.clone(), Again::Download);
+    try_again(&mut rig.app, &ctx, job.id.clone(), Again::Private, None);
+    assert!(rig.app.artcraft_generate.open.as_ref().unwrap().again.get(&job.id) == Some(&Again::Download));
+    assert!(rig.app.ui.status.contains("still working on this picture"));
+
+    // Its answer shows that ArtCraft can be reached.
+    rig.app.artcraft_generate.reach = Reach::NotResponding;
+    take_retried(&mut rig.app, &ctx, &job.id.clone(), Again::Download, Ok(job));
+    assert!(rig.app.artcraft_generate.reach == Reach::Online);
+}
+
+#[test]
+fn the_connection_is_tried_again_also_without_a_price_to_ask_for() {
+    let mut rig = Rig::ready();
+    rig.app.artcraft_generate.draft.model = Some(ModelKey::new("gone"));
+    rig.app.artcraft_generate.reach = Reach::NotResponding;
+    let asked = rig.service.count(MODELS);
+    rig.click("Try Again");
+    rig.until("the models", |rig| rig.service.count(MODELS) == asked + 1);
+    rig.until("the answer", |rig| rig.app.artcraft_generate.reach == Reach::Online);
+}
+
+#[test]
+fn news_of_a_picture_does_not_take_back_an_answered_quit() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
+    let mut job = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
+    job.state = JobState::Unsure;
+    crate::unsaved::quit_with_picture(&mut rig.app).unwrap();
+    let update = Update { account: "user_1".to_owned(), news: News::Job(Box::new(job)) };
+    rig.app.artcraft_generate.updates.0.send(update).unwrap();
+    tick(&mut rig.app, &ctx);
+    assert!(rig.quits());
+}
+
+#[test]
+fn nothing_is_sent_while_the_app_is_quitting() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let quote = rig.app.artcraft_generate.open.as_ref().unwrap().quote.clone().unwrap();
+    rig.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    rig.app.run("app.quit", json!({})).unwrap();
+    assert!(!rig.quits(), "the drawing with changes is asked about");
+    send(&mut rig.app, &ctx, quote, DESCRIPTION.to_owned(), Some(Term::ThisTime));
+    assert!(rig.app.artcraft_generate.front != Front::Sending && rig.app.artcraft_generate.sending == 0);
+    assert!(rig.app.ui.status.contains("nothing was sent"));
+}
+
+#[test]
+fn a_closed_panel_tells_of_a_picture_that_needs_the_person() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
+    rig.settle();
+    let making = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
+    for (state, says) in [(JobState::Finished { why: Some(SaveProblem::Disk) }, "is not saved"), (JobState::Unsure, "did not answer")] {
+        let mut job = making.clone();
+        job.state = state;
+        take_job(&mut rig.app, &ctx, job);
+        assert!(rig.app.ui.status.contains(says), "{}", rig.app.ui.status);
+    }
+}
+
+#[test]
+fn a_search_that_failed_before_the_question_showed_is_made_again() {
+    let mut rig = Rig::ready();
+    let answer = rig.service.hold(GENERATE);
+    rig.click("Generate for 5 credits");
+    rig.click("Send for 5 credits");
+    rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+    answer.send(None).unwrap();
+    let question = |rig: &Rig| rig.app.artcraft_generate.open.as_ref().unwrap().question.as_ref().map(|asking| (asking.looking, asking.searched));
+    rig.until("the end of the search", |rig| question(rig) == Some((false, true)));
+
+    // As after a restart without a connection.
+    let asking = rig.app.artcraft_generate.open.as_mut().unwrap().question.as_mut().unwrap();
+    (asking.searched, asking.was) = (false, None);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    settle_front(&mut rig.app, &ctx);
+    assert_eq!(question(&rig), Some((true, false)));
+    rig.see("Did ArtCraft start this picture?");
+}
+
+#[test]
+fn turned_off_the_panel_asks_for_nothing() {
+    let mut rig = Rig::started(Service::start());
+    rig.app.ui.artcraft.on = false;
+    assert!(rig.app.run("window.panel", json!({"panel": ID})).is_err());
+    rig.settle();
+    assert_eq!(rig.service.total(), 0);
+
+    // A workspace can still hold the panel.
+    let mut rig = Rig::ready();
+    let asked = rig.service.total();
+    rig.app.ui.artcraft.on = false;
+    assert!(rig.says("This app does not use ArtCraft now."));
+    assert_eq!(rig.service.total(), asked);
+}
+
+#[test]
+fn a_failed_row_the_person_removed_stays_off_the_list() {
+    let (mut rig, state) = Rig::making();
+    state.send(failed()).unwrap();
+    rig.until("the failure", |rig| matches!(rig.app.artcraft_generate.front, Front::Failed(..)));
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let runtime = &mut rig.app.artcraft_generate;
+    runtime.front = Front::Form;
+    let job = runtime.open.as_mut().unwrap().list.jobs.remove(0);
+    take_job(&mut rig.app, &ctx, job);
+    assert!(rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs.is_empty());
+}
+
+#[test]
+fn removing_the_descriptions_at_sign_out_leaves_only_the_picture() {
+    let (mut rig, state) = Rig::making();
+    let folders = rig.service.folders();
+    let written = || files_in(&folders.records).iter().any(|file| std::fs::read_to_string(file).is_ok_and(|text| text.contains(DESCRIPTION)));
+    assert!(!forget_pictures(&folders, "user_1"), "the picture is not done");
+    assert!(written());
+
+    state.send(rig.service.usual(JOB)).unwrap();
+    rig.see("Your picture is ready.");
+    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    assert!(forget_pictures(&folders, "user_1"));
+    assert!(!written());
+    assert_eq!(rig.service.pictures().len(), 1);
+}
+
+#[test]
+fn records_that_could_not_be_opened_are_opened_again() {
+    let service = Service::start();
+    let records = service.folders().records;
+    std::fs::write(&records, "in the way").unwrap();
+    let mut rig = Rig::started(service);
+    rig.app.run("window.panel", json!({"panel": ID})).unwrap();
+    rig.see("The model list could not be loaded.");
+    std::fs::remove_file(&records).unwrap();
+    rig.click("Try Again");
+    rig.until("the records", |rig| rig.app.artcraft_generate.open.is_some());
+}
+
+#[test]
+fn a_lasting_permission_counts_also_when_the_price_changed() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let quote = rig.app.artcraft_generate.open.as_ref().unwrap().quote.clone().unwrap();
+    *rig.service.price.lock().unwrap() = 6;
+    send(&mut rig.app, &ctx, quote, DESCRIPTION.to_owned(), Some(Term::UntilTurnedOff));
+    rig.see("Generate for 6 credits");
+    rig.until("the permission", |rig| rig.app.artcraft_generate.open.as_ref().unwrap().list.permission.is_some());
+    assert_eq!(rig.service.count(GENERATE), 0);
+}
+
+#[test]
+fn a_picture_another_window_finished_is_told() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    let mut job = open.list.jobs[0].clone();
+    job.state = JobState::Ready { file: rig.service.folder.path().join("picture.png") };
+    let list = Listing { jobs: vec![job], unreadable: 0, permission: None, low_told: None };
+    take_list(&mut rig.app, &ctx, list);
+    assert_eq!(rig.app.artcraft_generate.used.map(|(used, _)| used), Some(5));
+}
+
+#[test]
+fn a_model_that_is_gone_is_kept_and_another_ones_missing_choices_are_filled_in() {
+    let mut rig = Rig::ready();
+    let runtime = &mut rig.app.artcraft_generate;
+    let models = &runtime.open.as_ref().unwrap().models;
+    let offered = runtime.draft.clone();
+    let mut gone = offered.clone();
+    gone.model = Some(ModelKey::new("gone"));
+    convert::complete(&mut gone, models);
+    assert_eq!(gone.model, Some(ModelKey::new("gone")), "the panel asks for another one");
+    assert!(convert::settings(&gone, models).is_none());
+
+    let mut bare = offered.clone();
+    (bare.shape, bare.size) = (None, None);
+    convert::complete(&mut bare, models);
+    assert_eq!((bare.shape, bare.size), (offered.shape, offered.size));
+}

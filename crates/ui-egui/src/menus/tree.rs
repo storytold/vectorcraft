@@ -40,6 +40,9 @@ pub struct Listed {
     pub svg_filters: Vec<String>,
     /// Type › Recent Fonts: the font names in slot order. While the list is empty, a disabled "No Recent Fonts" row shows.
     pub recent_fonts: Vec<String>,
+    /// Whether Window leaves out Generate Image: the window has no ArtCraft account page, or Use ArtCraft in This App is
+    /// off.
+    pub hide_generate_image: bool,
 }
 
 impl Listed {
@@ -53,6 +56,7 @@ impl Listed {
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
             recent_fonts: app.recent_fonts().to_vec(),
+            hide_generate_image: !crate::artcraft_generate::listed(app),
         }
     }
 }
@@ -881,6 +885,9 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             // The web build has no font store to install into.
             #[cfg(not(target_arch = "wasm32"))]
             panels.push(panel("Fonts", crate::panels::FONTS_ID));
+            if !listed.hide_generate_image {
+                panels.push(panel("Generate Image", crate::artcraft_generate::ID));
+            }
             sort_by_localized_label(&mut panels, lang);
             window_items.extend(panels);
             window_items.push(Sep);

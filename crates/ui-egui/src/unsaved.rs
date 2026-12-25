@@ -531,9 +531,32 @@ pub(crate) fn close_discarding(app: &mut VectorcraftApp, i: usize) -> Result<Val
 
 /// File → Close All (`then` = `closeAll`) or Quit (`quit`): ask about documents with unsaved edits, or
 /// finish once none is left. While files are being written it goes on in a later frame: the reply is
-/// `{pending: "saving"}`.
+/// `{pending: "saving"}`. Quit first asks about a picture being made with ArtCraft, before any document
+/// closes: the reply is then `{pending: "generateImageQuit"}`.
 pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> {
-    close_all_then(app, if then == "quit" { Then::Quit } else { Then::CloseAll })
+    if then != "quit" {
+        return close_all_then(app, Then::CloseAll);
+    }
+    refuse_while_picking(app)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::artcraft_generate::asks_to_quit(app) {
+        return Ok(json!({ "pending": "generateImageQuit" }));
+    }
+    close_all_then(app, Then::Quit)
+}
+
+/// Quit, after the person answered that a picture being made does not keep the app open.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn quit_with_picture(app: &mut VectorcraftApp) -> Result<Value, String> {
+    close_all_then(app, Then::Quit)
+}
+
+/// Whether a Quit is under way: it waits for files, asks about a document, or has nothing left to ask. What it asks
+/// before the documents has its answer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn quitting(app: &VectorcraftApp) -> bool {
+    let quits = |then: Then| then.scope() == CloseScope::Quit;
+    app.quits() || app.close_waits.all.is_some_and(quits) || app.closing.as_ref().is_some_and(|closing| quits(closing.then))
 }
 
 /// Must document `d` be asked about before `then`? Quit Without Waiting asks about every modified

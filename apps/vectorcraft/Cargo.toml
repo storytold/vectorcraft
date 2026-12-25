@@ -33,8 +33,17 @@ log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs), and the ArtCraft
-# account service with the Craft apps' shared sign-in (src/host_services.rs).
-craft = { workspace = true, features = ["artcraft-account", "artcraft-ui", "platform-clipboard-system", "suite-account"] }
+# account service with the Craft apps' shared sign-in and the folders of generated pictures (src/host_services.rs).
+craft = { workspace = true, features = [
+    "artcraft-account",
+    "artcraft-account-generate",
+    "artcraft-ui",
+    "platform-clipboard-system",
+    "suite-account",
+] }
+# The system's Pictures folder, for generated pictures (src/host_services.rs). MIT OR Apache-2.0, already in
+# Cargo.lock.
+dirs = "7"
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }

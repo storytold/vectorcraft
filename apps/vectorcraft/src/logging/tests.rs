@@ -39,7 +39,7 @@ fn read(path: &Path) -> String {
 fn no_filter_logs_what_the_http_client_sends_and_receives() {
     use log::{Level, Log as _, Metadata, Record};
     let dir = temp_dir("secrets");
-    for spec in ["trace", "ureq_proto::util=trace,ureq::util=trace", "ureq_proto*=trace,ureq*=trace"] {
+    for spec in ["trace", "ureq_proto::util=trace,ureq::util=trace,ureq::run=trace", "ureq_proto*=trace,ureq*=trace"] {
         let logger = SafeLogger(AppLogger::new(NAMES, Filter::parse(spec), false));
         let path = logger.0.attach_dir(&dir).unwrap();
         let log = |target: &str, level: Level, text: &str| {
@@ -49,10 +49,11 @@ fn no_filter_logs_what_the_http_client_sends_and_receives() {
         assert!(!log("ureq_proto::util", Level::Trace, "raw-bytes"), "{spec}");
         assert!(!log("ureq_proto::util", Level::Debug, "raw-bytes"), "{spec}");
         assert!(!log("ureq::util", Level::Trace, "whole-address"), "{spec}");
-        assert!(log("ureq::util", Level::Debug, "short-address"), "{spec}");
+        assert!(!log("ureq::util", Level::Debug, "short-address"), "{spec}");
+        assert!(log("ureq::run", Level::Debug, "client-state"), "{spec}");
         let written = read(&path);
-        assert!(written.contains("short-address"), "{written}");
-        assert!(!written.contains("raw-bytes") && !written.contains("whole-address"), "{written}");
+        assert!(written.contains("client-state"), "{written}");
+        assert!(!written.contains("raw-bytes") && !written.contains("address"), "{written}");
     }
 }
 

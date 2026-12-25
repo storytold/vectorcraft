@@ -49,6 +49,11 @@ fn every_panel_names_its_controls_and_reports_their_values() {
             if id == super::FONTS_ID {
                 super::fonts::tests::open_sample(&mut app);
             }
+            // This one shows its controls to a person who is signed in.
+            #[cfg(not(target_arch = "wasm32"))]
+            if id == crate::artcraft_generate::ID {
+                crate::artcraft_generate::open_sample(&mut app);
+            }
             let mut panel = Panel::showing(app, move |app, ui| crate::dock::panel_body(app, ui, id));
             panel.frame();
             found.extend(panel.unannounced().into_iter().map(|problem| format!("{id} ({scene}): {problem}")));

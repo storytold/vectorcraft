@@ -60,9 +60,9 @@ pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards",
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
 /// Glyphs needs space for its font controls, recent glyphs, footer and the scrolling grid; Fonts for its tabs, search,
-/// sample controls and the scrolling list.
+/// sample controls and the scrolling list; Generate Image for its scrolling settings and its footer.
 const GLYPHS_MIN_HEIGHT: f32 = 260.0;
-/// The initial Glyphs or Fonts group and icon flyout height, before the user resizes it.
+/// The initial Glyphs, Fonts or Generate Image group and icon flyout height, before the user resizes it.
 const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
@@ -823,6 +823,9 @@ fn show_panel(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String>
     // `window.panel.close`, which also closes the panel of a plug-in that is gone.
     if let Some(id) = crate::panels::plugin_panel::parse(panel) {
         crate::panels::plugin_panel::check_panel_plugin(id)?;
+    }
+    if panel == crate::artcraft_generate::ID && !crate::artcraft_generate::listed(app) {
+        return Err("Generate Image needs Use ArtCraft in This App, on Preferences › ArtCraft Account".into());
     }
     if app.ui.screen_mode >= 3 {
         return Err("panels can't be shown in Presentation Mode".into());
@@ -1667,6 +1670,8 @@ pub(crate) fn floating_size(panel: &str) -> egui::Vec2 {
         // object's Object page, whose longer sliders sit under their labels at this width, down to the Export 3D Object
         // button. A shorter dock area caps the window at its height, and the panel scrolls.
         crate::panels::three_d::ID => egui::vec2(310.0, 900.0),
+        // Tall enough to show the settings, a few recent pictures and Generate, which stays at the panel's end.
+        crate::artcraft_generate::ID => egui::vec2(300.0, 640.0),
         _ => egui::vec2(260.0, 360.0),
     }
 }
@@ -1805,7 +1810,7 @@ impl PanelSpecs<String> for Specs {
         }
         // A toolbar's column is as wide as its grid's steps; other panels use their minimum width, and a
         // list panel at least LIST_PANEL_MIN_HEIGHT tall.
-        let browser = panel == "glyphs" || panel == crate::panels::FONTS_ID;
+        let browser = panel == "glyphs" || panel == crate::panels::FONTS_ID || panel == crate::artcraft_generate::ID;
         let height = if browser {
             GLYPHS_MIN_HEIGHT
         } else if LIST_PANELS.contains(&panel.as_str()) {
@@ -1820,8 +1825,9 @@ impl PanelSpecs<String> for Specs {
         };
         let spec =
             if browser { spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT)) } else { spec };
-        // The Fonts panel pads its own parts and draws its rules to the group's edges.
-        let spec = if panel == crate::panels::FONTS_ID { spec.body_pad(Pad::None) } else { spec };
+        // The Fonts and Generate Image panels pad their own parts and draw their rules to the group's edges.
+        let pads_itself = panel == crate::panels::FONTS_ID || panel == crate::artcraft_generate::ID;
+        let spec = if pads_itself { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),
