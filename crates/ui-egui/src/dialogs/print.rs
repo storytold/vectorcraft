@@ -3370,7 +3370,7 @@ mod plate_cache_tests {
         if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
             && let TextKind::Area { frame } = &mut text.kind
         {
-            *frame = vectorcraft_doc::PathData::from_bezpath(&craft_geom::Shape::to_path(&DRect::new(0.0, 0.0, 170.0, 500.0), 0.1));
+            *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&DRect::new(0.0, 0.0, 170.0, 500.0), 0.1));
         }
         doc.type_measured.set(0);
         let shown = app.session.doc().unwrap().doc.clone();

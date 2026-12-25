@@ -348,7 +348,8 @@ mod tests {
     /// its second point and keeps the open document from being laid out in the fonts now.
     #[test]
     fn the_code_has_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
-        use vectorcraft_doc::{NodeId, NodeKind, PathData, TextKind};
+        use craft_geom::PathData;
+        use vectorcraft_doc::{NodeId, NodeKind, TextKind};
         use vectorcraft_engine::ViewInfo;
         use vectorcraft_engine::tools::{PointerEvent, PointerKind};
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
