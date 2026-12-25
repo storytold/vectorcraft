@@ -393,6 +393,55 @@ fn dashes_follow_arc_length_and_join_across_the_start_of_closed_paths() {
     assert!(dash(&line(0.0, 1e6), &dashed(&[0.001, 0.001], 0.0)).is_none());
 }
 
+/// kurbo's search for the end of the dash never ends on a curve this long.
+#[test]
+fn a_far_curve_is_dashed_by_its_length() {
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((4e13, 0.0), (8e13, 0.0), (4e14, 0.0));
+    let d = dash(&curve, &dashed(&[2e14, 3e14], 0.0)).unwrap();
+    assert_eq!(moves(&d.path), 1);
+    let end = d.path.segments().last().unwrap().end();
+    assert!(near(end.x / 2e14, 1.0, 1e-9), "{end:?}");
+    // A coordinate that is not finite leaves the whole line solid.
+    curve.curve_to((f64::NAN, 0.0), (5e14, 0.0), (6e14, 0.0));
+    assert!(dash(&curve, &dashed(&[2e14, 3e14], 0.0)).is_none());
+    // With coordinates whose squares overflow, a pattern in points is far too fine to draw.
+    let huge = kurbo::Affine::scale(1e200) * kurbo::Circle::new(Point::ZERO, 1.0).to_path(0.1);
+    assert!(dash(&huge, &dashed(&[12.0], 0.0)).is_none());
+}
+
+/// kurbo's points on this curve are not numbers: their sums pass the largest one.
+#[test]
+fn a_curve_near_the_largest_number_is_dashed_at_real_points() {
+    let mut curve = BezPath::new();
+    curve.move_to((-8e307, 0.0));
+    curve.curve_to((-7e307, 0.0), (7e307, 0.0), (8e307, 0.0));
+    let d = dash(&curve, &dashed(&[5e307, 5e307], 0.0)).unwrap();
+    let ends: Vec<f64> = d.path.segments().flat_map(|s| [s.start().x / 1e307, s.end().x / 1e307]).collect();
+    assert_eq!(ends.len(), 4, "{ends:?}");
+    for (end, want) in ends.iter().zip([-8.0, -3.0, 2.0, 7.0]) {
+        assert!(near(*end, want, 1e-9), "{ends:?}");
+    }
+    let dots = dash(&curve, &dashed(&[0.0, 1e308], -8e307)).unwrap().dots;
+    assert!(matches!(dots[..], [dot] if near(dot.at.x / 1e307, 0.0, 1e-9) && near(dot.dir.x, 1.0, 1e-9)), "{dots:?}");
+}
+
+/// The dots on short lines far out point along them, down the first and back up the second.
+#[test]
+fn dots_on_short_lines_far_out_follow_them() {
+    let mut path = BezPath::new();
+    path.move_to((1e200, 0.0));
+    path.line_to((1e200, 10.0));
+    path.line_to((1e200, -5.0));
+    let dots = dash(&path, &dashed(&[0.0, 3.0], 0.0)).unwrap().dots;
+    let want = [(0.0, 1.0), (3.0, 1.0), (6.0, 1.0), (9.0, 1.0), (8.0, -1.0), (5.0, -1.0), (2.0, -1.0), (-1.0, -1.0), (-4.0, -1.0)];
+    assert_eq!(dots.len(), want.len(), "{dots:?}");
+    for (dot, (y, dir)) in dots.iter().zip(want) {
+        assert!(near(dot.at.y, y, 1e-9) && near(dot.dir.x, 0.0, 1e-9) && near(dot.dir.y, dir, 1e-9), "{dot:?}, not at {y}");
+    }
+}
+
 /// The dashes of `d` as (start x, end x), for dashes along the x axis.
 fn spans_x(d: &Dashed) -> Vec<(f64, f64)> {
     let mut out = vec![];

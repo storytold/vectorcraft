@@ -2939,6 +2939,68 @@ fn a_black_and_white_colorized_image_reduced_from_its_full_pixels_is_smoothed() 
     }
 }
 
+/// Colorized images marked pixelated keep hard pixels magnified, a grey one too, and drawn reduced
+/// they are drawn as images that aren't marked: from a mip or smoothed, so a dither shows its
+/// tone, and stacked on their grid with the others of it. With hard image masks off (the import's
+/// page checks) the mark changes nothing.
+#[test]
+fn a_colorized_image_marked_pixelated_draws_reduced_as_one_that_is_not() {
+    let checker = |odd: usize, dark: u8| (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == odd { dark } else { 255 }).collect::<Vec<u8>>();
+    let two = |dark: u8, marked: bool| {
+        let mut d = doc_of(ImageBlob::new("image/png", gray_png_of(64, 64, checker(0, dark))), Some(Paint::solid(Color::BLACK)), (64, 64), 1.0);
+        // The other pixels of the grid in another ink: no gaps show between the two.
+        d.images.insert("other".into(), ImageBlob::new("image/png", gray_png_of(64, 64, checker(1, dark))));
+        let last = d.layers[0].children().unwrap().last().unwrap().clone();
+        let NodeKind::Image(im) = &last.kind else { panic!("the image is on top") };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(ImageObject { key: "other".into(), ..(**im).clone() })));
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        let other = d.insert(Some(d.layers[0].id), usize::MAX, n).unwrap();
+        for id in [last.id, other] {
+            d.node_mut(id).unwrap().extras_mut().pixelated = marked;
+        }
+        d
+    };
+    let draw = |dark: u8, marked: bool, view: Affine, opts: &RenderOptions| Renderer::new().render(&two(dark, marked), 40, 20, view, opts).pixels;
+    for image_mips in [false, true] {
+        let opts = RenderOptions { image_mips, ..Default::default() };
+        for scale in [0.25, 0.6] {
+            let view = Affine::scale(scale);
+            assert!(draw(0, true, view, &opts) == draw(0, false, view, &opts), "reduced to {scale}, mips {image_mips}: as unmarked");
+        }
+        let (large, soft) = (Affine::scale(3.0), RenderOptions { hard_image_masks: false, ..opts.clone() });
+        let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+        assert!(draw(64, false, large, &opts) != draw(64, false, large, &nearest), "grey plates, not marked: smoothed");
+        assert!(draw(64, true, large, &opts) == draw(64, true, large, &nearest), "grey plates, marked: hard");
+        assert!(draw(64, true, large, &soft) == draw(64, false, large, &soft), "page checks: the mark changes nothing");
+        assert!(draw(0, true, large, &soft) == draw(0, false, large, &soft), "page checks of stencils: the mark changes nothing");
+    }
+}
+
+/// The pieces of a colorized image warped with Anti-Alias off keep hard pixels drawn reduced too:
+/// each piece has its own scale, and some would be smoothed beside others that aren't.
+#[test]
+fn the_pieces_of_a_pixelated_colorized_warp_keep_hard_pixels_drawn_reduced() {
+    let checker = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 64 } else { 255 }).collect();
+    let flat = doc_of(ImageBlob::new("image/png", gray_png_of(64, 64, checker)), Some(Paint::solid(Color::BLACK)), (64, 64), 1.0);
+    let warped = |pixelated: bool, masked: bool| {
+        let mut d = flat.clone();
+        let n = d.layers[0].children().unwrap()[1].clone();
+        let NodeKind::Image(im) = &n.kind else { panic!("the image is on top") };
+        let pieces = vectorcraft_doc::live::mesh_warp_image(&n, im, &|p| p, 2, pixelated, masked);
+        d.remove(n.id).unwrap();
+        d.insert(Some(d.layers[0].id), 1, pieces).unwrap();
+        d
+    };
+    let opts = RenderOptions::default();
+    let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+    let draw = |d: &Document, opts: &RenderOptions| Renderer::new().render(d, 40, 20, Affine::scale(0.6), opts).pixels;
+    for masked in [false, true] {
+        let (marked, plain) = (warped(true, masked), warped(false, masked));
+        assert!(draw(&marked, &opts) == draw(&marked, &nearest), "masked {masked}: hard pixels");
+        assert!(draw(&plain, &opts) != draw(&plain, &nearest), "masked {masked}: smoothed with Anti-Alias on");
+    }
+}
+
 /// Whether an image is drawn magnified holds however much more one way is stretched than the
 /// other: the smaller stretch decides.
 #[test]

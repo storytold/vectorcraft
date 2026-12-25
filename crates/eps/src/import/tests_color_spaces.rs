@@ -40,8 +40,9 @@ fn selecting_a_color_space_counts_what_it_reads() {
         ("[s]", (Some("undefined"), LONG_OPS, text)),
         ("[n]", (Some("undefined"), LONG_OPS, 0)),
         ("n", (Some("undefined"), LONG_OPS, 0)),
-        ("[/Separation s /DeviceGray {}]", (None, LONG_OPS, text)),
-        ("[/Separation n /DeviceGray {}]", (None, LONG_OPS, 0)),
+        // The paint names a single ink's swatch: a second copy of its name.
+        ("[/Separation s /DeviceGray {}]", (None, 2 * LONG_OPS, text)),
+        ("[/Separation n /DeviceGray {}]", (None, 2 * LONG_OPS, 0)),
         ("[/DeviceN [s n] /DeviceGray {}]", (None, 2 * LONG_OPS, text)),
         ("[/DeviceN 1048576 array /DeviceGray {}]", (None, LONG_OPS, 0)),
         // 33 inks are one too many: none of their names is read.
