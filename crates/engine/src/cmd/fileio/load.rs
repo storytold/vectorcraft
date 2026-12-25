@@ -1851,6 +1851,7 @@ fn open_loaded(
         warnings,
         restored,
         converted,
+        preview_only,
         native_pdf_compatible,
         native_has_preview,
         svg_physical_size,
@@ -1940,6 +1941,7 @@ fn open_loaded(
     st.import_losses = losses;
     st.links_from = read_from;
     st.opened_text_as = text_as;
+    st.preview_only = preview_only;
     // Pages opened as links show the file's own text, and a PDF part that can't be read may leave
     // the editor's copy alone.
     st.opened_from_pdf_content = format.id == "pdf" && !restored && !editing_data && !editor_copy && !opts.link_pages;

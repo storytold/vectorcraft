@@ -7341,14 +7341,17 @@ fn pen(phase: egui::TouchPhase, pos: Pos2, force: f32) -> Vec<egui::Event> {
     }
 }
 
-/// An app with an 800 × 600 document whose host reads the pen itself (`Services::pen`), after its
-/// first frame, with the pointer in the window.
+/// An app with an 800 × 600 document whose host reads the pen itself, after its first frame, with the
+/// pointer in the window. The app (`Services::pen`) and the runtime's pointer feed, which pairs each
+/// reading with a move, share the pen as in the hosts, so its pressure reaches the tools.
 fn pen_app() -> (VectorcraftApp, craft::ui::runtime::pen::PenSource, egui::Context) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let stylus = craft::ui::runtime::pen::PenSource::default();
-    app.services.pen = Some(stylus.clone());
+    let spec = crate::stylus::share_pen(craft::ui::testing::install_spec(), &mut app.services, Some(stylus.clone()));
+    let ctx = egui::Context::default();
+    craft::ui::shell::embed::install(&ctx, spec, &crate::ui_fonts()).expect("the runtime installs");
+    crate::testing::install(&ctx);
     app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    let ctx = crate::testing::ui_context();
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))]);
     (app, stylus, ctx)
 }
@@ -7534,15 +7537,7 @@ fn a_tablet_readers_eraser_end_selects_the_eraser_and_the_tip_brings_back_the_to
 /// full pressure than at 0.2.
 #[test]
 fn a_tablet_readers_pressure_sets_a_calligraphic_strokes_width() {
-    // The host shares the reader's source with the runtime's pointer feed, which pairs each reading with a move.
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let stylus = craft::ui::runtime::pen::PenSource::default();
-    let spec = crate::stylus::share_pen(craft::ui::testing::install_spec(), &mut app.services, Some(stylus.clone()));
-    let ctx = egui::Context::default();
-    craft::ui::shell::embed::install(&ctx, spec, &crate::ui_fonts()).expect("the runtime installs");
-    crate::testing::install(&ctx);
-    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+    let (mut app, stylus, ctx) = pen_app();
     let feed = crate::stylus::pen_feed(stylus);
     let params = json!({"size": 10, "roundness": 100, "angle": 0, "variation": [0, 0, 8], "modes": ["fixed", "fixed", "pressure"]});
     let name = app.run("brush.new", json!({"type": "calligraphic", "name": "Pen", "params": params})).unwrap()["name"].clone();
