@@ -1173,7 +1173,7 @@ fn a_transform_of_the_art_after_a_shadow_keeps_its_reference_point_in_the_group(
         let last = list.last().unwrap();
         assert_eq!(last.params["patterns"], true, "{before:?}");
         let b = Rect::new(10.0, 10.0, 30.0, 40.0);
-        let reference = crate::raster::reference_box(b, &crate::raster::geometry_params(list, last, None, 7), 7);
+        let reference = crate::raster::reference_box(b, &crate::raster::geometry_params(list, last, None, 7), 7, Affine::IDENTITY);
         assert!(rects_near(&[reference], &[Rect::new(10.0, 10.0, 30.0 + room, 40.0)]), "{before:?}: {reference:?}");
     }
 }
