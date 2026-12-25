@@ -100,10 +100,13 @@ pub(crate) fn length_of(fields: &DialogFields, key: &str, default: f64) -> f64 {
     fields.number(key).or_else(|| fields.text(key).and_then(|text| Unit::Points.parse(text))).unwrap_or(default)
 }
 
-/// The set-time rule of a number a custom row keeps under `key`: a number as it is, a text as the points of the length
-/// it reads as ([`length_of`]). Refuses any other value.
+/// The points `value` gives: a number as it is, a text as the length it reads as ([`length_of`]).
+pub(crate) fn length_value(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| Unit::Points.parse(value.as_str()?))
+}
+
+/// The set-time rule of a length a custom row keeps under `key` ([`length_value`]). Refuses any other value.
 pub(crate) fn set_length(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    let number = value.as_f64().or_else(|| Unit::Points.parse(value.as_str()?));
-    fields.set(key, number.ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    fields.set(key, length_value(&value).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
     Ok(())
 }
