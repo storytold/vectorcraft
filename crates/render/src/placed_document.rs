@@ -979,7 +979,7 @@ impl Renderer {
             mask_source: mask_source.as_ref().or(f.mask_source),
             ..*f
         };
-        let inputs = self.doc_inputs.take();
+        let inputs = std::mem::take(&mut self.doc_inputs);
         draw(self, &frame);
         // What was found for these documents is found by their addresses, which other documents can
         // take once these are dropped.

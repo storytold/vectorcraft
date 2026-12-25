@@ -1127,7 +1127,15 @@ impl Renderer {
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
         let whole_color = separations.is_some() && draws_from_whole_color(effects::outer_effects(a));
-        let symbols = if whole_color { f.bitmap_source.unwrap_or(f.symbols) } else { f.symbols };
+        // 3D art is made in the object's own colors, whose shading then separates as it prints.
+        let three_d = separations.is_some() && !whole_color && self.separates_art(f, a, cache);
+        let symbols = if whole_color {
+            f.bitmap_source.unwrap_or(f.symbols)
+        } else if three_d {
+            f.unseparated.unwrap_or(f.symbols)
+        } else {
+            f.symbols
+        };
         let mut art = self.fx_art(symbols, a, cache);
         // The dots of Vector Halftone and the marks of Crop Marks are drawn as they are, in the
         // object's own inks, so the visible plates map them here.
@@ -1138,13 +1146,17 @@ impl Renderer {
         {
             // Symbol effects outline their type before drawing, so live foreground
             // restoration cannot reach it. Evaluate from source inks before separating.
-            let source = f.unseparated.and_then(|symbols| {
+            let source = f.unseparated.filter(|_| !three_d).and_then(|symbols| {
                 matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (symbols, source))).flatten()
             });
             let (made, warnings) = FxArtWarnings::capture(|| match source {
                 Some((symbols, source)) => {
                     let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
+                }
+                None if three_d => {
+                    let placed = crate::placed_document::shown_resources(symbols, a);
+                    crate::proof::generated_three_d(placed.as_deref().unwrap_or(f.doc), f.opts, &art, true)
                 }
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
                 None => crate::proof::generated_black(f.doc, proof, &art),

@@ -894,6 +894,12 @@ impl Renderer {
             let _mode = mode.enter();
             return self.draw_arc_body(ctx, &Frame { opts: &opts, ..*f }, a);
         }
+        if self.leaves_stroke_color(a) {
+            self.stroke_colored = false;
+            self.draw_arc_body(ctx, f, a);
+            self.stroke_colored = true;
+            return;
+        }
         // Fast path for plain paths: cached geometry, opacity folded into the paint.
         // A blend mode on a single plain fill applies per draw (exact for one paint operation);
         // a blend layer would composite the whole viewport.
@@ -959,6 +965,12 @@ impl Renderer {
 
     pub(crate) fn draw_node(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, force: bool) {
         if !force && (!n.visible || f.opts.hidden.contains(&n.id)) {
+            return;
+        }
+        if self.leaves_stroke_color(n) {
+            self.stroke_colored = false;
+            self.draw_node(ctx, f, n, force);
+            self.stroke_colored = true;
             return;
         }
         // A cancelled export stops drawing; whoever asked for the picture drops it (see `cancel`).
@@ -1146,7 +1158,18 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let (background, fill, stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                let (mut background, mut fill, mut stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                // The parts of a clipping path in its own colors: those without a 3D effect of
+                // their own separate here.
+                if let Some(clip) = children.first()
+                    && self.separates_art(f, clip, true)
+                {
+                    for part in [&mut background, &mut fill, &mut stroke].into_iter().flatten() {
+                        if let Some(made) = self.separated_arts(f, f.doc, std::slice::from_ref(part), true).0.pop() {
+                            *part = made;
+                        }
+                    }
+                }
                 let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
                 if let Some(background) = &background {
                     self.draw_clip_part(ctx, f, background, &mut shared);
@@ -1233,12 +1256,13 @@ impl Renderer {
                     // The instance draws when the frame has room for its art's objects; a symbol
                     // with 9-slice guides is placed cell by cell (`Self::sliced_art`).
                     let mut used = self.symbol_nodes;
+                    let repainted = self.repaints_three_d(f, n, symbol);
+                    let art = f.source_symbol(symbol).filter(|_| repainted).map_or(&sym.art, |source| &source.art);
                     let placed = match f.doc.symbol_slice_map(symbol, *xf) {
-                        Some(m) => self.sliced_art(f.doc, &sym.art, &m, *xf, n, &mut used),
+                        Some(m) => self.sliced_art(f.doc, art, &m, *xf, n, &mut used),
                         None => {
-                            let count = sym.art.count() as u64;
-                            let placed =
-                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, None, Some(n)), count));
+                            let count = art.count() as u64;
+                            let placed = vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(art, *xf, None, Some(n)), count));
                             if placed.is_some() {
                                 self.note_symbols_admitted(count);
                             }
@@ -1246,6 +1270,13 @@ impl Renderer {
                         }
                     };
                     self.symbol_nodes = used;
+                    let placed = placed.map(|(art, kept)| {
+                        if !repainted {
+                            return (art, kept);
+                        }
+                        let (mut made, all) = self.separated_arts(f, f.doc, std::slice::from_ref(&art), kept);
+                        (made.pop().unwrap_or(art), all)
+                    });
                     if let Some((art, kept)) = placed {
                         let original = f
                             .source_symbol(symbol)
@@ -1271,6 +1302,25 @@ impl Renderer {
             // The canvas draws ruler guides over the art; the renderer draws nothing for them.
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// Whether `n` is a symbol instance in brush art in its stroke's color ([`Self::stroke_colored`])
+    /// that draws its symbol's art in the document's colors: it has no fill, which would stain that
+    /// art with the stroke's color.
+    fn leaves_stroke_color(&self, n: &Node) -> bool {
+        self.stroke_colored && matches!(n.kind, NodeKind::SymbolInstance { .. }) && vectorcraft_doc::symbol_overrides::stain(n).is_none()
+    }
+
+    /// Whether frame `f` of Separations Preview draws 3D art of the symbol named `symbol` that the
+    /// paints of its instance `n` change. The instance keeps its own colors then
+    /// ([`Self::separates_art`]): they reach the art before its 3D effects, and the placed art is
+    /// separated.
+    fn repaints_three_d(&mut self, f: &Frame, n: &Node, symbol: &str) -> bool {
+        !f.opts.outline
+            && !self.stroke_colored
+            && f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
+            && crate::node_checks::repaints_symbol(n)
+            && self.doc_inputs(f.doc).three_d.symbol(symbol)
     }
 
     fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[(Rect, f64)]>> {

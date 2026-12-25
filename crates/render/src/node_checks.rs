@@ -1,3 +1,7 @@
+use std::collections::BTreeSet;
+
+use vectorcraft_doc::swatches::{node_paints, override_paints};
+
 use super::{Affine, AppearanceItem, Arc, Document, Node, NodeKind, Rect, StrokeLayer, brush_fx, effects};
 
 /// Most pixels from the origin that a shape handed to the rasterizer may reach, or a stroke be
@@ -208,6 +212,124 @@ pub(crate) fn holds_type_path_three_d(n: &Node) -> bool {
     let mut holds = false;
     n.walk(&mut |c| holds |= type_path_with_effects(c).is_some_and(|p| measures_three_d(&p)));
     holds
+}
+
+/// Does `n` have a visible 3D effect of its own, on the object or on one of its fills and strokes?
+pub(crate) fn has_three_d(n: &Node) -> bool {
+    effects::has_revolve(n) || effects::has_solid(n)
+}
+
+/// Is `n` drawn through art made from it and from the objects in it: art its effects make, or its
+/// evaluation as a live object or by a Pathfinder effect, or a symbol's art that its paints change?
+pub(crate) fn drawn_through_art(n: &Node) -> bool {
+    crate::fx::has_object_fx(n) || vectorcraft_doc::live::is_drawn_live(n) || effects::has_pathfinder(n) || repaints_symbol(n)
+}
+
+/// Is `n` a symbol instance whose own paints, or the color a Repeater samples for it, change its
+/// symbol's art?
+pub(crate) fn repaints_symbol(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (n.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::repaints(n))
+}
+
+/// The 3D effects that the art made from an object can hold ([`HeldThreeD::of`]).
+#[derive(Default)]
+pub(crate) struct HeldThreeD {
+    /// Whether the object, an object in it, or the type path of type in it has a 3D effect.
+    effect: bool,
+    /// The names of the symbols that instances and inline graphics in it show.
+    symbols: Vec<String>,
+    /// The names of the patterns that the objects in it paint with.
+    patterns: Vec<String>,
+    /// Whether an envelope in it makes the tiles of pattern fills part of its art (Distort Pattern
+    /// Fills).
+    bends_tiles: bool,
+}
+
+impl HeldThreeD {
+    pub(crate) fn of(n: &Node) -> Self {
+        let mut held = Self::default();
+        n.walk(&mut |c| {
+            held.effect |= has_three_d(c) || type_path_with_effects(c).is_some_and(|p| has_three_d(&p));
+            match &c.kind {
+                NodeKind::SymbolInstance { symbol, .. } => held.symbols.push(symbol.clone()),
+                NodeKind::Text(t) => held.symbols.extend(t.runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.clone()))),
+                NodeKind::Envelope { options, .. } => held.bends_tiles |= options.patterns(),
+                _ => {}
+            }
+            held.patterns.extend(node_paints(c).chain(override_paints(c)).filter_map(|p| match p {
+                vectorcraft_color::Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                _ => None,
+            }));
+        });
+        held
+    }
+
+    /// About how many bytes this takes.
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.symbols.iter().chain(&self.patterns).map(|s| size_of::<String>() + s.len()).sum::<usize>()
+    }
+
+    /// Whether the art holds a 3D effect, when that does not depend on the document's symbols and
+    /// patterns; `None` when [`ThreeDDefinitions::held_by`] tells.
+    pub(crate) fn alone(&self) -> Option<bool> {
+        if self.effect {
+            return Some(true);
+        }
+        (self.symbols.is_empty() && !(self.bends_tiles && !self.patterns.is_empty())).then_some(false)
+    }
+}
+
+/// The symbols and patterns of a document whose art holds a 3D effect, by name.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct ThreeDDefinitions {
+    /// The symbols whose art holds one, in it or in the symbols it shows.
+    symbols: BTreeSet<String>,
+    /// The patterns whose tiles hold one, in them, in the symbols they show or in the patterns they
+    /// paint with.
+    patterns: BTreeSet<String>,
+    /// The symbols that paint with one of `patterns`, in their art or in the symbols it shows.
+    painting: BTreeSet<String>,
+}
+
+impl ThreeDDefinitions {
+    pub(crate) fn of(doc: &Document) -> Self {
+        let symbols: Vec<(&str, HeldThreeD)> = doc.symbols.iter().map(|s| (s.name.as_str(), HeldThreeD::of(&s.art))).collect();
+        let patterns: Vec<(&str, HeldThreeD)> =
+            doc.patterns.iter().flat_map(|p| p.art.iter().map(move |a| (p.name.as_str(), HeldThreeD::of(a)))).collect();
+        let mut found = Self::default();
+        // Each round finds the art that shows what the rounds before it found.
+        loop {
+            let mut more = false;
+            for (name, held) in &symbols {
+                more |= !found.symbols.contains(*name) && found.held_by(held) && found.symbols.insert((*name).to_string());
+                more |= !found.painting.contains(*name) && found.painted_in(held) && found.painting.insert((*name).to_string());
+            }
+            for (name, held) in &patterns {
+                let holds = !found.patterns.contains(*name) && (found.held_by(held) || found.painted_in(held));
+                more |= holds && found.patterns.insert((*name).to_string());
+            }
+            if !more {
+                return found;
+            }
+        }
+    }
+
+    /// Whether the art of the symbol named `name` holds a 3D effect.
+    pub(crate) fn symbol(&self, name: &str) -> bool {
+        self.symbols.contains(name)
+    }
+
+    /// Whether the art made from an object that holds `held` holds a 3D effect: one of its own, of a
+    /// symbol it shows, or of a pattern tile when an envelope in it makes tiles part of its art.
+    pub(crate) fn held_by(&self, held: &HeldThreeD) -> bool {
+        held.effect || held.symbols.iter().any(|s| self.symbols.contains(s)) || (held.bends_tiles && self.painted_in(held))
+    }
+
+    /// Whether `held` paints with a pattern whose tiles hold a 3D effect, in it or in the symbols it
+    /// shows.
+    fn painted_in(&self, held: &HeldThreeD) -> bool {
+        held.patterns.iter().any(|p| self.patterns.contains(p)) || held.symbols.iter().any(|s| self.painting.contains(s))
+    }
 }
 
 /// The type path `n` draws behind its characters, as a path ([`Node::type_path_shape`]), when

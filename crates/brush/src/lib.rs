@@ -1677,6 +1677,18 @@ fn with_stroke_settings<'a>(brush: &'a Brush, stroke: &StrokeLayer) -> std::borr
     brush.with_stroke_options(&stroke.brush_options).map_or(std::borrow::Cow::Borrowed(brush), std::borrow::Cow::Owned)
 }
 
+/// Whether the art `brush` draws for `stroke` takes the stroke's color: under a colorization, and
+/// always for a calligraphic or bristle brush. Otherwise the art keeps its own colors.
+pub fn takes_stroke_color(brush: &Brush, stroke: &StrokeLayer) -> bool {
+    kind_takes_stroke_color(&with_stroke_settings(brush, stroke).kind, stroke)
+}
+
+/// [`takes_stroke_color`] for a brush whose `kind` has the stroke's own settings.
+fn kind_takes_stroke_color(kind: &BrushKind, stroke: &StrokeLayer) -> bool {
+    matches!(stroke.paint, Paint::Solid { .. })
+        && (kind.colorization() != Colorization::None || matches!(kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)))
+}
+
 fn stroke_weight(stroke: &StrokeLayer) -> f64 {
     if stroke.width > 0.0 { stroke.width } else { 1.0 }
 }
@@ -1737,8 +1749,7 @@ fn stroke_pieces_at(
             attribute(Arc::make_mut(child), sources, mode);
         }
     }
-    let uses_color = matches!(stroke.paint, Paint::Solid { .. })
-        && (colorization != Colorization::None || matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)));
+    let uses_color = kind_takes_stroke_color(&brush.kind, stroke);
     let sources = vectorcraft_doc::symbol_overrides::paint_sources(&stroke.paint, &stroke.source_inks);
     for n in &mut out {
         if uses_color {

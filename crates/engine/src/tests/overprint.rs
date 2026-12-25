@@ -1,9 +1,12 @@
 //! Overprint per fill and stroke (`object.setOverprint`, `attributes.info`), its preview, the
 //! legacy Overprint Black list, and Edit → Edit Colors → Overprint Black.
 
+use std::sync::Arc;
+
 use craft_geom::Affine;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind};
 use vectorcraft_render::{RenderOptions, Renderer};
 
 use crate::*;
@@ -376,4 +379,269 @@ fn classic_3d_black_overprint_shades_on_the_black_plate() {
     let (mut over, mut black) = (over, black);
     assert!(pdf_overprints(&mut over) > 0, "the black is written overprinting");
     assert_eq!(pdf_overprints(&mut black), 0);
+}
+
+/// A 100 pt square CMYK page with the spot inks Red Ink and Blue Ink.
+fn spot_page() -> Document {
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    for name in ["Red Ink", "Blue Ink"] {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(spot_of(name)), global: true, spot: true });
+    }
+    d
+}
+
+fn spot_of(name: &str) -> Color {
+    if name == "Red Ink" { Color::cmyk(0.0, 0.9, 0.8, 0.0) } else { Color::cmyk(1.0, 0.6, 0.0, 0.0) }
+}
+
+/// Full spot ink `name` of [`spot_page`].
+fn spot(name: &str) -> Paint {
+    Paint::Solid { color: spot_of(name), swatch: Some(name.into()), tint: 1.0 }
+}
+
+/// A square from (30, 35) to (60, 65) filled with `fill`, and with `effect` when it is given.
+fn square(d: &mut Document, fill: Paint, effect: Option<&str>) -> Node {
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 35.0, 60.0, 65.0));
+    let mut n = Node::path(d.alloc_id(), path, Appearance::basic(fill, Paint::None, 0.0));
+    n.appearance.effects.extend(effect.map(|id| Effect { id: id.into(), params: json!({}), visible: true }));
+    n
+}
+
+fn page_with(mut d: Document, n: Node) -> Document {
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    d
+}
+
+/// Every plate of `doc` ([`spot_page`]) in Separations Preview is the plate that separations print,
+/// and together they show the art. Returns the pixels with ink on each plate.
+fn previews_as_printed(doc: &Document, what: &str) -> std::collections::BTreeMap<&'static str, usize> {
+    let mut inked = std::collections::BTreeMap::new();
+    for name in ["Cyan", "Magenta", "Yellow", "Black", "Red Ink", "Blue Ink"] {
+        let shown = plate(doc, name);
+        let printed = vectorcraft_pdf::plate_document(doc, &vectorcraft_pdf::PrintSettings::default(), name);
+        let mut r = Renderer::new();
+        r.threads = 0;
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), overprint_preview: true, ..Default::default() };
+        let page = r.render(&printed, 100, 100, Affine::IDENTITY, &opts);
+        // The seams between the faces of a solid may round differently.
+        let off = shown.iter().enumerate().filter(|(i, v)| v.abs_diff(page.pixel(*i as u32 % 100, *i as u32 / 100)[0]) > 8).count();
+        assert!(off < 100, "{what}: {off} pixels of the {name} plate differ from the printed plate");
+        inked.insert(name, shown.iter().filter(|v| **v < 250).count());
+    }
+    assert!(inked.values().any(|n| *n > 300), "{what}: the art is drawn: {inked:?}");
+    inked
+}
+
+/// A 3D object shades its own inks, which then separate: a spot fill's shaded faces are process
+/// mixes, and no ink that the art does not use shows (#15093).
+#[test]
+fn separations_preview_shows_3d_art_on_the_plates_it_prints_on() {
+    for effect in ["threeD.extrude", "threeD.revolve", "threeD.inflate", "threeD.rotate", "threeD.classicExtrude"] {
+        let mut d = spot_page();
+        let n = square(&mut d, spot("Red Ink"), Some(effect));
+        let inked = previews_as_printed(&page_with(d, n), effect);
+        assert_eq!(inked["Blue Ink"], 0, "{effect}: the unused ink is blank");
+    }
+    let mut d = spot_page();
+    let n = square(&mut d, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some("threeD.extrude"));
+    let inked = previews_as_printed(&page_with(d, n), "black ink");
+    assert_eq!((inked["Red Ink"], inked["Blue Ink"]), (0, 0), "black art uses no spot ink");
+}
+
+/// Art that holds a 3D object separates once its effects or its evaluation have drawn that object
+/// in its own inks: a 3D effect on a fill, in a group with an effect, in a blend, and in a symbol
+/// whose instance has an effect or a fill of its own.
+#[test]
+fn separations_preview_separates_3d_art_inside_other_live_art() {
+    let extrude = "threeD.extrude";
+    let moved = || Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
+    let symbol = |d: &mut Document| {
+        let art = Arc::new(square(d, spot("Red Ink"), Some(extrude)));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Block".into(), art });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Block".into(), xf: Affine::IDENTITY })
+    };
+    type Case<'a> = (&'a str, Box<dyn Fn(&mut Document) -> Node + 'a>);
+    let cases: [Case<'_>; 5] = [
+        (
+            "a fill",
+            Box::new(|d| {
+                let mut n = square(d, spot("Red Ink"), None);
+                n.appearance.fill_mut().unwrap().effects.push(Effect { id: extrude.into(), params: json!({}), visible: true });
+                n
+            }),
+        ),
+        (
+            "a group",
+            Box::new(|d| {
+                let member = square(d, spot("Red Ink"), Some(extrude));
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+                group.appearance.effects.push(moved());
+                group
+            }),
+        ),
+        (
+            "a blend",
+            Box::new(|d| {
+                let keys = [square(d, spot("Red Ink"), Some(extrude)), square(d, spot("Red Ink"), Some(extrude))];
+                Node::new(d.alloc_id(), NodeKind::Blend { children: keys.map(Arc::new).to_vec(), spec: Default::default() })
+            }),
+        ),
+        (
+            "a symbol instance with an effect",
+            Box::new(|d| {
+                let mut n = symbol(d);
+                n.appearance.effects.push(moved());
+                n
+            }),
+        ),
+        (
+            "a symbol instance with a fill",
+            Box::new(|d| {
+                let mut n = symbol(d);
+                let fill = Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+                n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill, ..Default::default() }];
+                n
+            }),
+        ),
+    ];
+    for (what, make) in cases {
+        let mut d = spot_page();
+        let n = make(&mut d);
+        let inked = previews_as_printed(&page_with(d, n), what);
+        assert_eq!(inked["Blue Ink"], 0, "{what}: the unused ink is blank");
+    }
+}
+
+/// Asserts that `doc` ([`spot_page`]), whose art uses Blue Ink alone, shows nothing on the Red Ink
+/// plate and is drawn on another, and that a renderer that drew one plate draws the next as a new
+/// renderer does.
+fn leaves_red_ink_blank(doc: &Document, what: &str) {
+    let mut r = Renderer::new();
+    for name in ["Cyan", "Magenta", "Red Ink"] {
+        assert!(plate_with_renderer(&mut r, doc, name) == plate(doc, name), "{what}: the {name} plate after another");
+    }
+    let inked = |name: &str| plate(doc, name).iter().filter(|v| **v < 250).count();
+    assert_eq!(inked("Red Ink"), 0, "{what}: the unused ink is blank");
+    let used = ["Cyan", "Magenta", "Blue Ink"].map(inked);
+    assert!(used.iter().any(|n| *n > 50), "{what}: the art is drawn: {used:?}");
+}
+
+/// A 3D object in a pattern tile that an envelope bends separates with the envelope's art, also when
+/// the tile or the envelope shows it through a symbol.
+#[test]
+fn separations_preview_separates_3d_art_in_the_pattern_tiles_an_envelope_bends() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{EnvelopeKind, Symbol};
+
+    let instance = |d: &mut Document, name: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    for (in_tile, in_envelope) in [(false, false), (true, false), (false, true)] {
+        let mut d = spot_page();
+        let mut tile = square(&mut d, spot("Blue Ink"), Some("threeD.extrude"));
+        if in_tile {
+            d.symbols.push(Symbol { dynamic: true, name: "Block".into(), art: Arc::new(tile) });
+            tile = instance(&mut d, "Block");
+        }
+        let mut def = PatternDef::new("Blocks", vec![Arc::new(tile)]);
+        def.tile = craft_geom::Rect::new(25.0, 30.0, 65.0, 70.0);
+        d.patterns.push(def);
+        let mut content = square(&mut d, pattern_paint("Blocks"), None);
+        if in_envelope {
+            d.symbols.push(Symbol { dynamic: true, name: "Tiled".into(), art: Arc::new(content) });
+            content = instance(&mut d, "Tiled");
+        }
+        let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(content)],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options,
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let n = Node::new(d.alloc_id(), envelope);
+        leaves_red_ink_blank(&page_with(d, n), &format!("in a symbol in the tile: {in_tile}, in the envelope: {in_envelope}"));
+    }
+}
+
+/// A 3D object in the art of a brush separates: in the art itself when it keeps its own colors, and
+/// in a symbol that an instance or an inline graphic in the art shows, whose colors the stroke does
+/// not change.
+#[test]
+fn separations_preview_separates_3d_art_in_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+
+    for (what, colorization) in [
+        ("the art", Colorization::None),
+        ("an instance", Colorization::None),
+        ("an instance", Colorization::Tints),
+        ("an inline graphic", Colorization::Tints),
+    ] {
+        let mut d = spot_page();
+        let block = square(&mut d, spot("Blue Ink"), Some("threeD.extrude"));
+        let member = if what == "the art" {
+            block
+        } else {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Block".into(), art: Arc::new(block) });
+            let kind = if what == "an instance" {
+                NodeKind::SymbolInstance { symbol: "Block".into(), xf: Affine::IDENTITY }
+            } else {
+                let style = CharStyle { size: 30.0, ..Default::default() };
+                let mut t = TextObject::point(craft_geom::Point::new(30.0, 65.0), "", style.clone());
+                t.runs = vec![TextRun::inline(InlineArt::new("Block"), style)];
+                NodeKind::Text(Box::new(t))
+            };
+            Node::new(d.alloc_id(), kind)
+        };
+        // An unpainted square gives the brush art its size.
+        let size = square(&mut d, Paint::None, None);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(size), Arc::new(member)]);
+        let kind = BrushKind::Scatter(Scatter { art, colorization, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Blocks".into(), kind }]);
+        let line = craft_geom::shapes::line((20.0, 50.0).into(), (80.0, 50.0).into());
+        let mut n = Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, spot("Blue Ink"), 1.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Blocks".into());
+        leaves_red_ink_blank(&page_with(d, n), &format!("{what} with {colorization:?}"));
+    }
+}
+
+/// The overprinting stroke of a see-through object whose fill has a 3D effect leaves the ink below it
+/// on the other plates.
+#[test]
+fn separations_preview_keeps_the_ink_below_an_overprint_beside_a_3d_fill() {
+    let mut d = spot_page();
+    let magenta = || Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let mut n = square(&mut d, magenta(), None);
+    n.appearance = Appearance::basic(magenta(), magenta(), 20.0);
+    n.appearance.fill_mut().unwrap().effects.push(Effect { id: "threeD.rotate".into(), params: json!({}), visible: true });
+    n.appearance.stroke_mut().unwrap().overprint = true;
+    n.opacity = 0.5;
+    let page = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    let below = Node::path(d.alloc_id(), page, Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0));
+    let mut d = page_with(d, below);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, n).unwrap();
+    // On the outer part of the stroke's left side, and beside the object.
+    let (stroke, beside) = (50 * 100 + 22, 50 * 100 + 5);
+    let (cyan, magenta) = (plate(&d, "Cyan"), plate(&d, "Magenta"));
+    assert!(magenta[stroke] < 200 && magenta[beside] == 255, "the stroke is drawn");
+    assert_eq!(cyan[stroke], cyan[beside], "the cyan below the stroke stays");
+}
+
+/// The stroke of a clipping path whose fill has a 3D effect shows on its own plate alone.
+#[test]
+fn separations_preview_separates_the_paint_beside_a_clipping_paths_3d_fill() {
+    let mut d = spot_page();
+    let mut clip = square(&mut d, spot("Red Ink"), None);
+    clip.appearance = Appearance::basic(spot("Red Ink"), spot("Red Ink"), 6.0);
+    clip.appearance.fill_mut().unwrap().effects.push(Effect { id: "threeD.extrude".into(), params: json!({}), visible: true });
+    let member = square(&mut d, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), None);
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    let d = page_with(d, group);
+    // On the left edge of the clipping path.
+    let at = 50 * 100 + 30;
+    assert_eq!((plate(&d, "Red Ink")[at], plate(&d, "Black")[at]), (0, 255), "the stroke is full Red Ink");
+    assert!(plate(&d, "Blue Ink").iter().all(|v| *v == 255), "the unused ink is blank");
 }

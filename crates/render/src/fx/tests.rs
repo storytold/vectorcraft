@@ -7651,6 +7651,40 @@ fn separations_preview_reuses_effects_beside_editing_guides() {
     assert!(renderer.pixel_fx.values().any(|entry| Arc::ptr_eq(&entry.image, &effect)));
 }
 
+/// Separations Preview builds a 3D object, and evaluates a blend of 3D objects, once for the frames
+/// that draw the same plates.
+#[test]
+fn separations_preview_keeps_3d_art_between_frames() {
+    use vectorcraft_doc::NodeKind;
+
+    let extrude = || vec![("threeD.extrude", json!({"depth": 10}))];
+    let mut d = doc_with(Rect::new(10.0, 10.0, 25.0, 25.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), extrude());
+    let keys = [40.0, 60.0].map(|y| {
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(10.0, y, 25.0, y + 10.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0),
+        );
+        n.appearance.effects = extrude().into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        Arc::new(n)
+    });
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+    d.insert(Some(d.layers[0].id), 1, blend).unwrap();
+    let proof = crate::proof::ProofSetup { separations: Some(vec!["Cyan".into(), "Magenta".into()]), ..Default::default() };
+    let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+    let mut r = Renderer::new();
+    let mut frame = || {
+        let pixels = r.render(&d, 80, 90, Affine::IDENTITY, &opts).pixels;
+        (pixels, r.stats.three_d_built, r.live.evaluated)
+    };
+    let (first, built, evaluated) = frame();
+    assert!(built > 1 && evaluated > 0, "{built} solids built, {evaluated} blends evaluated");
+    let (second, built_again, evaluated_again) = frame();
+    assert!(first == second);
+    assert_eq!(evaluated_again, evaluated, "the blend is kept");
+    assert_eq!(built_again, 0, "no solid is built again");
+}
+
 /// A new guide color or style, or turning the Layer Options' screen look on or off, filters the
 /// whole-object raster of a layer with effects that holds a guide and a sublayer with Preview
 /// off again after a pan by whole pixels.

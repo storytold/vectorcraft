@@ -23,13 +23,15 @@ use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::swatches::{node_paints, override_paints};
-use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::DocInputs;
 use crate::lru::{self, FrameCache};
+use crate::node_checks::{HeldThreeD, drawn_through_art, has_three_d};
+use crate::proof::Separation;
 use crate::{Frame, Renderer};
 
 type Expanded = Arc<Vec<Arc<Node>>>;
@@ -44,6 +46,8 @@ type MeshEntry = (Arc<Node>, Quads, Arc<DocInputs>);
 /// what the walk of [`resources_key`] found in it, and the frame's [`DocInputs`] the walk read
 /// the symbols and patterns of.
 type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
+/// Art in its own colors, that art on the visible plates, and what they depend on.
+type Separated = (Arc<Node>, Arc<Node>, Arc<Separation>);
 
 /// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`], whether a
 /// trimmed stroke fell back to keeping its lobes), a
@@ -56,6 +60,10 @@ pub(crate) struct LiveCache {
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
     distorted: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
+    /// The 3D effects held in the objects [`Renderer::separates_art`] looked into.
+    three_d: FrameCache<usize, (Weak<Node>, Arc<HeldThreeD>)>,
+    /// Art in its own colors, and that art on the visible plates ([`Renderer::separated_arts`]).
+    separated: FrameCache<usize, Separated>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -72,6 +80,8 @@ impl Default for LiveCache {
             meshes: FrameCache::new(lru::MESH_BUDGET, 256),
             walks: FrameCache::new(lru::WALK_BUDGET, 256),
             distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
+            three_d: FrameCache::new(lru::WALK_BUDGET, 256),
+            separated: FrameCache::new(lru::LIVE_BUDGET, 256),
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]
@@ -87,6 +97,8 @@ impl LiveCache {
         self.meshes.clear();
         self.walks.clear();
         self.distorted.clear();
+        self.three_d.clear();
+        self.separated.clear();
     }
 
     /// End of frame `stamp` (see [`FrameCache::sweep`]).
@@ -95,6 +107,8 @@ impl LiveCache {
         self.meshes.sweep(stamp);
         self.walks.sweep(stamp);
         self.distorted.sweep(stamp);
+        self.three_d.sweep(stamp);
+        self.separated.sweep(stamp);
     }
 
     /// A cache whose evaluations take at most `budget` bytes.
@@ -568,6 +582,62 @@ impl Renderer {
         v
     }
 
+    /// Whether frame `f` of Separations Preview draws `a` in its own colors and separates the art
+    /// made from it: `a` has a 3D effect, or is drawn through art that holds one, in it, in the
+    /// symbols it shows or in the pattern tiles that an envelope makes part of that art.
+    /// [`crate::proof::prepare`] keeps the colors of the same objects. What a walk of `a` found is
+    /// kept with `cache`.
+    pub(crate) fn separates_art(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
+        if self.stroke_colored || f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none()) {
+            return false;
+        }
+        if has_three_d(a) {
+            return true;
+        }
+        if !drawn_through_art(a) {
+            return false;
+        }
+        let key = Arc::as_ptr(a) as usize;
+        let kept = self.live.three_d.get(&key, self.stamp).filter(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(a))).map(|e| e.1.clone());
+        let held = kept.unwrap_or_else(|| {
+            let held = Arc::new(HeldThreeD::of(a));
+            if cache {
+                // The weak reference keeps the node's allocation.
+                self.live.three_d.insert(key, (Arc::downgrade(a), held.clone()), held.bytes() + size_of::<Node>(), self.stamp);
+            }
+            held
+        });
+        held.alone().unwrap_or_else(|| self.doc_inputs(f.doc).three_d.held_by(&held))
+    }
+
+    /// `arts`, made from an object in its own colors ([`Self::separates_art`]), on the visible plates
+    /// of frame `f`, with the inks of `doc` ([`crate::proof::generated_three_d`]), and whether each
+    /// was kept, with `cache`, for the next frames.
+    pub(crate) fn separated_arts(&mut self, f: &Frame, doc: &Document, arts: &[Arc<Node>], cache: bool) -> (Vec<Arc<Node>>, bool) {
+        let Some(separation) = Separation::of(doc, f.opts).map(Arc::new) else { return (arts.to_vec(), cache) };
+        let mut all = cache;
+        let made = arts
+            .iter()
+            .map(|art| {
+                let key = Arc::as_ptr(art) as usize;
+                if cache
+                    && let Some((source, made, by)) = self.live.separated.get(&key, self.stamp)
+                    && Arc::ptr_eq(source, art)
+                    && **by == *separation
+                {
+                    return made.clone();
+                }
+                let made = crate::proof::generated_three_d(doc, f.opts, art, false);
+                if cache {
+                    let bytes = lru::node_bytes(&made);
+                    all &= self.live.separated.insert(key, (art.clone(), made.clone(), separation.clone()), bytes, self.stamp);
+                }
+                made
+            })
+            .collect();
+        (made, all)
+    }
+
     /// Distorted image `a`'s art for drawing through `view`
     /// ([`vectorcraft_doc::image_quad::distorted_art_at`] at the view's largest stretch, rounded to
     /// a quarter of an octave), kept with `cache` while the node stays the same. `None` when `a` is
@@ -618,10 +688,10 @@ impl Renderer {
     pub(crate) fn draw_live(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let (opacity, blend) = self.object_composite(f, a);
         // A knockout blend's steps knock each other out, as in the exports (opaque ones can't show it).
-        let knockout = !f.opts.outline
-            && matches!(a.kind, NodeKind::Blend { .. })
-            && a.knockout.resolve(self.knockout)
-            && vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(f.symbols, a, true));
+        let knockout = !f.opts.outline && matches!(a.kind, NodeKind::Blend { .. }) && a.knockout.resolve(self.knockout) && {
+            let symbols = if self.separates_art(f, a, true) { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+            vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(symbols, a, true))
+        };
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
             let blends = self.blends_through(a);
@@ -664,9 +734,16 @@ impl Renderer {
                 // evaluated, again each frame.
                 let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
                 let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
-                let items = self.live_expanded(f.symbols, a, cache);
+                let separated = !f.opts.outline && self.separates_art(f, a, cache);
+                let symbols = if separated { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+                let mut items = self.live_expanded(symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.
-                let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
+                let mut kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
+                if separated {
+                    let placed = crate::placed_document::shown_resources(symbols, a);
+                    let (made, all) = self.separated_arts(f, placed.as_deref().unwrap_or(f.doc), &items, kept);
+                    (items, kept) = (Arc::new(made), all);
+                }
                 let outer = self.made_again;
                 self.made_again = outer || !kept;
                 self.with_placed_resources(f, a, |r, f| {

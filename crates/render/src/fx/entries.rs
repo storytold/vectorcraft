@@ -709,6 +709,8 @@ pub(crate) struct DocInputs {
     /// Whether a pattern's or a symbol's art, or an opacity mask there, holds a placed document,
     /// whose art can have plug-in effects.
     pub(super) placed_documents: bool,
+    /// The symbols and patterns whose art holds a 3D effect.
+    pub(crate) three_d: crate::node_checks::ThreeDDefinitions,
     /// Weak references to the values whose addresses the hashes hold: a weak reference keeps the
     /// allocation, not the value, so no other value gets one of those addresses while these
     /// inputs are kept.

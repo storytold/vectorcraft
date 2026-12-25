@@ -1199,9 +1199,7 @@ impl Renderer {
     /// in it, such as a placed document's own), and kept while they stay the same.
     pub(crate) fn doc_inputs(&mut self, doc: &Document) -> Arc<DocInputs> {
         let at = (self.stamp, std::ptr::from_ref(doc) as usize);
-        if let Some((seen, d)) = &self.doc_inputs
-            && *seen == at
-        {
+        if let Some((_, d)) = self.doc_inputs.iter().flatten().find(|(seen, _)| *seen == at) {
             return d.clone();
         }
         let cms = vectorcraft_color::cms::active();
@@ -1228,9 +1226,11 @@ impl Renderer {
         let names = paint_names(doc);
         let raster_ppi = doc.raster_ppi().to_bits();
         let found = (patterns, symbols, images, names, Arc::as_ptr(&cms) as usize, raster_ppi);
-        let d = match &self.doc_inputs {
-            Some((_, d)) if (d.patterns, d.symbols, d.images, d.names, d.cms, d.raster_ppi) == found => d.clone(),
-            _ => {
+        let same = |d: &DocInputs| (d.patterns, d.symbols, d.images, d.names, d.cms, d.raster_ppi) == found;
+        let place = self.doc_inputs.iter().position(|e| e.as_ref().is_some_and(|(_, d)| same(d)));
+        let d = match place.and_then(|i| self.doc_inputs[i].as_ref()) {
+            Some((_, d)) => d.clone(),
+            None => {
                 let doc_art = || doc.patterns.iter().flat_map(|p| &p.art).chain(doc.symbols.iter().map(|s| &s.art));
                 let art = doc_art().map(Arc::downgrade).collect();
                 let pixels = doc.images.values().flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy)).map(Arc::downgrade).collect();
@@ -1245,11 +1245,16 @@ impl Renderer {
                     raster_ppi,
                     plugins,
                     placed_documents,
+                    three_d: crate::node_checks::ThreeDDefinitions::of(doc),
                     _held: (art, pixels, Arc::downgrade(&cms)),
                 })
             }
         };
-        self.doc_inputs = Some((at, d.clone()));
+        // The entry of an earlier frame for the same inputs gives way first, then the older one.
+        if place != Some(0) || self.doc_inputs[0].as_ref().is_some_and(|(seen, _)| seen.0 == self.stamp) {
+            self.doc_inputs.swap(0, 1);
+        }
+        self.doc_inputs[0] = Some((at, d.clone()));
         d
     }
 

@@ -50,6 +50,7 @@ impl Renderer {
             }
         }
         self.inline_depth += 1;
+        let stroke_colored = std::mem::take(&mut self.stroke_colored);
         for ig in &g.inlines {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let Some(sym) = f.symbols.symbol(&art.symbol) else { continue };
@@ -59,6 +60,7 @@ impl Renderer {
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
             self.draw_placed_art(ctx, &frame, &node, kept);
         }
+        self.stroke_colored = stroke_colored;
         self.inline_depth -= 1;
     }
 
