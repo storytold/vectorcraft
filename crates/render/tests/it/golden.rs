@@ -53,6 +53,7 @@ fn linear_gradient_left_to_right() {
     assert!(mid[0].abs_diff(126) <= 2 && mid[2].abs_diff(129) <= 2 && mid[1] <= 2, "mid {mid:?}");
     // Red decreases monotonically along x; rows are identical (horizontal gradient).
     let reds: Vec<u8> = (0..100).step_by(5).map(|x| img.over_white(x, 50)[0]).collect();
+    assert_eq!(reds.len(), 20);
     assert!(reds.windows(2).all(|w| w[1] <= w[0]), "{reds:?}");
     for x in [10, 40, 70] {
         assert_eq!(img.over_white(x, 10), img.over_white(x, 90));

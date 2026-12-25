@@ -558,12 +558,34 @@ fn rasterize_then_rotate_and_reflect_moves_the_pixel_grid() {
     assert!(flat);
 }
 
+/// With Random on, a Transform effect after Rasterize moves the image by the shares that the art
+/// takes: it draws as a Transform effect with those values and Random off does.
+#[test]
+fn rasterize_then_random_transform_moves_the_image_as_the_art_moves() {
+    let random = ("distort.transform", json!({"scaleH": 200, "scaleV": 300, "moveH": 8, "moveV": 4, "random": true}));
+    let art = doc(triangle(), std::slice::from_ref(&random), 72.0);
+    let b = crate::drawn_bounds(&art, &art.layers[0].children().unwrap()[0]).unwrap();
+    let taken = json!({
+        "scaleH": b.width() * 5.0,
+        "scaleV": b.height() * 5.0,
+        "moveH": b.center().x - 20.0,
+        "moveV": b.center().y - 20.0,
+    });
+    assert!(b.width() > 20.1 && b.height() > 20.1, "the shares scale the art: {b:?}");
+    let raster = ("rasterize", hard(json!({"background": "white", "addAround": 1})));
+    let moved = draw(&doc(triangle(), &[raster.clone(), random], 72.0), 5.0, 400);
+    let want = draw(&doc(triangle(), &[raster, ("distort.transform", taken.clone())], 72.0), 5.0, 400);
+    let off = moved.pixels.iter().zip(&want.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+    assert_eq!(off, 0, "{taken}");
+}
+
 /// A Transform effect that scales the image to nothing leaves nothing to draw or measure.
 #[test]
 fn rasterize_then_nonuniform_scale_and_zero_scale_are_bounded() {
     let fx = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"scaleH": 0, "scaleV": 100}))];
     let d = doc(triangle(), &fx, 72.0);
     let r = draw(&d, 10.0, 400);
+    assert_eq!(r.pixels.len(), 400 * 400 * 4);
     assert!(r.pixels.chunks(4).all(|p| p[3] == 0));
     let n = d.layers[0].children().unwrap()[0].clone();
     assert_eq!(crate::drawn_bounds(&d, &n), None);
@@ -654,6 +676,52 @@ fn rasterize_then_copying_transform_places_the_image_on_each_copy() {
     let again = renderer.render(&rotated, 400, 400, Affine::scale(4.0), &opts);
     assert_eq!(drawn() - before, 0);
     assert!(first.pixels == again.pixels);
+}
+
+/// Two Transform effects with copies after Rasterize place the image on each copy of each copy: the
+/// canvas draws and measures one object for each place, the last copy of the last copy lowest and
+/// the original on top, and makes the image once for all of them.
+#[test]
+fn rasterize_then_two_copying_transforms_place_the_image_on_every_copy() {
+    let raster = ("rasterize", hard(json!({"background": "white", "addAround": 1})));
+    let with =
+        |transforms: &[Value]| std::iter::once(raster.clone()).chain(transforms.iter().map(|p| ("distort.transform", p.clone()))).collect::<Vec<_>>();
+    let cases = [
+        (
+            [json!({"moveH": 30, "copies": 1}), json!({"moveV": 30, "copies": 1})],
+            [json!({"moveH": 30, "moveV": 30}), json!({"moveV": 30}), json!({"moveH": 30})],
+        ),
+        // Overlapping copies: the white room of each one covers those below it.
+        (
+            [json!({"rotate": 90, "copies": 1}), json!({"moveH": 10, "copies": 1})],
+            [json!({"rotate": 90, "moveH": 10}), json!({"moveH": 10}), json!({"rotate": 90})],
+        ),
+    ];
+    for (params, lower) in cases {
+        let copied = doc(triangle(), &with(&params), 72.0);
+        let mut each: Vec<_> = lower.iter().map(|p| with(std::slice::from_ref(p))).collect();
+        each.push(with(&[]));
+        let want = stacked(&each);
+        let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+        let before = drawn();
+        let r = draw(&copied, 4.0, 400);
+        assert_eq!(drawn() - before, 1, "{params:?}: one image for the four placements");
+        let w = draw(&want, 4.0, 400);
+        assert_eq!(r.pixels.len(), w.pixels.len());
+        let off = r.pixels.iter().zip(&w.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert_eq!(off, 0, "{params:?}");
+        assert!(r.pixels.chunks(4).any(|p| p[3] > 0), "{params:?}");
+        let b = crate::drawn_bounds(&copied, &copied.layers[0].children().unwrap()[0]).unwrap();
+        let want_b = want.layers[0].children().unwrap().iter().filter_map(|c| crate::drawn_bounds(&want, c)).reduce(|a, b| a.union(b)).unwrap();
+        assert!(
+            [b.x0 - want_b.x0, b.y0 - want_b.y0, b.x1 - want_b.x1, b.y1 - want_b.y1].iter().all(|d| d.abs() < 1e-6),
+            "{params:?}: {b:?} {want_b:?}"
+        );
+    }
+    // The gap between the copies 30 pt apart, at 35 pt, is clear: no image covers all of them.
+    let copied = doc(triangle(), &with(&[json!({"moveH": 30, "copies": 1}), json!({"moveV": 30, "copies": 1})]), 72.0);
+    let r = draw(&copied, 4.0, 400);
+    assert_eq!((pixel(&r, 140, 80)[3], pixel(&r, 80, 140)[3], pixel(&r, 240, 240)[3]), (0, 0, 255));
 }
 
 /// A shadow listed between Rasterize and a Transform effect with copies paints around each

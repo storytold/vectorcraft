@@ -234,6 +234,7 @@ fn lock_and_hide_all_artwork_above_take_what_overlaps_a_selected_object_below_in
         sel(&mut s, &[a, c, m, i]);
         let steps = undo_len(&s);
         assert_eq!(s.execute(cmd, &json!({})).unwrap(), json!({"count": 6}), "{cmd}");
+        // test-lint: allow all-unguarded `taken` is an array of six ids
         assert!(taken.iter().all(|id| done(&s, *id)), "{cmd}");
         assert!(!kept.iter().any(|id| done(&s, *id)), "{cmd}");
         assert_eq!((undo_len(&s), selected(&s)), (steps + 1, vec![a, c, m, i]), "{cmd}");
@@ -262,6 +263,8 @@ fn tiles_under_squares() -> (Session, Vec<NodeId>, Vec<NodeId>) {
 #[test]
 fn lock_and_hide_all_artwork_above_1000_tiles_under_50000_objects_take_few_tree_walks() {
     let (mut s, tiles, squares) = tiles_under_squares();
+    assert_eq!(tiles.len(), 1000);
+    assert_eq!(squares.len(), 50_000);
     sel(&mut s, &tiles);
     let before = s.doc().unwrap().doc.clone();
     let (mut s, r) = run_soon(s, "object.lock.above", json!({}));
@@ -1682,6 +1685,7 @@ fn crop_image_resamples_the_cut_to_the_resolution_asked_for() {
     // Resampled in 16 bits a channel: within a level of the 8-bit resampling.
     let want = image::imageops::resize(&cut, 15, 10, image::imageops::FilterType::Lanczos3);
     assert_eq!(out.dimensions(), want.dimensions());
+    // test-lint: allow all-unguarded the dimensions asserted above give 15 by 10 pixels
     assert!(out.as_raw().iter().zip(want.as_raw()).all(|(a, b)| a.abs_diff(*b) <= 1));
 }
 
@@ -6486,6 +6490,29 @@ fn selection_tool_drags_a_ruler_guide() {
     s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
     drag(&mut s, v, (170.0, 120.0), (180.0, 120.0));
     assert_eq!((guides(&s), bounds(&s, a).x0), (vec![(true, 170.0)], 120.0));
+}
+
+/// A guide drag ends where the button is released, as a copy when Alt is down then, in one undo step
+/// named for the copy or the move it made.
+#[test]
+fn a_ruler_guide_goes_where_it_is_released_with_the_alt_of_the_release() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    for (held, released, after, label) in
+        [(false, true, vec![(true, 150.0), (true, 180.0)], "Copy Guide"), (true, false, vec![(true, 180.0)], "Move Guide")]
+    {
+        let mut s = session();
+        s.execute("guide.add", &json!({"vertical": true, "pos": 150})).unwrap();
+        s.select_tool("selection", v).unwrap();
+        let n = undo_len(&s);
+        for (kind, x, alt) in [(PointerKind::Down, 150.0, held), (PointerKind::Drag, 170.0, held), (PointerKind::Up, 180.0, released)] {
+            s.pointer(&PointerEvent::new(kind, x, 120.0).with_mods(Mods { alt, ..Default::default() }), v).unwrap();
+        }
+        assert_eq!(guides(&s), after);
+        assert_eq!((undo_len(&s), s.doc().unwrap().history.undo.last().unwrap().label.as_str()), (n + 1, label));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(guides(&s), [(true, 150.0)]);
+    }
 }
 
 // ---------- File ----------

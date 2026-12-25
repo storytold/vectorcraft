@@ -51,6 +51,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "easeArcEnds",
                     "keepEllipseAnchorsLive",
                     "paintbrushClickDrawsDot",
+                    "cornerToolUsesLastRadius",
                 ],
             ),
             section(
@@ -87,7 +88,16 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "repeaterResizeChangesCount",
                 ],
             ),
-            section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "convertToArtboardsOffset", "moveLockedWithArtboard"]),
+            section(
+                "Artboards",
+                &[
+                    "fadeRegionOutsideArtboard",
+                    "artboardUpdateWhileDragging",
+                    "convertToArtboardsOffset",
+                    "moveLockedWithArtboard",
+                    "artboardsPanelSelectsTool",
+                ],
+            ),
             section(
                 "Display",
                 &[
@@ -138,7 +148,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectBlendsAndEnvelopesByArt",
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
-                    "scissorsCutWidthProfile",
                     "selectWidthEditedPaths",
                     "widthToolStartArrow",
                     "highlightSimilarObjects",
@@ -148,6 +157,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "zoomToSelection",
                     "reshapeKeepsHandleAngles",
                     "cmdDragScalesHandles",
+                    "altDragKeepsCopy",
                     "selectSameTintPercent",
                 ],
             ),
@@ -173,7 +183,18 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 "Type Objects",
                 &["typeSelectionByPathOnly", "autoSizeAreaType", "keepPointTypeInPlace", "placeholderText", "typedLists", "overrideCharColor"],
             ),
-            section("Fonts", &["fontNamesInEnglish", "fontPreview", "fontPreviewSize", "fontSamplesOnWhite", "recentFontsCount", "fontsFolder"]),
+            section(
+                "Fonts",
+                &[
+                    "fontNamesInEnglish",
+                    "fontPreview",
+                    "fontPreviewSize",
+                    "fontSamplesOnWhite",
+                    "recentFontsCount",
+                    "fontsFolder",
+                    "loadDocumentFonts",
+                ],
+            ),
             section("Glyphs", &["missingGlyphProtection", "showCharacterAlternates"]),
             section("Text Highlights", &["highlightAlternateGlyphs", "highlightSubstitutedFonts", "invertTextSelection"]),
             section("Language Options", &["showEastAsianOptions", "warichuPreview", "showIndicOptions"]),
@@ -235,12 +256,10 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
-            section("Measure & Inspect", &["measureCurveNormals", "measureCurveNormalDivisions"]),
             section(
                 "Snapping",
                 &[
                     "allowSnapping",
-                    "snapToSizeReference",
                     "snapToLastLocation",
                     "snapMovedNearest",
                     "snappingTolerance",
@@ -311,7 +330,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "backgroundExport",
                     "exportAsRasterOptions",
                     "exportForScreensExtended",
-                    "exportSelectionPerObject",
                     "useCompression",
                     "hostSaveInPlace",
                     "saveToFileAutomatically",

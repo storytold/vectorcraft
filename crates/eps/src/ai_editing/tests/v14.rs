@@ -113,6 +113,27 @@ fn linked_images_are_embedded() {
     assert_eq!(images_of(&back), want);
 }
 
+/// A linked image with a live Warp is embedded too, so it is a copy of the same linked image written
+/// before it: past the image data limit it is left out whole, as an embedded one is.
+#[test]
+fn a_linked_warped_image_past_the_image_data_limit_is_left_out() {
+    // GUARDS: the copy was looked for among placed files, which version 14 data has none of, and
+    // was written past the limit.
+    let mut doc = photo_doc(|d| linked_warped_photo(d, vec![]));
+    let warped = linked_warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))]);
+    put(&mut doc, warped);
+    let (_, back, warnings) = written(&doc);
+    assert_eq!(back.layers[0].children().unwrap().len(), 2, "{warnings:?}");
+    // Room for the first image's 8 × 8 pixels of three bytes.
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(8 * 8 * 3));
+    let (_, back, warnings) = written(&doc);
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    assert!(warnings.iter().any(|w| w == writer::IMAGE_DATA), "{warnings:?}");
+    let art = back.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1);
+    assert!(matches!(art[0].kind, NodeKind::Image(_)), "{:?}", art[0].kind);
+}
+
 /// A stroke's gradient, width profile and Art brush are newer than version 14 or have another form
 /// in it: the stroke is drawn with fills instead, where the newest form keeps it.
 #[test]
@@ -135,6 +156,58 @@ fn strokes_newer_than_the_version_are_drawn() {
         let (_, back, warnings) = written(&doc);
         assert!(!stroked(&back) && filled(&back), "{warnings:?}");
         assert!(warnings.iter().any(|w| w == writer::STROKES), "{warnings:?}");
+    }
+}
+
+/// A gradient stroke is written as its filled outline in this form. An instance of a dynamic symbol
+/// that changes a member of a clipping group whose clipping path has one stays live, as the outline
+/// comes after the members; one that changes that clipping path, or the fill of a part with such a
+/// stroke, is written as its art.
+#[test]
+fn dynamic_instances_around_a_gradient_stroke_keep_their_changes() {
+    let stroke = || StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0);
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    assert_changes_the_first_square(&written(&dynamic_clip_with_a_stroke(stroke(), 1)).1);
+    let part = dynamic_instance_doc(
+        |doc| {
+            let items = vec![clear_fill(solid(LEAF), 1.0, BlendMode::Normal), AppearanceItem::Stroke(stroke())];
+            painted(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), items)
+        },
+        vec![vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }],
+    );
+    for (what, doc) in [("the clipping path", dynamic_clip_with_a_stroke(stroke(), 0)), ("a part", part)] {
+        let (_, back, warnings) = written(&doc);
+        assert!(warnings.iter().any(|w| w == writer::SYMBOL_ART), "{what}: {warnings:?}");
+        assert!(!any(&back.layers, &|n| matches!(n.kind, NodeKind::SymbolInstance { .. })), "{what}: the instance stays live");
+        assert!(any(&back.layers, &|n| n.appearance.fill_paint() == red), "{what}: the changed fill is missing");
+    }
+}
+
+/// A gradient along a stroke and a freeform one on a stroke are written as their average color, on
+/// the path itself: an instance of a dynamic symbol that changes the fill of such a part stays live.
+#[test]
+fn a_dynamic_instance_that_changes_a_part_with_an_averaged_stroke_stays_live() {
+    let mut along = StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0);
+    along.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let free = ramp(GradientKind::Freeform, &[(0.0, Color::rgb(1.0, 1.0, 1.0), 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)]);
+    let free = StrokeLayer::new(gradient_paint(free, None, None), 2.0);
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    for (what, stroke) in [("a gradient along the stroke", along), ("a freeform gradient", free)] {
+        let doc = dynamic_instance_doc(
+            |doc| {
+                let items = vec![clear_fill(solid(LEAF), 1.0, BlendMode::Normal), AppearanceItem::Stroke(stroke)];
+                painted(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), items)
+            },
+            vec![vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }],
+        );
+        for (form, back) in [("version 14", written(&doc).1), ("the current form", read_back(&doc))] {
+            let got = &back.layers[0].children().unwrap()[0];
+            assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }), "{what}, {form}: {got:?}");
+            let [change] = got.extras().symbol_overrides.as_slice() else { panic!("{what}, {form}: {got:?}") };
+            assert_eq!(change.fill, Some(red.clone()), "{what}, {form}");
+            let part = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &change.path).unwrap();
+            assert_eq!(part.appearance.fill_paint(), solid(LEAF), "{what}, {form}: {part:?}");
+        }
     }
 }
 

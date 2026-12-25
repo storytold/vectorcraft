@@ -19,15 +19,23 @@ use crate::records::{self, RawFile};
 pub struct Limits {
     /// Whole-file bytes, including any wrapper, AGD block, dictionary and record list.
     pub max_input: usize,
-    /// Decompressed record stream. Also the budget for expanded paragraph text,
-    /// run metadata and the storage needed to resolve UTF-16 offsets. A separate allowance
-    /// of the same size covers layer labels, gradient stops and dash arrays.
+    /// Decompressed record stream of any file, however small. Also the budget for expanded
+    /// paragraph text, run metadata and the storage needed to resolve UTF-16 offsets. A separate
+    /// allowance of the same size covers layer labels, gradient stops and dash arrays, and
+    /// another the image files joined from their pieces, which may also take as many bytes as the
+    /// drawing stores for them.
     pub max_decompressed: usize,
+    /// Decompressed record stream of a large file, which may pass `max_decompressed` up to 32
+    /// times its compressed size. Pictures stored several times make such streams. Also the
+    /// bytes compared to find pictures that are stored twice.
+    pub max_stream: usize,
     pub max_records: usize,
     pub max_dict: usize,
-    /// Path nodes, list entries and property entries, each. Also the object-visit budget
-    /// while the drawing is built: each child-list entry (including a zero id or one the
-    /// cycle or depth check then skips) and each child of a compound path.
+    /// List entries and property entries together. Each takes at least two bytes of the stream.
+    pub max_entries: usize,
+    /// Path nodes. Also the object-visit budget while the drawing is built: each child-list
+    /// entry (including a zero id or one the cycle or depth check then skips) and each child of a
+    /// compound path.
     pub max_items: usize,
     /// Cubic segments materialized for paths and shapes, across the whole drawing.
     /// One segment is three points. Charged before those points are allocated.
@@ -39,15 +47,29 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_input: 64 << 20,
+            // A web page has at most 4 GiB of memory, and running out of it closes every document.
+            max_input: if cfg!(target_arch = "wasm32") { 64 << 20 } else { 512 << 20 },
             max_decompressed: 256 << 20,
-            max_records: 250_000,
+            max_stream: if cfg!(target_arch = "wasm32") { 256 << 20 } else { 2 << 30 },
+            max_records: 1_000_000,
             max_dict: 8_192,
+            max_entries: 16_000_000,
             max_items: 2_000_000,
             max_geometry: 2_000_000,
             max_depth: 64,
             max_string: 1_048_576,
         }
+    }
+}
+
+/// How far a stream longer than [`Limits::max_decompressed`] may expand, as a multiple of its
+/// compressed size, so that a small file cannot ask for [`Limits::max_stream`].
+const MAX_EXPANSION: usize = 32;
+
+impl Limits {
+    /// The longest record stream read from `stored` bytes.
+    fn stream_limit(&self, stored: usize) -> usize {
+        self.max_stream.min(stored.saturating_mul(MAX_EXPANSION)).max(self.max_decompressed)
     }
 }
 
@@ -173,6 +195,7 @@ fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
             return Err("the FreeHand file decompresses past the safety limit".into());
         }
         let chunk = buf.get(..n).ok_or_else(|| Error::new("the FreeHand file's compressed data is damaged"))?;
+        out.try_reserve(n).map_err(|_| Error::new("the FreeHand file is larger than can be read"))?;
         out.extend_from_slice(chunk);
     }
     Ok(out)
@@ -306,12 +329,9 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     let payload = file.get(12..data_len).ok_or_else(|| Error::new("the FreeHand file is cut off in the header"))?;
     // Version 9 and later store zlib here. Older files store the records raw, so the
     // payload slice is the stream: nothing is copied before the records are parsed.
-    let inflated = if version >= 9 { Some(inflate(payload, limits.max_decompressed)?) } else { None };
-    let stream: &[u8] = match inflated.as_deref() {
-        Some(buf) => buf,
-        None => payload,
-    };
-    if stream.len() > limits.max_decompressed {
+    let max_stream = limits.stream_limit(payload.len());
+    let inflated = if version >= 9 { Some(Rc::new(inflate(payload, max_stream)?)) } else { None };
+    if inflated.is_none() && payload.len() > max_stream {
         return Err("the FreeHand file decompresses past the safety limit".into());
     }
     let tail_bytes = file.get(data_len..).ok_or_else(|| Error::new("the FreeHand file is cut off in the dictionary"))?;
@@ -337,17 +357,23 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
         types.push(name);
     }
     // Anything after the list (a `FlateDecode` trailer, when present) is not the drawing.
-    let mut body = Cur::new(stream);
+    let mut body = match &inflated {
+        Some(stream) => Cur::shared(stream),
+        None => Cur::new(payload),
+    };
     let recs = records::parse(&mut body, &types, version, limits)?;
-    let (block_id, props_id, fallback) = read_tail(body.rest())?;
+    let (block_id, props_id, fallback) = read_tail(body.rest(), rec_count)?;
     Ok(RawFile { version, recs, names: types, block_id, props_id, fallback })
 }
 
 /// Document-level references in the unlisted tail use the same encoding as record ids.
 type DocumentTail = (u32, u32, Option<(f64, f64)>);
 
-fn read_tail(data: &[u8]) -> Result<DocumentTail, Error> {
+fn read_tail(data: &[u8], records: usize) -> Result<DocumentTail, Error> {
     let mut tail = Cur::new(data);
+    // An id here may name no record: the drawing then opens with a warning. So the record count
+    // only decides whether a word below 0xFFFF can start an id.
+    tail.set_max_id(if records > 0x1_FF00 { usize::MAX } else { 0x1_FF00 });
     let block = if tail.remaining() == 0 { 0 } else { tail.id()? };
     let props = if tail.remaining() == 0 { 0 } else { tail.id()? };
     let fallback = (|| {
@@ -365,19 +391,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_large_file_may_pass_the_decompressed_limit() {
+        let limits = Limits { max_decompressed: 1_000, max_stream: 10_000, ..Limits::default() };
+        assert_eq!(limits.stream_limit(0), 1_000);
+        assert_eq!(limits.stream_limit(31), 1_000);
+        assert_eq!(limits.stream_limit(100), 3_200);
+        assert_eq!(limits.stream_limit(usize::MAX), 10_000);
+        assert_eq!(Limits { max_stream: 0, ..limits }.stream_limit(usize::MAX), 1_000);
+    }
+
+    #[test]
     fn document_tail_accepts_extended_root_ids_and_keeps_page_size() {
         let mut tail = vec![0xff, 0xff, 0xf0, 0x00, 0xff, 0xff, 0xef, 0xff, 0xff, 0xff, 0xef, 0xfe];
         tail.extend_from_slice(&[0; 20]);
         tail.extend_from_slice(&(400_i32 << 16).to_be_bytes());
         tail.extend_from_slice(&(200_i32 << 16).to_be_bytes());
-        assert_eq!(read_tail(&tail).unwrap(), (69_376, 69_377, Some((400.0, 200.0))));
+        assert_eq!(read_tail(&tail, 5).unwrap(), (69_376, 69_377, Some((400.0, 200.0))));
+    }
+    #[test]
+    fn a_document_tail_word_below_0xffff_is_plain_in_a_small_file() {
+        let tail = [0xff, 0xfe, 0, 7];
+        assert_eq!(read_tail(&tail, 5).unwrap(), (0xFFFE, 7, None));
+        for records in [0x1_FF01, 0x2_FF00] {
+            assert_eq!(read_tail(&tail, records).unwrap(), (0x2_FEF9, 0, None), "{records} records");
+        }
     }
     #[test]
     fn optional_document_tail_refuses_partial_started_references() {
-        assert!(read_tail(&[]).is_ok());
-        assert!(read_tail(&[0, 1]).is_ok());
+        assert!(read_tail(&[], 5).is_ok());
+        assert!(read_tail(&[0, 1], 5).is_ok());
         for bytes in [&[0][..], &[0xff, 0xff], &[0, 1, 0], &[0, 1, 0xff, 0xff], &[0, 1, 0xff, 0xff, 0]] {
-            assert!(read_tail(bytes).is_err());
+            assert!(read_tail(bytes, 5).is_err());
         }
     }
 }

@@ -153,6 +153,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
             ),
             Sep,
             c("Export Selection…", "file.exportSelection"),
+            c("Export Selection as Multiple Assets…", "file.exportSelectionMultiple"),
         ]);
         // The commands plug-in manifests list here (`menu.context`), each run on the selection.
         let ids: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();

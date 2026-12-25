@@ -241,6 +241,38 @@ pub(super) fn all(d: &Document) -> Vec<Arc<Node>> {
     out
 }
 
+/// A clip repeated at once with nothing drawn in it is an open path that nothing paints, which the
+/// writer holds that way. Two clips to one path in any other case clip.
+#[test]
+fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
+    const PATH: &str = "newpath 10 10 moveto 50 10 lineto 50 50 lineto";
+    const DRAW: &str = "newpath 0 0 60 60 rectfill";
+    let clip_groups = |body: &str| {
+        let clips = |n: &&Arc<Node>| matches!(n.kind, NodeKind::Group { clip: true, .. });
+        all(&read(body).document).iter().filter(clips).count()
+    };
+    let unpainted = read(&format!("gsave {PATH} clip {PATH} clip grestore"));
+    let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
+    let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
+    assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // So it is when an open `save` keeps the state the `grestore` goes back to.
+    let kept = read(&format!("save {PATH} clip {PATH} clip grestore restore"));
+    let [path] = &objects(&kept.document)[..] else { panic!("one object") };
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && path.appearance.items.is_empty());
+    // A state saved and restored inside the clips does not end them: they hold what is drawn next.
+    let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
+    let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();
+    assert!(!all(&nested.document).iter().any(unpainted));
+    // The first clip is no longer in force.
+    for undone in ["save SET restore", "SET initclip", "clipsave SET cliprestore", "gsave gsave SET grestoreall"] {
+        let first = undone.replace("SET", &format!("{PATH} clip newpath"));
+        assert_eq!(clip_groups(&format!("{first} {PATH} clip {DRAW}")), 1, "{undone}");
+    }
+    // The even-odd clip can leave out areas the first one has.
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} eoclip {DRAW}")), 2);
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} clip {DRAW}")), 1, "both clip to one area");
+}
+
 pub(super) fn fill(n: &Node) -> Option<&Paint> {
     n.appearance.items.iter().find_map(|i| match i {
         AppearanceItem::Fill(f) => Some(&f.paint),
@@ -371,6 +403,24 @@ fn line_state_reaches_the_stroke() {
     assert_eq!((dash.pattern.clone(), dash.offset), (vec![6.0, 2.0], 1.0));
     // A zero-width line is a hairline.
     assert!(stroke(&objects(&read("0 setlinewidth 0 0 moveto 9 9 lineto stroke").document)[0]).unwrap().width > 0.0);
+}
+
+/// The miter limit and dashes of a stroke are kept within the ranges a document takes.
+#[test]
+fn stroke_numbers_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let r = read("2 setlinewidth 900 setmiterlimit [90000000 2] 0 setdash 0 0 moveto 10 0 lineto stroke");
+    let objects = objects(&r.document);
+    let st = stroke(&objects[0]).unwrap();
+    assert_eq!((st.width, st.miter_limit), (2.0, 500.0));
+    assert_eq!(st.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)), Some((vec![max, 2.0], 0.0)));
+}
+
+/// `strokepath` outlines the line at the width the program sets, also past the widest stroke a
+/// document takes: the outline of a line 6,000,000 points wide is that high.
+#[test]
+fn strokepath_outlines_the_whole_width_of_a_line() {
+    check("6000000 setlinewidth 0 0 moveto 10 0 lineto strokepath pathbbox exch pop exch sub exch pop 6000000 sub abs 1 lt");
 }
 
 /// `setdash` takes a dash pattern of up to 65,535 entries, the most elements an array has in a
@@ -702,6 +752,57 @@ fn type_becomes_point_type_in_the_font_named() {
     assert!(t2.xf.translation().x > 15.0);
     assert_eq!(crate::family_style("ABCDEF+TimesNewRomanPS-BoldItalicMT"), ("Times New Roman".into(), "Bold Italic".into()));
     assert_eq!(crate::family_style("Times-Roman"), ("Times".into(), "Regular".into()));
+}
+
+/// Type painted with a gradient or a pattern shows it where a rectangle painted with the same one
+/// does: shown whole, tracked, moved ahead by its first code, and character by character.
+#[test]
+fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
+    use craft_geom::Affine;
+    let shading = |kind: u8, coords: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> matrix makepattern"
+        )
+    };
+    let tiles = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
+                 /PaintProc { pop 1 0 0 setrgbcolor 0 0 5 5 rectfill } >> [1 0 0 1 3 4] makepattern";
+    for paint in [&shading(2, "0 20 30 90"), &shading(3, "40 50 5 50 60 45"), tiles] {
+        for show in [
+            "5 60 moveto (Hi) show",
+            "5 60 moveto 2 0 (Hi) ashow",
+            "5 60 moveto (\\001Hi) [9 12 9] xshow",
+            "5 60 moveto (Hi) [12 3 9 3] xyshow",
+            "30 20 translate 30 rotate 1.5 0.5 scale 0 0 moveto (Hi) show",
+        ] {
+            let r = read(&format!("{paint} setpattern 0 0 100 100 rectfill /Helvetica findfont 18 scalefont setfont {show}"));
+            let o = objects(&r.document);
+            let page = fill(&o[0]).expect("the rectangle");
+            let texts: Vec<_> = o.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+            assert!(!texts.is_empty(), "{show}: {o:?}");
+            for t in texts {
+                for run in &t.runs {
+                    match (page, &run.style.fill) {
+                        (Paint::Gradient(a), Paint::Gradient(b)) => {
+                            for p in [Point::new(0.0, 0.0), Point::new(90.0, 10.0), Point::new(30.0, 80.0)] {
+                                let level = |g: &vectorcraft_color::GradientPaint, p| g.geom.unwrap().param_at(a.gradient.kind, p);
+                                let (want, got) = (level(a, p), level(b, t.xf.inverse() * p));
+                                assert!((want - got).abs() < 1e-6, "{show}: {got} for {want} at {p:?}");
+                            }
+                        }
+                        (Paint::Pattern { pattern: a, xf: page }, Paint::Pattern { pattern: b, xf: own }) => {
+                            let own: Affine = t.xf * *own;
+                            assert_eq!(a, b);
+                            for (a, b) in page.as_coeffs().into_iter().zip(own.as_coeffs()) {
+                                assert!((a - b).abs() < 1e-6, "{show}: {own:?} for {page:?}");
+                            }
+                        }
+                        (page, own) => panic!("{show}: {page:?} and {own:?}"),
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1088,6 +1189,68 @@ fn languagelevel_is_an_integer_and_runs() {
     check("{ languagelevel } bind exec 3 eq");
 }
 
+/// `true`, `false` and `null` are values in systemdict too (PLRM 3rd ed., §8.2), so what `get` and
+/// `load` find is a boolean or null rather than an operator, and a bound procedure still pushes it.
+#[test]
+fn true_false_and_null_are_values_in_systemdict() {
+    check("systemdict /true get type /booleantype eq /true load and");
+    check("/false load not systemdict /false get not and");
+    check("/null load null eq systemdict /null get type /nulltype eq and");
+    check("{ true false null } bind exec null eq exch not and and");
+}
+
+/// `version`, `product`, `revision` and `serialnumber` are values in systemdict, and statusdict
+/// has `product` and `revision` with the same values (PLRM 3rd ed., §8.2 and §A.2.5; PostScript
+/// Language Reference Supplement for versions 3010 and 3011, §6.2).
+#[test]
+fn the_product_and_version_are_values_in_systemdict_and_statusdict() {
+    check("systemdict /version get version eq systemdict /version get cvr 47.1 gt and");
+    check("systemdict /revision get revision eq revision type /integertype eq and");
+    check("systemdict /serialnumber get serialnumber eq serialnumber type /integertype eq and");
+    check("systemdict /product get product eq product type /stringtype eq and product length 0 gt and");
+    check("statusdict /product known statusdict /product get product eq and");
+    check("statusdict /revision known statusdict /revision get revision eq and");
+    check("statusdict begin product revision end systemdict /revision get eq exch systemdict /product get eq and");
+    // Run from a bound procedure, or from what `load` or `get` found.
+    check("{ version cvr } bind exec 47.1 gt statusdict /product get exec product eq and");
+    // A program may keep its own product there.
+    check("statusdict /product (Example) put statusdict /product get (Example) eq product (Example) ne and");
+}
+
+/// The interpreter's own strings are read-only (PLRM 3rd ed., `product` in §8.2): every operator
+/// that writes into a string refuses them with `invalidaccess`, through any dictionary or interval,
+/// and later reads find them unchanged. A copy a program makes of them stays writable.
+#[test]
+fn the_product_and_version_strings_are_read_only() {
+    for s in ["product", "version", "statusdict /product get", "systemdict /version get", "product 1 2 getinterval", "/product load"] {
+        for write in [
+            "0 88 put",
+            "0 (X) putinterval",
+            "(X) exch copy",
+            "7 exch cvs",
+            "7 10 3 -1 roll cvrs",
+            "(X) /ReusableStreamDecode filter exch readstring",
+            "(58) /ReusableStreamDecode filter exch readhexstring",
+            "(X\n) /ReusableStreamDecode filter exch readline",
+            "(*) exch { pop } exch /Category resourceforall",
+        ] {
+            // Not caught, the error stops the file with its name and the operator: the last one of `write`.
+            let op = write.rsplit(' ').next().unwrap();
+            let err = import(&eps(&format!("{s} {write}"))).unwrap_err();
+            assert!(err.contains(&format!("invalidaccess in `{op}`")), "{s} {write}: {err}");
+            check(&format!(
+                "/before {s} dup length string copy def mark {{ {s} {write} }} stopped /refused exch def cleartomark refused {s} before eq and"
+            ));
+        }
+        check(&format!("{s} wcheck not {s} rcheck and {s} dup length string copy wcheck and"));
+        check(&format!("/s {s} dup length string copy def s 0 88 put s 0 get 88 eq"));
+    }
+    // A refused read leaves the file where it was: its first byte comes next.
+    for read in ["readstring", "readhexstring", "readline"] {
+        check(&format!("/f (58\n) /ReusableStreamDecode filter def mark {{ f product {read} }} stopped cleartomark f read pop 53 eq"));
+    }
+}
+
 #[test]
 fn intervals_share_their_arrays_and_strings() {
     // #234: astore into a subarray stores into the array.
@@ -1324,7 +1487,7 @@ fn read_counting(body: &str, secs: u64) -> (crate::Imported, u64, u64) {
 /// bounding box, and returns what `look` finds in the interpreter when the program has ended. It
 /// does not read the file's comments or make a document. The test fails when the program stops on
 /// an error.
-fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
+pub(super) fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
     let file = eps(body);
     let ps = super::program(&file).unwrap();
     let mut doc = Document::new(100.0, 100.0);
@@ -1813,11 +1976,21 @@ fn big_operators_in_a_loop_run_out_of_the_budget() {
     for body in [
         format!("{strings} {{ a 0 b putinterval }} loop"),
         format!("{strings} {{ b a copy pop }} loop"),
+        format!("{strings} {{ a b eq pop }} loop"),
         "99990 { 0 } repeat { 99990 1 roll } loop".to_string(),
         "mark 99990 { 0 } repeat { counttomark pop } loop".to_string(),
     ] {
         runs_out_of_budget(&body);
     }
+}
+
+/// A dictionary keeps a copy of a string it is given as a key, and the copies count against the
+/// memory budget as the strings do: 300 keys of 4 MiB are over it.
+#[test]
+fn long_string_keys_count_against_the_memory_budget() {
+    let r = read_soon("0 0 10 10 rectfill /s 4194304 string def 300 { 1 dict s 0 put } repeat");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
 }
 
 /// #3568: an image dictionary with more data sources than colour components is a `rangecheck`.
@@ -1906,6 +2079,25 @@ fn linear_stops(n: &Node) -> (Vec<(f32, f32)>, Point, Point) {
     };
     let geom = g.geom.unwrap();
     (g.gradient.stops.iter().map(|s| (s.offset, level(&s.color))).collect(), geom.start, geom.end)
+}
+
+/// A diagonal gradient written in a unit square and stretched to its box, for `shfill` and as a
+/// pattern: each point has the color the file gives it.
+#[test]
+fn a_linear_gradient_in_an_uneven_space_keeps_its_lines_of_one_color() {
+    let axial = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>";
+    for body in [
+        format!("10 40 translate 80 20 scale 0 0 1 1 rectclip {axial} shfill"),
+        format!("<< /PatternType 2 /Shading {axial} >> [80 0 0 20 10 40] makepattern setpattern 10 40 80 20 rectfill"),
+    ] {
+        let o = objects(&read(&body).document);
+        let Some(Paint::Gradient(g)) = fill(&o[0]) else { panic!("{:?}", o[0]) };
+        let geom = g.geom.unwrap();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.2, 0.7)] {
+            let at = geom.param_at(GradientKind::Linear, Point::new(10.0 + 80.0 * x, 60.0 - 20.0 * y));
+            assert!((at - (x + y) / 2.0).abs() < 1e-6, "{body}: {at} at {x}, {y} of the square");
+        }
+    }
 }
 
 #[test]
