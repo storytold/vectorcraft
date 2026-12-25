@@ -1246,9 +1246,9 @@ impl WarpedType {
     /// `threaded` stays type, since the frames of a thread share one story. A replaced object's box
     /// goes back into the comparisons with the page (out of `restyled`), and only what `doc` shows
     /// counts against the share of the budget of each page it is on. Text objects in the art of
-    /// opacity masks are settled the same way, in the order they were read among the others and within the same budget: those in the masks of `doc`'s layers, and
-    /// those in the masks of the art kept `aside`, which can take its place in `doc` again (each with
-    /// how deep it would be). There a look that would nest past the depth limit, which would take the
+    /// opacity masks are settled the same way, in the order they were read among the others and within
+    /// the same budget: those in the masks of `doc`'s layers, and those in the masks of the art kept
+    /// `aside`, which can take its place in `doc` again (each with how deep it would be). There a look that would nest past the depth limit, which would take the
     /// whole mask out, doesn't take the type's place, and nowhere does a look take the place of type
     /// that clips its group where it would clip elsewhere than the letters or lose paint there: one
     /// that draws more than the letters, as the type's frame ([`draws_letters_alone`]), or one that is
