@@ -585,7 +585,8 @@ fn blended_mask_art_is_written_apart_from_the_backdrop() {
             for mode in [BlendMode::Multiply, BlendMode::Screen] {
                 let case = format!("{mode:?}, clip {clip}, invert {invert}, alone {alone}");
                 let mut d = document(mode);
-                assert_eq!(isolated(&d), isolated(&document(BlendMode::Normal)) + 1, "{case}");
+                let added = isolated(&d).checked_sub(isolated(&document(BlendMode::Normal)));
+                assert_eq!(added, Some(1), "{case}");
                 let before = vectorcraft_testkit::raster::render_artboard(&d);
                 let mut read = vec![];
                 for round in 0..2 {
