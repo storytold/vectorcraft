@@ -1202,7 +1202,7 @@ fn library_stops_unlinked_from_their_swatch_keep_no_process_plates() {
 
 /// A library style is compared with the document's in the form the document stores it in, so a
 /// style whose file writes a size as a whole number is reused, by Add to Character Styles and by a
-/// click alike.
+/// click alike, also where the document's own file wrote it so.
 #[test]
 fn a_library_style_is_reused_whatever_form_its_file_writes_it_in() {
     let data = json!({"name": "Kept", "charStyles": [{"name": "Whole", "attrs": {"size": 31}}], "paraStyles": [{"name": "Para", "attrs": {"left_indent": 4}}]});
@@ -1216,8 +1216,49 @@ fn a_library_style_is_reused_whatever_form_its_file_writes_it_in() {
     for (kind, item) in [("charStyle", "Whole"), ("paraStyle", "Para"), ("paraStyle", "Para")] {
         assert_eq!(run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}))["style"], item);
     }
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.char_styles[0].attrs.insert("size".into(), json!(31));
+    d.para_styles.iter_mut().filter(|p| p.name == "Para").for_each(|p| {
+        p.attrs.insert("left_indent".into(), json!(4));
+    });
+    let r = run(&mut s, "library.addToCharacterStyles", json!({"library": lib, "item": "Whole"}));
+    assert_eq!((r["style"].as_str(), r["existing"].as_bool()), (Some("Whole"), Some(true)));
+    for (kind, item) in [("charStyle", "Whole"), ("paraStyle", "Para")] {
+        assert_eq!(run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}))["style"], item);
+    }
     let d = &s.doc().unwrap().doc;
     assert_eq!((d.char_styles.len(), d.para_styles.iter().filter(|p| p.name.starts_with("Para")).count()), (1, 1));
+}
+
+/// Type whose style the library holds from a file that writes the numbers whole (`31` for `31.0`)
+/// is the same item, so adding it makes no second one; another size is another style.
+#[test]
+fn a_style_from_type_finds_the_library_style_its_file_writes_in_whole_numbers() {
+    let mut s = session();
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Heading", "size": 31}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let lib = run(&mut s, "library.create", json!({"name": "Source"}))["id"].as_str().unwrap().to_string();
+    for (kind, name) in [("charStyle", "Head"), ("paraStyle", "Para")] {
+        run(&mut s, "library.add", json!({"library": lib, "kind": kind, "name": name}));
+    }
+    let r = run(&mut s, "library.get", json!({"library": lib}));
+    let (mut head, mut para) = (r["charStyles"][0].clone(), r["paraStyles"][0].clone());
+    for (n, whole) in [(&mut head["attrs"]["size"], json!(31)), (&mut para["attrs"]["left_indent"], json!(0))] {
+        assert!(n.is_f64() && n.as_f64() == whole.as_f64(), "type gives {n} as a float");
+        *n = whole;
+    }
+    let data = json!({"name": "Kept", "charStyles": [head], "paraStyles": [para]});
+    let kept = run(&mut s, "library.import", json!({"data": data.to_string()}))["id"].as_str().unwrap().to_string();
+    for (kind, name) in [("charStyle", "Head"), ("paraStyle", "Para")] {
+        let r = run(&mut s, "library.add", json!({"library": kept, "kind": kind, "name": "Second"}));
+        assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some(name), Some(true)), "{kind}");
+    }
+    let u = run(&mut s, "text.create", json!({"x": 10, "y": 90, "text": "Body", "size": 9}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [u]}));
+    let r = run(&mut s, "library.add", json!({"library": kept, "kind": "charStyle", "name": "Second"}));
+    assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Second"), Some(false)));
+    let r = run(&mut s, "library.get", json!({"library": kept}));
+    assert_eq!((r["charStyles"].as_array().unwrap().len(), r["paraStyles"].as_array().unwrap().len()), (2, 1));
 }
 
 /// Rename gives a library item a new name, trimmed, in its place and its group; a character style
