@@ -1043,10 +1043,10 @@ pub fn has_options_dialog(tool: &str) -> bool {
 }
 
 /// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
-/// Warp's mesh and pins, the Circle tool's From Center, the Rotate tool's Angle Ticks and Level Guides, the Trim at Crossings Tool's Join, and
-/// Select by Path's Ignore Fill Areas (set through `tool.setOption`). The Artboard tool's options
-/// are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that
-/// do not fit.
+/// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join, and
+/// Select by Path's Ignore Fill Areas (set through `tool.setOption`); and the Rotate tool's Angle
+/// Ticks and Level Guides, which are preferences. The Artboard tool's options are drawn by
+/// [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that do not fit.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     // PLAN: assumed `addons::shapes::control_bar(app, ui)` and `dimension::controls(app, ui)` lose their `reserve` (chrome-w16 ranks).
     if crate::addons::shapes::control_bar(app, ui) {
