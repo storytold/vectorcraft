@@ -43,8 +43,8 @@ impl<'a> StoryReads<'a> {
     }
 
     /// The sizes of the stories `infos` name, added up for each slot.
-    pub(super) fn size_of_all(&mut self, infos: &[SlotInfo]) -> usize {
-        infos.iter().filter_map(|i| self.size(i)).fold(0, |sum, (_, size)| sum.saturating_add(size))
+    pub(super) fn size_of_all<'i>(&mut self, infos: impl IntoIterator<Item = &'i SlotInfo>) -> usize {
+        infos.into_iter().filter_map(|i| self.size(i)).fold(0, |sum, (_, size)| sum.saturating_add(size))
     }
 
     /// The story each of `infos` names, where the text document makes it.

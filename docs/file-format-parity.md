@@ -127,6 +127,9 @@ private editing data. VectorCraft:
   An opacity mask's art of one shown object, other than a guide or a clipping path, opens as that object in the
   editing data of a `.ai`, EPS or PDF; other art opens in a group. Art in the mask that sets no paint of its
   own paints with the paint before the mask's dictionary, as the writer leaves out paint that doesn't change.
+  Type in an opacity mask opens as type from the text document, within the text limit of the whole file, with the
+  fill and stroke of its frame or path (left out with a note where they need a group past the depth limit); a
+  frame of threaded type there, and type the text document doesn't make, is left out with a note.
   Text of an older format version that was never updated opens as the art the file keeps for it, its text objects
   as type; with no such art it is left out with a note. An opacity mask on text whose art stays as several objects that
   clip what is around them is left out, with a note when any of them draws and shows.
@@ -369,13 +372,15 @@ private editing data. VectorCraft:
   below reads it: 1 when Standard Vertical Roman Alignment is on, 2 when it is off and 3 for Tate-chu-yoko; the
   document's defaults and the normal character style carry 1. A run with both Tate-chu-yoko and Standard Vertical Roman
   Alignment is written as Tate-chu-yoko, with the type attributes warning. Type in a symbol's art is written as type; an
-  envelope of type in a symbol's art is written as its art, with a warning. Type in opacity masks, pattern tiles, the symbols of a large canvas and art cut to a
+  envelope of type in a symbol's art is written as its art, with a warning. Type in the opacity masks of objects on
+  the layers is written as type. Threaded type in opacity masks and type there with attributes the text document does
+  not hold, type in the opacity masks of symbols' art, type in pattern tiles, the symbols of a large canvas and art cut to a
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, type of only white space, threads of
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint, type painted
   with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
-  is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
+  is in perspective, a thread, a graph, an envelope, an opacity mask, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
