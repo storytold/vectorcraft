@@ -94,13 +94,15 @@ pub(super) fn isolates(n: &Node) -> bool {
     n.isolate || (n.opacity < 1.0 && !n.blends_through())
 }
 
-/// Whether a fill or stroke of the object, or of its type path, blends. A stroke without a width is
-/// not drawn, nor is the fill of a symbol instance, which stains the symbol's art.
+/// Whether a fill or stroke of the object, or of its type path, blends. A stroke without a width and
+/// a paint at opacity 0 draw nothing, nor does the fill of a symbol instance, which stains the
+/// symbol's art.
 fn paints_blend(n: &Node) -> bool {
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return false;
     }
-    let drawn = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
+    let has_width = |i: &AppearanceItem| !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
+    let drawn = |i: &AppearanceItem| i.visible() && i.opacity() > 0.0 && !i.paint().is_none() && has_width(i);
     n.appearance.items.iter().any(|i| drawn(i) && i.blend() != BlendMode::Normal) || n.type_path_shape().is_some_and(|shape| paints_blend(&shape))
 }
 

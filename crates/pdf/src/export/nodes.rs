@@ -2180,7 +2180,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                     &st.paint
                 }
             };
-            let others = self.mixes;
+            let others = (self.mixes, self.blends);
             self.blends |= item.blend() != BlendMode::Normal;
             self.mixes |= item.blend() != BlendMode::Normal || (item.overprint() && self.overprinted(paint));
             let blends = self.blends;
@@ -2197,7 +2197,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                 self.blends = blends;
             }
             if item.opacity() <= 0.0 {
-                self.mixes = others;
+                (self.mixes, self.blends) = others;
             }
         }
         if own_mask && let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
