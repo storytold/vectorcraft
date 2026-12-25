@@ -74,8 +74,7 @@ impl Exporter<'_> {
         if !n.isolate || n.opacity < 1.0 || draws_members(n) {
             return false;
         }
-        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-        if !instance && n.blends_through() {
+        if paints_blend(n) {
             return true;
         }
         let sought = self.kept_apart(n);
@@ -84,15 +83,6 @@ impl Exporter<'_> {
         }
         let mut open = n.clone();
         (open.isolate, open.blend, open.visible) = (false, BlendMode::Normal, true);
-        if instance {
-            // The fill of an instance stains the symbol's art and is not drawn, so it does not blend.
-            for item in &mut open.appearance.items {
-                match item {
-                    AppearanceItem::Fill(f) => f.blend = BlendMode::Normal,
-                    AppearanceItem::Stroke(st) => st.blend = BlendMode::Normal,
-                }
-            }
-        }
         let mut search = Search::new(self, sought, self.symbol_limit.saturating_sub(self.symbol_nodes));
         search.pattern_depth = self.pattern_depth;
         search.node(&open, Some(TILE_PAGE), At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
@@ -128,7 +118,20 @@ pub(super) fn isolates(n: &Node) -> bool {
 
 /// Whether the object, apart from its members and the art it draws, blends with the art below it.
 fn own_blending(n: &Node) -> bool {
-    n.blend != BlendMode::Normal || (!draws_members(n) && !isolates(n) && n.blends_through())
+    n.blend != BlendMode::Normal || (!draws_members(n) && !isolates(n) && paints_blend(n))
+}
+
+/// Whether a fill or stroke of the object, or of its type path, blends. A stroke without a width and
+/// a paint at opacity 0 draw nothing, nor does the fill of a symbol instance, which stains the
+/// symbol's art, or a fill or stroke of an image without a shape of its own ([`image_row_draws`]).
+fn paints_blend(n: &Node) -> bool {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return false;
+    }
+    let image = matches!(n.kind, NodeKind::Image(_));
+    let has_width = |i: &AppearanceItem| !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
+    let drawn = |i: &AppearanceItem| i.visible() && i.opacity() > 0.0 && !i.paint().is_none() && has_width(i) && (!image || image_row_draws(i));
+    n.appearance.items.iter().any(|i| drawn(i) && i.blend() != BlendMode::Normal) || n.type_path_shape().is_some_and(|shape| paints_blend(&shape))
 }
 
 /// Whether the object draws more than its own shape and plain paints: members it places or clips,

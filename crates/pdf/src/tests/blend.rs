@@ -435,13 +435,15 @@ fn an_isolating_overprinting_object_opens_no_group_without_overprint_or_in_pdf_1
 
 /// Isolate Blending on an object in which nothing blends or overprints opens no isolated group: a
 /// path, one whose overprinting fill is hidden or a white that knocks out, one whose fill has a blend
-/// mode and no paint, and a symbol instance, also with a fill in a blend mode, which only stains the
-/// symbol's art.
+/// mode and no paint, one whose stroke has a blend mode and no width, one whose second fill has a blend
+/// mode at opacity 0, and a symbol instance, also with a fill in a blend mode, on it or on an instance
+/// in its art, which only stains the symbol's art.
 #[test]
 fn an_isolating_object_without_blending_inside_opens_no_group() {
     use std::sync::Arc;
 
-    for case in ["path", "hidden overprint", "white overprint", "clear paint", "symbol", "stained symbol"] {
+    let paths = ["path", "hidden overprint", "white overprint", "clear paint", "stroke without a width", "fill at opacity 0"];
+    for case in paths.into_iter().chain(["symbol", "stained symbol", "stained symbol in a symbol"]) {
         let mut d = orange();
         assert!(d.setup.discard_white_overprint);
         let mut n = multiplied(&mut d, true);
@@ -451,16 +453,31 @@ fn an_isolating_object_without_blending_inside_opens_no_group() {
             "hidden overprint" => (fill.overprint, fill.visible) = (true, false),
             "white overprint" => (fill.overprint, fill.paint) = (true, Paint::solid(Color::WHITE)),
             "clear paint" => (fill.blend, fill.paint) = (BlendMode::Multiply, Paint::None),
-            "symbol" | "stained symbol" => {
+            "stroke without a width" => {
+                let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+                stroke.blend = BlendMode::Multiply;
+                n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+            }
+            "fill at opacity 0" => {
+                let mut clear = fill.clone();
+                (clear.blend, clear.opacity) = (BlendMode::Multiply, 0.0);
+                n.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(clear));
+            }
+            "symbol" | "stained symbol" | "stained symbol in a symbol" => {
                 let mut stain = n.appearance.clone();
                 stain.fill_mut().unwrap().blend = BlendMode::Multiply;
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n) });
                 let xf = craft_geom::Affine::IDENTITY;
-                n = Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Art".into(), xf });
-                n.isolate = true;
-                if case == "stained symbol" {
+                let instance = |symbol: &str| Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+                n = instance("Art");
+                if case != "symbol" {
                     n.appearance = stain;
                 }
+                if case == "stained symbol in a symbol" {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(n) });
+                    n = instance("Outer");
+                }
+                n.isolate = true;
             }
             _ => {}
         }

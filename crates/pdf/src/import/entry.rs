@@ -555,11 +555,19 @@ fn read_opened(
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
         let placed = ai && !scan.shadings.is_empty();
-        let counted = (tied || placed) && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len());
+        // The see-through text is matched to the paths drawn too, when what the walk found of it
+        // depends on the path after it: the interpreter leaves out some paths the walk counts, as of
+        // a shading it can't read.
+        let varies = scan.see_through_text_varies();
+        let count = || drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone()));
+        let drawn = (tied || placed || varies).then(count).flatten();
+        let counted = (tied || placed) && drawn == Some(scan.paints.len());
         scan.shadings_placed = counted;
         if !(tied && counted) {
             scan.inks.clear();
         }
+        // Without a count the page's see-through text is told as one, the same as before each path.
+        scan.match_see_through_text(drawn);
         if route {
             let mut seen = HashSet::new();
             let marked: Vec<usize> = scan.tags.iter().filter_map(|(_, g)| g.map(|g| top_group(g, &ocgs))).filter(|g| seen.insert(*g)).collect();
