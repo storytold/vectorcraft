@@ -65,7 +65,9 @@ fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str
         // Its flat outlines leave the plane.
         own.push(needs::PERSPECTIVE);
     }
-    let Some(outlines) = drawn.or_else(|| crate::cmd::flatten::outlined_text(n)) else {
+    // Inline graphics are no part of a region to clip by.
+    let flat = || if w.clipping { crate::cmd::flatten::outlined_text(n) } else { crate::cmd::flatten::outlined_text_with_graphics(&w.doc, n) };
+    let Some(outlines) = drawn.or_else(flat) else {
         own.push(needs::TEXT);
         return CoKind::Group(Group::default());
     };

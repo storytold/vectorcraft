@@ -1207,6 +1207,7 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     let shown = |nodes: Vec<&Node>| nodes.iter().map(|n| (n.name.clone().unwrap_or_default(), n.visible)).collect::<Vec<_>>();
     assert_eq!(shown(st.selection.in_paint_order(&st.doc).into_iter().filter_map(|id| st.doc.node(id)).collect()), shown(pasted.iter().collect()));
     let (r, page) = paste(&mut s, &file, false);
+    assert_eq!(page.len(), 3, "{r}");
     assert!(page.iter().all(|n| n.name.is_none()), "{r}");
     // A page of text only, or only a placeholder (saved without PDF compatibility): the editing
     // data's objects all the same.
@@ -1237,6 +1238,7 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     let (r, pasted) = paste(&mut s, &saved, true);
     assert_eq!(pasted.iter().map(|n| n.visible).collect::<Vec<_>>(), [true, false], "{r}");
     let (r, page) = paste(&mut s, &saved, false);
+    assert_eq!(page.len(), 1, "{r}");
     assert!(page.iter().all(|n| n.visible), "{r}");
 }
 
@@ -1992,6 +1994,7 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
         // The PDF part alone, as asked: its empty page.
         open(&mut s, "blank.ai", &ai::ai_with(&compressed(&ai::sample_data()), "", boxed), json!({"editingData": false})).unwrap();
         let layers = &s.doc().unwrap().doc.layers;
+        assert_eq!(layers.len(), 1, "{boxed:?}");
         assert!(layers.iter().all(|l| l.children().is_none_or(|c| c.is_empty())), "{boxed:?}");
     }
     // Editing data that can't be read leaves the empty page, as before.
@@ -2409,6 +2412,21 @@ fn outlined_type_in_perspective_of_the_editing_data_clips_and_draws_as_it_did() 
     let got = region(&doc);
     let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
     assert!(off.iter().all(|d| d.abs() < 0.01), "{got:?}, clipped to {want:?}");
+}
+
+/// Type in a clipping repeat that makes more objects than live evaluation allows stays type, and one
+/// warning tells so.
+#[test]
+fn outlined_type_in_a_clipping_repeat_past_the_object_limit_stays_type_with_a_warning() {
+    let _fonts = crate::adding_fonts();
+    let clip = crate::tests_typeclip::type_clips().into_iter().find(|c| c.name.contains("repeat")).unwrap();
+    let doc = clip.session.doc().unwrap().doc.as_ref().clone();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let (doc, warnings) = vectorcraft_doc::live::with_generation_budget(1, || load::outlined_if_asked(doc, vec![], &opts));
+    assert_eq!(warnings, ["type in a clipping path that makes too many objects was not converted to outlines"]);
+    let mut types = 0;
+    doc.walk(|n| types += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!(types, 1, "the repeat keeps its type");
 }
 
 /// Clipping type of the editing data, outlined: the group or layer it clips looks as it did, its

@@ -60,6 +60,7 @@ mod distort;
 mod docsetup;
 mod document_close;
 mod document_move;
+mod docx_pictures;
 mod double_click_adds_anchor;
 mod drag_tool_switch;
 mod draw2;
@@ -84,6 +85,7 @@ mod fill_area;
 mod flatpresets;
 mod flatpreview;
 mod flatten;
+mod flatten_placed_type;
 mod focal;
 mod fontfiles;
 mod fontlist;
@@ -144,6 +146,7 @@ mod objects_on_path;
 mod objexpand;
 mod offset_groups;
 mod opacitymask;
+mod open_path_fills;
 mod outlineobject;
 pub(super) mod outlinestroke;
 mod outside_align;
@@ -240,8 +243,10 @@ mod script_scriptui;
 mod script_styles;
 mod script_tags;
 mod script_text;
+mod script_text_lists;
 mod script_threads;
 mod script_variables;
+mod script_workspaces;
 mod script_xmp;
 mod scripts;
 mod segment_nudge;
@@ -301,6 +306,7 @@ mod typeundo;
 mod undo_during_drag;
 mod ungroup_keeps_clips;
 mod units;
+mod unused_items;
 mod variables;
 mod warp_images;
 mod webexport;
@@ -3525,6 +3531,7 @@ fn command_lookup_timing() {
     println!("select.none: {runs:.0?} ns a command, median {:.0}", median(runs.clone()));
 }
 
+// test-lint: allow no-assertion a robustness test: a command may refuse `{}`, but must not panic
 #[test]
 fn every_command_survives_empty_params() {
     // Robustness: no command may panic on {} (with and without a selection).
