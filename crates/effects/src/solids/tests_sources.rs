@@ -1759,6 +1759,39 @@ fn a_compound_shape_counts_the_anchors_of_the_symbols_it_places() {
     assert!(placed >= path + 80 * 16, "{placed} {path}");
 }
 
+/// The copies that 9-slice guides make of a symbol's art among the members of a compound shape count
+/// their anchors, with those of the linked opacity mask placed with each copy. The copies share an
+/// unlinked mask's art, which counts nothing.
+#[test]
+fn a_compound_shape_counts_the_copies_in_the_9_slice_cells_of_its_symbols() {
+    let mut d = document();
+    let mut add = |name: &str, linked: bool| {
+        let mut art = rect(0, 0.0, 0.0, 100.0, 100.0, 0.0);
+        art.appearance = Appearance::basic(gradient(), Paint::None, 0.0).into();
+        let mut mask = vectorcraft_doc::OpacityMask::new(bars(0, false), true);
+        mask.linked = linked;
+        art.extras_mut().mask = Some(Box::new(mask));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice(name, Some(vectorcraft_doc::SymbolNineSlice::default()));
+    };
+    add("Linked", true);
+    add("Unlinked", false);
+    let builds = |name: &str| {
+        let shape = painted_compound_shape(vec![instance(31, name, Affine::scale(2.0))]);
+        resolve(Some(&d), &shape, "Extrude").is_ok()
+    };
+    let ((placed, linked), (shared, unlinked)) = (counted(|| builds("Linked")), counted(|| builds("Unlinked")));
+    assert!(placed && shared);
+    // Nine cells, with the 80 anchors of the mask in each, of 16 steps.
+    let mask = 80 * 16;
+    assert_eq!(linked - unlinked, 9 * mask, "{linked} {unlinked}");
+    // Room for the mask of the symbol's own art is not enough for the one in each cell.
+    let within = |steps: u64, name: &str| vectorcraft_three_d::within_geometry_work(steps, || builds(name));
+    assert!(within(unlinked, "Unlinked"));
+    assert!(!within(unlinked + mask, "Linked"));
+    assert!(within(linked, "Linked"));
+}
+
 /// A 3D effect on a compound shape whose members can't be combined is refused with the reason: the
 /// members would build solids the shape does not draw, and leaving the shape out would hide it.
 /// One whose members leave no area builds nothing beside other art.

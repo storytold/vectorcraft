@@ -11217,11 +11217,13 @@ mod row_effect_transfer_tests {
     /// fill, and the effect is reported as incomplete. One moved before it is scaled with its own.
     #[test]
     fn an_image_that_is_not_moved_leaves_its_transform_effect_incomplete() {
+        use vectorcraft_doc::color::{Color, Paint};
+
         let image = |id: u64| {
             let pixels =
                 ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
             let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(pixels)));
-            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(vectorcraft_doc::color::Color::BLACK));
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
             let params = serde_json::json!({"x": 5, "y": 5, "blur": 2});
             fill.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
             n.appearance.items.push(AppearanceItem::Fill(fill));

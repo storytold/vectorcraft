@@ -978,11 +978,15 @@ pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room:
     // Charging a count past the room marks it spent, which refuses the whole area.
     let fits = |count: u64| count <= nodes.left() || nodes.charge_count(count);
     let art = |m: &Node| {
-        if !crate::solids::spend_symbol_anchors(doc, m) {
+        let refuse = || {
             nodes.charge_count(u64::MAX);
-            return None;
+            None
+        };
+        if !crate::solids::spend_symbol_anchors(doc, m) {
+            return refuse();
         }
-        member_art_within(doc, m, Some(&fits))
+        let placed = member_art_within(doc, m, Some(&fits))?;
+        if crate::solids::spend_sliced_anchors(doc, m, &placed) { Some(placed) } else { refuse() }
     };
     let (area, shapes) = combined_members(doc, n, Some(&art), &nodes, true)?;
     let placed = usize::try_from(before.saturating_sub(nodes.left())).unwrap_or(usize::MAX);

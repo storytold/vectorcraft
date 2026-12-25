@@ -725,6 +725,20 @@ pub(crate) fn spend_symbol_anchors(doc: Option<&Document>, n: &Node) -> bool {
     art.is_none_or(|art| spend_geometry_work(anchors_to_place(art).saturating_mul(ANCHOR_WORK)))
 }
 
+/// Count the anchors that the 9-slice guides of the symbol of `n` added in `placed`, its art as the
+/// guides placed it, past those [`spend_symbol_anchors`] counted: a copy of an object that crosses the
+/// guides in each cell it reaches, with the opacity masks that move with it. `false` when they do not
+/// fit. A symbol without guides, or an object other than a symbol instance, counts nothing.
+pub(crate) fn spend_sliced_anchors(doc: Option<&Document>, n: &Node, placed: &Node) -> bool {
+    let (NodeKind::SymbolInstance { symbol, .. }, Some(doc)) = (&n.kind, doc) else { return true };
+    if doc.symbol_nine_slice(symbol).is_none() {
+        return true;
+    }
+    let Some(sym) = doc.symbols.iter().find(|s| s.name == *symbol) else { return true };
+    let more = anchors_to_place(placed).saturating_sub(anchors_to_place(&sym.art));
+    spend_geometry_work(more.saturating_mul(ANCHOR_WORK))
+}
+
 /// The steps of 3D geometry one object counts as when a Transform effect moves or copies it, as many
 /// as a face.
 const OBJECT_WORK: usize = 32;
