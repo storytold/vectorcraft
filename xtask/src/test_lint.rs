@@ -751,10 +751,39 @@ fn route_gate_changed(
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
 }
 
-/// Whether `hit` is a slow loop that ships now in a module that only test builds had at the base,
-/// where it inherited the `cfg` predicates `base_cfgs`.
-fn newly_shipped(hit: &Hit, base_cfgs: Option<&Vec<String>>) -> bool {
-    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch) && base_cfgs.is_some_and(|preds| preds.iter().any(|pred| loops::test_only(pred)))
+/// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
+/// report at the base: only test builds had the loop, in a module file or in an inline module, or an
+/// allow comment left it out. `before` gives the file at the base, read under `base_ctx`. A loop is
+/// known by the line of its hit. All hits on such a line count when the file, or an inline module that
+/// it also had at the base, has more of them than at the base.
+fn newly_slow(path: &str, src: &str, hits: &[Hit], before: &dyn Fn(&str) -> Option<String>, base_ctx: &Ctx) -> Vec<Hit> {
+    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
+    if !hits.iter().any(slow) {
+        return vec![];
+    }
+    let Some(base_src) = before(path) else { return vec![] };
+    let (m, base_m) = (mask(src), mask(&base_src));
+    // The line of each slow hit, and the inline modules around it.
+    let places = |src: &str, m: &[u8], hits: &[Hit]| -> Vec<(Rule, String, Vec<String>)> {
+        let place = |h: &Hit| {
+            let start: usize = src.split_inclusive('\n').take(h.line - 1).map(str::len).sum();
+            (h.rule, src[start..].lines().next().unwrap_or_default().to_owned(), inline_modules(m, start))
+        };
+        hits.iter().filter(|h| slow(h)).map(place).collect()
+    };
+    let known = places(&base_src, &base_m, &lint_file(path, &base_src, base_ctx));
+    let now = places(src, &m, hits);
+    let base_modules: HashSet<Vec<String>> = (0..base_m.len())
+        .filter(|&at| base_m[at] == b'{' && inline_module_name(&base_m[..at]).is_some())
+        .map(|at| inline_modules(&base_m, at + 1))
+        .collect();
+    let more = |same: &dyn Fn(&(Rule, String, Vec<String>)) -> bool| {
+        now.iter().filter(|place| same(place)).count() > known.iter().filter(|place| same(place)).count()
+    };
+    let is_new = |place: &(Rule, String, Vec<String>)| {
+        more(&|other| (other.0, &other.1) == (place.0, &place.1)) || (base_modules.contains(&place.2) && more(&|other| other == place))
+    };
+    hits.iter().filter(|h| slow(h)).zip(&now).filter(|(_, place)| is_new(place)).map(|(h, _)| h.clone()).collect()
 }
 
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
@@ -852,11 +881,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
     for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
+        let lines = changed.get(&path).and_then(Option::as_ref);
+        let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
+        let slow = newly_slow(&path, &src, &untouched, &read_base, &base_ctx);
         for hit in hits {
-            if touches(&hit, changed.get(&path).and_then(Option::as_ref))
-                || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
-                || newly_shipped(&hit, base_ctx.module_cfgs.get(&path))
-            {
+            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -865,11 +894,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
-        counted.extend(
-            lint_file(path, &src, &ctx)
-                .into_iter()
-                .filter(|h| (h.rule == Rule::NeverRun && newly_off(path, &src, h)) || newly_shipped(h, base_ctx.module_cfgs.get(path))),
-        );
+        let hits = lint_file(path, &src, &ctx);
+        counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
+        counted.extend(newly_slow(path, &src, &hits, &read_base, &base_ctx));
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -12818,7 +12845,7 @@ fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize, may_repeat
             return false;
         }
         let other = skip_ws(b, next + 4);
-        block_arm_end(b, other).is_some_and(|end| other <= to && to < end) && !(may_repeat && in_shared_loop(b, from, kw, to))
+        block_like_close(b, other).is_some_and(|close| other <= to && to <= close) && !(may_repeat && in_shared_loop(b, from, kw, to))
     })
 }
 
@@ -21595,10 +21622,35 @@ mod tests {
         };
         let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
         assert_eq!(hits.iter().map(|h| h.rule).collect::<Vec<_>>(), [Rule::PairedSearch]);
-        assert!(newly_shipped(&hits[0], cfgs("#[cfg(test)]\nmod child;\n").get(child)), "test code at the base");
-        assert!(!newly_shipped(&hits[0], cfgs("mod child;\n").get(child)), "it shipped at the base");
-        assert!(!newly_shipped(&hits[0], cfgs("#[cfg(unix)]\nmod child;\n").get(child)), "it shipped on some systems at the base");
-        assert!(!newly_shipped(&hits[0], None), "a new file, whose own lines count");
+        let counted = |src: &str, lib: &str, base: Option<&str>| {
+            let read = |p: &str| base.filter(|_| p == child).map(str::to_owned);
+            let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
+            newly_slow(child, src, &hits, &read, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).iter().map(|h| h.line).collect::<Vec<_>>()
+        };
+        for (lib, base, lines, case) in [
+            ("#[cfg(test)]\nmod child;\n", Some(src), vec![2], "test code at the base"),
+            ("mod child;\n", Some(src), vec![], "it shipped at the base"),
+            ("#[cfg(unix)]\nmod child;\n", Some(src), vec![], "it shipped on some systems at the base"),
+            ("mod child;\n", None, vec![], "a new file, whose own lines count"),
+        ] {
+            assert_eq!(counted(src, lib, base), lines, "{case}");
+        }
+        // An inline module of the file, which has the lines of the loop at the base too.
+        let inline = |attr: &str| format!("{attr}mod old {{\n{src}}}\n");
+        for (attr, lines) in [("#[cfg(test)]\n", vec![3]), ("#[cfg(all(test, unix))]\n", vec![3]), ("#[cfg(unix)]\n", vec![]), ("\n", vec![])] {
+            assert_eq!(counted(&inline(""), "mod child;\n", Some(&inline(attr))), lines, "{attr}");
+        }
+        // The same loop also ships in another module at the base.
+        let twice = |attr: &str| format!("{}mod new {{\n{src}}}\n", inline(attr));
+        assert_eq!(counted(&twice(""), "mod child;\n", Some(&twice("#[cfg(test)]\n"))), [3, 10]);
+        // The change also takes the loop that shipped away, which has the same line.
+        let gone = |attr: &str, end: &str| format!("{}{}", inline(attr), src.replace("s.find('b') {", end));
+        assert_eq!(counted(&gone("", "9 {"), "mod child;\n", Some(&gone("#[cfg(test)]\n", "s.find('b') {"))), [3]);
+        // A module with another name has the loop it had.
+        assert_eq!(counted(&inline("").replace("mod old", "mod new"), "mod child;\n", Some(&inline(""))), Vec::<usize>::new());
+        let allowed = src.replace("    while", "    // test-lint: allow paired-search a line has at most 80 characters\n    while");
+        assert_ne!(src, allowed);
+        assert_eq!(counted(src, "mod child;\n", Some(&allowed)), [2], "the change takes the allow comment away");
     }
 
     #[test]

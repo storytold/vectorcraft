@@ -23,15 +23,17 @@
 //!   gives;
 //! - a second search that goes only up to the result of the first (`s[..open].find(';')`), although
 //!   the first one still reads the whole rest on each pass;
-//! - a search or a cut in a function or a closure that the loop calls.
+//! - a search or a cut in a function or a closure that the loop calls;
+//! - a cut through a local that a loop inside the pass assigns after the place that reads it.
 
 use std::collections::BTreeSet;
 
 use super::flow::{Span, arguments, receiver};
-use super::loops::{Loop, loops, shipped};
+use super::loops::{Loop, label, loops, shipped};
 use super::{
-    File, Hit, Rule, arm_binding, calls_at, closure_params_end, contains, enclosing_open, find, inner_binding, is_assignment, is_ident, let_binding,
-    let_pattern_end, matching, norm, norm_words, pattern_binds, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, annotation_start, arm_binding, calls_at, closure_params_end, contains, enclosing_open, exclusive_execution, find, inner_binding,
+    is_assignment, is_ident, let_binding, let_pattern_end, matching, norm, norm_words, pattern_binds, pattern_names, shadow_binding, skip_turbofish,
+    skip_ws, split_args, statement_end, words,
 };
 
 const SEARCHES: &[&str] = &["find", "position", "split_once"];
@@ -111,14 +113,9 @@ fn cut_at(m: &[u8], text: &str, around: &Loop) -> Option<(usize, Vec<usize>)> {
         // `let rest = &text[at..];` and `let Some(rest) = text.get(at..) else { … }`.
         let binding = words(m, b"let", from, at).pop().filter(|&binding| at < let_pattern_end(m, binding));
         let value = if let Some(binding) = binding {
-            let_value(m, binding, to).filter(|&value| !rests(m, value).is_empty())?
+            let_value(m, binding, last.as_bytes(), to).filter(|&value| !rests(m, value).is_empty())?
         } else {
-            let eq = skip_ws(m, end);
-            if !is_assignment(m, eq) {
-                return None;
-            }
-            let block = enclosing_open(m, eq).and_then(|open| matching(m, open)).unwrap_or(to);
-            let value = (eq + 1, statement_end(m, eq).min(block).min(to));
+            let (_, value) = assigned_value(m, (end - path, end), to)?;
             // `s = s.trim();` is the same text.
             if without(norm(&m[value.0..value.1]), TRIMS) == text {
                 return None;
@@ -147,6 +144,8 @@ enum Root {
     Name(Span),
     /// The function whose name starts here.
     Call(usize),
+    /// The elements of a tuple: any of them can be the text.
+    Tuple(Vec<Span>),
     /// An `if`, a block or a list, which the rule does not follow.
     Other,
 }
@@ -166,47 +165,59 @@ impl Pass<'_> {
     /// `for line in text.lines()`, and not a part of a text from before the pass.
     fn gives_own(&mut self, span: Span, steps: usize) -> bool {
         let m = self.m;
+        let root = root(m, span);
+        if let Root::Tuple(parts) = root {
+            return parts.into_iter().all(|part| self.gives_own(part, steps));
+        }
         let sliced = rests(m, span);
         if !sliced.is_empty() {
             return sliced.into_iter().all(|text| self.gives_own(text, steps));
         }
-        match root(m, span) {
+        match root {
             Root::Fresh => true,
-            Root::Other => false,
-            Root::Name((at, to)) => self.takes_item((at, span.1), steps) || self.is_own(&m[at..to], at, steps),
+            Root::Other | Root::Tuple(_) => false,
+            Root::Name(name) => self.takes_item((name.0, span.1), steps) || self.is_own(name, steps),
             Root::Call(at) => self.takes_item((at, span.1), steps) || arguments(m, at).into_iter().all(|argument| self.gives_own(argument, steps)),
         }
     }
 
-    /// Whether each pass has a text `name` of its own at `at`.
-    fn is_own(&mut self, name: &[u8], at: usize, steps: usize) -> bool {
-        match self.source(name, at) {
+    /// Whether the name in `name` is a text that only this pass has: every value that it can have there
+    /// is one.
+    fn is_own(&mut self, name: Span, steps: usize) -> bool {
+        self.sources(name).into_iter().all(|source| match source {
             Source::Outside => false,
             Source::Pattern => true,
+            // A value that was followed before gave a text of this pass, or the answer was no by then.
+            Source::Value(value) if self.read.contains(&value.0) => true,
             Source::Value(value) => {
                 self.read.push(value.0);
                 steps.checked_sub(1).is_none_or(|steps| self.gives_own(value, steps))
             }
-        }
+        })
     }
 
-    /// Whether the expression in `span` starts from the text that the pass searches: `parts.next()`
-    /// after `let mut parts = s.split(',');`.
-    fn from_text(&self, span: Span, steps: usize) -> bool {
+    /// Whether the expression in `span` can start from the text that the pass searches: `parts.next()`
+    /// after `let mut parts = s.split(',');`. `seen` has the values that were followed before.
+    fn from_text(&self, span: Span, steps: usize, seen: &mut Vec<usize>) -> bool {
         let m = self.m;
         match root(m, span) {
             Root::Fresh | Root::Other => false,
+            Root::Tuple(parts) => parts.into_iter().any(|part| self.from_text(part, steps, seen)),
             Root::Name((at, to)) => {
                 let path = at + m[at..span.1].iter().take_while(|&&c| is_ident(c) || c == b'.').count();
                 if m[at..path].strip_prefix(self.text.as_bytes()).is_some_and(|after| after.first().is_none_or(|&c| c == b'.')) {
                     return true;
                 }
-                match (self.source(&m[at..to], at), steps.checked_sub(1)) {
-                    (Source::Value(value), Some(steps)) => self.from_text(value, steps),
+                let Some(steps) = steps.checked_sub(1) else { return false };
+                self.sources((at, to)).into_iter().any(|source| match source {
+                    Source::Value(value) if !seen.contains(&value.0) => {
+                        seen.push(value.0);
+                        self.from_text(value, steps, seen)
+                    }
                     _ => false,
-                }
+                })
             }
-            Root::Call(at) => arguments(m, at).into_iter().any(|argument| self.from_text(argument, steps)),
+            Root::Call(at) => arguments(m, at).into_iter().any(|argument| self.from_text(argument, steps, seen)),
         }
     }
 
@@ -221,7 +232,7 @@ impl Pass<'_> {
             let by_index = || name == "get" && self.moves(skip_ws(m, at + name.len()));
             method && (ITEMS.contains(&name.as_str()) || by_index()) && of_root(at)
         }) || (from..to).any(|open| m[open] == b'[' && self.moves(open) && of_root(open));
-        item && !self.from_text((from, to), steps)
+        item && !self.from_text((from, to), steps, &mut vec![])
     }
 
     /// Whether the index in the bracket at `open` is one place, and the pass binds or changes it.
@@ -240,7 +251,86 @@ impl Pass<'_> {
         })
     }
 
-    /// Where `name` at `at` gets its value.
+    /// Where the name in `span` can get its value in this pass: each assignment that can run before it,
+    /// and the place that binds the name unless an assignment always runs in between. For `pair.1` it
+    /// is that element of a tuple.
+    fn sources(&self, span: Span) -> Vec<Source> {
+        let m = self.m;
+        let index = m[span.1..].strip_prefix(b".").and_then(|after| {
+            let digits = after.iter().take_while(|c| c.is_ascii_digit()).count();
+            std::str::from_utf8(&after[..digits]).ok()?.parse::<usize>().ok()
+        });
+        let element = |value: Span| index.and_then(|index| tuple(m, value)?.get(index).copied()).unwrap_or(value);
+        let all = self.values(&m[span.0..span.1], span.0).into_iter();
+        all.map(|source| if let Source::Value(value) = source { Source::Value(element(value)) } else { source }).collect()
+    }
+
+    /// [`Self::sources`] of the whole `name` at `at`.
+    fn values(&self, name: &[u8], at: usize) -> Vec<Source> {
+        let m = self.m;
+        let body = self.around.open + 1;
+        let mut out = vec![];
+        if at > body {
+            let text = String::from_utf8_lossy(name);
+            let binding = |at: usize| shadow_binding(&m[body..self.around.close], &text, at - body);
+            for word in words(m, name, body, at).into_iter().rev() {
+                let Some((start, value)) = assigned_value(m, (word, word + name.len()), self.around.close) else { continue };
+                // The assignment that holds `at`, one to another local of the name, one in the other
+                // branch of an `if` or of a `match` that no loop inside the pass repeats, and one in a
+                // block that leaves the pass give it nothing.
+                if value.1 > at || binding(word) != binding(at) || exclusive_execution(m, body, &[word], &[at], true) || self.leaves(start, at) {
+                    continue;
+                }
+                out.push(Source::Value(value));
+                let alone = m[..start].trim_ascii_end().strip_suffix(b"*").unwrap_or(&m[..start]).trim_ascii_end();
+                let block = enclosing_open(m, start).filter(|&open| m[open] == b'{').and_then(|open| matching(m, open));
+                if matches!(alone.last(), Some(b'{' | b'}' | b';')) && block.is_some_and(|close| at < close) {
+                    return out;
+                }
+            }
+        }
+        out.push(self.source(name, at));
+        out
+    }
+
+    /// Whether the pass ends between the statement at `from` and `at`: a block around the statement that
+    /// ends before `at` goes on to a `return`, or to a `continue` or `break` of the loop itself or of
+    /// one around it. A statement in a closure is not followed.
+    fn leaves(&self, from: usize, at: usize) -> bool {
+        let (m, around) = (self.m, self.around);
+        let mut blocks: Vec<(usize, Span)> = vec![];
+        let mut inner = from;
+        while let Some(open) = enclosing_open(m, inner).filter(|&open| open > around.open) {
+            let head = m[..open].trim_ascii_end();
+            let head = &head[head.iter().rposition(|&c| matches!(c, b'{' | b'}' | b';')).map_or(0, |end| end + 1)..];
+            // A `return` in `|n| { … }` or `|n| -> bool { … }` ends the closure.
+            if m[open] != b'{' || head.ends_with(b"|") || contains(head, b"->") {
+                return false;
+            }
+            if let Some(close) = matching(m, open).filter(|&close| close < at) {
+                blocks.push((inner, (open, close)));
+            }
+            inner = open;
+        }
+        // A `break` in a loop inside the pass only leaves that loop, unless it has the label of another.
+        let of_pass = |end: usize| {
+            let all = loops(m);
+            match label(m, skip_ws(m, end)) {
+                Some(name) => all.iter().any(|l| l.start <= around.start && around.close <= l.close && l.label(m) == Some(name)),
+                None => all.iter().rfind(|l| l.repeats(end)).is_some_and(|l| l.start == around.start),
+            }
+        };
+        blocks.into_iter().any(|(inner, (open, close))| {
+            [&b"return"[..], b"continue", b"break"].into_iter().any(|word| {
+                words(m, word, inner, close).into_iter().any(|end| {
+                    let statement = matches!(m[..end].trim_ascii_end().last(), Some(b'{' | b'}' | b';'));
+                    statement && enclosing_open(m, end) == Some(open) && (word == b"return" || of_pass(end + word.len()))
+                })
+            })
+        })
+    }
+
+    /// Where the name `name` at `at` is bound, and the value it gets there.
     fn source(&self, name: &[u8], at: usize) -> Source {
         let (m, around) = (self.m, self.around);
         let body = around.open + 1;
@@ -258,13 +348,13 @@ impl Pass<'_> {
             (let_binding(code, name, at), arm_binding(code, &text, at), inner_binding(code, &text, at))
         });
         let value = match inside {
-            Some((Some(binding), _, inner)) if inner < Some(binding) => let_value(m, body + binding, around.close),
+            Some((Some(binding), _, inner)) if inner < Some(binding) => let_value(m, body + binding, name, around.close),
             // `match s.split_once('=') { Some((name, after)) => …`.
-            Some((_, Some(arm), inner)) if inner == Some(arm) => scrutinee(m, body + arm),
+            Some((_, Some(arm), inner)) if inner == Some(arm) => scrutinee(m, body + arm, name),
             // A `for` or a closure in the pass binds it.
             Some((_, _, Some(_))) => None,
             _ => match in_head {
-                Some(binding) => let_value(m, binding, around.close),
+                Some(binding) => let_value(m, binding, name, around.close),
                 None if at < body => return Source::Outside,
                 None => None,
             },
@@ -273,21 +363,86 @@ impl Pass<'_> {
     }
 }
 
-/// The value of the `let` at `binding`, up to a block or an `&&` after it, or `to`.
-fn let_value(m: &[u8], binding: usize, to: usize) -> Option<Span> {
+/// The value that the `let` at `binding` gives `name`, up to a block or an `&&` after it, or `to`.
+fn let_value(m: &[u8], binding: usize, name: &[u8], to: usize) -> Option<Span> {
     let eq = let_pattern_end(m, binding);
     let end = statement_end(m, eq).min(to);
-    let value = m.get(eq..end)?.strip_prefix(b"=")?;
-    let block = value.iter().position(|&c| c == b'{');
-    let and = value.windows(2).position(|two| two == b"&&");
-    Some((eq + 1, block.into_iter().chain(and).min().map_or(end, |stop| eq + 1 + stop)))
+    m.get(eq..end)?.strip_prefix(b"=")?;
+    // A block or an `&&` inside a tuple does not end it.
+    let open = skip_ws(m, eq + 1);
+    let from = matching(m, open).filter(|&close| m[open] == b'(' && close < end).unwrap_or(eq);
+    let after = &m[from + 1..end];
+    let block = after.iter().position(|&c| c == b'{');
+    let and = after.windows(2).position(|two| two == b"&&");
+    let end = block.into_iter().chain(and).min().map_or(end, |stop| from + 1 + stop);
+    // The `else` of a `let … else`.
+    let value = m[eq + 1..end].trim_ascii_end();
+    let value = value.strip_suffix(b"else").filter(|rest| !rest.last().is_some_and(|&c| is_ident(c))).unwrap_or(value);
+    let value = (eq + 1, eq + 1 + value.len());
+    let pattern = binding + "let".len();
+    Some(part_of(m, name, (pattern, annotation_start(m, pattern, eq)), value))
 }
 
-/// What the `match` whose arm has its guard or its `=>` at `arm` looks at.
-fn scrutinee(m: &[u8], arm: usize) -> Option<Span> {
+/// The value that the `match` whose arm has its guard or its `=>` at `arm`, or starts there, gives
+/// `name` in the pattern of the arm.
+fn scrutinee(m: &[u8], arm: usize, name: &[u8]) -> Option<Span> {
     let open = enclosing_open(m, arm)?;
     let keyword = words(m, b"match", 0, open).pop()?;
-    Some((keyword + "match".len(), open))
+    let arrow = find(m, b"=>", arm)?;
+    let from = arm_start(m, open, arrow);
+    let guard = words(m, b"if", from, arrow).first().copied().unwrap_or(arrow);
+    Some(part_of(m, name, (from, guard), (keyword + "match".len(), open)))
+}
+
+/// What an assignment gives the name in `span`, and where the assignment starts: `s` in `rest = s;`,
+/// and also for `rest` in `(step, rest) = (1, s);`. `None` where the name is not assigned to.
+fn assigned_value(m: &[u8], span: Span, to: usize) -> Option<(usize, Span)> {
+    let mut target = span;
+    let eq = loop {
+        let eq = skip_ws(m, target.1);
+        if is_assignment(m, eq) {
+            break eq;
+        }
+        // The next tuple around it, but not the arguments of a call and not the pattern of a `let`.
+        let open = enclosing_open(m, target.0).filter(|&open| m[open] == b'(')?;
+        if m[..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c) || matches!(c, b'!' | b'>' | b')' | b']')) {
+            return None;
+        }
+        target = (open, matching(m, open)? + 1);
+    };
+    // `let rest = …`, the field `line.rest = …` and the argument `format!("{rest}", rest = …)`.
+    let before = m[..target.0].trim_ascii_end();
+    if matches!(before.last(), Some(b'.' | b',' | b'(')) || [&b"let"[..], b"mut"].iter().any(|word| before.ends_with(word)) {
+        return None;
+    }
+    let block = enclosing_open(m, eq).and_then(|open| matching(m, open)).unwrap_or(to);
+    let end = statement_end(m, eq).min(block).min(to);
+    // The value of an arm ends at its `,`.
+    let end = split_args(m, eq + 1, end).first().map_or(end, |&(_, comma)| comma);
+    Some((target.0, part_of(m, &m[span.0..span.1], target, (eq + 1, end))))
+}
+
+/// The part of the expression in `value` that `name` gets in the pattern in `pattern`: `s` for `rest`
+/// in `(step, rest)` and `(1, s)`, or all of it when they are not two tuples.
+fn part_of(m: &[u8], name: &[u8], pattern: Span, value: Span) -> Span {
+    let (Some(names), Some(values)) = (tuple(m, pattern), tuple(m, value)) else { return value };
+    let Some(index) = names.iter().position(|&(from, to)| !words(m, name, from, to).is_empty()) else { return value };
+    // The elements after a `..` count from the end.
+    let skips = names[..index].iter().any(|&(from, to)| m[from..to].trim_ascii() == b"..");
+    let place = if skips { (values.len() + index).checked_sub(names.len()) } else { Some(index) };
+    place.and_then(|place| values.get(place)).map_or(value, |&value| part_of(m, name, names[index], value))
+}
+
+/// The elements of the tuple in `span`, which can have a `&` or parentheses around it: `1` and `s` for
+/// `(1, s)`. `None` for anything else, such as `(s)` and `(1, s).1`.
+fn tuple(m: &[u8], (from, to): Span) -> Option<Vec<Span>> {
+    let open = from + m.get(from..to)?.iter().position(|&c| c != b'&' && !c.is_ascii_whitespace())?;
+    let close = matching(m, open).filter(|&close| m[open] == b'(' && close < to)?;
+    if !m[close + 1..to].trim_ascii().is_empty() {
+        return None;
+    }
+    let parts = split_args(m, open + 1, close);
+    if let [one] = parts[..] { tuple(m, one) } else { Some(parts) }
 }
 
 /// The texts of which the code in `span` takes a slice without an end: `text[at..]`, `text.get(at..)`.
@@ -315,6 +470,14 @@ fn root(m: &[u8], (from, to): Span) -> Root {
         }
         if at >= to {
             return Root::Fresh;
+        }
+        if m[at] == b'('
+            && let Some(close) = matching(m, at)
+        {
+            let parts = split_args(m, at + 1, close);
+            if parts.len() > 1 {
+                return Root::Tuple(parts);
+            }
         }
         if matches!(m[at], b'&' | b'*' | b'(') {
             at += 1;
@@ -530,6 +693,27 @@ mod tests {
             "while let Some(p) = stack.last_mut() {\n    let a = p.rest.find('a').unwrap_or(0);\n    let b = p.rest.find('b').unwrap_or(0);\n    p.rest = &p.rest[a.min(b)..];\n}",
             // The condition of a `while` binds the name again.
             "while let Some(rest) = rest.get(1..) {\n    let a = rest.find('a').unwrap_or(0);\n    let b = rest.find('b').unwrap_or(0);\n    keep(a.min(b));\n}",
+            // A local that gets the rest after its `let`: in an `if`, in both branches, from itself.
+            "while !s.is_empty() {\n    let a = s.find('a').unwrap_or(s.len());\n    let b = s.find('b').unwrap_or(s.len());\n    let mut after = \"\";\n    if a.min(b) < s.len() {\n        after = &s[a.min(b) + 1..];\n    }\n    s = after;\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let after;\n    if a < b {\n        after = &s[a + 1..];\n    } else {\n        after = &s[b + 1..];\n    }\n    s = after;\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    keep(a.min(b));\n    let mut after = skip(s);\n    after = after.trim_start();\n    s = after;\n}",
+            // A part of a tuple: in a `let`, an assignment and a `match`, and the whole tuple.
+            "while !s.is_empty() {\n    let a = s.find('a').unwrap_or(s.len() - 1);\n    let b = s.find('b').unwrap_or(s.len() - 1);\n    let (step, rest) = (1, s);\n    s = &rest[a.min(b) + step..];\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let (.., (rest, _)) = (1, 2, (s, 3));\n    s = &rest[a.min(b)..];\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    (_, s) = s.split_at(a.min(b));\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let (mut step, mut rest) = (0, \"\");\n    (step, rest) = (1, s);\n    s = &rest[a.min(b) + step..];\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    match (1, s) {\n        (step, rest) => s = &rest[a.min(b) + step..],\n    }\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let pair = (1, s);\n    s = &pair.1[a.min(b)..];\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let (Some(n), rest) = (next(), s) else { break };\n    s = &rest[a.min(b) + n..];\n}",
+            // The `break` leaves only the inner loop, and the assignment before it is kept.
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let mut after = \"\";\n    while more() {\n        after = &s[a.min(b) + 1..];\n        break;\n    }\n    s = after;\n}",
+            // So do the `break` of a labeled block and the `return` of a closure.
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let mut after = \"\";\n    'found: {\n        if a < b {\n            after = &s[a + 1..];\n            break 'found;\n        }\n        note();\n    }\n    s = after;\n}",
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let mut after = \"\";\n    items.iter().any(|n| {\n        if *n > a.min(b) {\n            after = &s[*n..];\n            return true;\n        }\n        false\n    });\n    s = after;\n}",
+            // The next pass of the inner loop takes the other branch.
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    keep(a.min(b));\n    let mut after = \"\";\n    for i in 0..2 {\n        if i == 0 {\n            after = &s[1..];\n        } else {\n            s = after;\n        }\n    }\n}",
+            // Parentheses around one expression are no tuple.
+            "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let rest = (s);\n    s = &(rest)[a.min(b)..];\n}",
             // A loop over the rest of a line, inside the loop that gives the lines.
             "for mut s in text.lines() {\n    loop {\n        let a = s.find('a').unwrap_or(0);\n        let b = s.find('b').unwrap_or(0);\n        s = &s[a.min(b)..];\n    }\n}",
         ] {
@@ -558,6 +742,18 @@ mod tests {
             "for i in 0..n {\n    let line: &str = &lines[i];\n    let rest = &line[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
             "while row < n {\n    let rest = &lines[row][1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n    row += 1;\n}",
             "loop {\n    let line = if let Some(line) = lines.next() { line } else { break };\n    let rest = &line[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
+            // A local that gets a part of the line after its `let`, or whose `let` is outside the loop.
+            "for line in text.lines() {\n    let mut rest = \"\";\n    if line.len() > 1 {\n        rest = &line[1..];\n    }\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
+            "for line in text.lines() {\n    rest = line;\n    s = &rest[1..];\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n}",
+            // The other branch assigns a text from before the pass.
+            "for line in text.lines() {\n    let mut rest = line;\n    if done {\n        rest = s;\n    } else {\n        s = &rest[1..];\n    }\n    *count += 1;\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    emit(rest);\n}",
+            // A branch that leaves the pass does.
+            "for line in text.lines() {\n    let mut rest = line;\n    if done {\n        rest = s;\n        emit(rest);\n        continue;\n    }\n    s = &rest[1..];\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n}",
+            "'lines: for line in text.lines() {\n    let mut rest = line;\n    while more() {\n        rest = s;\n        emit(rest);\n        continue 'lines;\n    }\n    s = &rest[1..];\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n}",
+            // The line is one part of a tuple, and the text from before the pass is the other.
+            "for line in text.lines() {\n    let (old, rest) = (s, line);\n    s = &rest[1..];\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    emit(old);\n}",
+            "for line in text.lines() {\n    let (rest, Some(n)) = (line, s.find(',')) else { continue };\n    s = &rest[n..];\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n}",
+            "for line in text.lines() {\n    let pair = (line, s.len());\n    s = &pair.0[1..];\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n}",
             // The same text, without the space around it.
             "for mut s in text.lines() {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = s.trim();\n    emit(s);\n}",
             "while more() {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = s.trim();\n}",

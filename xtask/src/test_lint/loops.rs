@@ -63,7 +63,7 @@ impl Loop {
     }
 
     /// The label in front of the loop: `rows` of `'rows: for row in rows {`.
-    fn label<'a>(&self, m: &'a [u8]) -> Option<&'a [u8]> {
+    pub(super) fn label<'a>(&self, m: &'a [u8]) -> Option<&'a [u8]> {
         let before = m[..self.start].trim_ascii_end().strip_suffix(b":")?.trim_ascii_end();
         let from = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
         before[..from].ends_with(b"'").then(|| &before[from..])
@@ -206,7 +206,7 @@ pub(super) fn goes_on(m: &[u8], end: usize, of: &Loop, all: &[Loop]) -> bool {
 }
 
 /// The label at `at`: `rows` of `'rows`.
-fn label(m: &[u8], at: usize) -> Option<&[u8]> {
+pub(super) fn label(m: &[u8], at: usize) -> Option<&[u8]> {
     let name = m.get(at..)?.strip_prefix(b"'")?;
     Some(&name[..name.iter().take_while(|&&c| is_ident(c)).count()])
 }
