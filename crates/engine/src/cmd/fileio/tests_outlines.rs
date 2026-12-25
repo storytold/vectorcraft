@@ -897,6 +897,40 @@ fn clipping_type_with_a_shape_effect_in_copied_art_stays_type() {
     }
 }
 
+/// Two words in an envelope that is a clipping path stay type when one of them does, for its shape
+/// effect in a symbol or in a Mirror Repeat: the envelope becomes one region with both of them. Without
+/// the effect it does.
+#[test]
+fn type_beside_type_that_stays_in_a_clipping_envelope_stays_type() {
+    for (in_symbol, shaped) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut word = label(&mut d, "HI", (10.0, 40.0), Color::BLACK);
+        if shaped {
+            word.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        }
+        let beside = label(&mut d, "HO", (10.0, 90.0), Color::BLACK);
+        let words = group(&mut d, vec![word, beside]);
+        let mut clip = bent(&mut d, words);
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        let d = if in_symbol {
+            with_word(d, art, Affine::scale(1.5))
+        } else {
+            let copies = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(art)], 90.0, 10.0)));
+            add(&mut d, copies);
+            d
+        };
+
+        let (out, warnings) = outlined(&d);
+        let what = format!("in a symbol: {in_symbol}, shaped: {shaped}");
+        assert_eq!(count(&out, is_type), if shaped { 2 } else { 0 }, "{what}");
+        assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::Envelope { .. })), usize::from(shaped), "{what}");
+        assert_eq!(warnings.is_empty(), !shaped, "{what}: {warnings:?}");
+    }
+}
+
 /// Type of two colors with a 3D effect, its own or that of the group around it, stays type: the effect
 /// paints all of its characters like the first ones.
 #[test]

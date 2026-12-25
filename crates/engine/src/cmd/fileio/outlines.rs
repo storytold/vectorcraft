@@ -135,6 +135,7 @@ impl TypeOutliner {
         let repeated = repeated_ids(&doc.layers);
         let mut texts: Vec<NodeId> = doc.layers.iter().flat_map(|layer| self.convertible(doc, layer, used, &repeated)).collect();
         self.keep_repeated(doc, &repeated, &mut texts);
+        self.keep_regions(doc, &mut texts);
         // The type that stays type past the limit on inline graphics, each with whether it shows. Type
         // in a clipping path becomes a region without the graphics.
         let mut limited: HashMap<NodeId, bool> = HashMap::new();
@@ -197,6 +198,27 @@ impl TypeOutliner {
         let all = texts.len();
         texts.retain(|id| staying.get(id).is_none_or(|count| *count == 0));
         self.held |= texts.len() < all;
+    }
+
+    /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type in a live
+    /// object that clips when other type there stays type: that object becomes one region with all the
+    /// type in it.
+    fn keep_regions(&mut self, doc: &Document, texts: &mut Vec<NodeId>) {
+        let outlined: HashSet<NodeId> = texts.iter().copied().collect();
+        // Each live object that clips, with whether all the type in it is in `texts`.
+        let mut whole: HashMap<NodeId, bool> = HashMap::new();
+        let before = texts.len();
+        texts.retain(|id| {
+            let Clips::Part { live: Some(live), .. } = clips_by(doc, *id) else { return true };
+            *whole.entry(live).or_insert_with(|| {
+                let mut all = true;
+                if let Some(n) = doc.node(live) {
+                    n.walk(&mut |c| all &= !is_type(c) || outlined.contains(&c.id));
+                }
+                all
+            })
+        });
+        self.held |= texts.len() < before;
     }
 
     /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type that other
