@@ -349,7 +349,10 @@ impl PenTip {
                 PathData::from_bezpath(&bp)
             })
             .collect();
-        po::try_unite_all(&outlines.iter().map(|o| (o, FillRule::NonZero)).collect::<Vec<_>>()).map_err(|e| EngineError::Other(e.to_string()))
+        // Uniting drops an outline whose mean width is under its precision. The thinnest tip, and a
+        // stroke along its long axis, is between 1.5 and 2 times MIN_HALF_AXIS wide on average.
+        po::try_unite_all_with(&outlines.iter().map(|o| (o, FillRule::NonZero)).collect::<Vec<_>>(), MIN_HALF_AXIS)
+            .map_err(|e| EngineError::Other(e.to_string()))
     }
 
     /// The tip at `at` with the stroke's first readings: what a click paints.

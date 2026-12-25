@@ -60,8 +60,9 @@ out, or when its two objects hold envelopes with curves. A clip group is measure
 path. A path that reaches too far outside the envelope to be projected is left out whole, also when
 a clipping path would hide that part. A fill or stroke of the envelope itself is not drawn. When
 some of the art was left out, or is text on a path or without a stored size, the art can be too
-large. An envelope with bent sides, or with more than four nodes, is drawn from its four corners. Art stays as it was drawn when its box has no area, or when the four corners do not
-go around a convex shape. Each of these cases gives a warning.
+large. An envelope with bent sides, or with more than four nodes, is drawn from its four corners.
+Art stays as it was drawn when its box has no area, or when the four corners do not go around a
+convex shape. Each of these cases gives a warning.
 Text on a path is laid out again from the start of its path with its baseline on the path, and a
 warning says so. The letter positions the file stores and the other placement properties of
 `TFOnPath` are not used, and letters past the end of the path are hidden. In the one FreeHand 9
@@ -176,9 +177,10 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Perspective envelopes.** The reference gives the size of the record and does not say what its
   fields mean. They come from 108 records in FreeHand 9 and 10 files, which all have four nodes.
   The 47 envelopes that four of those files draw have straight sides and no paint of their own. The
-  projection was compared with a picture stored in one of the FreeHand 10 files. The art's box is measured without stroke widths, and no file shows whether
-  FreeHand counts them. Four bytes of the record are skipped, because their meaning is not known.
-  No version 8 or MX file with a perspective envelope was available to check.
+  projection was compared with a picture stored in one of the FreeHand 10 files. The art's box is
+  measured without stroke widths, and no file shows whether FreeHand counts them. Four bytes of the
+  record are skipped, because their meaning is not known. No version 8 or MX file with a
+  perspective envelope was available to check.
 
 ## Validation
 
