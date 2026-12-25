@@ -798,11 +798,13 @@ fn read_opened(
 fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) {
     let layered = parts.iter().any(|(g, _)| g.is_some());
     let Some((None, art)) = parts.first_mut() else { return };
-    // Not a spot colour: a white ink is art. So is a shape whose line comes next, as its outline.
+    // Not a spot colour: a white ink is art. So is a shape whose line comes next, as its outline, and
+    // one that isolates its blending.
     let fill = art.first().is_some_and(|n| {
         layered
             && n.name.as_deref() != Some(STROKED_FILL)
             && n.blend == BlendMode::Normal
+            && !n.isolate
             && white_cover(n, page)
             && n.appearance.fill().is_some_and(|f| matches!(f.paint, Paint::Solid { swatch: None, .. }))
             && n.geometric_bounds().is_some_and(|b| contains(page.inflate(0.5, 0.5), b))

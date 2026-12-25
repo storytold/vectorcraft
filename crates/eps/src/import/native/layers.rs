@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::cancel;
 
@@ -993,27 +993,39 @@ fn merge_file_inks(
     let is_default = |have: &vectorcraft_color::Swatch| {
         defaults.as_ref().is_some_and(|(swatches, groups)| swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)).any(|d| d == have))
     };
-    let mut renamed = HashMap::new();
+    // The document's swatches by name, the built-in Registration swatch included, and the names in
+    // use, kept up as inks are added: looked up rather than searched for each ink.
+    let registration = vectorcraft_color::swatch::registration();
+    let mut known: HashMap<String, vectorcraft_color::Swatch> = HashMap::new();
+    for have in doc.swatches_iter().chain([registration]) {
+        known.entry(have.name.clone()).or_insert_with(|| have.clone());
+    }
+    let mut taken: HashSet<String> = known.keys().cloned().chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
+    let (mut renamed, mut next) = (HashMap::new(), HashMap::new());
     for s in swatches {
         if let Some(alias) = aliases.and_then(|a| a.get(&s.name))
-            && doc.swatch(alias).is_some_and(|have| have.paint == s.paint && have.global == s.global && have.spot == s.spot)
+            && known.get(alias).is_some_and(|have| have.paint == s.paint && have.global == s.global && have.spot == s.spot)
         {
             renamed.insert(s.name, alias.clone());
             continue;
         }
-        match doc.swatch(&s.name) {
-            None if !doc.swatch_name_taken(&s.name) => doc.swatches.push(s),
+        match known.get(&s.name) {
             // A spot ink takes a swatch of its name and color, but for rounding.
             Some(have) if have == &s || same_ink(have, &s) || (s.name.starts_with('[') && s.name.ends_with(']')) => {}
             Some(have) if is_default(have) => {
                 if let Some(default) = doc.swatch_mut(&s.name) {
-                    *default = s;
+                    default.clone_from(&s);
+                    known.insert(s.name.clone(), s);
                 }
             }
             _ => {
-                let name = ai::plates::free_name(&s.name, |n| doc.swatch_name_taken(n));
-                renamed.insert(s.name.clone(), name.clone());
-                doc.swatches.push(vectorcraft_color::Swatch { name, ..s });
+                let name = ai::free_swatch_name(&mut taken, &mut next, &s.name);
+                if name != s.name {
+                    renamed.insert(s.name.clone(), name.clone());
+                }
+                let added = vectorcraft_color::Swatch { name, ..s };
+                known.insert(added.name.clone(), added.clone());
+                doc.swatches.push(added);
             }
         }
     }
@@ -1235,6 +1247,74 @@ pub(super) fn closed_where_ends_meet(mut path: PathData) -> PathData {
         sp.closed = true;
     }
     path
+}
+
+#[cfg(test)]
+mod merge_inks_tests {
+    use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup, default_swatches};
+    use vectorcraft_doc::swatches::swatch_scans;
+
+    use super::{Document, HashMap, merge_file_inks};
+
+    fn ink(name: &str, k: f32) -> Swatch {
+        Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true }
+    }
+
+    fn document() -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.swatches = vec![ink("Red", 0.1)].into();
+        doc.swatch_groups = vec![SwatchGroup { name: "Inks".into(), swatches: vec![ink("Grouped", 0.2)] }].into();
+        doc
+    }
+
+    #[test]
+    fn a_files_inks_take_free_names_and_equal_ones_are_kept() {
+        let mut doc = document();
+        let theirs = vec![
+            // The document's own, in the list and in a group.
+            ink("Red", 0.1),
+            ink("Grouped", 0.2),
+            // Other colors of a name, one of them the name of a color group.
+            ink("Red", 0.5),
+            ink("Inks", 0.6),
+            ink("New", 0.3),
+            // The one just added, then another color of its name.
+            ink("New", 0.3),
+            ink("New", 0.4),
+            // Known in the document under another name.
+            ink("Alias", 0.1),
+        ];
+        let aliases = HashMap::from([("Alias".to_string(), "Red".to_string())]);
+        let renamed = merge_file_inks(&mut doc, theirs, false, Some(&aliases));
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink("Red 2", 0.5), ink("Inks 2", 0.6), ink("New", 0.3), ink("New 2", 0.4)]);
+        let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
+        assert_eq!(renamed, HashMap::from([pair("Red", "Red 2"), pair("Inks", "Inks 2"), pair("New", "New 2"), pair("Alias", "Red")]));
+    }
+
+    /// With replacement a default swatch takes the file's color in its place, once: the file's
+    /// second color of that name gets a free name.
+    #[test]
+    fn a_files_ink_replaces_a_default_swatch_of_its_name() {
+        let mut doc = document();
+        let (defaults, _) = default_swatches(doc.color_mode.model());
+        let default = defaults.into_iter().find(|s| !s.name.starts_with('[')).unwrap();
+        let name = default.name.clone();
+        doc.swatches = vec![ink("Red", 0.1), default].into();
+        let renamed = merge_file_inks(&mut doc, vec![ink(&name, 0.7), ink(&name, 0.8)], true, None);
+        let second = format!("{name} 2");
+        assert_eq!(doc.swatches.to_vec(), [ink("Red", 0.1), ink(&name, 0.7), ink(&second, 0.8)]);
+        assert_eq!(renamed, HashMap::from([(name, second)]));
+    }
+
+    #[test]
+    fn a_files_inks_are_added_without_searching_the_document_for_each() {
+        const INKS: usize = 200;
+        let mut doc = document();
+        let before = swatch_scans();
+        merge_file_inks(&mut doc, (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect(), false, None);
+        assert_eq!(swatch_scans() - before, 0);
+        assert_eq!(doc.swatches.len(), INKS + 1);
+    }
 }
 
 #[cfg(test)]

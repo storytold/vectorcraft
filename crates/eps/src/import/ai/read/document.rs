@@ -48,7 +48,7 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
 /// longest name ([`plates::numbered`]), and a longer one cut to make room for the number
 /// ([`obj::numbered_name`]); `taken` takes the name returned. `next` has the number to try first for
 /// each [`obj::numbered_stem`] numbered before.
-fn free_swatch_name(taken: &mut std::collections::HashSet<String>, next: &mut HashMap<String, usize>, base: &str) -> String {
+pub(crate) fn free_swatch_name(taken: &mut std::collections::HashSet<String>, next: &mut HashMap<String, usize>, base: &str) -> String {
     let name = if taken.contains(base) {
         let next = next.entry(obj::numbered_stem(base).to_string()).or_insert(2);
         loop {

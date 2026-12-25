@@ -18,7 +18,7 @@ pub struct Letter {
     pub character: char,
     /// The id of its artboard.
     pub artboard: u32,
-    /// Whether the letter is there: its artboard has artwork, or a component recipe builds it from letters that are.
+    /// Whether the letter is there: its artboard has artwork, or the letters are that its component recipe builds it from.
     pub drawn: bool,
     /// The outlines on the artboard; `None` where the artwork has none, as live type and strokes.
     pub art: Option<Arc<LetterArt>>,
@@ -59,9 +59,10 @@ pub fn letters(doc: &Document, sequence: &str, components: &str) -> Result<Vec<L
     }
     let drawn = boards.iter().filter(|(letter, _)| letter.drawn).map(|(letter, _)| letter.character).collect();
     // The preview reports recipes that cannot be read.
-    let built = built(components, &mapped, drawn).unwrap_or_default();
-    for (letter, _) in &mut boards {
-        letter.drawn |= built.contains(&letter.character);
+    if let Ok(built) = built(components, &mapped, drawn) {
+        for (letter, _) in &mut boards {
+            letter.drawn = built.contains(&letter.character);
+        }
     }
     Ok(boards
         .into_iter()
@@ -218,6 +219,18 @@ mod tests {
         assert_eq!(composed(&doc, "\u{C1}=A+z")?, [true, false, false], "z has no artboard");
         assert_eq!(composed(&doc, "z=A, \u{C1}=z")?, [true, false, false], "neither does a recipe for z give it one");
         assert_eq!(composed(&doc, "no recipe")?, [true, false, false]);
+        Ok(())
+    }
+
+    /// Artwork on the artboard of a composed letter does not stand in for a part that is missing.
+    #[test]
+    fn artwork_on_a_composed_letter_does_not_replace_its_parts() -> Result<(), String> {
+        let mut doc = drawing(&["A", "B", "C"]);
+        add(&mut doc, Rect::new(100., 100., 500., 800.), filled())?;
+        let drawn = |doc: &Document| Ok::<_, String>(found(doc, "", "A=B, C=A")?.into_iter().map(|(_, drawn, _)| drawn).collect::<Vec<_>>());
+        assert_eq!(drawn(&doc)?, [false, false, false], "B has no artwork");
+        add(&mut doc, Rect::new(800., 100., 1200., 800.), filled())?;
+        assert_eq!(drawn(&doc)?, [true, true, true]);
         Ok(())
     }
 
