@@ -1452,7 +1452,7 @@ fn shaded_as_look(
                 (own.paints, own.shown)
             }
             StyleItem::Fill(paint) | StyleItem::Stroke { paint, .. } => (vec![paint.clone()], 1),
-            StyleItem::Gradient { .. } | StyleItem::Pattern { .. } => (vec![], 0),
+            StyleItem::Gradient { .. } | StyleItem::Freeform(_) | StyleItem::Pattern { .. } => (vec![], 0),
         };
         // Everything in a hidden look is hidden, so the brush's own hidden art isn't told apart there.
         if look.visible {
@@ -1462,7 +1462,7 @@ fn shaded_as_look(
         painted.extend(own.map(|(i, (rgb, swatch))| ((rgb, swatch.map(str::to_owned)), i < shown && shaded(item))));
     }
     let has_length = object.geometric_bounds().is_some_and(|b| b.width().max(b.height()) > 1e-9);
-    let swatched = st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. } | StyleItem::Pattern { .. }));
+    let swatched = st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. } | StyleItem::Freeform(_) | StyleItem::Pattern { .. }));
     let mut found = vec![false; painted.len()];
     let undrawn =
         |n: &Node| (look.visible && !n.visible) || (n.opacity <= 0.0 && n.id != look.id) || n.is_guide() || copies.is_some_and(|c| c.contains(&n.id));
