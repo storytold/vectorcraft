@@ -71,7 +71,7 @@ const MAX_INLINE_ART_WORK: u64 = 100_000;
 const IDENTITY_LINEAR: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
 
 /// A symbol's name and the bits of the linear part of a transform that places its art.
-type Placing = (String, [u64; 4]);
+pub(crate) type Placing = (String, [u64; 4]);
 
 /// Placement, measuring frame (linear parts only), and whether strokes contribute.
 type PlacementMeasure = (Placing, [u64; 4], bool);
@@ -1978,6 +1978,20 @@ impl<'a> SymbolBoxes<'a> {
         self.measure_art(name, |art| {
             let (art, placed) = self.place_for_measurement(name, art, xf, most)?;
             Some((self.in_art(|| measure(&art)), placed))
+        })
+        .flatten()
+    }
+
+    /// The art of the symbol named `name` as an instance placed by `xf` draws it, through its 9-slice
+    /// guides when it has them, charged to the measuring work. `None` when [`Self::depth`] is `None`
+    /// and when that work runs out.
+    pub(crate) fn placed_drawn_art(&self, name: &str, xf: Affine) -> Option<Node> {
+        self.measure_art(name, |art| {
+            self.charge_geometric_work(placement_work(&self.drawn_art(name, art), self.measures_exact_geometry(), true, self.exact_geometry))?;
+            let placed = self.place_for_measurement(name, art, xf, self.geometric_work.get()?);
+            // The guides can cut the art into more pieces. Too many to place spend what is left.
+            self.charge_geometric_work(placed.as_ref().map_or(u64::MAX, |(_, pieces)| *pieces))?;
+            placed.map(|(art, _)| art)
         })
         .flatten()
     }

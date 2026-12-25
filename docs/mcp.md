@@ -12667,7 +12667,10 @@ keeps its default. In `pattern.options` and `object.repeat.options`, omitting a 
 the pattern's or the repeat's current value, with two exceptions. A brick `tileType` in `pattern.options` with
 `brickOffset` omitted sets the offset to 0.5; a brick `gridType` in `object.repeat.options` with `brickOffset` omitted
 keeps each selected brick grid's own offset and gives any other grid 0.5. While `sizeTileToArt` is on, each `pattern.options` call sizes the tile to the art plus `hSpacing` and `vSpacing` again and ignores `width`
-and `height`, so a new `hSpacing` changes the tile's width. `pattern.options` rejects a supplied `width` or
+and `height`, so a new `hSpacing` changes the tile's width. The size of the art is that of its paths, without strokes. A
+symbol instance counts by its symbol's art, also in an envelope that draws that art past its own shape; in the copies of
+a Repeat, an envelope counts by its shape. A side on which the art has no length is 1 pt. `object.pattern.make` sizes
+the new tile the same way. `pattern.options` rejects a supplied `width` or
 `height` that is not a positive number, such as `"width": 0`, and changes nothing. With `proportional: true` (the
 Pattern Options panel passes its Constrain Width and Height Proportions link), a `width` changes the height in
 proportion and a `height` given alone changes the width; with both given, the width wins, as in `object.setBounds`.

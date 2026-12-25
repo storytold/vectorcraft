@@ -1157,6 +1157,36 @@ fn a_tile_fits_the_outline_of_a_symbol_turned_inside_a_symbol() {
     fits(&s, "Edited", 10.0);
 }
 
+/// The tile of an envelope around a symbol instance holds the art that the envelope draws past its
+/// surface, in Make and in Size Tile to Art.
+#[test]
+fn a_tile_holds_the_symbol_art_an_envelope_draws_past_its_surface() {
+    let mut s = session();
+    let d = doc_mut(&mut s);
+    let art = craft_geom::shapes::rectangle(Rect::new(20.0, 25.0, 40.0, 45.0));
+    let art = Node::path(d.alloc_id(), art, vectorcraft_doc::Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Far".into(), art: Arc::new(art), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
+    // The mesh is twice the size of the 20 pt square around the origin that it bends the art from.
+    let points = vectorcraft_doc::live::grid_points(Rect::new(0.0, 0.0, 40.0, 40.0), 1, 1);
+    let kind = Box::new(vectorcraft_doc::live::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+    let (options, frame) = (vectorcraft_doc::live::EnvelopeOptions::NEW, Box::new(Affine::IDENTITY));
+    let envelope = NodeKind::Envelope { content: vec![Arc::new(instance)], kind, fidelity: 50.0, editing: false, options, frame };
+    let id = d.alloc_id();
+    let layer = d.default_layer();
+    d.insert(layer, usize::MAX, Node::new(id, envelope)).unwrap();
+    let check = |s: &Session, what: &str| {
+        let tile = doc(s).pattern("Bent").unwrap().tile;
+        assert!(close(tile.origin(), Point::new(60.0, 70.0)) && close(Point::new(tile.x1, tile.y1), Point::new(100.0, 110.0)), "{what}: {tile:?}");
+    };
+    s.execute("object.pattern.make", &json!({"name": "Bent", "ids": [id.0], "edit": false})).unwrap();
+    check(&s, "Make");
+    s.execute("pattern.options", &json!({"name": "Bent", "width": 20, "height": 10})).unwrap();
+    assert_eq!(doc(&s).pattern("Bent").unwrap().tile.size(), craft_geom::kurbo::Size::new(20.0, 10.0));
+    s.execute("pattern.options", &json!({"name": "Bent", "sizeTileToArt": true})).unwrap();
+    check(&s, "Size Tile to Art");
+}
+
 /// A tile made from a level line, or from an instance of a symbol of one, is 1 pt high around the
 /// line, and Size Tile to Art keeps that height when there is no spacing.
 #[test]

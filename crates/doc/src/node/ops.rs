@@ -924,7 +924,7 @@ impl Node {
             NodeKind::Envelope { content, kind, frame, options, .. } => {
                 let o = crate::live::max_outset_enveloped(content, symbols);
                 let b = match symbols {
-                    Some(symbols) => crate::live::envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+                    Some(_) => crate::live::envelope_drawn_bounds(content, kind, **frame, *options, &|n| n.geometric(symbols)),
                     None => self.geometric(None),
                 };
                 b.map(|b| b.inflate(o, o))

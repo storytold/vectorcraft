@@ -2,7 +2,6 @@ use super::expand::{Hooks, Outliner, Warper, map_node, placement_size, reserve_p
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
 use crate::pattern::MaskScope;
-use crate::symbols::SymbolBoxes;
 use craft_geom::Homography;
 
 fn is_zero(n: &u32) -> bool {
@@ -404,20 +403,20 @@ fn content_box(n: &Arc<Node>, stroked: bool, to: Affine, blank_type_box: bool) -
     content_box_in(n, stroked, to, &typed, blank_type_box)
 }
 
-/// The geometric [`content_box`] of what `n` draws, with symbol instances measured by their art
-/// from `symbols` and without hidden objects. Clipped art keeps the box of its clipping path, to
+/// The geometric [`content_box`] of what `n` draws, with symbol instances, blends and Repeats
+/// measured by `art` and without hidden objects. Clipped art keeps the box of its clipping path, to
 /// which instances add nothing.
-fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, symbols: &SymbolBoxes) -> Option<Rect> {
+fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, art: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
     if !n.visible {
         return None;
     }
     match &n.kind {
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Intertwine { .. } => {
-            n.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, drawn_content_box(c, to, blank_type_box, symbols)))
+            n.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, drawn_content_box(c, to, blank_type_box, art)))
         }
-        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Repeat(_) => moved_into(n, to).geometric(Some(symbols)),
+        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Repeat(_) => art(&moved_into(n, to)),
         NodeKind::Envelope { .. } => match &moved_into(n, to).kind {
-            NodeKind::Envelope { content, kind, frame, options, .. } => envelope_drawn_bounds(content, kind, **frame, *options, symbols),
+            NodeKind::Envelope { content, kind, frame, options, .. } => envelope_drawn_bounds(content, kind, **frame, *options, art),
             _ => None,
         },
         _ => content_box(n, false, to, blank_type_box),
@@ -976,19 +975,19 @@ fn content_geometry(content: &[Arc<Node>], to: Affine) -> Option<Rect> {
     content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true))
 }
 
-/// The bounds an envelope draws in, without strokes, with the symbol instances in the content
-/// measured by their art from `symbols`. The envelope maps an instance from the square that stands
-/// for a symbol ([`Node::geometric_bounds`]), so art past the square is drawn past the surface
-/// ([`envelope_bounds`]): the bounds are then those of the content's own box as the envelope maps
-/// it, and of the surface when some of the content is on it. Content inside the box the envelope
-/// maps from has the surface's bounds. Hidden content is part of the box the envelope maps from, but
-/// is not drawn past the surface.
+/// The bounds an envelope draws in, without strokes, with the symbol instances, blends and Repeats in
+/// the content measured by `measure_art`, which gives the box of the art they draw. The envelope maps
+/// an instance from the square that stands for a symbol ([`Node::geometric_bounds`]), so art past the
+/// square is drawn past the surface ([`envelope_bounds`]): the bounds are then those of the content's
+/// own box as the envelope maps it, and of the surface when some of the content is on it. Content
+/// inside the box the envelope maps from has the surface's bounds. Hidden content is part of the box
+/// the envelope maps from, but is not drawn past the surface.
 pub(crate) fn envelope_drawn_bounds(
     content: &[Arc<Node>],
     kind: &EnvelopeKind,
     frame: Affine,
     options: EnvelopeOptions,
-    symbols: &SymbolBoxes,
+    measure_art: &dyn Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
     let surface = envelope_bounds(content, kind, frame, options);
     let past_the_surface = || {
@@ -996,7 +995,7 @@ pub(crate) fn envelope_drawn_bounds(
             return None;
         }
         let to_frame = if usable_frame(frame) { frame.inverse() } else { Affine::IDENTITY };
-        let measure = |blank| content.iter().fold(None, |acc, c| craft_geom::union_opt(acc, drawn_content_box(c, to_frame, blank, symbols)));
+        let measure = |blank| content.iter().fold(None, |acc, c| craft_geom::union_opt(acc, drawn_content_box(c, to_frame, blank, measure_art)));
         let art = measure(false).or_else(|| measure(true)).filter(Rect::is_finite)?;
         // The surface is only made for art that reaches past the box it maps from.
         let src = options.source_box(content_geometry(content, to_frame)?);
@@ -1262,6 +1261,43 @@ mod tests {
                 assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}, art at {art:?}, visible {visible}: {got:?}, not {want:?}");
                 assert_eq!(n.geometric_bounds_with(&doc.symbol_boxes()), Some(surface), "{what}, art at {art:?}");
             }
+        }
+    }
+
+    /// Art to fit a pattern tile to is measured where an envelope draws the symbol art it bends: on its
+    /// own, in a group, in a blend, and in the art of a symbol or of a symbol nested in one, moved,
+    /// turned, in perspective and bent by another envelope.
+    #[test]
+    fn fitted_art_is_measured_where_an_envelope_draws_symbol_art() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let mut doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        let envelope = mesh_node(1, points.clone(), vec![Arc::new(art_instance())]);
+        let instance = |symbol: &str, xf| Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        for (name, art) in [("Bent", envelope.clone()), ("Outer", instance("Bent", Affine::translate((0.0, 100.0))))] {
+            doc.symbols.push(crate::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+        let square = Arc::new(Node::path(NodeId(5), square, crate::Appearance::default()));
+        let members = vec![square, Arc::new(envelope.clone())];
+        let blend = NodeKind::Blend { children: members.clone(), spec: Box::default() };
+        let around = mesh_node(1, points, vec![Arc::new(instance("Bent", Affine::IDENTITY))]);
+        // A projection that doubles the art.
+        let mut projected = instance("Bent", Affine::IDENTITY);
+        let projection = Some([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0]);
+        projected.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..Default::default() }));
+        for (what, n, want) in [
+            ("an envelope", envelope, Rect::new(60.0, 70.0, 100.0, 110.0)),
+            ("a group", Node::group(NodeId(4), members), Rect::new(0.0, 0.0, 100.0, 110.0)),
+            ("a blend", Node::new(NodeId(4), blend), Rect::new(0.0, 0.0, 100.0, 110.0)),
+            ("a symbol", instance("Bent", Affine::translate((200.0, 0.0))), Rect::new(260.0, 70.0, 300.0, 110.0)),
+            ("a turned symbol", instance("Bent", Affine::rotate(std::f64::consts::FRAC_PI_2)), Rect::new(-110.0, 60.0, -70.0, 100.0)),
+            ("a nested symbol", instance("Outer", Affine::translate((200.0, 0.0))), Rect::new(260.0, 170.0, 300.0, 210.0)),
+            ("a symbol in perspective", projected, Rect::new(120.0, 140.0, 200.0, 220.0)),
+            ("an envelope around a symbol", around, Rect::new(140.0, 160.0, 220.0, 240.0)),
+        ] {
+            let got = crate::live::nodes_bounds_with(&[Arc::new(n)], &doc).unwrap();
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {got:?}, not {want:?}");
         }
     }
 

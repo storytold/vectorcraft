@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 
 use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
-    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2, fifty,
-    lerp_color, one,
+    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, NodeKind, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2,
+    fifty, lerp_color, one,
 };
 
 mod slide;
@@ -2083,20 +2084,106 @@ pub fn nodes_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
 /// [`nodes_bounds`] with each symbol instance measured by its artwork in `doc`, through turned
 /// instances nested in that artwork ([`crate::SymbolBoxes::with_exact_geometry`]). Art too complex to
 /// measure that way is measured by the boxes of its symbols' art ([`Node::geometric_bounds_with`]).
+/// An envelope is measured where it draws the symbol art it bends, which can reach past its surface,
+/// also in the art of a symbol. In the copies of a Repeat it is measured by its surface.
 pub fn nodes_bounds_with(nodes: &[Arc<Node>], doc: &crate::Document) -> Option<Rect> {
     let [bounds] = nodes_bounds_alike([nodes], doc);
     bounds
 }
 
 /// [`nodes_bounds_with`] of each list, all measured the same way, so that their boxes compare: when
-/// one is too complex, every list is measured by the boxes of its symbols' art.
+/// one is too complex, every list is measured by the boxes of its symbols' art, and when that is too
+/// much work as well, with each envelope by its surface.
 pub fn nodes_bounds_alike<const N: usize>(lists: [&[Arc<Node>]; N], doc: &crate::Document) -> [Option<Rect>; N] {
-    let measure = |symbols: &crate::SymbolBoxes| {
-        lists.map(|nodes| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols))))
-    };
-    let exact = doc.symbol_boxes().with_exact_geometry();
-    let bounds = measure(&exact);
-    if exact.geometric_work_limit_hit() { measure(&doc.symbol_boxes()) } else { bounds }
+    for symbols in [doc.symbol_boxes().with_exact_geometry(), doc.symbol_boxes()] {
+        let drawn = DrawnBounds { symbols: &symbols, bent: RefCell::default(), placed: RefCell::default() };
+        let bounds = lists.map(|nodes| drawn.of_all(nodes));
+        if !symbols.geometric_work_limit_hit() {
+            return bounds;
+        }
+    }
+    let symbols = doc.symbol_boxes();
+    lists.map(|nodes| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(&symbols))))
+}
+
+/// Measures art by [`Node::geometric_bounds_with`], with each envelope measured where it draws
+/// ([`super::envelope_drawn_bounds`]) instead of by its surface.
+struct DrawnBounds<'a, 'd> {
+    symbols: &'a crate::SymbolBoxes<'d>,
+    /// Whether the art of each symbol checked so far holds an envelope that bends symbol art, by
+    /// symbol name ([`Self::symbol_bends`]).
+    bent: RefCell<HashMap<String, bool>>,
+    /// The bounds of the art of symbols placed so far, by symbol name and the bits of the linear part
+    /// of the transform that placed it ([`Self::placed`]).
+    placed: RefCell<HashMap<crate::symbols::Placing, Option<Rect>>>,
+}
+
+impl DrawnBounds<'_, '_> {
+    fn of_all<'n>(&self, nodes: impl IntoIterator<Item = &'n Arc<Node>>) -> Option<Rect> {
+        nodes.into_iter().fold(None, |acc, n| craft_geom::union_opt(acc, self.of(n)))
+    }
+
+    /// The containers hold the same members as in [`Node::geometric_bounds_with`].
+    fn of(&self, n: &Node) -> Option<Rect> {
+        match &n.kind {
+            NodeKind::Envelope { content, kind, frame, options, .. } => {
+                super::envelope_drawn_bounds(content, kind, **frame, *options, &|art| self.of(art))
+            }
+            NodeKind::Layer { clip: false, .. } => self.of_all(n.editing_children().iter().filter(|c| c.visible)),
+            NodeKind::Group { clip: false, .. } => self.of_all(n.editing_children()),
+            NodeKind::Intertwine { children } => self.of_all(children),
+            NodeKind::Blend { children, spec } => craft_geom::union_opt(self.of_all(children), spec.spine.as_ref().and_then(|s| s.bounds())),
+            NodeKind::SymbolInstance { symbol, xf } if self.symbol_bends(symbol) => match self.placed(symbol, *xf) {
+                Some(art) => {
+                    let shown = self.symbols.shown_by_paint(n, symbol, *xf, Affine::IDENTITY, false);
+                    n.projected(craft_geom::union_opt(art, shown))
+                }
+                None => n.geometric_bounds_with(self.symbols),
+            },
+            _ => n.geometric_bounds_with(self.symbols),
+        }
+    }
+
+    /// The bounds of the art of the symbol named `name` placed by `xf`. `None` when the art is not
+    /// placed ([`crate::SymbolBoxes::placed_drawn_art`]).
+    fn placed(&self, name: &str, xf: Affine) -> Option<Option<Rect>> {
+        let [a, b, c, d, ..] = xf.as_coeffs();
+        let key = (name.to_string(), [a, b, c, d].map(f64::to_bits));
+        let known = self.placed.borrow().get(&key).copied();
+        let bounds = match known {
+            Some(bounds) => bounds,
+            None => {
+                let art = self.symbols.placed_drawn_art(name, Affine::new([a, b, c, d, 0.0, 0.0]))?;
+                let bounds = self.of(&art);
+                self.placed.borrow_mut().insert(key, bounds);
+                bounds
+            }
+        };
+        Some(bounds.map(|r| r + xf.translation()))
+    }
+
+    /// Whether `n` holds an envelope around a symbol instance, also in the art of the symbols it
+    /// shows. Repeats are left out: their copies are measured by the surface.
+    fn bends(&self, n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Envelope { content, .. } => content.iter().any(|c| crate::inline::holds_instances(c)),
+            NodeKind::SymbolInstance { symbol, .. } => self.symbol_bends(symbol),
+            NodeKind::Repeat(_) => false,
+            _ => n.children().into_iter().flatten().any(|c| self.bends(c)),
+        }
+    }
+
+    /// [`Self::bends`] of the art of the symbol named `name`, read once for each symbol. `false` for
+    /// a symbol that is measured by a square ([`crate::SymbolBoxes::depth`]).
+    fn symbol_bends(&self, name: &str) -> bool {
+        let known = self.bent.borrow().get(name).copied();
+        known.unwrap_or_else(|| {
+            let art = self.symbols.depth(name).and(self.symbols.symbol_art(name));
+            let bends = art.is_some_and(|art| self.bends(art));
+            self.bent.borrow_mut().insert(name.to_string(), bends);
+            bends
+        })
+    }
 }
 
 /// A `(rows+1)×(cols+1)` grid over `r` (row-major).
