@@ -7255,6 +7255,45 @@ fn legacy_type_keeps_its_binding_punctuation() {
     assert_eq!(texts[0].para_at(0).burasagari, Burasagari::Forced, "area type");
 }
 
+/// `Tg` (§15.3.4) turns the repeat character on (2 and 3) or off (0 and 1), which VectorCraft opens
+/// as Kurikaeshi Moji Shori: with it on, a repeat mark that starts a line is laid out as the character
+/// it repeats. Each paragraph keeps the value in force at its first character, and it lasts into
+/// the next text object.
+#[test]
+fn legacy_type_keeps_its_repeat_character() {
+    let repeats = |attrs: &str| legacy_texts(&point_type(attrs, "Hi"))[0].para_at(0).kurikaeshi_moji_shori;
+    assert!(!repeats(""), "off without a `Tg`");
+    for on in ["2", "3"] {
+        assert!(repeats(&format!("0 Tg\n{on} Tg")), "{on} Tg");
+    }
+    for off in ["0", "1"] {
+        assert!(!repeats(&format!("3 Tg\n{off} Tg")), "{off} Tg");
+    }
+    for bad in ["4 Tg", "-1 Tg", "2.5 Tg", "/x Tg", "(0) Tg", "Tg"] {
+        assert!(repeats(&format!("2 Tg\n{bad}")), "{bad} leaves it on");
+        assert!(!repeats(&format!("1 Tg\n{bad}")), "{bad} leaves it off");
+    }
+    let two_paragraphs = point_type("2 Tg", "One\\r").replace("TO\n", "1 Tg\n(Two) Tx\nTO\n");
+    let texts = legacy_texts(&format!("{two_paragraphs}{}{}", point_type("3 Tg", "Three"), point_type("", "Four")));
+    let each = [texts[0].para_at(0), texts[0].para_at(1), texts[1].para_at(0), texts[2].para_at(0)].map(|p| p.kurikaeshi_moji_shori);
+    assert_eq!(each, [true, false, true, true], "the last text object keeps the one before it");
+    // 時々 in Shift-JIS, laid out with a line break between the two characters in a test font that
+    // has both.
+    let marks = |attrs: &str| {
+        let art = point_type(attrs, "\\216\\236\\201\\130").replace("/_Helvetica", "/Test-W3-83pv-RKSJ-H");
+        let mut text = legacy_texts(&art).remove(0);
+        assert_eq!(text.plain_text(), "時々", "{attrs}");
+        let family = vectorcraft_text::test_fonts::REPEAT_MARK_FAMILY.to_string();
+        let style = vectorcraft_doc::CharStyle { font_family: family, font_style: "Regular".into(), ..Default::default() };
+        text.runs = vec![vectorcraft_doc::TextRun::new("時\u{2028}々", style)];
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(vectorcraft_text::test_fonts::repeat_mark_font().unwrap());
+        vectorcraft_text::layout(&db, &text).repeat_marks
+    };
+    assert_eq!(marks("2 Tg"), [("時\u{2028}".len(), '時')]);
+    assert!(marks("1 Tg").is_empty());
+}
+
 /// `TV` (§15.3.4) sets the writing direction of point type, area type, type on a path and linked
 /// areas, and lasts into the next text object until it changes.
 #[test]
@@ -7992,8 +8031,9 @@ fn legacy_hyphenation_language_is_kept() {
 }
 
 /// The line breaking value (`TG`) and the Japanese layout rules (`Xu`, `Tu`, §22.6) are not kept:
-/// a visible text object read while one is set gives a warning, once for each in a file. A copy of
-/// a text object on `%_` lines gives none, and the final-form positions (§15.4.7) give none.
+/// a visible text object read while the value is set, or with characters set while the rules are on,
+/// gives a warning, once for each in a file. A copy of a text object on `%_` lines gives none, and
+/// the final-form positions (§15.4.7) give none.
 #[test]
 fn legacy_line_breaking_and_japanese_layout_rules_are_warned_once() {
     const LINE_BREAKING: &str = "the Line Breaking setting of legacy type was left out";
@@ -8007,6 +8047,41 @@ fn legacy_line_breaking_and_japanese_layout_rules_are_warned_once() {
     let r = legacy_read(&final_form);
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     assert_eq!(art_texts(&r.doc)[0].plain_text(), "Hi");
+}
+
+/// The Japanese layout rules are off when both flags of `Xu` or `Tu` are 0, whatever the spacing
+/// values after them, and type set with them off gives no warning. A text object with any
+/// characters set while a flag was 1 gives it, and a flag other than 0 and 1 beside a 0 changes
+/// nothing.
+#[test]
+fn legacy_japanese_layout_rules_that_are_off_are_not_warned() {
+    const JAPANESE_LAYOUT: &str = "the Japanese layout rules of legacy type were left out";
+    let object = |attrs: &str| point_type(attrs, "a");
+    let off = ["0 0 100 100 Xu", "0 0 120 150 Tu", "0 1 120 150 Xu\n0 0 120 150 Xu", "2 0 100 100 Xu", "0 0.5 100 100 Xu"];
+    for attrs in off {
+        assert_eq!(legacy_read(&object(attrs)).warnings, Vec::<String>::new(), "{attrs}");
+    }
+    let on = [
+        "1 0 100 100 Xu",
+        "0 1 100 100 Tu",
+        "2 1 120 150 Xu",
+        "1 2 120 150 Xu",
+        "0 1 120 150 Xu\n2 0 100 100 Xu",
+        "0 1 120 150 Xu\n(b) Tx\n0 0 100 100 Xu",
+        // An overflow break that type follows was set with the rules it was read with.
+        "0 1 120 150 Xu\n(\\r) TX\n0 0 100 100 Xu",
+    ];
+    for attrs in on {
+        assert_eq!(legacy_read(&object(attrs)).warnings, [JAPANESE_LAYOUT], "{attrs}");
+    }
+    // The rules last into the next text object, and set after an object's last characters they
+    // are not that object's.
+    let hidden: String = object("0 1 120 150 Xu").lines().map(|l| format!("%_{l}\n")).collect();
+    assert_eq!(legacy_read(&format!("{hidden}{}", object(""))).warnings, [JAPANESE_LAYOUT]);
+    // Nor is an overflow break that ends the object, which is left out.
+    for after in ["0 1 120 150 Xu\nTO\n", "0 1 120 150 Xu\n(\\r) TX\nTO\n"] {
+        assert_eq!(legacy_read(&object("").replace("TO\n", after)).warnings, Vec::<String>::new(), "{after}");
+    }
 }
 
 /// `TG`, `Xu` and `Tu` with missing or non-numeric operands set nothing, so they give no warning.

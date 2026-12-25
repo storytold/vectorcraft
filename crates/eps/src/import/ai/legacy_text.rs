@@ -3,12 +3,13 @@
 //! type runs along, `TP`), the modal character and paragraph attributes
 //! (`Tr Tf Ts Tz Tt TA Tl Ta Ti`, and §15.4.7 and §22's letter and word spacing `TC TW`, hanging
 //! punctuation `Tq`, hyphenation `Th` and tab stops `Xb Xe XB`, and §15.3.4's writing direction `TV`,
-//! Roman character rotation `Tv`, Kumi blocks `Ty TY` and binding punctuation `Tg`, and §22.6's
-//! hyphenation language `XL`), the paint style, the characters (`Tx`, `Tj`, overflow `TX`; `\r` ends
-//! a paragraph), manual kerning pairs (`Tk`, overflow `TK`) and discretionary hyphens (`T+`, `T-`,
-//! read as soft hyphens). The line breaking value `TG` and the Japanese layout rules `Xu` (`Tu`) are
-//! not kept: a visible text object read while one is set gives a warning. Type set in rendering modes 4 to 7 is a mask (§5.7): the
-//! text object clips the objects of its clipping group. Final-form operators (the
+//! Roman character rotation `Tv`, Kumi blocks `Ty TY`, and binding punctuation and the repeat
+//! character `Tg`, and §22.6's hyphenation language `XL`), the paint style, the characters (`Tx`,
+//! `Tj`, overflow `TX`; `\r` ends a paragraph), manual kerning pairs (`Tk`, overflow `TK`) and
+//! discretionary hyphens (`T+`, `T-`, read as soft hyphens). The line breaking value `TG` and the
+//! Japanese layout rules `Xu` (`Tu`) are not kept: a visible text object read while the value is set,
+//! or with characters set while the rules are on, gives a warning. Type set in rendering modes 4 to 7
+//! is a mask (§5.7): the text object clips the objects of its clipping group. Final-form operators (the
 //! computed positions, §15.1) are skipped: the type is laid out again. Strings are decoded by the
 //! encoding pairs of the current font's `TZ`, then by the file's `TE` encoding unless that `TZ`'s
 //! `useDefault` is 0, else as Windows-1252; a re-encoded font `/_name` is the font its `%AI3_BeginEncoding` or `TZ` names
@@ -98,7 +99,7 @@ const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
 /// The warning when a visible text object is read while a line breaking value (`TG`) is set.
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
-/// The warning when a visible text object is read while Japanese layout rules (`Xu`, `Tu`) are set.
+/// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
 const JAPANESE_LAYOUT_LEFT_OUT: &str = "the Japanese layout rules of legacy type were left out";
 /// The manual kerning range `text.setRangeStyle` takes, in 1/1000 em.
 const KERNING_RANGE: (f64, f64) = (-1000.0, 10_000.0);
@@ -140,6 +141,8 @@ struct ParaRun {
 struct PendingBreak {
     /// `TV` at the break.
     vertical: bool,
+    /// [`TypeState::japanese_layout`] at the break.
+    japanese_layout: bool,
     /// The attributes and [`TypeState::tabs_version`] of the empty paragraph the break ends, when
     /// it ends one that no character started.
     para: Option<(ParaStyle, u64)>,
@@ -174,6 +177,8 @@ pub(super) struct LegacyText {
     /// Characters were set in a mask rendering mode (`Tr` 4 to 7): the text object is a clipping
     /// path (§5.7).
     clips: bool,
+    /// Characters were set with Japanese layout rules ([`TypeState::japanese_layout`]).
+    japanese_layout: bool,
     /// `TV` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -700,7 +705,7 @@ pub(super) struct TypeState {
     kumi_recorded: bool,
     /// A line breaking value (`TG`) was read: VectorCraft has no setting for it.
     line_breaking: bool,
-    /// Japanese layout rules (`Xu`, `Tu`) were read: VectorCraft has no setting for them.
+    /// Japanese layout rules (`Xu`, `Tu`) are on: VectorCraft has no setting for them.
     japanese_layout: bool,
     /// The encoding strings are in, by code (`TE`); None where it says nothing.
     encoding: Vec<Option<char>>,
@@ -917,6 +922,19 @@ fn flag(v: f64) -> Option<bool> {
     match v {
         0.0 => Some(false),
         1.0 => Some(true),
+        _ => None,
+    }
+}
+
+/// Are Japanese layout rules on after `prop cjkLayout cjkRoman cjkCjk Xu` (§15.3.4)? `prop`
+/// (Proportional CJK) and `cjkLayout` (Japanese Layout Rules) are flags: with both 0 no rule is in
+/// force, whatever the two spacing values. None when an operand is not a number, or when neither
+/// flag is 1 and one of them is not 0.
+fn layout_rules_on(vals: &[V]) -> Option<bool> {
+    let [prop, layout, _, _] = nums::<4>(vals)?;
+    match (flag(prop), flag(layout)) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
         _ => None,
     }
 }
@@ -1266,17 +1284,19 @@ impl Reader<'_> {
                 }
             }
             // `bindrepeat Tg` (§15.3.4): 1 and 3 turn binding punctuation on, and 0 and 2 turn it
-            // off. VectorCraft's own mapping opens it on as Burasagari's Force setting and off as no
-            // Burasagari. The repeat character (2 and 3) is not kept.
+            // off; 2 and 3 turn the repeat character on, and 0 and 1 turn it off. VectorCraft's own
+            // mapping opens binding punctuation as Burasagari's Force setting when on and as no
+            // Burasagari when off, and the repeat character as Kurikaeshi Moji Shori.
             "Tg" => {
-                let burasagari = match n0 {
-                    Some(1.0 | 3.0) => Some(Burasagari::Forced),
-                    Some(0.0 | 2.0) => Some(Burasagari::None),
-                    _ => None,
+                let (binding, repeat) = match n0 {
+                    Some(0.0) => (false, false),
+                    Some(1.0) => (true, false),
+                    Some(2.0) => (false, true),
+                    Some(3.0) => (true, true),
+                    _ => return,
                 };
-                if let Some(b) = burasagari {
-                    st.para.burasagari = b;
-                }
+                st.para.burasagari = if binding { Burasagari::Forced } else { Burasagari::None };
+                st.para.kurikaeshi_moji_shori = repeat;
             }
             // `hyphenate limitHyphLines minLeadHyphen minTailHyphen maxHyphLines Th`, kept to the
             // ranges `text.setFormat` takes.
@@ -1363,7 +1383,7 @@ impl Reader<'_> {
             // `linebreak TG` and `prop cjkLayout cjkRoman cjkCjk Xu` (`Tu` the same, §22.6). Either
             // one is set only when its operands are numbers.
             "TG" => st.line_breaking |= n0.is_some(),
-            "Xu" | "Tu" => st.japanese_layout |= nums::<4>(vals).is_some(),
+            "Xu" | "Tu" => st.japanese_layout = layout_rules_on(vals).unwrap_or(st.japanese_layout),
             _ => {}
         }
     }
@@ -1426,7 +1446,7 @@ impl Reader<'_> {
         if overflow && decoded == "\n" {
             if t.pending_break.is_none() {
                 let para = (!t.para_taken).then(|| (st.para.clone(), st.tabs_version));
-                t.pending_break = Some(PendingBreak { vertical: st.vertical, para });
+                t.pending_break = Some(PendingBreak { vertical: st.vertical, japanese_layout: st.japanese_layout, para });
             }
             return;
         }
@@ -1437,11 +1457,12 @@ impl Reader<'_> {
         }
         let decoded: String = decoded.chars().take(room).collect();
         st.chars += decoded.chars().count();
-        // A break read before these characters keeps the direction and paragraph attributes it was
-        // read with, and is the story's first character when nothing came before it.
+        // A break read before these characters keeps the direction, layout rules and paragraph
+        // attributes it was read with, and is the story's first character when nothing came before it.
         let brk = t.pending_break.take();
         if let Some(b) = &brk {
             t.add_direction(b.vertical, 1);
+            t.japanese_layout |= b.japanese_layout;
         }
         t.add_direction(st.vertical, decoded.chars().count());
         self.gs.used_by_art();
@@ -1451,6 +1472,7 @@ impl Reader<'_> {
         // Characters in modes 4 to 7 make the whole text object the mask, not each run (§5.7); 7
         // paints nothing, nor does 3 (invisible).
         t.clips |= (4..=7).contains(&st.render);
+        t.japanese_layout |= st.japanese_layout;
         let (fill, stroke) = match st.render {
             0 | 4 => (true, false),
             1 | 5 => (false, true),
@@ -1572,7 +1594,7 @@ impl Reader<'_> {
             if self.type_state.line_breaking {
                 self.warn(LINE_BREAKING_LEFT_OUT);
             }
-            if self.type_state.japanese_layout {
+            if t.japanese_layout {
                 self.warn(JAPANESE_LAYOUT_LEFT_OUT);
             }
         }

@@ -484,7 +484,7 @@ private editing data. VectorCraft:
   Legacy `.ai` type keeps its manual kerning pairs (`Tk`, `TK`: the kerning after the character before the
   pair, or at a line's start the space before its first character), its discretionary hyphens (`T+`, `T-`) as
   soft hyphens and its hyphenation language (`XL`); a line breaking value (`TG`) and Japanese layout rules
-  (`Xu`, `Tu`) are not kept, with a warning. Legacy `.ai` saves write manual kerning as `Tk` and soft hyphens
+  (`Xu`, `Tu`) that are on are not kept, with a warning. Legacy `.ai` saves write manual kerning as `Tk` and soft hyphens
   as `T+`.
   Legacy `.ai` type keeps its paragraphs' letter and word spacing (`TC`, `TW`), hanging punctuation (`Tq`) and
   hyphenation (`Th`); its tab definitions (`Xb` … `XB`) set its paragraphs' tab stops. Paragraphs in a row with
@@ -534,8 +534,8 @@ private editing data. VectorCraft:
   Roman characters (`Tv`) open with Standard Vertical Roman Alignment. VectorCraft's own layout rule also sets a
   run of two or three half-width digits across the column in vertical type, inside or outside a block and with
   either `Tv` value. Its binding punctuation (`Tg`) opens as Burasagari's Force setting when on and as no
-  Burasagari when off, which is VectorCraft's own mapping; the repeat character, line breaking (`TG`) and
-  Japanese layout rules (`Xu`, `Tu`) are not read.
+  Burasagari when off, and its repeat character (`Tg` too) opens as Kurikaeshi Moji Shori. Both are VectorCraft's
+  own mapping.
   Legacy `.ai` type set in rendering modes 4 to 7 (`Tr`, text used as a mask) is a clipping path of its
   clipping group, as a `W` path is, and the mode lasts into later text objects. The frames of type in linked
   areas are one clipping path, a group that clips to the letters in all of them. Type in wraparound text or in a
