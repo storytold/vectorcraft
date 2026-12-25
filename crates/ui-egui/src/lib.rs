@@ -43,6 +43,7 @@ pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
+mod caught;
 pub mod chrome;
 pub mod community;
 pub mod control;
@@ -183,6 +184,8 @@ pub struct VectorcraftApp {
     pub perf: Perf,
     /// The parts of the main window's last finished frame, which `ui.inspect` reports.
     pub(crate) spans: caches::FrameSpans,
+    /// The panics caught while the window drew, and the parts of it that stopped for them.
+    pub(crate) caught: caught::Caught,
     /// Docking state that lives for the session only.
     pub(crate) dock_rt: panel_docking::Runtime,
     /// macOS: the room the app bar keeps for the window buttons the host centered on it, in the
@@ -302,6 +305,9 @@ pub struct VectorcraftApp {
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
+    /// The Fonts panel's browser while it is open ([`panels::fonts`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fonts_panel: panels::fonts::Runtime,
     /// The Retype panel's fonts to download that look like the selection ([`panels::retype::similar`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) similar_fonts: panels::retype::similar::Similar,

@@ -46,6 +46,8 @@ pub struct ScriptPalette {
     /// Its controls, as the last `show()`, `add()` or handler left them.
     pub dialog: ScriptUiDialog,
     pub visible: bool,
+    /// How many times a script showed it: a `hide()` and `show()` between two frames change it.
+    pub shows: u64,
     draw_errors: Vec<String>,
     /// The SHA-256 the file grants of the script that first showed it are kept for, which its
     /// handlers' runs keep using: the grants allowed with Always. A grant allowed once is the
@@ -141,13 +143,23 @@ impl Palettes {
         if let Some(p) = id.and_then(|id| self.find(id, engine)) {
             p.dialog = dialog;
             p.visible = true;
+            p.shows += 1;
             return Ok(p.id);
         }
         if self.list.len() >= MAX_PALETTES {
             return Err(format!("show: a session keeps at most {MAX_PALETTES} script palettes; close one first"));
         }
         self.last_id += 1;
-        self.list.push(ScriptPalette { id: self.last_id, engine: engine.to_string(), file, dialog, visible: true, draw_errors: Vec::new(), grants });
+        self.list.push(ScriptPalette {
+            id: self.last_id,
+            engine: engine.to_string(),
+            file,
+            dialog,
+            visible: true,
+            shows: 1,
+            draw_errors: Vec::new(),
+            grants,
+        });
         if !actions.is_empty() {
             self.actions.push((self.last_id, actions.to_vec()));
         }

@@ -754,6 +754,10 @@ fn editing_copy_profile(bytes: &[u8]) -> Option<usize> {
 /// mode into the editing copy for other apps, which still reads back, and off leaves it out.
 #[test]
 fn embed_profiles_reaches_the_editing_copy_for_other_apps() {
+    // An assigned profile becomes the process-wide active one: assign it in a separate test process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_pdfedit::embed_profiles_reaches_the_editing_copy_for_other_apps") {
+        return;
+    }
     use vectorcraft_color::cms;
     let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
     for (mode, name) in [("rgb", cms::DISPLAY_P3), ("cmyk", cms::GENERIC_CMYK)] {
@@ -955,6 +959,7 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     for f in &files {
         let copy = editing_copy(&std::fs::read(f).unwrap());
         if f.ends_with("-2.ai") {
+            assert_eq!(copy.layers.len(), 2, "{f}");
             assert!(copy.layers.iter().all(|l| l.children().is_none_or(Vec::is_empty)), "{f} {:#?}", see_through_outline(&copy));
         } else {
             assert_eq!(see_through_outline(&copy), want, "{f}");
