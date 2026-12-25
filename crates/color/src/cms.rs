@@ -390,6 +390,9 @@ fn user_profile_kind(name: &str, kind: Option<ProfileKind>) -> Option<Arc<IccPro
 }
 
 fn loaded_or_carried(name: &str) -> Option<Arc<IccProfile>> {
+    if let Some(retained) = retained_profile(name) {
+        return Some(retained.icc);
+    }
     let loaded = USER.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).cloned();
     loaded.or_else(|| document_profile(name))
 }
@@ -522,11 +525,58 @@ pub fn canonical_name(name: &str) -> &str {
 /// An available profile by its current or legacy name.
 pub fn profile(name: &str) -> Option<ProfileInfo> {
     let name = canonical_name(name);
+    if let Some(retained) = retained_profile(name) {
+        return Some(retained.info);
+    }
     profiles()
         .into_iter()
         .find(|p| p.name == name)
         .or_else(|| document_profile(name).map(|p| ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false }))
         .or_else(|| installed::pinned_kind(name).map(|kind| ProfileInfo { name: name.into(), kind, builtin: false, system: true }))
+}
+
+/// A profile as it was when it was resolved, for work that looks it up by name after the profile
+/// may have been removed or replaced.
+#[derive(Clone)]
+pub struct RetainedProfile {
+    info: ProfileInfo,
+    icc: Arc<IccProfile>,
+}
+
+thread_local! {
+    /// The profiles [`RetainedProfile::with_lookups`] put in front of the others on this thread.
+    static RETAINED_PROFILES: RefCell<Vec<RetainedProfile>> = const { RefCell::new(Vec::new()) };
+}
+
+fn retained_profile(name: &str) -> Option<RetainedProfile> {
+    RETAINED_PROFILES.with(|kept| kept.borrow().iter().find(|p| p.info.name == name).cloned())
+}
+
+impl RetainedProfile {
+    /// Keep the RGB or CMYK profile `name`. `None` for a built-in profile, which needs no copy, and
+    /// when there is no such profile or its file can't be read.
+    pub fn resolve(name: &str) -> Option<Self> {
+        let canonical = canonical_name(name);
+        if BUILTIN_RGB.contains(&canonical) || BUILTIN_CMYK.contains(&canonical) {
+            return None;
+        }
+        let info = profile(canonical).filter(|p| p.kind != ProfileKind::Gray)?;
+        let icc = user_profile_kind(&info.name, Some(info.kind)).filter(|p| p.kind == info.kind)?;
+        Some(Self { info, icc })
+    }
+
+    /// Run `f` with `profiles` found by their names on this thread, whatever profiles the app has by then.
+    pub fn with_lookups<R>(profiles: Vec<Self>, f: impl FnOnce() -> R) -> R {
+        /// Puts back the profiles this thread had before, when `f` returns or unwinds.
+        struct Restore(Vec<RetainedProfile>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                RETAINED_PROFILES.with(|kept| *kept.borrow_mut() = std::mem::take(&mut self.0));
+            }
+        }
+        let _restore = Restore(RETAINED_PROFILES.with(|kept| kept.replace(profiles)));
+        f()
+    }
 }
 
 /// Every picker profile: built-in first, then explicitly loaded profiles,
@@ -1903,7 +1953,8 @@ fn installed() -> Arc<Cms> {
         return old.cms;
     }
     let [rgb, cmyk] = old.requested.each_ref().map(|name| name.as_deref());
-    let next = document_context(rgb, cmyk);
+    // Every thread gets this context, so it is made from the profiles the app has now.
+    let next = RetainedProfile::with_lookups(Vec::new(), || document_context(rgb, cmyk));
     let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(current) = active.as_mut().filter(|current| Arc::ptr_eq(&current.cms, &old.cms) && current.requested == old.requested) {
         current.cms = next.clone();
@@ -1935,8 +1986,12 @@ fn installed_working() -> Arc<Cms> {
     if old.generation == profiles_generation() {
         return old;
     }
-    let settings = reconcile_working_settings(&old.settings, installed::disabled_for_process(), |name, kind| validate_profile(name, kind).is_ok());
-    let Ok(next) = Cms::new(&settings) else { return old };
+    // Every thread gets this context, so it is made from the profiles the app has now.
+    let Ok(next) = RetainedProfile::with_lookups(Vec::new(), || {
+        Cms::new(&reconcile_working_settings(&old.settings, installed::disabled_for_process(), |name, kind| validate_profile(name, kind).is_ok()))
+    }) else {
+        return old;
+    };
     let next = Arc::new(next);
     let mut working = WORKING.write().unwrap_or_else(|e| e.into_inner());
     if working.as_ref().is_some_and(|c| Arc::ptr_eq(c, &old)) {
@@ -2050,6 +2105,10 @@ const DOCUMENT_CONTEXTS: usize = 8;
 pub fn for_document(rgb: Option<&str>, cmyk: Option<&str>) -> Arc<Cms> {
     static KEPT: Mutex<Vec<(u64, Weak<Cms>)>> = Mutex::new(Vec::new());
     let next = document_context(rgb, cmyk);
+    // A context made with this thread's retained profiles is not shared with the other threads.
+    if RETAINED_PROFILES.with(|kept| !kept.borrow().is_empty()) {
+        return next;
+    }
     let installed = installed();
     if next.settings == installed.settings && next.generation == installed.generation {
         return installed;

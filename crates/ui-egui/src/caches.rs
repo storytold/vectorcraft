@@ -129,6 +129,8 @@ pub struct CanvasCache {
     pub worker_started: bool,
     /// The slices as laid out for (document uid, revision): the canvas draws them every frame.
     pub slices: Option<SliceCache>,
+    /// The brush art and effects the auto slices of [`Self::slices`] hold.
+    pub slice_reach: Option<SliceReach>,
     /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
     /// When the cached tiling last failed, for bounded retries of an unchanged PPD.
@@ -239,9 +241,20 @@ pub struct CanvasCache {
     /// The last drag the tool was sent and the screen point it was at: when the view scrolls under the held
     /// pointer, the drag goes on at that point in the scrolled view.
     pub last_drag: Option<(egui::Pos2, vectorcraft_tools::PointerEvent)>,
+    /// Where in the document the pointer came to rest during a press of a tool that works on while the button is held
+    /// (Twirl, Pucker, Bloat), the view it rests in, and for how long it has rested there, in seconds.
+    pub brush_rest: Option<(Point, canvas::ViewKey, f64)>,
+    /// The press the tool works on is the one the canvas gave it, not one a control request (`ui.pointer`) sent while
+    /// the button was down: only the canvas's own press gets the time the button is held.
+    pub brush_press: bool,
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// The press of a tool that samples the screen when it is let go outside the window
+    /// (`tool_adapter::ScreenPress`), while the button is down.
+    pub(crate) screen_press: Option<canvas::ScreenPress>,
+    /// Where the color of a screen pick started by such a press goes, as the tool had it at the release.
+    pub(crate) screen_sample: Option<vectorcraft_engine::ScreenSample>,
     /// The open document uid and selection when a selection tool's press landed: its release makes the artboard of a
     /// new selection in that same document the active one (`tool_adapter::released_with`, #10842).
     pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
@@ -261,6 +274,8 @@ pub struct CanvasCache {
     /// The Type tool's editor the last canvas pass showed ([`crate::type_editing::show`]), `None` while no type is
     /// edited. Its focus is the canvas's own, wherever the caret is.
     pub(crate) type_editor: Option<egui::Id>,
+    /// The touch held still on the canvas, and the Context widget it opened ([`canvas::context_widget`]).
+    pub(crate) touch_hold: canvas::context_widget::TouchHold,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
     /// next reading; `None` before the first pass.
     pub host_caps_lock: Option<bool>,
@@ -442,8 +457,34 @@ pub struct PlacedKey {
     pub before: (u64, u64),
 }
 
-/// [`CanvasCache::slices`]: the layout of the slices of (document uid, revision).
-pub type SliceCache = ((u64, u64), std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>);
+/// What [`SliceCache`] was laid out for.
+#[derive(Clone, Copy, PartialEq)]
+pub struct SliceKey {
+    /// The document's uid and revision.
+    pub doc: (u64, u64),
+    /// [`SliceReach::inputs`].
+    pub inputs: [u64; 4],
+    /// Whether an interaction was running.
+    pub interaction: bool,
+}
+
+/// [`CanvasCache::slice_reach`]: [`vectorcraft_render::encode::slice_reach`] of a document, which
+/// measures all of its art. A selection change keeps it, and an interaction, whose every step is a
+/// new document, measures it again only when it ends.
+pub struct SliceReach {
+    pub uid: u64,
+    pub doc: std::sync::Weak<vectorcraft_doc::Document>,
+    /// What it was measured with besides the document: the stroke trimming
+    /// ([`vectorcraft_render::effects::stroke::trim_key`]), the plug-ins, the fonts and the placed
+    /// files read.
+    pub inputs: [u64; 4],
+    /// The art by its stroke widths ([`vectorcraft_doc::Document::art_bounds`]) at the time.
+    pub art: Option<craft_geom::Rect>,
+    pub reach: Option<craft_geom::Rect>,
+}
+
+/// [`CanvasCache::slices`]: the layout of the slices.
+pub type SliceCache = (SliceKey, std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>);
 
 /// [`CanvasCache::live_paint_gaps`]: the gap lines of the selected Live Paint groups of (document
 /// uid, revision).

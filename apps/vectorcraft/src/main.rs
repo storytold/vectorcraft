@@ -47,6 +47,8 @@ mod launch_profile;
 #[cfg(target_os = "linux")]
 mod linux_stylus;
 mod logging;
+#[cfg(target_os = "macos")]
+mod mac_apple_events;
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 mod mac_color_space;
 #[cfg(target_os = "macos")]
@@ -82,6 +84,7 @@ mod windows_display_size;
 mod windows_explorer_icons;
 mod windows_stylus;
 mod windows_symbol_chars;
+mod windows_tablet;
 mod windows_wintab;
 mod xwayland;
 
@@ -582,17 +585,13 @@ fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
 /// app asks to open (Help menu, About, credits, the updater, an object's URL) handed to `open_link`, which is
 /// [`host_services::open_link`] in the app.
 ///
-/// The interface follows `system` for reduced motion and the text caret's blink. In an X11 window whose scale carries
-/// the desktop's text size (GNOME and Cinnamon), the runtime takes the text size a reader reports out of the interface
-/// scale, which would shrink the interface for larger text, so that window follows no reader.
+/// The interface follows `system` for reduced motion, the text caret's blink and, with Contrast: System, contrast.
 fn main_window_spec(
     shell_info: ShellInfo,
     windows: Arc<dyn craft::window::system::WindowSystem>,
     system: SystemReader,
     open_link: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
 ) -> InstallSpec {
-    let text_in_window = shell_info.backend == Backend::X11 && system.text_in_window();
-    let system = if text_in_window { SystemReader::unwatched() } else { system };
     InstallSpec::new(shell_info, windows).system(system).app_id(vectorcraft_ui_egui::os_window::app_id()).open_links(open_link)
 }
 
@@ -1056,6 +1055,9 @@ fn main() -> std::process::ExitCode {
     // Files opened from Finder and the Dock arrive as events, not arguments.
     #[cfg(target_os = "macos")]
     open_documents::install();
+    // So do the commands of AppleScript.
+    #[cfg(target_os = "macos")]
+    mac_apple_events::install();
     // Those an earlier start was asked to open before it started this one on another renderer.
     #[cfg(all(target_os = "macos", feature = "wgpu"))]
     let handoff_error = queue_open_handoff();
@@ -1102,6 +1104,8 @@ fn main() -> std::process::ExitCode {
                     .frame(decision);
                 let mut services = services(winit_window.clone());
                 let (pen, wayland_reader) = start_pen(&winit_window);
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                windows_tablet::start(&winit_window, ctx);
                 #[cfg(target_os = "linux")]
                 let caps_lock = caps_lock::watch(winit_window.as_ref());
                 let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, pen);
@@ -1353,9 +1357,14 @@ fn main() -> std::process::ExitCode {
                 {
                     app = app.with_agents(agents);
                 }
+                // The person's sign-in is the stable app's: a nightly and a run without preferences leave it alone.
+                if !nightly && prefs_enabled() {
+                    app.services.artcraft = host_services::artcraft();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
+                    app = app.with_apple_events(mac_apple_events::requests(&cc.egui_ctx));
                     // The macOS menu bar, installed now so winit's default menu doesn't stay up.
                     if !in_window_menus {
                         app.services.native_menu = vectorcraft_ui_egui::menus::native::install(&cc.egui_ctx, &mut app);
