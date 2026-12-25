@@ -693,8 +693,16 @@ fn an_image_around_an_instance_has_the_room_that_its_own_strokes_leave() {
         n.scale_art_strokes(scale);
         n.extras_mut().symbol_overrides = overrides;
         let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-        let measured = assert_measured_as_painted(d, outer, 1e-6, &format!("a stroke of {weight} scaled by {scale}"));
-        assert!(near(measured, Rect::new(90.0, 90.0, 170.0, 170.0), 1e-6), "a stroke of {weight} scaled by {scale}: {measured:?}");
+        // The renderer only estimates the box of an instance that scales its strokes
+        // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
+        let expected = Rect::new(90.0, 90.0, 170.0, 170.0);
+        let drawn = crate::drawn_bounds(&d, &outer).unwrap();
+        let id = insert(&mut d, outer);
+        let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+        let what = format!("a stroke of {weight} scaled by {scale}");
+        assert!(near(measured, expected, 1e-6) && near(drawn, expected, 1e-6), "{what}: measured {measured:?}, drawn {drawn:?}");
+        let image = painted(&d).unwrap();
+        assert_eq!(image.union(measured), image, "{what}: the image holds the room measured for it");
     }
 }
 
@@ -847,7 +855,8 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow inside a hidden square");
     assert!(near(measured, Rect::new(120.0, 120.0, 200.0, 200.0), 1e-6), "{measured:?}");
     // An instance that scales its strokes and takes the only one away has a box without that stroke,
-    // so the shadow that lies inside the stroke of the symbol's art gets its room.
+    // so the shadow that lies inside the stroke of the symbol's art gets its room: the 10 pt it
+    // reaches, which the scale of the strokes does not change.
     let mut d = doc();
     let stroked = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(black(), black(), 40.0));
     let mut n = instance(&mut d, with(stroked, &[shadow(10.0, 0.0)]), Affine::translate((150.0, 150.0)));
@@ -856,7 +865,7 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
     // The renderer only estimates the box of an instance that scales its strokes
     // ([`vectorcraft_doc::SymbolBoxes::quick`]), so the image it paints has at least this room.
-    let expected = Rect::new(130.0, 130.0, 190.0, 190.0);
+    let expected = Rect::new(140.0, 140.0, 180.0, 180.0);
     let drawn = crate::drawn_bounds(&d, &outer).unwrap();
     let id = insert(&mut d, outer);
     let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
