@@ -201,6 +201,12 @@ impl<'a> Drawings<'a> {
         self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
     }
 
+    /// The same part's pictures within the same limits, with none read yet.
+    pub(super) fn unread(&self) -> Self {
+        let targets = self.targets.iter().map(|(id, target)| (id.clone(), Target { part: target.part.clone(), art: None })).collect();
+        Self { package: self.package, targets, limits: self.limits, ..Self::default() }
+    }
+
     /// What the drawing `n` (`w:drawing`, `w:pict`, `w:object` or `mc:AlternateContent`) holds. The
     /// pictures that are left out are counted.
     pub(super) fn read<'e>(&mut self, n: &'e El) -> Found<'e> {
@@ -229,11 +235,10 @@ impl<'a> Drawings<'a> {
                 self.first(forms, |d, form, held| form.into_iter().for_each(|c| d.shape(c, Space::VML, held)), found);
             }
             "w:drawing" => {
-                // Of several frames, Word shows the last one ([MS-OI29500] §2.1, on Part 1 §17.3.3.9).
-                let Some(frame) = n.elements().filter(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor")).last() else { return };
+                let Some(frame) = shown_frame(n) else { return };
                 if hidden(frame) {
                     found.unseen = true;
-                } else if let Some(data) = get(frame, "a:graphic").and_then(|g| get(g, "a:graphicData")) {
+                } else if let Some(data) = graphic(frame) {
                     self.shapes(data, Space { extent: get(frame, "wp:extent").and_then(extent), ..Space::DRAWING }, found);
                 }
             }
@@ -547,6 +552,49 @@ impl<'a> Drawings<'a> {
         });
         left_out.chain(self.notes.clone())
     }
+}
+
+/// The frame of a `w:drawing` that is shown: of several, Word shows the last one ([MS-OI29500] §2.1, on
+/// Part 1 §17.3.3.9).
+fn shown_frame(drawing: &El) -> Option<&El> {
+    drawing.elements().filter(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor")).last()
+}
+
+/// What the frame of a `w:drawing` holds.
+fn graphic(frame: &El) -> Option<&El> {
+    get(frame, "a:graphic").and_then(|g| get(g, "a:graphicData"))
+}
+
+/// Can a picture in `body` decide whether a text box is read ([`Drawings::first`])? One in a form of a
+/// drawing can when the text box is in a later form and no form up to the picture's has one: a form
+/// with a text box is placed whatever its pictures are. What a text box holds is in drawings of its
+/// own.
+pub(super) fn decide_text_boxes(body: &El) -> bool {
+    /// Whether `n` holds a picture, and a text box; None: a picture in it decides on a text box.
+    fn held(n: &El) -> Option<(bool, bool)> {
+        // Only what [`Drawings::shape`] reads of a drawing counts.
+        let read = match n.name.as_str() {
+            "v:shapetype" => return Some((false, false)),
+            "w:drawing" => shown_frame(n).and_then(graphic),
+            _ => Some(n),
+        };
+        let mut all = (matches!(n.name.as_str(), "a:blip" | "v:imagedata"), false);
+        for c in read.into_iter().flat_map(El::elements) {
+            let (picture, text_box) = held(c)?;
+            // The forms are the children, in their order.
+            if n.name == "mc:AlternateContent" && all == (true, false) && text_box {
+                return None;
+            }
+            all = (all.0 | picture, all.1 | text_box);
+        }
+        match n.name.as_str() {
+            "w:txbxContent" => Some((false, true)),
+            // Its forms aren't in the order of its children.
+            "w:object" if all == (true, true) => None,
+            _ => Some(all),
+        }
+    }
+    held(body).is_none()
 }
 
 /// The bytes unpacked of the EMF or WMF file in the gzip data `packed`, and why the file can't be

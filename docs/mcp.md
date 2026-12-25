@@ -17439,8 +17439,8 @@ damaged or too large. The main text's part, the footnotes part and the endnotes 
 order: a notes part that doesn't fit in what the parts before it leave is left out. With a main text's part of 4 MiB and
 notes parts of 7 MiB each, the footnotes are placed and the endnotes are left out. A notes part that the text doesn't
 refer to, or that is itself left out for its size, takes none of the 16 MiB. References in hidden or deleted text and
-in a field's instructions don't count here; one in content that the file holds for programs that can't show a picture
-(`mc:AlternateContent`) does, even when the picture is placed.
+in a field's instructions don't count here, nor does one in a form of a drawing (`mc:AlternateContent`) that isn't
+placed because an earlier form is.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
