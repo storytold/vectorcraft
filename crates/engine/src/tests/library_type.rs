@@ -512,7 +512,7 @@ fn a_patched_patterns_tile_holds_the_symbol_its_type_shows_inline() {
     let tile = d.patterns[0].tile;
     assert!(wide > 80.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
     let mut fitted = d.patterns[0].clone();
-    fitted.fit_tile_to_art(&d.symbol_boxes());
+    fitted.fit_tile_to_art(d);
     assert_eq!(tile, fitted.tile);
 }
 
@@ -549,7 +549,29 @@ fn a_patched_symbol_shown_inside_a_symbol_instance_widens_the_tile() {
     let rows = d.pattern("Rows").unwrap();
     assert!(rows.tile.width() > before + 50.0, "{} from {before}", rows.tile.width());
     let mut fitted = rows.clone();
-    fitted.fit_tile_to_art(&d.symbol_boxes());
+    fitted.fit_tile_to_art(d);
+    assert_eq!(rows.tile, fitted.tile, "the size of the art once the edit has ended");
+}
+
+/// Size Tile to Art without new art fits the tile to the stored art's own type once it is laid out
+/// around a symbol, shown inline, that the same patch makes wider. The type is laid out once.
+#[test]
+fn a_patched_symbol_shown_inline_in_stored_art_widens_the_tile() {
+    let mut s = session();
+    let small = serde_json::to_value(&*bar(5000).art).unwrap();
+    let row = serde_json::to_value(&*node(5001, showing(type_object("a"), "Bar"))).unwrap();
+    patch(&mut s, json!({"symbols": [{"name": "Bar", "art": small}], "patterns": [{"name": "Rows", "art": [row]}]}));
+    let before = doc(&s).pattern("Rows").unwrap().tile.width();
+    let wide = Node::path(NodeId(5002), shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 10.0)), Appearance::default_art());
+    let wide = serde_json::to_value(wide).unwrap();
+    MEASURED.with_borrow_mut(Vec::clear);
+    patch(&mut s, json!({"symbols": [{"name": "Bar", "art": wide}], "patterns": [{"name": "Rows", "sizeTileToArt": true}]}));
+    assert_eq!(MEASURED.take(), ["a\u{fffc}"]);
+    let d = doc(&s);
+    let rows = d.pattern("Rows").unwrap();
+    assert!(rows.tile.width() > before + 50.0, "{} from {before}", rows.tile.width());
+    let mut fitted = rows.clone();
+    fitted.fit_tile_to_art(d);
     assert_eq!(rows.tile, fitted.tile, "the size of the art once the edit has ended");
 }
 
@@ -571,7 +593,7 @@ fn a_patched_patterns_tile_holds_a_symbol_sent_before_the_one_it_shows() {
     let tile = d.patterns[0].tile;
     assert!(wide > 60.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
     let mut fitted = d.patterns[0].clone();
-    fitted.fit_tile_to_art(&d.symbol_boxes());
+    fitted.fit_tile_to_art(d);
     assert_eq!(tile, fitted.tile);
 }
 
@@ -590,6 +612,6 @@ fn patched_symbols_and_patterns_have_their_type_laid_out() {
     lay_out_again(&mut s);
     assert_eq!((&doc(&s).symbols, &doc(&s).patterns), (&symbols, &patterns));
     let mut fitted = patterns[0].clone();
-    fitted.fit_tile_to_art(&doc(&s).symbol_boxes());
+    fitted.fit_tile_to_art(doc(&s));
     assert_eq!(patterns[0].tile, fitted.tile, "the tile is the laid out type's size");
 }

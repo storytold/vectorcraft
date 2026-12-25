@@ -1110,6 +1110,53 @@ fn make_from_a_symbol_instance_sizes_the_tile_to_its_art() {
     assert_eq!(doc(&s).pattern("Wide").unwrap().tile, Rect::new(90.0, 50.0, 150.0, 80.0));
 }
 
+/// The tile of a symbol instance whose art turns another symbol fits the turned art's outline, not
+/// the turned box around it: in Make, Pattern Options, Replace Pattern Art and Move Tile with Art.
+/// Place Pattern Art centers the group by that outline too.
+#[test]
+fn a_tile_fits_the_outline_of_a_symbol_turned_inside_a_symbol() {
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let d = doc_mut(&mut s);
+    let corners = [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
+    let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+    let triangle = Node::path(d.alloc_id(), triangle, vectorcraft_doc::Appearance::default_art());
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let turned = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangle".into(), xf: turn });
+    for (name, art) in [("Triangle", triangle), ("Outer", turned)] {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let outer = d.alloc_id();
+    let xf = Affine::translate((200.0, 50.0));
+    let layer = d.default_layer();
+    d.insert(layer, usize::MAX, Node::new(outer, NodeKind::SymbolInstance { symbol: "Outer".into(), xf })).unwrap();
+    // The turned triangle points up at the origin, with its long side level below it.
+    let side = 100.0 / 2f64.sqrt();
+    let fits = |s: &Session, name: &str, dx: f64| {
+        let tile = doc(s).pattern(name).unwrap().tile;
+        let want = Rect::new(200.0 - side + dx, 50.0, 200.0 + side + dx, 50.0 + side);
+        assert!(close(tile.origin(), want.origin()) && close(Point::new(tile.x1, tile.y1), Point::new(want.x1, want.y1)), "{name}: {tile:?}");
+    };
+    s.execute("object.pattern.make", &json!({"name": "Made", "ids": [outer.0], "edit": false})).unwrap();
+    fits(&s, "Made", 0.0);
+    s.execute("object.pattern.make", &json!({"name": "Other", "ids": [square.0], "edit": false})).unwrap();
+    s.execute("pattern.options", &json!({"name": "Other", "sizeTileToArt": true})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Other", "ids": [outer.0]})).unwrap();
+    fits(&s, "Other", 0.0);
+    let placed = id_of(&s.execute("pattern.placeArt", &json!({"name": "Made", "x": 200, "y": 150})).unwrap());
+    let marker = node(&s, placed).children().unwrap()[0].geometric_bounds().unwrap();
+    assert!(close(marker.center(), Point::new(200.0, 150.0)), "the tile is placed around the point: {marker:?}");
+    sel(&mut s, &[outer]);
+    s.execute("object.pattern.make", &json!({"name": "Edited"})).unwrap();
+    s.execute("pattern.options", &json!({"moveTileWithArt": true})).unwrap();
+    let art = tile_art(&s);
+    sel(&mut s, &art);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    fits(&s, "Edited", 10.0);
+    s.execute("pattern.options", &json!({"sizeTileToArt": true})).unwrap();
+    fits(&s, "Edited", 10.0);
+}
+
 /// A tile made from a level line, or from an instance of a symbol of one, is 1 pt high around the
 /// line, and Size Tile to Art keeps that height when there is no spacing.
 #[test]

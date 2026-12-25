@@ -243,9 +243,9 @@ fn with_sides(tile: Rect) -> Rect {
 
 impl PatternDef {
     /// A pattern of `art` whose tile is the art's bounds, each symbol instance in it measured by its
-    /// art from `symbols`. A side on which the art has no length is 1 pt.
-    pub fn sized_to_art(name: &str, art: Vec<Arc<Node>>, symbols: &SymbolBoxes) -> Self {
-        let tile = crate::live::nodes_bounds_with(&art, symbols);
+    /// art in `doc`. A side on which the art has no length is 1 pt.
+    pub fn sized_to_art(name: &str, art: Vec<Arc<Node>>, doc: &Document) -> Self {
+        let tile = crate::live::nodes_bounds_with(&art, doc);
         let mut def = Self::new(name, art);
         def.tile = with_sides(tile.unwrap_or(def.tile));
         def
@@ -298,9 +298,9 @@ impl PatternDef {
         self.art.iter().find_map(|n| first(n))
     }
     /// Re-derive the tile from the art (Size Tile to Art), each symbol instance in it measured by its
-    /// art from `symbols`. A side that the art and the spacing leave without a length is 1 pt.
-    pub fn fit_tile_to_art(&mut self, symbols: &SymbolBoxes) {
-        if let Some(b) = crate::live::nodes_bounds_with(&self.art, symbols) {
+    /// art in `doc`. A side that the art and the spacing leave without a length is 1 pt.
+    pub fn fit_tile_to_art(&mut self, doc: &Document) {
+        if let Some(b) = crate::live::nodes_bounds_with(&self.art, doc) {
             let (h, v) = (self.h_spacing / 2.0, self.v_spacing / 2.0);
             self.tile = with_sides(Rect::new(b.x0 - h, b.y0 - v, b.x1 + h, b.y1 + v));
         }

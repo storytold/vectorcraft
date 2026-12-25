@@ -245,6 +245,14 @@ impl Document {
         self.resolve_symbols_in(&InlineGraph::of(self), &Measured::default(), layout);
     }
 
+    /// Resolve the inline graphics of the type in `art`, a tree that can be outside the document (its
+    /// opacity masks included), against this document's symbols. Each text whose inline graphics
+    /// changed is passed to `layout`, as in [`Self::resolve_inline_art_with`].
+    pub fn resolve_tree_inline_art_with(&self, art: &mut Arc<Node>, layout: &mut dyn FnMut(&mut TextObject)) {
+        let bounds = self.inline_bounds();
+        resolve_tree(art, &|name| bounds.bounds(name), layout, &mut vec![]);
+    }
+
     /// Resolve the type in the art of the symbols in the order of `graph`, this document's, adding
     /// the bounds measured to `measured`.
     fn resolve_symbols_in(&mut self, graph: &InlineGraph, measured: &Measured, layout: &mut dyn FnMut(&mut TextObject)) {

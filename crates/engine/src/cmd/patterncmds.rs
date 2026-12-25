@@ -16,10 +16,10 @@ use craft_geom::{Affine, Point, Rect};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::live::nodes_bounds_with;
+use vectorcraft_doc::live::{nodes_bounds_alike, nodes_bounds_with};
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::brushsym::{InstanceClip, frame_marker};
 use super::edit::{outermost, outermost_once, selected_roots};
@@ -344,7 +344,7 @@ pub(crate) fn set_pattern(
         // Art from a client holds type without its layout, which the tile's size below needs.
         super::typecmd::refresh_bounds_in(sized.unwrap_or(d), n);
     }
-    let set = |def: &mut PatternDef, symbols: &SymbolBoxes| {
+    let set = |def: &mut PatternDef, doc: &Document| {
         def.tile_type = options.tile_type.unwrap_or(def.tile_type);
         if let Some(overlap) = &options.overlap {
             def.overlap.right_in_front = overlap.right_in_front.unwrap_or(def.overlap.right_in_front);
@@ -358,7 +358,7 @@ pub(crate) fn set_pattern(
                 def.tile = tile;
                 def.size_tile_to_art = false;
             }
-            None if def.size_tile_to_art => def.fit_tile_to_art(symbols),
+            None if def.size_tile_to_art => def.fit_tile_to_art(doc),
             None => {}
         }
     };
@@ -366,8 +366,13 @@ pub(crate) fn set_pattern(
         Some(mut def) => {
             if let Some(art) = art {
                 def.art = art;
+            } else if let Some(sized) = sized {
+                // The type in the stored art shows its inline symbols at the sizes they had before.
+                for n in &mut def.art {
+                    sized.resolve_tree_inline_art_with(n, &mut super::typecmd::refresh_bounds);
+                }
             }
-            set(&mut def, &sized.unwrap_or(d).symbol_boxes());
+            set(&mut def, sized.unwrap_or(d));
             if let Some(old) = d.pattern_mut(name) {
                 *old = def;
             }
@@ -381,9 +386,9 @@ pub(crate) fn set_pattern(
             }
             let art = art.ok_or_else(|| format!("new pattern `{name}` needs its art"))?;
             let def = {
-                let symbols = sized.unwrap_or(d).symbol_boxes();
-                let mut def = PatternDef::sized_to_art(name, art, &symbols);
-                set(&mut def, &symbols);
+                let measured = sized.unwrap_or(d);
+                let mut def = PatternDef::sized_to_art(name, art, measured);
+                set(&mut def, measured);
                 def
             };
             add_pattern(d, def);
@@ -473,7 +478,7 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let src: Vec<Arc<Node>> = roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
         let art: Vec<Arc<Node>> = copies(d, &src).into_iter().map(Arc::new).collect();
-        let mut def = PatternDef::sized_to_art(&name, art, &d.symbol_boxes());
+        let mut def = PatternDef::sized_to_art(&name, art, d);
         def.tile_type = tt;
         let c = def.tile.center();
         def.tile = Rect::from_center_size(c, (w.unwrap_or(def.tile.width()).max(1e-3), h.unwrap_or(def.tile.height()).max(1e-3)));
@@ -541,7 +546,7 @@ pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<Strin
     if let Some(mut def) = d.pattern(&pe.pattern).cloned() {
         def.art = art;
         if def.size_tile_to_art {
-            def.fit_tile_to_art(&d.symbol_boxes());
+            def.fit_tile_to_art(d);
         }
         if let Some(old) = d.pattern_mut(&pe.pattern) {
             *old = def;
@@ -571,15 +576,14 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("art painted with `{name}` can't be its tile")));
     }
     let mut next = def.clone();
-    let symbols = d.symbol_boxes();
-    next.tile = match (marked, nodes_bounds_with(&def.art, &symbols), nodes_bounds_with(&src, &symbols)) {
-        (Some(tile), ..) => tile,
-        (None, Some(was), Some(now)) => def.tile + (now.origin() - was.origin()),
-        (None, ..) => def.tile,
+    next.tile = match (marked, nodes_bounds_alike([&def.art, &src], d)) {
+        (Some(tile), _) => tile,
+        (None, [Some(was), Some(now)]) => def.tile + (now.origin() - was.origin()),
+        (None, _) => def.tile,
     };
     next.art = src.clone();
     if next.size_tile_to_art {
-        next.fit_tile_to_art(&symbols);
+        next.fit_tile_to_art(d);
     }
     let tile = next.tile;
     // Copies made from the same next id are equal when the art matches the tile art.
@@ -634,7 +638,7 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     let unpainted = vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0);
     let marker = Node::path(NodeId(0), craft_geom::shapes::rectangle(def.tile), unpainted);
     let mut art = Node::group(NodeId(0), std::iter::once(Arc::new(marker)).chain(def.art.iter().cloned()).collect());
-    if let Some(r) = art.geometric_bounds_with(&d.symbol_boxes()) {
+    if let Some(r) = art.children().and_then(|members| nodes_bounds_with(members, d)) {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
@@ -844,7 +848,7 @@ fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
         def.name = name.clone();
         def.art = copies(d, &art).into_iter().map(Arc::new).collect();
         if def.size_tile_to_art {
-            def.fit_tile_to_art(&d.symbol_boxes());
+            def.fit_tile_to_art(d);
         }
         add_pattern(d, def);
         Ok(name)
@@ -940,7 +944,7 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
         if def.size_tile_to_art {
             let saved = std::mem::take(&mut def.art);
             def.art = live_art(d).unwrap_or_else(|| saved.clone());
-            def.fit_tile_to_art(&d.symbol_boxes());
+            def.fit_tile_to_art(d);
             def.art = saved;
         } else if num("width").is_some() || num("height").is_some() {
             let c = def.tile.center();
@@ -984,7 +988,7 @@ fn moving_tile_art(d: &Document) -> Option<(String, Vec<Arc<Node>>)> {
 /// Before a move: the bounds of the tile art for [`move_tile_with_art`], `None` unless `d` edits a
 /// pattern with Move Tile with Art on.
 pub(crate) fn tile_art_bounds(d: &Document) -> Option<Rect> {
-    moving_tile_art(d).and_then(|(_, art)| nodes_bounds_with(&art, &d.symbol_boxes()))
+    moving_tile_art(d).and_then(|(_, art)| nodes_bounds_with(&art, d))
 }
 
 /// Move Tile with Art: after a move of `moved` that takes every object of the tile art (a group
@@ -1002,7 +1006,7 @@ pub(crate) fn move_tile_with_art(d: &mut Document, moved: &[NodeId], before: Rec
     if art.is_empty() || !art.iter().all(|c| whole(c, &moved)) {
         return;
     }
-    let Some(after) = nodes_bounds_with(&art, &d.symbol_boxes()) else { return };
+    let Some(after) = nodes_bounds_with(&art, d) else { return };
     let by = after.origin() - before.origin();
     if (by.x != 0.0 || by.y != 0.0)
         && let Some(def) = d.pattern_mut(&name)

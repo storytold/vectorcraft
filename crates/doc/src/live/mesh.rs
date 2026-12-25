@@ -2080,10 +2080,23 @@ pub fn nodes_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
     nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds()))
 }
 
-/// [`nodes_bounds`] with each symbol instance measured by its artwork from `symbols`
-/// ([`Node::geometric_bounds_with`]).
-pub fn nodes_bounds_with(nodes: &[Arc<Node>], symbols: &crate::SymbolBoxes) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols)))
+/// [`nodes_bounds`] with each symbol instance measured by its artwork in `doc`, through turned
+/// instances nested in that artwork ([`crate::SymbolBoxes::with_exact_geometry`]). Art too complex to
+/// measure that way is measured by the boxes of its symbols' art ([`Node::geometric_bounds_with`]).
+pub fn nodes_bounds_with(nodes: &[Arc<Node>], doc: &crate::Document) -> Option<Rect> {
+    let [bounds] = nodes_bounds_alike([nodes], doc);
+    bounds
+}
+
+/// [`nodes_bounds_with`] of each list, all measured the same way, so that their boxes compare: when
+/// one is too complex, every list is measured by the boxes of its symbols' art.
+pub fn nodes_bounds_alike<const N: usize>(lists: [&[Arc<Node>]; N], doc: &crate::Document) -> [Option<Rect>; N] {
+    let measure = |symbols: &crate::SymbolBoxes| {
+        lists.map(|nodes| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols))))
+    };
+    let exact = doc.symbol_boxes().with_exact_geometry();
+    let bounds = measure(&exact);
+    if exact.geometric_work_limit_hit() { measure(&doc.symbol_boxes()) } else { bounds }
 }
 
 /// A `(rows+1)×(cols+1)` grid over `r` (row-major).
