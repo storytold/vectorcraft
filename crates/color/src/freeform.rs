@@ -117,6 +117,9 @@ pub fn grid_size(b: Rect, device: f64) -> (u16, u16) {
 /// color through the profile; the paint smooths the grid.
 const MAX_LAB_INK_CELLS: u16 = 64;
 
+/// Pixels a point at which exports take the canvas's grids ([`Freeform::page_grid`]).
+pub const PAGE_PX: f64 = 2.0;
+
 /// The box through the centers of the outer cells of a `cols` × `rows` grid over box `b`. Past it
 /// the canvas runs the outer cells' colors on.
 fn edge_cells(b: Rect, (cols, rows): (u16, u16)) -> Rect {
@@ -317,10 +320,10 @@ impl Freeform {
         (cols, rows)
     }
 
-    /// [`Self::grid_size`] at two pixels a point, where a unit of `b` is `scale` points long on the
+    /// [`Self::grid_size`] at [`PAGE_PX`] pixels a point, where a unit of `b` is `scale` points long on the
     /// page.
     pub fn page_grid(&self, b: Rect, scale: f64, in_inks: bool) -> (u16, u16) {
-        self.grid_size(b, 2.0 * scale * b.width().max(b.height()), in_inks)
+        self.grid_size(b, PAGE_PX * scale * b.width().max(b.height()), in_inks)
     }
 
     /// Add a point; returns its index.

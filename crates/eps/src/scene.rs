@@ -494,6 +494,9 @@ pub(crate) struct Scene<'a> {
     /// numbers, outlines, and the images and steps of a gradient are as fine as their size on the
     /// page asks for.
     placed: Affine,
+    /// The share of its size on the page at which the canvas draws the art of the pattern tiles
+    /// being drawn ([`PatternDef::drawn_share`]): 1 outside of tiles.
+    drawn_share: f64,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
     cms: Arc<vectorcraft_color::cms::Cms>,
@@ -587,6 +590,7 @@ impl<'a> Scene<'a> {
             o,
             region: o.region,
             placed: Affine::IDENTITY,
+            drawn_share: 1.0,
             cmyk: o.cmyk || doc.color_mode == ColorMode::Cmyk,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -1328,7 +1332,8 @@ impl<'a> Scene<'a> {
     /// art is stored in, under the tile's placement, as the canvas draws it: its strokes, dashes,
     /// brush art and symbols take the pattern's scale with it.
     fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
-        let (region, placed) = (self.region, self.placed);
+        let (region, placed, share) = (self.region, self.placed, self.drawn_share);
+        self.drawn_share *= def.drawn_share((placed * paint_xf).determinant().abs().sqrt() * share);
         self.pattern_depth += 1;
         for &o in offsets {
             if self.size() >= self.max_body {
@@ -1355,7 +1360,7 @@ impl<'a> Scene<'a> {
             }
         }
         self.pattern_depth -= 1;
-        (self.region, self.placed) = (region, placed);
+        (self.region, self.placed, self.drawn_share) = (region, placed, share);
     }
 
     /// Fill `area` with one paint for pattern `def`, whose tiles aren't written: it is nested too deep
@@ -2580,7 +2585,7 @@ impl<'a> Scene<'a> {
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_FIELD_PX) as u16;
         let (cols, rows) = (along(width), along(height));
         let points = g.freeform_on(b);
-        let cells = points.page_grid(b, self.placed.determinant().abs().sqrt(), self.doc.color_mode == ColorMode::Cmyk);
+        let cells = points.page_grid(b, self.placed.determinant().abs().sqrt() * self.drawn_share, self.doc.color_mode == ColorMode::Cmyk);
         let field = points.model_field(spread_scale(b)).padded(b, cells);
         let q = |v: f32| (unit(v) * 255.0).round() as u8;
         let (w, h) = (u32::from(cols), u32::from(rows));

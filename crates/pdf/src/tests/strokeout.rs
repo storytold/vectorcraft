@@ -76,7 +76,8 @@ fn a_freeform_gradient_past_its_box_has_the_colors_of_the_canvas() {
 }
 
 /// The stretch at the edge of a freeform gradient that has one color is as narrow as on the canvas in
-/// a pattern's tile drawn enlarged, and on a page long enough to be written in larger units.
+/// a pattern's tile drawn enlarged, as wide as there in a tile the canvas draws smaller than its size
+/// on the page, and as narrow on a page long enough to be written in larger units.
 #[test]
 fn a_freeform_gradients_edge_is_sized_as_it_is_drawn() {
     let filled = |r: Rect, points: [Point; 2]| {
@@ -87,17 +88,26 @@ fn a_freeform_gradients_edge_is_sized_as_it_is_drawn() {
         Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0))
     };
     // Each gradient's box starts halfway between a green and a red point close to its left side.
-    let mut tiled = Document::new(100.0, 100.0);
-    let art = filled(Rect::new(1.0, 1.0, 9.0, 9.0), [Point::new(0.2, 5.0), Point::new(1.8, 5.0)]);
-    let mut def = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
-    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
-    tiled.patterns.push(def);
-    let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::scale(10.0) };
-    let page = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
-    let tiles = Node::path(NodeId(0), page, Appearance::basic(paint, Paint::None, 0.0));
+    let tiled = |side: f64, scale: f64, art: Node| {
+        let mut d = Document::new(100.0, 100.0);
+        let mut def = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, side, side);
+        d.patterns.push(def);
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::scale(scale) };
+        let page = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        (d, Node::path(NodeId(0), page, Appearance::basic(paint, Paint::None, 0.0)))
+    };
+    let (enlarged, tiles) = tiled(10.0, 10.0, filled(Rect::new(1.0, 1.0, 9.0, 9.0), [Point::new(0.2, 5.0), Point::new(1.8, 5.0)]));
+    // The canvas draws a tile this large at 2 pixels a unit, so the gradient's box is 64 cells wide,
+    // and the center of its first cell is halfway between the points. At the tile's size on the page
+    // it would be 256 cells wide.
+    let near = [Point::new(1.0, 8.0), Point::new(2.5625, 8.0)];
+    let (large, large_tiles) = tiled(1024.0, 8.0, filled(Rect::new(1.0, 1.0, 101.0, 101.0), near));
     let long = Document::new(144_000.0, 200.0);
     let square = filled(Rect::new(10.0, 10.0, 110.0, 110.0), [Point::new(2.0, 60.0), Point::new(18.0, 60.0)]);
-    for (mut d, mut n, y, name) in [(tiled, tiles, 50, "an enlarged tile"), (long, square, 60, "a long page")] {
+    let cases =
+        [(enlarged, tiles, 50, "an enlarged tile"), (large, large_tiles, 64, "a tile past the longest side"), (long, square, 60, "a long page")];
+    for (mut d, mut n, y, name) in cases {
         d.raster_effects_ppi = 300.0;
         n.id = d.alloc_id();
         let layer = d.default_layer().unwrap();

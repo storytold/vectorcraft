@@ -19,6 +19,7 @@ use std::sync::Arc;
 use craft_geom::kurbo::PathEl;
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
+use vectorcraft_color::freeform::PAGE_PX;
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
 use crate::appearance::{AppearanceItem, LineCap, StrokeLayer};
@@ -31,6 +32,9 @@ use crate::{Document, SymbolBoxes, swatches};
 /// The most pattern tiles drawn one inside another, on the canvas and in every file format. A
 /// pattern inside that many tiles is drawn in one paint ([`PatternDef::stand_in_paint`]).
 pub const MAX_TILE_DEPTH: u32 = 4;
+/// The longest side, in pixels, of the image the canvas draws a tiling's period
+/// ([`PatternDef::period`]) as.
+pub const MAX_TILE_PX: f64 = 2048.0;
 /// What an export says about the patterns nested past [`MAX_TILE_DEPTH`].
 pub const NESTED_WARNING: &str = "patterns nested more than 4 deep are written as one color";
 /// What an export of a separation's plate says about those it has no color for
@@ -292,6 +296,13 @@ impl PatternDef {
     /// The rectangular period of the tiling (the super-tile).
     pub fn period(&self) -> (f64, f64) {
         tile_period(self.tile_type, self.width(), self.height())
+    }
+    /// How large the canvas draws the tiles at two pixels a point, as a share of their size there,
+    /// where a unit of pattern space is `scale` points long on the page: 1, or less where a period
+    /// would pass [`MAX_TILE_PX`].
+    pub fn drawn_share(&self, scale: f64) -> f64 {
+        let (w, h) = self.period();
+        (MAX_TILE_PX / (PAGE_PX * scale * w.max(h))).min(1.0)
     }
     /// The swatch bounds (Show Swatch Bounds): the period of the tiling from the tile's origin.
     pub fn swatch_bounds(&self) -> Rect {
@@ -5674,6 +5685,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tiles_are_drawn_smaller_where_their_period_passes_the_longest_side() {
+        let mut def = PatternDef::new("tile", vec![]);
+        def.tile = Rect::new(0.0, 0.0, 512.0, 100.0);
+        assert_eq!([1.0, 2.0, 8.0].map(|scale| def.drawn_share(scale)), [1.0, 1.0, 0.25]);
+        // A period of four columns.
+        def.tile_type = TileType::BrickByColumn { offset: 0.25 };
+        assert_eq!([0.5, 1.0].map(|scale| def.drawn_share(scale)), [1.0, 0.5]);
+        assert_eq!(def.drawn_share(0.0), 1.0);
     }
 
     #[test]

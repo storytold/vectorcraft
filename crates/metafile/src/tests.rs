@@ -1826,11 +1826,11 @@ fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
 #[test]
 fn a_freeform_gradient_past_its_box_has_the_colors_at_the_edge() {
     use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
-    // A square with an outside stroke, `unit` points to the unit.
-    let stroked = |unit: f64| {
+    // A square with an outside stroke, `unit` points to the unit, its gradient's box from 10 to 150,
+    // with a green point at `green` and a red one at `red`.
+    let stroked = |unit: f64, green: f64, red: f64| {
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
-        // The gradient's box starts at 10, about as far from one point as from the other.
-        let points = [(-2.0, Color::rgb8(0, 255, 0)), (24.0, Color::rgb8(255, 0, 0))];
+        let points = [(green, Color::rgb8(0, 255, 0)), (red, Color::rgb8(255, 0, 0))];
         let points = points.map(|(x, color)| FreeformPoint::new(Point::new(x * unit, 80.0 * unit), color));
         g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
         let square = shapes::rectangle(Rect::new(20.0 * unit, 20.0 * unit, 140.0 * unit, 140.0 * unit));
@@ -1838,10 +1838,14 @@ fn a_freeform_gradient_past_its_box_has_the_colors_at_the_edge() {
         n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
         n
     };
-    let d = doc_with(200.0, 200.0, vec![stroked(1.0)]);
+    // The box's edge is about as far from one point as from the other.
+    let d = doc_with(200.0, 200.0, vec![stroked(1.0, -2.0, 24.0)]);
     let plain = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
-    // The tile's square and its stroke are 64 points wide on the 80-point page.
-    for (ops, drawn) in [(plain, "on the page"), (tiled_ops(stroked(1e-10), Affine::scale(4e9)), "in a tiny tile")] {
+    // The tile's square and its stroke are 64 points wide on the 80-point page. The canvas draws the
+    // tile, 4e10 points wide there, at most 2,048 pixels wide, so the gradient has the fewest cells,
+    // 8, and the center of the first, at 18.75, is halfway between the points.
+    let tiny = tiled_ops(stroked(1e-10, 6.75, 30.75), Affine::scale(4e9));
+    for (ops, drawn) in [(plain, "on the page"), (tiny, "in a tiny tile")] {
         let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
         // The image covers the stroke, 160 units each way: a spot 2.5 units in from its left side.
         let (w, h) = (f64::from(image.width), f64::from(image.height));
@@ -1850,6 +1854,34 @@ fn a_freeform_gradient_past_its_box_has_the_colors_at_the_edge() {
         // The field itself is nearly all green there.
         assert!(red.abs_diff(128) <= 40 && green.abs_diff(128) <= 40, "{drawn}: red {red}, green {green}");
     }
+}
+
+/// The canvas draws a tile at most 2,048 pixels wide, so the edge of a freeform gradient in a larger
+/// one has the colors of larger cells than the gradient's size on the page asks for, and so has the
+/// image.
+#[test]
+fn a_freeform_gradient_in_a_large_tile_has_the_edge_colors_of_the_canvas() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    // The gradient's box is 100 units wide from x 1. The canvas draws the tile at 2 pixels a unit, so
+    // the box is 64 cells wide, and the center of the first is halfway between the points. At the
+    // tile's size on the page it would be 256 cells wide.
+    let points = [(1.0, Color::rgb8(0, 255, 0)), (2.5625, Color::rgb8(255, 0, 0))];
+    g.set_freeform(Freeform { points: points.map(|(x, c)| FreeformPoint::new(Point::new(x, 8.0), c)).to_vec(), ..Default::default() });
+    let art = path(shapes::rectangle(Rect::new(1.0, 1.0, 101.0, 101.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+    let mut def = PatternDef::new("large", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 1024.0, 1024.0);
+    let paint = Paint::Pattern { pattern: "large".into(), xf: Affine::scale(8.0) };
+    let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let ops = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, xf, .. } = o { Some((image, xf)) } else { None });
+    let (image, xf) = image.expect("an image");
+    let at = xf.inverse() * Point::new(11.5, 64.5);
+    let at = (at.y as usize * image.width as usize + at.x as usize) * 4;
+    let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+    // The field itself is nearly all green there.
+    assert!(red.abs_diff(128) <= 24 && green.abs_diff(128) <= 24, "red {red}, green {green}");
 }
 
 /// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past

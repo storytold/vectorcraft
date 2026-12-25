@@ -7,7 +7,7 @@ use vectorcraft_doc::{MaskId, OpacityMask};
 
 use crate::tags::Tagging;
 
-use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
+use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, ctm, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
@@ -1428,7 +1428,8 @@ impl Exporter<'_> {
     #[inline(never)]
     pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
         let runs = super::paint::tile_art(def, &self.symbols);
-        let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
+        let (mounted_origin, placement, scale) = (self.mounted_origin, self.tile_placement, self.cell_scale);
+        self.cell_scale *= def.drawn_share((ctm(s) * at).determinant().abs().sqrt() * scale * self.page_unit);
         self.pattern_depth += 1;
         // An object drawn already placed has its symbols cut at their size in the pattern. The art of
         // cut instances counts toward the symbol objects, as `symbol_art` counts it. Past the limit
@@ -1479,7 +1480,7 @@ impl Exporter<'_> {
             }
         }
         self.pattern_depth -= 1;
-        (self.mounted_origin, self.tile_placement) = (mounted_origin, placement);
+        (self.mounted_origin, self.tile_placement, self.cell_scale) = (mounted_origin, placement, scale);
     }
 
     /// Fill `clip` with pattern `name` as a [tiling pattern](Self::tiling). `false`, with nothing

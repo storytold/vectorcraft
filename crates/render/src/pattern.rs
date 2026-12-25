@@ -25,7 +25,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Rect, Shape, Vec2};
 use vectorcraft_color::cms::Cms;
-use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, Overlap, PatternDef, StandIn, TileType};
+use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, MAX_TILE_PX, Overlap, PatternDef, StandIn, TileType};
 use vectorcraft_doc::{ColorMode, Document, Node};
 use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
@@ -37,9 +37,6 @@ use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
 use crate::renderer::FramePixels;
 use crate::{Frame, RenderOptions, Rendered, Renderer};
-
-/// Largest super-tile raster side (pixels).
-const MAX_TILE_PX: f64 = 2048.0;
 
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
