@@ -35,8 +35,8 @@ pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradient or pattern fills, with fills, strokes or effects the editing data can't hold as a graphic style, with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
-pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object or on a fill or stroke are written as their drawn look, without their Warp, in the editing data for other apps when the Warp is one an earlier version of VectorCraft made or moves a gradient, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, an effect other than a Warp on a fill or stroke, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp and objects of type with a Warp or 1,024 comparisons with artboards";
+pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, a plug-in's effect or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 1,024 comparisons with artboards";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
 /// Where a symbol's art is written ([`Writer::live_envelopes`]).
@@ -142,9 +142,9 @@ fn styled_in(nodes: &[Arc<Node>], own: bool) -> StyledMap {
     out
 }
 
-/// Do the layers or symbols of `doc` hold a path or compound path with a Warp that no art style is
-/// looked for ([`unstyled_warp`])? `layers` and `symbols` are what [`styled_objects`] and
-/// [`styled_definitions`] find in them.
+/// Do the layers or symbols of `doc` hold a path or compound path with a Warp, or an effect on a fill
+/// or stroke, that no art style is looked for ([`unstyled_warp`])? `layers` and `symbols` are what
+/// [`styled_objects`] and [`styled_definitions`] find in them.
 pub(in crate::ai_editing) fn unstyled_warps(doc: &Document, layers: &StyledMap, symbols: &BTreeMap<String, StyledMap>) -> bool {
     doc.layers.iter().any(|l| unstyled_warp(l, Some(layers), false)) || doc.symbols.iter().any(|s| unstyled_warp(&s.art, symbols.get(&s.name), false))
 }
@@ -345,18 +345,19 @@ pub(in crate::ai_editing) fn baked_copies_lose_warp(
     (layers || symbols, patterns.map(|p| p.name.clone()).collect())
 }
 
-/// The names of the patterns of `doc` whose tile art holds a path or compound path with a Warp that no
-/// art style is looked for ([`unstyled_warp`]). `patterns` is what [`styled_definitions`] finds in them.
+/// The names of the patterns of `doc` whose tile art holds a path or compound path with a Warp, or an
+/// effect on a fill or stroke, that no art style is looked for ([`unstyled_warp`]). `patterns` is what
+/// [`styled_definitions`] finds in them.
 pub(in crate::ai_editing) fn warped_patterns(doc: &Document, patterns: &BTreeMap<String, StyledMap>) -> HashSet<String> {
     let warped = |p: &&PatternDef| p.art.iter().any(|a| unstyled_warp(a, patterns.get(&p.name), false));
     doc.patterns.iter().filter(warped).map(|p| p.name.clone()).collect()
 }
 
-/// Is there in `n` a path or compound path with a Warp ([`loses_warp`]) that [`Writer::with_style`]
-/// never sees? Such a path is not in `styled`, the objects that may have an art style: it defines a
-/// knockout shape, or is in the art of a symbol or pattern, in a blend, or in a group whose effects
-/// change its members. Or it is a clipping object, or in one (`clips`: `n` is, outside its opacity
-/// masks).
+/// Is there in `n` a path or compound path with a Warp or an effect on a fill or stroke
+/// ([`loses_warp`]) that [`Writer::with_style`] never sees? Such a path is not in `styled`, the
+/// objects that may have an art style: it defines a knockout shape, or is in the art of a symbol or
+/// pattern, in a blend, or in a group whose effects change its members. Or it is a clipping object,
+/// or in one (`clips`: `n` is, outside its opacity masks).
 fn unstyled_warp(n: &Node, styled: Option<&StyledMap>, clips: bool) -> bool {
     if n.extras().mask.as_ref().is_some_and(|m| unstyled_warp(&m.art, styled, false)) {
         return true;
@@ -463,7 +464,7 @@ fn candidate(n: &Node, wrapping: bool) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let one_path = || super::visible_items(n).len() <= 1 && n.appearance.items.iter().any(|i| !i.paint().is_none() && super::translucent(i));
     let stack = paint_stack(n) && !(wrapping && one_path());
-    let effects = !n.appearance.effects.is_empty() || warped_row(n);
+    let effects = !n.appearance.effects.is_empty() || bent_row(n);
     let styled = effects || n.extras().graphic_style.is_some() || brushed || stack || painted_type(n);
     if !styled || n.knockout_shape {
         return false;
@@ -498,20 +499,24 @@ fn warped_image(n: &Node) -> bool {
         && n.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty())
 }
 
-/// Has path or compound path `n` a Warp, shown or hidden, on a fill or stroke that paints?
-fn warped_row(n: &Node) -> bool {
+/// Has path or compound path `n` an effect that changes geometry, shown or hidden, on a fill or stroke
+/// that paints? The effects Don't Fill Open Paths draws a fill with
+/// ([`vectorcraft_doc::open_fills::is_part_effect`]) don't count: no one added them.
+fn bent_row(n: &Node) -> bool {
+    let bends = |e: &Effect| vectorcraft_effects::is_geometry(&e.id) && !vectorcraft_doc::open_fills::is_part_effect(&e.id);
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && n.appearance.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects).any(is_warp)
+        && n.appearance.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects).any(bends)
 }
 
 fn is_warp(e: &Effect) -> bool {
     e.id.starts_with("warp.")
 }
 
-/// Is `n` a path or compound path with points, other than a guide, that has a Warp, shown or hidden,
-/// on the object or on a fill or stroke that paints: one whose drawn look alone loses the Warp?
+/// Is `n` a path or compound path with points, other than a guide, that has a Warp on the object or an
+/// effect that changes geometry on a fill or stroke that paints ([`bent_row`]), shown or hidden: one
+/// whose drawn look alone loses the effect?
 pub(super) fn loses_warp(n: &Node) -> bool {
-    let warped = warped_row(n) || n.appearance.effects.iter().any(is_warp);
+    let warped = bent_row(n) || n.appearance.effects.iter().any(is_warp);
     warped
         && match &n.kind {
             NodeKind::Path { path, guide: false, .. } => has_points(path),
@@ -521,25 +526,26 @@ pub(super) fn loses_warp(n: &Node) -> bool {
 }
 
 /// Does a path or compound path among `styled`, the objects of a definition that may have an art
-/// style, lose a Warp ([`loses_warp`]) in a copy of the definition's art, which has no art styles?
+/// style, lose an effect ([`loses_warp`]) in a copy of the definition's art, which has no art styles?
 pub(super) fn copy_loses_warp(styled: Option<&StyledMap>) -> bool {
     styled.is_some_and(|objects| objects.values().any(|n| loses_warp(n)))
 }
 
-/// Has path or compound path `n` a Warp that shows, on the object or on a fill or stroke that paints:
-/// one the reader compares with its drawn look, with one of its checks?
+/// Has path or compound path `n` a Warp that shows on the object, or an effect that shows on a fill or
+/// stroke that paints: one the reader compares with its drawn look, with one of its checks?
 fn compared_path(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::warps(&n.appearance)
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::bends_path(&n.appearance)
 }
 
-/// Is `n` a path or compound path with a Warp whose appearance the reader reads with its Warps live
-/// ([`crate::import::read_parsed_style`]'s `path_warp`) where it draws as its drawn look: a Warp on
-/// the object or on fills or strokes that paint, [`MAX_PATH_WARPS`] of them at most, drawn with the
-/// map the reader gives every Warp; no other effect on a fill or stroke; solid colors but for one
-/// gradient fill at most, shown, neither repeated nor reflected, and one the data holds as a gradient
-/// ([`writable_gradient`]: not a freeform or contour one); no brushes, dashes aligned to corners and
-/// path ends, or arrowheads; and on the object no effect the drawn look is written without (shadows,
-/// glows, feathers and blurs) and no Distort & Transform effect?
+/// Is `n` a path or compound path whose appearance the reader reads with its Warps and the effects on
+/// its fills and strokes live ([`crate::import::read_parsed_style`]'s `path_warp`) where it draws as
+/// its drawn look: a Warp on the object or effects on fills or strokes that paint, [`MAX_PATH_WARPS`]
+/// of them at most, those on fills and strokes of the kinds the reader takes there
+/// ([`crate::import::path_row_takes`]), and each Warp drawn with the map the reader gives every Warp;
+/// solid colors but for one gradient fill at most, shown, neither repeated nor reflected, and one the
+/// data holds as a gradient ([`writable_gradient`]: not a freeform or contour one); no brushes, dashes
+/// aligned to corners and path ends, or arrowheads; and on the object no effect the drawn look is
+/// written without (shadows, glows, feathers and blurs) and no Distort & Transform effect?
 fn warped_path(n: &Node) -> bool {
     let ap = &n.appearance;
     let rows = || ap.items.iter().filter(|i| !i.paint().is_none());
@@ -558,11 +564,12 @@ fn warped_path(n: &Node) -> bool {
                 && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())
         }
     };
-    let warps = || ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).filter(|e| is_warp(e)).count();
+    let counted = || ap.effects.iter().filter(|e| is_warp(e)).count() + rows().map(|i| i.effects().len()).sum::<usize>();
+    let taken = |e: &Effect| crate::import::path_row_takes(&e.id, &vectorcraft_effects::merged_params(&e.id, &e.params));
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && (1..=MAX_PATH_WARPS).contains(&warps())
+        && (1..=MAX_PATH_WARPS).contains(&counted())
         && rows().next().is_some()
-        && rows().all(|i| held(i) && i.effects().iter().all(is_warp))
+        && rows().all(|i| held(i) && i.effects().iter().all(taken))
         && rows().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count() <= 1
         && ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).all(same_map)
         && !ap
@@ -572,8 +579,8 @@ fn warped_path(n: &Node) -> bool {
 }
 
 /// Does the drawn look `look` of path or compound path `orig` have the gradient of `orig`'s fill, when
-/// it has one, where `orig` places it before its Warps? The reader takes the gradient's place from the
-/// look and warps it from there, so one that a Warp moved would be moved twice.
+/// it has one, where `orig` places it before its effects? The reader takes the gradient's place from
+/// the look and moves it with the effects from there, so one that an effect moved would be moved twice.
 fn gradient_stays(look: &Node, orig: &Node) -> bool {
     fn placed(n: &Node, out: &mut Vec<GradientPaint>) {
         if super::visible_items(n).iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) {
@@ -643,7 +650,7 @@ fn paint_stack(n: &Node) -> bool {
 }
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
-/// ([`paint_stack`]) and the Warps on them ([`warped_path`]): without live effects on the object, a
+/// ([`paint_stack`]) and the effects on them ([`warped_path`]): without live effects on the object, a
 /// graphic style or a brush?
 pub(super) fn only_stacked(n: &Node) -> bool {
     n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
@@ -1472,11 +1479,12 @@ impl Writer<'_> {
     /// the object isn't filled by the even-odd rule (a panel's style fills by the non-zero rule),
     /// else a style of its own; `None` when the reader wouldn't read the object as it is with
     /// either. A gradient fill is placed on `n`'s outline, as the object draws it; one in a stack
-    /// ([`paint_stack`]) or beside a Warp ([`warped_path`]) on an outline that the object's effects
-    /// leave empty has no place in the drawn look for the reader to take. The gradients of type are
-    /// placed where the type draws them, and only type has a style with patterns ([`type_paints`]). A
-    /// style of its own that isn't written leaves no gradient or pattern definition, no objects
-    /// counted for one and no warning behind ([`Self::definitions_rollback`]).
+    /// ([`paint_stack`]) or beside a Warp or an effect on a fill or stroke ([`warped_path`]) on an
+    /// outline that the object's effects leave empty has no place in the drawn look for the reader to
+    /// take. The gradients of type are placed where the type draws them, and only type has a style with
+    /// patterns ([`type_paints`]). A style of its own that isn't written leaves no gradient or
+    /// pattern definition, no objects counted for one and no warning behind
+    /// ([`Self::definitions_rollback`]).
     pub(in crate::ai_editing) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         if let NodeKind::Group { children, .. } = &orig.kind
             && bakes_members(orig)
@@ -1666,11 +1674,11 @@ impl Writer<'_> {
         live
     }
 
-    /// Does the reader keep path or compound path `orig` live under its Warps ([`warped_path`]): is its
-    /// gradient where the reader takes it from, and does `orig` draw as `n`, the art baking left of it?
-    /// The reader makes that comparison once for each object as it reads the layers, within what it has
-    /// for one file ([`crate::import::WarpedTypeSave`], [`Writer::checks_left`]); a Warp that doesn't
-    /// show isn't compared.
+    /// Does the reader keep path or compound path `orig` live with its Warps and the effects on its fills
+    /// and strokes ([`warped_path`]): is its gradient where the reader takes it from, and does `orig`
+    /// draw as `n`, the art baking left of it? The reader makes that comparison once for each object as it
+    /// reads the layers, within what it has for one file ([`crate::import::WarpedTypeSave`],
+    /// [`Writer::checks_left`]); a path none of whose Warps and effects show isn't compared.
     fn path_reads(&mut self, n: &Node, orig: &Node) -> bool {
         if !warped_path(orig) || !gradient_stays(n, orig) {
             return false;
@@ -1690,9 +1698,9 @@ impl Writer<'_> {
         live
     }
 
-    /// Find what the comparisons of the file's paths with a Warp may use ([`Self::warped_type_save`])
-    /// before anything is written: the art of a symbol or a pattern is written with its own objects in
-    /// place of the layers'.
+    /// Find what the comparisons of the file's paths ([`compared_path`]) may use
+    /// ([`Self::warped_type_save`]) before anything is written: the art of a symbol or a pattern is
+    /// written with its own objects in place of the layers'.
     pub(in crate::ai_editing) fn weigh_warped_paths(&mut self) {
         let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
         if self.styled.values().chain(definitions).any(|n| compared_path(n) && warped_path(n)) {
@@ -1751,7 +1759,7 @@ impl Writer<'_> {
         // art styles, its opacity masks' too.
         let kept = self.pattern_styled.iter().filter(|(name, objects)| !objects.is_empty() && self.tile_form(name) == Some(TileForm::Tile));
         let definitions = self.symbol_styled.values().chain(kept.map(|(_, objects)| objects)).flat_map(HashMap::values);
-        // A path whose gradient a Warp moves is written as its drawn look and takes no check.
+        // A path whose gradient an effect moves is written as its drawn look and takes no check.
         let paths = |n: &&Arc<Node>| {
             compared_path(n)
                 && warped_path(n)
@@ -1837,8 +1845,9 @@ impl Writer<'_> {
     /// of its thread ([`Self::styled_frame`]). A style is looked for once: the outlines the type is
     /// written as without one have its id. Type that baking made into its outlines warns here when
     /// it is written as them. Other objects of a graph written as a graph have no style either,
-    /// outside its opacity masks' art. A path or compound path with a Warp has one only where the
-    /// reader keeps it live ([`Self::path_reads`]), and warns when it is written without.
+    /// outside its opacity masks' art. A path or compound path with a Warp, or an effect on a fill or
+    /// stroke ([`loses_warp`]), has one only where the reader keeps it live ([`Self::path_reads`]), and
+    /// warns when it is written without.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
             let warped = loses_warp(orig);
@@ -2401,7 +2410,8 @@ fn filled_even_odd(n: &Node) -> bool {
 /// Can appearance `ap` be written as a style of an object's own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those
 /// are written only in the Graphic Styles panel's styles, apart from a Warp on an image
-/// ([`warped_image`]) and Warps on a path or compound path ([`warped_path`]).
+/// ([`warped_image`]) and Warps and the effects of fills and strokes on a path or compound path
+/// ([`warped_path`]).
 fn own_style_holds(ap: &Appearance) -> bool {
     let panel_only = |e: &Effect| ["warp.", "distort.", "blur."].iter().any(|p| e.id.starts_with(p));
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
@@ -2415,7 +2425,8 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
     }
     let Some(read) = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[], None)) else { return false };
     // The opacity within the written number's precision.
-    read.transparency.is_some_and(|t| (t.0 - g.opacity).abs() <= 1e-4 && (t.1, t.2, t.3) == (g.blend, g.isolate, g.knockout))
+    read.plain
+        && read.transparency.is_some_and(|t| (t.0 - g.opacity).abs() <= 1e-4 && (t.1, t.2, t.3) == (g.blend, g.isolate, g.knockout))
         && same_appearance(&read.appearance, &g.appearance)
 }
 
@@ -2440,18 +2451,18 @@ fn may_lose_strokes(n: &Node) -> bool {
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object, a paint stack ([`paint_stack`]) or Warps
-/// ([`warped_path`]), or a group with no fills or strokes of its own, with effects that move the
-/// outline only where the reader reads them ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a style of one Warp?
-/// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
-/// keeps its own fill rule, which the reader takes from the object and not from the style. A group
-/// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
-/// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
-/// filter's `ExtractUnpainted` is on, the value the reader reads. Type takes any style without
-/// Pathfinder effects that has a fill, a stroke or an effect and no gradient on a stroke whose place
-/// the drawn look can't tell, with its characters where the style has them, and with `patterns` any
-/// of these by the name its definition is written under, at its place. `parsed` holds the texts
-/// already parsed.
+/// path with a style it reads on any object, a paint stack ([`paint_stack`]) or Warps and effects on
+/// fills and strokes ([`warped_path`]), or a group with no fills or strokes of its own, with effects
+/// that move the outline only where the reader reads them ([`crate::import::parsed_moves_with`]), or
+/// an image ([`warped_image`]) with a style of one Warp? The reader takes such an image's Warp where
+/// it draws as its drawn look. A path or compound path keeps its own fill rule, which the reader
+/// takes from the object and not from the style. A group gives its Pathfinder effects no strokes that
+/// an app may leave out when it draws them again ([`may_lose_strokes`]): Divide and Outline can leave
+/// out the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader
+/// reads. Type takes any style without Pathfinder effects or Convert to Shape on a fill or stroke that
+/// has a fill, a stroke or an effect and no gradient on a stroke whose place the drawn look can't
+/// tell, with its characters where the style has them, and with `patterns` any of these by the name
+/// its definition is written under, at its place. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed, patterns: Option<&StylePatterns>) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]);
@@ -2483,7 +2494,7 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed, patterns: Option<&Sty
                 *xf = *at;
             }
         }
-        return !empty && !read.pathfinder && !read.unplaced_gradient_stroke && same_appearance(&read.appearance, &expected);
+        return !empty && read.plain && !read.pathfinder && !read.unplaced_gradient_stroke && same_appearance(&read.appearance, &expected);
     }
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));

@@ -193,7 +193,8 @@ const PATHFINDER_OPTIONS: [(&str, Kind, f64); 12] = [
 pub(super) struct ArtStyle {
     /// Full ink definitions supplied by its paint operators.
     pub named: Vec<paint::Named>,
-    /// The style reads as [`Self::items`] and [`Self::effects`].
+    /// The style reads as [`Self::items`] and [`Self::effects`]: false for one with Convert to Shape on
+    /// a fill or stroke, which only paths and compound paths read ([`Self::path_warp`]).
     pub plain: bool,
     /// It is one fill and one stroke at most, none of them [`Self::uneven`], in solid colours or, for the fill, the object's own gradient, with
     /// no transparency or effects of their own, and only Drop Shadow, Inner Glow, Outer Glow,
@@ -221,12 +222,14 @@ pub(super) struct ArtStyle {
     /// effects of their own: what an image is read with when its live warp draws as its drawn look
     /// (`read::ops`' `styled`).
     pub image_warp: bool,
-    /// It has a Warp on the whole object or on a fill or stroke, [`MAX_PATH_WARPS`] of them at most,
-    /// over fills and strokes in solid colors or gradients, but no freeform one (strokes without a
-    /// brush, a gradient, a pattern or [`Self::centered`] widths) that have no other effects of their
-    /// own, with only Warps and the effects any object takes that don't move the outline on the
-    /// object, a blur only where it draws in the file's order ([`style`]): what a path or compound path is read with when its live Warps draw as its drawn look and
-    /// each gradient is placed as that look has it (`read::ops`' `styled`).
+    /// It has a Warp on the whole object or an effect on a fill or stroke, [`MAX_PATH_WARPS`] of them at
+    /// most, over fills and strokes in solid colors or gradients, but no freeform one (strokes without a
+    /// brush, a gradient, a pattern or [`Self::centered`] widths). The fills and strokes have only the
+    /// effects [`path_row_takes`] names; the object has only Warps and the effects any object takes that
+    /// don't move the outline, a blur only where it draws in the file's order ([`style`]). It is what a
+    /// path or compound path is read with when these effects draw as its drawn look and each gradient is
+    /// placed as that look has it (`read::ops`' `styled`). With Convert to Shape on a fill or stroke it
+    /// is not [`Self::plain`], and no other object is read with it.
     pub path_warp: bool,
     /// Its fills and strokes, bottom first.
     pub items: Vec<StyleItem>,
@@ -488,9 +491,9 @@ enum LastPaint {
 
 /// Most filters read in one style.
 const MAX_FILTERS: usize = 4096;
-/// The most Warps, on the object and on its fills and strokes, in a style that a path or compound path
-/// is read with ([`ArtStyle::path_warp`]): each is worked out when the object is compared with its
-/// drawn look.
+/// The most Warps on the object and effects on its fills and strokes, counted together, in a style that
+/// a path or compound path is read with ([`ArtStyle::path_warp`]): each is worked out when the object
+/// is compared with its drawn look.
 pub(crate) const MAX_PATH_WARPS: usize = 32;
 
 /// Most entries read from a style list.
@@ -2041,6 +2044,9 @@ fn art_stroke(f: &Filter) -> Option<StyleItem> {
 struct Builder<'a> {
     filters: &'a [Filter],
     plain: bool,
+    /// A fill or stroke has Convert to Shape, which only a path or compound path is read with
+    /// ([`path_row_takes`]).
+    shaped: bool,
 }
 
 impl Builder<'_> {
@@ -2107,10 +2113,14 @@ impl Builder<'_> {
                         (look.blend, look.opacity) = (super::read::blend_mode(mode), opacity);
                     }
                 }
-                // Convert to Shape on one fill or stroke isn't read yet: what it draws there is
-                // the drawn look's. A fill's or stroke's own Pathfinder effect isn't read either.
+                // A fill's or stroke's own Pathfinder effect isn't read: what it draws there is the
+                // drawn look's. So is what Convert to Shape draws there on anything but a path or
+                // compound path.
                 _ => match effect(c, under) {
-                    Some(e) if !e.id.starts_with("convertToShape.") && !is_pathfinder(&e.id) => look.effects.push(e),
+                    Some(e) if !is_pathfinder(&e.id) => {
+                        self.shaped |= e.id.starts_with("convertToShape.");
+                        look.effects.push(e);
+                    }
                     _ => self.plain = false,
                 },
             }
@@ -2178,6 +2188,32 @@ fn any_object_takes(e: &Effect) -> bool {
     }
 }
 
+/// Is effect `id` with parameters `params`, on one fill or stroke, one a path or compound path is read
+/// with ([`ArtStyle::path_warp`])? A Warp, Round Corners, Convert to Shape, Offset Path, Outline
+/// Object, Outline Stroke, Pucker & Bloat, Twist and Zig Zag are, but no Ellipse sized from the object
+/// ([`shape_effect`]) and no Outline Stroke with a width of its own, which the file doesn't hold. So
+/// are Scribble at seed 0 (the file holds no seed), Transform without copies or Random, and Free
+/// Distort when its corners make a parallelogram. The object still has to draw as its drawn look
+/// (`read::ops`' `styled`).
+pub(crate) fn path_row_takes(id: &str, params: &serde_json::Value) -> bool {
+    match id {
+        "stylize.roundCorners"
+        | "convertToShape.rectangle"
+        | "convertToShape.roundedRectangle"
+        | "path.offsetPath"
+        | "path.outlineObject"
+        | "distort.puckerBloat"
+        | "distort.twist"
+        | "distort.zigZag" => true,
+        "convertToShape.ellipse" => params["relative"].as_bool() == Some(false),
+        "path.outlineStroke" => params["width"].is_null(),
+        "stylize.scribble" => params["seed"].as_f64().unwrap_or(0.0) == 0.0,
+        "distort.transform" => params["copies"].as_f64() == Some(0.0) && params["random"].as_bool() != Some(true),
+        "distort.freeDistort" => affine(params),
+        id => id.starts_with("warp."),
+    }
+}
+
 /// Does every Bas Relief filter in `filters` have a settings block, so that it reads from its
 /// settings and not from its defaults standing in?
 fn bas_relief_read(filters: &[Filter]) -> bool {
@@ -2212,7 +2248,7 @@ fn affine(p: &serde_json::Value) -> bool {
 fn style(filters: &[Filter]) -> ArtStyle {
     let mut st = ArtStyle { named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(), plain: true, ..ArtStyle::default() };
     let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return st };
-    let mut b = Builder { filters, plain: true };
+    let mut b = Builder { filters, plain: true, shaped: false };
     let chained = filters[root].compound && filters[root].name == CHAIN;
     let top = if filters[root].compound { b.children(root) } else { vec![root] };
     for id in top {
@@ -2247,7 +2283,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
     if st.effects.iter().skip_while(|e| is_pathfinder(&e.id)).any(|e| is_pathfinder(&e.id)) {
         b.plain = false;
     }
-    st.plain = b.plain;
+    st.plain = b.plain && !b.shaped;
     let bas_relief = bas_relief_read(filters);
     let count = |stroke: bool| st.items.iter().filter(|i| matches!(i, StyleItem::Stroke { .. }) == stroke).count();
     // VectorCraft reshapes an object before it blurs it, casts its shadows and glows from the
@@ -2298,10 +2334,11 @@ fn style(filters: &[Filter]) -> ArtStyle {
         && st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
         && st.looks.iter().all(|l| l.effects.is_empty());
     let warp = |e: &&Effect| e.id.starts_with("warp.");
-    let warps = st.effects.iter().chain(st.looks.iter().flat_map(|l| &l.effects)).filter(warp).count();
-    st.path_warp = st.plain
+    let on_rows = || st.looks.iter().flat_map(|l| &l.effects);
+    let counted = st.effects.iter().filter(warp).count() + on_rows().count();
+    st.path_warp = b.plain
         && blur_as_drawn
-        && (1..=MAX_PATH_WARPS).contains(&warps)
+        && (1..=MAX_PATH_WARPS).contains(&counted)
         && !st.centered
         && !st.pathfinder
         && !st.moves_outline()
@@ -2311,7 +2348,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
             .all(|i| matches!(i, StyleItem::Fill(_) | StyleItem::Gradient { .. } | StyleItem::Stroke { brush: None, pattern: None, .. }))
         && !st.items.iter().any(gradient_stroke)
         && !st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
-        && st.looks.iter().flat_map(|l| &l.effects).all(|e| warp(&e))
+        && on_rows().all(|e| path_row_takes(&e.id, &e.params))
         && st.effects.iter().all(|e| warp(&e) || any_object_takes(e));
     st
 }

@@ -11803,6 +11803,37 @@ fn a_warped_path_comes_in_live_where_it_draws_as_its_look() {
     }
 }
 
+/// A path under a style with Offset Path or Convert to Shape on its fill comes in as that path with the
+/// effect live where it draws as its drawn look, and as the look where it draws apart from it. Type
+/// under the style with Convert to Shape comes in as its look.
+#[test]
+fn a_path_with_an_effect_on_its_fill_comes_in_live_where_it_draws_as_its_look() {
+    // GUARDS: a path with Offset Path on its fill came in as its drawn look.
+    let warped = warped_style(40.0, WarpOn::Fill);
+    let settings = "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n0 /Real (DeformHoriz) ,\n0 /Real (DeformVert) ,\n0 /Bool (Rotate) ,\n";
+    assert!(warped.contains(settings), "{warped}");
+    let with = |name: &str, body: &str| warped.replace("(Adobe Deform)", name).replace(settings, body);
+    let offset = with("(Adobe Offset Path)", "5 /Real (ofst) ,\n2 /Int (jntp) ,\n4 /Real (mlim) ,\n");
+    let shape = with("(Adobe Shape Effects)", "0 /Int (Shape) ,\n0 /Real (Absolute) ,\n5 /Real (RelWidth) ,\n5 /Real (RelHeight) ,\n");
+    let own = "%_0 1 1 0 1 0 0 Xa\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_20 30 L\n%_f\n";
+    let grown = "0 1 1 0 1 0 0 Xa\n15 85 m\n85 85 L\n85 25 L\n15 25 L\nf";
+    let flat = "0 1 1 0 1 0 0 Xa\n20 80 m\n80 80 L\n80 30 L\n20 30 L\nf";
+    for (style, id) in [(&offset, "path.offsetPath"), (&shape, "convertToShape.rectangle")] {
+        for (look, live) in [(grown, true), (flat, false)] {
+            let art = format!("u\n{look}\nU\n9 () XW\n{own}1 (Warped) XW\n");
+            let (d, notes) = crate::ai_alone(&private(&native(&(style.clone() + &layer("Art", true, &art))))).unwrap();
+            let [n] = d.layers[0].children().unwrap().as_slice() else { panic!("{id}: {:?}", d.layers[0]) };
+            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{id}: {n:?} {notes:?}");
+            let on_rows: Vec<&str> = n.appearance.items.iter().flat_map(|i| i.effects()).map(|e| e.id.as_str()).collect();
+            let want = if live { vec![id] } else { vec![] };
+            assert_eq!(on_rows, want, "{id}: {notes:?}");
+        }
+    }
+    let typed = warped_file(&shape, "TILT\r", 1, grown);
+    let (d, notes) = crate::ai_alone(&private(&typed)).unwrap();
+    assert_eq!(warped_texts(&d), [], "{notes:?}");
+}
+
 /// Paths with a Warp share the checks of the import's envelopes: one past them keeps its look.
 #[test]
 fn warped_paths_past_the_checks_keep_the_look() {

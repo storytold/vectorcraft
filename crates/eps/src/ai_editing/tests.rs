@@ -15454,6 +15454,187 @@ fn a_path_keeps_a_warp_on_a_fill_or_a_stroke() {
     }
 }
 
+/// Exports a document of a closed path, an open path and a compound path with `ap` ([`three_shapes`])
+/// and checks that each opens as the same object with the same appearance, and that the save warns of
+/// nothing.
+fn three_shapes_keep(what: &str, ap: &Appearance) {
+    let mut doc = Document::new(200.0, 100.0);
+    let made = three_shapes(&mut doc, ap);
+    for n in &made {
+        put(&mut doc, n.clone());
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, Vec::<String>::new(), "{what}");
+    let back = read_back(&doc);
+    let got = back.layers[0].children().unwrap();
+    assert_eq!(got.len(), made.len(), "{what}: {got:?}");
+    for (shape, (n, made)) in got.iter().zip(&made).enumerate() {
+        assert_eq!(std::mem::discriminant(&n.kind), std::mem::discriminant(&made.kind), "{what}, shape {shape}: {n:?}");
+        let (got, want) = (n.geometric_bounds().unwrap(), made.geometric_bounds().unwrap());
+        let apart = (got.origin() - want.origin()).hypot() + (got.size() - want.size()).to_vec2().hypot();
+        assert!(apart < 2e-2, "{what}, shape {shape}: {got:?} for {want:?}");
+        assert!(writer::same_appearance(&unplaced(&n.appearance), &unplaced(ap)), "{what}, shape {shape}:\n  got  {:?}\n  want {ap:?}", n.appearance);
+    }
+}
+
+/// A closed path, an open path and a compound path with each geometry effect an art style holds on a
+/// fill, on a stroke, on both, on both beside Offset Path on the object, and beside a Warp on the
+/// object, are written as themselves and open with the same appearance.
+#[test]
+fn a_path_keeps_each_geometry_effect_on_a_fill_or_a_stroke() {
+    use serde_json::json;
+    // GUARDS: a path with one of these on a fill or a stroke came back as its drawn look.
+    let slanted = json!({"corners": [[0.25, 0.0], [1.25, 0.0], [1.0, 1.0], [0.0, 1.0]]});
+    let kinds = [
+        fx("path.offsetPath", json!({"offset": 3.0, "joins": "round"})),
+        fx("path.outlineObject", json!({})),
+        fx("path.outlineStroke", json!({})),
+        fx("stylize.roundCorners", json!({"radius": 6.0})),
+        fx("stylize.scribble", json!({"spacing": 6.0, "strokeWidth": 2.0})),
+        fx("convertToShape.rectangle", json!({"relative": true, "extraW": 8.0, "extraH": 6.0})),
+        fx("convertToShape.roundedRectangle", json!({"relative": true, "extraW": 8.0, "extraH": 6.0, "radius": 5.0})),
+        fx("convertToShape.ellipse", json!({"relative": false, "width": 40.0, "height": 25.0})),
+        fx("distort.puckerBloat", json!({"amount": 30.0})),
+        fx("distort.twist", json!({"angle": 30.0})),
+        fx("distort.zigZag", json!({"size": 3.0, "relative": false, "ridges": 3, "points": "corner"})),
+        fx("distort.zigZag", json!({"size": 5.0, "relative": true, "ridges": 2, "points": "smooth"})),
+        fx("distort.transform", json!({"scaleH": 80.0, "scaleV": 110.0, "moveH": 4.0, "moveV": -3.0, "rotate": 15.0, "strokes": true})),
+        fx("distort.freeDistort", slanted),
+    ];
+    let fill = || clear_fill(solid(SKY), 1.0, BlendMode::Normal);
+    let stroke = || clear_stroke(black_fill(), 1.0, BlendMode::Normal);
+    let grown = || fx("path.offsetPath", json!({"offset": 2.0}));
+    for (nth, effect) in kinds.into_iter().enumerate() {
+        let on = |item: AppearanceItem| with_effect(item, effect.clone());
+        let cases = [
+            ("on a fill", vec![on(fill()), stroke()], vec![]),
+            ("on a stroke", vec![fill(), on(stroke())], vec![]),
+            ("on both", vec![on(fill()), on(stroke())], vec![]),
+            ("beside Offset Path on the object", vec![on(fill()), on(stroke())], vec![grown()]),
+            ("beside a Warp on the object", vec![on(fill()), stroke()], vec![arc()]),
+        ];
+        for (what, items, effects) in cases {
+            let ap = Appearance { items, effects, ..Appearance::default() };
+            three_shapes_keep(&format!("{} ({nth}) {what}", effect.id), &ap);
+        }
+    }
+}
+
+/// Several effects on one fill or stroke of a path keep their order, a hidden one stays hidden, and
+/// those on a hidden fill, on one of several fills, on a see-through fill and on a stroke over a
+/// gradient fill stay on it. As many as the reader takes on one path stay too.
+#[test]
+fn effects_on_a_paths_fill_keep_their_order_and_place() {
+    use serde_json::json;
+    let grown = || fx("path.offsetPath", json!({"offset": 3.0, "joins": "miter"}));
+    let zigzag = || fx("distort.zigZag", json!({"size": 3.0, "ridges": 3, "points": "corner"}));
+    let fill = || clear_fill(solid(SKY), 1.0, BlendMode::Normal);
+    let stroke = || clear_stroke(black_fill(), 1.0, BlendMode::Normal);
+    let faint = || clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 0.5, BlendMode::Multiply);
+    let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(LEAF)) });
+    let off = |e: vectorcraft_doc::Effect| vectorcraft_doc::Effect { visible: false, ..e };
+    let many = (0..crate::import::MAX_PATH_WARPS).fold(fill(), |item, _| with_effect(item, off(zigzag())));
+    let cases = [
+        ("Offset Path before Zig Zag", vec![with_effect(with_effect(fill(), grown()), zigzag())]),
+        ("Zig Zag before Offset Path", vec![with_effect(with_effect(fill(), zigzag()), grown())]),
+        ("a Warp before Offset Path", vec![with_effect(with_effect(fill(), arc()), grown())]),
+        ("Offset Path before a Warp", vec![with_effect(with_effect(fill(), grown()), arc())]),
+        ("a hidden one", vec![with_effect(fill(), off(zigzag())), stroke()]),
+        ("a hidden one before a shown one", vec![with_effect(with_effect(fill(), off(zigzag())), grown()), stroke()]),
+        ("on a hidden fill", vec![with_effect(hidden(), zigzag()), stroke()]),
+        ("on one of several fills", vec![fill(), with_effect(faint(), zigzag()), stroke()]),
+        ("on a stroke over a gradient fill", vec![graded_fill(sunset()), with_effect(stroke(), zigzag())]),
+        ("as many as the reader takes", vec![many, stroke()]),
+    ];
+    for (what, items) in cases {
+        three_shapes_keep(what, &Appearance { items, ..Appearance::default() });
+    }
+}
+
+/// A path with an effect on a fill or stroke that the reader wouldn't open live there is written as its
+/// drawn look, with the warning, and opens as art that paints and has no effect on a fill or stroke.
+#[test]
+fn a_path_whose_fill_effect_no_style_holds_is_its_drawn_look() {
+    use serde_json::json;
+    // GUARDS: the path lost the effect without a warning.
+    let fill = || clear_fill(solid(SKY), 1.0, BlendMode::Normal);
+    let on_fill = |id: &str, params: serde_json::Value| vec![with_effect(fill(), fx(id, params))];
+    let zigzag = || fx("distort.zigZag", json!({"size": 3.0, "ridges": 3}));
+    let hidden = || vectorcraft_doc::Effect { visible: false, ..zigzag() };
+    let too_many = (0..=crate::import::MAX_PATH_WARPS).fold(fill(), |item, _| with_effect(item, hidden()));
+    let cases = [
+        ("Roughen", on_fill("distort.roughen", json!({"size": 3.0, "relative": false}))),
+        ("Roughen on a stroke", vec![with_effect(clear_stroke(black_fill(), 1.0, BlendMode::Normal), fx("distort.roughen", json!({})))]),
+        ("Tweak", on_fill("distort.tweak", json!({}))),
+        ("Transform with copies", on_fill("distort.transform", json!({"moveH": 5.0, "copies": 2}))),
+        ("Transform with Random", on_fill("distort.transform", json!({"moveH": 5.0, "random": true}))),
+        (
+            "Free Distort to other than a parallelogram",
+            on_fill("distort.freeDistort", json!({"corners": [[0.1, 0.05], [0.9, 0.1], [1.0, 1.0], [0.0, 0.8]]})),
+        ),
+        ("a Scribble with a seed", on_fill("stylize.scribble", json!({"seed": 7}))),
+        ("an ellipse sized from the object", on_fill("convertToShape.ellipse", json!({"relative": true}))),
+        ("Outline Stroke with a width", on_fill("path.outlineStroke", json!({"width": 4.0}))),
+        ("a Feather beside it", vec![with_effect(with_effect(fill(), zigzag()), fx("stylize.feather", json!({})))]),
+        ("a gradient that it moves", vec![with_effect(graded_fill(sunset()), fx("distort.transform", json!({"moveH": 5.0})))]),
+        ("a gradient on a stroke", vec![with_effect(graded_stroke(sunset(), 2.0), zigzag())]),
+        ("more effects than the reader reads", vec![too_many]),
+    ];
+    for (what, items) in cases {
+        let (n, warnings, p) = read_one(|doc| {
+            let ap = Appearance { items, ..Appearance::default() };
+            three_shapes(doc, &ap).into_iter().next().unwrap()
+        });
+        assert!(warnings.iter().any(|w| w == writer::WARPED_PATHS), "{what}: {warnings:?}");
+        assert!(!p.contains("1 (Anon"), "{what}: {p}");
+        assert_eq!(row_effects_in(&n), 0, "{what}: {n:?}");
+        assert!(n.visual_bounds().is_some(), "{what}: {n:?}");
+    }
+}
+
+/// Paths with effects on their fills that are written as their drawn look, as many as the reader has
+/// checks, take none from type with a Warp; those the reader compares take one each, however many
+/// effects they have, and one past them is written as its drawn look, with the warning.
+#[test]
+fn paths_with_effects_on_their_fills_share_the_checks() {
+    use serde_json::json;
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let zigzag = || fx("distort.zigZag", json!({"size": 3.0, "ridges": 3, "points": "corner"}));
+    let grown = || fx("path.offsetPath", json!({"offset": 3.0}));
+    let fill = || AppearanceItem::Fill(FillLayer::new(solid(SKY)));
+    let add = |doc: &mut Document, item: AppearanceItem| {
+        let n = painted(doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![item]);
+        put(doc, n);
+    };
+    let mut doc = Document::new(200.0, 100.0);
+    for _ in 0..limit {
+        add(&mut doc, with_effect(fill(), fx("distort.roughen", json!({}))));
+    }
+    let mut n = label(&mut doc, 60.0, 60.0, "Last");
+    n.appearance.effects = vec![arc()];
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+
+    let mut doc = Document::new(200.0, 100.0);
+    for _ in 0..=limit {
+        add(&mut doc, with_effect(with_effect(fill(), zigzag()), grown()));
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let live: Vec<_> = back.layers[0].children().unwrap().iter().map(|n| row_effects_in(n)).collect();
+    let want: Vec<_> = (0..=limit).map(|nth| if nth < limit { 2 } else { 0 }).collect();
+    assert_eq!(live, want, "{notes:?}");
+}
+
+/// How many effects the fills and strokes of `n` and of the objects in it have.
+fn row_effects_in(n: &Node) -> usize {
+    let own: usize = n.appearance.items.iter().map(|i| i.effects().len()).sum();
+    own + n.children().into_iter().flatten().map(|c| row_effects_in(c)).sum::<usize>()
+}
+
 /// A path with a Warp on its fill keeps it with an opacity mask, hidden and locked, in an opacity
 /// mask's art, and linked to a graphic style of its appearance.
 #[test]
@@ -15524,9 +15705,9 @@ fn a_warped_path_no_style_holds_is_its_drawn_look() {
             let dash = Some(Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true });
             (vec![with_effect(AppearanceItem::Stroke(StrokeLayer { dash, ..StrokeLayer::new(black_fill(), 2.0) }), arc())], vec![])
         }),
-        ("another effect on the fill", |_| {
-            let grown = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("path.offsetPath", serde_json::json!({"offset": 3.0})));
-            (vec![with_effect(grown, arc())], vec![])
+        ("Roughen on the fill", |_| {
+            let rough = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("distort.roughen", serde_json::json!({})));
+            (vec![with_effect(rough, arc())], vec![])
         }),
         ("a shadow on the object", |_| (vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())], vec![drop_shadow()])),
         ("Twist on the object", |_| {

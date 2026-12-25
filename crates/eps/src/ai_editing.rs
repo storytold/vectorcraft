@@ -158,6 +158,8 @@
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
 //!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
+//!   So is one with a Warp, or with geometry effects on a fill or stroke (in its filter's chain, in
+//!   their order), where it draws as its drawn look, by the comparison the reader makes.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
 //!   lines. Type under a Warp, outside threads, is written so where it draws as those outlines, by

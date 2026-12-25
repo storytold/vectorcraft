@@ -50,7 +50,7 @@ pub(crate) use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub(crate) use envelope::{GridPoint as EnvelopeGridPoint, PLUGIN as DEFORM_PLUGIN, outline as envelope_outline, upright as envelope_upright};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 pub(crate) use envelope::{MAX_CHECKED, MAX_DASH_CHECKS};
-pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WarpedType, WarpedTypeSave, warps};
+pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WarpedType, WarpedTypeSave, bends_path, warps};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
@@ -78,7 +78,7 @@ pub use read::{
 pub(crate) use style::ART_STYLE_PARSES;
 
 pub(crate) use read::{clip_by_type, is_look_slot};
-pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, pathfinder_command, warp_number};
+pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, path_row_takes, pathfinder_command, warp_number};
 
 #[cfg(test)]
 mod tests;

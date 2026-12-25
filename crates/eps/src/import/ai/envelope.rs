@@ -60,8 +60,8 @@ pub(crate) fn drawn_note(typed: bool) -> &'static str {
 }
 /// The most envelopes waiting for their drawn art at once.
 pub(super) const MAX_PENDING: usize = 64;
-/// The most envelopes and images, paths and text objects with a Warp one import draws to check; more
-/// keep their drawn art.
+/// The most envelopes, images and text objects with a Warp, and paths with a Warp or an effect on a
+/// fill or stroke, one import draws to check; more keep their drawn art.
 pub(crate) const MAX_CHECKED: usize = 256;
 /// The most comparisons with pages those checks make in one import, one for each page an object
 /// is on ([`drawn_alike`]); an object that needs more keeps its drawn art.
@@ -882,10 +882,11 @@ pub(crate) struct WarpedTypeSave {
 impl WarpedTypeSave {
     /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
     /// one page, and an envelope or image with a Warp for each of `others`: the box it draws in, or
-    /// `None` for one that may be on any page. `paths` are the boxes of the paths with a Warp. For each
-    /// of both, a check and a comparison with every page it is on are kept from the type, and for all
-    /// those on a page half of what the comparisons may differ by there. The paths have that half, or
-    /// half of it on a page that one of `others` is on, and the comparisons `others` leave.
+    /// `None` for one that may be on any page. `paths` are the boxes of the paths compared
+    /// ([`bends_path`]). For each of both, a check and a comparison with every page it is on are kept
+    /// from the type, and for all those on a page half of what the comparisons may differ by there. The
+    /// paths have that half, or half of it on a page that one of `others` is on, and the comparisons
+    /// `others` leave.
     pub(crate) fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
         let mut pages: Vec<Rect> = vec![];
         for page in boxes {
@@ -930,10 +931,10 @@ impl WarpedTypeSave {
         }
     }
 
-    /// Does `path`, a path or compound path of `doc` under a Warp, draw as `look`, the art that baking
-    /// left of it? They are compared as [`Self::opens_live`] compares type, and a look that paints
-    /// nothing isn't the path's, as on opening. What the comparison spends counts once the path is
-    /// [`Self::path_written`].
+    /// Does `path`, a path or compound path of `doc` that the reader compares ([`bends_path`]), draw as
+    /// `look`, the art that baking left of it? They are compared as [`Self::opens_live`] compares type,
+    /// and a look that paints nothing isn't the path's, as on opening. What the comparison spends counts
+    /// once the path is [`Self::path_written`].
     pub(crate) fn path_opens_live(&mut self, doc: &Document, path: &Node, look: &Node, shown: bool) -> bool {
         self.tried_path = None;
         if self.left == 0 {
@@ -1553,6 +1554,13 @@ pub(crate) fn warps(appearance: &Appearance) -> bool {
     let warp = |e: &Effect| e.visible && e.id.starts_with("warp.");
     let shows = |i: &&AppearanceItem| i.visible() && !i.paint().is_none();
     appearance.effects.iter().any(warp) || appearance.items.iter().filter(shows).flat_map(AppearanceItem::effects).any(warp)
+}
+
+/// Does `appearance`, on a path or compound path, have a Warp that shows on the object, or any effect
+/// that shows on one of its fills or strokes that paint: is the path checked against its drawn look?
+pub(crate) fn bends_path(appearance: &Appearance) -> bool {
+    let shows = |i: &&AppearanceItem| i.visible() && !i.paint().is_none();
+    warps(appearance) || appearance.items.iter().filter(shows).flat_map(AppearanceItem::effects).any(|e| e.visible)
 }
 
 /// Do `live` and `drawn` draw alike? Either neither has any paint ([`paints`]), or few of the
