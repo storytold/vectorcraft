@@ -774,8 +774,7 @@ the switch; source artwork, source history and the internal clipboard are preser
 to the source tab resumes a move (Alt copies). Escape or release outside the canvas cancels.
 Changing the source revision or unexpectedly changing/closing the destination cancels a stale
 transfer; focus loss, touch cancellation and multitouch cancel too. Moving tabs under a stationary
-pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation and
-dragging into a floating document window that is an OS window of its own remain outside this change.
+pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation remains outside this change.
 
 Under Window › Arrange › Tile, a Selection move released over another document's pane copies the
 artwork into that document through `edit.dropSelection`, with no tab hover first. The pane becomes
@@ -799,12 +798,30 @@ current document floats copies it into the main window's document. A floating wi
 another view of the source document takes a move, and Alt copies. The release is taken at the start
 of the frame, before any canvas sees it, so a release in the first frame over a window still drops the
 artwork. A release on a window's title bar, rulers or scroll bars, or after Escape, changes neither
-document. A floating window that is an OS window of its own, the default on Windows, macOS and X11,
-does not take the artwork: its pointer positions are in that window's points, not the main window's.
+document.
+
+A floating window that is an OS window of its own, the default on Windows, macOS and X11, takes
+artwork dragged from the main window or from another document's OS window, and artwork dragged out
+of it lands in the main window's document or another OS window's. Only the window the button was
+pressed in receives the pointer, so its position is converted through the desktop place and pixel
+density of both windows. The rules are the ones above: another document gets a copy, another view of
+the same document gets a move or, with Alt, a copy, and the document that takes the artwork gains one
+undo step and becomes the current one, its window with the keyboard. The frontmost window under the
+pointer takes the artwork: a document, panel or tab in a window behind another one there takes
+nothing, and neither does a window that was minimized or closed during the drag. The source then
+keeps its artwork where it was, as it does after Escape or a release between the windows. The app
+takes the window that had the keyboard last for the frontmost one, so with a window manager that does
+not raise a clicked window, a window that looks to be in front can take nothing where it overlaps the
+source's. An OS window takes the artwork once it has drawn a frame with the pointer over it; a
+release before that changes nothing. Dragging between separate windows is VectorCraft's own behavior.
+Wayland tells an app neither where its windows are nor where the pointer is outside them, so
+documents float inside the main window there.
 Evidence: the `doc_windows` tests drive real pointer frames from the main window's canvas into a
 floating window (rotated and zoomed, and in the frame the pointer arrives), from a floating window
 into the main window's pane, into a floating view of the same document, and onto a title bar and
-after Escape, and check that no OS window's pane is noted.
+after Escape. `doc_windows/os_drag_tests.rs` does the same between OS windows, in both directions and
+from one to another, on displays of different density, by a rest on a tab of the main window,
+over a window that covers those tabs, and over a covered, minimized or closed window.
 The cited regressions assert the internal clipboard; they do not exercise the native
 system-clipboard adapter. Tab activation resets the Selection tool through
 `Session::set_active`; gesture regressions verify it is idle after switching, dropping

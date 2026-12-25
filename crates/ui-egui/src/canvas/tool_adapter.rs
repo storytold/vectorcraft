@@ -1230,6 +1230,10 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     drop(app);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
     tool.app().canvas.momentary = Some(momentary);
+    if tool.carrying.get() {
+        // The art goes to the window in front at the pointer: a panel or tab in a window behind it takes nothing.
+        craft::ui::runtime::drag::front_window_only(ui.ctx());
+    }
     response
 }
 
