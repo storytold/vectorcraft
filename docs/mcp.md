@@ -18611,7 +18611,13 @@ hidden), `clipboard.importImage {dataBase64, mime?}` (an embedded image at 100% 
 `clipboard.importText {text, table?}` (point text in the default type style; cells copied from a spreadsheet,
 tab-separated rows with the same number of cells, become a group `Table` of point type per cell over 0.5 pt
 `Gridlines`, unless `table: false`), each centred on `center`
-(default: the first artboard); then any `edit.paste*` command pastes it. The desktop app does this itself: Copy and
+(default: the first artboard); then any `edit.paste*` command pastes it. In the desktop app it stays what Paste takes
+until something is copied, in VectorCraft or in another app; on Windows and Linux a copy in another app is noticed when
+it changes the clipboard's text or, with no text on it, which files were copied or else the first format Paste reads,
+and an import made while another app keeps the clipboard from being read counts what the next Paste finds there as
+older. An import in a script counts from when the script ends. `edit.paste` while type is edited
+takes the import's text, or nothing when it is not all type; the paste keys there, and in text fields, paste the system
+clipboard's text. The desktop app also loads what other apps copied itself: Copy and
 Cut publish the formats to the system clipboard, and a Paste outside text editing first reads what another app
 copied (SVG, then PDF, then text, then a bitmap; SVG markup in text counts as SVG). A background thread makes the
 formats and they are published when they are ready. While that thread has a save, an export, a print or a recovery

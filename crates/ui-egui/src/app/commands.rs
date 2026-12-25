@@ -444,6 +444,7 @@ impl VectorcraftApp {
         // shows the document again.
         let covered = menus::covered_document(self);
         let result = self.run_now(id, params, for_download, saving_draft);
+        self.note_clipboard_import();
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
         panels::links::drop_stale_picks(self);
