@@ -608,6 +608,20 @@ mod tests {
         assert_eq!(shown("window.workspace.reset", json!({})), format!("{workspaces} › {reset}"));
     }
 
+    /// A row has the name its menu gives the item: a command or an effect whose id has its own
+    /// translation shows that one, not the translation of its English label.
+    #[test]
+    fn a_row_shows_the_translation_of_its_own_id() {
+        let pt = Lang::from_code("pt-br").unwrap();
+        let rows = build(pt, true, &menus::Listed::default());
+        for (id, english) in [("livePaint.merge", "Merge"), ("pathfinder.add", "Add")] {
+            let own = crate::i18n::tr_id(pt, id, english);
+            assert_ne!(own, crate::i18n::tr(pt, english), "{id} has its own translation");
+            let row = rows.iter().find(|r| r.command == id || r.params["effect"] == id).unwrap();
+            assert!(row.shown.ends_with(&format!(" › {own}")), "{id}: {}", row.shown);
+        }
+    }
+
     /// A proof setup saved while the dialog is open is listed at once, by its file's name in every
     /// UI language: the pump builds the rows again when what they were built from changes.
     #[test]

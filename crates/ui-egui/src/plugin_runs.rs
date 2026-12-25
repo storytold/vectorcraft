@@ -612,7 +612,7 @@ fn finish_worker(app: &mut VectorcraftApp, r: Running, out: Option<Result<Vec<u8
     let holds = run.is_none();
     match run {
         Some(run) => {
-            if !run.current(&app.session) || plugin::unapplied_typing(&app.session) {
+            if !still_applies(app, &run, &r.command) {
                 changed(app);
                 return;
             }
@@ -680,6 +680,20 @@ fn poll_checks(app: &mut VectorcraftApp) {
     }
 }
 
+/// Can the output of `run` be applied by `command`: are the document, its selection and the plug-in
+/// as they were, with no typing started meanwhile, which isn't in what the plug-in was given? An
+/// edit the active tool computes on another thread, and the input held for it, which may select, go
+/// first: `command` would wait for them only after this check. A run that is stale without them does
+/// not wait.
+fn still_applies(app: &mut VectorcraftApp, run: &FilterRun, command: &str) -> bool {
+    let fits = |app: &VectorcraftApp| run.current(&app.session) && !plugin::unapplied_typing(&app.session);
+    if !fits(app) {
+        return false;
+    }
+    app.wait_for_tool_edit(command);
+    fits(app)
+}
+
 /// Applies run `r`'s result: its output, as `plugin.run`, while the document and the plug-in are as
 /// they were; else why it has none, in the status bar.
 fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
@@ -699,8 +713,7 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
             return;
         }
     };
-    // Typing started meanwhile isn't in what the plug-in was given.
-    if !run.current(&app.session) || plugin::unapplied_typing(&app.session) {
+    if !still_applies(app, &run, "plugin.run") {
         app.status(format!("{} finished, but the document or the plug-in changed meanwhile: run it again", r.who));
         return;
     }

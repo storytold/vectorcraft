@@ -6,6 +6,7 @@
 # running app (2026-11-15), and the rows added on 2026-11-22 the same day.
 # The 167 rows added on 2026-12-08 for strings the European catalogs gained were reviewed by a native
 # speaker the same day, and so were the 13 rows main's translation tests asked for.
+# The 31 Language Packs rows (25 added on 2026-12-08, 6 on 2026-12-19) were reviewed by a native speaker.
 # Product names, file extensions, keyboard keys, units, placeholders, command ids and parameter names stay unchanged.
 # Tamil integer plurals: 1 uses one, everything else other (craft-i18n's plural rule for `ta`).
 # @plural and @msgplural translations have two forms separated by |.
@@ -2260,6 +2261,7 @@ arrowhead	Feather	இறகு
 	German: Swiss	ஜெர்மன்: சுவிஸ்
 	Get Preferences	விருப்பத்தேர்வுகளைப் பெறு
 	Get Text Range	உரை வரம்பைப் பெறு
+	Getting the list of languages…	மொழிகளின் பட்டியலைப் பெறுகிறது…
 	GIF, 128 colours	GIF, 128 நிறங்கள்
 	Glass	கண்ணாடி
 	Glass…	கண்ணாடி…
@@ -2652,6 +2654,8 @@ arrowhead	Feather	இறகு
 	Inspect Document	ஆவணத்தை ஆய்வுசெய்
 	Inspect Object	பொருளை ஆய்வு செய்
 	Inspect Plug-in	செருகுநிரலை ஆய்வு செய்
+	Install	நிறுவு
+	Install Language Pack	மொழித் தொகுப்பை நிறுவு
 	Install “{name}”, which asks for a heavy budget?	அதிக வள ஒதுக்கீட்டைக் கோரும் “{name}” ஐ நிறுவவா?
 	Install Plug-in	செருகுநிரலை நிறுவு
 	Install Plug-in…	செருகுநிரலை நிறுவு…
@@ -2747,8 +2751,8 @@ arrowhead	Feather	இறகு
 	Knife	கத்தி
 	Knockout Group	நாக்அவுட் குழு
 	Lab	Lab
-	OKLCH Sliders	OKLCH வழுக்கிகள்
-	HSL Sliders	HSL வழுக்கிகள்
+	OKLCH Sliders	OKLCH நகர்த்திகள்
+	HSL Sliders	HSL நகர்த்திகள்
 	Chroma	குரோமா
 	The largest chroma sRGB holds at this lightness and hue	இந்த வெளிர்த்தன்மையிலும் சாயலிலும் sRGB கொள்ளக்கூடிய அதிகபட்சக் குரோமா
 	OKLCH needs sRGB as the working RGB space	OKLCH-க்கு பணி RGB நிறவெளியாக sRGB தேவை
@@ -2761,6 +2765,10 @@ arrowhead	Feather	இறகு
 	Language Level 2	மொழி நிலை 2
 	Language Level 3	மொழி நிலை 3
 	Language Options	மொழி விருப்பங்கள்
+	Language Packs	மொழித் தொகுப்புகள்
+	Language packs add spelling and hyphenation for languages other than English. They are shared with the other Craft apps.	மொழித் தொகுப்புகள் ஆங்கிலம் அல்லாத மொழிகளுக்கு எழுத்துக்கூட்டல் சரிபார்ப்பையும் சொல் பிரிப்பையும் சேர்க்கின்றன. அவை மற்ற Craft செயலிகளுடன் பகிரப்படுகின்றன.
+	Language packs aren't available: there is no font store folder for this user.	மொழித் தொகுப்புகள் கிடைக்கவில்லை: இந்தப் பயனருக்கு எழுத்துருச் சேமிப்பகக் கோப்புறை இல்லை.
+	Language packs can't be installed in the browser yet: only English is spell-checked here.	உலாவியில் இன்னும் மொழித் தொகுப்புகளை நிறுவ முடியாது: இங்கே ஆங்கில எழுத்துக்கூட்டல் மட்டுமே சரிபார்க்கப்படும்.
 	Language:	மொழி:
 	Large	பெரிய
 	Large Gaps	பெரிய இடைவெளிகள்
@@ -4193,6 +4201,7 @@ arrowhead	Feather	இறகு
 	Reflect…	பிரதிபலி…
 	Refresh	மீள்புதுப்பி
 	Refresh Font List	எழுத்துருப் பட்டியலைப் புதுப்பி
+	Refresh List	பட்டியலைப் புதுப்பி
 	Registered Trademark Symbol	பதிவுசெய்யப்பட்ட வணிகக் குறி
 	Registration marks	பதிவுக் குறிகள்
 	Registration:	பதிவு:
@@ -4257,6 +4266,7 @@ arrowhead	Feather	இறகு
 	Remove Guide	வழிகாட்டியை அகற்று
 	Remove Item	உருப்படியை அகற்று
 	Remove JavaScript File	JavaScript கோப்பை அகற்று
+	Remove Language Pack	மொழித் தொகுப்பை நீக்கு
 	Remove Line Breaks	வரி முறிவுகளை அகற்று
 	Remove Paragraph Breaks	பத்தி முறிவுகளை அகற்று
 	Remove Plug-in	செருகுநிரலை அகற்று
@@ -5363,6 +5373,8 @@ arrowhead	Feather	இறகு
 	Spectrum Gradients	நிறமாலை சாய்வுகள்
 	Speech Bubble	பேச்சுக் குமிழி
 	Spelling	எழுத்துக்கூட்டல்
+	Spelling and hyphenation	எழுத்துக்கூட்டலும் சொல் பிரிப்பும்
+	spelling dictionary hyphenation language download install remove	எழுத்துக்கூட்டல் அகராதி சொல் பிரிப்பு மொழி பதிவிறக்கு நிறுவு நீக்கு
 	Spike	காகிதக் குத்தி
 	Spin	சுழற்சி
 	Spiral	சுருள்
@@ -6330,6 +6342,7 @@ arrowhead	Feather	இறகு
 @msg	a color component	ஒரு நிறக் கூறு
 @msg	a plate	ஒரு தகடு
 	Install “{name}”, which asks for these permissions?	இந்த அனுமதிகளைக் கோரும் “{name}” ஐ நிறுவவா?
+	Installed	நிறுவப்பட்டது
 	ID: {id}	அடையாளம்: {id}
 	Version: {version}	பதிப்பு: {version}
 	Install “{name}” in place of the plug-in with the same ID?	அதே அடையாளம் கொண்ட செருகுநிரலுக்குப் பதிலாக “{name}” ஐ நிறுவவா?
@@ -6524,6 +6537,7 @@ arrowhead	Feather	இறகு
 @msg	a line or other open path that encloses no area does not change the result's shape; to include it, apply Object › Path › Outline Stroke to it first	எந்தப் பரப்பையும் மூடாத நேர்கோடு அல்லது பிற திறந்த பாதை முடிவின் வடிவத்தை மாற்றாது; அதைச் சேர்க்க, முதலில் அதற்குப் பொருள் › பாதை › தீற்றை வெளிரேகையாக்கு என்பதைப் பயன்படுத்தவும்
 @msg	{label} produced an empty result: a line or other open path encloses no area; to include it, apply Object › Path › Outline Stroke to it first	{label} வெற்று முடிவைத் தந்தது: நேர்கோடு அல்லது பிற திறந்த பாதை எந்தப் பரப்பையும் மூடுவதில்லை; அதைச் சேர்க்க, முதலில் அதற்குப் பொருள் › பாதை › தீற்றை வெளிரேகையாக்கு என்பதைப் பயன்படுத்தவும்
 @msg	{label}…	{label}…
+	{language} spelling and hyphenation need a Language pack.	{language} எழுத்துக்கூட்டலுக்கும் சொல் பிரிப்புக்கும் ஒரு மொழித் தொகுப்பு தேவை.
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} ஸ்கிரிப்ட் பலகை நிகழ்வுகள் ஏற்கெனவே காத்திருக்கின்றன; இது வைக்கப்படவில்லை
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} உள்ளமைந்தது, அதை நீக்க முடியாது
@@ -7256,6 +7270,7 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	`with` moves points, not a handle	`with` புள்ளிகளை நகர்த்தும், கைப்பிடியை அல்ல
 @msg	`link` and `independent` cannot both be true	`link`, `independent` இரண்டும் true ஆக இருக்க முடியாது
 @msg	`link` places a handle: give `handle`	`link` ஒரு கைப்பிடியை வைக்கும்: `handle` ஐக் கொடுக்கவும்
+@msg	`locale` (a language tag like nl) is required	`locale` (nl போன்ற ஒரு மொழிக் குறிச்சொல்) தேவை
 @msg	`with` must be a list of at most 10000 spine point indexes	`with` அதிகபட்சம் 10000 முதுகெலும்புப் புள்ளிச் சுட்டெண்களின் பட்டியலாக இருக்க வேண்டும்
 @msg	`writes` lists `{shown}` twice	`writes` `{shown}`-ஐ இருமுறை பட்டியலிடுகிறது
 @msg	`writes` lists `{shown}`, which `inputs` doesn't list	`writes` `{shown}`-ஐப் பட்டியலிடுகிறது, ஆனால் `inputs` அதைப் பட்டியலிடவில்லை
@@ -7454,7 +7469,9 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	automation filesystem access is not granted: read authority is absent: {path}	தானியக்கத்திற்கு கோப்பு முறைமை அணுகல் வழங்கப்படவில்லை: படிக்கும் அனுமதி இல்லை: {path}
 @msg	automation filesystem access is not granted: write authority is absent: {path}	தானியக்கத்திற்கு கோப்பு முறைமை அணுகல் வழங்கப்படவில்லை: எழுதும் அனுமதி இல்லை: {path}
 @msg	automation path rejected: {_1} isn't valid text	தானியக்கக் கோப்புப் பாதை நிராகரிக்கப்பட்டது: {_1} சரியான உரை அல்ல
+@msg	automation path rejected: {command} writes the Language packs into the font store the Craft apps share, outside the automation roots	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: Craft செயலிகள் அனைத்தும் பகிர்ந்துகொள்ளும் எழுத்துருச் சேமிப்பகத்தில் மொழித் தொகுப்புகளை {command} எழுதுகிறது. இது தானியக்கத்திற்காக அனுமதிக்கப்பட்ட அடைவுகளுக்கு வெளியே உள்ளது
 @msg	automation path rejected: {why}: {path}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: {why}: {path}
+	Available	கிடைக்கிறது
 @msg	automation path rejected: a link that leads nowhere: {path}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: எங்கும் செல்லாத இணைப்பு: {path}
 @msg	automation path rejected: cannot resolve {path}: {e}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: {path} ஐத் தீர்க்க முடியவில்லை: {e}
 @msg	automation path rejected: outside the read root {root}: {path}	தானியக்கப் பாதை நிராகரிக்கப்பட்டது: படிக்கும் மூல அடைவு {root}-க்கு வெளியே: {path}
@@ -7815,10 +7832,13 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	corners must be 4 [x, y] points (TL, TR, BR, BL)	corners என்பது 4 [x, y] புள்ளிகளாக இருக்க வேண்டும் (TL, TR, BR, BL)
 @msg	could not decode image: {0}	படத்தை டிகோட் செய்ய முடியவில்லை: {0}
 @msg	Couldn't copy to the system clipboard: {e}	கணினி கிளிப்போர்டுக்கு நகலெடுக்க முடியவில்லை: {e}
+	Couldn't get the list of Language packs: {error}	மொழித் தொகுப்புகளின் பட்டியலைப் பெற முடியவில்லை: {error}
+	Couldn't install the {language} Language pack: {error}	{language} மொழித் தொகுப்பை நிறுவ முடியவில்லை: {error}
 @msg	Couldn't open {name}: {e}	{name}-ஐத் திறக்க முடியவில்லை: {e}
 @msg	Couldn't paste from the clipboard: {e}	கிளிப்போர்டிலிருந்து ஒட்ட முடியவில்லை: {e}
 @msg	Couldn't paste: the document it was pasted in was closed	ஒட்ட முடியவில்லை: ஒட்டப்பட்ட ஆவணம் மூடப்பட்டுவிட்டது
 @msg	Couldn't place {name}: {e}	{name} ஐ வைக்க முடியவில்லை: {e}
+	Couldn't remove the {language} Language pack: {error}	{language} மொழித் தொகுப்பை நீக்க முடியவில்லை: {error}
 @msg	Couldn't place {name}: the document it was dropped on was closed	{name} ஐ வைக்க முடியவில்லை: அது விடப்பட்ட ஆவணம் மூடப்பட்டது
 @msg	Couldn't place {name}: the document it was placed in was closed	{name} ஐ இட முடியவில்லை: அது இடப்பட்ட ஆவணம் மூடப்பட்டுவிட்டது
 @msg	Couldn't place {name}: the document it was dropped on was reverted	{name} ஐ வைக்க முடியவில்லை: அது விடப்பட்ட ஆவணம் முந்தைய நிலைக்குத் திருப்பப்பட்டது
@@ -7883,6 +7903,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	Divide Objects Below: select exactly one path	கீழுள்ள பொருட்களைப் பிரி: சரியாக ஒரு பாதையைத் தேர்ந்தெடுக்கவும்
 @msg	docking action contains an unknown panel or an excessive split path	பொருத்தும் செயலில் அறியப்படாத பலகம் அல்லது அதிக அளவிலான பிரிப்புப் பாதை உள்ளது
 @msg	Downloaded {what}	{what} பதிவிறக்கப்பட்டது
+	Downloading is off. Install or Refresh List turns it on, for every Craft app.	பதிவிறக்கம் முடக்கப்பட்டுள்ளது. நிறுவு அல்லது பட்டியலைப் புதுப்பி என்பதைத் தேர்ந்தெடுத்தால், அனைத்து Craft செயலிகளுக்கும் பதிவிறக்கம் இயக்கப்படும்.
 @msg	Draw Inside needs exactly one selected path, compound path or text	உள்ளே வரை பயன்முறைக்கு, தேர்ந்தெடுக்கப்பட்ட சரியாக ஒரு பாதை, கூட்டுப் பாதை அல்லது உரை தேவை
 @msg	dx and dy give the arrow's direction	அம்புக்குறி விசையின் திசையை dx, dy குறிக்க வேண்டும்
 @msg	dx and dy must be numbers	dx, dy எண்களாக இருக்க வேண்டும்
@@ -8121,6 +8142,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	index out of range	சுட்டெண் வரம்பிற்கு வெளியே உள்ளது
 @msg	Installed plug-in {_1}	செருகுநிரல் {_1} நிறுவப்பட்டது
 @msg	installing from a path is not available on the web; pass the module as `dataBase64`	இணையத்தில் ஒரு பாதையிலிருந்து நிறுவ முடியாது; தொகுதியை `dataBase64` ஆக அனுப்பவும்
+	Installing… {percent}%	நிறுவுகிறது… {percent}%
 @msg	instances must be 1..1000	instances 1..1000 வரம்பில் இருக்க வேண்டும்
 @msg	instruction budget	அறிவுறுத்தல் ஒதுக்கீடு
 @msg	internal error in `{cmd}`: {msg} (the document was left as it was before; please report this bug)	`{cmd}` இல் உள் பிழை: {msg} (ஆவணம் முன்பு இருந்தபடியே விடப்பட்டது; இந்தப் பிழையைத் தெரிவிக்கவும்)
@@ -8489,6 +8511,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	no item at index {from}	குறியீடு {from} இல் உருப்படி இல்லை
 @msg	no item at one of the indices {idx}	சுட்டெண்கள் {idx} இல் ஒன்றில் உருப்படி இல்லை
 @msg	no key object	முக்கியப் பொருள் இல்லை
+	No Language packs are installed.	மொழித் தொகுப்புகள் எதுவும் நிறுவப்படவில்லை.
 @msg	Align to Key Object isn't available with the Artboard tool	கலைப்பலகைக் கருவியுடன் முக்கியப் பொருளுக்கு ஏற்ப சீரமை என்பது கிடைக்காது
 @msg	no layer	அடுக்கு இல்லை
 @msg	no layer {id} (see layer.list)	{id} என்ற அடுக்கு இல்லை (layer.list ஐப் பார்க்கவும்)
@@ -8799,6 +8822,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	overlapping edits	மேற்பொருந்தும் திருத்தங்கள்
 @msg	overlapping Shaper paths must be in the same layer or group	ஒன்றன்மேல் ஒன்று படியும் Shaper பாதைகள் ஒரே அடுக்கில் அல்லது குழுவில் இருக்க வேண்டும்
 @msg	Packaging {_1}	{_1} தொகுப்பாக்கப்படுகிறது
+	Packs come from a test list: {source}	தொகுப்புகள் ஒரு சோதனைப் பட்டியலிலிருந்து வருகின்றன: {source}
 @msg	page {0} does not exist (the PDF has {1})	பக்கம் {0} இல்லை (PDF இல் {1} உள்ளது)
 @msg	page {page} of the PDF has no objects	PDF இன் பக்கம் {page} இல் பொருட்கள் எதுவும் இல்லை
 @msg	page {page}: `{file}` has {n} {artboards}	பக்கம் {page}: `{file}` இல் {n} {artboards} உள்ளன
@@ -9000,6 +9024,8 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	`{key}` must be from 0 to 100	`{key}` 0 முதல் 100 வரை இருக்க வேண்டும்
 @msg	`colors` must list 1 to 16 colors, each hex (#rrggbb or #rgb) or black, white, red, green or blue	`colors` 1 முதல் 16 நிறங்களைப் பட்டியலிட வேண்டும்; ஒவ்வொன்றும் hex (#rrggbb அல்லது #rgb) ஆகவோ black, white, red, green அல்லது blue ஆகவோ இருக்க வேண்டும்
 @msg	the linked image shows its preview: embed or relink it first	இணைக்கப்பட்ட படம் அதன் முன்காட்சியைக் காட்டுகிறது: முதலில் அதை உட்பொதிக்கவும் அல்லது மீண்டும் இணைக்கவும்
+@msg	the list of Language packs hasn't been fetched	மொழித் தொகுப்புகளின் பட்டியல் பெறப்படவில்லை
+	The list of Language packs hasn't been fetched yet: Refresh List gets it.	மொழித் தொகுப்புகளின் பட்டியல் இன்னும் பெறப்படவில்லை: பட்டியலைப் புதுப்பி என்பதைத் தேர்ந்தெடுத்தால், பட்டியல் பெறப்படும்.
 @msg	The list's items changed before the choice was taken	தேர்வு எடுக்கப்படுவதற்கு முன் பட்டியலின் உருப்படிகள் மாறிவிட்டன
 @msg	a CMYK image has no transparency to set	CMYK படத்தில் அமைக்கக்கூடிய வெளிப்படைத்தன்மை இல்லை
 @msg	every pixel matches the background: no image would be left	ஒவ்வொரு பிக்சலும் பின்னணியுடன் பொருந்துகிறது: படம் எதுவும் மிஞ்சாது
@@ -9548,9 +9574,9 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	the shape is not an editable original shape of that Shaper Group	அந்த வடிவம் அந்த Shaper குழுவின் திருத்தக்கூடிய அசல் வடிவம் அல்ல
 @msg	The shape is too complex for a 3D effect	வடிவம் 3D விளைவுக்கு மிகவும் சிக்கலானது
 @msg	the shape's numbers are out of range	வடிவத்தின் எண்கள் வரம்பிற்கு வெளியே உள்ளன
-@msg	the Simplify slider is not open	எளிமையாக்கு வழுக்கி திறந்திருக்கவில்லை
+@msg	the Simplify slider is not open	எளிமையாக்கு நகர்த்தி திறந்திருக்கவில்லை
 @msg	the slice would leave the canvas	துண்டு வரைபரப்புக்கு வெளியே செல்லும்
-@msg	the Smooth slider is not open	மென்மையாக்கு வழுக்கி திறந்திருக்கவில்லை
+@msg	the Smooth slider is not open	மென்மையாக்கு நகர்த்தி திறந்திருக்கவில்லை
 @msg	the spine has no segments	முதுகெலும்பில் பகுதிகள் இல்லை
 @msg	the spot colour couldn't be added	புள்ளி நிறத்தைச் சேர்க்க முடியவில்லை
 @msg	the stroke has no weight	தீற்றுக்கு எடை இல்லை
@@ -9612,6 +9638,8 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	there is already a toolbar named `{to}`	`{to}` என்ற பெயரில் ஒரு கருவிப்பட்டி ஏற்கனவே உள்ளது
 @msg	there is no clock here	இங்கே கடிகாரம் இல்லை
 @msg	there is no clock here: give `time` (Unix seconds)	இங்கே கடிகாரம் இல்லை: `time` ஐக் கொடுக்கவும் (Unix வினாடிகள்)
+	There is no Language pack for {language} yet.	{language} மொழிக்கு இன்னும் மொழித் தொகுப்பு இல்லை.
+@msg	there is no Language pack for {locale}	{locale} க்கு மொழித் தொகுப்பு இல்லை
 @msg	there is no library: create one first	நூலகம் எதுவும் இல்லை: முதலில் ஒன்றை உருவாக்கவும்
 @msg	these paths are too degenerate for Shaper	இந்தப் பாதைகள் Shaper க்கு மிகவும் சிதைவுற்றவை
 @msg	thickness must be from 0.01 to 5000 pt	thickness 0.01 முதல் 5000 pt வரை இருக்க வேண்டும்
@@ -11004,6 +11032,9 @@ theme	Appearance	தோற்றப்பாணி
 @msg	the weeding lines pass too close to too many outline segments to measure; use fewer lines or a smaller gap	களைநீக்கக் கோடுகள் அளவிட முடியாத அளவுக்கு அதிகமான வெளிரேகைப் பகுதிகளுக்கு மிக அருகில் செல்கின்றன; குறைவான கோடுகளையோ சிறிய இடைவெளியையோ பயன்படுத்தவும்
 @msg	the weeding lines would be more than {max_pieces} pieces	களைநீக்கக் கோடுகள் {max_pieces} க்கும் மேற்பட்ட துண்டுகளாக ஆகிவிடும்
 @msg	the {_1} plate lies outside the file	{_1} தகடு கோப்புக்கு வெளியே உள்ளது
+	The {language} Language pack is installed.	{language} மொழித் தொகுப்பு நிறுவப்பட்டது.
+	The {language} Language pack is removed.	{language} மொழித் தொகுப்பு நீக்கப்பட்டது.
+@msg	the {locale} pack is still installing	{locale} தொகுப்பு இன்னும் நிறுவப்படுகிறது
 @msg	this is a binary DXF file, which can't be read: save it from the CAD app as an ASCII DXF and open that	இது பைனரி DXF கோப்பு, இதைப் படிக்க முடியாது: CAD செயலியிலிருந்து ASCII DXF ஆகச் சேமித்து அதைத் திறக்கவும்
 @msg	this warp's points can't be edited: use Reset with Mesh first	இந்தச் சிதைவின் புள்ளிகளைத் திருத்த முடியாது: முதலில் வலையுடன் மீட்டமை என்பதைப் பயன்படுத்தவும்
 @msg	toExponential() digits must be between 0 and 20	toExponential() இலக்கங்கள் 0 முதல் 20 வரை இருக்க வேண்டும்
@@ -11035,6 +11066,7 @@ theme	Appearance	தோற்றப்பாணி
 @msg	xpath needs the expression as a string	xpath க்குக் கோவை ஓர் உரைச்சரமாகத் தேவை
 @msg	{GRANT_NOT_REMOVED}, and its settings and cache can't be moved back from {_1} to {_2}: {e}	{GRANT_NOT_REMOVED}, மேலும் அதன் அமைப்புகளையும் தற்காலிகச் சேமிப்பையும் {_1} இலிருந்து {_2} க்குத் திரும்ப நகர்த்த முடியவில்லை: {e}
 @msg	{_1} is not a folder: {e}	{_1} ஒரு கோப்புறை அல்ல: {e}
+@msg	{_1} is not a language tag like nl or pt-br	{_1} என்பது nl அல்லது pt-br போன்ற மொழிக் குறிச்சொல் அல்ல
 @msg	{_1}: {_2} and {_3} are in the way	{_1}: {_2}, {_3} ஆகியவை தடையாக உள்ளன
 @msg	{at} gives two options the same label	{at} இரண்டு விருப்பங்களுக்கு ஒரே பெயரைக் கொடுக்கிறது
 @msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} `de` அல்லது `pt-BR` போன்ற மொழிக் குறியீடு அல்ல, அல்லது முன்பே கொடுக்கப்பட்ட ஒன்றை மீண்டும் தருகிறது

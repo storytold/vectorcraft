@@ -1440,6 +1440,30 @@ fn painted_fills(app: &VectorcraftApp) -> Vec<egui::Color32> {
     painted(app).0
 }
 
+/// Static text in a font of its own and without a color of its own draws in the theme's text color, like the static text
+/// beside it.
+#[test]
+fn static_text_without_a_color_of_its_own_takes_the_theme_s() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); w.add('statictext', undefined, 'Plain'); var t = w.add('statictext', undefined, 'Strong'); \
+         t.graphics.font = ScriptUI.newFont(t.graphics.font.name, ScriptUI.FontStyle.BOLD, 20); w.show();",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    let out = access_frame(&mut app);
+    let ink = |text: &str| {
+        let shapes = super::labels::text_shapes(&out);
+        let (shape, _) = shapes.iter().find(|(shape, _)| shape.galley.text() == text).unwrap_or_else(|| panic!("{text} is painted"));
+        shape.override_text_color.unwrap_or_else(|| match shape.galley.job.sections[0].format.color {
+            egui::Color32::PLACEHOLDER => shape.fallback_color,
+            color => color,
+        })
+    };
+    assert_eq!(ink("Strong"), ink("Plain"));
+}
+
 #[test]
 fn a_button_s_solid_background_fills_its_face() {
     let mut app = app();
