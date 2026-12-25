@@ -8521,6 +8521,9 @@ fn clip_rect([x0, y0, x1, y1]: [f64; 4], with: bool) -> String {
     format!("{path}h\nW\nn\n")
 }
 
+/// The sides of a rectangle, and whether it winds with the letters of type ([`clip_rect`]).
+type WoundRect = ([f64; 4], bool);
+
 /// Legacy type used as a mask in a compound path (§5.3.5, §5.6.2 and §5.7 of the version 7 specification) clips the
 /// clipping group with the compound path's paths, by its fill rule, and stays type. Under the nonzero winding number rule a
 /// path that winds against the letters cuts them.
@@ -8530,7 +8533,7 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_clips_with_its_paths() {
     let text = point_type("7 Tr\n/_Helvetica 40 Tf", "HO");
     // Over the lower part of the letters, over their left part, and beside them, the last with a hole.
     let (low, left, beside, hole) = ([5.0, 45.0, 65.0, 60.0], [5.0, 40.0, 25.0, 90.0], [5.0, 32.0, 60.0, 44.0], [10.0, 35.0, 50.0, 41.0]);
-    let cases: [(&str, &[([f64; 4], bool)]); 7] = [
+    let cases: [(&str, &[WoundRect]); 7] = [
         ("one path that cuts", &[(low, false)]),
         ("one path that adds", &[(low, true)]),
         ("no path", &[]),
@@ -8606,6 +8609,22 @@ fn legacy_type_used_as_a_mask_alone_or_grouped_in_a_compound_path_clips() {
     let (clip, _) = clip_and_art(&a[0]);
     assert_eq!(texts_in(clip).len(), 2, "{clip:?}");
     assert!(check_clip_area(clip, |lettered, _| lettered)[0] > 0);
+    // Type of a space alone has no letters: the path that would cut them clips by its own area. A text object without
+    // characters is left out, and the compound path is one of paths.
+    let bar = clip_rect([5.0, 45.0, 60.0, 54.0], false);
+    let in_bar = |p: Point| (5.0..60.0).contains(&p.x) && (46.0..55.0).contains(&p.y);
+    for (empty, texts) in [(point_type("7 Tr", " "), 1), (text.replace("(Hi) Tx\n", ""), 0)] {
+        let r = legacy_read(&format!("q\n*u\n{empty}{bar}*U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (clip, rest) = clip_and_art(&a[0]);
+        assert_eq!((texts_in(clip).len(), rest.len()), (texts, 1), "{empty}: {:?}", a[0]);
+        let counts = check_clip_area(clip, |_, p| in_bar(p));
+        assert_eq!(counts.map(|n| n > 0), [false, false, true, true], "{empty}: {counts:?}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{empty}");
+    }
+    // A compound path that its layer ends in isn't read, as one of paths isn't.
+    let e = read(type_stream7(&format!("q\n*u\n{bar}{text}")).as_bytes()).unwrap_err();
+    assert!(e.contains("closes something it didn't open"), "{e}");
     // Two over each other clip where either is, and a path that cuts them cuts both.
     let over = text.replace("1 0 0 1 10 50 0 Tp", "1 0 0 1 12 50 0 Tp");
     let r = legacy_read(&format!("q\n*u\n{text}{over}{}*U\n{square}Q\n", clip_rect([5.0, 45.0, 60.0, 54.0], false)));
@@ -8760,6 +8779,18 @@ fn legacy_type_used_as_a_mask_in_a_compound_path_past_the_limits_is_left_unclipp
     let (clip, _) = clip_and_art(&a[0]);
     assert!(matches!(clip.kind, NodeKind::Compound { .. }), "the compound path's own path clips: {:?}", clip.kind);
     assert_eq!(r.warnings, [MASK_NOT_CLIPPED]);
+    // The strokes that the letters paint don't count toward the limits. Each of these letters is a run of its own, with a
+    // stroke over the letters beside it that is an area of its own where the type is placed unevenly.
+    let runs = "/_Helvetica 12 Tf\n(H) Tx\n/_Helvetica 13 Tf\n(H) Tx\n".repeat(1500);
+    let stroked = point_type("5 Tr\n1 0 0 XA\n40 w", "H").replace("1 0 0 1 10 50 0 Tp", "2 0 0 1 10 50 0 Tp").replace("(H) Tx\n", &runs);
+    let r = legacy_read(&format!("q\n*u\n{stroked}{}*U\n{square}Q\n", rect(false)));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let a = art(&r.doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let (clip, _) = clip_and_art(&children[0]);
+    let [text] = texts_in(clip)[..] else { panic!("one text object") };
+    let NodeKind::Text(t) = &text.kind else { panic!("{:?}", text.kind) };
+    assert_eq!((clip.is_compound_shape(), t.runs.len(), children.len()), (true, 3000, 2));
     // A path that cuts nothing takes any number of them.
     let r = legacy_read(&format!("q\n*u\n{long}{}*U\n{square}Q\n", rect(true)));
     let a = art(&r.doc);

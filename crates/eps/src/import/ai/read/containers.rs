@@ -640,14 +640,21 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The outlines of `types`, letters that paths cut. `None` past [`MAX_CUT_CHARS`] or [`Reader::type_cut_work`].
+    /// The outlines of `types`, letters that paths cut: one path for each run, as a live compound shape takes them. What the
+    /// type paints isn't outlined: outlines of strokes and their dashes take work that the number of characters doesn't
+    /// bound, and the clipping path has none ([`clear_paint`]). `None` past [`MAX_CUT_CHARS`] or [`Reader::type_cut_work`].
     fn cut_letters(&mut self, types: &[&Node]) -> Option<Vec<Node>> {
         let runs = types.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(&t.runs) } else { None }).flatten();
         let chars: usize = runs.map(|r| r.text.chars().count()).sum();
         if chars > MAX_CUT_CHARS || !self.spend_type_cut(chars * CUT_CHAR_WORK) {
             return None;
         }
-        Some(types.iter().filter_map(|n| vectorcraft_effects::outline_text(n)).collect())
+        let outlined = |n: &&Node| {
+            let mut n = Node::clone(n);
+            clear_paint(&mut n);
+            vectorcraft_effects::clipping_text_runs(&n)
+        };
+        Some(types.iter().filter_map(outlined).collect())
     }
 
     /// Take `work` off [`Reader::type_cut_work`]. False, with nothing taken, when less is left.
@@ -763,14 +770,7 @@ impl<'a> Reader<'a> {
             }
             to.push(part);
         }
-        // The effects stay: they shape the area it clips to.
-        n.appearance = Appearance { effects: n.appearance.effects.clone(), ..Appearance::default() }.into();
-        if let NodeKind::Text(t) = &mut n.kind {
-            t.type_path_paint = None;
-            for r in &mut t.runs {
-                (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
-            }
-        }
+        clear_paint(n);
         Ok(())
     }
 
@@ -2550,6 +2550,18 @@ fn holds_type(n: &Node) -> bool {
     is_type(n) || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| is_type(c)))
 }
 
+/// Take off `n`, a member of a clipping path made of type and paths, what it paints: its fills and strokes, and those of
+/// the characters and the frame of type. The effects stay: they shape the area it clips to.
+fn clear_paint(n: &mut Node) {
+    n.appearance = Appearance { effects: n.appearance.effects.clone(), ..Appearance::default() }.into();
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint = None;
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
+        }
+    }
+}
+
 /// Does `n`, a member of a compound path with type, only hold paths of it: a compound path in it, or a clipping group with
 /// one path or compound path and nothing that it clips?
 fn holds_parts(n: &Node) -> bool {
@@ -3424,6 +3436,38 @@ mod tests {
         assert!(reader.type_shape(&kids, &[0]).is_some(), "in a group of a layer");
         reader.pattern = Some(super::super::types::PatternHead::default());
         assert!(reader.type_shape(&kids, &[0]).is_none(), "directly in a pattern's art");
+    }
+
+    /// Letters that paths cut are outlined without what the type paints: the dashes of its strokes, which are areas of their
+    /// own where it is placed unevenly, and the frame of area type. Painted type gives the same paths as unpainted type and
+    /// counts for the same work.
+    #[test]
+    fn letters_that_paths_cut_are_outlined_without_their_paint() {
+        let ink = || Paint::solid(vectorcraft_color::Color::BLACK);
+        let outlined = |painted: bool| {
+            let mut text = TextObject::point(Point::ORIGIN, "HO", Default::default());
+            let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(craft_geom::Point::from);
+            text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&corners, true)) };
+            text.xf = kurbo::Affine::scale_non_uniform(2.0, 1.0);
+            if painted {
+                let style = &mut text.runs[0].style;
+                (style.stroke, style.stroke_width) = (ink(), 1.0);
+                style.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![0.5], offset: 0.0, align_corners: false });
+                text.type_path_paint = Some(Box::new(Appearance::basic(ink(), ink(), 1.0)));
+            }
+            let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            let mut reader = Reader::new(&[]);
+            let letters = reader.cut_letters(&[&text]).expect("within the limits");
+            let mut paths = vec![];
+            for n in &letters {
+                n.walk(&mut |n| paths.extend(n.path_data().cloned()));
+            }
+            (paths, reader.type_cut_work)
+        };
+        let (plain, left) = outlined(false);
+        assert_eq!((plain.len(), left), (1, MAX_TYPE_CUT_WORK - 2 * CUT_CHAR_WORK), "one path for the run");
+        assert!(plain[0].subpaths.len() >= 3, "an H and an O: {plain:?}");
+        assert_eq!(outlined(true), (plain, left));
     }
 
     #[test]
