@@ -440,9 +440,11 @@ fn run_within(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize
     if let Some(n) = dsc.pages.filter(|n| *n > 1) {
         out.warn(&format!("only the first of the file's {n} pages was read"));
     }
-    // The caller gives up on a canceled import whose program stopped: no document of it is made.
+    // The caller gives up on a canceled import whose program stopped: no document of it is made,
+    // nor the fonts of the glyphs it gathered.
     if result.is_err() && vectorcraft_doc::cancel::check().is_err() {
         out.drawn.clear();
+        out.file_glyphs = Default::default();
     }
     let drew = !out.drawn.is_empty();
     Ran { result, drew, read: Box::new(finish(out)) }
