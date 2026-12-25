@@ -36,11 +36,15 @@ pub(super) fn gradient_def(s: &mut String, w: &Writer, name: &str, g: &Gradient)
                 ps::push_nums(s, &rgb.map(f64::from));
                 s.push_str("2 ");
             }
-            Ink::Spot { cmyk, name, tint } => {
-                ps::push_nums(s, &cmyk.map(f64::from));
+            Ink::Spot { full, name, tint } => {
+                ps::push_nums(s, &full.cmyk.map(f64::from));
+                if let Some(rgb) = full.rgb {
+                    ps::push_nums(s, &rgb.map(f64::from));
+                }
                 let _ = write!(s, "{} ", latin_string(w.spot_name(&name)));
                 ps::push_num(s, f64::from(1.0 - tint));
-                s.push_str(" 3 ");
+                // An RGB custom color (style 4) has its type, 1, after the tint (§3.5.2, Table 8).
+                s.push_str(if full.rgb.is_some() { " 1 4 " } else { " 3 " });
             }
         }
         // The ramp point to five decimals of its percent: a gradient's stops repeated many times
@@ -61,12 +65,21 @@ pub(super) enum Ink {
     Cmyk([f32; 4]),
     /// RGB, with its CMYK equivalent.
     Rgb([f32; 4], [f32; 3]),
-    /// A spot colour's full CMYK equivalent, name and tint (1: full).
+    /// A spot colour's full color, name and tint (1: full).
     Spot {
-        cmyk: [f32; 4],
+        full: SpotColor,
         name: String,
         tint: f32,
     },
+}
+
+/// The full color of a spot color, as the format writes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SpotColor {
+    /// Its CMYK equivalent.
+    pub cmyk: [f32; 4],
+    /// Its RGB values when it is written as an RGB custom color, else `None` (a CMYK one).
+    pub rgb: Option<[f32; 3]>,
 }
 
 pub(super) use crate::ai_ops::{average, unit};
