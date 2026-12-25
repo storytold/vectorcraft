@@ -12018,6 +12018,189 @@ fn centered_widths_share_the_checks_of_aligned_dashes() {
     assert_eq!(looks, 1);
 }
 
+/// An art style section with the style `Tapered` ([`tapered_style`]) and the style `Bent`: effect
+/// `name`, its dictionary holding `keys`, on the whole object, over a fill and stroke that paint
+/// nothing.
+fn tapered_and_bent_styles(name: &str, keys: &str) -> String {
+    let bent = format!(
+        "/KnownStyle :\n(Bent) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n({name}) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{keys}; /Dict ;\n /Part ,\n\
+         /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 1 0 0 0 Xy\n0 0 Xd\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+         /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n\
+         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
+         ;\n /Part ,\n;\n%AI9_EndArtStyles\n"
+    );
+    tapered_style(8.0, &TAPER, None).replace("%AI9_EndArtStyles\n", &bent)
+}
+
+/// What the stroke of [`tapered_object`] draws, in the document's coordinates.
+fn tapered_outline() -> kurbo::BezPath {
+    vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(8.0, &TAPER), 8.0, 0.01)
+}
+
+/// A group under the style `Bent` that holds [`tapered_object`] alone, its drawn look `drawn` in black.
+fn bent_group(drawn: &kurbo::BezPath) -> String {
+    let none = kurbo::BezPath::new();
+    bent_group_over(&none, &none, drawn)
+}
+
+/// [`bent_group`] with a red filled member `under` the other, which the group's look draws as
+/// `under_drawn`.
+fn bent_group_over(under: &kurbo::BezPath, under_drawn: &kurbo::BezPath, drawn: &kurbo::BezPath) -> String {
+    let look = drawn_as_operators(under_drawn) + &drawn_as_operators(drawn).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa");
+    let group = format!("0 Ae\nu\n{}{}U\n", drawn_as_operators(under), tapered_object(&tapered_look(8.0, &TAPER)));
+    let group: String = group.lines().map(|l| format!("%_{}\n", l.trim_start_matches("%_"))).collect();
+    format!("0 Ae\nu\n{look}U\n9 () XW\n{group}1 (Bent) XW\n")
+}
+
+/// `path` scaled by `scale` and turned by `degrees`, clockwise on the page, about the center of `of`.
+fn about_center(path: &kurbo::BezPath, of: &kurbo::BezPath, scale: f64, degrees: f64) -> kurbo::BezPath {
+    let c = kurbo::Shape::bounding_box(of).center().to_vec2();
+    kurbo::Affine::translate(c) * kurbo::Affine::rotate(degrees.to_radians()) * kurbo::Affine::scale(scale) * kurbo::Affine::translate(-c) * path
+}
+
+/// A group whose Twist or scaling or turning Transform isn't read over a member's live stroke comes
+/// in with the effect over that member's drawn look, where that draws as the group's own look.
+#[test]
+fn a_group_with_a_moving_effect_opens_live_over_the_look_of_a_stroked_member() {
+    // GUARDS: the member came in with its stroke live, and the group with that effect as its look.
+    let outline = tapered_outline();
+    let half = "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let upside_down = format!("{} /Real (rotate_Radians) ,\n0 /Bool (transformPatterns) ,\n", std::f64::consts::PI);
+    let twisted = {
+        let twist = vectorcraft_doc::Effect { id: "distort.twist".into(), params: serde_json::json!({"angle": 45.0}), visible: true };
+        let bounds = kurbo::Shape::bounding_box(&outline);
+        vectorcraft_effects::apply_geometry(&[twist], &craft_geom::PathData::from_bezpath(&outline), bounds).to_bezpath()
+    };
+    for (name, keys, id, drawn) in [
+        ("Adobe Transform", half, "distort.transform", about_center(&outline, &outline, 0.5, 0.0)),
+        ("Adobe Transform", upside_down.as_str(), "distort.transform", about_center(&outline, &outline, 1.0, 180.0)),
+        ("Adobe Twirl", "45 /Real (angle) ,\n", "distort.twist", twisted),
+    ] {
+        // A hidden group opens as a shown one does.
+        for (before, after, shown) in [("", "", true), ("1 Xw\n", "0 Xw\n", false)] {
+            let art = format!("{before}{}{after}", bent_group(&drawn));
+            let file = native(&(tapered_and_bent_styles(name, keys) + &layer("Art", true, &art)));
+            let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+            let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("{keys}: {:#?}", d.layers) };
+            let effects: Vec<&str> = group.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!((effects, group.visible), (vec![id], shown), "{keys}: {notes:?} {group:#?}");
+            // The member is its look, at its own place: the effect moves it.
+            let [member] = group.children().unwrap().as_slice() else { panic!("{keys}: {group:#?}") };
+            assert!(matches!(member.kind, NodeKind::Group { .. }), "{keys}: {member:#?}");
+            let (b, want) = (member.geometric_bounds().unwrap(), kurbo::Shape::bounding_box(&outline));
+            assert!((b.origin() - want.origin()).hypot() < 0.01 && (b.width() - want.width()).abs() < 0.01, "{keys}: {b:?} {want:?}");
+            assert_eq!(tapered_paths(&d), Vec::<Strokes>::new(), "{keys}");
+            // The member's stroke isn't editable, and the note counts it.
+            assert!(notes.iter().any(|w| w.contains("came in as their drawn look (1)")), "{keys}: {notes:?}");
+        }
+    }
+}
+
+/// The group keeps its look under a Transform that leaves its members' stroke widths as they are
+/// (Scale Strokes & Effects is off), which outlines in their place don't follow, and where the
+/// effect over the outlines draws unlike the look (here, a look at full size).
+#[test]
+fn a_group_whose_effect_draws_apart_from_its_look_keeps_the_look() {
+    let keys = |lines: u8| {
+        format!("0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n{lines} /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n")
+    };
+    let line = about_center(&aligned_dash_path(), &tapered_outline(), 0.5, 0.0);
+    let as_wide = vectorcraft_effects::stroke::line_outline(&line, &tapered_stroke(8.0, &TAPER), 8.0, 0.01);
+    for (keys, drawn) in [(keys(0), as_wide), (keys(1), tapered_outline())] {
+        let file = native(&(tapered_and_bent_styles("Adobe Transform", &keys) + &layer("Art", true, &bent_group(&drawn))));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        let [look] = d.layers[0].children().unwrap().as_slice() else { panic!("{keys}: {:#?}", d.layers) };
+        assert!(look.appearance.effects.is_empty(), "{keys}: {look:#?}");
+        let (b, want) = (look.geometric_bounds().unwrap(), kurbo::Shape::bounding_box(&drawn));
+        assert!((b.origin() - want.origin()).hypot() < 0.01 && (b.width() - want.width()).abs() < 0.01, "{keys}: {b:?} {want:?}");
+        assert!(notes.iter().any(|w| w.contains("came in as their drawn look (1)")), "{keys}: {notes:?}");
+    }
+}
+
+/// The differences are weighed against the look put back alone: over a much larger filled member,
+/// a look unlike the file's is a small share of all that the group draws, and the group keeps its
+/// own look.
+#[test]
+fn a_look_put_back_over_much_other_paint_is_still_told_apart() {
+    // GUARDS: the reversed taper is about 4% of what this group draws, and its solid part about 2%,
+    // both within the comparison's limits.
+    let keys = "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let under = kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 100.0, 100.0), 0.1);
+    // The group's bounds are the filled member's, so all of it scales about that member's center.
+    let half = |path: &kurbo::BezPath| about_center(path, &under, 0.5, 0.0);
+    for (look, live) in [(TAPER, true), ([(0.0, 0.2), (1.0, 1.0)], false)] {
+        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(8.0, &look), 8.0, 0.01);
+        let group = bent_group_over(&under, &half(&under), &half(&outline));
+        let file = native(&(tapered_and_bent_styles("Adobe Transform", keys) + &layer("Art", true, &group)));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("{look:?}: {:#?}", d.layers) };
+        assert_eq!(group.appearance.effects.len(), usize::from(live), "{look:?}: {notes:?} {group:#?}");
+        // Live, the filled member is at full size; in the look it is half as large.
+        let (b, want) = (group.children().unwrap()[0].geometric_bounds().unwrap(), if live { 100.0 } else { 50.0 });
+        assert!((b.width() - want).abs() < 0.01 && (b.height() - want).abs() < 0.01, "{look:?}: {b:?}");
+    }
+}
+
+/// A group whose look holds something that isn't read keeps the look, which the page's art comes in
+/// in place of, in another group too.
+#[test]
+fn a_group_whose_look_holds_unread_art_keeps_the_look() {
+    let keys = "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let outline = tapered_outline();
+    let bent = bent_group(&about_center(&outline, &outline, 0.5, 0.0));
+    let unread = bent.replacen("U\n9 () XW\n", "ZZ\nU\n9 () XW\n", 1);
+    for (art, live) in [(&bent, 1), (&unread, 0)] {
+        for art in [art.clone(), format!("0 Ae\nu\n{art}U\n")] {
+            let file = native(&(tapered_and_bent_styles("Adobe Transform", keys) + &layer("Art", true, &art)));
+            let read = crate::import::ai::read(file.as_bytes(), false).unwrap();
+            let mut effects = 0;
+            read.doc.walk(|n| effects += n.appearance.effects.len());
+            assert_eq!((effects, read.unread.len()), (live, 1 - live), "{:?} {:#?}", read.unread, read.doc.layers);
+        }
+    }
+}
+
+/// So does a path whose stroke is checked against its look (widths in one centered array, dashes
+/// aligned to corners), which then takes no check, and one whose stroke isn't.
+#[test]
+fn a_path_whose_look_holds_unread_art_keeps_the_look() {
+    // GUARDS: the path came in live and its look went, with the object the page's art was to replace,
+    // so the layers couldn't be used.
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    let dashed = |aligned: bool| format!("u\n{}\nU\n9 () XW\n{own}1 (Dashed) XW\n", aligned_dash_look(aligned));
+    for (what, styles, art, checks) in [
+        ("widths", tapered_style(8.0, &TAPER, None), tapered_object(&tapered_look(8.0, &TAPER)), 1),
+        ("aligned dashes", aligned_dash_style(), dashed(true), 1),
+        ("dashes", aligned_dash_style().replace("1 /Bool (BSDashAdj)", "0 /Bool (BSDashAdj)"), dashed(false), 0),
+    ] {
+        let read = |art: &str| {
+            crate::import::ai::DASH_CHECKS_MADE.set(0);
+            let read = crate::import::ai::read(native(&(styles.clone() + &layer("Art", true, art))).as_bytes(), false).unwrap();
+            (read, crate::import::ai::DASH_CHECKS_MADE.get())
+        };
+        let (live, made) = read(&art);
+        assert_eq!((kinds(&live.doc.layers[0]), live.unread.len(), made), (vec!["path"], 0, checks), "{what}");
+        let (kept, made) = read(&art.replacen("U\n9 () XW\n", "ZZ\nU\n9 () XW\n", 1));
+        let [look] = kept.doc.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", kept.doc.layers) };
+        let unread: Vec<_> = kept.unread.iter().map(|(id, _)| *id).collect();
+        assert!(matches!(look.kind, NodeKind::Group { .. }), "{what}: {look:#?}");
+        assert_eq!((unread, made), (vec![look.id], 0), "{what}");
+    }
+}
+
+/// A Transform that only moves is read over a live stroke, which then stays live.
+#[test]
+fn a_group_that_only_moves_keeps_its_members_stroke_live() {
+    let keys = "5 /Real (moveH_Pts) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let drawn = kurbo::Affine::translate((5.0, 0.0)) * tapered_outline();
+    let file = native(&(tapered_and_bent_styles("Adobe Transform", keys) + &layer("Art", true, &bent_group(&drawn))));
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    assert_eq!(tapered_paths(&d), [vec![(8.0, Some(vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)]))]], "{notes:?}");
+    assert_eq!(d.layers[0].children().unwrap()[0].appearance.effects.len(), 1, "{notes:?}");
+}
+
 /// What a black stroke `width` units wide with dashes `dash` draws round the characters of the type
 /// `TILT` that [`dashed_type_file`] places, as look operators, with the characters as type before it.
 fn dashed_type_look(width: f64, dash: Option<vectorcraft_doc::Dash>) -> String {

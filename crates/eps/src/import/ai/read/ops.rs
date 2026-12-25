@@ -1,6 +1,7 @@
 use super::containers::close;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
+use super::member_looks::{MemberLooks, Moves, PutBack};
 use super::types::{
     BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, SetFor, TypeLeftPlain,
     URL_TAG, line_width,
@@ -906,6 +907,9 @@ impl<'a> Reader<'a> {
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
+        // An open object around this one that comes in as the page's art, for something in it that
+        // isn't read: the drawn look can hold that ([`Reader::mark_unread`]).
+        let unread_around = self.top_object().and_then(|i| self.frames.get(i)).is_some_and(|f| !f.unread.is_empty());
         let Some(f) = self.frames.last_mut() else { return };
         let n = f.children.len();
         let (Some(object), Some(look)) = (n.checked_sub(1).and_then(|i| f.children.get(i)), n.checked_sub(2).and_then(|i| f.children.get(i))) else {
@@ -954,7 +958,10 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
-        let turn = self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
+        // A group with drawn looks put back in it is checked against its own look below.
+        let put_back = self.styles.get(&style).and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
+        let object = put_back.as_ref().map_or(object, |p| &p.group);
+        let turn =self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
         let paints = StylePaints {
             gradients: &self.gradients,
             patterns: &self.pattern_tiles,
@@ -983,6 +990,17 @@ impl<'a> Reader<'a> {
                 }
                 appearance
             })
+        });
+        // A drawn look with something in it that isn't read stays, whatever the style: the page's art
+        // comes in in place of the look, and without it the layers can't be used.
+        let appearance = appearance.filter(|_| !holds_unread(look, &self.unread));
+        // A group with drawn looks put back in it is read only where it draws as its own drawn look:
+        // the file can draw its effect unlike VectorCraft's on outlines. The check is paid for in
+        // [`super::member_looks::MAX_WORK`].
+        let appearance = appearance.filter(|ap| {
+            put_back
+                .as_ref()
+                .is_none_or(|p| !unread_around && put_back_alike(p, ap, look, (&self.hidden_ids, &self.kept_type), hidden, self.doc.alloc_id()))
         });
         // An image with a Warp is the object only where its live warp draws as its drawn look, and
         // while the import has a check left for it; otherwise its drawn look stays. So is a stroke
@@ -1027,8 +1045,9 @@ impl<'a> Reader<'a> {
         };
         if let Some(appearance) = appearance {
             paints.take_art(read);
-            let Some(mut object) = f.children.pop() else { return };
+            let Some(object) = f.children.pop() else { return };
             let Some(look) = f.children.pop() else { return };
+            let mut object = put_back.map_or(object, |p| p.group);
             let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
             if let Some(b) = left_out {
                 self.restyled.push(b);
@@ -1057,6 +1076,10 @@ impl<'a> Reader<'a> {
             self.hidden_ids.remove(&object.id);
             if !hidden {
                 keep_contents(&object, &mut self.hidden_ids, &mut self.kept_type);
+                self.drawn_looks += self.member_looks.put_in(&object);
+            } else {
+                // It can be a member of a group whose style is still to come.
+                self.member_looks.keep(&object, look);
             }
             // Linked to the style when the style list has its name ([`Reader::finish`]).
             if self.style_links.len() < MAX_NODES {
@@ -1138,10 +1161,7 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        look.name = object.name.clone().or(look.name.take());
-        look.visible = object.visible;
-        look.locked = object.locked;
-        take_attributes(look, &object);
+        stand_for(look, &object);
         if !hidden {
             self.drawn_looks += 1;
         }
@@ -1197,6 +1217,15 @@ fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
             shown_type(c, out);
         }
     }
+}
+
+/// `look` stands for `object`: it takes the object's name, visibility, lock and attributes
+/// ([`take_attributes`]).
+pub(super) fn stand_for(look: &mut Node, object: &Node) {
+    look.name = object.name.clone().or(look.name.take());
+    look.visible = object.visible;
+    look.locked = object.locked;
+    take_attributes(look, object);
 }
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
@@ -1514,7 +1543,7 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
 /// another amount than 0) are read on? Images, type (and a text object's slot, filled with type
 /// placed where the page has it) and live objects draw more than their outline, and a mask stays
 /// where it is.
-fn outlines_only(n: &Node) -> bool {
+pub(super) fn outlines_only(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { clip: false, .. })
         && n.extras().mask.is_none()
         && slot_of(n.name.as_deref()).is_none()
@@ -1524,7 +1553,7 @@ fn outlines_only(n: &Node) -> bool {
 /// it [`outlines_only`], painting with no gradient or pattern (which stay where they are placed)
 /// and with no effects of its own (drawn after the outer effect, not before)? Deeper than
 /// [`MAX_DEPTH`] counts as no.
-fn moves_alike(n: &Node, depth: usize) -> bool {
+pub(super) fn moves_alike(n: &Node, depth: usize) -> bool {
     depth <= MAX_DEPTH
         && outlines_only(n)
         && n.appearance.effects.is_empty()
@@ -1533,7 +1562,7 @@ fn moves_alike(n: &Node, depth: usize) -> bool {
 }
 
 /// Does `n` or anything in it (to [`MAX_DEPTH`]) have a stroke that paints?
-fn strokes(n: &Node, depth: usize) -> bool {
+pub(super) fn strokes(n: &Node, depth: usize) -> bool {
     depth > MAX_DEPTH
         || n.appearance.items.iter().any(|i| !i.is_fill() && !i.paint().is_none())
         || n.children().into_iter().flatten().any(|c| strokes(c, depth + 1))
@@ -1597,6 +1626,18 @@ fn free_distort_measures(p: &serde_json::Value) -> bool {
     p["corners"] != serde_json::json!([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
 }
 
+/// Do Free Distort params `p` move every corner of the box by as much, or none, so that the box
+/// keeps its size and shape? The corners are divided out of the file's rounded decimals.
+fn shifts_box(p: &serde_json::Value) -> bool {
+    let at = |corner: usize, axis: usize| p["corners"][corner][axis].as_f64();
+    [(0, 0.0, 0.0), (1, 1.0, 0.0), (2, 1.0, 1.0), (3, 0.0, 1.0)].into_iter().all(|(corner, x, y)| {
+        [(0, x), (1, y)].into_iter().all(|(axis, unit)| match (at(0, axis), at(corner, axis)) {
+            (Some(first), Some(v)) => (v - unit - first).abs() <= 1e-5,
+            _ => false,
+        })
+    })
+}
+
 /// The largest Twist angle, in degrees either way, read as a live effect on an object that isn't a
 /// path or compound path with straight segments: VectorCraft's own limit. An object with a larger
 /// Twist keeps the file's drawn look.
@@ -1617,7 +1658,8 @@ const MAX_STRAIGHT_TWIST: f64 = 180.0;
 /// no guide reaches past the rest of the object's art ([`guides_reach_past`]). Free Distort that
 /// moves a corner of a group is read only when no guide in the group reaches past the rest of its
 /// art. The live effect is measured from bounds that take in the guides, so such an object keeps
-/// its drawn look.
+/// its drawn look. A group with members read live that keep it from this is asked about again with
+/// their drawn looks in their places ([`super::member_looks`]).
 fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     use crate::import::ai::style::StyleItem;
     let stroked = st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none()))
@@ -1657,14 +1699,15 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     matches!(object.kind, NodeKind::Image(_)) && object.extras().mask.is_none() && st.image_warp
 }
 
-/// Does `object` with `appearance` (an image's Warp, or a stroke with dashes aligned to corners or
-/// one centered width array) draw as `look`, its drawn look, compared over all that it draws,
-/// effects included ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no
-/// other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look is drawn with
-/// every object in it shown, as the hidden object's look holds them. The differences of an object
-/// with a centered width array are weighed against its stroke `varied`. Unless the look is on `%_`
-/// lines itself (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`) are left out, but
-/// not the text slots of `kept_type` ([`strip`]).
+/// Does `object` with `appearance` (an image's Warp, a stroke with dashes aligned to corners or
+/// one centered width array, or the effects of a group with drawn looks put back in it) draw as
+/// `look`, its drawn look, compared over all that it draws, effects included
+/// ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no other node has? Both
+/// are drawn shown, opaque and in the Normal mode; a hidden look is drawn with every object in it
+/// shown, as the hidden object's look holds them. With `varied`, the differences are weighed against
+/// the pixels where it shows: the stroke with a centered width array, or the looks put back in the
+/// group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on `%_`
+/// lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1691,6 +1734,80 @@ fn look_alike(
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
     crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent)
+}
+
+/// Group `object` with the drawn looks of members read live back in their places, when style `st`
+/// has only effects, one of which moves the outline, and is read on the group with those looks but
+/// not on the group itself ([`moves_with`]). `None` also when no work is left to check the group
+/// against `look`, its drawn look, and in a brush's art, where the group keeps its look, outlines
+/// that the brush can bend.
+fn with_member_looks(
+    looks: &mut MemberLooks,
+    object: &Node,
+    look: &Node,
+    st: &crate::import::ai::style::ArtStyle,
+    in_brush_art: bool,
+) -> Option<PutBack> {
+    let moved = st.simple && st.items.is_empty() && st.moves_outline() && matches!(object.kind, NodeKind::Group { .. });
+    if in_brush_art || !moved || !looks.can_put_back() || moves_with(object, st) {
+        return None;
+    }
+    looks.put_back(object, moves_of(st), !look.visible).filter(|p| moves_with(&p.group, st) && looks.can_check(look))
+}
+
+/// Is `n` or anything in it one of the objects `unread`, which the page's art comes in in place of?
+fn holds_unread(n: &Node, unread: &[(NodeId, Vec<String>)]) -> bool {
+    fn ids_in(n: &Node, ids: &mut HashSet<NodeId>) {
+        ids.insert(n.id);
+        n.children().into_iter().flatten().for_each(|c| ids_in(c, ids));
+    }
+    if unread.is_empty() {
+        return false;
+    }
+    let mut ids = HashSet::new();
+    ids_in(n, &mut ids);
+    // Ids are given out in order, so an object listed before `n` was begun has a lower one than all
+    // in `n`: the list isn't gone through again for each object.
+    let first = ids.iter().min().copied();
+    unread.iter().rev().take_while(|(id, _)| Some(*id) >= first).any(|(id, _)| ids.contains(id))
+}
+
+/// What the effects of style `st` that move the outline are read over, as [`moves_with`] says of
+/// strokes. A stroke's outlines in its place scale with the art, as the stroke does only under a
+/// Transform that scales it (Scale Strokes & Effects) by as much both ways, and never under a Free
+/// Distort that does more than shift the box. A hidden effect counts too: the comparison doesn't
+/// show what it would draw.
+fn moves_of(st: &crate::import::ai::style::ArtStyle) -> Moves {
+    let params = |id: &'static str| st.effects.iter().filter(move |e| e.id == id).map(|e| &e.params);
+    let size = |p: &serde_json::Value, key: &str| p[key].as_f64().map(f64::abs);
+    Moves {
+        strokes: params("distort.twist").next().is_none() && !params("distort.transform").any(transform_measures),
+        stroke_outlines: params("distort.freeDistort").all(shifts_box)
+            && params("distort.transform").all(|p| {
+                let (h, v) = (size(p, "scaleH"), size(p, "scaleV"));
+                h == v && (h == Some(100.0) || p["strokes"].as_bool() == Some(true))
+            }),
+    }
+}
+
+/// [`look_alike`] for a group with drawn looks put back in it, which paints with solid colors only.
+/// A hidden one is compared with every object in it shown, as its drawn look is.
+fn put_back_alike(
+    put_back: &PutBack,
+    appearance: &Appearance,
+    look: &Node,
+    copies: (&HashSet<NodeId>, &HashSet<NodeId>),
+    hidden: bool,
+    layer: NodeId,
+) -> bool {
+    let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &Default::default() };
+    let mut spent = crate::import::ai::envelope::Spent::default();
+    let weighed = put_back.weighed(appearance, !look.visible);
+    let mut group = put_back.group.clone();
+    if !look.visible {
+        show_members(&mut group);
+    }
+    look_alike(&group, appearance, look, weighed.as_ref(), copies, hidden, layer, &shared, &[], &mut spent)
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
@@ -1725,7 +1842,7 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke
         _ => None,
     });
     let (Some((at, width)), None) = (varied.next(), varied.next()) else { return None };
-    WeighedStroke::new(object, appearance, at, vec![], width)
+    WeighedStroke::new(object, appearance, at, width)
 }
 
 /// Show every object in container `n`, at any depth.
@@ -2449,7 +2566,7 @@ pub(super) fn draws(n: &Node, hidden: &HashSet<NodeId>) -> bool {
 }
 
 /// [`draws`] for a drawn look, a hidden one with every object in it shown, as [`look_alike`] draws it.
-fn draws_as_shown(look: &Node, hidden: &HashSet<NodeId>) -> bool {
+pub(super) fn draws_as_shown(look: &Node, hidden: &HashSet<NodeId>) -> bool {
     draws_with(look, hidden, !look.visible)
 }
 
@@ -2610,6 +2727,29 @@ mod tests {
         place_character_patterns(&mut runs, to_type);
         assert_eq!(runs[0].style.fill, pattern(far));
         assert_eq!(runs[0].style.stroke, pattern(to_type * near));
+    }
+
+    /// A stroke with varying widths is weighed where the object's effects draw it, not where it would
+    /// be without them, and not over a shadow's pixels.
+    #[test]
+    fn a_varied_stroke_is_weighed_under_the_effects_that_reshape_it() {
+        let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 4.0);
+        stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)] });
+        let corners = serde_json::json!([[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1]]);
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let effects = vec![
+            effect("distort.freeDistort", serde_json::json!({ "corners": corners })),
+            effect("stylize.dropShadow", vectorcraft_effects::default_params("stylize.dropShadow").unwrap()),
+        ];
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects, ..Appearance::default() };
+        let varied = varied_stroke(&square(1, Paint::None), &appearance).expect("its widths show");
+        for n in [&varied.with, &varied.without] {
+            let ids: Vec<&str> = n.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["distort.freeDistort"]);
+        }
+        // Without it, the stroke is there unseen, so that an effect that outlines it draws the same.
+        let shows = |n: &Node| n.appearance.items.iter().map(|i| i.opacity()).collect::<Vec<_>>();
+        assert_eq!((shows(&varied.with), shows(&varied.without)), (vec![0.5], vec![0.0]));
     }
 
     /// A lone anchor, which a fill does not paint, does not move what the fill paints when the
@@ -2938,6 +3078,86 @@ mod tests {
             let look = Node::group(NodeId(2), art);
             let got = dashed_look(&slot, &look, appearance(contents_at), copies, String::new());
             assert_eq!(got.map(|d| (d.slot, d.look, d.characters)), characters.map(|c| (slot.id, look.id, c)), "{contents_at} {copies} {held}");
+        }
+    }
+
+    #[test]
+    fn an_object_that_is_not_read_is_found_at_any_depth_of_a_look() {
+        let look = Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(3), vec![square(2, Paint::None)]))]);
+        let unread = |id: u64| vec![(NodeId(9), vec![]), (NodeId(id), vec!["`Zz`".to_string()])];
+        assert_eq!([1, 2, 3, 4].map(|id| holds_unread(&look, &unread(id))), [true, true, true, false]);
+        assert!(!holds_unread(&look, &[]));
+    }
+
+    /// A style of `effects`, each its id and params, over no fills or strokes.
+    fn moving_style(effects: &[(&str, serde_json::Value)]) -> crate::import::ai::style::ArtStyle {
+        let effects = effects.iter().map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true });
+        crate::import::ai::style::ArtStyle { simple: true, effects: effects.collect(), ..Default::default() }
+    }
+
+    /// A Transform's params as they are read from a file, with Scale Strokes & Effects `strokes`.
+    fn transform(scale_h: f64, scale_v: f64, rotate: f64, strokes: bool) -> (&'static str, serde_json::Value) {
+        let params = serde_json::json!({
+            "scaleH": scale_h, "scaleV": scale_v, "moveH": 5.0, "moveV": 0.0, "rotate": rotate, "copies": 0, "reflectX": false,
+            "reflectY": false, "reference": 4, "objects": true, "patterns": false, "strokes": strokes,
+        });
+        ("distort.transform", params)
+    }
+
+    /// A stroke's outlines stand for it only where the effects scale the stroke as they scale the
+    /// outlines, however little the scale is.
+    #[test]
+    fn outlines_follow_effects_that_scale_strokes_as_the_art() {
+        let twist = ("distort.twist", serde_json::json!({"angle": 45.0}));
+        let corners = serde_json::json!([[0.1, 0.0], [1.1, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let still = serde_json::json!([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let shifted = serde_json::json!([[0.1, -0.2], [1.1, -0.2], [1.1, 0.8], [0.1, 0.8]]);
+        // The effects, then whether they are read over a live stroke, and over a stroke's outlines.
+        for (effects, strokes, outlines) in [
+            (vec![transform(95.0, 95.0, 0.0, false)], false, false),
+            (vec![transform(95.0, 95.0, 0.0, true)], false, true),
+            (vec![transform(95.0, 90.0, 0.0, true)], false, false),
+            (vec![transform(100.0, 95.0, 0.0, true)], false, false),
+            (vec![transform(-50.0, -50.0, 0.0, true)], false, true),
+            (vec![transform(-50.0, 50.0, 0.0, true)], false, true),
+            // At full size the width stays as it is either way.
+            (vec![transform(100.0, 100.0, 30.0, false)], false, true),
+            (vec![transform(-100.0, 100.0, 0.0, false)], false, true),
+            (vec![transform(100.0, 100.0, 0.0, false)], true, true),
+            (vec![twist.clone()], false, true),
+            // Free Distort leaves a live stroke as wide, and squeezes its outlines.
+            (vec![("distort.freeDistort", serde_json::json!({"corners": corners}))], true, false),
+            (vec![("distort.freeDistort", serde_json::json!({"corners": still}))], true, true),
+            (vec![("distort.freeDistort", serde_json::json!({"corners": shifted}))], true, true),
+            // One of several effects is enough.
+            (vec![transform(50.0, 50.0, 0.0, true), transform(95.0, 95.0, 0.0, false)], false, false),
+            (vec![twist.clone(), transform(95.0, 95.0, 0.0, false)], false, false),
+            (vec![transform(100.0, 100.0, 0.0, false), twist], false, true),
+        ] {
+            let moves = moves_of(&moving_style(&effects));
+            assert_eq!((moves.strokes, moves.stroke_outlines), (strokes, outlines), "{effects:?}");
+        }
+    }
+
+    /// A stroked member's look goes back in a group under a Transform that scales strokes, not under
+    /// one that leaves them as wide, not in a brush's art, and not where the group's own drawn look
+    /// has more than solid colors.
+    #[test]
+    fn member_looks_go_back_only_where_the_group_can_be_read_with_them() {
+        let blue = || square(11, Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)));
+        let stroke = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+        let member = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), stroke);
+        let group = Node::group(NodeId(2), vec![Arc::new(member.clone())]);
+        let gradient = square(12, Paint::Gradient(Box::new(vectorcraft_color::gradient::GradientPaint::new(Gradient::default()))));
+        let (plain, graded) = (Node::group(NodeId(20), vec![blue()]), Node::group(NodeId(21), vec![blue(), gradient]));
+        for (look, strokes, in_brush_art, back) in
+            [(&plain, true, false, true), (&plain, false, false, false), (&plain, true, true, false), (&graded, true, false, false)]
+        {
+            let mut looks = MemberLooks::new(super::super::member_looks::MAX_WORK);
+            looks.keep(&member, Node::group(NodeId(10), vec![blue()]));
+            let put_back = with_member_looks(&mut looks, &group, look, &moving_style(&[transform(95.0, 95.0, 0.0, strokes)]), in_brush_art);
+            let ids: Option<Vec<u64>> = put_back.map(|p| p.group.children().into_iter().flatten().map(|c| c.id.0).collect());
+            assert_eq!(ids, back.then(|| vec![10]), "look {}, strokes {strokes}, brush art {in_brush_art}", look.id.0);
         }
     }
 

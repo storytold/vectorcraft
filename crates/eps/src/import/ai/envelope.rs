@@ -661,39 +661,52 @@ const MIN_WIDTH_PIXELS: f64 = 2.0;
 
 /// The variable-width stroke of an object compared with its drawn look, or the stroke of type with
 /// dashes aligned to corners: the differences are weighed against the pixels where it shows, so the
-/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's.
+/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's. A group
+/// with drawn looks put back in it is weighed against those looks the same way
+/// (`read::member_looks`): then they are what `with` has and `without` doesn't paint, under the
+/// group's effects, and `least` is infinite.
 pub(super) struct WeighedStroke {
-    /// The object, shown, with its fills and strokes, this stroke without arrowheads and at half its
+    /// The object, shown, with its fills and strokes and only the effects of its own that reshape it,
+    /// so that the stroke is where they draw it, this stroke without arrowheads and at half its
     /// opacity, so that one too faint for its edges to be compared doesn't show.
-    with: Node,
-    /// The same without this stroke.
-    without: Node,
+    pub(super) with: Node,
+    /// The same with this stroke at no opacity.
+    pub(super) without: Node,
     /// The shortest length of the stroke that must show: its width where it is widest and, when its
     /// dashes are what is compared, its shortest dash and gap ([`shortest_dash`]).
-    least: f64,
+    pub(super) least: f64,
 }
 
 impl WeighedStroke {
-    /// Item `at` of `appearance`, a stroke, on `object` under the object effects `effects`, or
-    /// `None` when `least`, scaled as the Transforms of the stroke and of `appearance` scale it, would
-    /// not show even with nothing past the object in the comparison ([`Self::shows_at`]).
-    pub(super) fn new(object: &Node, appearance: &Appearance, at: usize, effects: Vec<Effect>, least: f64) -> Option<Self> {
+    /// Item `at` of `appearance`, a stroke, on `object`, or `None` when `least`, scaled as the
+    /// Transforms of the stroke and of `appearance` scale it, would not show even with nothing past
+    /// the object in the comparison ([`Self::shows_at`]).
+    pub(super) fn new(object: &Node, appearance: &Appearance, at: usize, least: f64) -> Option<Self> {
         let AppearanceItem::Stroke(stroke) = appearance.items.get(at)? else { return None };
         let least = least * strokes_scale(stroke.effects.iter().chain(&appearance.effects));
+        // Effects that reshape the object stay: one that makes it smaller leaves fewer pixels to weigh
+        // the differences against. A glow or shadow doesn't: its pixels aren't the stroke's. Without
+        // the raster effects, the Transform effects keep the reference points they have with them.
+        let mut pinned = object.clone();
+        pinned.appearance = appearance.clone().into();
+        vectorcraft_effects::pin_transforms(&mut pinned);
+        let effects: Vec<Effect> = pinned.appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
         // Its arrowheads don't take its widths or dashes. At half its opacity, it shows only where
-        // the comparison also tells a pixel it half covers from one it leaves.
-        let painted = |shown: bool| {
+        // the comparison also tells a pixel it half covers from one it leaves. At none it is still
+        // there for an effect that outlines the object's stroke, which gives the other paints one
+        // shape with and without it.
+        let painted = |share: f32| {
             let mut appearance = Appearance { effects: effects.clone(), ..appearance.clone() };
             if let Some(AppearanceItem::Stroke(s)) = appearance.items.get_mut(at) {
-                (s.start_arrow, s.end_arrow, s.visible) = (None, None, shown);
-                s.opacity /= 2.0;
+                (s.start_arrow, s.end_arrow) = (None, None);
+                s.opacity *= share;
             }
             let mut node = object.clone();
             node.appearance = appearance.into();
             (node.visible, node.opacity, node.blend) = (true, 1.0, BlendMode::Normal);
             node
         };
-        let stroke = Self { with: painted(true), without: painted(false), least };
+        let stroke = Self { with: painted(0.5), without: painted(0.0), least };
         let scale = compare_scale(stroke.with.visual_bounds()?);
         stroke.shows_at(scale).then_some(stroke)
     }
@@ -737,12 +750,7 @@ fn dashed_stroke(text: &Node, appearance: &Appearance) -> Option<WeighedStroke> 
     });
     let (Some((at, s)), None) = (aligned.next(), aligned.next()) else { return None };
     let width = s.width * s.profile.as_ref().map_or(1.0, |p| p.widest());
-    // Without the raster effects, the Transform effects keep the reference points they have with them.
-    let mut pinned = text.clone();
-    pinned.appearance = appearance.clone().into();
-    vectorcraft_effects::pin_transforms(&mut pinned);
-    let effects = pinned.appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
-    WeighedStroke::new(text, appearance, at, effects, width.min(shortest_dash(s)))
+    WeighedStroke::new(text, appearance, at, width.min(shortest_dash(s)))
 }
 
 /// How much the Transforms among `effects`, in order, scale a stroke's width and dashes: the mean

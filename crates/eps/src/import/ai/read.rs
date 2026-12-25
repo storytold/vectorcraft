@@ -163,6 +163,7 @@ mod document;
 mod graph;
 mod legacy_object;
 mod masks;
+mod member_looks;
 mod on_path;
 mod ops;
 mod raster;
@@ -811,6 +812,9 @@ struct Reader<'a> {
     /// How much more work this import may do comparing colors with drawn looks
     /// ([`super::brush::MAX_LOOK_COMPARISONS`]).
     look_comparisons: usize,
+    /// The drawn looks of the objects read live in the object on `%_` lines being read
+    /// ([`member_looks`]).
+    member_looks: member_looks::MemberLooks,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1197,6 +1201,7 @@ impl<'a> Reader<'a> {
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
             look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
+            member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             defs_only: false,
             warped_type: Vec::new(),
             dashed_type: Vec::new(),

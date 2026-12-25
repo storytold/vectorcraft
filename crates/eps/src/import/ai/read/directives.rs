@@ -1021,8 +1021,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
-    /// checking envelopes, aligned dashes and the colors of drawn looks, and listing the type beside
-    /// type that lost its look
+    /// checking envelopes, aligned dashes, the colors of drawn looks and groups with drawn looks put
+    /// back in them, and listing the type beside type that lost its look
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.type_beside = self.type_beside;
@@ -1031,6 +1031,7 @@ impl<'a> Reader<'a> {
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
         sub.look_comparisons = self.look_comparisons;
+        sub.member_looks.left = self.member_looks.left;
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -1041,6 +1042,7 @@ impl<'a> Reader<'a> {
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
         self.look_comparisons = sub.look_comparisons;
+        self.member_looks.left = sub.member_looks.left;
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
