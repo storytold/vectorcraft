@@ -221,6 +221,9 @@ struct Builder<'a> {
     steps: usize,
     /// Art still allowed in those steps ([`step_size`]). Starts at `Limits::max_geometry`.
     step_art: usize,
+    /// Blends read so far, with or without their steps. A blend whose objects add to it holds
+    /// another one.
+    blends: usize,
     notes: BTreeMap<String, usize>,
     // Cache only local data by source record. Parent transforms and style overrides
     // are applied separately on each visit. Record sizes are charged by the parser.
@@ -267,6 +270,7 @@ impl<'a> Builder<'a> {
             geometry: limits.max_geometry,
             steps: MAX_STEPS,
             step_art: limits.max_geometry,
+            blends: 0,
             notes: BTreeMap::new(),
             frames: HashMap::new(),
             fonts: HashMap::new(),
@@ -472,6 +476,8 @@ impl<'a> Builder<'a> {
             Step::Blend { lists: [objects, first, last], steps } => {
                 let objects = self.list(objects);
                 self.spend_work(objects.len())?;
+                self.blends = self.blends.saturating_add(1);
+                let blends = self.blends;
                 let mut ends = [Vec::new(), Vec::new()];
                 let mut between = Vec::new();
                 for (i, &id) in objects.iter().enumerate() {
@@ -495,8 +501,10 @@ impl<'a> Builder<'a> {
                 }
                 let [mut out, last] = ends;
                 // The files that were checked blend two objects made of the same parts. How the steps
-                // of other blends are made is not known.
-                let size = if objects.len() == 2 && has_art(&out) { step_size(&out, &last) } else { None };
+                // of other blends are made is not known. A blend left without its steps looks like plain
+                // objects here, so blends inside this one are counted.
+                let nested = self.blends != blends;
+                let size = if objects.len() == 2 && !nested && has_art(&out) { step_size(&out, &last) } else { None };
                 match steps.zip(size) {
                     Some((steps, size)) => {
                         if self.spend_steps(steps, size) {
@@ -1969,7 +1977,8 @@ mod tests {
     /// A blend of two paths (record 11), one between two paths and one path (12), one of three
     /// objects (13), one without a step count (14), one that lost its last object (15), one between
     /// the first blend and a path (17), and one of two groups of two paths (19). The groups are
-    /// empty, so the stored copies of their paths stand in for them.
+    /// empty, so the stored copies of their paths stand in for them. Then a blend between two blends
+    /// without a step count (21), and one between two groups that hold such a blend (25).
     fn blends() -> RawFile {
         let path = |x| {
             let node = |a| crate::records::Node3 { a, cin: a, cout: a };
@@ -1995,6 +2004,12 @@ mod tests {
             Rec::Blend { lists: [16, 0, 0], steps: Some(4) },
             Rec::List { ids: vec![7, 7] },
             Rec::Blend { lists: [18, 5, 4], steps: Some(6) },
+            Rec::List { ids: vec![14, 14] },
+            Rec::Blend { lists: [20, 0, 0], steps: Some(4) },
+            Rec::List { ids: vec![14] },
+            Rec::Group { style: 0, elements: 22, xform: 0, clip: false },
+            Rec::List { ids: vec![23, 23] },
+            Rec::Blend { lists: [24, 0, 0], steps: Some(4) },
         ];
         RawFile { version: 9, names: vec![], block_id: 0, props_id: 0, fallback: None, recs }
     }
@@ -2022,6 +2037,8 @@ mod tests {
             (15, "1", Some(without)),
             (17, "5(1 2) 3", Some(without)),
             (19, "6([3 1] [1 2])", None),
+            (21, "1 2 1 2", Some(without)),
+            (25, "[1 2] [1 2]", Some(without)),
         ] {
             let mut builder = Builder::new(&file, &Limits::default());
             let items = builder.one(id, IDENTITY).expect("blend");
