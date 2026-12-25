@@ -1,4 +1,5 @@
-//! The pictures in the text of a placed Word document ([`super::docx`]), as inline graphics.
+//! The pictures in the text of a placed Word document ([`super::docx`], [`super::doc`]), as inline
+//! graphics.
 //!
 //! Each picture is one character of the text ([`TextRun::inline`]) that shows a symbol of the
 //! document, named "Picture", "Picture 2" and so on. The symbol holds the picture at the size the
@@ -17,7 +18,7 @@ use std::sync::Arc;
 
 use craft_geom::Size;
 use vectorcraft_doc::text::{INLINE_MAX_SCALE, LEADING};
-use vectorcraft_doc::{CharStyle, DocSetup, InlineArt, ParaStyle, Symbol, TextRun};
+use vectorcraft_doc::{CharPosition, CharStyle, DocSetup, InlineArt, ParaStyle, Symbol, TextRun};
 
 use super::{Affine, Document, Loaded, Node, NodeKind, Rect, Result, build, clip_path, placed};
 use crate::cmd::docsetup::position_in;
@@ -121,6 +122,14 @@ impl Pictures {
         }
         Ok(())
     }
+}
+
+/// The inline graphic of a picture among text of the formatting `style`, which raises or lowers it
+/// and draws no line through or under it. Its size and symbol are known when it is placed.
+pub(super) fn run(style: CharStyle) -> TextRun {
+    let art = InlineArt { baseline_shift: style.baseline_shift, ..InlineArt::new("") };
+    let plain = CharPosition::Normal;
+    TextRun::inline(art, CharStyle { baseline_shift: 0.0, underline: false, strikethrough: false, small_caps: None, position: plain, ..style })
 }
 
 /// How far the characters and pictures of each paragraph of `runs` reach below the baseline at most,
