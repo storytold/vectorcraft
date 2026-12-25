@@ -211,6 +211,10 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 unreachable = "deny"
+# A `while` that compares floats can run for billions of passes, or never end once its step no longer
+# changes the value. Count the passes, or allow the loop with what bounds it. A nursery lint: check its
+# hits when the toolchain moves.
+while_float = "deny"
 
 # Workspace crates keep line tables, so panics and backtraces name file and line; dependencies
 # carry no debug info. Full debug info would make the dev target dir several times larger.
@@ -246,6 +250,9 @@ skrifa = { git = "https://github.com/storytold/craft-libs", rev = "af3bf05e98b7d
 # usvg 0.48.1 (craft-svg, resvg, vectorcraft-svg) that lists a drawing's gradients, patterns, clip paths, masks and
 # filters in time that grows with their number (craft-libs vendor/usvg). `cargo xtask pdf-deps` checks that it is used.
 usvg = { git = "https://github.com/storytold/craft-libs", rev = "af3bf05e98b7dc071eef414028e6d8e10d38d192" }
+# simplecss 0.2.2 (usvg, vectorcraft-svg) that reads long styles in time that grows with their length and tells when a
+# sheet has more rules and declarations than it keeps (craft-libs vendor/simplecss).
+simplecss = { git = "https://github.com/storytold/craft-libs", rev = "af3bf05e98b7dc071eef414028e6d8e10d38d192" }
 # The egui family at craft::egui_fork::REV: it contains storytold/egui#127 (axis and feature tags given as bytes that
 # no longer panic when a font's tag breaks the OpenType tag rules, #12440).
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
