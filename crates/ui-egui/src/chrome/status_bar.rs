@@ -1352,6 +1352,22 @@ mod tests {
         assert_eq!(app.ui.engine_prefs["rotationAngleTicks"], json!(true), "the preferences to save hold the choice");
     }
 
+    /// In another language too, the Smart Guides menu's button is named by the label it shows and a word more, which tells
+    /// it from the Smart Guides toggle.
+    #[test]
+    fn the_smart_guides_menu_s_name_starts_with_its_label_in_german() {
+        use crate::i18n::LangExt as _;
+        crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+        let label = tl!("Smart Guides");
+        let panel = settled_status_bar();
+        let names: Vec<String> =
+            panel.read_out().iter().filter_map(|entry| entry.split_once("(Button)) ")).map(|(_, name)| name.to_owned()).collect();
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_ne!(label, "Smart Guides", "the label is translated");
+        assert_eq!(names.iter().filter(|name| *name == label).count(), 1, "the toggle: {names:?}");
+        assert_eq!(names.iter().filter(|name| name.starts_with(&format!("{label} "))).count(), 1, "the menu's button: {names:?}");
+    }
+
     /// Construction Guide Angles in the Smart Guides menu opens a submenu with the set in use checked, and a row of it sets
     /// the preference. Its row is dimmed while Construction Guides is off.
     #[test]

@@ -214,12 +214,16 @@ impl SnapMenu {
     /// Shows the menu and the button that opens it, with the rows checked as `checks` has them. Returns the command
     /// and params of the row chosen.
     pub(super) fn show(self, checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
-        // The status bar also has a Smart Guides switch, so the menu's button has a name of its own.
+        // The status bar also has a Smart Guides switch, so the menu's button has a name of its own, which starts with
+        // the label it paints in every language.
         let (name, label, icon) = match self {
-            SnapMenu::SmartGuides => (tl!("Smart Guides Options"), tl!("Smart Guides"), IconId::new("dc-smart-guides")),
-            SnapMenu::Snapping => (tl!("Snapping"), tl!("Snapping"), IconId::new("dc-snapping")),
+            SnapMenu::SmartGuides => {
+                let label = tl!("Smart Guides");
+                (format!("{label} {}", tl!("Options")), label, IconId::new("dc-smart-guides"))
+            }
+            SnapMenu::Snapping => (tl!("Snapping").to_string(), tl!("Snapping"), IconId::new("dc-snapping")),
         };
-        let button = Button::new(name).painted(label).icon(icon).trailing_icon(IconId::new("chevron-down")).show(ui);
+        let button = Button::new(name.clone()).painted(label).icon(icon).trailing_icon(IconId::new("chevron-down")).show(ui);
         let mut ran = None;
         Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
             ran = match self {

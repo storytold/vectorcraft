@@ -223,6 +223,13 @@ fn construction_guide_angles_sets_the_preference_and_checks_the_set_in_use() {
     assert!(!app.session.prefs.construction_guides);
     assert_eq!(super::state::shown_state(&app, id, params), Some((false, Some(false))), "dimmed, and the check stays readable");
     assert_eq!(super::why_off(&app, id), Some(Some("turn on Construction Guides first".into())));
+    // A shortcut of a dimmed row runs it too: it says why and changes nothing.
+    for params in [params.clone(), json!({})] {
+        app.ui.status.clear();
+        invoke(&mut app, id, params.clone());
+        assert!(app.ui.status.contains("turn on Construction Guides first"), "{params}: {}", app.ui.status);
+        assert_eq!(app.session.prefs.construction_angles, "30° Angles", "{params}");
+    }
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 }
 

@@ -473,6 +473,11 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         let _ = app.run("ui.paramDialog", json!({"command": id, "label": "Snapping Preset", "params": {"preset": preset}}));
         return true;
     }
+    // A shortcut also runs a dimmed row: a set of angles says why it can't be chosen and stays as it is.
+    if let Some(why) = super::smart_guides::off_reason(&app.session.prefs, id) {
+        app.status(why);
+        return true;
+    }
     // Construction Guide Angles with no set, as the command palette and a toolbar button run it, asks for the set the
     // same way.
     if id == super::smart_guides::ANGLES && p.as_object().is_none_or(|o| o.is_empty()) {
