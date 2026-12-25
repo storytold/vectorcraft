@@ -12844,13 +12844,17 @@ With `repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBo
 `repeaterExtent` given to the transform it repeats, else to each Repeater's option.
 A new Repeater whose call and starting settings do not give the option starts with the preference
 `repeaterResizeChangesCount`. A Repeater from a file saved before the option existed has none: it follows that
-preference, and `info` reports the preference, until the first stretch, changed option or pasted geometry gives it the
-preference's value as its own in the same undo step. A stretch with `repeaterExtent`, one with
+preference, and `info` reports the preference, until a change gives it an option of its own in the same undo step. An
+explicit `resizeChangesCount`, or pasted or applied geometry that holds the option, gives it that value. Any other
+changed option or geometry, and the first stretch that follows the preference, give it the preference's value. A
+stretch while it has another geometry or a template, a stretch with `repeaterExtent`, one with
 `object.setBounds` to 0, and `object.setLength` leave it without one. The transform commands take
 `repeaterExtentDefault`, and `object.repeater.options` and the geometry apply and paste commands take
 `resizeChangesCountDefault`, in place of the preference for such a Repeater, and the journal records them. A replayed
-step without `repeaterExtentDefault`, or a stretch that a running filter plug-in calls without it, scales such a
-Repeater whole and leaves it without the option. A stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
+step, or a stretch that a running filter plug-in calls, with neither `repeaterExtent` nor `repeaterExtentDefault` scales
+such a Repeater whole and leaves it without the option. With `repeaterExtent: true` it resizes the boundary, as in any
+other call. A replayed or plug-in change of its options or geometry without `resizeChangesCountDefault` also leaves it
+without the option, unless the change brings one. A stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
 turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
 shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
 and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch is refused and changes
@@ -17091,8 +17095,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   made outside the dialog while Preview is on have their own undo steps and survive Cancel.
 - `repeaterResizeChangesCount` (Repeater panel › Resize Changes Copy Count with no Repeater selected, off by default):
   what new Repeaters start with as their own `resizeChangesCount` option, which the same checkbox changes for a selected
-  Repeater. A Repeater that a running filter plug-in makes starts without the option. A Repeater
-  saved before the option existed follows the preference until its first change. On, a stretch of a Repeater with Grid
+  Repeater. A Repeater that a running filter plug-in makes starts without the option unless the call gives
+  `resizeChangesCount` or its `data` holds the option. A Repeater saved before the option existed follows the preference
+  until a change gives it an option of its own (see `object.repeater.make`). On, a stretch of a Repeater with Grid
   geometry and no template, along the page's axes or a turned bounding box's, resizes only its boundary, so its copies
   and its own strokes and effects keep their size and more or fewer copies fit (see `object.repeater.make`). Off, the
   whole Repeater scales, copies included. A search in Preferences lists it with a button that applies the changes made in
