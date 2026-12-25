@@ -201,6 +201,28 @@ fn distribute_spacing_makes_the_gaps_equal() {
     assert_eq!(corners(&s), [(-70.0, 0.0), (150.0, 40.0), (330.0, 10.0)], "gaps of 120, artboard 1 in place");
 }
 
+#[test]
+fn distribute_spacing_between_locked_artboards() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+    for x in [32, 100, 172, 260] {
+        s.execute("artboard.new", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+    }
+    for i in [0, 2, 4] {
+        s.execute("artboard.setProps", &json!({"index": i, "locked": true})).unwrap();
+    }
+    let before = corners(&s);
+    let steps = undo_steps(&s);
+    let p = json!({"indices": [0, 1, 2, 3, 4], "betweenLocked": true});
+    assert_eq!(s.execute("artboard.distributeSpacing", &p).unwrap(), json!({"moved": [1, 3]}));
+    assert_eq!(corners(&s), [(0.0, 0.0), (50.0, 0.0), (100.0, 0.0), (180.0, 0.0), (260.0, 0.0)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(s.execute("artboard.distributeSpacing", &p).unwrap(), json!({"moved": []}));
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(corners(&s), before);
+}
+
 /// A value outside what a param takes is an error, and nothing changes.
 #[test]
 fn bad_params_are_errors() {
