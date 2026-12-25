@@ -7103,6 +7103,11 @@ mod tests {
             doc.symbols.push(crate::Symbol { name: name.into(), art, dynamic: false });
         }
         let show = |symbol: &str, xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        let stretched = Affine::scale_non_uniform(100.0, 0.5);
+        let both = vec![Arc::new(show("Tall", Affine::scale(2.0))), Arc::new(show("Grid", Affine::scale_non_uniform(-1.0, 0.5)))];
+        for (name, art) in [("Tall", show("Column", stretched)), ("Both", Node::group(NodeId(5), both))] {
+            doc.symbols.push(crate::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
         let drawn_boxes = || doc.symbol_boxes().quick().with_drawn_envelopes();
 
         // The flipped Grid lays its tiles out to the right again, past its placed box, which ends at 0.
@@ -7120,8 +7125,11 @@ mod tests {
         assert!(far.is_finite() && far.x1 > 1.79e308, "{far:?}");
         // Here the stretch spaces the tiles about 7.07e307 apart, so the third is at about 1.41e308 and
         // the fourth overflows.
-        let tall = show("Column", Affine::scale_non_uniform(100.0, 0.5)).geometric_bounds_with(&drawn_boxes()).unwrap();
+        let tall = show("Column", stretched).geometric_bounds_with(&drawn_boxes()).unwrap();
         assert!(tall.is_finite() && tall.y1 > 1.41e308, "{tall:?}");
+        // In one symbol, the overflowing column leaves the reach of the flipped Grid beside it.
+        let both = show("Both", Affine::IDENTITY).geometric_bounds_with(&drawn_boxes()).unwrap();
+        assert!(both.is_finite() && both.x1 > 1.4e307, "{both:?}");
     }
 
     #[test]

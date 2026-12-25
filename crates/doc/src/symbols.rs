@@ -2636,7 +2636,8 @@ fn leaves_frame(art: &Node, symbols: &SymbolBoxes) -> bool {
 fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
     let frame = symbols.measuring_frames(|| art.geometric(Some(symbols))).filter(finite)?;
-    let geometric = shown.geometric(Some(symbols)).filter(finite).unwrap_or(frame);
+    // One object whose box overflows does not take away what the others draw past their frames.
+    let geometric = shown.geometric(Some(symbols)).map_or(frame, with_finite_sides);
     let visual = shown.visual(Some(symbols)).filter(finite).map_or(geometric, |v| v.union(geometric));
     let reach = crate::live::max_outset_turned(std::slice::from_ref(shown), Some(symbols), true);
     let char_reach = crate::live::max_char_reach(shown, symbols);
