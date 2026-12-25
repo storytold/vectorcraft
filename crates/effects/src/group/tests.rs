@@ -6957,6 +6957,24 @@ fn a_member_without_points_is_charged_to_a_placement_once() {
     }
 }
 
+/// Once a compound shape has no room left for symbol art, it places no more of it to look at whether a
+/// member had geometry, and it has no area.
+#[test]
+fn a_compound_shape_past_its_symbol_art_places_no_more_of_it() {
+    let calls = std::cell::Cell::new(0);
+    let hook = |_: &Node| {
+        calls.set(calls.get() + 1);
+        Some(Node::path(NodeId(4), PathData::default(), black()))
+    };
+    let mut shape = Node::group(NodeId(10), (1..=3).map(|id| Arc::new(instance_of(id, "s"))).collect());
+    shape.extras_mut().compound_shape = true;
+    let nodes = SymbolNodes::default();
+    nodes.restart_with(0);
+    let area = compound_shape_area_in(None, &shape, Some(&hook), &nodes);
+    assert!(area.is_none() && nodes.spent());
+    assert_eq!(calls.get(), 1, "only the first instance is placed, which spends the room");
+}
+
 /// A fill whose Transform copies each carry a shadow keeps both effects on the result.
 #[test]
 fn a_fill_effect_that_copies_its_shadow_stays_on_the_result() {
