@@ -1370,8 +1370,8 @@ impl Item {
             Self::Theme(_) => ItemKind::ColorTheme,
             Self::Gradient(_) => ItemKind::Gradient,
             Self::Pattern(..) => ItemKind::Pattern,
-            Self::Style(true, _) => ItemKind::ParaStyle,
-            Self::Style(false, _) => ItemKind::CharStyle,
+            Self::Style(true, ..) => ItemKind::ParaStyle,
+            Self::Style(false, ..) => ItemKind::CharStyle,
             Self::Text(_) => ItemKind::Text,
         }
     }
