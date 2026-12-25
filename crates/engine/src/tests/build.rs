@@ -9953,21 +9953,23 @@ fn tracing_again_takes_the_text_wrap_left_on_the_hidden_image() {
 }
 
 /// Make, Options and Release on a tracing take the options off its hidden image, so tracing again
-/// does not bring them back.
+/// does not bring them back. So do Make and Options with the options that the tracing has already.
 #[test]
 fn text_wrap_commands_on_a_tracing_clear_its_hidden_image() {
     let made = vectorcraft_doc::TextWrap { offset: 3.0, invert: false };
-    for (command, expected) in [("make", Some(made)), ("options", Some(made)), ("release", None)] {
+    let cases = [("make", None, Some(made)), ("make", Some(made), Some(made)), ("options", None, Some(made)), ("options", Some(made), Some(made))];
+    for (command, before, expected) in cases.into_iter().chain([("release", None, None), ("release", Some(made), None)]) {
         let mut s = session();
         let img = image_doc(&mut s);
         let g = NodeId(s.execute("imageTrace.make", &json!({"id": img.0})).unwrap()["id"].as_u64().unwrap());
         s.edit("t", |d, _| {
             d.node_mut(img).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 9.0, invert: true });
+            d.node_mut(g).unwrap().extras_mut().wrap = before;
             Ok(())
         })
         .unwrap();
         s.execute(&format!("object.textWrap.{command}"), &json!({"ids": [g.0], "offset": 3})).unwrap();
-        assert_eq!((node(&s, g).extras().wrap, node(&s, img).extras().wrap), (expected, None), "{command}");
+        assert_eq!((node(&s, g).extras().wrap, node(&s, img).extras().wrap), (expected, None), "{command}, {before:?} before");
         let again = NodeId(s.execute("imageTrace.make", &json!({"id": g.0})).unwrap()["id"].as_u64().unwrap());
         assert_eq!((node(&s, again).extras().wrap, node(&s, img).extras().wrap), (expected, None), "{command}, traced again");
     }

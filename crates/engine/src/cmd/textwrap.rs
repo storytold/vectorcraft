@@ -157,7 +157,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(EngineError::Other("layers can't be wrap objects".into()));
             }
         }
-        let changed = objects.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap != Some(w)))
+        let changed = objects.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap != Some(w) || image_holds_wrap(n)))
             || text.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some()));
         (objects, text, changed)
     };
@@ -220,7 +220,8 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     let w = wrap_param(p, current, "object.textWrap.options")?;
     let changed = {
         let d = &s.doc()?.doc;
-        ids.iter().any(|i| d.node(*i).is_some_and(|n| !matches!(n.kind, NodeKind::Layer { .. }) && n.extras().wrap != Some(w)))
+        let differs = |n: &Node| !matches!(n.kind, NodeKind::Layer { .. }) && (n.extras().wrap != Some(w) || image_holds_wrap(n));
+        ids.iter().any(|i| d.node(*i).is_some_and(differs))
     };
     if !changed {
         return Ok(json!({ "offset": w.offset, "invert": w.invert }));
@@ -876,14 +877,15 @@ mod tests {
     }
 
     /// Break Link gives the instance's text wrap to the symbol's art. Art too large to take it keeps
-    /// the text wrap it has in the symbol.
+    /// the text wrap it has in the symbol. The group around the art of a see-through instance has the
+    /// text wrap, and the art in it has none.
     #[test]
     fn symbol_art_too_large_for_the_text_wrap_of_its_instance_keeps_its_own() {
         use craft_geom::Affine;
         use vectorcraft_doc::{Appearance, Node, Symbol, TextWrap, text::MAX_TAKEN_WRAP};
 
         let (outer, own) = (TextWrap { offset: 9.0, invert: true }, TextWrap::default());
-        for (anchors, expected) in [(100, outer), (MAX_TAKEN_WRAP, own)] {
+        for (anchors, opacity, expected) in [(100, 1.0, outer), (100, 0.5, outer), (MAX_TAKEN_WRAP, 1.0, own), (MAX_TAKEN_WRAP, 0.5, own)] {
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 600, "height": 600}));
             s.edit("Add", |d, sel| {
@@ -892,6 +894,7 @@ mod tests {
                 d.symbols.push(Symbol { name: "Big".into(), dynamic: false, art: std::sync::Arc::new(art) });
                 let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Big".into(), xf: Affine::IDENTITY });
                 instance.extras_mut().wrap = Some(outer);
+                instance.opacity = opacity;
                 let layer = d.default_layer();
                 sel.set([d.insert(layer, 0, instance)?]);
                 Ok(())
@@ -899,8 +902,11 @@ mod tests {
             .unwrap();
             run(&mut s, "symbol.breakLink", json!({}));
             let made = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
-            assert!(matches!(made.kind, NodeKind::Path { .. }), "{anchors} anchors");
-            assert_eq!(made.extras().wrap, Some(expected), "{anchors} anchors");
+            let name = format!("{anchors} anchors, opacity {opacity}");
+            assert_eq!(made.children().map(Vec::len), (opacity < 1.0).then_some(1), "{name}");
+            let mut wraps = vec![];
+            made.walk(&mut |n| wraps.extend(n.extras().wrap.map(|w| (n.id, w))));
+            assert_eq!(wraps, [(made.id, expected)], "{name}");
         }
     }
 
@@ -929,6 +935,49 @@ mod tests {
             let mut wraps = vec![];
             made.walk(&mut |n| wraps.extend(n.extras().wrap.map(|_| n.id)));
             assert_eq!(wraps, wrapped.then_some(made.id).into_iter().collect::<Vec<_>>(), "{anchors} anchors");
+        }
+    }
+
+    /// Expand Appearance of a group whose Transform effect copies its shadow with it makes a group of
+    /// each copy. The group around the copies has the text wrap and the copies have none, so Release
+    /// on it gives the type its lines back. When the copies are past the limit together and each one is
+    /// under it, none of them has the text wrap either.
+    #[test]
+    fn expanded_copies_of_a_group_have_its_text_wrap_once() {
+        use vectorcraft_doc::{Appearance, Effect, Node, TextWrap, text::MAX_TAKEN_WRAP};
+
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let wrap = TextWrap::default();
+        for (anchors, wrapped) in [(100, true), (MAX_TAKEN_WRAP / 2, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let t = area_type(&mut s);
+            let plain = lines(&s, t);
+            s.edit("Add", |d, sel| {
+                let path = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
+                let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(path)]);
+                group.extras_mut().wrap = Some(wrap);
+                group.appearance.effects = vec![
+                    effect("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0})),
+                    effect("distort.transform", json!({"moveV": 100, "copies": 2})),
+                ];
+                let layer = d.default_layer();
+                sel.set([d.insert(layer, 1, group)?]);
+                Ok(())
+            })
+            .unwrap();
+            assert_ne!(lines(&s, t), plain, "{anchors} anchors: before");
+
+            run(&mut s, "effect.expandAppearance", json!({}));
+            let (ids, wraps) = above_type(&s);
+            let [made] = ids.as_slice() else { panic!("{anchors} anchors: one object, got {ids:?}") };
+            assert_eq!(s.doc().unwrap().doc.node(NodeId(*made)).unwrap().children().map(Vec::len), Some(3), "{anchors} anchors");
+            assert_eq!(wraps, wrapped.then_some((*made, wrap)).into_iter().collect::<Vec<_>>(), "{anchors} anchors");
+            assert_eq!(lines(&s, t) != plain, wrapped, "{anchors} anchors: after");
+            if wrapped {
+                run(&mut s, "object.textWrap.release", json!({"ids": [made]}));
+                assert_eq!(lines(&s, t), plain, "{anchors} anchors: released");
+            }
         }
     }
 
