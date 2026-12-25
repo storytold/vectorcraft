@@ -4364,6 +4364,13 @@ fn the_question_about_an_image_file_is_about_its_image() {
     // A header that reads as one of a known version, still without a transform.
     let mut empty = broken_cmyk_icc();
     empty[8] = 4;
+    // A press profile without its tables from Lab to inks, so a TIFF's inks can't show through it.
+    let mut one_way = press.clone();
+    let tags = u32::from_be_bytes(one_way[128..132].try_into().unwrap()) as usize;
+    for tag in one_way[132..132 + tags * 12].chunks_exact_mut(12).filter(|tag| tag.starts_with(b"B2A")) {
+        tag[0] = b'x';
+    }
+    assert!(one_way != press && !cms::IccProfile::from_bytes(None, &one_way).unwrap().usable());
     let name_of = |icc: &[u8]| Some(cms::IccProfile::from_bytes(None, icc).unwrap().name);
     let (mismatch, missing) = (ProfileIssue::Mismatch, ProfileIssue::Missing);
     for (name, bytes, want) in [
@@ -4390,6 +4397,7 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("plain.tif", magenta_cmyk_tiff(None), Some((missing, Cmyk, None, "leave"))),
         ("broken.tif", magenta_cmyk_tiff(Some(&broken_cmyk_icc())), Some((missing, Cmyk, None, "leave"))),
         ("empty.tif", magenta_cmyk_tiff(Some(&empty)), Some((missing, Cmyk, None, "leave"))),
+        ("one-way.tif", magenta_cmyk_tiff(Some(&one_way)), Some((missing, Cmyk, None, "leave"))),
         ("see-through.tif", see_through, None),
         ("thumbnail.tif", after_a_thumbnail(untagged_tiff), Some((missing, Rgb, None, "assignWorking"))),
         ("wide-thumbnail.tif", after_a_thumbnail(green_tiff(&wide)), Some((mismatch, Rgb, name_of(&wide), "convert"))),
