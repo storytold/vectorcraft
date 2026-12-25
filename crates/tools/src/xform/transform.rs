@@ -10,7 +10,8 @@
 //! centre, and the pointer snaps as a drawn point does (Smart Guides: the other
 //! objects' anchors, centres and edges; or the grid, pixels, Snap to Point), so a corner dragged
 //! onto another object's anchor scales exactly onto it. Scale stretches along the bounding box's
-//! own width and height, turned with rotated objects until Reset Bounding Box; Reflect's default
+//! own width and height, turned with rotated objects until Reset Bounding Box, and Shear slants
+//! along whichever of the two the drag follows; Reflect's default
 //! axis is the box's vertical one, and Shift constrains a drawn axis to 45° steps from the box.
 //! With the Reflect tool, a click also sets the first point of an axis, and a second click
 //! reflects the selection across the line through both points (Alt on it reflects a copy, and Shift
@@ -128,11 +129,13 @@ impl Drag {
     }
 }
 
-/// The axes Scale and Reflect act along.
+/// The axes Scale, Reflect and Shear act along.
 #[derive(Clone, Copy, Debug)]
 struct BoxAxes {
     /// The angle of the selection's bounding box ([`TransformTool::matrix_in`]).
     angle: f64,
+    /// The selection's bounding box in the frame turned by `angle` ([`OrientedBox::rect`]).
+    rect: Rect,
     /// Anchors are selected with Direct Selection: they transform alone along the page's axes,
     /// and a copy or a pattern-only transform takes the whole objects along the box
     /// ([`BoxAxes::angle_for`]).
@@ -142,16 +145,20 @@ struct BoxAxes {
 impl BoxAxes {
     /// The axes for the current selection.
     fn of(cx: &ToolContext) -> Self {
-        Self {
-            angle: selection_box(cx).map_or(0.0, |b| b.angle),
-            anchors: vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure()).is_some(),
-        }
+        let OrientedBox { angle, rect } = selection_box(cx).unwrap_or(OrientedBox::aligned(Rect::ZERO));
+        Self { angle, rect, anchors: vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure()).is_some() }
     }
 
-    /// The angle Scale and Reflect act along, for a drag or click that copies (`copy`) or not, and
-    /// that transforms only pattern tiles (`patterns_only`, the backquote key) or not.
+    /// The angle Scale, Reflect and Shear act along, for a drag or click that copies (`copy`) or
+    /// not, and that transforms only pattern tiles (`patterns_only`, the backquote key) or not.
     fn angle_for(&self, copy: bool, patterns_only: bool) -> f64 {
         if self.anchors && !copy && !patterns_only { 0.0 } else { self.angle }
+    }
+
+    /// What a drag along the axes at `angle` ([`Self::angle_for`]) transforms, in the frame turned
+    /// by it: `page`, the bounds on the page, when it is square to the page, otherwise the box.
+    fn bounds_for(&self, angle: f64, page: Rect) -> Rect {
+        if angle == 0.0 { page } else { self.rect }
     }
 }
 
@@ -163,6 +170,8 @@ struct SolveDrag<'a> {
     /// The pointer's own movement since the press, before snapping (#6324).
     moved: Vec2,
     shift: bool,
+    /// The selection's bounds in the frame Shear acts in ([`BoxAxes::bounds_for`]); only Shear reads
+    /// them.
     bounds: Rect,
     /// How a Rotate drag snaps to the angle ticks ([`rotate_for_drag_ticked`]).
     ticks: TickSnap,
@@ -252,6 +261,12 @@ fn preview(cx: &ToolContext, kind: TransformKind, m: Affine, copy: bool, backquo
 /// Reflection across the line through the origin at angle `theta` (radians, screen space).
 pub fn reflect_matrix(o: Point, theta: f64) -> Affine {
     about(o, Affine::rotate(theta) * Affine::scale_non_uniform(1.0, -1.0) * Affine::rotate(-theta))
+}
+
+/// The page angle (counter-clockwise degrees) of the horizontal or vertical axis of a bounding box
+/// turned by `angle`, as `object.shear` takes its `axis`: 0 and 90 for a box square to the page.
+fn shear_axis(angle: f64, horizontal: bool) -> f64 {
+    craft_geom::normalize_deg(if horizontal { angle } else { angle + 90.0 })
 }
 
 /// The Reflect axis drawn along `v` (from its first point to the pointer). With `shift` it turns, at
@@ -352,21 +367,22 @@ impl TransformTool {
     }
 
     /// [`TransformTool::matrix_for`] with the bounding box turned by `angle` (counter-clockwise
-    /// degrees): Scale stretches along the box's own width and height, and Reflect's default axis
-    /// and Shift's 45° steps start from the box's axes. A Reflect axis drawn by the drag is the
-    /// line the pointer draws on the page.
+    /// degrees) and `bounds` in that turned frame: Scale stretches and Shear slants along the box's
+    /// own width and height, and Reflect's default axis and Shift's 45° steps start from the box's
+    /// axes. A Reflect axis drawn by the drag is the line the pointer draws on the page.
     pub fn matrix_in(&self, angle: f64, o: Point, start: Point, p: Point, shift: bool, bounds: Rect) -> (Affine, String) {
         let (m, a, b) = self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds, ticks: TickSnap::NONE, level: None });
-        (m, self.label(a, b))
+        (m, self.label(angle, a, b))
     }
 
-    /// The canvas label for the two values [`Self::solve`] gives.
-    fn label(&self, a: f64, b: f64) -> String {
+    /// The canvas label for the two values [`Self::solve`] gives with the bounding box turned by
+    /// `angle`.
+    fn label(&self, angle: f64, a: f64, b: f64) -> String {
         match self.kind {
             TransformKind::Rotate => format!("{:.1}°", -a),
             TransformKind::Reflect => format!("{a:.1}°"),
             TransformKind::Scale => format!("W: {:.1}%\nH: {:.1}%", a * 100.0, b * 100.0),
-            TransformKind::Shear => format!("{:.1}°", if a == 0.0 { b } else { -b }),
+            TransformKind::Shear => format!("{:.1}°", if a == shear_axis(angle, true) { b } else { -b }),
         }
     }
 
@@ -385,8 +401,8 @@ impl TransformTool {
     /// [`TransformTool::matrix_in`]'s transform, with the two values of its readout: the angle
     /// turned, in degrees counter-clockwise as `object.rotate` takes it (Rotate), the angle of the
     /// axis in degrees counter-clockwise (Reflect), the scale along the box's width and height
-    /// (Scale), or the angle of the shear axis (0 horizontal, 90 vertical) and the shear angle as
-    /// `object.shear` takes it (Shear).
+    /// (Scale), or the angle of the shear axis on the page ([`shear_axis`]) and the shear angle, as
+    /// `object.shear` takes them (Shear).
     fn solve(&self, angle: f64, o: Point, d: SolveDrag) -> (Affine, f64, f64) {
         let SolveDrag { start, p, moved, shift, bounds, ticks, level } = d;
         let frame = OrientedBox { angle, rect: Rect::ZERO };
@@ -431,8 +447,9 @@ impl TransformTool {
                 (about(o, frame.conjugate(Affine::scale_non_uniform(sx, sy))), sx, sy)
             }
             TransformKind::Shear => {
-                // The shear axis follows the dominant drag direction. Shift keeps the drag on that
-                // axis and locks the object's width (vertical shear) or height (horizontal shear).
+                // The shear axis is the box axis nearest the drag direction. Shift keeps the drag on
+                // that axis and locks the box's width (vertical shear) or height (horizontal shear).
+                let (o, start, p) = (frame.to_local(o), frame.to_local(start), frame.to_local(p));
                 let mut d = p - start;
                 if shift {
                     if d.x.abs() >= d.y.abs() {
@@ -467,7 +484,8 @@ impl TransformTool {
                         };
                     }
                 }
-                if horizontal { (m, 0.0, (-k.atan()).to_degrees()) } else { (m, 90.0, k.atan().to_degrees()) }
+                let slant = if horizontal { -k.atan() } else { k.atan() };
+                (frame.conjugate(m), shear_axis(angle, horizontal), slant.to_degrees())
             }
         }
     }
@@ -641,7 +659,8 @@ impl Tool for TransformTool {
                 d.level_settings = sample.map(LevelTurn::settings);
                 let angle = d.axes.angle_for(copy, ev.backquote);
                 let turn = sample.filter(|_| level.is_some());
-                let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds, ticks, level: turn };
+                let bounds = d.axes.bounds_for(angle, d.bounds);
+                let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds, ticks, level: turn };
                 let (m, a, b) = self.solve(angle, d.origin, drag);
                 if let (TransformKind::Rotate, Some(level)) = (self.kind, levels.filter(|_| !ev.backquote)) {
                     self.hover.extend(level.overlays(cx, d.origin, a));
@@ -650,7 +669,7 @@ impl Tool for TransformTool {
                 (d.pulled, d.backquote) = (hit, ev.backquote);
                 self.drag = Some(d);
                 self.guide = self.guide_end(angle, d.origin, drag, a);
-                self.measure = Some((p, self.label(a, b)));
+                self.measure = Some((p, self.label(angle, a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
                 out.push(preview(cx, self.kind, m, copy, ev.backquote));
                 out
@@ -684,15 +703,16 @@ impl Tool for TransformTool {
                     let levels = if copy && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
                     let level = levels.filter(|_| !d.pulled && !ev.backquote);
                     let m = if d.axes.anchors || level_changed {
+                        let angle = d.axes.angle_for(copy, ev.backquote);
                         self.solve(
-                            d.axes.angle_for(copy, ev.backquote),
+                            angle,
                             d.origin,
                             SolveDrag {
                                 start: d.pick,
                                 p: d.pointer,
                                 moved: d.moved,
                                 shift: d.shift,
-                                bounds: d.bounds,
+                                bounds: d.axes.bounds_for(angle, d.bounds),
                                 ticks: d.ticks,
                                 level: level.zip(d.level_settings).map(|(l, settings)| l.with_settings(settings)),
                             },
@@ -2511,6 +2531,72 @@ mod tests {
         assert!(!page_axes(matrix(&a[1])), "{a:?}");
         let up = t.pointer(&cx, &PointerEvent { backquote: true, ..ev(PointerKind::Up, to.x, to.y) });
         assert!(!page_axes(matrix(&up[0])), "{up:?}");
+    }
+
+    /// With the selection turned by 30°, a Shear drag slides its art along the side of the box it
+    /// follows, the lever of a press level with the reference point is half the box's own height, and
+    /// the readout's axis is that side's angle on the page.
+    #[test]
+    fn shear_drags_follow_a_turned_bounding_box() {
+        let (mut d, id) = doc_with_rect();
+        let c = Point::new(150.0, 150.0);
+        d.node_mut(id).unwrap().transform(about(c, Affine::rotate(-30f64.to_radians())), false);
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        (cx.smart_guides, cx.snap_to_point) = (false, false);
+        let frame = OrientedBox { angle: 30.0, rect: Rect::ZERO };
+        let along = |x: f64, y: f64| c + (frame.to_doc() * Point::new(x, y)).to_vec2();
+        // Each drag, two points of the box with where they go, and the axis the readout names: the
+        // top side slid along itself, the right side slid along itself, and a press level with the
+        // reference point.
+        let drags = [
+            ((0.0, -50.0), (20.0, -50.0), [((50.0, 50.0), (30.0, 50.0)), ((50.0, 0.0), (50.0, 0.0))], 30.0, 21.801),
+            ((50.0, 0.0), (50.0, 20.0), [((50.0, 50.0), (50.0, 70.0)), ((0.0, 50.0), (0.0, 50.0))], 120.0, 21.801),
+            ((30.0, 0.0), (50.0, 0.0), [((0.0, 50.0), (20.0, 50.0)), ((50.0, 0.0), (50.0, 0.0))], 30.0, -21.801),
+        ];
+        for (from, to, moves, axis, angle) in drags {
+            for shift in [false, true] {
+                let mut t = TransformTool::new(TransformKind::Shear);
+                let (from, to) = (along(from.0, from.1), along(to.0, to.1));
+                t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y));
+                let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y).with_mods(Mods { shift, ..Mods::default() }));
+                let m = matrix(&a[1]);
+                for (at, want) in moves {
+                    assert!((m * along(at.0, at.1)).distance(along(want.0, want.1)) < 1e-6, "{at:?} shift {shift}: {m:?}");
+                }
+                let Some(Readout::Shear { axis: x, angle: k, .. }) = t.readout(&cx) else { panic!("no shear readout") };
+                assert!((x - axis).abs() < 1e-6 && (k - angle).abs() < 1e-3, "axis {x}, angle {k}");
+            }
+        }
+        // The label beside the pointer keeps its signs: positive along the width, negative along the
+        // height, as on a box square to the page.
+        let t = TransformTool::new(TransformKind::Shear);
+        let b = Rect::new(-50.0, -50.0, 50.0, 50.0);
+        for turn in [0.0, 30.0, -90.0] {
+            let to_doc = OrientedBox { angle: turn, rect: Rect::ZERO }.to_doc();
+            let at = |x: f64, y: f64| to_doc * Point::new(x, y);
+            assert_eq!(t.matrix_in(turn, Point::ZERO, at(0.0, -50.0), at(20.0, -50.0), false, b).1, "21.8°", "{turn}");
+            assert_eq!(t.matrix_in(turn, Point::ZERO, at(50.0, 0.0), at(50.0, 20.0), false, b).1, "-21.8°", "{turn}");
+        }
+
+        // Anchors selected with Direct Selection shear alone along the page's axes; Alt at the
+        // release copies the whole object, which shears along its box.
+        let mut s = s.clone();
+        s.anchors.insert(id, [(0, 0), (0, 1)].into());
+        let mut cx = crate::testutil::cx(&d, &s, &p);
+        (cx.smart_guides, cx.snap_to_point) = (false, false);
+        let page_axes = |m: Affine| m.as_coeffs()[1].abs() < 1e-9 || m.as_coeffs()[2].abs() < 1e-9;
+        let (from, to) = (along(50.0, 0.0), along(50.0, 30.0));
+        for copy in [false, true] {
+            let mut t = TransformTool::new(TransformKind::Shear);
+            t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
+            assert!(page_axes(matrix(&a[1])), "{a:?}");
+            let up = t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y).with_mods(if copy { alt() } else { Mods::default() }));
+            assert_eq!(page_axes(matrix(&up[0])), !copy, "copy {copy}: {up:?}");
+        }
     }
 
     #[test]

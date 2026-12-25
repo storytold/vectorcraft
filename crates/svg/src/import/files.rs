@@ -1166,9 +1166,9 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
 }
 
 /// The pixels of TIFF `bytes`, as stored, read as Open and Place read them: a TIFF with extra
-/// samples (CMYK or gray with alpha) as RGBA, CMYK converted with the active color settings
-/// ([`vectorcraft_doc::cmyk::extra_samples_tiff_rgba`]); a 1-bit TIFF compressed with CCITT Group
-/// 3 as RGBA ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]); others by [`decoded`], a CMYK TIFF
+/// samples (CMYK or gray with alpha) as RGBA, CMYK converted through the CMYK profile it embeds or
+/// the active color settings ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]); a 1-bit TIFF
+/// compressed with CCITT Group 3 as RGBA ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]); others by [`decoded`], a CMYK TIFF
 /// that stores one plane per ink with its inks written together first
 /// ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]). Pixels the image decoder reads come with the
 /// TIFF's ICC profile; the other readers give sRGB pixels, without one. `None` when they can't be
@@ -1177,8 +1177,7 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
 fn tiff_pixels(bytes: &[u8]) -> Result<Option<Pixels>, TooLarge> {
     use image::DynamicImage::ImageRgba8;
     use vectorcraft_doc::cmyk::Group3Error;
-    let cms = vectorcraft_color::cms::active();
-    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))? {
+    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes)? {
         return Ok(Some((ImageRgba8(img), None)));
     }
     if let Some(read) = vectorcraft_doc::cmyk::group3_tiff_rgba(bytes) {

@@ -283,6 +283,9 @@ fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, 
             shut = GATE_OPENED.wait(shut).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
+    if bytes.starts_with(super::widenedcull::FAR_BRUSH) {
+        return Some(super::widenedcull::far_brushed_file());
+    }
     blue_page(p, bytes)
 }
 

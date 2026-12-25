@@ -2139,6 +2139,100 @@ fn simulated_character_outlines_distort_envelope_appearance() {
 }
 
 #[test]
+fn simulated_character_outlines_bend_pattern_tiles_in_envelopes() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_doc::{Effect, PatternDef};
+    use vectorcraft_render::effects;
+
+    let motifs = |root: &Node| {
+        let mut out = vec![];
+        root.walk(&mut |n| {
+            if n.name.as_deref() == Some("Motif") {
+                out.extend(n.path_data().cloned());
+            }
+        });
+        out
+    };
+    for (clipping, distort) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let motif = patch(&mut doc, "Motif", Color::BLACK, Rect::new(0.0, 0.0, 3.0, 3.0));
+        let mut pattern = PatternDef::new("Tiles", vec![Arc::new(motif)]);
+        pattern.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(pattern);
+        // 18 by 6 tiles.
+        let shape = Rect::new(10.0, 10.0, 190.0, 70.0);
+        let mut patterned = patch(&mut doc, "Patterned", Color::BLACK, shape);
+        patterned.appearance = Appearance::basic(pattern_paint("Tiles"), Paint::None, 0.0).into();
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+        let fill = patterned.appearance.fill_mut().unwrap();
+        fill.effects.push(shadow.clone());
+        fill.overprint = true;
+        if clipping {
+            let art = patch(&mut doc, "Clipped art", Color::WHITE, Rect::new(10.0, 10.0, 20.0, 20.0));
+            patterned = Node::group(doc.alloc_id(), vec![Arc::new(patterned), Arc::new(art)]);
+            patterned.set_clips(true);
+        }
+        let mut envelope = print_envelope(&mut doc, vec![Arc::new(patterned)], 55.0);
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            (options.distort_appearance, options.distort_pattern_fills) = (true, distort);
+        }
+        let drawn = effects::expand_live_deep(Some(&doc), &envelope);
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+        let effects = [shadow, placed.appearance.fill().unwrap().effects[0].clone()];
+        placed.appearance.fill_mut().unwrap().effects.insert(0, offset.clone());
+        insert(&mut doc, placed);
+        let source = doc.clone();
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut pattern_fills = 0;
+        let mut tiled = vec![];
+        doc.layers[0].walk(&mut |n| {
+            pattern_fills += n.appearance.items.iter().filter(|item| matches!(item.paint(), Paint::Pattern { .. })).count();
+            if n.clips() && n.children().and_then(|c| c.get(1)).is_some_and(|c| c.name.as_deref() == Some("Motif")) {
+                tiled.push(n.clone());
+            }
+        });
+        let mut refused = source.clone();
+        let result = outline_simulated_characters("file.print", &mut refused, 100);
+        if !distort {
+            assert_eq!(pattern_fills, 1, "without Distort Pattern Fills the fill stays a pattern (clipping: {clipping})");
+            assert!(motifs(&doc.layers[0]).is_empty());
+            assert!(result.is_ok(), "{result:?}");
+            continue;
+        }
+        assert_eq!(pattern_fills, 0, "the pattern fill prints as its tiles (clipping: {clipping})");
+        let tiles = motifs(&doc.layers[0]);
+        assert_eq!(tiles.len(), 108);
+        assert!(tiles == motifs(&drawn), "the tiles bend as the envelope bends them outside a symbol (clipping: {clipping})");
+        let [tiled] = tiled.as_slice() else { panic!("one group of tiles: {tiled:?}") };
+        assert_eq!(tiled.appearance.effects, effects, "the tiles take the shadow and Transform together");
+        assert_eq!(tiled.blend, BlendMode::Darken, "the tiles of an overprinting fill simulate its overprint");
+        let members = tiled.children().unwrap();
+        assert_eq!(members[0].appearance.effects, [offset], "Offset Path reshapes only the clipping path");
+        for motif in &members[1..] {
+            assert!(motif.appearance.effects.is_empty() && motif.appearance.items.iter().all(|item| item.effects().is_empty()));
+        }
+        let mut unoffset = tiled.clone();
+        Arc::make_mut(&mut unoffset.children_mut().unwrap()[0]).appearance.effects.clear();
+        let evaluated = effects::evaluate_container(Some(&doc), tiled).unwrap();
+        let reference = effects::evaluate_container(Some(&doc), &unoffset).unwrap();
+        let evaluated_motifs = motifs(&evaluated);
+        assert_eq!(evaluated_motifs.len(), tiles.len());
+        assert!(evaluated_motifs == motifs(&reference), "Offset Path leaves the evaluated motifs unchanged");
+        let region_width =
+            |group: &Node| effects::clip_region_path(&group.children().unwrap()[0]).unwrap().path_data().unwrap().bounds().unwrap().width();
+        assert!(region_width(&evaluated) > region_width(&reference), "Offset Path grows the painted region");
+        assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "the tiles count toward the limit");
+        assert!(refused == source, "a refused print leaves the artwork intact");
+    }
+}
+
+#[test]
 fn simulated_character_outlines_skip_contents_of_empty_glyph_clips() {
     use vectorcraft_render::effects;
 
