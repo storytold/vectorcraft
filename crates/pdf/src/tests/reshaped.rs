@@ -480,6 +480,9 @@ const SKIPPED_FORM: &str = "q 10 10 10 10 re W n 100 100 10 10 re W n /Fm0 Do Q"
 /// [`SKIPPED_FORM`] below a curve whose control points are past the form's clip, though it isn't: the
 /// page's walk can't tell whether the clips leave an area.
 const FORM_PAST_A_CURVE: &str = "q 10 10 m 10 100 20 100 20 10 c h W n 10 80 10 10 re W n /Fm0 Do Q";
+/// [`SKIPPED_FORM`] below text that becomes a clip where its text object ends, though it was shown in a
+/// graphics state restored before that. The page's walk doesn't follow the extent of the glyphs.
+const FORM_PAST_CLIPPING_TEXT: &str = "q 200 10 10 10 re W n BT /F1 40 Tf 20 100 Td q 7 Tr <glyphs> Q ET /Fm0 Do Q";
 /// Paints a shading of a type there is none of: the reader draws nothing.
 const UNREAD_SHADING: &str = "/Sh0 sh";
 /// Paints a shading the reader draws.
@@ -490,9 +493,10 @@ const SHADINGS: &str = "/Shading << /Sh0 << /ShadingType 99 >> /Sh1 << /ShadingT
 const PATH: &str = "200 60 5 5 re f";
 
 /// A file with a page for each of `pages`, which draws its items in turn: three overlapping glyphs in
-/// a text object of their own for the name of a graphics state, and any other as it is. `/A` and `/K`
-/// are see-through with text knockout off and on, `/O` is opaque with it off. The form `/Fm2` draws
-/// `/A`, a path, `/K` and a path. The pages have what [`SKIPPED_FORM`], [`SHADINGS`] and the art in
+/// a text object of their own for the name of a graphics state, and any other as it is, with the three
+/// for `<glyphs>` in it. `/A` and `/K` are see-through with text knockout off and on, `/O` is opaque
+/// with it off. The form `/Fm2` draws `/A`, a path, `/K` and a path. The pages have what
+/// [`SKIPPED_FORM`], [`SHADINGS`] and the art in
 /// [`see_through_text_keeps_its_knockout_after_art_that_is_counted_alike`] refer to.
 fn pages_of_text_and_paths(pages: &[&[&str]]) -> Vec<u8> {
     let font = TestFont::matra();
@@ -531,14 +535,14 @@ fn pages_of_text_and_paths(pages: &[&[&str]]) -> Vec<u8> {
     let ops: Vec<_> = pages
         .iter()
         .map(|&items| {
-            let line = &line;
+            let (line, shown) = (&line, &shown);
             move |_: &dyn Fn(char) -> String| {
                 let mut baselines = [100, 40, 160].iter();
                 let drawn: Vec<String> = items
                     .iter()
                     .map(|item| match *item {
                         "/A" | "/K" | "/O" => line(item, *baselines.next().expect("three lines fit on a page")),
-                        art => art.to_string(),
+                        art => art.replace("<glyphs>", shown),
                     })
                     .collect();
                 format!("ET {} BT", drawn.join(" "))
@@ -559,7 +563,7 @@ fn outlines_and_knockout_warnings(report: &ImportReport) -> (usize, usize) {
 /// only skipped art between, can't be told apart, as when nothing is: it is on, with one warning.
 #[test]
 fn see_through_text_after_skipped_art_does_not_take_the_knockout_of_other_text() {
-    for skipped in [SKIPPED_FORM, FORM_PAST_A_CURVE, UNREAD_SHADING] {
+    for skipped in [SKIPPED_FORM, FORM_PAST_A_CURVE, FORM_PAST_CLIPPING_TEXT, UNREAD_SHADING] {
         // Which of two paths in doubt is skipped isn't told, so the first text may be the second.
         let first_in_doubt = if skipped == SKIPPED_FORM { (3 + 1 + 1, 0) } else { (1 + 1 + 1, 1) };
         let files: [(&[&str], (usize, usize)); 11] = [

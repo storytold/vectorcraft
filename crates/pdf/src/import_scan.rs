@@ -1271,23 +1271,29 @@ impl BuiltPath {
 
 /// Tracks whether an open text object has shown glyphs in a clipping mode.
 #[derive(Default)]
-struct TextClip(Option<bool>);
+struct TextClip {
+    /// `None`: no text object is open.
+    pending: Option<bool>,
+    /// A clipping mode was set since the last text object ended, in a graphics state that may be
+    /// restored before this one ends: the clip applies to the state it ends in.
+    mode_set: bool,
+}
 
 impl TextClip {
     fn begin(&mut self) {
-        self.0 = Some(false);
+        self.pending = Some(false);
     }
 
     fn show(&mut self, mode: i64) {
         if (4..=7).contains(&mode)
-            && let Some(pending) = &mut self.0
+            && let Some(pending) = &mut self.pending
         {
             *pending = true;
         }
     }
 
     fn end(&mut self) -> bool {
-        self.0.take().unwrap_or_default()
+        self.pending.take().unwrap_or_default()
     }
 }
 
@@ -2914,6 +2920,12 @@ impl<'p> Walker<'_, 'p> {
             if matches!(op, TypedInstruction::BeginText(_) | TypedInstruction::EndText(_)) {
                 self.text_object = self.text_object.saturating_add(1);
             }
+            if matches!(op, TypedInstruction::EndText(_))
+                && std::mem::take(&mut text_clip.mode_set)
+                && let Some(state) = self.states.last_mut()
+            {
+                state.clip_rough = true;
+            }
             match op {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
                     let group = if let Some((dict, id)) = marked_content_oc(bdc.1, res) {
@@ -2943,6 +2955,7 @@ impl<'p> Walker<'_, 'p> {
                         state.variable_storage |= mode.0.as_f32() >= 4.0;
                         // The extent of text that becomes a clip isn't followed.
                         state.clip_rough |= state.images.text_mode >= 4;
+                        text_clip.mode_set |= state.images.text_mode >= 4;
                     }
                 }
                 TypedInstruction::LineCap(cap) => self.set_round_caps(cap.0.as_i64() == 1),
