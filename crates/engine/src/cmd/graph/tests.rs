@@ -12374,6 +12374,41 @@ fn overprint_black_is_kept_for_each_paint_by_itself() {
     }
 }
 
+/// Overprint Black on a label with a black and a red letter, of which the red one overprints already, so both do afterwards.
+/// A kind that keeps black keeps the overprint its letter got, whichever letter that is. A kind that keeps red keeps none:
+/// the edit left the red letter alone.
+#[test]
+fn overprint_black_is_kept_beside_letters_that_already_overprint() {
+    for (kept, black_at) in [("black", 0), ("black", 1), ("red", 0), ("red", 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        let id = graph(&mut s, "column");
+        let label = text_id(&s, id, "Axes", "Q1");
+        let ink = |black: bool| vectorcraft_color::Color::cmyk(0.0, f32::from(!black), f32::from(!black), f32::from(black));
+        let color = if kept == "black" { json!({"c": 0, "m": 0, "y": 0, "k": 100}) } else { json!({"c": 0, "m": 100, "y": 100, "k": 0}) };
+        s.execute("paint.setFill", &json!({"ids": [label.0], "color": color})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [label.0], "color": color})).unwrap();
+        s.edit("Letters", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(label).unwrap().kind else { panic!("a label") };
+            let base = t.runs[0].style.clone();
+            let letter = |(i, text): (usize, &str)| {
+                let black = i == black_at;
+                let paint = Paint::solid(ink(black));
+                let style = CharStyle { fill: paint.clone(), stroke: paint, overprint_fill: !black, overprint_stroke: !black, ..base.clone() };
+                vectorcraft_doc::TextRun::new(text, style)
+            };
+            t.runs = ["Q", "1"].into_iter().enumerate().map(letter).collect();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [label.0]})).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("a label") };
+        assert!(t.runs.iter().all(|r| r.style.overprint_fill && r.style.overprint_stroke), "both letters, black at {black_at}");
+        let st = spec(&s, id).label_styles.categories.unwrap();
+        assert_eq!((st.overprint_fill, st.overprint_stroke), (kept == "black", kept == "black"), "{kept} kept, black at {black_at}");
+    }
+}
+
 /// Overprint Black on an axis line that shows an older gray, light or nearly black, stores nothing for the default black
 /// lines the graph went back to.
 #[test]

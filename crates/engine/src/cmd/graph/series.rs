@@ -1978,9 +1978,9 @@ pub(crate) fn rows_showing_series_paint(doc: &Document, mut rows: Vec<(NodeId, b
 struct StalePaints {
     /// The paint of the topmost visible object row of that kind.
     rows: [bool; 2],
-    /// The paint of the characters, when any of them shows another one. The white that a graph gives a legend label itself
-    /// ([`picks_legend_fill`]) counts as another fill.
-    characters: [bool; 2],
+    /// The paint of each run of the characters. The white that a graph gives a legend label itself ([`picks_legend_fill`])
+    /// counts as another fill.
+    runs: Vec<[bool; 2]>,
 }
 
 /// Which paints of graph label or graph line `id` its kind does not keep; a kind that keeps none is drawn with its default
@@ -2010,11 +2010,10 @@ fn stale_paints(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<No
     // White in any color mode: Document Color Mode converts the white the graph gave them.
     let white = |fill: &Paint| vectorcraft_doc::overprint::is_paper_white(fill, &std::collections::BTreeSet::new());
     let whitens = role == Role::Legend && picks_legend_fill(g);
-    let characters = [
-        t.runs.iter().any(|r| !is_kept_paint(&style.fill, &r.style.fill) || (whitens && white(&r.style.fill))),
-        t.runs.iter().any(|r| !is_kept_paint(&style.stroke, &r.style.stroke)),
-    ];
-    Some(StalePaints { rows: stale_rows(rows.clone().unwrap_or_default()), characters })
+    let stale_run =
+        |st: &CharStyle| [!is_kept_paint(&style.fill, &st.fill) || (whitens && white(&st.fill)), !is_kept_paint(&style.stroke, &st.stroke)];
+    let runs = t.runs.iter().map(|r| stale_run(&r.style)).collect();
+    Some(StalePaints { rows: stale_rows(rows.clone().unwrap_or_default()), runs })
 }
 
 /// Keep for every graph label and graph line of their kind the overprint that an edit changed on those among `ids`
@@ -2030,7 +2029,7 @@ pub(crate) fn capture_label_overprint_changes(mut before: Document, doc: &mut Do
     for id in ids {
         let Some(stale) = stale_paints(doc, *id, &mut own) else { continue };
         let fill = match doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::Text(t)) if !stale.characters[0] => t.runs.first().map(|r| r.style.fill.clone()),
+            Some(NodeKind::Text(t)) if !stale.runs.iter().any(|[fill, _]| *fill) => t.runs.first().map(|r| r.style.fill.clone()),
             _ => None,
         };
         match calls.iter_mut().find(|(with, _)| *with == fill) {
@@ -2038,7 +2037,7 @@ pub(crate) fn capture_label_overprint_changes(mut before: Document, doc: &mut Do
             None => calls.push((fill, vec![*id])),
         }
         // An overprint that `before` has as well is one the edit left alone.
-        let (true, Some(now)) = (stale.rows.contains(&true) || stale.characters.contains(&true), doc.node(*id)) else { continue };
+        let (true, Some(now)) = (stale.rows.contains(&true) || stale.runs.as_flattened().contains(&true), doc.node(*id)) else { continue };
         let Some(was) = before.node_mut(*id) else { continue };
         for (fill, _) in [true, false].into_iter().zip(stale.rows).filter(|(_, stale)| *stale) {
             let top = |n: &Node| n.appearance.items.iter().rposition(|it| it.is_fill() == fill && it.visible());
@@ -2049,13 +2048,12 @@ pub(crate) fn capture_label_overprint_changes(mut before: Document, doc: &mut Do
             }
         }
         let (NodeKind::Text(now), NodeKind::Text(was)) = (&now.kind, &mut was.kind) else { continue };
-        let Some(now) = now.runs.first().map(|r| &r.style) else { continue };
-        for run in &mut was.runs {
-            if stale.characters[0] {
-                run.style.overprint_fill = now.overprint_fill;
+        for ((was, now), [fill, stroke]) in was.runs.iter_mut().zip(&now.runs).zip(&stale.runs) {
+            if *fill {
+                was.style.overprint_fill = now.style.overprint_fill;
             }
-            if stale.characters[1] {
-                run.style.overprint_stroke = now.overprint_stroke;
+            if *stroke {
+                was.style.overprint_stroke = now.style.overprint_stroke;
             }
         }
     }
