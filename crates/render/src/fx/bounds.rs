@@ -1637,7 +1637,7 @@ fn blend_steps_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 
 /// and the greatest miter limit of the strokes in `n`.
 fn step_spikes_room(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 {
     let mut strokes: Vec<vectorcraft_doc::StrokeLayer> = vec![];
-    let mut effects = member_effects_reach(symbols, n, true, type_art, false);
+    let mut effects = member_effects_reach(symbols, n, true, type_art, Baking::Apart);
     n.walk_art(&mut |c| {
         strokes.extend(c.appearance.painted_strokes().cloned());
         if let NodeKind::Text(t) = &c.kind {
@@ -1920,8 +1920,8 @@ fn drawn_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// ([`painted_cull_bounds`]). Without `culls`, the steps of the blends
 /// in it count too ([`blend_steps_reach`]). 0 for a clipped Repeater, whose source effects cannot
 /// escape its boundary, and for any other kind of object. An envelope with Distort Appearance bakes
-/// the effects in its symbols' art into the paths it draws, in Outline view too, so when `n` holds
-/// one, the effects in symbol art are measured as Preview draws them ([`art_effects_reach_in`]).
+/// the effects in its symbols' art into the paths it draws, in Outline view too, so the effects in
+/// symbol art in such an envelope are measured as Preview draws them ([`art_effects_reach_in`]).
 /// With `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as
 /// it can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too, and objects
 /// with effects count with the room culling leaves them. `type_art` is how the art around `n` draws
@@ -1932,10 +1932,9 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
     {
         return 0.0;
     }
-    let mut baked = false;
-    n.walk(&mut |c| baked |= matches!(&c.kind, NodeKind::Envelope { options, .. } if options.distort_appearance));
+    let baking = Baking::of(n);
     let mut reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
-    n.walk_art(&mut |c| {
+    walk_baking(n, baking, &mut |c, baked| {
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
@@ -1950,7 +1949,58 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
         TypeArt::Bent => (0.0, 0.0),
         _ => (reshaped_region_reach(symbols, n), bent_members_reach(symbols, n, culls)),
     };
-    reach.max(steps).max(region).max(bent).max(member_effects_reach(symbols, n, culls, type_art, baked))
+    reach.max(steps).max(region).max(bent).max(member_effects_reach(symbols, n, culls, type_art, baking))
+}
+
+/// Where an object stands to the envelopes with Distort Appearance, which bake the effects of the
+/// art in them into the paths they draw, whatever the layers in and around them are set to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Baking {
+    /// Neither in such an envelope nor around one.
+    Apart,
+    /// Around one: measured as Preview draws it, so that the envelope in it is.
+    Around,
+    /// In one, or one itself.
+    Within,
+}
+
+impl Baking {
+    /// Of `n` by what it is and holds. The art of a symbol instance is measured by what it holds
+    /// itself ([`art_type_reach`]).
+    fn of(n: &Node) -> Self {
+        use std::ops::ControlFlow::{Break, Continue};
+        let bakes = |c: &Node| matches!(&c.kind, NodeKind::Envelope { options, .. } if options.distort_appearance);
+        if bakes(n) {
+            Self::Within
+        } else if n.try_walk(&mut |c| if bakes(c) { Break(()) } else { Continue(()) }).is_break() {
+            Self::Around
+        } else {
+            Self::Apart
+        }
+    }
+
+    /// Of `c`, a member of the object that `self` is of.
+    fn member(self, c: &Node) -> Self {
+        if self == Self::Around { Self::of(c) } else { self }
+    }
+
+    /// Is the object measured with the effects that a layer whose Preview is off leaves out?
+    fn keeps_effects(self) -> bool {
+        self != Self::Apart
+    }
+}
+
+/// Visits `n` and the source art in it as [`Node::walk_art`] does, each with whether it is measured
+/// as an envelope with Distort Appearance bakes it. `baking` is that of `n`.
+fn walk_baking(n: &Node, baking: Baking, f: &mut impl FnMut(&Node, bool)) {
+    f(n, baking.keeps_effects());
+    let members = match &n.kind {
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map_or(&[][..], |c| c.as_slice()),
+    };
+    for c in members {
+        walk_baking(c, baking.member(c), f);
+    }
 }
 
 /// How the object around some art draws the type in that art. Outlines paint the raster effects on
@@ -2008,14 +2058,14 @@ fn outlines_type(n: &Node) -> bool {
 /// object in `n`, those of its own fills and strokes included, paint past that object's visual
 /// bounds, on its farthest side ([`member_reach`]). `type_art` is how the art around `n` draws the
 /// type in it; a clip hides what the effects on that type's own fills and strokes paint past it.
-/// `baked` is true when an envelope bakes the effects in symbol art, as in [`live_content_reach`]. 0
-/// for a clipped Repeater, as there. A clipping path that holds an Intertwine group with effects
-/// paints without them. [`reshaped_region_reach`] measures the region that its geometry effects
-/// reshape. The members of a layer are measured in the mode its Layer Options draw it in, except
-/// that with `baked` a layer whose Preview is off stays in Preview.
-fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt, baked: bool) -> f64 {
+/// `baking` is that of `n`. 0 for a clipped Repeater, as in [`live_content_reach`]. A clipping path
+/// that holds an Intertwine group with effects paints without them. [`reshaped_region_reach`]
+/// measures the region that its geometry effects reshape. The members of a layer are measured in the
+/// mode its Layer Options draw it in, except that a layer whose Preview is off stays in Preview in
+/// or around an envelope with Distort Appearance ([`Baking`]).
+fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt, baking: Baking) -> f64 {
     let mode = crate::placed_document::LayerMode::now().and_then(|m| m.inside(n));
-    let _mode = mode.filter(|m| !(baked && m.outline)).map(crate::placed_document::LayerMode::enter);
+    let _mode = mode.filter(|m| !(baking.keeps_effects() && m.outline)).map(crate::placed_document::LayerMode::enter);
     let type_art = type_art.within(n);
     let art_of = |i: usize, c: &Node| match type_art {
         _ if !n.clips() => type_art,
@@ -2024,7 +2074,7 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: 
         _ => type_art,
     };
     let members = art_members(n).iter().enumerate().filter(|(_, c)| c.visible);
-    members.map(|(i, c)| member_reach(symbols, c, culls, art_of(i, c), baked)).fold(0.0, f64::max)
+    members.map(|(i, c)| member_reach(symbols, c, culls, art_of(i, c), baking.member(c))).fold(0.0, f64::max)
 }
 
 /// Is `n` a clip group or clipping layer whose clipping path, shown or hidden, is or holds an
@@ -2062,15 +2112,17 @@ fn reshaped_region_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// ([`art_type_reach`]). When `culls`, the object is measured with the room culling leaves
 /// ([`cull_bounds`], [`placed_type_reach_in`]), and the farthest that the effects on its type's own
 /// fills and strokes reach is added to that ([`type_rows_reach`]). In an envelope, the effects of the
-/// Intertwine groups in `c`, which draw only there, count too ([`with_bent_intertwines`]). Unless
-/// `baked`, effects that Outline view or a layer whose Preview is off leaves out do not count: the
-/// drawn measure takes `c` without them ([`as_layers_draw`]), and [`cull_bounds`] measures it so.
-/// With `baked`, the layers in an object with visible effects whose Preview is off are measured in
-/// Preview ([`with_layers_in_preview`]).
-fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt, baked: bool) -> f64 {
+/// Intertwine groups in `c`, which draw only there, count too ([`with_bent_intertwines`]). `baking`
+/// is that of `c`. Apart from envelopes with Distort Appearance, effects that Outline view or a layer
+/// whose Preview is off leaves out do not count: the drawn measure takes `c` without them
+/// ([`as_layers_draw`]), and [`cull_bounds`] measures it so. In or around such an envelope, the
+/// layers in an object with visible effects whose Preview is off are measured in Preview
+/// ([`with_layers_in_preview`]).
+fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt, baking: Baking) -> f64 {
     if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return 0.0;
     }
+    let baked = baking.keeps_effects();
     let effected = has_visible_effects(c);
     let shown = if baked && effected { with_layers_in_preview(c) } else { None };
     let c = shown.as_ref().unwrap_or(c);
@@ -2079,12 +2131,12 @@ fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt,
         && (effected || matches!(c.kind, NodeKind::Text(_)))
         && let std::borrow::Cow::Owned(plain) = as_layers_draw(c)
     {
-        return member_reach(symbols, &plain, culls, type_art, baked);
+        return member_reach(symbols, &plain, culls, type_art, baking);
     }
     match &c.kind {
         _ if effected || matches!(c.kind, NodeKind::Text(_)) => {}
         NodeKind::SymbolInstance { .. } => return if type_art == TypeArt::Bent { art_type_reach(symbols, c, culls, true, baked) } else { 0.0 },
-        _ => return member_effects_reach(symbols, c, culls, type_art, baked),
+        _ => return member_effects_reach(symbols, c, culls, type_art, baking),
     }
     if !culls {
         let reaches = effected || type_art != TypeArt::Live && has_row_raster(c);
@@ -2121,9 +2173,10 @@ fn bent_members_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 
 /// [`member_reach`] of the art of symbol instance `n` when its type is drawn as outlines, with
 /// `bent` as an envelope draws them ([`TypeArt`]), measured as Preview draws it when `baked` is true
-/// and in the current layer mode otherwise, as [`art_effects_reach_in`] measures art. The reaches in
-/// Outline view, in Preview and with `baked` are kept apart ([`placed_art_reach`]). 0 for any other
-/// kind of object.
+/// and in the current layer mode otherwise, as [`art_effects_reach_in`] measures art. An envelope with
+/// Distort Appearance in the art itself bakes what it holds, in Outline view too ([`Baking`],
+/// [`baked_art_reach`]). The reaches in Outline view, in Preview and with `baked` are kept apart
+/// ([`placed_art_reach`]). 0 for any other kind of object.
 fn art_type_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, bent: bool, baked: bool) -> f64 {
     let type_art = if bent { TypeArt::Bent } else { TypeArt::Outlined };
     let outline = crate::placed_document::LayerMode::now().filter(|m| m.outline);
@@ -2140,8 +2193,30 @@ fn art_type_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, bent: bool, bake
     };
     placed_art_reach(symbols, n, kind, &|art| {
         let _preview = outline.filter(|_| baked).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
-        member_reach(symbols, art, culls, type_art, baked)
+        match outline {
+            _ if baked => member_reach(symbols, art, culls, type_art, Baking::Within),
+            None => member_reach(symbols, art, culls, type_art, Baking::of(art)),
+            Some(m) => {
+                let drawn = member_reach(symbols, art, culls, type_art, Baking::Apart);
+                let _preview = crate::placed_document::LayerMode { outline: false, ..m }.enter();
+                drawn.max(baked_art_reach(symbols, art, Baking::of(art), culls, type_art))
+            }
+        }
     })
+}
+
+/// [`member_reach`] of the outermost envelopes with Distort Appearance in symbol art `n`, `n` itself
+/// included, measured in the mode on this thread: 0 without any. `baking` is that of `n`.
+fn baked_art_reach(symbols: &SymbolBoxes, n: &Node, baking: Baking, culls: bool, type_art: TypeArt) -> f64 {
+    match baking {
+        Baking::Apart => 0.0,
+        Baking::Within => member_reach(symbols, n, culls, type_art, baking),
+        Baking::Around => {
+            let type_art = type_art.within(n);
+            let members = art_members(n).iter().filter(|c| c.visible);
+            members.map(|c| baked_art_reach(symbols, c, baking.member(c), culls, type_art)).fold(0.0, f64::max)
+        }
+    }
 }
 
 /// How far `measure` finds that the effects in the art of symbol instance `n` reach, given that art
@@ -3829,9 +3904,63 @@ mod tests {
         let doc = Document::new(200.0, 200.0);
         let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
         for (what, member) in [("the layer", &layer), ("a group around it", &group)] {
-            for baked in [false, true] {
-                let reach = member_reach(&doc.symbol_boxes(), member, true, TypeArt::Bent, baked);
+            for (baking, baked) in [(Baking::Apart, false), (Baking::Within, true)] {
+                let reach = member_reach(&doc.symbol_boxes(), member, true, TypeArt::Bent, baking);
                 assert_eq!(reach > 199.0, baked, "{what}, baked {baked}: {reach}");
+            }
+        }
+    }
+
+    /// In an envelope without Distort Appearance that holds one with it, a layer whose Preview is off
+    /// is measured with the effects in it only when it is in the inner envelope or around it, and not
+    /// beside it. The same goes in Outline view for the effects in the art of a symbol instance. In
+    /// symbol art the same layers count by the envelope in that art, not by the one beside the
+    /// instance. The effect moves a square 200 pt.
+    #[test]
+    fn an_envelope_that_bakes_effects_keeps_none_of_those_beside_it() {
+        let envelope = |id: u64, distort_appearance: bool, members: Vec<Node>| {
+            let [(_, mut envelope), ..] = live_holders(&members[0]);
+            envelope.id = NodeId(id);
+            let NodeKind::Envelope { content, options, .. } = &mut envelope.kind else { panic!("an envelope") };
+            *content = members.into_iter().map(Arc::new).collect();
+            options.distort_appearance = distort_appearance;
+            envelope
+        };
+        let layer = |member: Node| {
+            let mut layer = Node::layer(NodeId(3), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { preview, children, .. } = &mut layer.kind else { panic!("a layer") };
+            (*preview, *children) = (false, vec![Arc::new(member)]);
+            layer
+        };
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut moved = Node::group(NodeId(2), vec![Arc::new(square(1))]);
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(moved.clone()) });
+        let baked = layer(envelope(8, true, vec![moved.clone()]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Baked".into(), art: Arc::new(baked.clone()) });
+        let outlined = layer(moved);
+        let beside = Node::group(NodeId(9), vec![Arc::new(envelope(5, true, vec![square(6)])), Arc::new(outlined.clone())]);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Beside".into(), art: Arc::new(beside) });
+        let instance_of = |symbol: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let instance = instance_of("Moved");
+        let cases = [
+            ("a layer beside the envelope", false, vec![envelope(5, true, vec![square(6)]), outlined.clone()], false),
+            ("a layer in the envelope", false, vec![envelope(5, true, vec![square(6), outlined])], true),
+            ("a layer around the envelope", false, vec![baked], true),
+            ("a layer around an envelope in symbol art", false, vec![envelope(5, true, vec![square(6)]), instance_of("Baked")], true),
+            ("a layer beside an envelope in symbol art", false, vec![envelope(5, true, vec![square(6)]), instance_of("Beside")], false),
+            ("an envelope in symbol art in Outline view", true, vec![square(6), instance_of("Baked")], true),
+            ("a layer beside one there in Outline view", true, vec![square(6), instance_of("Beside")], false),
+            ("an instance beside the envelope", true, vec![envelope(5, true, vec![square(6)]), instance.clone()], false),
+            ("an instance in the envelope", true, vec![envelope(5, true, vec![square(6), instance])], true),
+        ];
+        for (what, outline, members, kept) in cases {
+            let outer = envelope(7, false, members);
+            let _mode = crate::placed_document::LayerMode { options: true, outline, images: false }.enter();
+            for culls in [false, true] {
+                let reach = live_content_reach(&doc.symbol_boxes(), &outer, culls, TypeArt::Live);
+                assert_eq!(reach > 199.0, kept, "{what}, culls {culls}: {reach}");
             }
         }
     }
