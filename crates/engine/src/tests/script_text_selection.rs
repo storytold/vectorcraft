@@ -415,6 +415,10 @@ fn selecting_the_text_frame_as_an_object_ends_the_text_selection() {
     let batch = |steps: &str| format!("vc.run('command.batch', {{commands: [{steps}]}});");
     let step = format!("{{command: 'select.set', params: {{ids: [{}]}}}}", id.0);
     let in_batch = batch(&step);
+    // An action played on each data set runs its steps as a batch of its own.
+    s.execute("dataset.new", &json!({"name": "Row"})).unwrap();
+    let action = |steps: &str| format!("vc.run('action.batch', {{source: 'datasets', commands: [{steps}]}});");
+    let in_action = action(&step);
     let find = "vc.run('document.find', {text: 'two', select: true});";
     let find_in_batch = batch("{command: 'document.find', params: {text: 'two', select: true}}");
     // The second step selects the frame again.
@@ -428,6 +432,7 @@ fn selecting_the_text_frame_as_an_object_ends_the_text_selection() {
         "app.executeMenuCommand('selectall');",
         set.as_str(),
         in_batch.as_str(),
+        in_action.as_str(),
         find,
         find_in_batch.as_str(),
         hide_and_show.as_str(),
@@ -455,6 +460,7 @@ fn selecting_the_text_frame_as_an_object_ends_the_text_selection() {
         ("vc.run('document.find', {text: 'two'});", vec![json!("two")]),
         ("vc.run('edit.findNext', {find: 'four'});", vec![json!("two")]),
         (batch(list).as_str(), vec![json!("two")]),
+        (action(list).as_str(), vec![json!("two")]),
         (canceled.as_str(), vec![json!("two")]),
         (failed.as_str(), vec![json!("failed"), json!("two")]),
     ] {
