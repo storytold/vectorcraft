@@ -1354,7 +1354,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let mut children = || outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
             let children = if on_plane { complete_plane_strokes(children)? } else { children() };
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
-            let faces = on_plane && (super::flatten::draws_faces(&n) || super::flatten::around_draws_faces(d, tid));
+            let faces = on_plane && super::flatten::around_draws_faces(d, tid);
             d.remove(tid)?;
             // Preserve the clipping region when glyph paths would change its geometry.
             let region = clipping && (children.is_empty() || (!on_plane && (reshaped || n.projection().is_some())));

@@ -7,8 +7,8 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_nothing_shown, clips_unpainted_art,
-    draws_faces, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_live_type, masked, outline_text_in_place,
+    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, ThreeDAround, TooManyLiveObjects, clip_outline_path, clips_nothing_shown,
+    clips_unpainted_art, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_live_type, masked, outline_text_in_place,
     outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
@@ -1732,15 +1732,14 @@ pub(crate) fn raster_scale(rect: Rect, ppi: f64) -> f64 {
 /// The placed documents and symbol instances of `n`, art of `doc`, whose art shows transparency
 /// replaced by that art, for [`opaque`].
 fn expand_see_through(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node) {
-    expand_coverage(doc, scratch, n, (false, false, false));
+    expand_coverage(doc, scratch, n, (false, false), ThreeDAround::default());
 }
 
 /// [`expand_see_through`], with `clipping` set for art in the clipping path of a clip group or
 /// clipping layer, whose type becomes the region it clips to. Type that is itself the clipping path
 /// paints apart from that region, as [`Scratch::plain`] separates it. [`opaque`] leaves art at 0%
-/// opacity as it is, so nothing in it is expanded. `faces` is set for art in an object that draws 3D
-/// effects as shaded faces ([`draws_faces`]).
-fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, (preserve_strokes, clipping, faces): (bool, bool, bool)) {
+/// opacity as it is, so nothing in it is expanded. `around` is the objects in that art around `n`.
+fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, (preserve_strokes, clipping): (bool, bool), around: ThreeDAround) {
     if !n.visible || (n.opacity <= 0.0 && !clipping) {
         return;
     }
@@ -1761,17 +1760,17 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
     }
     // Each placement supplies its fonts while exposing the art that opaque() must reach.
     // Live parents keep control of when their strokes and effects are evaluated.
-    let faces = faces || draws_faces(n);
+    let within = around.within(n);
     let group = match &n.kind {
         NodeKind::Text(_) => {
-            if let Some(outline) = if clipping { outlined_clipping_text(n) } else { outlined_text_as_drawn(doc, n, faces) } {
+            if let Some(outline) = if clipping { outlined_clipping_text(n) } else { outlined_text_as_drawn(doc, n, within.draws_faces()) } {
                 *n = outline;
             }
             return;
         }
         NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } => {
             let sc = scratch.get_or_insert_with(|| Scratch::new(doc.clone(), FlattenOptions::default()));
-            Some(sc.prepared_art_under(n, preserve_strokes, faces))
+            Some(sc.prepared_art_under(n, preserve_strokes, around))
         }
         _ => {
             let preserve_strokes = preserve_strokes || vectorcraft_doc::live::is_drawn_live(n);
@@ -1780,7 +1779,7 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
             let members = if clipping && matches!(n.kind, NodeKind::Group { clip: true, .. }) { 1 } else { usize::MAX };
             for (i, c) in n.children_mut().into_iter().flatten().enumerate().take(members) {
                 let clip = clips && i == 0;
-                expand_coverage(doc, scratch, Arc::make_mut(c), (preserve_strokes || clip, clipping || clip, faces));
+                expand_coverage(doc, scratch, Arc::make_mut(c), (preserve_strokes || clip, clipping || clip), within);
             }
             return;
         }

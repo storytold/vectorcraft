@@ -198,9 +198,8 @@ pub(super) struct Scratch {
     /// them: scaling their distances by one factor doesn't draw them as the canvas does.
     pub(super) effects_follow_axes: bool,
     preserve_strokes: bool,
-    /// A group, layer or live object around the art being converted draws 3D effects in Rendered mode
-    /// as shaded faces ([`draws_faces`]).
-    faces: bool,
+    /// The groups, layers and live objects around the art being converted.
+    around: ThreeDAround,
     /// Fresh ids of nodes whose appearance could not be baked before bending in the current live object.
     failed_bakes: BTreeSet<NodeId>,
     /// The art being converted is in the clipping path of a clip group or clipping layer.
@@ -300,7 +299,7 @@ impl Scratch {
             inspecting: false,
             effects_follow_axes: false,
             preserve_strokes: false,
-            faces: false,
+            around: ThreeDAround::default(),
             failed_bakes: BTreeSet::new(),
             clipping: false,
             clip_refused: false,
@@ -338,12 +337,11 @@ impl Scratch {
         art
     }
 
-    /// [`Self::prepared_art`] under objects that draw 3D effects as shaded faces with `faces`
-    /// ([`draws_faces`]).
-    pub(super) fn prepared_art_under(&mut self, n: &Node, preserve_strokes: bool, faces: bool) -> Node {
-        let previous = std::mem::replace(&mut self.faces, faces);
+    /// [`Self::prepared_art`] with the objects `around` it.
+    pub(super) fn prepared_art_under(&mut self, n: &Node, preserve_strokes: bool, around: ThreeDAround) -> Node {
+        let previous = std::mem::replace(&mut self.around, around);
         let art = self.prepared_art(n, preserve_strokes);
-        self.faces = previous;
+        self.around = previous;
         art
     }
 
@@ -394,13 +392,13 @@ impl Scratch {
 
     /// [`Self::plain_in`] for `root` of `source`, with the opacity and knockout of the groups and
     /// layers around it that isolation leaves out, and with their effects' use of 3D art
-    /// ([`draws_faces`]).
+    /// ([`ThreeDAround`]).
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
-        let previous = (self.ancestor_opacity, self.parent_knockout, self.faces);
+        let previous = (self.ancestor_opacity, self.parent_knockout, self.around);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
-        self.faces = around_draws_faces(source, root);
+        self.around = ThreeDAround::of(source, root);
         let plain = self.plain_in(n, output);
-        (self.ancestor_opacity, self.parent_knockout, self.faces) = previous;
+        (self.ancestor_opacity, self.parent_knockout, self.around) = previous;
         plain
     }
 
@@ -754,7 +752,7 @@ impl Scratch {
             }
         }
         let mut failed_bakes = None;
-        let faces = self.faces || draws_faces(n);
+        let faces = self.around.within(n).draws_faces();
         let made = match &n.kind {
             NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),
             NodeKind::Text(_) => {
@@ -866,8 +864,8 @@ impl Scratch {
             None => n.clone(),
         };
         let previous = self.preserve_strokes;
-        let outer_faces = self.faces;
-        self.faces = outer_faces || draws_faces(&m);
+        let around = self.around;
+        self.around = around.within_made(n, &m);
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
         // A Repeater does not paint its boundary, its last source node.
         let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
@@ -979,7 +977,7 @@ impl Scratch {
             }
         }
         self.preserve_strokes = previous;
-        self.faces = outer_faces;
+        self.around = around;
         self.clipping = clipping;
         m
     }
@@ -1053,7 +1051,7 @@ impl Scratch {
         if prepare {
             // Resource tiles have their own coordinates and transparency context.
             let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
-            let faces = std::mem::take(&mut self.faces);
+            let around = std::mem::take(&mut self.around);
             let ancestor_opacity = std::mem::replace(&mut self.ancestor_opacity, 1.0);
             let parent_knockout = std::mem::take(&mut self.parent_knockout);
             let placed_xf = std::mem::replace(&mut self.placed_xf, Affine::IDENTITY);
@@ -1085,7 +1083,7 @@ impl Scratch {
             self.set_apart(apart);
             self.clipping = clipping;
             self.preserve_strokes = preserve_strokes;
-            self.faces = faces;
+            self.around = around;
             (self.placed_xf, self.in_placed) = (placed_xf, in_placed);
             (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         }
@@ -1102,12 +1100,15 @@ impl Scratch {
         self.refresh_image_alpha();
         let outer = (self.placed_xf, self.in_placed);
         (self.placed_xf, self.in_placed) = (placed_xf, true);
+        let around = self.around;
+        self.around = around.within_made(n, &g);
         g = self.plain_in(&g, output);
         if !self.preserve_strokes
             && let Some(expanded) = self.tiles_expanded(&g)
         {
             g = self.plain_in(&expanded, output);
         }
+        self.around = around;
         (self.placed_xf, self.in_placed) = outer;
         self.brushes = brushes;
         Some(g)
@@ -1230,27 +1231,83 @@ pub(crate) fn with_three_d_art<T>(faces: bool, f: impl FnOnce() -> T) -> T {
     if faces { f() } else { effects::drawing_three_d_members(false, f) }
 }
 
-/// Whether the art of object `id` of `d` draws 3D effects in Rendered mode as their shaded faces for the
-/// objects around it: one of them [`draws_faces`]. The members of a group or layer with a fill or stroke of
-/// its own keep their 3D effects past its effects and those of the groups and layers around it, so these
-/// do not count, except a Pathfinder or 3D effect, which takes the paths of the members.
-pub(crate) fn around_draws_faces(d: &Document, id: NodeId) -> bool {
-    let mut kept = false;
-    for n in d.ancestry(id).into_iter().flatten().rev().filter(|a| *a != id).filter_map(|a| d.node(a)) {
+/// The objects around art, as far as they choose between the image and the shaded faces of the 3D effects
+/// in Rendered mode in that art: the faces when one of them [`draws_faces`]. The members of a group or
+/// layer with a fill or stroke of its own keep their 3D effects past its geometry effects and those of the
+/// objects around it, and then past those of the groups in it too, so none of these count. A Pathfinder or
+/// 3D effect, which takes the paths of the members, counts everywhere, and so does a live object. A symbol
+/// instance without geometry effects of its own stays live, and its art is drawn without the other effects
+/// around it. [`effects::has_paths_only_effects_around`] is the rule for a member that has a 3D effect itself.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ThreeDAround {
+    /// An object around takes the paths of the art.
+    takes_paths: bool,
+    /// An object around has a geometry effect.
+    reshaped: bool,
+    /// The art keeps its 3D effects past the geometry effects around it.
+    kept: bool,
+    /// A geometry effect around reshapes paths only, after the 3D effects of the art.
+    paths_only: bool,
+}
+
+impl ThreeDAround {
+    /// The objects around object `id` of `d`.
+    fn of(d: &Document, id: NodeId) -> Self {
+        let around = d.ancestry(id).into_iter().flatten().filter(|a| *a != id).filter_map(|a| d.node(a));
+        around.fold(Self::default(), Self::within)
+    }
+
+    /// `n`, inside these objects, and these objects around it.
+    pub(super) fn within(mut self, n: &Node) -> Self {
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        kept |= container && n.appearance.items.iter().any(effects::paints);
-        let takes_paths = !container || effects::has_pathfinder(n) || effects::has_solid(n) || effects::has_revolve(n);
-        if draws_faces(n) && (takes_paths || !kept) {
-            return true;
+        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let live = !container && !instance;
+        let faces = draws_faces(n);
+        self.takes_paths |= faces && (live || effects::has_pathfinder(n) || effects::has_solid(n) || effects::has_revolve(n));
+        let geometry = effects::has_geometry(&n.appearance.effects);
+        if instance && !geometry && !effects::has_item_geometry(n) {
+            return Self { takes_paths: self.takes_paths, ..Self::default() };
+        }
+        self.reshaped |= geometry;
+        if container && n.appearance.items.iter().any(effects::paints) {
+            self.kept = self.reshaped;
+            self.paths_only = false;
+        } else {
+            self.paths_only |= faces && !self.kept;
+        }
+        self
+    }
+
+    /// [`Self::within`] for `made`, the art made of `n`. A group made of type or of a symbol instance
+    /// counts as that object does, and one made of a live object takes the paths in it as that object does.
+    fn within_made(self, n: &Node, made: &Node) -> Self {
+        match n.kind {
+            NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => self.within(n),
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::PlacedDocument(_) => {
+                let within = self.within(made);
+                Self { takes_paths: within.takes_paths || draws_faces(made), ..within }
+            }
+            _ => self.within(made),
         }
     }
-    false
+
+    /// Whether the art draws its 3D effects in Rendered mode as their shaded faces.
+    pub(super) fn draws_faces(self) -> bool {
+        self.takes_paths || self.paths_only
+    }
+}
+
+/// Whether the art of object `id` of `d` draws 3D effects in Rendered mode as their shaded faces for the
+/// objects around it ([`ThreeDAround`]).
+pub(crate) fn around_draws_faces(d: &Document, id: NodeId) -> bool {
+    ThreeDAround::of(d, id).draws_faces()
 }
 
 /// Whether the art in `n` draws 3D effects in Rendered mode as their shaded faces: `n` reshapes,
 /// combines or extrudes the paths in it, which leaves an image as it is. Transform and Warp effects
 /// reshape images too. Placed documents, blends, repeats and groups with a fill or stroke of their own
-/// draw the objects in them as they are, apart from the effects of a distorted Repeater's boundary.
+/// draw the objects in them as they are, apart from the effects of a distorted Repeater's boundary. The
+/// inline graphics of type are drawn before its geometry effects, so only its 3D effects count.
 pub(crate) fn draws_faces(n: &Node) -> bool {
     let distorts = match &n.kind {
         NodeKind::Envelope { .. } => true,
@@ -1263,7 +1320,8 @@ pub(crate) fn draws_faces(n: &Node) -> bool {
         },
         _ => false,
     };
-    distorts || n.is_compound_shape() || effects::has_solid(n) || effects::has_revolve(n) || effects::reshapes_paths_only(&n.appearance.effects)
+    let reshapes = !matches!(n.kind, NodeKind::Text(_)) && effects::reshapes_paths_only(&n.appearance.effects);
+    distorts || reshapes || n.is_compound_shape() || effects::has_solid(n) || effects::has_revolve(n)
 }
 
 /// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
@@ -3656,19 +3714,26 @@ mod tests {
     /// A root converted without its layer gives the image of a rendered member in its symbol's art,
     /// or its shaded faces when the layer has an effect that reshapes paths only. That effect does not
     /// reach the 3D art on a layer, or in a group on it, with a fill of its own. A Pathfinder effect takes
-    /// the paths there too.
+    /// the paths there too. The Offset Path of a group on the layer reaches the 3D art unless the layer
+    /// has a fill of its own and a geometry effect.
     #[test]
     fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
         use serde_json::json;
 
-        for (layer_effects, paints, image) in [
-            (&[] as &[&str], None, true),
-            (&["path.offsetPath"], None, false),
-            (&["path.offsetPath"], Some("layer"), true),
-            (&["path.offsetPath"], Some("group"), true),
-            (&["pathfinder.add"], Some("layer"), false),
-            (&[effects::CROP_MARKS, "path.offsetPath"], None, false),
-        ] {
+        // The effects of the layer, what has a fill, whether the group has Offset Path, whether there is an image.
+        let cases: [(&[&str], Option<&str>, bool, bool); 10] = [
+            (&[], None, false, true),
+            (&["path.offsetPath"], None, false, false),
+            (&["path.offsetPath"], Some("layer"), false, true),
+            (&["path.offsetPath"], Some("group"), false, true),
+            (&["pathfinder.add"], Some("layer"), false, false),
+            (&[effects::CROP_MARKS, "path.offsetPath"], None, false, false),
+            (&["distort.transform"], None, true, false),
+            (&[], Some("layer"), true, false),
+            (&["distort.transform"], Some("layer"), true, true),
+            (&["pathfinder.add"], Some("layer"), true, false),
+        ];
+        for (layer_effects, paints, offset_group, image) in cases {
             let mut d = Document::new(200.0, 200.0);
             let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
             d.symbols.push(vectorcraft_doc::Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
@@ -3683,15 +3748,91 @@ mod tests {
                 let look = black_square(&mut d, Rect::ZERO).appearance;
                 d.node_mut(if paints == "layer" { layer } else { holder }).unwrap().appearance = look;
             }
-            for effect in layer_effects {
-                let params = json!({"offset": 2});
-                d.node_mut(layer).unwrap().appearance.effects.push(Effect { id: (*effect).into(), params, visible: true });
+            let effect = |id: &str| Effect { id: id.into(), params: json!({"offset": 2}), visible: true };
+            d.node_mut(layer).unwrap().appearance.effects.extend(layer_effects.iter().map(|id| effect(id)));
+            if offset_group {
+                d.node_mut(holder).unwrap().appearance.effects.push(effect("path.offsetPath"));
             }
 
             let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, id, None);
+            // The layer and the group count the same when they are converted with the instance.
+            let whole = Scratch::new(d.clone(), Default::default()).plain(d.node(layer).unwrap());
+
+            for (how, art) in [("alone", &plain), ("with its layer", &whole)] {
+                let (images, paths) = images_and_paths(art);
+                let what = format!("{layer_effects:?}, painted: {paints:?}, in an offset group: {offset_group}, converted {how}");
+                assert_eq!((images, paths > 0), (usize::from(image), !image), "{what}");
+            }
+        }
+    }
+
+    /// The art of a symbol instance without geometry effects does not follow the effects of the layer
+    /// around the instance: a rendered member in it gives the shaded faces for the Offset Path of a group
+    /// in the symbol, and its image without one.
+    #[test]
+    fn rendered_members_in_a_plain_instance_do_not_follow_the_effects_around_it() {
+        use serde_json::json;
+        use vectorcraft_doc::Symbol;
+
+        let effect = |id: &str| Effect { id: id.into(), params: json!({"offset": 2, "moveH": 10}), visible: true };
+        for (layer_effect, layer_paints, offset_group, image) in
+            [("distort.transform", true, true, false), ("path.offsetPath", false, false, true), ("path.offsetPath", false, true, false)]
+        {
+            let mut d = Document::new(200.0, 200.0);
+            let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+            d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+            let mut nested = instance(&mut d, "Solid");
+            nested.appearance.effects.push(effect("distort.transform"));
+            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+            if offset_group {
+                holder.appearance.effects.push(effect("path.offsetPath"));
+            }
+            d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(holder), dynamic: false });
+            let outer = instance(&mut d, "Outer");
+            let (layer, id) = (d.layers[0].id, outer.id);
+            d.insert(Some(layer), 0, outer.clone()).unwrap();
+            if layer_paints {
+                let look = black_square(&mut d, Rect::ZERO).appearance;
+                d.node_mut(layer).unwrap().appearance = look;
+            }
+            d.node_mut(layer).unwrap().appearance.effects.push(effect(layer_effect));
+
+            let plain = Scratch::new(d.clone(), Default::default()).plain_root(&outer, &d, id, None);
 
             let (images, paths) = images_and_paths(&plain);
-            assert_eq!((images, paths > 0), (usize::from(image), !image), "{layer_effects:?}, painted: {paints:?}");
+            let what = format!("{layer_effect}, painted: {layer_paints}, an offset group in the symbol: {offset_group}");
+            assert_eq!((images, paths > 0), (usize::from(image), !image), "{what}");
+        }
+    }
+
+    /// The Offset Path of a repeat reshapes the paths of its copies, so a rendered member in them gives the
+    /// shaded faces, also in a group with a fill of its own and a Transform. That group converts to the
+    /// image without the Offset Path.
+    #[test]
+    fn rendered_members_in_an_offset_repeat_give_their_faces_in_a_painted_group() {
+        use serde_json::json;
+        use vectorcraft_doc::RepeatSpec;
+
+        let effect = |id: &str| Effect { id: id.into(), params: json!({"offset": 2, "moveH": 10}), visible: true };
+        for offset in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+            let mut nested = instance(&mut d, "Solid");
+            nested.appearance.effects.push(effect("distort.transform"));
+            let spec = RepeatSpec::grid(vec![Arc::new(nested)], 100.0, 100.0);
+            let mut repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+            if offset {
+                repeat.appearance.effects.push(effect("path.offsetPath"));
+            }
+            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(repeat)]);
+            holder.appearance = black_square(&mut d, Rect::ZERO).appearance;
+            holder.appearance.effects.push(effect("distort.transform"));
+
+            let plain = Scratch::new(d, Default::default()).plain(&holder);
+
+            let (images, paths) = images_and_paths(&plain);
+            assert_eq!((images > 0, paths > 0), (!offset, offset), "Offset Path on the repeat: {offset}");
         }
     }
 
@@ -3746,11 +3887,17 @@ mod tests {
     fn draws_faces_for_objects_that_leave_images_as_they_are() {
         use serde_json::json;
         use vectorcraft_doc::repeater::BoundaryDistortion;
-        use vectorcraft_doc::{RepeatKind, RepeatSpec};
+        use vectorcraft_doc::{CharStyle, RepeatKind, RepeatSpec, TextObject};
 
         let mut d = Document::new(200.0, 200.0);
         let square = black_square(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
         let effect = |id: &str| Effect { id: id.into(), params: json!({}), visible: true };
+        let type_with = |id: &str| {
+            let text = TextObject::point(craft_geom::Point::new(2.0, 15.0), "A", CharStyle::default());
+            let mut text = Node::new(NodeId(904), NodeKind::Text(Box::new(text)));
+            text.appearance.effects.push(effect(id));
+            text
+        };
         let with = |id: &str| {
             let mut group = Node::group(NodeId(900), vec![Arc::new(square.clone())]);
             group.appearance.effects.push(effect(id));
@@ -3775,6 +3922,8 @@ mod tests {
             ("Pathfinder", with("pathfinder.add"), true),
             ("Extrude", with(effects::EXTRUDE), true),
             ("Revolve", with(effects::REVOLVE), true),
+            ("Offset Path on type", type_with("path.offsetPath"), false),
+            ("Extrude on type", type_with(effects::EXTRUDE), true),
             ("a compound shape", compound, true),
             ("an envelope", arched(&mut d, vec![square.clone()], Default::default()), true),
             ("a Repeater distorted by Offset Path", repeater(true, "path.offsetPath"), true),
