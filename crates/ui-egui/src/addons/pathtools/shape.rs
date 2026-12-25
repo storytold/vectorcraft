@@ -388,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_shape_field_left_empty_ends_its_undo_step() {
+    fn a_selected_shape_field_left_empty_leaves_no_undo_step() {
         let (app, id) = app_with_shape("gear");
         let mut panel = Panel::new(app, show);
         let undo = undo_len(&panel.app());
@@ -405,9 +405,9 @@ mod tests {
         panel.frame();
         let mut app = panel.app();
         assert_eq!(shape_of(&app, id), before, "an emptied field puts back the width from before the typing");
-        assert_eq!(undo_len(&app), undo + 1, "the edit is one undo step");
+        assert_eq!(undo_len(&app), undo, "the shape is as it began, so no undo step is left");
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-        assert_eq!(undo_len(&app), undo + 2, "the next edit is a step of its own");
+        assert_eq!(undo_len(&app), undo + 1, "the next edit is a step of its own");
     }
 
     #[test]
