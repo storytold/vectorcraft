@@ -550,6 +550,9 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
             app.ui.status.clear();
         }
     }
+    let opened = converting.iter().filter(|c| c.opens()).filter_map(|c| c.path.as_deref());
+    let read: Vec<&str> = cancelled.iter().map(|p| p.path.as_str()).chain(opened).collect();
+    crate::closed_docs::reads_canceled(app, &read);
     json!({ "cancelled": cancelled.len() + converting.len() + queued })
 }
 

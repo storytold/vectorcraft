@@ -1289,6 +1289,27 @@ fn save_pressed_twice_during_a_save_runs_once_more() {
     assert!(!app.session.active().unwrap().is_dirty(), "{}", app.ui.status);
 }
 
+/// A person's Close All counts for a document that a saved step closes too, whichever came first: the document can be
+/// reopened.
+#[test]
+fn a_persons_close_all_counts_beside_a_saved_steps_close() {
+    for person_first in [false, true] {
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        let saving = start_save(&mut app, A);
+        let mut waits = |by_person: bool| {
+            let r = if by_person { app.run("file.closeAll", json!({})) } else { app.replay("file.close", json!({"index": 0})) };
+            assert_eq!(r.unwrap(), json!({"pending": "saving"}));
+        };
+        waits(person_first);
+        waits(!person_first);
+        release(&mut app, &gate);
+        assert!(uids(&app).is_empty());
+        let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+        assert_eq!(listed, [saving], "person first: {person_first}");
+    }
+}
+
 /// Cancel Save drops the save that waits, too, and the document can be saved again.
 #[test]
 fn cancel_save_drops_the_queued_save() {

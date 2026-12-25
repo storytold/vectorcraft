@@ -282,6 +282,11 @@ pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
     }
 }
 
+/// The reads of the files `paths` were canceled: a file opened from one of them later is not its closed document's.
+pub(crate) fn reads_canceled(app: &mut VectorcraftApp, paths: &[&str]) {
+    app.closed_docs.reading.retain(|r| !paths.contains(&r.path.as_str()));
+}
+
 /// Each frame, once the answers are in: a file whose open was canceled or failed is no longer read
 /// for its closed document, so opening it later leaves that one on the list.
 pub(crate) fn forget_canceled(app: &mut VectorcraftApp, _ctx: &egui::Context) {

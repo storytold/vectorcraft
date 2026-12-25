@@ -266,7 +266,7 @@ fn an_older_version_stays_listed_beside_the_open_file() {
 }
 
 /// Open File, canceled while the file is read, leaves the closed version on the list, also once
-/// the file is opened another way.
+/// the file is opened another way right after.
 #[test]
 fn a_canceled_read_leaves_the_closed_version_listed() {
     let folder = TempDir::new("reopen-canceled");
@@ -284,8 +284,6 @@ fn a_canceled_read_leaves_the_closed_version_listed() {
         assert!(titles(&app).is_empty() && app.ui.status.contains("is being opened"), "{}", app.ui.status);
         run(&mut app, "file.cancelOpen", json!({}));
     });
-    let ctx = app.ui_ctx.clone().unwrap();
-    crate::dialogs::host::pump(&mut app, &ctx);
     io::open_path(&mut app, &path).unwrap();
     assert_eq!(listed(&app), ["a.vectorcraft"]);
 }

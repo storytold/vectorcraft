@@ -184,6 +184,25 @@ fn the_list_can_be_cleared() {
     assert!(s.closed_documents().is_empty());
 }
 
+/// A font put in the document's Fonts folder while it was closed is used once it is open again.
+#[test]
+fn a_font_that_arrived_while_the_document_was_closed_is_used() {
+    let folder = vectorcraft_testkit::TempDir::new("closed-fonts");
+    let path = folder.join("type.vectorcraft").to_string_lossy().into_owned();
+    let family = "Beside Closed Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type", "font": family})).unwrap();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+    s.keep_closed(None, |s| s.execute("file.close", &json!({}))).unwrap();
+    let fonts = folder.join("Fonts");
+    std::fs::create_dir(&fonts).unwrap();
+    let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "BesideClosed-Regular")).unwrap();
+    std::fs::write(fonts.join("Closed.ttf"), bytes).unwrap();
+    reopen(&mut s, 0).unwrap();
+    assert_eq!(s.execute("text.documentFonts", &json!({})).unwrap()["fonts"][0]["family"], family);
+}
+
 /// Edits in a document reopened while an undo group is open are part of the group, as in one opened then.
 #[test]
 fn a_reopened_document_joins_the_open_undo_group() {

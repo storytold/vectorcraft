@@ -238,11 +238,10 @@ impl Session {
         st.opened_as_tab = self.prefs.open_documents_as_tabs;
         st.history.limit = self.prefs.history_states as usize;
         st.history.trim(Holds::new(&st.doc, None, None));
-        if closed.had_fonts {
-            let beside = st.path.as_deref().or(st.links_from.as_deref());
-            if let Some((fonts, looked, _)) = cmd::documentfonts::load(&st.doc, beside) {
-                (st.document_fonts, st.looked_for_document_fonts) = (fonts, looked);
-            }
+        // Also a document that had no fonts of its own: its Fonts folder may have them by now.
+        let beside = st.path.as_deref().or(st.links_from.as_deref());
+        if let Some((fonts, looked, _)) = cmd::documentfonts::load(&st.doc, beside) {
+            (st.document_fonts, st.looked_for_document_fonts) = (fonts, looked);
         }
         self.docs.insert(at, st);
         self.active = Some(at);
