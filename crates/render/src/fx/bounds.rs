@@ -1429,7 +1429,71 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
         };
         reach = reach.max(own);
     });
-    reach.max(member_effects_reach(symbols, n, false, false))
+    let reach = reach.max(member_effects_reach(symbols, n, false, false));
+    // The bend stretches how far these effects move and grow the art. Raster effects are not bent,
+    // so the reach above is kept too.
+    let mut past = 0.0;
+    if baked {
+        bent_effects_box(symbols, n, false, &mut past);
+    }
+    reach + past
+}
+
+/// Is `n` an image or gradient mesh with geometry effects, of its own or on a fill or stroke that
+/// paints a shape?
+fn has_image_geometry(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Image(_) | NodeKind::Mesh(_)) && (effects::has_geometry(&n.appearance.effects) || effects::has_item_geometry(n))
+}
+
+/// The box of the images and gradient meshes in `n` with geometry effects ([`has_image_geometry`])
+/// that an envelope with Distort Appearance around them bends (`baked` when one is around `n`): each
+/// one's [`cull_bounds`], bent by the envelopes in `n` around it ([`bent_box`]). A symbol instance,
+/// repeat or blend that holds one, and a placed document, count whole. `None` without any. `past`
+/// grows to how far the box reaches past the visual bounds of each envelope that bends it, on the
+/// farthest side, so it holds for every copy that a repeat or blend makes of the envelope.
+fn bent_effects_box(symbols: &SymbolBoxes, n: &Node, baked: bool, past: &mut f64) -> Option<Rect> {
+    let whole = match n.kind {
+        NodeKind::Image(_) | NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) => true,
+        NodeKind::SymbolInstance { .. } | NodeKind::Repeat(_) | NodeKind::Blend { .. } => baked,
+        _ => false,
+    };
+    if whole {
+        // The art of a placed document is not looked through.
+        let bends = baked
+            && (matches!(n.kind, NodeKind::PlacedDocument(_)) || node_holds(symbols, "image or mesh with geometry effects", n, has_image_geometry));
+        // Art that stays in its own box stays in the bent one.
+        let shown = if bends { cull_bounds(symbols, n) } else { None };
+        return shown.filter(|b| past_box(Some(*b), n.visual_bounds_with(symbols)) > 0.0);
+    }
+    let baked = baked || bakes_effects(n);
+    let members = n.children().into_iter().flatten().filter(|c| c.visible);
+    let b = members.fold(None, |b, c| craft_geom::union_opt(b, bent_effects_box(symbols, c, baked, past)))?;
+    let Some(map) = vectorcraft_doc::live::EnvelopeMap::of(n) else { return Some(b) };
+    let bent = bent_box(&map, b);
+    *past = past.max(past_box(bent, n.visual_bounds_with(symbols)));
+    bent
+}
+
+/// A box that holds `b` pushed through `map`: the box of a grid of points of `b`, grown by a quarter
+/// of the longest step between neighbors for how far the map curves between them. `None` when it is
+/// not finite.
+fn bent_box(map: &vectorcraft_doc::live::EnvelopeMap, b: Rect) -> Option<Rect> {
+    const N: usize = 16;
+    let at = |i: usize, j: usize| map.map(b.origin() + craft_geom::Vec2::new(b.width() * i as f64, b.height() * j as f64) / N as f64);
+    let (mut bent, mut step): (Option<Rect>, f64) = (None, 0.0);
+    for j in 0..=N {
+        for i in 0..=N {
+            let p = at(i, j);
+            bent = craft_geom::union_opt(bent, Some(Rect::from_points(p, p)));
+            if i > 0 {
+                step = step.max(p.distance(at(i - 1, j)));
+            }
+            if j > 0 {
+                step = step.max(p.distance(at(i, j - 1)));
+            }
+        }
+    }
+    bent.map(|r| r.inflate(step / 4.0, step / 4.0)).filter(Rect::is_finite)
 }
 
 /// Is `n` an envelope with Distort Appearance, which bakes the effects in its art?
@@ -1997,6 +2061,53 @@ mod tests {
             let culled = cull_bounds(&symbols, &live).unwrap();
             assert!(culled.contains_rect(expanded_bounds), "clipped {clipped}: {culled:?} holds the expanded art's {expanded_bounds:?}");
         }
+    }
+
+    /// A Transform effect moves an image out of the box of a Distort Appearance envelope that makes it
+    /// ten times as large: the bounds that cull the envelope hold the image where it draws, 100 pt
+    /// past the box. They also hold the image when an instance of a symbol shows it in the envelope,
+    /// and the copies that a Grid Repeat makes of the envelope.
+    #[test]
+    fn an_envelopes_cull_bounds_hold_an_image_its_effect_moves_before_the_bend() {
+        let mut doc = Document::new(200.0, 200.0);
+        let image = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        image.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+        // The envelope takes its box from a square around the instance, which the art has to leave.
+        let mut far = image.clone();
+        far.appearance.effects[0].params = json!({"moveH": 100});
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Photo".into(), art: Arc::new(far) });
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Affine::IDENTITY });
+        let symbols = doc.symbol_boxes();
+        let enveloped = |n: Node| {
+            let points = [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)].map(craft_geom::Point::from).to_vec();
+            let kind = Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+            let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, ..Default::default() };
+            let frame = Box::new(Affine::IDENTITY);
+            let content = vec![Arc::new(n)];
+            Node::new(NodeId(2), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame })
+        };
+        let measured = |n: Node| {
+            let drawn = crate::effects::expand_live_deep(Some(&doc), &n).geometric_bounds().unwrap();
+            (drawn, plain_cull_bounds(&symbols, &n).unwrap())
+        };
+        let repeat = RepeatSpec::grid(vec![Arc::new(enveloped(image.clone()))], 0.0, 0.0);
+        let (drawn, culled) = measured(Node::new(NodeId(4), NodeKind::Repeat(repeat)));
+        assert!(culled.contains_rect(drawn), "copies: {culled:?} holds {drawn:?}");
+        let (drawn, culled) = measured(enveloped(image));
+        assert!((drawn.x0 - 100.0).abs() < 1.0 && (drawn.x1 - 200.0).abs() < 1.0, "{drawn:?}");
+        assert!(culled.contains_rect(drawn), "{culled:?} holds {drawn:?}");
+        let (drawn, culled) = measured(enveloped(instance));
+        assert!(drawn.x1 > 220.0, "{drawn:?}");
+        assert!(culled.contains_rect(drawn), "an instance: {culled:?} holds {drawn:?}");
     }
 
     #[test]

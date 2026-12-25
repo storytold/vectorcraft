@@ -1725,7 +1725,8 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// the members of a group keeping `n`'s id, transparency, opacity mask and raster effects. A path
 /// with [`has_transform_art`](crate::has_transform_art) is first made into the art [`reshape`]
 /// makes of it, and each copy is baked this way; the swatches and patterns that live-effect plug-ins
-/// painting their pieces name are looked up in `doc`. `None` when it has neither a stroke to
+/// painting their pieces name are looked up in `doc`. An image or gradient mesh with geometry effects
+/// is given as the art [`reshape`] makes of it. `None` when `n` has neither a stroke to
 /// outline nor a geometry effect, so bending first changes nothing. Inside an evaluation that
 /// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
 /// complex to outline completely is reported as that evaluation's failure.
@@ -1779,6 +1780,10 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     }
     if let Some(m) = crate::revolve_art_drawn_in(doc, n).or_else(|| crate::solid_art_drawn_in(doc, n)) {
         return Ok(Some(solids_as_drawn(n, m)));
+    }
+    if matches!(n.kind, NodeKind::Image(_) | NodeKind::Mesh(_)) {
+        let art = crate::reshape::art_to_bend(doc, n);
+        return Ok(art.filter(|_| reserve_placement_work(|| 0)));
     }
     if !matches!(n.kind, NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. }) {
         return Ok(None);

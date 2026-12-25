@@ -3309,6 +3309,54 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
     as_art(doc, n, symbol_art)
 }
 
+std::thread_local! {
+    static BENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, the art made on this thread is for an envelope to bend ([`art_to_bend`]): a Warp
+/// effect cuts images into pieces only while the placement running here has room for the pieces
+/// ([`fits_placement_work`](vectorcraft_doc::live::fits_placement_work)) and the evaluation has room
+/// for what the envelope makes of them ([`fits_generation`](vectorcraft_doc::live::fits_generation)).
+struct Bending(bool);
+
+impl Bending {
+    fn enter() -> Self {
+        Self(BENDING.replace(true))
+    }
+
+    fn on() -> bool {
+        BENDING.get()
+    }
+}
+
+impl Drop for Bending {
+    fn drop(&mut self) {
+        BENDING.set(self.0);
+    }
+}
+
+/// Image or gradient mesh `n` as the art its geometry effects make of it, for an envelope with
+/// Distort Appearance to bend: the art that [`reshape`] gives, which the canvas draws outside an
+/// envelope. `None` for other kinds of objects, and when `n` has no visible geometry effect and is
+/// not an image with a fill or stroke of its own that paints a shape ([`has_item_geometry`]). During
+/// a bounded placement, a mesh or an image is cut into pieces only while the placement has room for
+/// them ([`fits_placement_work`](vectorcraft_doc::live::fits_placement_work), [`Bending`]).
+pub(crate) fn art_to_bend(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if !matches!(n.kind, NodeKind::Image(_) | NodeKind::Mesh(_)) || !(crate::has_geometry(&n.appearance.effects) || has_item_geometry(n)) {
+        return None;
+    }
+    // The evaluation reserves the pieces of the mesh once it has them all, so they are only counted
+    // here. A count of 0 asks whether to go on, also after that.
+    let made = Cell::new(0usize);
+    let fits = |pieces: usize| {
+        made.set(made.get().saturating_add(pieces));
+        vectorcraft_doc::live::fits_placement_work(if pieces == 0 { 0 } else { made.get() })
+    };
+    let reserve: ReserveArtwork<'_> = &fits;
+    let _bending = Bending::enter();
+    as_art_opts(doc, doc, n, None, &outline_text, (&SymbolNodes::default(), &[], Some(reserve)), (false, None))
+}
+
 /// [`reshape`], returning `None` if a limit left inline artwork out ([`placed_inline`]) or its
 /// geometry effects were incomplete ([`INLINES_DROPPED`]).
 pub fn reshape_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
@@ -7228,6 +7276,10 @@ pub(crate) fn transform_placed_within(n: &mut Node, m: Affine, copies: usize, ma
 /// Rows and columns of the pieces a Warp effect cuts an image into (VectorCraft's own number).
 pub(crate) const WARP_IMAGE_CELLS: usize = 10;
 
+/// The room, in objects, that a piece of a warped image needs when an envelope cuts it again: 4 × 4
+/// of the envelope's cells, of two triangles of three objects each.
+pub(crate) const BENT_PIECE_OBJECTS: usize = 4 * 4 * 6;
+
 /// A Warp effect's point map, shared by the images it bends.
 pub(crate) type WarpMap = Rc<dyn Fn(Point) -> Point>;
 
@@ -7284,6 +7336,17 @@ impl WarpedImages {
         self.images.get(key.strip_prefix(self.prefix.as_str())?.parse::<usize>().ok()?)
     }
 
+    /// Have the limits of the evaluation running here room for the pieces of the images under `n` that
+    /// this table lists, and for what the envelope around them makes of the pieces ([`Bending`])?
+    fn fits_bend(&self, n: &Node) -> bool {
+        let mut images = 0usize;
+        n.walk(&mut |c| images += usize::from(matches!(&c.kind, NodeKind::Image(im) if self.get(&im.key).is_some())));
+        let pieces = images.saturating_mul(2 * WARP_IMAGE_CELLS * WARP_IMAGE_CELLS);
+        // Each piece is three objects, and the envelope cuts it again.
+        vectorcraft_doc::live::fits_placement_work(pieces.saturating_mul(3))
+            && vectorcraft_doc::live::fits_generation(pieces.saturating_mul(BENT_PIECE_OBJECTS))
+    }
+
     /// Record that the image with key `key`, placed by `xf`, takes warp `f`; returns the image's
     /// new key.
     fn add(&mut self, key: &str, xf: Affine, f: &WarpMap) -> String {
@@ -7296,6 +7359,9 @@ impl WarpedImages {
     /// Does the art `n` have room, within `max` nodes, for the pieces of every image under it that
     /// this table lists?
     fn fits(&self, n: &Node, max: usize) -> bool {
+        if Bending::on() && !self.fits_bend(n) {
+            return false;
+        }
         let mut count = 0usize;
         n.walk(&mut |c| {
             if let NodeKind::Image(im) = &c.kind
@@ -7389,6 +7455,12 @@ pub(crate) fn cut_warped_images_within(n: &mut Node, warped: &WarpedImages, max:
     cut
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The images [`restore_warped_images`] has cut into pieces on this thread.
+    pub(crate) static IMAGES_CUT: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The walk of [`cut_warped_images`]: each listed image gets its key back, and with `cut` is cut
 /// into pieces.
 fn restore_warped_images(n: &mut Node, warped: &WarpedImages, cut: bool) {
@@ -7423,6 +7495,8 @@ fn restore_warped_images(n: &mut Node, warped: &WarpedImages, cut: bool) {
                     }
                 }
                 let pixelated = image.extras().pixelated;
+                #[cfg(test)]
+                IMAGES_CUT.with(|n| n.set(n.get() + 1));
                 vectorcraft_doc::live::mesh_warp_image(&image, &first, &*map, WARP_IMAGE_CELLS, pixelated, false)
             }
             _ => image,
