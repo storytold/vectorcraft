@@ -691,7 +691,9 @@ fn a_nine_slice_instance_with_a_guide_outside_its_art_is_written_as_drawn() {
     assert!(back.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE).is_none());
     let mut boxes = vec![];
     back.walk(|n| {
-        if let NodeKind::Path { path, .. } = &n.kind {
+        if let NodeKind::Path { path, .. } = &n.kind
+            && n.appearance.has_drawn_fill()
+        {
             boxes.extend(path.bounds());
         }
     });
@@ -1670,7 +1672,7 @@ fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
     let mut def = PatternDef::new("Checks", vec![Arc::new(art)]);
     def.tile = tile;
     d.patterns.push(def);
-    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::scale_non_uniform(0.0004, 1.0) };
+    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::translate((0.0004, 0.0)) * Affine::scale_non_uniform(0.0004, 1.0) };
     let path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint.clone(), Paint::None, 0.0));
     let style = CharStyle { size: 0.014, fill: Paint::None, stroke: paint, stroke_width: 0.001, ..Default::default() };
     let mut text = TextObject::point(craft_geom::Point::new(0.06, 0.08), "H", style);
@@ -1682,7 +1684,7 @@ fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
 
     let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
     assert_eq!(svg.matches("<pattern ").count(), 2, "{svg}");
-    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0 0)\""), "{svg}");
+    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0.0004 0)\""), "{svg}");
 }
 
 /// `d` with every top-level instance replaced by its art moved as the instance moves it.
@@ -1741,7 +1743,9 @@ fn a_mask_in_a_scaled_instance_covers_the_strokes_at_their_weight() {
     // The stroke runs 10 either side of the 20 × 20 square's edge at (50, 50).
     for (x, y) in [(43, 60), (77, 60), (60, 43), (60, 77)] {
         let (c, w) = (canvas.over_white(x, y), written.over_white(x, y));
+        // test-lint: allow all-unguarded c is [u8; 3]
         assert!(c.iter().all(|v| *v < 60), "the stroke shows on the canvas at {x},{y}: {c:?}");
+        // test-lint: allow all-unguarded c and w are [u8; 3]
         assert!(c.iter().zip(w).all(|(a, b)| (*a as i32 - b as i32).abs() <= 8), "at {x},{y}: canvas {c:?}, svg {w:?}\n{svg}");
     }
 }

@@ -91,7 +91,7 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
     let spec = read(d, id, CONVERT)?;
     let repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     // The copies of an inner Repeater keep the colors it samples, but an instance colors all its art.
-    if spec.samples_colors() && spec.drawn_art().iter().any(|source| holds_sampling(source)) {
+    if spec.samples_colors() && spec.drawn_art(Some(d)).iter().any(|source| holds_sampling(source)) {
         return Err(EngineError::Other(format!(
             "{LABEL}: a Repeater that samples colors can't be converted with one that samples colors in its shapes"
         )));
