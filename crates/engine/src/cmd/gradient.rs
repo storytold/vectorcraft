@@ -1605,6 +1605,19 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     let linked = link_stop_edit(&s.doc()?.doc, linked).map_err(|e| bad(C, e))?;
     let p = &linked;
     let model = if p.get("keepModel").and_then(Value::as_bool) == Some(true) { None } else { model };
+    if on_characters {
+        // As with paint.setFill on characters, the defaults for new art stay as they are, so the params are
+        // checked against the characters' own paints alone.
+        let (ids, changed) = edit_characters(s, stroke, !stop_edit, |cur, b, _| {
+            *cur = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref(), true)
+                .map_err(|e| bad(C, e))?;
+            Ok(())
+        })?;
+        if changed || !stop_edit {
+            remember_character_paint(s, stroke);
+        }
+        return Ok(json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+    }
     // Validate against the defaults first so bad params fail without touching the document.
     let default_paint = if stroke { s.paint.stroke.clone() } else { s.paint.fill.clone() };
     // A negative aspect for selected conic gradients gives a default of another kind its size.
@@ -1632,14 +1645,16 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         }
         q => q,
     };
-    // Distance and direction can target contour art without introducing a contour drawing default.
+    // Distance and direction can target contour art without introducing a contour drawing default, and the
+    // Draw mode can target freeform art without introducing a freeform one.
     let contour_default = default_kind == Some(GradientKind::Contour);
     let incompatible_default = selected
         && p.get("kind").is_none()
         && ((!contour_default && p.get("contour").is_some())
+            || (default_kind != Some(GradientKind::Freeform) && p.get("mode").is_some())
             || (contour_default
                 && (spreads
-                    || ["angle", "aspect", "start", "end", "focal", "freeform", "mode"].iter().any(|key| p.get(*key).is_some())
+                    || ["angle", "aspect", "start", "end", "focal", "freeform"].iter().any(|key| p.get(*key).is_some())
                     || mode.is_some_and(|m| m != StrokeGradientMode::Within))));
     let new_default = if incompatible_default {
         default_paint
@@ -1654,18 +1669,6 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         )
         .map_err(|e| bad(C, e))?
     };
-    if on_characters {
-        // As with paint.setFill on characters, the defaults for new art stay as they are.
-        let (ids, changed) = edit_characters(s, stroke, !stop_edit, |cur, b, _| {
-            *cur = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref(), true)
-                .map_err(|e| bad(C, e))?;
-            Ok(())
-        })?;
-        if changed || !stop_edit {
-            remember_character_paint(s, stroke);
-        }
-        return Ok(json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
-    }
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, !stroke, C)?;
         let shapes: std::collections::BTreeMap<_, _> =

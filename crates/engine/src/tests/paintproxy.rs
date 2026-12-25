@@ -690,6 +690,29 @@ fn a_gradient_preset_goes_to_the_selected_characters() {
 }
 
 #[test]
+fn the_draw_mode_follows_the_edited_paint_when_the_default_is_solid() {
+    use vectorcraft_color::FreeformMode;
+    let modes = |s: &Session, t| {
+        let mode = |paint: &Paint| if let Paint::Gradient(g) = paint { g.freeform.as_ref().map(|f| f.mode) } else { None };
+        run_paints(s, t, false).iter().map(|(_, paint)| mode(paint)).collect::<Vec<_>>()
+    };
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    let default = s.paint.fill.clone();
+    assert!(s.execute("paint.editGradient", &json!({"mode": "lines"})).is_err(), "the characters have a linear gradient");
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("paint.editGradient", &json!({"mode": "lines"})).unwrap();
+    assert_eq!(modes(&s, t), [None, Some(FreeformMode::Lines), None]);
+    assert_eq!(s.paint.fill, default);
+
+    s.execute("paint.editGradient", &json!({"ids": [t.0], "kind": "freeform", "mode": "points"})).unwrap();
+    s.paint.fill = default.clone();
+    s.execute("paint.editGradient", &json!({"ids": [t.0], "mode": "lines"})).unwrap();
+    assert!(modes(&s, t).iter().all(|mode| *mode == Some(FreeformMode::Lines)), "the whole type object");
+    assert_eq!(s.paint.fill, default);
+}
+
+#[test]
 fn freeform_points_are_edited_on_the_selected_characters() {
     let mut s = session();
     let t = gradient_text(&mut s);
