@@ -734,9 +734,12 @@ impl Exporter<'_> {
         let knockout = std::mem::take(&mut self.knockout);
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
+        let scale = self.cell_scale;
+        self.cell_scale = scale * (space * at).determinant().abs().sqrt();
         let tagging = std::mem::take(&mut self.tagging);
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
         self.tagging = tagging;
+        self.cell_scale = scale;
         self.tile_placement = placement;
         self.knockout = knockout;
         if clip.is_some() {
@@ -1075,12 +1078,14 @@ impl Exporter<'_> {
 
     /// Draw gradient `g`, placed on `bounds`, as an image over `area`, sampled at the document's
     /// raster effects resolution where it is drawn (`area` as the current transform sizes it, so
-    /// scaled type gets its pixels too): a freeform gradient's colour field (at most
-    /// [`MAX_FIELD_PX`] a side), or a linear, radial, conic or diamond gradient (at most [`MAX_GRADIENT_PX`] a side),
-    /// with dither's noise when it paints a fill (`fill`). A linear or radial gradient whose stops
-    /// are all CMYK and none of which prints a spot swatch ([`Self::prints_spot`]) is a CMYK image,
-    /// unless its Perceptual curve has too many stops; any other is an RGB image, with two spot inks
-    /// side by side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
+    /// scaled type gets its pixels too): a freeform gradient's color field (at most
+    /// [`MAX_FIELD_PX`] a side), whose colors at the edge of `bounds` run on past it as on the canvas
+    /// ([`vectorcraft_color::freeform::ModelField::padded`]), or a linear, radial, conic or diamond
+    /// gradient (at most [`MAX_GRADIENT_PX`] a side), with dither's noise when it paints a fill
+    /// (`fill`). A linear or radial gradient whose stops are all CMYK and none of which prints a
+    /// spot swatch ([`Self::prints_spot`]) is a CMYK image, unless its Perceptual curve has too many
+    /// stops; any other is an RGB image, with two spot inks side by side printed over each other
+    /// ([`vectorcraft_doc::inks::shown_gradient_paint`]).
     /// With [`Exporter::ink_colors`] the stops and points are separated into the document's inks.
     pub(super) fn field_image(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool) {
         use vectorcraft_color::cms::Model;
@@ -1088,7 +1093,8 @@ impl Exporter<'_> {
         let Some(b) = painted_box(bounds) else { return };
         let area = area.abs();
         // The area's sides in points on the page.
-        let [m0, m1, m2, m3, _, _] = ctm(s).as_coeffs();
+        let on_page = ctm(s);
+        let [m0, m1, m2, m3, _, _] = on_page.as_coeffs();
         let (w, h) = (area.width() * m0.hypot(m1), area.height() * m2.hypot(m3));
         let long = w.max(h);
         if !(long > 1e-9 && long.is_finite()) {
@@ -1110,7 +1116,10 @@ impl Exporter<'_> {
             for p in &mut points.points {
                 p.color = self.ink_color(&p.color);
             }
-            points.model_field(spread_scale(b))
+            // The canvas draws a pattern's tiles at their size on the page, whose units may be
+            // larger than a point.
+            let scale = on_page.determinant().abs().sqrt() * self.cell_scale * self.page_unit;
+            points.model_field(spread_scale(b)).padded(b, scale)
         });
         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         if g.gradient.kind == GradientKind::Conic {

@@ -106,7 +106,8 @@ impl Writer<'_> {
                 p.color = cms.convert(&p.color, model, intent);
             }
         }
-        let field = freeform.model_field(spread_scale(on));
+        // Past the box the gradient is placed on, the colors at its edge run on, as on the canvas.
+        let field = freeform.model_field(spread_scale(on)).padded(on, 1.0);
         let place = |u: f64, v: f64| Point::new(area.x0 + u * area.width(), area.y0 + v * area.height());
         Some(GradientMesh::from_grid(&steps(area.width()), &steps(area.height()), &place, &|_, _, p| {
             let (color, opacity) = field.sample(p);

@@ -3042,6 +3042,32 @@ fn a_freeform_gradients_image_drawn_twice_writes_its_samples_once() {
     }
 }
 
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: it
+/// has the colors the canvas gives it, those at the box's edge, also beside a gradient point there.
+#[test]
+fn a_freeform_gradient_past_its_box_has_the_colors_of_the_canvas() {
+    let d = doc_with(|d| {
+        let paint = freeform(&[(18.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (44.0, 100.0, Color::rgb(1.0, 0.0, 0.0))]);
+        let mut n = path(d, shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 20.0);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        vec![n]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 20 to 180 pt each way, and the gradient's box starts at 30.
+    let along = |v: f64, n: usize| ((v - 20.0) / 160.0 * n as f64) as usize;
+    let at = (along(100.5, h) * w + along(22.5, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_artboard(&d).over_white(22, 100);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
 /// Fields sampled differently are each written where they are drawn: different gradients, and one
 /// gradient on shapes of different sizes.
 #[test]

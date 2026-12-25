@@ -1,8 +1,8 @@
 //! Strokes a PDF stroke can't draw — width profiles, brushes — are written as the canvas's filled
 //! outlines; aligned strokes are clipped like on the canvas, open paths stroke centred.
 
-use craft_geom::{PathData, Point, SubPath};
-use vectorcraft_color::{Color, Paint};
+use craft_geom::{PathData, Point, Rect, SubPath};
+use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineJoin, Node, NodeId, StrokeAlign, StrokeLayer, WidthProfile};
 use vectorcraft_testkit::raster::render_artboard;
 
@@ -43,6 +43,75 @@ fn brushed_strokes_are_written_as_their_art() {
     let (d, _) = line_doc(black(2.0, |s| s.brush = Some("Tapered Stroke".into())));
     let (fills, strokes) = painted_boxes(&d);
     assert!(strokes.is_empty() && !fills.is_empty(), "{fills:?} {strokes:?}");
+}
+
+/// The outer band of an outside stroke and the tip of a miter lie past the box a freeform gradient
+/// is painted on: they have the colors the canvas gives them, those at the box's edge, also beside a
+/// gradient point there.
+#[test]
+fn a_freeform_gradient_past_its_box_has_the_colors_of_the_canvas() {
+    let (green, red) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0));
+    let peak = SubPath::polyline(&[Point::new(85.0, 100.0), Point::new(100.0, 40.0), Point::new(115.0, 100.0)], false);
+    // The gradient's box starts at x 30 for the square and at y 36 for the peak, whose tip runs up
+    // to y 23.5.
+    let band = (square, 20.0, StrokeAlign::Outside, [(18.0, 100.0), (44.0, 100.0)], (22, 100));
+    let tip = (PathData::single(peak), 8.0, StrokeAlign::Center, [(100.0, 28.0), (100.0, 46.0)], (100, 29));
+    for (shape, width, align, [near, far], (x, y)) in [band, tip] {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        g.freeform =
+            Some(Freeform { points: vec![FreeformPoint::new(near.into(), green), FreeformPoint::new(far.into(), red)], ..Default::default() });
+        let mut st = StrokeLayer::new(Paint::Gradient(Box::new(g)), width);
+        (st.align, st.join, st.miter_limit) = (align, LineJoin::Miter, 10.0);
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = Node::path(NodeId(0), shape, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+        n.id = d.alloc_id();
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, n).unwrap();
+        let want = render_artboard(&d).over_white(x, y);
+        let got = render_artboard(&import(&export(&d, &PdfOptions::default()).unwrap()).unwrap()).over_white(x, y);
+        assert!(want[0] > 80 && want[1] > 80 && want[2] < 40, "the canvas mixes both points at {x}, {y}: {want:?}");
+        assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "at {x}, {y}: {got:?}, not {want:?}");
+    }
+}
+
+/// The stretch at the edge of a freeform gradient that has one color is as narrow as on the canvas in
+/// a pattern's tile drawn enlarged, and on a page long enough to be written in larger units.
+#[test]
+fn a_freeform_gradients_edge_is_sized_as_it_is_drawn() {
+    let filled = |r: Rect, points: [Point; 2]| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        let [green, red] = points;
+        let points = vec![FreeformPoint::new(green, Color::rgb(0.0, 1.0, 0.0)), FreeformPoint::new(red, Color::rgb(1.0, 0.0, 0.0))];
+        g.freeform = Some(Freeform { points, ..Default::default() });
+        Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0))
+    };
+    // Each gradient's box starts halfway between a green and a red point close to its left side.
+    let mut tiled = Document::new(100.0, 100.0);
+    let art = filled(Rect::new(1.0, 1.0, 9.0, 9.0), [Point::new(0.2, 5.0), Point::new(1.8, 5.0)]);
+    let mut def = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    tiled.patterns.push(def);
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::scale(10.0) };
+    let page = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let tiles = Node::path(NodeId(0), page, Appearance::basic(paint, Paint::None, 0.0));
+    let long = Document::new(144_000.0, 200.0);
+    let square = filled(Rect::new(10.0, 10.0, 110.0, 110.0), [Point::new(2.0, 60.0), Point::new(18.0, 60.0)]);
+    for (mut d, mut n, y, name) in [(tiled, tiles, 50, "an enlarged tile"), (long, square, 60, "a long page")] {
+        d.raster_effects_ppi = 300.0;
+        n.id = d.alloc_id();
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, n).unwrap();
+        let settings: PdfSettings = serde_json::from_value(serde_json::json!({"longPagesInPoints": false})).unwrap();
+        let mut back = import(&export(&d, &PdfOptions { settings, ..Default::default() }).unwrap()).unwrap();
+        // Only the corner with the gradient is drawn of the long page.
+        let [want, got] = [&mut d, &mut back].map(|d| {
+            d.artboards[0].rect = Rect::new(0.0, 0.0, 120.0, 120.0);
+            render_artboard(d).over_white(11, y)
+        });
+        assert!(want[0] > 80 && want[1] > 60, "{name}: the canvas mixes both points there: {want:?}");
+        assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 35), "{name}: {got:?}, not {want:?}");
+    }
 }
 
 /// The clip frame of an outside stroke covers its miter spikes: a thin spike far above a sharp

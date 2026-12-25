@@ -2551,7 +2551,8 @@ impl<'a> Scene<'a> {
     }
 
     /// Paint all of `area` with an image of freeform gradient `g` placed on `bounds`, sampled at
-    /// the document's raster effects resolution (at most [`MAX_FIELD_PX`] a side).
+    /// the document's raster effects resolution (at most [`MAX_FIELD_PX`] a side). Its colors at the
+    /// edge of `bounds` run on past it, as on the canvas.
     fn field_image(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
         use vectorcraft_color::cms::Model;
         use vectorcraft_color::freeform::{painted_box, spread_scale};
@@ -2578,7 +2579,7 @@ impl<'a> Scene<'a> {
         let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_FIELD_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_FIELD_PX) as u16;
         let (cols, rows) = (along(width), along(height));
-        let field = g.freeform_on(b).model_field(spread_scale(b));
+        let field = g.freeform_on(b).model_field(spread_scale(b)).padded(b, self.placed.determinant().abs().sqrt());
         let q = |v: f32| (unit(v) * 255.0).round() as u8;
         let (w, h) = (u32::from(cols), u32::from(rows));
         let in_inks = field.model() == Some(Model::Cmyk) || (self.cmyk && field.model() == Some(Model::Gray));

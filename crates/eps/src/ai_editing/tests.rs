@@ -702,9 +702,10 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
     assert!(runs > 0, "the type is read back as type");
 }
 
-/// The color and opacity freeform gradient `g`, painted over box `at`, has at `p`.
+/// The color and opacity freeform gradient `g`, painted over box `at`, shows at `p`: past the box
+/// those at its edge.
 fn freeform_shows(g: &GradientPaint, at: Rect, p: craft_geom::Point) -> (Color, f32) {
-    g.freeform_on(at).model_field(vectorcraft_color::freeform::spread_scale(at)).sample(p)
+    g.freeform_on(at).model_field(vectorcraft_color::freeform::spread_scale(at)).padded(at, 1.0).sample(p)
 }
 
 /// With a working RGB space other than sRGB, the average color written for a gradient along a
@@ -4757,6 +4758,28 @@ fn freeform_gradients_are_written_as_gradient_meshes() {
             let close = p.color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 5e-3);
             assert!(close && (p.opacity - opacity).abs() < 5e-3, "{p:?}, not {want:?} at {opacity}");
         }
+    }
+}
+
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: the
+/// mesh has the colors at the box's edge there, as the canvas does, also beside a gradient point.
+#[test]
+fn a_freeform_gradients_mesh_runs_its_edge_colors_on_past_the_box() {
+    use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+    let mut g = GradientPaint::new(ramp(GradientKind::Freeform, &[]));
+    // The gradient's box starts at x 50, about as far from one point as from the other.
+    let points = [(38.0, Color::rgb(0.0, 1.0, 0.0)), (64.0, Color::rgb(1.0, 0.0, 0.0))];
+    g.set_freeform(Freeform { points: points.map(|(x, c)| FreeformPoint::new((x, 50.0).into(), c)).to_vec(), ..Default::default() });
+    let mut stroke = StrokeLayer::new(Paint::Gradient(Box::new(g)), 20.0);
+    stroke.align = vectorcraft_doc::StrokeAlign::Outside;
+    let doc = one_object(shapes::rectangle(Rect::new(60.0, 30.0, 140.0, 70.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (_, art) = clipped_pieces(&doc);
+    let [mesh] = art.as_slice() else { panic!("a mesh alone: {art:?}") };
+    let past: Vec<_> = mesh_of(mesh).points.iter().filter(|p| p.p.x < 48.0 && (p.p.y - 50.0).abs() < 8.0).collect();
+    assert!(!past.is_empty(), "the mesh reaches past the box");
+    for p in past {
+        let [red, green, _] = p.color.to_rgb();
+        assert!((red - 0.5).abs() < 0.1 && (green - 0.5).abs() < 0.1, "{p:?}");
     }
 }
 

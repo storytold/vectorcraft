@@ -1820,6 +1820,38 @@ fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
     }
 }
 
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: it
+/// has the colors at the box's edge, as on the canvas, also beside a gradient point there and in a
+/// tile drawn enlarged.
+#[test]
+fn a_freeform_gradient_past_its_box_has_the_colors_at_the_edge() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    // A square with an outside stroke, `unit` points to the unit.
+    let stroked = |unit: f64| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+        // The gradient's box starts at 10, about as far from one point as from the other.
+        let points = [(-2.0, Color::rgb8(0, 255, 0)), (24.0, Color::rgb8(255, 0, 0))];
+        let points = points.map(|(x, color)| FreeformPoint::new(Point::new(x * unit, 80.0 * unit), color));
+        g.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+        let square = shapes::rectangle(Rect::new(20.0 * unit, 20.0 * unit, 140.0 * unit, 140.0 * unit));
+        let mut n = path(square, Paint::None, Paint::Gradient(Box::new(g)), 20.0 * unit);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        n
+    };
+    let d = doc_with(200.0, 200.0, vec![stroked(1.0)]);
+    let plain = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0;
+    // The tile's square and its stroke are 64 points wide on the 80-point page.
+    for (ops, drawn) in [(plain, "on the page"), (tiled_ops(stroked(1e-10), Affine::scale(4e9)), "in a tiny tile")] {
+        let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
+        // The image covers the stroke, 160 units each way: a spot 2.5 units in from its left side.
+        let (w, h) = (f64::from(image.width), f64::from(image.height));
+        let at = ((h / 2.0) as usize * image.width as usize + (w * 2.5 / 160.0) as usize) * 4;
+        let [red, green] = [image.rgba[at], image.rgba[at + 1]];
+        // The field itself is nearly all green there.
+        assert!(red.abs_diff(128) <= 40 && green.abs_diff(128) <= 40, "{drawn}: red {red}, green {green}");
+    }
+}
+
 /// Gradient tiles can't merge, so the tiles are written a second time: the gradient pixels of the
 /// discarded pass go back to the budget, and every tile keeps its image.
 #[test]

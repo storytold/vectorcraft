@@ -113,6 +113,14 @@ pub fn grid_size(b: Rect, device: f64) -> (u16, u16) {
     (along(b.width()), along(b.height()))
 }
 
+/// The box through the centers of the outer cells of the grid ([`grid_size`]) the canvas samples
+/// on box `b` (see [`painted_box`]) at two pixels a point, where a unit of `b` is `scale` points
+/// long on the page. Past it the canvas runs the outer cells' colors on.
+fn edge_cells(b: Rect, scale: f64) -> Rect {
+    let (cols, rows) = grid_size(b, 2.0 * scale * b.width().max(b.height()));
+    b.inflate(-b.width() / f64::from(cols) / 2.0, -b.height() / f64::from(rows) / 2.0)
+}
+
 /// Where a point lies nearest on a line (see [`Freeform::nearest_on_lines`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineHit {
@@ -275,7 +283,7 @@ impl Freeform {
     /// or the RGB or Lab components. Points in different models mix in display RGB, as
     /// [`Self::field`] mixes them, and the field gives that color in the working RGB space.
     pub fn model_field(&self, scale: f64) -> ModelField {
-        let Some(model) = self.shared_model() else { return ModelField { model: None, first: self.field(scale), k: None } };
+        let Some(model) = self.shared_model() else { return ModelField { model: None, first: self.field(scale), k: None, edge: None } };
         let parts = |c: &Color| match *c {
             Color::Rgb { r, g, b } => [r, g, b, 0.0],
             Color::Cmyk { c, m, y, k } => [c, m, y, k],
@@ -287,7 +295,7 @@ impl Freeform {
             [x, y, z]
         });
         let k = (model == Model::Cmyk).then(|| self.field_with(scale, &|c| [parts(c)[3], 0.0, 0.0]));
-        ModelField { model: Some(model), first, k }
+        ModelField { model: Some(model), first, k, edge: None }
     }
 
     /// The color model every point is in (`None` without points or when their models differ).
@@ -487,6 +495,8 @@ pub struct ModelField {
     first: Field,
     /// The K ink of a CMYK field.
     k: Option<Field>,
+    /// The box a spot past it takes the nearest color of ([`Self::padded`]).
+    edge: Option<Rect>,
 }
 
 impl ModelField {
@@ -495,8 +505,21 @@ impl ModelField {
         self.model
     }
 
+    /// The field with the colors at the edge of `b`, the box the gradient is painted on (see
+    /// [`painted_box`]), running on past it, as the canvas pads its grid of cells. `scale` is how
+    /// many points long on the page a unit of `b` is.
+    pub fn padded(self, b: Rect, scale: f64) -> Self {
+        Self { edge: Some(edge_cells(b, scale)), ..self }
+    }
+
+    /// Where the field is sampled for `p`: `p` itself, or the nearest spot of [`Self::edge`].
+    fn spot(&self, p: Point) -> Point {
+        self.edge.map_or(p, |e| Point::new(p.x.max(e.x0).min(e.x1), p.y.max(e.y0).min(e.y1)))
+    }
+
     /// The color and opacity at `p`: in the points' shared model, else in the working RGB space.
     pub fn sample(&self, p: Point) -> (Color, f32) {
+        let p = self.spot(p);
         let ([x, y, z], a) = self.first.sample(p);
         let c = match self.model {
             None => {
@@ -520,7 +543,7 @@ impl ModelField {
     /// the points mix in when their models differ.
     pub fn display_sample(&self, p: Point) -> ([f32; 3], f32) {
         if self.model.is_none() {
-            return self.first.sample(p);
+            return self.first.sample(self.spot(p));
         }
         let (c, a) = self.sample(p);
         (c.to_rgb(), a)
@@ -572,6 +595,44 @@ mod tests {
         (f.points[0].color, f.points[1].color) = (red(), Color::gray(0.5));
         let (rgb, _) = f.model_field(50.0).display_sample(Point::new(50.0, 0.0));
         assert!(close(rgb, [0.75, 0.25, 0.25]), "{rgb:?}");
+    }
+
+    /// A padded field gives the colors of the outer cells of the canvas's grid past its box, also
+    /// where a gradient point lies there, and its own colors inside.
+    #[test]
+    fn a_padded_field_runs_its_edge_colors_on_past_the_box() {
+        let b = Rect::new(20.0, -10.0, 60.0, 10.0);
+        let (cyan, black) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        // The points at x 0 and x 100 lie past the box: of one model, and of two.
+        for (left, right) in [(cyan, black), (red(), Color::gray(0.5))] {
+            let mut f = two(0.0);
+            (f.points[0].color, f.points[1].color) = (left, right);
+            let own = f.model_field(spread_scale(b));
+            let padded = own.clone().padded(b, 1.0);
+            let (cols, rows) = grid_size(b, 80.0);
+            let cells: Vec<_> = own.grid(b, cols, rows).collect();
+            let shown: Vec<_> = own.display_grid(b, cols, rows).collect();
+            let (last, below) = (usize::from(cols) - 1, usize::from(cols) * (usize::from(rows) - 1));
+            for (p, cell) in [((0.0, -30.0), 0), ((100.0, -30.0), last), ((0.0, 30.0), below), ((100.0, 30.0), below + last)] {
+                let (got, a) = padded.display_sample(p.into());
+                assert!(close(got, shown[cell].0) && (a - shown[cell].1).abs() < 1e-4, "{p:?}: {got:?}, not {:?}", shown[cell]);
+                let (got, a) = padded.sample(p.into());
+                assert!(close(got.to_rgb(), cells[cell].0.to_rgb()) && (a - cells[cell].1).abs() < 1e-4, "{p:?}: {got:?}, not {:?}", cells[cell]);
+            }
+            let inside = Point::new(35.0, 2.0);
+            assert_eq!(padded.sample(inside), own.sample(inside));
+            assert!(!close(padded.display_sample(Point::ZERO).0, own.display_sample(Point::ZERO).0), "the point past the box shows");
+        }
+    }
+
+    /// A gradient drawn larger is sampled in finer cells on the canvas, so its edge colors come
+    /// from nearer the box's edge.
+    #[test]
+    fn the_edge_cells_are_those_of_the_size_the_gradient_is_drawn_at() {
+        let b = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let (plain, large) = (edge_cells(b, 1.0), edge_cells(b, 4.0));
+        assert!(b.contains_rect(large) && large.contains_rect(plain), "{plain:?} in {large:?}");
+        assert!(large.x0 < plain.x0 && plain.x1 < large.x1, "{plain:?} in {large:?}");
     }
 
     #[test]
