@@ -4,7 +4,8 @@
 //! read leaves the information dictionary's values.
 //!
 //! File › File Info's metadata templates are XMP packets of the same properties: [`metadata_template`]
-//! writes one and [`read_template`] reads one back.
+//! writes one and [`read_template`] reads one back. JPEG, TIFF, WebP and PSD exports store the same
+//! packet.
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{DateTime, Dict, Stream};

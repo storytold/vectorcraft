@@ -222,6 +222,91 @@ fn a_use_of_a_text_passes_its_properties_on_to_the_text() {
     assert_eq!(s.fill, Paint::solid(vectorcraft_color::Color::rgb8(0, 0, 255)));
 }
 
+/// The language of the run that holds `part`.
+fn language_of<'a>(t: &'a TextObject, part: &str) -> Option<&'a str> {
+    let run = t.runs.iter().find(|r| r.text.contains(part)).unwrap_or_else(|| panic!("no run holds {part}: {:?}", t.runs));
+    run.style.language.as_deref()
+}
+
+/// SVG 2 §5.11.3 (https://www.w3.org/TR/SVG2/struct.html#LangSpaceAttrs): characters take the
+/// language of the nearest element that sets one, and `xml:lang` wins over `lang`.
+#[test]
+fn text_takes_the_nearest_language() {
+    let d = open(
+        r#"<g xml:lang="de"><text y="20">outer<tspan lang="fr">plain<tspan>nested</tspan></tspan><tspan lang="it" xml:lang="ES">both</tspan><tspan
+        xml:lang="">none</tspan><tspan xmlns:o="urn:other" o:lang="pl">foreign</tspan></text></g><text y="60">untagged</text>"#,
+    );
+    let t = texts(&d);
+    assert_eq!(t.len(), 2, "{t:?}");
+    for (part, language) in
+        [("outer", Some("de")), ("plain", Some("fr")), ("nested", Some("fr")), ("both", Some("es")), ("none", None), ("foreign", Some("de"))]
+    {
+        assert_eq!(language_of(t[0], part), language, "{part}");
+    }
+    assert_eq!(language_of(t[1], "untagged"), None);
+}
+
+/// The default language is stored as none, a tag the language list lacks stays as the file writes
+/// it, and a value that is no language tag gives no language, not the one around it.
+#[test]
+fn language_tags_are_read_as_type_stores_them() {
+    let longest = "de-Latn-DE-1996-x-aaaaaaaa-bbbbbbbb";
+    assert_eq!(longest.len(), 35);
+    let too_long = format!("{longest}-c");
+    for (tag, language) in [
+        ("en-us", None),
+        ("en", None),
+        ("en-AU", Some("en-AU")),
+        (" TR ", Some("tr")),
+        ("fr-CA", Some("fr-CA")),
+        ("x-unknown", Some("x-unknown")),
+        (longest, Some(longest)),
+        (too_long.as_str(), None),
+        ("not a tag", None),
+        ("de--CH", None),
+        ("1996", None),
+        ("abcdefghi", None),
+        // A name in the language list is not its tag.
+        ("English: UK", None),
+        ("German", None),
+        ("en-GB-oed", Some("en-GB-oed")),
+        // Extended language, script, region, variants, extensions and private use, in that order.
+        ("zh-yue-Hant-HK", Some("zh-yue-Hant-HK")),
+        ("es-419", Some("es-419")),
+        ("sl-rozaj-1994", Some("sl-rozaj-1994")),
+        ("de-a-ab-cd-u-co-phonebk-x-y", Some("de-a-ab-cd-u-co-phonebk-x-y")),
+        // Of the tags that start with `i-`, only the registered ones.
+        ("i-klingon", Some("i-klingon")),
+        ("I-Default", Some("I-Default")),
+        ("i-foo", None),
+        ("i-klingon-x", None),
+        ("i", None),
+        ("de-DE-Latn", None),
+        ("de-a", None),
+        ("de-a-b", None),
+        ("de-x", None),
+        ("x", None),
+    ] {
+        let d = open(&format!(r#"<text y="20" xml:lang="nl">Dutch <tspan xml:lang="{tag}">inner</tspan></text>"#));
+        let t = only_text(&d);
+        assert_eq!(language_of(t, "Dutch"), Some("nl"), "{tag}");
+        assert_eq!(language_of(t, "inner"), language, "{tag}");
+    }
+}
+
+/// A text shown by `<use>` takes the `<use>`'s language, also where two of them differ in nothing
+/// else.
+#[test]
+fn a_use_passes_its_language_on_to_the_text() {
+    for name in ["lang", "xml:lang"] {
+        let d = open(&format!(
+            r##"<defs xml:lang="nl"><text id="t" y="50">HI</text></defs><use href="#t" {name}="de"/><use href="#t" {name}="fr"/><use href="#t"/>"##
+        ));
+        let languages: Vec<_> = texts(&d).into_iter().map(|t| language_of(t, "HI")).collect();
+        assert_eq!(languages, [Some("de"), Some("fr"), None], "{name}");
+    }
+}
+
 /// A `<use>` inside the text it shows does not make the text inherit from itself.
 #[test]
 fn a_use_inside_the_text_it_shows_opens() {
@@ -779,7 +864,7 @@ fn unicode_bidi_is_not_inherited_and_reads_from_the_cascade() {
     assert!(w.len() == 1 && w[0].contains("inside another"), "{w:?}");
     // A `unicode-bidi` on the `<text>` or a group is not passed on to the `<tspan>`.
     let (t, _) = read(r#"<g unicode-bidi="embed"><text y="40" unicode-bidi="embed">ab <tspan direction="rtl">12</tspan></text></g>"#);
-    assert!(t.runs.iter().all(|r| r.style.char_direction.is_none()), "{:?}", t.runs);
+    assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.char_direction.is_none()), "{:?}", t.runs);
     // From a CSS rule and from `style`; `direction` inherits from the `<text>`.
     for body in [
         r#"<style>.e{unicode-bidi:embed}</style><text y="40" direction="rtl">ab <tspan class="e">12</tspan></text>"#,
@@ -1573,6 +1658,7 @@ fn plain_texts_among_siblings_stay_texts() {
 fn far_off_positions_stay_finite() {
     let d = open(r#"<text x="1e308 -1e308 1e308" y="1e308" dx="1e308 1e308" dy="1e308 1e308" rotate="inf 5" text-anchor="middle">abc</text>"#);
     let t = only_text(&d);
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(t.xf.as_coeffs().iter().all(|v| v.is_finite()), "{:?}", t.xf);
     for r in &t.runs {
         assert!(r.style.baseline_shift.is_finite() && r.style.kerning.is_none_or(f64::is_finite) && r.style.rotation.is_finite(), "{r:?}");
@@ -1804,6 +1890,32 @@ fn flowed_text_becomes_area_type() {
     assert!(close(b.x0, 20.0, 1e-6) && close(b.y0, 30.0, 1e-6) && close(b.x1, 120.0, 1e-6) && close(b.y1, 190.0, 1e-6), "{b:?}");
     assert!(close(t.runs[0].style.size * t.xf.determinant().abs().sqrt(), 16.0, 1e-6));
     assert!(w.iter().any(|w| w.contains("flowRoot")), "{w:?}");
+}
+
+/// Flowed text keeps the language of each paragraph and span, with white space collapsed across
+/// them, and stays one run where they share a language.
+#[test]
+fn flowed_text_keeps_its_languages() {
+    let flow = |paras: &str| {
+        let d = open(&format!(r#"<flowRoot lang="nl"><flowRegion><rect width="200" height="160"/></flowRegion>{paras}</flowRoot>"#));
+        let t = only_text(&d);
+        t.runs.iter().map(|r| (r.text.clone(), r.style.language.clone())).collect::<Vec<_>>()
+    };
+    let run = |text: &str, language: Option<&str>| (text.to_string(), language.map(str::to_string));
+    assert_eq!(
+        flow(
+            r#"<flowPara/><flowPara xml:lang="de">  Grün <flowSpan xml:lang="fr"> bleu </flowSpan> rot </flowPara><flowPara> geel  </flowPara><flowPara lang="">x</flowPara>"#
+        ),
+        [run("\nGrün ", Some("de")), run("bleu ", Some("fr")), run("rot\n", Some("de")), run("geel\n", Some("nl")), run("x", None)]
+    );
+    assert_eq!(flow("<flowPara>een <flowSpan>twee</flowSpan></flowPara><flowPara>drie</flowPara>"), [run("een twee\ndrie", Some("nl"))]);
+    // A space between two spans has the language of the first white space there, and white space at
+    // either end of a paragraph goes.
+    let space = r#"<flowSpan xml:lang="fr"> </flowSpan>"#;
+    assert_eq!(flow(&format!("<flowPara>a{space}b</flowPara>")), [run("a", Some("nl")), run(" ", Some("fr")), run("b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>a{space} b</flowPara>")), [run("a", Some("nl")), run(" ", Some("fr")), run("b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>a {space}b</flowPara>")), [run("a b", Some("nl"))]);
+    assert_eq!(flow(&format!("<flowPara>{space}a{space}</flowPara><flowPara>{space}b</flowPara>")), [run("a\nb", Some("nl"))]);
 }
 
 /// Flowed text that can't be read is left out with a warning each, and never stops the import: no
