@@ -71,6 +71,9 @@
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).
+//! * A path with neither fill nor stroke is left out, unless it is an open path that Don't Fill Open
+//!   Paths left unpainted in our export (it has a `data-vc-unpainted` attribute). One that a `<use>`
+//!   shows, such as a symbol's, is left out as well.
 //! * `<pattern>` becomes a pattern swatch (its content clipped to the tile) painted with the
 //!   pattern's placement.
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol

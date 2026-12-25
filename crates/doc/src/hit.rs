@@ -1215,7 +1215,8 @@ pub fn hit_test_covering_art(doc: &Document, p: Point, opt: HitOptions) -> Optio
 
 /// Topmost visible art at `p` that would hide object `hidden` below it there, passing over the nodes
 /// `skip` names (and their contents): as [`hit_test_covering_art`], and type and placed documents by
-/// their boxes. Locked artwork participates. An image counts by its frame, whatever the alpha of its
+/// their boxes, type also by the boxes of the letters that stand out of its frame or away from its
+/// path. Locked artwork participates. An image counts by its frame, whatever the alpha of its
 /// pixels, but not without pixels to show. A gradient fill with a stop or a point below 100% opacity
 /// does not count anywhere, and neither does a gradient mesh with such a point. Nor does other art that
 /// shows what is below it: an object, a container or a fill with an opacity below 100% or a blend mode
@@ -3994,12 +3995,14 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
         // In a symbol's art, the characters, their strokes and the strokes in inline graphics can
         // paint beyond the text's box. Test what is painted there rather than accepting the whole
         // reach box.
-        if ArtOnly::on() {
+        // Where type counts by its boxes ([`HitOptions::hides_below`]), its letters do so there too.
+        if ArtOnly::on() && !opt.hides_below {
             if opt.outline || opt.fill_only || n.projection().is_some() {
                 return None;
             }
-            let inlines = symbols.inline_outset(t) > 0.0;
-            let outlined = inlines || t.char_stroke_reach() > 0.0 || on_letters(n, t, p, opt.tol);
+            // The letters' boxes hold the room of the inline graphics.
+            let inlines = symbols.inline_outset(t) > 0.0 || on_letters(n, t, p, opt.tol);
+            let outlined = inlines || t.char_stroke_reach() > 0.0;
             return if outlined { hit_outlined_type(n, p, opt, symbols, inlines) } else { None };
         }
         return (on_letters(n, t, p, opt.tol) || on_letter_spike(n, t, p, opt, symbols)).then_some(HitKind::Bounds);
@@ -4007,12 +4010,15 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
     match &n.kind {
         NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
         NodeKind::Text(t) if !opt.area_type_interior => {
-            if in_area_type_art(n, t, p, opt.tol).unwrap_or(true) || on_letter_spike(n, t, p, opt, symbols) {
+            if in_area_type_art(n, t, p, opt.tol).unwrap_or(true)
+                || on_letter_spike(n, t, p, opt, symbols)
+                || opt.hides_below && on_letters(n, t, p, opt.tol)
+            {
                 return Some(HitKind::Bounds);
             }
             // In a symbol's art, the ink past the laid-out lines is hit where it paints, as above.
-            (ArtOnly::on() && !opt.outline && !opt.fill_only && on_letters(n, t, p, opt.tol))
-                .then(|| hit_outlined_type(n, p, opt, symbols, false))
+            (ArtOnly::on() && !opt.outline && !opt.fill_only && (symbols.inline_outset(t) > 0.0 || on_letters(n, t, p, opt.tol)))
+                .then(|| hit_outlined_type(n, p, opt, symbols, true))
                 .flatten()
         }
         _ => Some(HitKind::Bounds),
@@ -4048,6 +4054,11 @@ fn hit_outlined_type(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes,
 /// of one in an inline graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]),
 /// which is taken to reach any point.
 fn placed_may_reach(art: &Node, placement: InlinePlacement, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    placed_may_meet(art, placement, opt, symbols, |b| b.contains(p))
+}
+
+/// [`placed_may_reach`], with `meets` asked whether what is tested meets that box.
+fn placed_may_meet(art: &Node, placement: InlinePlacement, opt: HitOptions, symbols: &SymbolBoxes, meets: impl Fn(Rect) -> bool) -> bool {
     let InlinePlacement { xf, stroke_scale } = placement;
     let Some(reach) = click_reach(art, symbols, opt) else { return true };
     let past = art.geometric_bounds_with(symbols).map_or(reach.width().max(reach.height()), |b| {
@@ -4055,7 +4066,7 @@ fn placed_may_reach(art: &Node, placement: InlinePlacement, p: Point, opt: HitOp
     });
     let [a, b, c, d, ..] = xf.as_coeffs();
     let grow = past * a.hypot(b).hypot(c.hypot(d)).max(stroke_scale).max(1.0) + opt.tol;
-    xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p)
+    meets(xf.transform_rect_bbox(reach).inflate(grow, grow))
         || symbols.lays_out_repeats_again(art, xf)
         || symbols.shows_turned_repeats_inline(art, xf)
 }
@@ -4350,6 +4361,38 @@ fn letters_touch(n: &Node, t: &crate::TextObject, probe: &Probe) -> bool {
 /// [`type_box_touches`] for a box of letters, after the quick test of its upright box.
 fn letter_box_touches(t: &crate::TextObject, b: Rect, probe: &Probe) -> bool {
     probe.meets_box(t.xf.transform_rect_bbox(b)) && type_box_touches(t, b, probe)
+}
+
+/// Does `probe` meet the box of the letters of `t` (in `n`), or the laid-out lines of point type,
+/// grown by as far as the strokes in its inline graphics paint past their room
+/// ([`SymbolBoxes::inline_outset`])? Never without such strokes, or for type in perspective.
+fn inline_strokes_meet(n: &Node, t: &crate::TextObject, symbols: &SymbolBoxes, probe: &Probe) -> bool {
+    let past = symbols.inline_outset(t);
+    if past <= 0.0 || n.projection().is_some() {
+        return false;
+    }
+    let b = if matches!(t.kind, crate::TextKind::Point) { Some(t.local_bounds()) } else { letters_box(t) };
+    b.is_some_and(|b| probe.meets_reach(t.xf.transform_rect_bbox(b).inflate(past, past)))
+}
+
+/// Does `probe` touch type `n` outlined with its inline graphics, where [`hit_outlined_type`] hits
+/// them? The same limits hold. `touches` tests the outlined art.
+fn outlined_type_touches(n: &Node, symbols: &SymbolBoxes, probe: &Probe, touches: impl Fn(&Node) -> bool) -> bool {
+    let Some(outline) = TEXT_OUTLINE.get() else { return false };
+    let depth = InlineDepth::enter();
+    let inlines = depth.around < crate::MAX_INLINE_DEPTH;
+    let opt = HitOptions { tol: 0.0, ..Default::default() };
+    let place = |art: &Node, placement: InlinePlacement| {
+        let meets = inlines && !ArtWalk::used_up() && placed_may_meet(art, placement, opt, symbols, |b| probe.meets_reach(b));
+        if !meets || !ArtWalk::take(walk_size(art)) {
+            return None;
+        }
+        let mut placed = art.clone();
+        placed.visible = true;
+        placement.place(&mut placed);
+        Some(Arc::new(placed))
+    };
+    outline(symbols, n, &|count| ArtWalk::take(count as u64), &place).is_some_and(|art| touches(&art))
 }
 
 /// Type `n` as its painted glyph paths ([`set_text_outline`]), without its inline graphics. They
@@ -6308,10 +6351,13 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                     }
                     || !rules.type_path_only && {
                         let painted = Rules { painted_rects: true, ..rules };
+                        let in_art = || outlined_type_touches(n, s, probe, |art| touches(art, s, probe, None, painted, false));
                         // In a symbol's art outside the instance's box, where the letters paint, as
                         // clicks hit them there.
                         letters_touch(n, t, probe)
-                            && (!ArtOnly::on() || !outline && painted_letters(n, s).is_some_and(|art| touches(&art, s, probe, None, painted, false)))
+                            && (!ArtOnly::on() || !outline && in_art())
+                            // Past those boxes, on the strokes in its inline graphics.
+                            || ArtOnly::on() && !outline && inline_strokes_meet(n, t, s, probe) && in_art()
                             // Past the letters' boxes, on the miter spikes of their strokes, some of
                             // which are outlined as fills.
                             || !outline

@@ -1838,6 +1838,18 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// work ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds,
 /// in masks too, and making it did not reserve.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
+    draw_members(doc, n, true);
+}
+
+/// [`members_as_drawn`] that leaves the opacity masks of the members as they are, at every depth of
+/// the groups and layers without effects of their own, for a caller that draws those masks afterwards
+/// ([`crate::draw_mask_art`]).
+pub(crate) fn members_as_drawn_beside_masks(doc: Option<&Document>, n: &mut Node) {
+    draw_members(doc, n, false);
+}
+
+/// [`members_as_drawn`], or with `masks` off [`members_as_drawn_beside_masks`].
+fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     let refused = || !vectorcraft_doc::live::reserve_placement_work(|| 0);
     let frame = if refused() { None } else { DrawnFrame::enter() };
     let Some(_frame) = frame else {
@@ -1867,17 +1879,14 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
             crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
             return;
         }
-        if has_undrawn_mask(c) {
-            let masked = replaced(c, &|| {
-                let mut masked = (**c).clone();
-                draw_mask(doc, &mut masked);
-                Some(masked)
-            });
-            let Some(masked) = masked else {
+        if masks && has_undrawn_mask(c) {
+            let Some(art) = c.extras().mask.as_deref().and_then(|m| replaced(&m.art, &|| drawn_mask(doc, &m.art))) else {
                 crate::reshape::note_inline_art_left(|| true);
                 return;
             };
-            *c = Arc::new(masked);
+            if let Some(mask) = Arc::make_mut(c).extras_if_any().and_then(|x| x.mask.as_mut()) {
+                mask.art = Arc::new(art);
+            }
         }
         // A group or layer with a 3D effect stays whole: the geometry effects listed after its 3D
         // effect reshape its 3D art.
@@ -1895,7 +1904,7 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
         });
         match art {
             Some(a) => *c = Arc::new(a),
-            None if is_container(c) => members_as_drawn(doc, Arc::make_mut(c)),
+            None if is_container(c) => draw_members(doc, Arc::make_mut(c), masks),
             None => {}
         }
     }
@@ -1904,10 +1913,10 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
 /// Does the art of the linked opacity mask of `n` hold a live object ([`holds_live`]) or an object
 /// that [`members_as_drawn`] replaces ([`is_undrawn`]), itself or in a linked mask inside it? Hidden
 /// members of the art and unlinked masks inside it do not count; the art's own root draws, shown or
-/// hidden. `false` when `n` itself keeps its own
-/// geometry effects past the effects around it (3D art, and images and symbol instances with such
-/// effects on the object or on a fill or stroke that gives its art a shape,
-/// [`crate::reshape::has_item_geometry`]), so that its mask keeps its effects as `n` does.
+/// hidden. `false` when `n` itself keeps its own geometry effects past the effects around it (3D art,
+/// and images and symbol instances with such effects on the object or on a fill or stroke that gives
+/// its art a shape, [`crate::reshape::has_item_geometry`]), so that its mask keeps its effects as `n`
+/// does.
 fn has_undrawn_mask(n: &Node) -> bool {
     let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
     let keeps = crate::has_solid(n)
@@ -1925,24 +1934,18 @@ fn holds_live(n: &Node) -> bool {
     vectorcraft_doc::live::is_live(n) || n.children().into_iter().flatten().enumerate().any(|(i, c)| (c.visible || i < shapes) && holds_live(c))
 }
 
-/// Replace the art of the linked opacity mask of `n` by the art it draws, type and live objects
-/// outlined and evaluated, with the own effects of its objects applied ([`members_as_drawn`]). The
-/// root of a mask's art draws whether it is shown or hidden, and keeps its visibility.
-fn draw_mask(doc: Option<&Document>, n: &mut Node) {
-    let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) else { return };
-    let visible = mask.art.visible;
-    if !visible {
-        Arc::make_mut(&mut mask.art).visible = true;
-    }
-    let art = crate::reshape::outlined_mask_art(doc, &mask.art, None);
-    let mut holder = Node::group(art.id, vec![Arc::new(art)]);
+/// What `art`, the art of a linked opacity mask, draws: type and live objects outlined and
+/// evaluated, with the own effects of its objects applied ([`members_as_drawn`]). The root of a
+/// mask's art draws whether it is shown or hidden, and keeps its visibility.
+fn drawn_mask(doc: Option<&Document>, art: &Node) -> Option<Node> {
+    let mut shown = art.clone();
+    shown.visible = true;
+    let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
+    let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
     crate::bake::with_clipping_path(false, || members_as_drawn(doc, &mut holder));
-    if let Some([drawn]) = holder.children().map(Vec::as_slice) {
-        mask.art = drawn.clone();
-    }
-    if !visible {
-        Arc::make_mut(&mut mask.art).visible = false;
-    }
+    let mut drawn = Arc::unwrap_or_clone(holder.children_mut()?.pop()?);
+    drawn.visible = art.visible;
+    Some(drawn)
 }
 
 /// Is `n`, a member of a group or layer, one that [`members_as_drawn`] replaces, or does it hold one?

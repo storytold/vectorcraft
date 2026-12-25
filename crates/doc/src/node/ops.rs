@@ -478,9 +478,11 @@ impl Node {
                 self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
             }
             // The letters can stand out of area type's frame or away from the path of type on a
-            // path. Type in perspective is measured by its projected frame or path alone.
+            // path, with inline graphics among them whose strokes paint past their room. Type in
+            // perspective is measured by its projected frame or path alone.
             NodeKind::Text(t) if self.projection().is_none() => {
-                let o = self.appearance.outset().max(t.char_paint_reach());
+                let inline_outset = symbols.map_or(0.0, |s| s.inline_outset(t));
+                let o = self.appearance.outset().max(t.char_paint_reach()).max(inline_outset);
                 craft_geom::union_opt(self.visual(symbols), t.letters_box().map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)))
             }
             _ => self.visual(symbols),
