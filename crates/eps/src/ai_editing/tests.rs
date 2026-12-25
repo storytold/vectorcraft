@@ -17279,14 +17279,246 @@ fn long_xml_ids_and_text_of_many_lines_are_left_out() {
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 }
 
+/// Layers and sublayers keep their visibility variables, each on the layer it was on: here the
+/// sublayer has the name of an object bound to the same variable, and the second layer the name of
+/// the first.
 #[test]
-fn a_layer_bound_to_a_visibility_variable_is_reported_left_out() {
-    let mut doc = variables_doc();
-    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.iter().all(|w| w != writer::BINDINGS));
-    let layer = doc.layers[0].id;
-    doc.variables.bind(layer, "show");
-    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::BINDINGS));
-    assert_eq!(bound_objects(&read_back(&doc)).len(), 4);
+fn layers_bound_to_visibility_variables_are_read_back() {
+    for whole in [false, true] {
+        let mut doc = variables_doc();
+        let first = doc.layers[0].id;
+        let mut layer = |name: Option<String>, x: f64| {
+            let mut l = Node::layer(doc.alloc_id(), "", LayerColor::Preset(1));
+            l.name = name;
+            let square = shapes::rectangle(Rect::new(x, 70.0, x + 10.0, 80.0));
+            let square = Node::path(doc.alloc_id(), square, Appearance::basic(solid(GOLD), Paint::None, 0.0));
+            *l.children_mut().unwrap() = vec![Arc::new(square)];
+            l
+        };
+        let mut second = layer(None, 120.0);
+        let sublayer = layer(Some("Badge".into()), 140.0);
+        second.name = doc.layers[0].name.clone();
+        let (second_id, sublayer_id) = (second.id, sublayer.id);
+        doc.insert(Some(first), usize::MAX, sublayer).unwrap();
+        doc.insert(None, usize::MAX, second).unwrap();
+        doc.variables.bind(second_id, "show");
+        doc.variables.bind(sublayer_id, "show");
+        if whole {
+            doc.variables.bind(first, "show");
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(back.layers.len(), 2);
+        let bound = back.variables.objects_of("show");
+        let sublayer = back.layers[0].children().unwrap().iter().find(|n| n.is_layer()).unwrap();
+        assert!(bound.contains(&back.layers[1].id) && bound.contains(&sublayer.id), "whole {whole}: {bound:?}");
+        assert_eq!(bound.contains(&back.layers[0].id), whole, "{bound:?}");
+        // The two objects bound before, and the layers.
+        assert_eq!(bound.len(), 4 + usize::from(whole), "{bound:?}");
+        assert_eq!(library_notes(&doc), Vec::<String>::new());
+    }
+}
+
+/// A layer whose effect becomes art when it is written keeps its visibility variable, on the layer
+/// that holds that art.
+#[test]
+fn a_bound_layer_with_an_effect_keeps_its_variable() {
+    let transform = serde_json::json!({"copies": 0, "moveH": 5.0});
+    for (effect, params) in [(vectorcraft_effects::CROP_MARKS, serde_json::json!({})), ("distort.transform", transform)] {
+        let mut doc = variables_doc();
+        let layer = doc.layers[0].id;
+        doc.variables.bind(layer, "show");
+        doc.node_mut(layer).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        let back = read_back(&doc);
+        assert_eq!(back.layers.len(), 1, "{effect}");
+        let bound = back.variables.objects_of("show");
+        assert!(bound.contains(&back.layers[0].id), "{effect}: {bound:?}");
+    }
+}
+
+/// A hidden layer that is written as a layer around other art keeps its visibility variable and is
+/// the only thing hidden, so showing it shows the art: a layer or a sublayer with crop marks, and a
+/// group at the top level.
+#[test]
+fn a_hidden_bound_layer_written_around_its_art_hides_only_itself() {
+    fn hidden(n: &Node, out: &mut Vec<vectorcraft_doc::NodeId>) {
+        out.extend((!n.visible).then_some(n.id));
+        for c in n.children().into_iter().flatten() {
+            hidden(c, out);
+        }
+    }
+    let marks = || vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+    for case in ["layer", "sublayer", "group"] {
+        let mut doc = variables_doc();
+        for id in doc.variables.objects_of("show") {
+            doc.variables.unbind(id, "show");
+        }
+        let id = doc.layers[0].id;
+        match case {
+            "layer" => doc.node_mut(id).unwrap().appearance.effects.push(marks()),
+            "sublayer" => {
+                let mut sublayer = (*doc.layers[0]).clone();
+                sublayer.appearance.effects.push(marks());
+                let mut around = Node::layer(doc.alloc_id(), "Around", LayerColor::Preset(1));
+                *around.children_mut().unwrap() = vec![Arc::new(sublayer)];
+                doc.layers = vec![Arc::new(around)];
+            }
+            _ => doc.layers = vec![Arc::new(Node::group(id, doc.layers[0].children().unwrap().clone()))],
+        }
+        let n = doc.node_mut(id).unwrap();
+        (n.visible, n.locked) = (false, case == "group");
+        doc.variables.bind(id, "show");
+        let back = read_back(&doc);
+        if case == "group" {
+            // The layer around the group has its lock too, so unlocking the layer unlocks the art.
+            let [group] = back.layers[0].children().unwrap().as_slice() else { panic!("the layer holds the group") };
+            assert_eq!([back.layers[0].locked, group.locked], [true, false]);
+        }
+        let mut found = vec![];
+        for l in &back.layers {
+            hidden(l, &mut found);
+        }
+        assert_eq!(found.len(), 1, "{case}: only the bound layer is hidden");
+        assert_eq!(back.variables.objects_of("show"), found, "{case}");
+    }
+}
+
+/// `doc` with its graph bound to the graph variable `chart` and the visibility variable `show`.
+fn bound_graph(mut doc: Document) -> Document {
+    use vectorcraft_doc::{Variable, VariableKind};
+    let mut graph = None;
+    doc.walk(|n| graph = graph.or(n.extras().graph.is_some().then_some(n.id)));
+    let graph = graph.unwrap();
+    for (name, kind) in [("chart", VariableKind::Graph), ("show", VariableKind::Visibility)] {
+        doc.variables.variables.push(Variable { name: name.into(), kind });
+        doc.variables.bind(graph, name);
+    }
+    doc
+}
+
+/// A graph written with its records keeps its graph variable and its visibility variable, and both
+/// are bound to the live graph it opens as.
+#[test]
+fn a_graph_bound_to_variables_is_read_back() {
+    use crate::ai_graph::sample;
+    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Column)));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS || w == writer::GRAPHS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    for name in ["chart", "show"] {
+        let [graph] = back.variables.objects_of(name)[..] else { panic!("{name} is bound to one object") };
+        assert!(back.node(graph).unwrap().extras().graph.is_some(), "{name}");
+    }
+    assert_eq!(library_notes(&doc), Vec::<String>::new());
+}
+
+/// Type, with and without an effect, a linked image and a graph at the top level, hidden and locked,
+/// are each written in a layer of their own: the layer keeps the visibility variable, the hidden
+/// state and the lock, and the object in it the text, image or graph variable.
+#[test]
+fn objects_at_the_top_level_keep_their_variables() {
+    use crate::ai_graph::sample;
+    let mut others = variables_doc();
+    for id in others.variables.objects_of("show") {
+        others.variables.unbind(id, "show");
+    }
+    let mut shadowed = others.clone();
+    let text = shadowed.variables.objects_of("name")[0];
+    shadowed.node_mut(text).unwrap().appearance.effects = vec![drop_shadow()];
+    let graph = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Column)));
+    for (what, mut doc, name) in
+        [("type", others.clone(), "name"), ("type with an effect", shadowed, "name"), ("an image", others, "picture"), ("a graph", graph, "chart")]
+    {
+        let id = doc.variables.objects_of(name)[0];
+        let mut object = doc.node(id).unwrap().clone();
+        (object.visible, object.locked) = (false, true);
+        doc.layers = vec![Arc::new(object)];
+        doc.variables.bind(id, "show");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let [layer] = back.layers.as_slice() else { panic!("{what}: one layer") };
+        let [object] = layer.children().unwrap().as_slice() else { panic!("{what}: the layer holds the object") };
+        assert_eq!([layer.visible, object.visible, layer.locked, object.locked], [false, true, true, false], "{what}");
+        assert_eq!(back.variables.objects_of("show"), [layer.id], "{what}");
+        assert_eq!(back.variables.objects_of(name), [object.id], "{what}");
+        assert_eq!(library_notes(&doc), Vec::<String>::new(), "{what}");
+    }
+}
+
+/// Type, a linked image and a graph with Crop Marks are written in a group with their marks: the
+/// group keeps the visibility variable, and the object in it the text, image or graph variable.
+#[test]
+fn objects_with_crop_marks_keep_their_variables() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+    let mut graphs = sample::document(sample::spec(GraphKind::Column));
+    let graph = graphs.layers[0].children().unwrap()[0].id;
+    // A label, as the graph tools draw on the axes.
+    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(120.0, 270.0), "Q1", style(9.0, Color::BLACK));
+    let label = text_node(&mut graphs, label);
+    graphs.insert(Some(graph), usize::MAX, label).unwrap();
+    let mut others = variables_doc();
+    for id in others.variables.objects_of("show") {
+        others.variables.unbind(id, "show");
+    }
+    let bound_to = |name: &str| {
+        let [id] = others.variables.objects_of(name)[..] else { panic!("{name} is bound to one object") };
+        id
+    };
+    let (text, image) = (bound_to("name"), bound_to("picture"));
+    others.variables.bind(text, "show");
+    let mut pictures = others.clone();
+    pictures.variables.unbind(text, "show");
+    pictures.variables.bind(image, "show");
+    for (mut doc, id, name) in [(others, text, "name"), (pictures, image, "picture"), (bound_graph(graphs), graph, "chart")] {
+        let marks = vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+        doc.node_mut(id).unwrap().appearance.effects.push(marks);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS || w == writer::GRAPHS), "{name}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let bound = |variable: &str| {
+            let [id] = back.variables.objects_of(variable)[..] else { panic!("{name}: {variable} is bound to one object") };
+            back.node(id).unwrap()
+        };
+        let (object, group) = (bound(name), bound("show"));
+        let same_kind = match name {
+            "name" => matches!(object.kind, NodeKind::Text(_)),
+            "picture" => matches!(object.kind, NodeKind::Image(_)),
+            _ => object.extras().graph.is_some(),
+        };
+        assert!(same_kind, "{name}");
+        let [first, marks] = group.children().unwrap().as_slice() else { panic!("{name}: an object and its marks") };
+        assert_eq!(first.id, object.id, "{name}: the bound object is in the group");
+        assert!(matches!(marks.kind, NodeKind::Group { .. }), "{name}");
+        assert_eq!(library_notes(&doc), Vec::<String>::new(), "{name}");
+    }
+}
+
+/// A graph written as its art, because its records can't give it or because art in it doesn't fit
+/// the object limit, keeps its visibility variable only: its graph variable is left out with the
+/// warning, and the reader isn't given a binding it can't make.
+#[test]
+fn a_bound_graph_written_as_its_art_loses_its_graph_variable() {
+    use crate::ai_graph::sample;
+    let left_out = |out: &AiEditingOutput| {
+        assert!(out.warnings.iter().any(|w| w == writer::BINDINGS), "{:?}", out.warnings);
+        // The visibility variable's binding.
+        assert_eq!(String::from_utf8_lossy(&out.program).matches("/XMLUIDREF").count(), 1);
+    };
+    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Pie)));
+    left_out(&export_ai_editing(&doc, &opts()).unwrap());
+    let back = read_back(&doc);
+    assert_eq!(back.variables.objects_of("show").len(), 1);
+    assert!(back.variables.objects_of("chart").is_empty());
+    assert_eq!(library_notes(&doc), Vec::<String>::new());
+
+    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Column)));
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(String::from_utf8_lossy(&all.program).matches("/XMLUIDREF").count(), 2);
+    let read = crate::import::objects_read(&all.program).unwrap();
+    left_out(&export_within(&doc, &opts(), read - 1).unwrap());
 }
 
 #[test]

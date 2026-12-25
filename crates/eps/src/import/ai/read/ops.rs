@@ -329,6 +329,7 @@ impl<'a> Reader<'a> {
             "Ln" => {
                 if let Some(Frame { kind: Kind::Layer(a), .. }) = self.frames.last_mut() {
                     a.name = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
+                    a.named = true;
                 }
             }
             "LB" => self.layer_end()?,
@@ -680,7 +681,11 @@ impl<'a> Reader<'a> {
     /// mask go to.
     /// A plug-in group's `XP` ends what follows the group's drawn art and starts what follows the
     /// plug-in group ([`Self::plugin_group_ended`]).
+    /// Any operator also ends what follows a layer's name (its dictionary).
     fn state_block_continues(&mut self, w: &str) {
+        if let Some(Frame { kind: Kind::Layer(a), .. }) = self.frames.last_mut() {
+            a.named = false;
+        }
         if self.image_tail && (matches!(w, "XH" | "XT" | "Xr" | "N") || (w == "F" && self.mask_tail)) {
             return;
         }

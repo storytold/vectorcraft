@@ -1063,11 +1063,11 @@ fn to_placed_documents(
 /// hidden text object went for a live envelope's type, the type in the envelope's contents (the
 /// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
 /// as a live envelope's type ([`settle_warped_type`]). An object is bound when it is of the
-/// variable's kind: type for a text variable, a linked image for an image variable, any object for
-/// a visibility variable. Locked and hidden objects, objects in locked or hidden layers and groups,
-/// and objects on locked artboards keep their bindings. Graph variables and variables of unknown
-/// kind bind nothing. The note counts the bindings that weren't made, with `skipped` more that the
-/// reader left out.
+/// variable's kind: type for a text variable, a linked image for an image variable, a graph that
+/// came in with its data for a graph variable, any object or layer for a visibility variable.
+/// Locked and hidden objects, objects in locked or hidden layers and groups, and objects on locked
+/// artboards keep their bindings. Variables of unknown kind bind nothing. The note counts the
+/// bindings that weren't made, with `skipped` more that the reader left out.
 fn bind_variables(
     doc: &mut Document,
     bindings: &[ai::BindingRef],
@@ -1109,6 +1109,7 @@ fn bind_variables(
                 (Some(VariableKind::Visibility), _) => true,
                 (Some(VariableKind::Text), NodeKind::Text(_)) => true,
                 (Some(VariableKind::Image), NodeKind::Image(im)) => im.link.is_some(),
+                (Some(VariableKind::Graph), _) => n.extras().graph.is_some(),
                 _ => false,
             })
         };
@@ -3871,8 +3872,8 @@ mod candidate_tests {
     /// An image variable binds the linked image its XML id names, and not an embedded image or a
     /// path; a text variable binds the type a slot became, and not a slot that became two text
     /// objects; a visibility variable binds every object that took a slot's place and is still in
-    /// the document; a graph variable
-    /// binds nothing. A locked object, one in a hidden group and objects on a locked artboard are
+    /// the document, and a layer; a graph variable binds a graph with its data, and not a path or
+    /// a plain group. A locked object, one in a hidden group and objects on a locked artboard are
     /// bound too. Every binding left out, and those the reader left out, are counted in one note.
     #[test]
     fn variable_bindings_take_objects_of_their_kind() {
@@ -3909,6 +3910,10 @@ mod candidate_tests {
         );
         group.visible = false;
         doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let (layer, graph) = (doc.layers[0].id, doc.alloc_id());
+        let mut art = Node::group(graph, vec![]);
+        art.extras_mut().graph = Some(Default::default());
+        doc.insert(Some(layer), 0, art).unwrap();
         doc.artboards[0].locked = true;
         let var = |name: &str, kind| Variable { name: name.into(), kind };
         doc.variables = Variables {
@@ -3929,6 +3934,9 @@ mod candidate_tests {
             ("path", Some(path)),
             ("locked", Some(locked)),
             ("inside", Some(inside)),
+            ("layer", Some(layer)),
+            ("graph", Some(graph)),
+            ("group", Some(hidden)),
             ("slot", Some(slot)),
             ("split", Some(split)),
         ]
@@ -3949,7 +3957,10 @@ mod candidate_tests {
             bind("v_text", "split"),
             bind("v_shown", "split"),
             bind("v_shown", "locked"),
+            bind("v_shown", "layer"),
             bind("v_graph", "path"),
+            bind("v_graph", "group"),
+            bind("v_graph", "graph"),
         ];
         let mut notes = vec![];
         bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()], &mut notes);
@@ -3959,9 +3970,9 @@ mod candidate_tests {
         };
         assert_eq!(sorted(doc.variables.objects_of("v_image")), sorted(vec![linked, inside]));
         assert_eq!(doc.variables.objects_of("v_text"), [made]);
-        assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked]));
-        assert!(doc.variables.objects_of("v_graph").is_empty());
-        assert_eq!(notes, ai::bindings_note(4 + 3).into_iter().collect::<Vec<_>>());
+        assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked, layer]));
+        assert_eq!(doc.variables.objects_of("v_graph"), [graph]);
+        assert_eq!(notes, ai::bindings_note(5 + 3).into_iter().collect::<Vec<_>>());
     }
 
     /// Area type wrapped around a placed image flows around it at the image's other placement.

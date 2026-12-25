@@ -1329,7 +1329,7 @@ impl Writer<'_> {
         let windowed = if copied { self.windowed.take() } else { None };
         let live_brushes = self.brush_set.live_written;
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
-        let lent = typed.is_none().then(|| self.bound_variables(n, false, false));
+        let lent = typed.is_none().then(|| self.bound_variables(n, false, false, false));
         let linked = orig
             .extras()
             .graphic_style
@@ -1403,8 +1403,10 @@ impl Writer<'_> {
             _ => {
                 if let Some(typed) = typed {
                     self.styled_stub(typed, xy);
-                    // It is the document's own object, whose variables its dictionary names.
-                    self.bound_type = self.doc.node(n.id).filter(|d| std::ptr::eq(*d, n)).map(|d| d.id);
+                    // It is the document's own object, or its copy in a layer of its own, whose
+                    // variables its dictionary names.
+                    let own = self.layered == Some(n.id) || self.doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+                    self.bound_type = own.then_some(n.id);
                 }
             }
         }

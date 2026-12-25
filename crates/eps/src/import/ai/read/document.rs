@@ -1132,7 +1132,7 @@ impl<'a> Reader<'a> {
         }
         // The object's XML id, which the variable library's bindings name it by. One of an object that
         // leaves the document names nothing, and stays free for another object.
-        if let Some(uid) = o.obj("AI10_ArtUID").and_then(Obj::content_text).filter(|u| !u.is_empty())
+        if let Some(uid) = o.xml_uid()
             && let Some(id) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })).map(|n| n.id)
             && !self.legacy_left_out.contains(&id)
         {

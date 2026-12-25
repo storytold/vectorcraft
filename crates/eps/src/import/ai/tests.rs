@@ -3619,6 +3619,45 @@ fn ai_variable_library_bindings() {
     assert_eq!(r.xml_ids.get("twice"), Some(&None));
 }
 
+/// The dictionary right after a layer's name gives the layer its XML id, a sublayer's its own, and
+/// the names of both stay the ones their `Ln` gives. A second dictionary, one after an operator with
+/// no object before it, and one after a sublayer name nothing.
+#[test]
+fn layers_have_the_xml_id_of_the_dictionary_after_their_name() {
+    use vectorcraft_testkit::ai::named;
+    let begin = |name: &str| format!("%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n({name}) Ln\n");
+    let end = "LB\n%AI5_EndLayer--\n";
+    let square = format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 10.0, 10.0), named("square"));
+    let r = read_ok(&format!(
+        "{}{}{}0 A\n{}{square}{}{}{square_two}{end}{}{end}{}{}{end}",
+        begin("Outer"),
+        named("outer"),
+        named("second"),
+        named("stray"),
+        begin("Inner"),
+        named("inner"),
+        named("late"),
+        begin("Plain"),
+        named("after"),
+        square_two = format_args!("{RED}{}f\n", rect_path(20.0, 0.0, 30.0, 10.0)),
+    ));
+    let [outer, plain] = r.doc.layers.as_slice() else { panic!("{} layers", r.doc.layers.len()) };
+    let [square, inner] = outer.children().unwrap().as_slice() else { panic!("the square and the sublayer") };
+    assert_eq!([outer, inner, plain].map(|l| l.name.as_deref()), [Some("Outer"), Some("Inner"), Some("Plain")]);
+    for (id, object) in [("outer", outer), ("inner", inner), ("square", square), ("after", plain)] {
+        assert_eq!(r.xml_ids.get(id), Some(&Some(object.id)), "{id}");
+    }
+    for id in ["second", "stray", "late"] {
+        assert_eq!(r.xml_ids.get(id), None, "{id}");
+    }
+
+    // A sublayer that comes first: the dictionary after it isn't the outer layer's.
+    let r = read_ok(&format!("{}{}{}{end}{}{end}", begin("Outer"), begin("Inner"), named("inner"), named("late")));
+    let inner = &r.doc.layers[0].children().unwrap()[0];
+    assert_eq!(r.xml_ids.get("inner"), Some(&Some(inner.id)));
+    assert_eq!(r.xml_ids.get("late"), None);
+}
+
 /// The bindings count against the library's 8 MB of names and values: each one keeps its
 /// variable's name and its target. The declarations past that bind nothing and are counted as left
 /// out.

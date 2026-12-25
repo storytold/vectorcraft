@@ -19,7 +19,9 @@
 //!   smooth, in upper case a corner; a closed path's first anchor takes the kind of the segment
 //!   back to it. Stroke `w J j M d`, fill rule `XR`, overprint `O`/`R`.
 //! - State: hidden `Xw`, locked `A`, transparency `mode opacity isolate knockout shape Xy`.
-//! - Names: an `/ArtDictionary` after an object, its `AI10_ArtUID` the name's XML id.
+//! - Names: an `/ArtDictionary` after an object, its `AI10_ArtUID` the name's XML id. A layer's
+//!   dictionary comes right after its `Ln`: its `AI10_ArtUID` names the layer to the variable
+//!   library's bindings.
 //! - Artboards: the `ArtboardArray` of the `/Document` dictionary, with each one's display
 //!   options (in a version 14 file its `CropAreaArray`, which holds no names), else
 //!   `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default, US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
@@ -272,9 +274,9 @@ pub struct Structure {
     pub symbols_own_size: bool,
     /// The header has [`crate::ai_editing::TEMPLATE_LAYERS_FLAGGED`].
     pub template_layers_flagged: bool,
-    /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id, and the slot of
-    /// a story's first frame by the story's XML id (`AI11_StoryUID`): `None` for an id two objects
-    /// have.
+    /// The objects and layers by their XML id (`AI10_ArtUID`), a text object by its slot's id, and
+    /// the slot of a story's first frame by the story's XML id (`AI11_StoryUID`): `None` for an id
+    /// two objects have.
     pub xml_ids: HashMap<String, Option<NodeId>>,
     /// The group of a styled text object and its look, by the text object's slot id. The group,
     /// not the type in it, is hidden or locked where the text object was.

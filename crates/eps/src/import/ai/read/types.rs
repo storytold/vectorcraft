@@ -212,6 +212,11 @@ pub(super) struct LayerAttrs {
     pub(super) template: bool,
     pub(super) dim: Option<u8>,
     pub(super) color: Option<LayerColor>,
+    /// The layer's name (`Ln`) was read and nothing else started since: a dictionary that comes
+    /// next is the layer's.
+    pub(super) named: bool,
+    /// The XML id (`AI10_ArtUID`) in the layer's dictionary.
+    pub(super) uid: Option<String>,
 }
 
 #[derive(Debug)]

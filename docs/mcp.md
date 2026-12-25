@@ -9105,16 +9105,17 @@ already walks Image Trace. Short agent entry points:
   `variable.bind`, `variable.unbind` and the `dataset.*` commands still run (except a `dataset.import` whose header
   would define a variable, below), and `variable.list` reports `locked`. A variable that an opened `.ai` declares
   without a kind VectorCraft reads is listed with `kind: "unknown"`: it takes no values, and `variable.bind`
-  refuses it. When an opened `.ai`'s layers are read, the objects it binds to its text, visibility and image
-  variables come in bound when they are of the variable's kind, locked and hidden objects included, and
-  `variable.list` counts them in `bindings`. `variable.sort {by: name|object|type|none, descending?}` sorts the
-  Variables panel's list, as a click on its Variables, Objects or type column header does (a second click on the
-  same header sends `descending: true`): by variable name, by the name of the bound object, or by type in
-  VectorCraft's order (text, image, graph, visibility, then unknown); `none` is the order the variables were
-  defined in. Names compare without regard to case; by object, unbound variables come first and variables bound
-  to several objects last, and ties go by name. Another `by` value, or a `descending` that is not true or false,
-  is an error. The sort is panel state, not saved and not an undo step; `variable.list` lists the variables in
-  that order and reports it as `sort: {by, descending}`. `variable.setBinding {id, slot: visibility|content,
+  refuses it. When an opened `.ai`'s layers are read, the objects it binds to its text, visibility, image
+  and graph variables come in bound when they are of the variable's kind (any object or layer for a visibility
+  variable), locked and hidden objects included, and `variable.list` counts them in `bindings`.
+  `variable.sort {by: name|object|type|none, descending?}` sorts the Variables panel's list, as a click on its
+  Variables, Objects or type column header does (a second click on the same header sends `descending: true`): by
+  variable name, by the name of the bound object, or by type in VectorCraft's order (text, image, graph,
+  visibility, then unknown); `none` is the order the variables were defined in. Names compare without
+  regard to case; by object, unbound variables come first and variables bound to several objects last, and ties go by
+  name. Another `by` value, or a `descending` that is not true or false, is an error. The sort is panel state, not
+  saved and not an undo step; `variable.list` lists the variables in that order and reports it as
+  `sort: {by, descending}`. `variable.setBinding {id, slot: visibility|content,
   variable?}` binds one object to `variable` for one slot and unbinds the object's other variables of that slot's
   kind: `visibility` takes a visibility variable, and `content` the kind that drives the object (text for type, image
   for a linked image, graph for a graph). Without `variable`, or with null, it unbinds them all. A variable of
