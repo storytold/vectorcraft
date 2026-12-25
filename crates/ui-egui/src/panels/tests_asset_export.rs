@@ -155,8 +155,19 @@ fn apply_preset(p: &Panel, name: &str) {
     run(p, APPLY_PRESET, json!({"name": name}));
 }
 
+/// The params of the panel menu's row for the preset `name` ("" for Custom).
+fn preset_row(name: &str) -> Value {
+    if name.is_empty() { json!({"name": ""}) } else { json!({"name": name, "toggle": true}) }
+}
+
+/// Picks the panel menu's row for the preset `name` ("" for Custom).
+fn pick_preset(p: &Panel, name: &str) {
+    assert!(has_row(p, APPLY_PRESET, preset_row(name)), "the menu lists {name:?}");
+    run(p, APPLY_PRESET, preset_row(name));
+}
+
 fn preset_checked(p: &Panel, name: &str) -> bool {
-    check(p, APPLY_PRESET, json!({"name": name})) == Some(true)
+    check(p, APPLY_PRESET, preset_row(name)) == Some(true)
 }
 
 fn save_changes(p: &Panel) {
@@ -290,7 +301,7 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     // A preset file opened while the panel shows (the web's Import) is in its menu.
     let data = run(&p, "document.exportPresets.export", json!({"names": ["Mine"]}))["data"].as_str().unwrap().to_string();
     crate::io::open_bytes(&mut p.app(), "pack.vcexportpresets", data.as_bytes(), None).unwrap();
-    assert!(has_row(&p, APPLY_PRESET, json!({"name": "Mine 2"})));
+    assert!(has_row(&p, APPLY_PRESET, preset_row("Mine 2")));
     // A mobile preset with no sub-folders is saved again with no sub-folders.
     run(&p, "document.exportPresets.save", json!({"name": "Flat", "settings": {"preset": "mobile", "folders": "none"}}));
     apply_preset(&p, "Flat");
@@ -472,6 +483,118 @@ fn asset_export_preserves_applied_mobile_preset_folder_choice() {
     let saved = saved_preset(&p, "Mobile by Format");
     assert_eq!(saved.get("folders"), Some(&json!("format")));
     assert_eq!(saved.get("subfolders"), Some(&json!(false)));
+}
+
+/// Custom, and the checked preset chosen again, turn the preset off: Custom is then the checked row, the commands
+/// that act on the preset are off, and the settings stay as they are, later changes included.
+#[test]
+fn custom_or_the_checked_preset_turns_the_preset_off() {
+    let (mut app, _, _) = app(true);
+    app.run("document.exportPresets.save", json!({"name": "Pack", "settings": {"formats": [{"format": "svg"}]}})).unwrap();
+    let p = panel(app);
+    let enabled = |name: &str| {
+        let mut states = CommandStates::new();
+        menu_states(&p.app(), &mut states);
+        states.get(&CommandRef::new(format!("ui.assetExport.{name}"))).is_some_and(|s| s.is_enabled())
+    };
+    assert!(preset_checked(&p, ""), "no preset is applied at first");
+    for (name, off) in [("Logo Package", "Logo Package"), ("Pack", "Pack"), ("Logo Package", ""), ("Pack", "")] {
+        pick_preset(&p, name);
+        assert!(preset_checked(&p, name) && !preset_checked(&p, ""), "{name} is applied");
+        assert!(enabled("exportPreset"), "{name} can be exported");
+        run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
+        let before = settings(&p);
+        pick_preset(&p, off);
+        assert!(preset_checked(&p, "") && !preset_checked(&p, name), "{name} is turned off by {off:?}");
+        assert_eq!(settings(&p), before, "turning {name} off by {off:?} keeps the settings");
+        for command in ["saveChanges", "deletePreset", "exportPreset"] {
+            assert!(!enabled(command), "{command} has no preset to act on");
+        }
+    }
+}
+
+/// Without `toggle`, `ui.assetExport.applyPreset` applies the preset it names again and sets its rows back.
+#[test]
+fn applying_the_applied_preset_again_restores_its_settings() {
+    let (app, _, _) = app(true);
+    let p = panel(app);
+    apply_preset(&p, "Logo Package");
+    let applied = settings(&p);
+    run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
+    assert_ne!(settings(&p), applied);
+    apply_preset(&p, "Logo Package");
+    assert!(preset_checked(&p, "Logo Package"));
+    assert_eq!(settings(&p), applied);
+}
+
+/// Deleting a saved preset turns it off in every document that had it applied, so a preset saved later under the same
+/// name is not checked there and picking it applies it.
+#[test]
+fn a_deleted_preset_is_turned_off_in_every_document() {
+    let (mut app, _, _) = app(true);
+    let pack = |format: &str| json!({"name": "Pack", "settings": {"formats": [{"format": format}]}});
+    app.run("document.exportPresets.save", pack("svg")).unwrap();
+    let p = panel(app);
+    let first = p.app().session.active_index().unwrap();
+    pick_preset(&p, "Pack");
+    run(&p, "file.new", json!({"width": 200, "height": 100}));
+    pick_preset(&p, "Pack");
+    run(&p, "document.exportPresets.delete", json!({"name": "Pack"}));
+    assert!(preset_checked(&p, ""));
+    run(&p, "document.exportPresets.save", pack("pdf"));
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "the active document has no preset applied");
+    p.app().session.set_active(first);
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "nor has the other one");
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
+}
+
+/// A batch that deletes the applied preset and saves another under its name turns the preset off, so the next pick
+/// applies the new one. So does a batch that ran straight on the session before that pick.
+#[test]
+fn a_preset_replaced_in_a_batch_is_turned_off() {
+    let (mut app, _, _) = app(true);
+    let pack = |format: &str| json!({"name": "Pack", "settings": {"formats": [{"format": format}]}});
+    let replace = |format: &str| {
+        json!({"commands": [
+            {"command": "document.exportPresets.delete", "params": {"name": "Pack"}},
+            {"command": "document.exportPresets.save", "params": pack(format)}
+        ]})
+    };
+    app.run("document.exportPresets.save", pack("svg")).unwrap();
+    let p = panel(app);
+    pick_preset(&p, "Pack");
+    run(&p, "command.batch", replace("pdf"));
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "the new preset is not applied yet");
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
+
+    p.app().session.execute("command.batch", &replace("jpg")).unwrap();
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "jpg", "the pick after a batch outside the app's own run");
+}
+
+/// The menu command refuses params without a preset name, a name that is no preset's and a `toggle` that is not a
+/// boolean (null included), and keeps the applied preset.
+#[test]
+fn applying_a_preset_with_bad_params_is_an_error() {
+    let (app, _, _) = app(true);
+    let p = panel(app);
+    apply_preset(&p, "Logo Package");
+    for bad in [
+        json!({}),
+        json!({"name": 3}),
+        json!({"name": "Never saved"}),
+        json!({"name": "Logo Package", "toggle": "yes"}),
+        json!({"name": "Logo Package", "toggle": null}),
+        json!({"name": "", "toggle": null}),
+    ] {
+        assert!(p.app().run(APPLY_PRESET, bad.clone()).is_err(), "{bad}");
+        assert!(preset_checked(&p, "Logo Package"), "{bad} keeps the preset");
+    }
 }
 
 #[test]
@@ -897,6 +1020,254 @@ fn a_3d_asset_takes_its_format_from_the_row_and_exports_as_a_mesh() {
     assert!(log[1].0.starts_with("Flat"), "{}", log[1].0);
 }
 
+/// The web downloads the mesh file of an object with a library material and the material's pictures
+/// as one zip.
+#[test]
+fn a_library_materials_pictures_download_with_the_mesh_as_one_zip() {
+    let (mut app, log, [a, _]) = app(true);
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    app.run("material.new", json!({"name": "Brick"})).unwrap();
+    app.run("material.setMap", json!({"name": "Brick", "role": "baseColor", "dataBase64": vectorcraft_format::base64_encode(&png.into_inner())}))
+        .unwrap();
+    app.run("material.apply", json!({"name": "Brick", "ids": [a]})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "usda"})).unwrap();
+    let ids = asset_ids(&mut app);
+    super::asset_export::export(&mut app, ids);
+    let log = log.borrow();
+    let [(name, zip)] = log.as_slice() else { panic!("{:?} {}", log.iter().map(|f| &f.0).collect::<Vec<_>>(), app.ui.status) };
+    assert!(name.ends_with(".zip"), "{name}");
+    let has_name = |n: &str| zip.windows(n.len()).any(|w| w == n.as_bytes());
+    assert!(has_name("Box.usda") && has_name("Box-texture-1.png"));
+}
+
+/// The web downloads the USDA of an object painted with a gradient and the gradient's picture as one
+/// zip.
+#[test]
+fn a_gradients_picture_downloads_with_the_mesh_as_one_zip() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "usda"})).unwrap();
+    let ids = asset_ids(&mut app);
+    super::asset_export::export(&mut app, ids);
+    let log = log.borrow();
+    let [(name, zip)] = log.as_slice() else { panic!("{:?} {}", log.iter().map(|f| &f.0).collect::<Vec<_>>(), app.ui.status) };
+    assert!(name.ends_with(".zip"), "{name}");
+    let has_name = |n: &str| zip.windows(n.len()).any(|w| w == n.as_bytes());
+    assert!(has_name("Box.usda") && has_name("Box-texture-1.png"));
+}
+
+/// Collects object `a` as the 3D asset Box, whose OBJ export has one warning, and `b` as the picture
+/// asset Flat.
+#[cfg(not(target_arch = "wasm32"))]
+fn a_mesh_with_a_warning_and_a_picture(app: &mut VectorcraftApp, [a, b]: [u64; 2]) -> Vec<u64> {
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let map = vectorcraft_format::base64_encode(&png.into_inner());
+    app.run("material.new", json!({"name": "Brick"})).unwrap();
+    // An OBJ has no place for this map, which the export warns of.
+    app.run("material.setMap", json!({"name": "Brick", "role": "ambientOcclusion", "dataBase64": map})).unwrap();
+    app.run("material.apply", json!({"name": "Brick", "ids": [a]})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a], "format": "obj"})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+    asset_ids(app)
+}
+
+/// A 3D asset's warnings stay when its files are written and the pictures exported with it are not:
+/// they are listed after the failure or the cancellation, and shown with the question about a
+/// picture's file that appeared meanwhile, whose Cancel leaves them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_3d_assets_warnings_stay_when_the_pictures_are_not_written() {
+    use std::sync::Arc;
+    for outcome in ["web", "foreground", "background", "cancel", "taken"] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-mesh-warnings-stopped");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, objects) = app(outcome == "web");
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.session.prefs.background_export = outcome != "foreground";
+        app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
+        let new_file = crate::testing::new_file_writer();
+        app.services.write_new = Some(Arc::new(move |p, b| match (p.ends_with("Flat.png"), outcome) {
+            (true, "taken") => Ok(false),
+            (true, _) => Err("disk full".into()),
+            (false, _) => new_file(p, b),
+        }));
+        if outcome == "web" {
+            app.services.download = Some(Box::new(|name, _| if name.ends_with("-3D.zip") { Ok(()) } else { Err("disk full".into()) }));
+        }
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        let doc = &mut app.session.active_mut().unwrap().doc;
+        Arc::make_mut(doc).export_settings.insert("folder".into(), json!(folder));
+        super::asset_export::export(&mut app, ids);
+        if outcome == "cancel" {
+            crate::io::export::cancel_exports(&mut app);
+        }
+        crate::background::wait_all(&mut app);
+        assert_eq!(dir.join("Box.obj").exists(), outcome != "web", "{outcome}: {}", app.ui.status);
+        if outcome == "taken" {
+            assert!(crate::dialogs::confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+            crate::tests::picks::answer_replace(&mut app, false);
+        }
+        let status = app.ui.status.clone();
+        let (noted, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(noted, status, "{outcome}");
+        let shown = match outcome {
+            "cancel" => crate::io::EXPORT_CANCELLED,
+            "taken" => "ambient occlusion",
+            _ => "disk full",
+        };
+        assert!(status.contains(shown), "{outcome}: {status}");
+        // A question is no failure: its status names the warning itself.
+        let first = usize::from(outcome != "taken");
+        assert_eq!(notes.len(), first + 1, "{outcome}: {notes:?}");
+        assert!(notes[first].contains("ambient occlusion"), "{outcome}: {notes:?}");
+        if outcome == "cancel" {
+            // A later export without 3D assets, cancelled too, does not show them again.
+            app.run("file.exportForScreens", json!({"folder": folder, "formats": [{"format": "svg"}]})).unwrap();
+            assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+            assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+            assert_eq!(app.ui.status_notes, None);
+            crate::background::wait_all(&mut app);
+        }
+        if matches!(outcome, "web" | "foreground" | "background") {
+            // The picture alone, failing with the same text, does not show them again.
+            let picture = assets(&mut app).iter().find(|a| a["name"] == "Flat").unwrap()["id"].as_u64().unwrap();
+            super::asset_export::export(&mut app, vec![picture]);
+            crate::background::wait_all(&mut app);
+            assert_eq!((app.ui.status.clone(), app.ui.status_notes.clone()), (status, None), "{outcome}");
+        }
+    }
+}
+
+/// Cancelled after the mesh's files and before the picture, a joint export writes no picture and
+/// lists the mesh's warnings after the cancellation. A line set after the Cancel stays, with its
+/// notes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_joint_export_cancelled_between_its_halves_leaves_a_newer_status_line() {
+    use std::sync::{Arc, Mutex, mpsc};
+    /// How long either thread waits for the other before the test fails.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+    for newer in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-cancelled-between");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, objects) = app(false);
+        crate::tests::background::threaded(&mut app);
+        app.session.prefs.background_export = true;
+        app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
+        // The worker stops after the mesh's last file until the export is cancelled.
+        let (wrote, mesh_written) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = Mutex::new(resumed);
+        let new_file = crate::testing::new_file_writer();
+        app.services.write_new = Some(Arc::new(move |p, b| {
+            let made = new_file(p, b)?;
+            if p.ends_with("Box.mtl") {
+                wrote.send(()).map_err(|e| e.to_string())?;
+                resumed.lock().unwrap().recv_timeout(WAIT).map_err(|e| e.to_string())?;
+            }
+            Ok(made)
+        }));
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        let doc = &mut app.session.active_mut().unwrap().doc;
+        Arc::make_mut(doc).export_settings.insert("folder".into(), json!(folder));
+        super::asset_export::export(&mut app, ids);
+        mesh_written.recv_timeout(WAIT).expect("the mesh is written first");
+        assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+        let later = vec!["one".to_string(), "two".to_string()];
+        if newer {
+            crate::io::show_with_notes(&mut app, "Newer".into(), later.clone());
+        }
+        resume.send(()).unwrap();
+        crate::background::wait_all(&mut app);
+        assert!(dir.join("Box.obj").exists() && dir.join("Box.mtl").exists(), "newer {newer}");
+        assert!(!dir.join("Flat.png").exists() && !dir.join("1x/Flat.png").exists(), "newer {newer}");
+        let (noted, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(noted, app.ui.status, "newer {newer}");
+        if newer {
+            assert_eq!((noted.as_str(), notes), ("Newer", later));
+        } else {
+            assert_eq!(noted, crate::io::EXPORT_CANCELLED);
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[1].contains("ambient occlusion"), "{notes:?}");
+        }
+    }
+}
+
+/// An export of one file drops the notes that a stopped export of 3D assets left: its own message
+/// can have the same text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_export_of_one_file_drops_the_notes_of_a_stopped_export() {
+    use std::sync::Arc;
+    let dir = vectorcraft_testkit::TempDir::new("one-file-after-stopped");
+    // Its folder does not exist, so writing there fails.
+    let at = |ext: &str| dir.join("missing").join(format!("a.{ext}")).to_string_lossy().replace('\\', "/");
+    for command in ["file.exportAs", "file.export.pdf", "document.export"] {
+        let (mut app, ..) = app(false);
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.session.prefs.background_export = true;
+        app.services.write_shared = Some(Arc::new(|_, _| Err("disk full".into())));
+        crate::io::export::stop_after_meshes(&mut app, crate::io::EXPORT_CANCELLED.into(), vec!["a map left out".into()]);
+        assert!(app.ui.status_notes.is_some());
+        match command {
+            "file.exportAs" => {
+                crate::io::export(&mut app, Some("svg"), Some(at("svg")), &json!({})).unwrap();
+                assert_eq!(app.ui.status_notes, None, "{command}");
+                assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+                crate::background::wait_all(&mut app);
+                assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+            }
+            "file.export.pdf" => assert!(crate::io::export_pdf(&mut app, json!({"path": at("pdf")})).is_err()),
+            _ => {
+                let params = json!({"format": "svg", "path": at("svg")});
+                assert!(crate::io::save_command_output(&mut app, command, "svg", params, |_, _| Ok(json!({}))).is_err());
+            }
+        }
+        assert_eq!(app.ui.status_notes, None, "{command}");
+    }
+}
+
+/// Exported with picture assets, 3D assets keep their warnings: the web's status bar names them
+/// after both downloads, and a joint export into a folder lists them before the pictures' own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_3d_assets_warnings_stay_when_pictures_are_exported_with_it() {
+    let dir = vectorcraft_testkit::TempDir::new("joint-mesh-warnings");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    for web in [true, false] {
+        let (mut app, log, objects) = app(web);
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        if web {
+            super::asset_export::export(&mut app, ids);
+            assert_eq!(log.borrow().len(), 2, "{}", app.ui.status);
+        } else {
+            let [mesh, picture] = ids[..] else { panic!("{ids:?}") };
+            let staged = crate::io::export::stage_joint_assets(
+                &mut app,
+                json!({"folder": folder, "assets": [mesh]}),
+                json!({"folder": folder, "assets": [picture], "formats": [{"format": "png", "quality": 50}]}),
+            )
+            .unwrap();
+            let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
+            staged.write(&mut app, asking).unwrap();
+            crate::background::wait_all(&mut app);
+            assert!(dir.join("Box.obj").exists() && dir.join("Flat.png").exists(), "{}", app.ui.status);
+        }
+        let (status, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(status, app.ui.status, "web: {web}");
+        assert!(notes.first().is_some_and(|n| n.contains("ambient occlusion")), "web: {web}, {notes:?}, {status}");
+        let own: Vec<bool> = notes[1..].iter().map(|n| n.contains("quality")).collect();
+        assert_eq!(own, if web { vec![] } else { vec![true] }, "web: {web}, {notes:?}");
+    }
+}
+
 /// When the 3D assets fail to export, Export leaves the picture assets unexported and the status
 /// bar keeps the 3D error.
 #[test]
@@ -1223,6 +1594,36 @@ fn tile_menu_rename_opens_the_clicked_assets_inline_field() {
     p.type_text("Renamed");
     p.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(assets(&mut p.app())[0]["name"], "Renamed");
+}
+
+/// A rename that a double click started ends without a focus ring around the assets (#14275). The next arrow key shows
+/// the ring.
+#[test]
+fn a_rename_a_double_click_started_leaves_no_ring_around_the_assets() {
+    use craft::ui::contract::Role;
+    let (mut app, _, [a, b]) = app(true);
+    app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Other"})).unwrap();
+    let mut p = panel(app);
+    // Whether a focus ring, a stroke at least two points wide, is drawn around the whole grid.
+    let ringed = |p: &mut Panel| {
+        let shapes = p.clipped_shapes();
+        let grid = p.rect_role("Assets", Role::LIST_BOX);
+        shapes
+            .iter()
+            .any(|(_, shape)| matches!(shape, egui::Shape::Rect(ring) if ring.stroke.width >= 2.0 && ring.rect.expand(1.0).contains_rect(grid)))
+    };
+    p.double_click("Badge");
+    p.frame();
+    assert!(p.focused_role("Badge", Role::TEXT_INPUT), "the double click opens the asset's name field");
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("Renamed");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let names: Vec<Value> = assets(&mut p.app()).iter().map(|asset| asset["name"].clone()).collect();
+    assert_eq!(names, ["Renamed", "Other"]);
+    assert!(!ringed(&mut p), "the rename leaves no ring around the assets");
+    p.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert!(ringed(&mut p), "the assets have the focus, and an arrow key shows the ring");
 }
 
 #[test]

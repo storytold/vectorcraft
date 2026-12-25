@@ -76,6 +76,34 @@ fn tags_are_added_named_read_and_removed_in_one_undo_step() {
     assert!(tags(&s, a).is_empty());
 }
 
+/// `PageItem.tags` and `Document.tags` read with a name give the tag `getByName` gives, the first of
+/// that name, an empty one included, and a name no tag has throws as it does and is not `in` them.
+#[test]
+fn tags_read_with_a_name_give_the_first_tag_of_that_name() {
+    let (mut s, a, b) = doc();
+    for (id, name, value) in [(a, "size", "XL"), (a, "size", "S"), (a, "", "blank"), (a, "-1", "minus"), (b, "ink", "black")] {
+        s.execute("object.tag.add", &json!({"id": id.0, "name": name, "value": value})).unwrap();
+    }
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, t = d.pageItems[1].tags, m = [];\
+         vc.log([t['size'].value, t[''].value, t['-1'].value, t[-1].value, d.tags['size'].value, d.tags['ink'].value]);\
+         vc.log(['size' in t, '' in t, 'ink' in t, 'ink' in d.tags, t['1.5'] === undefined, t['1'].value]);\
+         try { t['ink']; } catch (e) { m.push(e.message); }\
+         try { d.tags['no such']; } catch (e) { m.push(e.message); }\
+         try { t['ink'] = 1; } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(
+        out,
+        [
+            json!(["XL", "blank", "minus", "minus", "XL", "black"]),
+            json!([true, true, false, true, true, "S"]),
+            json!(["Not found", "Not found", "Not found"])
+        ]
+    );
+}
+
 #[test]
 fn document_tags_list_every_items_tags_and_add_none() {
     let (mut s, a, b) = doc();
