@@ -863,18 +863,21 @@ fn same_items(a: &[AppearanceItem], b: &[AppearanceItem]) -> bool {
 /// backmost one, so that Merge joins them. `shapes[i].key` is the index of a shape's source. Returns
 /// the shapes that share a key, back to front, by that key.
 fn join_alike(shapes: &mut [po::Shape], sources: &[Node]) -> HashMap<u64, Vec<Joined>> {
-    // Sources that look the same have the same fill color, so only those that share it are compared.
-    let mut looks: HashMap<Option<[u32; 4]>, Vec<usize>> = HashMap::new();
+    // Sources that look the same have the same fill color, opacity and blend mode, so only those that
+    // share all three are compared.
+    type Look = (Option<[u32; 4]>, u32, BlendMode);
+    let mut looks: HashMap<Look, Vec<usize>> = HashMap::new();
     let mut alike_shapes: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
     for (at, shape) in shapes.iter_mut().enumerate() {
         let i = shape.key as usize;
         let Some(src) = sources.get(i) else { continue };
         // Adding 0 makes a negative zero positive.
-        let same_color = looks.entry(fill_cmyk(src).map(|c| c.map(|v| (v + 0.0).to_bits()))).or_default();
-        let alike = |o: &Node| same_items(&o.appearance.items, &src.appearance.items) && o.opacity == src.opacity && o.blend == src.blend;
-        match same_color.iter().copied().find(|&k| sources.get(k).is_some_and(alike)) {
+        let bits = |v: f32| (v + 0.0).to_bits();
+        let candidates = looks.entry((fill_cmyk(src).map(|c| c.map(bits)), bits(src.opacity), src.blend)).or_default();
+        let alike = |o: &Node| same_items(&o.appearance.items, &src.appearance.items) && o.opacity == src.opacity;
+        match candidates.iter().copied().find(|&k| sources.get(k).is_some_and(alike)) {
             Some(k) => shape.key = k as u64,
-            None => same_color.push(i),
+            None => candidates.push(i),
         }
         alike_shapes.entry(shape.key).or_default().push((at, i));
     }
