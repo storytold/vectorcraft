@@ -948,6 +948,7 @@ pub(super) fn expand_envelope(
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
+        shown: None,
         hooks: hooks.child(),
         options,
         depth: 0,

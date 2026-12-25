@@ -51,6 +51,7 @@ use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, Pointe
 
 mod loaded;
 mod missing;
+mod place;
 mod plain;
 mod ports;
 mod side;
@@ -59,6 +60,7 @@ mod tool;
 pub(crate) use loaded::{LoadedText, double_click_port};
 pub use missing::MISSING_FONT_EDIT;
 use missing::PendingEdit;
+pub use place::{TypePlace, TypePlaces};
 #[cfg(test)]
 use plain::char_range_to_bytes;
 use plain::common_affixes;

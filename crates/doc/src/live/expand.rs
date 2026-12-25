@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::ops::Range;
 
 use craft_geom::Homography;
 
@@ -268,6 +269,13 @@ impl Plane {
         self.map.apply(p).unwrap_or(p)
     }
 
+    /// Where the plane has the triangle `t`, whose sides stay straight. `None` with a corner past the
+    /// horizon.
+    fn triangle(&self, t: [Point; 3]) -> Option<[Point; 3]> {
+        let [a, b, c] = t.map(|p| self.map.apply(p));
+        Some([a?, b?, c?])
+    }
+
     /// `n` drawn on this plane, without its opacity mask, when it is a path, compound path, gradient
     /// mesh or image. `None` for an object that is drawn by drawing its members or its art. A gradient
     /// that `n` fits to its box fits the box of what it becomes, turned as the plane turns it, so it
@@ -338,6 +346,11 @@ pub(super) struct Warper<'a> {
     pub(super) eps: f64,
     /// Rows and columns of the pieces an image is cut into.
     pub(super) cells: usize,
+    /// The corners of the triangle that clips the image piece ([`warp_piece_corners`]) whose art is
+    /// being mapped, before the bend: an image in it is cut only where it reaches into the box of the
+    /// triangle in its pixels. They are where the art is: flat with [`Self::plane`], else on the page.
+    /// `None` also when an effect between the clip and the art can show more of it.
+    pub(super) shown: Option<[Point; 3]>,
     pub(super) hooks: Hooks<'a>,
     pub(super) options: EnvelopeOptions,
     /// How many hooks the art being mapped came through.
@@ -367,6 +380,12 @@ impl Warper<'_> {
     /// This warper one hook deeper (`None` past [`MAX_HOOK_DEPTH`]).
     fn deeper(&self) -> Option<Self> {
         (self.depth < MAX_HOOK_DEPTH).then_some(Self { depth: self.depth + 1, ..*self })
+    }
+
+    /// This warper for art that [`Self::plane`] has drawn on the page, whose members' masks are still
+    /// flat, without the flat triangle of [`Self::shown`].
+    fn on_page(&self) -> Self {
+        Self { plane: None, member_mask_plane: self.plane, shown: None, ..*self }
     }
 
     /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
@@ -434,8 +453,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and the effects that a group of its
-/// pieces carries ([`Node::effects_on_pieces`]).
+/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its
+/// pieces ([`dress_pieces`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -449,19 +468,48 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
-    to.appearance.effects = from.effects_on_pieces();
+    dress_pieces(from, &mut to);
     to
 }
 
+/// Give `to`, the group of the flat pieces of `from`, the effects of `from`
+/// ([`Node::effects_on_pieces`]). With a 3D effect only on a fill or stroke of `from`, each piece
+/// that carries it builds faces of its own, and the visible Pathfinder effects of `from` go on
+/// those pieces and combine the faces of each.
+fn dress_pieces(from: &Node, to: &mut Node) {
+    to.take_effects_on_pieces(from);
+    if from.runs_pathfinder() && to.appearance.effects.len() < from.appearance.effects.len() {
+        let combining: Vec<crate::Effect> = from.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
+        combine_item_faces(to, &combining);
+    }
+}
+
+/// Put `effects` on each path and compound path in `n` that has a visible 3D effect on a visible
+/// fill or stroke. The art of inline graphics and of pattern tiles (clip groups) keeps its own effects.
+fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
+    if n.clips() || n.extras().inline_art {
+        return;
+    }
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        if n.runs_pathfinder() {
+            n.appearance.effects.extend_from_slice(effects);
+        }
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        combine_item_faces(Arc::make_mut(c), effects);
+    }
+}
+
 /// The plain art of `n`, a live object or placed document in an envelope ([`expanded_group_hooks`]),
-/// with `n`'s own effects that go on its art ([`crate::Effect::goes_on_art`]), which run on the bent
-/// art as those of type and symbol instances do ([`carry_look`]). They follow the distortion effects
-/// that a Repeater's group keeps from its boundary. In a clipping path the art has only its shape,
-/// without `n`'s effects, except in art that a clip group there clips ([`Hooks::clipped_art`]).
+/// with `n`'s own effects that go on its pieces ([`Node::add_effects_on_pieces`]), which run on the
+/// bent art as those of type and symbol instances do ([`carry_look`]). They follow the distortion
+/// effects that a Repeater's group keeps from its boundary. In a clipping path the art has only its
+/// shape, without `n`'s effects, except in art that a clip group there clips ([`Hooks::clipped_art`]).
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
     if (!hooks.clipping || hooks.clipped_art) && !n.appearance.effects.is_empty() {
-        group.appearance.effects.extend(n.appearance.effects_on_art());
+        group.add_effects_on_pieces(n);
     }
     group
 }
@@ -477,7 +525,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     let flat = n.extras().flat_of.as_deref().map(|own| {
         let mut art = n.clone();
         art.extras_mut().flat_of = None;
-        (art, Warper { plane: Some(Plane::of(*own, n, w.plane)), ..*w })
+        (art, Warper { plane: Some(Plane::of(*own, n, w.plane)), shown: None, ..*w })
     });
     let (n, w) = flat.as_ref().map_or((n, w), |(art, w)| (art, w));
     // The effects of fills and strokes that make objects of them run on the plane, as on the page.
@@ -495,7 +543,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         {
             plane.draw_pieces(&mut pieces);
             pieces = bake(&pieces).unwrap_or(pieces);
-            d = Warper { plane: None, member_mask_plane: w.plane, ..d };
+            d = d.on_page();
         }
         let added = pieces.count_with_masks().saturating_sub(n.count_with_masks());
         let _charging = RepeaterCharging::enter(n);
@@ -503,15 +551,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // An object is drawn on its plane first, so that its strokes, effects and pattern tiles bake, and
     // the envelope bends it, as the page shows it.
-    let drawn = w.plane.and_then(|plane| plane.draw(n));
-    let on_page;
-    let (n, w) = match &drawn {
-        Some(drawn) => {
-            on_page = Warper { plane: None, member_mask_plane: w.plane, ..*w };
-            (drawn, &on_page)
-        }
-        None => (n, w),
-    };
+    // The plane takes the triangle that clips an image piece along with the image.
+    let drawn = w.plane.and_then(|plane| {
+        let shown = w.shown.and_then(|corners| plane.triangle(corners));
+        Some((plane.draw(n)?, Warper { shown, ..w.on_page() }))
+    });
+    let (n, w) = drawn.as_ref().map_or((n, w), |(drawn, on_page)| (drawn, on_page));
     if w.hidden {
         return map_plain_node(n, w);
     }
@@ -559,7 +604,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // A bent stroke outline or pattern tile in the clipping path itself would change its region.
     if w.clip_paint_bends(n) {
-        let drawn = w.plane.map(|plane| (plane.with_drawn_clip(n), Warper { plane: None, member_mask_plane: w.plane, ..*w }));
+        let drawn = w.plane.map(|plane| (plane.with_drawn_clip(n), w.on_page()));
         let (n, w) = drawn.as_ref().map_or((n, w), |(n, w)| (n, w));
         if let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n)) {
             return w.map_separated(n, &separated);
@@ -584,8 +629,8 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         if let Some(o) = bake(flat.as_ref().unwrap_or(n)) {
             // The pieces of a path have copies of its own mask. The masks in a solid drawn on the plane
             // are on it already.
-            let (plane, member_mask_plane) = if flat.is_some() { (None, None) } else { (d.plane, d.mask_plane) };
-            return Warper { plane, member_mask_plane, ..*d }.map_generated(&o, before);
+            let (plane, member_mask_plane, shown) = if flat.is_some() { (None, None, None) } else { (d.plane, d.mask_plane, d.shown) };
+            return Warper { plane, member_mask_plane, shown, ..*d }.map_generated(&o, before);
         }
     }
     if PlacementBudget::refused() {
@@ -620,7 +665,8 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 let region = w.hooks.clipping && !w.hooks.clipped_art;
                 let own = n.projection().filter(|_| !w.hooks.on_plane.is_some_and(|on_plane| on_plane(n, region)));
                 let plane = own.map(|own| Plane::of(own, &o, w.plane)).or(w.plane);
-                let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), plane, member_mask_plane: None, ..d };
+                let type_outlines = d.type_outlines || matches!(n.kind, NodeKind::Text(_));
+                let d = Warper { type_outlines, plane, member_mask_plane: None, shown: None, ..d };
                 return d.map_generated(&carry_look(n, o), before);
             }
         }
@@ -678,7 +724,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
-        let mask = Warper { hidden, hooks, scope: w.scope.mask_art(), plane: w.mask_plane, member_mask_plane: None, ..*w };
+        let mask = Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, plane: w.mask_plane, member_mask_plane: None, ..*w };
         m.art = Arc::new(Node { visible, ..map_node(&art, &mask)? });
     }
     match &mut out.kind {
@@ -704,6 +750,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let geometry_children = geometry_children(n);
             let clips = n.clips();
             let mask_plane = w.plane.or(w.member_mask_plane);
+            let piece_clip = n.children().filter(|_| clips && n.extras().warp_piece).and_then(|c| c.first());
+            // An effect on the clip, or on what it clips, can show the image outside the clip.
+            let shown = piece_clip.map_or(w.shown, |clip| warp_piece_corners(n).filter(|_| !has_effects(clip)));
             // In a clipping path, a clip group gives only its first member's region.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
             let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
@@ -711,7 +760,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.members_of(n).member(index == 0 && clips);
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, mask_plane, ..*w })?);
+                let shown = shown.filter(|_| !has_effects(c));
+                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, mask_plane, ..*w })?);
             }
         }
         NodeKind::Mesh(m) => {
@@ -730,6 +780,12 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     Some(out)
 }
 
+/// Does `n` have a visible effect, of its own or on one of its fills and strokes?
+fn has_effects(n: &Node) -> bool {
+    let items = n.appearance.items.iter().map(|i| i.effects());
+    items.chain([&n.appearance.effects]).flatten().any(|e| e.visible)
+}
+
 /// The affine map taking triangle `s` to triangle `d` (`None` when `s` is degenerate).
 fn affine_between(s: [Point; 3], d: [Point; 3]) -> Option<Affine> {
     let basis = |p: [Point; 3]| Affine::new([p[1].x - p[0].x, p[1].y - p[0].y, p[2].x - p[0].x, p[2].y - p[0].y, p[0].x, p[0].y]);
@@ -743,17 +799,48 @@ fn affine_between(s: [Point; 3], d: [Point; 3]) -> Option<Affine> {
 
 /// Image `n` (`im`) pushed through the envelope's warp as a raster mesh warp ([`mesh_warp_image`]
 /// with `w.cells` cells, Preserve Shape Using Transparency and Anti-Alias as the envelope's
-/// options say).
+/// options say). In a piece of an image that is cut already, only the cells that reach into the
+/// piece's clip are made ([`Warper::shown`]).
 fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
     let k = w.cells.max(1);
-    // An image an inner envelope already cut into pieces is cut again here, so the pieces count
-    // against [`MAX_GENERATED`]. Past it, the image is left out.
-    if !Generating::charge(mesh_warp_cost(k)) {
+    let shown = w.shown.and_then(|shown| cells_in(n, im, k, shown));
+    let cost = shown.as_ref().map_or_else(|| mesh_warp_cost(k), |(columns, rows)| columns.len().saturating_mul(rows.len()).saturating_mul(6));
+    // An image an inner envelope or a Warp effect already cut into pieces is cut again here, so the
+    // pieces count against [`MAX_GENERATED`]. Past it, the image is left out.
+    if !Generating::charge(cost) {
         let mut g = n.clone();
         g.kind = NodeKind::Group { children: vec![], clip: false };
         return g;
     }
-    warp_image_pieces(n, im, w.f, k, (!w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency), None, w.hooks.reserve)
+    let look = (!w.options.anti_alias, w.options.preserve_shape == PreserveShape::Transparency);
+    warp_image_pieces(n, im, w.f, (k, shown), look, None, w.hooks.reserve)
+}
+
+/// The columns and the rows of an image's cells that a raster mesh warp makes.
+type Cells = (Range<usize>, Range<usize>);
+
+/// The cells of image `n` (`im`), cut into `k`² cells, that reach into the box, in its pixels, of
+/// `shown`, a triangle of the page before the warp. `None`, for all of them, when the image is
+/// distorted ([`Node::image_quad`]) or its placement has no inverse.
+fn cells_in(n: &Node, im: &ImageObject, k: usize, shown: [Point; 3]) -> Option<Cells> {
+    let det = im.xf.determinant();
+    if n.is_distorted_image() || !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    let to_pixels = im.xf.inverse();
+    let [p, q, r] = shown.map(|p| to_pixels * p);
+    let b = Rect::from_points(p, q).union_pt(r);
+    if !b.is_finite() {
+        return None;
+    }
+    let k = k as f64;
+    // Rounding must not leave out a cell whose edge lies on the box's.
+    let span = |from: f64, to: f64, size: u32| {
+        let cell = |v: f64| v * k / f64::from(size.max(1));
+        let first = (cell(from) - 1e-6).floor().clamp(0.0, k) as usize;
+        first..((cell(to) + 1e-6).ceil().clamp(0.0, k) as usize).max(first)
+    };
+    Some((span(b.x0, b.x1, im.width), span(b.y0, b.y1, im.height)))
 }
 
 /// How many objects [`mesh_warp_image`] makes of one image with `cells` rows and columns: two
@@ -775,7 +862,7 @@ pub fn mesh_warp_cost(cells: usize) -> usize {
 /// partly transparent image keeps its own alpha there. More cells than [`MAX_GENERATED`] objects
 /// allow make an empty group.
 pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, cells: usize, pixelated: bool, masked: bool) -> Node {
-    warp_image_pieces(n, im, f, cells, (pixelated, masked), None, None)
+    warp_image_pieces(n, im, f, (cells, None), (pixelated, masked), None, None)
 }
 
 /// The corners of the triangle that clips `n`, a piece that [`mesh_warp_image`] cut from an image.
@@ -940,7 +1027,7 @@ pub(crate) fn warp_image_pieces(
     n: &Node,
     im: &ImageObject,
     f: &dyn Fn(Point) -> Point,
-    cells: usize,
+    (cells, shown): (usize, Option<Cells>),
     (pixelated, masked): (bool, bool),
     overlap: Option<f64>,
     reserve: Option<&dyn Fn(usize) -> bool>,
@@ -974,12 +1061,13 @@ pub(crate) fn warp_image_pieces(
     // A distorted image's pixels reach the page through its projective map.
     let to_page = n.image_map().filter(|_| n.is_distorted_image());
     let place = |p: Point| to_page.and_then(|m| m.apply(p)).unwrap_or(im.xf * p);
-    let mut pieces = if reserve.is_none() { Vec::with_capacity(2 * k * k) } else { Vec::new() };
-    'rows: for j in 0..k {
+    let (columns, rows) = shown.unwrap_or((0..k, 0..k));
+    let mut pieces = if reserve.is_none() { Vec::with_capacity(2 * columns.len() * rows.len()) } else { Vec::new() };
+    'rows: for j in rows {
         if reserve.is_some_and(|charge| !charge(0)) {
             break;
         }
-        for i in 0..k {
+        for i in columns.clone() {
             let s = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
             let d = s.map(|p| f(place(p)));
             for t in [[0, 1, 2], [0, 2, 3]] {
@@ -1044,8 +1132,8 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity, blend mode and effects), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
-/// that a group of its pieces carries ([`Node::effects_on_pieces`]). `None` without a pattern fill
-/// whose definition `tiles` finds. `mark` marks the clip groups ([`crate::NodeExtras::pattern_tiles`]),
+/// of `n` that go on its pieces ([`dress_pieces`]). `None` without a pattern fill whose
+/// definition `tiles` finds. `mark` marks the clip groups ([`crate::NodeExtras::pattern_tiles`]),
 /// those of an outlined text stroke as such too.
 fn pattern_art(n: &Node, tiles: PatternTiles, mark: bool) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
@@ -1121,11 +1209,9 @@ fn pattern_art(n: &Node, tiles: PatternTiles, mark: bool) -> Option<Node> {
     if !rest.is_empty() {
         pieces.push(plain(rest, usize::from(pieces.is_empty()))?);
     }
-    Some(Node {
-        kind: NodeKind::Group { children: pieces, clip: false },
-        appearance: Appearance { effects: n.effects_on_pieces(), ..Default::default() }.into(),
-        ..n.clone()
-    })
+    let mut art = Node { kind: NodeKind::Group { children: pieces, clip: false }, appearance: Appearance::default().into(), ..n.clone() };
+    dress_pieces(n, &mut art);
+    Some(art)
 }
 
 // =====================================================================================
@@ -1541,7 +1627,10 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     }
     let mut out = if is_drawn_live(n) {
         let before = PlacementBudget::left();
-        let mut g = expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks });
+        let mut g = {
+            let _unfinished = Unfinished::enter();
+            expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks })
+        };
         let count = g.count();
         // A budget that counts anchors takes only what the expansion did not reserve itself.
         let placed = if placement_counts_anchors() { placement_size(&g).saturating_sub(before - PlacementBudget::left()) } else { count };
@@ -1652,6 +1741,9 @@ std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// What [`GENERATED_LEFT`] was before the live object whose finished art is charged next
+    /// ([`Unfinished`]); `None` outside one.
+    static UNFINISHED_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How often [`Generating::charge`] has refused objects on this thread.
     static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1958,6 +2050,31 @@ pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
 }
 
+/// Can the placement running here still reserve `count` nodes ([`reserve_placement_work`])? Nothing is
+/// reserved while it can; asking for more than it has left refuses the placement.
+pub fn fits_placement_work(count: usize) -> bool {
+    if PlacementBudget::active() && count > PlacementBudget::left() {
+        PlacementBudget::refuse();
+    }
+    !PlacementBudget::refused()
+}
+
+/// Can the evaluation running here still spend `count` objects ([`MAX_GENERATED`]), and as many again
+/// as it has spent on the live object it is making? The pieces an envelope makes of an image are spent
+/// when they are made, and once more with the finished art that holds them. Nothing is spent here. The
+/// answer `false` counts as a refusal ([`generation_refusals`]), as the caller leaves art out.
+pub fn fits_generation(count: usize) -> bool {
+    let fits = GENERATED_LEFT.get().is_none_or(|left| {
+        let spent = UNFINISHED_FROM.get().map_or(0, |from| from.saturating_sub(left));
+        count.saturating_add(spent) <= left
+    });
+    if !fits {
+        PlacementBudget::refuse();
+        GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+    }
+    fits
+}
+
 /// Run `f`, which evaluates again art that this placement, the live evaluation around it and the
 /// running [`with_distorted_repeater_work`] were already charged for, without charging them a second
 /// time. `refusals`: [`generation_refusals`] before the first evaluation. When a budget refused some
@@ -1991,6 +2108,27 @@ pub fn reserve_copy_work(subpaths: usize) -> bool {
 /// ([`counts_work`])? Takes nothing from it, and does not make it refuse art.
 pub fn has_work_room(count: usize) -> bool {
     !counts_work() || PlacementBudget::left() >= count && !PlacementBudget::refused()
+}
+
+/// While it lives, a live object is being made whose finished art is charged afterwards, so what is
+/// spent on it is spent twice ([`fits_generation`]). One inside another counts from where the outer
+/// one started.
+struct Unfinished(Option<usize>);
+
+impl Unfinished {
+    fn enter() -> Self {
+        let outer = UNFINISHED_FROM.get();
+        if outer.is_none() {
+            UNFINISHED_FROM.set(GENERATED_LEFT.get());
+        }
+        Self(outer)
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        UNFINISHED_FROM.set(self.0);
+    }
 }
 
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
@@ -2982,6 +3120,82 @@ mod tests {
         assert_eq!(group.blend, BlendMode::Normal);
         assert!(!group.extras().pattern_tiles);
         assert_ne!(group.children().unwrap()[1].kind, tile.kind, "the mask's tile bends with the art");
+    }
+
+    /// A piece of a warped image in flat art shows the same cells of the image in an envelope as the
+    /// same piece placed on the page by the affine map of the plane: those that its triangle reaches
+    /// into. A plane that distorts the image leaves all of its cells.
+    #[test]
+    fn an_image_piece_on_a_plane_is_cut_where_its_clip_shows_it() {
+        let triangle = [(22.0, 12.0), (43.0, 12.0), (43.0, 33.0)].map(Point::from);
+        let piece = || {
+            let clip = Node::path(NodeId(3), PathData::single(SubPath::polyline(&triangle, true)), Appearance::default());
+            let xf = Affine::IDENTITY;
+            let image = ImageObject { key: "image".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+            let image = Node::new(NodeId(4), NodeKind::Image(Box::new(image)));
+            let mut piece = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
+            piece.extras_mut().warp_piece = true;
+            piece
+        };
+        let on_plane = |mut n: Node, map: Homography| {
+            n.extras_mut().flat_of = Some(Box::new(map));
+            n
+        };
+        // The corners and the image placement of each piece that the envelope makes of the image.
+        let pieces = |n: Node| {
+            // The box of the envelope, the same around each piece.
+            let around = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), Appearance::default());
+            let envelope = Node::new(
+                NodeId(2),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(around), Arc::new(n)],
+                    kind: Box::new(crate::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 30.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: crate::live::WARP_NET,
+                    }),
+                    fidelity: 50.0,
+                    options: EnvelopeOptions::default(),
+                    frame: Box::new(Affine::IDENTITY),
+                    editing: false,
+                },
+            );
+            let mut pieces = vec![];
+            for n in expand_live(&envelope) {
+                n.walk(&mut |n| {
+                    if let Some(corners) = warp_piece_corners(n)
+                        && let Some(NodeKind::Image(im)) = n.warp_piece_image().map(|image| &image.kind)
+                    {
+                        pieces.push((corners, im.xf));
+                    }
+                });
+            }
+            pieces
+        };
+        // Drawn 1.5 times as large at (60, 40), away from where the piece is flat.
+        let placed = {
+            let mut n = piece();
+            n.transform(Affine::new([1.5, 0.0, 0.0, 1.5, 60.0, 40.0]), false);
+            pieces(n)
+        };
+        // The triangle reaches into 3 columns and 3 rows of the 10 of each, two pieces a cell.
+        assert_eq!(placed.len(), 18);
+        let map = Homography([[1.5, 0.0, 60.0], [0.0, 1.5, 40.0], [0.0, 0.0, 1.0]]);
+        for (what, n) in [("the piece", on_plane(piece(), map)), ("its group", on_plane(Node::group(NodeId(6), vec![Arc::new(piece())]), map))] {
+            let drawn = pieces(n);
+            assert_eq!(drawn.len(), placed.len(), "{what}");
+            for ((corners, xf), (want, want_xf)) in drawn.iter().zip(&placed) {
+                let off = corners.iter().zip(want).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max);
+                assert!(off < 1e-6, "{what}: {corners:?}, not {want:?}");
+                let off = xf.as_coeffs().iter().zip(want_xf.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(off < 1e-6, "{what}: {xf:?}, not {want_xf:?}");
+            }
+        }
+        let distorted = pieces(on_plane(piece(), Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        assert_eq!(distorted.len(), 200, "every cell of an image that the plane distorts");
     }
 
     #[test]
