@@ -142,6 +142,9 @@ fn a_field_begins_in_a_cell_that_is_left_out() {
     let after = [words("code"), result("result"), words(" after"), field("end"), words(" more")].concat();
     assert_left_out(&read, &paragraph(&begin().repeat(2)), &after, ("a", "result after more"));
     let after = [words("code"), result("result"), words(" after")].concat();
+    // In a deleted row of a table in the cell, with the end of the field around the cell after that table.
+    let ended = [gone.as_str(), &paragraph(&field("end"))].concat();
+    assert_left_out(&read, &ended, &words("after"), ("a", "after"));
     // Before and after a table in the cell, which has a deleted row of its own.
     let inner = table(&[row(r#"<w:del w:id="2" w:author="A"/>"#, &[("", &paragraph(&words("old")))])]);
     let around = [paragraph(&begin()), inner, paragraph(&begin())].concat();

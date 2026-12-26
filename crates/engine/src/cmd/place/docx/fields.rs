@@ -106,7 +106,7 @@ fn inline<'a>(n: &'a El, depth: usize, deleted: bool, steps: &mut Vec<Step<'a>>)
 struct Begun {
     /// The place of its `begin` in the story's steps.
     step: usize,
-    /// It begins in a row or cell that is left out: which of them, counted from 1.
+    /// It begins in a row or cell that is left out: the place of the innermost one's start in the steps.
     left_out: Option<usize>,
     /// How many fields [`pair`] had listed as ended when it began.
     ended: usize,
@@ -117,34 +117,33 @@ struct Begun {
 /// `forgotten`, in ascending order, is one no more after the row or cell it begins in.
 fn pair(steps: &[Step<'_>], forgotten: &[usize]) -> (Vec<Begun>, Vec<usize>) {
     let (mut open, mut ended): (Vec<Begun>, Vec<usize>) = (vec![], vec![]);
-    // How many rows and cells left out are around the step, which one of those that are in no other it is
-    // in, and how many of the fields open before that one still are.
-    let (mut out, mut place, mut before) = (0_usize, 0_usize, 0);
+    // The rows and cells left out around the step, the innermost one last: the place of its start, and how
+    // many of the fields open before it still are.
+    let mut around: Vec<(usize, usize)> = vec![];
     for (step, what) in steps.iter().enumerate() {
         match what {
-            Step::Out => {
-                if out == 0 {
-                    place += 1;
-                    before = open.len();
-                }
-                out += 1;
-            }
+            Step::Out => around.push((step, open.len())),
             Step::In => {
-                out = out.saturating_sub(1);
-                if out == 0 && !forgotten.is_empty() {
+                let Some((_, before)) = around.pop() else { continue };
+                if !forgotten.is_empty() {
                     let begun = open.split_off(before);
                     open.extend(begun.into_iter().filter(|field| forgotten.binary_search(&field.step).is_err()));
                 }
+                if let Some((_, outer)) = around.last_mut() {
+                    *outer = before.min(*outer);
+                }
             }
             Step::Char(c, _) => match attr(c, "fldCharType") {
-                Some("begin") => open.push(Begun { step, left_out: (out > 0).then_some(place), ended: ended.len() }),
+                Some("begin") => open.push(Begun { step, left_out: around.last().map(|(start, _)| *start), ended: ended.len() }),
                 Some("end") => {
                     if let Some(field) = open.pop()
-                        && field.left_out.is_some_and(|its| out == 0 || its != place)
+                        && field.left_out.is_some_and(|its| around.iter().all(|(start, _)| *start != its))
                     {
                         ended.push(field.step);
                     }
-                    before = before.min(open.len());
+                    if let Some((_, before)) = around.last_mut() {
+                        *before = open.len().min(*before);
+                    }
                 }
                 _ => {}
             },
@@ -195,6 +194,9 @@ pub(super) struct Fields<'a> {
     unended: Vec<&'a El>,
     /// Those that begin the fields to forget ([`to_forget`]), in the same order.
     forgotten: Vec<&'a El>,
+    /// The rows and cells left out that are being read, the innermost one last: how many of the fields open
+    /// before it still are.
+    around: Vec<usize>,
 }
 
 /// An open field.
@@ -254,6 +256,9 @@ impl<'a> Fields<'a> {
                 if let Some(field) = self.open.pop() {
                     self.closed(&field);
                 }
+                if let Some(before) = self.around.last_mut() {
+                    *before = self.open.len().min(*before);
+                }
             }
             _ => {}
         }
@@ -265,14 +270,27 @@ impl<'a> Fields<'a> {
         self.nested -= usize::from(!field.deleted);
     }
 
-    /// Forgets the fields that are to be, of those open after the first `before`.
-    fn forget(&mut self, before: usize) {
+    /// The end of a row or cell that is left out: the fields to forget that begin in it are none after it.
+    fn leave(&mut self) {
+        let Some(before) = self.around.pop() else { return };
         for field in self.open.split_off(before) {
             if field.forgotten {
                 self.closed(&field);
             } else {
                 self.open.push(field);
             }
+        }
+        if let Some(outer) = self.around.last_mut() {
+            *outer = before.min(*outer);
+        }
+    }
+
+    /// A step of the story in a row or cell that is left out, or its start or end.
+    fn step(&mut self, step: Step<'_>) {
+        match step {
+            Step::Char(c, deleted) => self.read(c, deleted),
+            Step::Out => self.around.push(self.open.len()),
+            Step::In => self.leave(),
         }
     }
 }
@@ -289,16 +307,11 @@ impl<'a> Reader<'a> {
     /// The field characters of the `content` of a table at `depth` that is left out. A cell that is placed is
     /// not read here.
     pub(super) fn left_out(&mut self, content: Content<'_>, depth: usize) {
-        let mut steps = vec![];
+        let mut steps = vec![Step::Out];
         left_out(content, depth, false, &mut steps);
-        // How many of the fields open before it still are.
-        let mut before = self.fields.open.len();
+        steps.push(Step::In);
         for step in steps {
-            if let Step::Char(c, deleted) = step {
-                self.fields.read(c, deleted);
-                before = before.min(self.fields.open.len());
-            }
+            self.fields.step(step);
         }
-        self.fields.forget(before);
     }
 }
