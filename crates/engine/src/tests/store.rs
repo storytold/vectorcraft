@@ -65,6 +65,60 @@ fn a_failed_batch_puts_the_preset_files_back() {
     assert_eq!(files(), before);
 }
 
+/// Presets whose files were written, though flushing their folder failed, are taken back too.
+#[test]
+fn a_failed_batch_puts_back_presets_written_before_a_flush_error() {
+    let root = fresh_dir("rollback-preset-flush");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    let file = |name: &str| format!("{}.vcpdfpresets", file_stem(name));
+    let original = file("Proof");
+    let added = file("Added");
+    let before = std::fs::read(dir.join(&original)).unwrap();
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+
+    crate::store::PRESET_FLUSH_FAILS.set(true);
+    a.execute("pdf.preset.save", &json!({"name": "Added"})).unwrap();
+    a.execute("pdf.preset.save", &json!({"name": "Proof", "newName": "PROOF", "description": "renamed"})).unwrap();
+    let mut changed = file_names(&dir);
+    changed.sort();
+    saved.restore(&mut a);
+    crate::store::PRESET_FLUSH_FAILS.set(false);
+
+    assert_eq!(std::fs::read(dir.join(&original)).unwrap(), before);
+    assert_eq!(file_names(&dir), [original]);
+    assert_eq!(changed, [added, file("PROOF")]);
+}
+
+/// A preset renamed while flushing the folder fails keeps its old file beside the new one, and only that one
+/// when its batch is taken back.
+#[test]
+fn a_preset_rename_keeps_the_old_file_when_the_folder_flush_fails() {
+    let root = fresh_dir("rename-preset-flush");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    let original = format!("{}.vcpdfpresets", file_stem("Proof"));
+    let renamed = format!("{}.vcpdfpresets", file_stem("Other"));
+    let before = std::fs::read(dir.join(&original)).unwrap();
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+
+    crate::store::PRESET_FLUSH_FAILS.set(true);
+    let result = a.execute("pdf.preset.save", &json!({"name": "Proof", "newName": "Other"}));
+    crate::store::PRESET_FLUSH_FAILS.set(false);
+    result.unwrap();
+    let mut changed = file_names(&dir);
+    changed.sort();
+    assert_eq!(changed, [renamed, original.clone()]);
+
+    saved.restore(&mut a);
+    assert_eq!(std::fs::read(dir.join(&original)).unwrap(), before);
+    assert_eq!(file_names(&dir), [original]);
+}
+
 /// Presets put back leave the files that another session on the same folder saved or deleted after the commands that are
 /// taken back.
 #[test]

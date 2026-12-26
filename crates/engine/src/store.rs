@@ -654,22 +654,47 @@ pub(crate) fn holds(old: impl Read, bytes: &[u8]) -> bool {
 
 /// Write `bytes` to `dir/file`, making the folder; nothing is written when the file has them
 /// already. Only a regular file is read to compare. A failure is logged: remembering is best effort
-/// and never fails the command.
+/// and never fails the command. Returns true if the file matched or the write was flushed.
 fn put(dir: &Path, file: &str, bytes: &[u8]) -> bool {
+    put_file(dir, file, bytes) == Some(true)
+}
+
+/// [`put`] for a preset's file, which counts as written once it has the bytes, also when flushing its
+/// folder fails: a rollback has that write to take back.
+fn put_preset(dir: &Path, file: &str, bytes: &[u8]) -> bool {
+    put_file(dir, file, bytes).is_some()
+}
+
+/// Returns `Some(true)` if the file matched or the write was flushed, `Some(false)` if the bytes
+/// were installed but the folder flush failed, or `None` if the bytes were not installed.
+fn put_file(dir: &Path, file: &str, bytes: &[u8]) -> Option<bool> {
     let path = dir.join(file);
     if open_regular_for_read(&path).is_ok_and(|old| holds(old, bytes)) {
-        return true;
+        return Some(true);
     }
     #[cfg(test)]
     if file == GRANTS_FILE && GRANTS_WRITE_FAILS.get() {
         log::warn!("can't save {}: the test fails it", path.display());
-        return false;
+        return None;
     }
     let written = std::fs::create_dir_all(dir).and_then(|()| write_atomic(&path, bytes));
-    if let Err(e) = &written {
-        log::warn!("can't save {}: {e}", path.display());
+    #[cfg(not(target_arch = "wasm32"))]
+    let in_place = written.as_ref().is_err_and(vectorcraft_format::put_in_place);
+    #[cfg(target_arch = "wasm32")]
+    let in_place = false;
+    #[cfg(test)]
+    let (written, in_place) = if written.is_ok() && PRESET_FLUSH_FAILS.get() {
+        (Err(std::io::Error::other("the test fails the folder flush")), true)
+    } else {
+        (written, in_place)
+    };
+    match written {
+        Ok(()) => Some(true),
+        Err(e) => {
+            log::warn!("can't save {}: {e}", path.display());
+            in_place.then_some(false)
+        }
     }
-    written.is_ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -821,6 +846,8 @@ thread_local! {
     /// Tests: writing [`GRANTS_FILE`] fails on this thread and leaves the file as it was, as on a
     /// full volume.
     pub(crate) static GRANTS_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: a preset write installs its bytes, then reports a folder flush failure.
+    pub(crate) static PRESET_FLUSH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: [`Session::put_back_plugin`] writes the old module back on this thread and then
     /// reports a failure, as when the last flush of a copy fails.
     pub(crate) static PUT_BACK_FAILS_AFTER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1021,7 +1048,7 @@ impl SavedPdfPresets {
                     if let Some(next) = journal.next_of(number, &dir, &file) {
                         next.start_from(bytes);
                     } else if dir.is_dir() && std::fs::symlink_metadata(dir.join(&file)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                        put(&dir, &file, &bytes);
+                        put_preset(&dir, &file, &bytes);
                     }
                 }
                 continue;
@@ -1133,7 +1160,8 @@ impl PdfPresetChange {
                 return vec![];
             };
             own.replaced = rename.replaced;
-            return earlier.before.into_iter().map(|bytes| FreedPreset { file: rename.from, bytes, number: rename.number }).collect();
+            let freed = earlier.before.map(|bytes| FreedPreset { file: rename.from, bytes, number: rename.number });
+            return freed.into_iter().collect();
         }
         if self.before != earlier.after {
             return vec![];
@@ -1211,43 +1239,43 @@ impl PdfPresetChange {
                     if !rename_preset(&dir, &file, &old) {
                         return false;
                     }
-                    if !put(&dir, &old, &bytes) {
+                    if !put_preset(&dir, &old, &bytes) {
                         rename_preset(&dir, &old, &file);
                         return false;
                     }
                     true
                 }
-                Some(bytes) if old_free => put(&dir, &old, &bytes),
+                Some(bytes) if old_free => put_preset(&dir, &old, &bytes),
                 _ if after.is_some() && replaced.is_none() => take(&dir, &file),
                 _ => true,
             };
-            replaced.is_none_or(|bytes| put(&dir, &file, &bytes)) && freed
+            replaced.is_none_or(|bytes| put_preset(&dir, &file, &bytes)) && freed
         } else if let Some(bytes) = before {
-            put(&dir, &file, &bytes)
+            put_preset(&dir, &file, &bytes)
         } else {
             take(&dir, &file)
         }
     }
 }
 
-/// Writes `after` to `dir/file`, or removes the file when `after` is `None` → whether it did. The
-/// change goes to the journal while any session keeps a [`SavedPdfPresets`]. A file that can't be read
-/// counts as none there: the store holds no preset in it.
+/// Writes `after` to `dir/file`, or removes the file when `after` is `None`. Returns true if the file
+/// matched, the write was flushed, or the removal succeeded. Installed bytes go to the journal
+/// even if the flush fails. A file that can't be read counts as none in the journal.
 fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
     let before = (!journal.open.is_empty()).then(|| preset_before(dir, &file).unwrap_or_default());
     let saved = match &after {
-        Some(bytes) => put(dir, &file, bytes),
-        None => take(dir, &file),
+        Some(bytes) => put_file(dir, &file, bytes),
+        None => take(dir, &file).then_some(true),
     };
     // A missing folder has no file to delete, and none of its paths can be told to be the same.
-    if saved
+    if saved.is_some()
         && let Some(before) = before
         && dir.is_dir()
     {
         // The first save made the folder, so its one spelling is known only now.
         journal.record(setter, PdfPresetChange { dir: plugin_store_key(dir), file, before, after, moved_from: None });
     }
-    saved
+    saved == Some(true)
 }
 
 /// Writes `bytes` to the file `old` and renames it to `file`, a name that differs only in case. When
@@ -1282,11 +1310,11 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
             take(dir, &new);
             return;
         }
-    } else if !put(dir, old, &bytes) {
+    } else if !put_preset(dir, old, &bytes) {
         return;
     }
     if !rename_preset(dir, old, &file) {
-        put(dir, old, &before);
+        put_preset(dir, old, &before);
         return;
     }
     if recorded {
@@ -1314,10 +1342,9 @@ impl Session {
     }
 
     /// Write the saved preset `preset` to the store, which held it as `old_name` when that is set
-    /// (a rename). A rename writes the new file first and removes the old one only when that write
-    /// succeeded: after a failed write the store still holds the preset under its old name. A rename
-    /// that only changes the case goes through [`change_preset_case`]. Without a store, nothing
-    /// happens.
+    /// (a rename). A rename removes the old file only if the new file already matches or the write
+    /// was flushed. A rename that only changes the case goes through [`change_preset_case`].
+    /// Without a store, nothing happens.
     pub(crate) fn store_pdf_preset(&self, old_name: Option<&str>, preset: &PdfPreset) {
         let Some(dir) = &self.pdf_preset_dir else { return };
         let (file, bytes) = match preset_file(preset) {
