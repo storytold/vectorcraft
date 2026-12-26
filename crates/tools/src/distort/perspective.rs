@@ -1764,7 +1764,7 @@ mod tests {
 
     /// The perspective box of a turned image or placed document is that of a path along its frame, also
     /// when it is a clipping path. The page box of the frame covers a part of the plane at least 10 pt
-    /// taller.
+    /// taller. The corners of the frame are the points that have to be in front of the viewer.
     #[test]
     fn plane_bounds_measure_a_turned_image_and_placed_document_by_their_frame() {
         let mut d = Document::new(800.0, 600.0);
@@ -1813,11 +1813,23 @@ mod tests {
         let hi = g.homography_at(Plane::Right, 0.0).unwrap().inverse().unwrap();
         let page = hi.map_rect_bbox(frame.bounds().unwrap()).unwrap();
         assert!(page.height() > want.height() + 10.0, "{page:?} covers more than {want:?}");
+        let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)].map(|c| xf * Point::from(c));
+        let symbols = d.symbol_boxes();
         for (what, id) in &objects {
             let got = g.plane_bounds(&d, &[*id]).unwrap().2;
             for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
                 assert!((a - b).abs() < 1e-6, "{what}: {got:?}, not {want:?}");
             }
+            // The points of a clip group take in those of the clipped rectangle.
+            let n = d.node(*id).unwrap();
+            if n.children().is_some() {
+                continue;
+            }
+            let mut points = vec![];
+            super::super::collect_points_with(n, &symbols, &mut points);
+            let at = |p: &Point, list: &[Point]| list.iter().any(|q| p.distance(*q) < 1e-9);
+            let same = points.iter().all(|p| at(p, &corners)) && corners.iter().all(|p| at(p, &points));
+            assert!(same, "{what}: the horizon check reads {points:?}, not {corners:?}");
         }
     }
 

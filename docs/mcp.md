@@ -26919,7 +26919,9 @@ object's plane by the same plane offset, whatever its depth. Without `constrain`
 bounds nearer a gridline lands on it when that edge ends within a quarter cell of the gridline. With `constrain`, an
 edge also lands only when it ends within a quarter cell of a gridline: a horizontal or vertical move can land only an
 edge on its own axis, and a 45° move lands the edge on the axis whose nonzero correction is smaller. When no edge on
-those axes is that close, the move does not snap. A perpendicular move does not snap.
+those axes is that close, the move does not snap. A perpendicular move does not snap. The joint bounds and the
+bounding box measure type by the box it is drawn in, and images and placed documents by their frame, turned or slanted
+with it.
 Once a `drag` event has followed the press, a drag with the `perspectiveSelection` or `perspectiveGrid` tool ends with
 the position, Shift and Alt of its `up` event: to copy, or to keep a constraint, give that event `mods` too, or set the
 call's top-level `mods`. An `up` event with the position, Shift and Alt of the last `drag` event keeps the edit on
