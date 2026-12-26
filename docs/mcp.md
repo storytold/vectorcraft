@@ -28589,8 +28589,11 @@ away. A bridge is a strip of the sheet left uncut across the art, which keeps th
   rule (open paths closed as a fill closes them), groups by their members, or by the shapes that the live Pathfinder
   effects and geometry effects (a warp, an Offset Path or a Transform with its copies) of a selected group or compound
   shape, or of one inside it, leave, and type by its glyph outlines. An error says so when they leave no outlines in the
-  whole selection. A clipping path is not part of the art and does not cut the other members of its group. Hidden
-  objects, and the members of hidden groups, are left out. The type object itself is not converted. An outline that encloses less than the square of the curve tolerance (below) counts as part of the area around it.
+  whole selection. A clipping path does not cut the other members of its group or layer. It is not part of the art
+  either, except in a clipping layer with a live Pathfinder effect other than Trap: within the limits
+  of the live effects, the effect combines the clipping path with the other members, and takes it alone when they are
+  all hidden. Hidden objects, and the members of hidden groups, are left out. The type object itself is not converted.
+  An outline that encloses less than the square of the curve tolerance (below) counts as part of the area around it.
 - Every island is joined to the area around the art, directly or through another island, by the shortest crossings
   that fit (among crossings of about the same length, the one nearest the middle of the island). Then each island gets
   more bridges, up to `count`: each at least two widths from the island's other bridges and no longer than twice the
