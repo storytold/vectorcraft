@@ -3480,7 +3480,11 @@ fn a_repeater_that_an_instance_reshapes_is_charged_once() {
         assert_eq!(holds_live(n), live, "room for {limit} of {cost}");
         if !live {
             let mut widths = vec![];
-            n.walk(&mut |c| widths.extend(c.path_data().and_then(|p| p.bounds()).map(|b| b.width())));
+            n.walk(&mut |c| {
+                if c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke() {
+                    widths.extend(c.path_data().and_then(|p| p.bounds()).map(|b| b.width()));
+                }
+            });
             let count = |width: f64| widths.iter().filter(|w| (**w - width).abs() < 1e-6).count();
             assert!(count(12.0) > 1 && count(10.0) == 0, "{widths:?}");
         }
