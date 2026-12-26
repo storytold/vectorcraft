@@ -685,6 +685,28 @@ fn gradients_in_pattern_tiles_and_brush_art_leave_the_other_plates() {
     }
 }
 
+/// A mesh with a blend mode of its own in overprinting brush art is written in all process inks,
+/// also when it has no ink.
+#[test]
+fn a_blended_mesh_in_overprinting_brush_art_keeps_its_cmyk_colors() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+
+    for ink in [CYAN, NONE] {
+        let mesh = GradientMesh::for_path(&shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), 1, 1, ink, MeshAppearance::Flat, 0.0).unwrap();
+        let mut art = Node::new(NodeId(0), NodeKind::Mesh(mesh));
+        art.blend = BlendMode::Screen;
+        let mut d = magenta(ColorMode::Cmyk);
+        store(&mut d, &[Brush { name: "Mesh".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("Mesh".into()), true);
+        add(&mut d, Node::path(NodeId(0), shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0)), look));
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert!(pdf.contains("/ShadingType 6") && pdf.contains("/ColorSpace/DeviceCMYK"), "{ink:?}: {pdf}");
+        assert!(!pdf.contains(CYAN_ALONE), "{ink:?}: {pdf}");
+    }
+}
+
 #[test]
 fn translucent_brush_art_knocks_out_process_gradients_and_meshes() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};

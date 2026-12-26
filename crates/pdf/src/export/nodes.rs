@@ -1064,7 +1064,16 @@ impl Exporter<'_> {
     fn live_art(&mut self, s: &mut Surface, n: &Node, page: Rect, masked: Option<Box<MaskedImage>>) {
         match &n.kind {
             NodeKind::PlacedDocument(p) if self.doc.mounted_placement(p).is_some() => return self.mounted_document(s, p, page),
-            NodeKind::Mesh(m) if self.mesh(s, m) => return,
+            NodeKind::Mesh(m) => {
+                // A mesh drawn with a blend mode blends in all its inks.
+                let outer = self.overprint_blends;
+                self.overprint_blends |= self.object_blends;
+                let written = self.mesh(s, m);
+                self.overprint_blends = outer;
+                if written {
+                    return;
+                }
+            }
             _ => {}
         }
         if vectorcraft_effects::holds_distorted_repeater(self.doc, n, Default::default()) {
