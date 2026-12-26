@@ -282,16 +282,21 @@ fn a_quick_action_without_an_icon_is_found() {
 }
 
 #[test]
-fn a_drawing_that_no_button_shows_is_found() {
-    let expected = format!("{ICONS_RS}:14: no button shows `dc-close`");
-    assert_eq!(hits(ICONS_RS, "(\"file.close\", \"dc-close\")", "(\"file.close\", \"layers\")"), [expected]);
-    let edits =
-        |line: &'static str| [(ICONS_RS, "(\"file.close\", \"dc-close\")", "(\"file.close\", \"layers\")"), (APP_ICONS, "const CLASSIC", line)];
+fn a_second_icon_for_the_same_command_is_found() {
+    let row = r#"("file.close", "dc-close"),"#;
+    let duplicate = format!("{row}\n    (\n        \"file.close\", \"layers\",\n    ),");
+    assert_eq!(hits(ICONS_RS, row, &duplicate), [format!("{ICONS_RS}:3: `file.close` already has an icon at {ICONS_RS}:2")]);
+}
+
+#[test]
+fn a_drawing_without_a_command_row_is_found() {
+    let expected = format!("{ICONS_RS}:14: no row of `ICONS` or `SLOT_ICONS` uses `dc-close`");
+    let from = r#"("file.close", "dc-close")"#;
+    let to = r#"("file.close", "layers")"#;
+    assert_eq!(hits(ICONS_RS, from, to), [expected.clone()]);
     let button = "fn logo(ui: &mut Ui) {\n    IconButton::new(IconId::new(\"dc-close\")).show(ui);\n}\nconst CLASSIC";
-    let shown = checked(&edits(button), TEXT_BUTTONS, "<svg>close</svg>");
-    assert_eq!(shown.hits, Vec::<String>::new(), "a button of another file shows it");
-    let comment = checked(&edits("// \"dc-close\"\nconst CLASSIC"), TEXT_BUTTONS, "<svg>close</svg>");
-    assert_eq!(comment.hits.len(), 1, "a comment does not show it: {:#?}", comment.hits);
+    let edits = [(ICONS_RS, from, to), (APP_ICONS, "const CLASSIC", button)];
+    assert_eq!(first_sentences(checked(&edits, TEXT_BUTTONS, "<svg>close</svg>")), [expected]);
 }
 
 #[test]
@@ -357,6 +362,29 @@ fn a_mutable_button_can_get_its_icon_later() {
     let from = "Button::new(tl!(\"Edit\")).icon(IconId::new(\"search\")).show(ui);";
     let later = "let mut button = Button::new(tl!(\"Edit\"));\n    button = button.icon(IconId::new(\"search\"));\n    button.show(ui);";
     assert_eq!(hits(BAR, from, later), Vec::<String>::new());
+}
+
+#[test]
+fn a_button_can_get_its_icon_in_a_match() {
+    let from = "Button::new(tl!(\"Edit\")).icon(IconId::new(\"search\")).show(ui);";
+    let later = r#"let button = Button::new(tl!("Edit"));
+    let button = match icon { Some(icon) => button.icon(IconId::new(icon)), None => button };
+    button.show(ui);"#;
+    assert!(hits(BAR, from, later).is_empty());
+}
+
+#[test]
+fn a_later_button_does_not_give_the_first_button_an_icon() {
+    let from = "Button::new(tl!(\"Edit\")).icon(IconId::new(\"search\")).show(ui);";
+    let later = r#"let button = Button::new(tl!("Edit"));
+    button.show(ui);
+    let button = Button::new(tl!("Other"));
+    let button = button.icon(IconId::new("search"));
+    button.show(ui);"#;
+    let expected = format!("{BAR}:2: the button `tl!(\"Edit\")` has no icon");
+    assert_eq!(hits(BAR, from, later), [expected.clone()]);
+    let compared = later.replacen("button.show(ui);", "let _ = button == other;", 1);
+    assert_eq!(hits(BAR, from, &compared), [expected]);
 }
 
 #[test]

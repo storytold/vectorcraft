@@ -9,13 +9,15 @@
 //!   Properties panel gets its `.icon(…)`, or is one of [`WORD_BUTTONS`]. A default Quick Action has an icon as a toolbar's
 //!   button, or in `action_icon` of [`QUICK_ACTIONS`].
 //! - Each icon that these name is a drawing of the app or of the framework, and no two commands name the
-//!   same one. Each drawing that only the command buttons show is used and differs from the others.
+//!   same one. Each command has at most one row in `ICONS`. Each drawing in `COMMAND_DRAWINGS` is named
+//!   by `ICONS` or `SLOT_ICONS` and differs from the others. Drawings for other buttons belong in `icon_data.rs`.
 //!
 //! The source scan can miss menu rows with computed command IDs and effects with IDs it cannot read.
 //! It does not check framework icon names held in variables.
 //! The test `a_button_without_an_icon_is_listed_as_text` in `custom_toolbars/items/tests.rs` checks
 //! palette results, including every built-in effect in the Effect menu, and menu buttons against [`TEXT`].
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -25,8 +27,8 @@ use super::catalog_rows::Source;
 use super::command_specs;
 use super::flow::{self, Span, arguments, unborrowed};
 use super::{
-    Lines, calls_at, contains, in_regions, is_ident, is_test_file, literals_in, macro_args, matching, parallel, read_all, skip_turbofish, skip_ws,
-    split_args, statement_end, test_regions, tests_in, words,
+    Lines, calls_at, contains, in_regions, is_assignment, is_ident, is_test_file, literals_in, macro_args, matching, parallel, read_all,
+    skip_turbofish, skip_ws, split_args, statement_end, test_regions, tests_in, words,
 };
 
 /// The interface's own reader of a params doc.
@@ -192,10 +194,11 @@ struct Checked {
 /// Checks the icons. An error when a list is not where this file says.
 fn check(input: &Input) -> Result<Checked, String> {
     let app = App { files: parallel::map(input.sources, |(path, src)| File::new(path, src)) };
-    let icons = app.icons()?;
+    let mut hits = vec![];
+    let icons = app.icons(&mut hits)?;
     let rows = app.menu_rows();
     let held = app.held(input.sources, &rows)?;
-    let mut hits = app.commands_without_an_icon(&held, &icons, input.text)?;
+    hits.extend(app.commands_without_an_icon(&held, &icons, input.text)?);
     hits.extend(app.panels_without_an_icon(&rows)?);
     hits.extend(app.effects_without_an_icon(&icons)?);
     hits.extend(app.quick_actions_without_an_icon(&icons)?);
@@ -436,21 +439,30 @@ impl App<'_> {
         Some(params)
     }
 
-    fn icons(&self) -> Result<Icons, String> {
+    fn icons(&self, hits: &mut Vec<String>) -> Result<Icons, String> {
         let (file, rows) = self.table(ICONS_RS, "ICONS")?;
         let (_, families) = self.table(ICONS_RS, "SLOT_ICONS")?;
         let read = |row: Span, icon: usize| {
             let fields = file.fields(row);
             let text = |at: usize| fields.get(at).and_then(|&field| self.text(file, field));
-            let (Some(id), Some((icon, place))) = (text(0), fields.get(icon).and_then(|&span| self.located_icon(file, span))) else {
-                return Err(format!("icons: {}: the id or the icon of this row is not read", file.place(row.0)));
+            let place = file.place(row.0);
+            let (Some(id), Some(icon)) = (text(0), text(icon)) else {
+                return Err(format!("icons: {place}: the id or the icon of this row is not read"));
             };
             Ok((id, icon, place))
         };
         let mut buttons = BTreeMap::new();
         for row in rows {
             let (id, icon, place) = read(row, 1)?;
-            buttons.insert(id, (icon, place));
+            match buttons.entry(id) {
+                Entry::Occupied(first) => {
+                    let (_, first_place) = first.get();
+                    hits.push(format!("{place}: `{}` already has an icon at {first_place}. Remove one of the rows", first.key()));
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert((icon, place));
+                }
+            }
         }
         let families = families.into_iter().map(|row| read(row, 2)).collect::<Result<_, _>>()?;
         let mut of_panels = self.texts(ALIGN, "COMMANDS", Some(0))?;
@@ -779,7 +791,6 @@ impl App<'_> {
         }
         names.extend(drawn.keys().cloned());
         let mut literals = vec![];
-        let mut written = BTreeSet::new();
         for file in self.files.iter().filter(|file| file.source.path.starts_with(UI)) {
             let m = &file.source.m;
             for (at, ..) in file.calls().filter(|(at, name, _)| name == "new" && m[..*at].ends_with(b"IconId::")) {
@@ -791,9 +802,6 @@ impl App<'_> {
                 }
             }
             for (at, text) in file.strings() {
-                if file.source.path != ICONS_RS {
-                    written.insert(text);
-                }
                 if text
                     .strip_prefix("dc-")
                     .is_some_and(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
@@ -842,8 +850,10 @@ impl App<'_> {
         }
         let mut alike: HashMap<&str, &str> = HashMap::new();
         for (name, at) in &drawn {
-            if !first.contains_key(name.as_str()) && !written.contains(name.as_str()) {
-                hits.push(format!("{at}: no button shows `{name}`. Remove the drawing, or give it to its command in `ICONS`"));
+            if !first.contains_key(name.as_str()) {
+                hits.push(format!(
+                    "{at}: no row of `ICONS` or `SLOT_ICONS` uses `{name}`. Remove the drawing or add a command row. Drawings for other buttons belong in `icon_data.rs`"
+                ));
             }
             match input.drawings.get(format!("{DRAWINGS}{name}.svg").as_str()) {
                 None => hits.push(format!("{at}: {DRAWINGS}{name}.svg is not in the repository")),
@@ -933,8 +943,7 @@ impl File<'_> {
         strings
     }
 
-    /// Whether the button made at `at` is the value of a `let`, and a later statement of the same block
-    /// calls `.icon(…)` on it.
+    /// Whether the first read of the button's binding in the block calls `.icon(…)`.
     fn gets_an_icon_later(&self, at: usize) -> bool {
         let m = &self.source.m;
         let lets = words(m, b"let", 0, at);
@@ -948,11 +957,12 @@ impl File<'_> {
         while to < m.len() && m[to] != b'}' {
             to = matching(m, to).unwrap_or(to) + 1;
         }
-        let sets = |at: usize| {
-            let dot = skip_ws(m, at + name.len());
-            m[dot..].starts_with(b".icon(")
-        };
-        !name.is_empty() && words(m, name, end, to).into_iter().any(sets)
+        !name.is_empty()
+            && words(m, name, end, to)
+                .into_iter()
+                .map(|at| skip_ws(m, at + name.len()))
+                .find(|&after| !is_assignment(m, after))
+                .is_some_and(|after| m[after..].starts_with(b".icon("))
     }
 
     /// The source label of a button or segmented entry with no icon.

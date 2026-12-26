@@ -378,10 +378,12 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   palette results that share a name, or a banner message that is not the argument of a `bad` call.
 - `cargo xtask icons`, a step of `cargo xtask ci`, reads the sources and fails when a button has no icon: a command that
   a custom toolbar can hold, a panel, an effect, or a button of the Control bar, the bars at the selection and the
-  Properties panel. It also fails on an icon name that nothing draws, a command drawing that no button shows, and an icon
-  that two commands share. For a new command, draw `assets/icons/dc-<name>.svg`, list it in `ASSETS.md`, and add it to
-  `COMMAND_DRAWINGS` and `ICONS` in `crates/ui-egui/src/custom_toolbars/icons.rs`. A command whose button shows text by
-  design, such as a size, is an entry of `crates/ui-egui/src/custom_toolbars/text_buttons.txt` with its reason, and an
+  Properties panel. It also fails on an icon name that nothing draws, an icon that two commands share, and a command
+  with more than one row in `ICONS`. Every drawing in `COMMAND_DRAWINGS` needs a row in `ICONS` or `SLOT_ICONS`.
+  For a new command, draw `assets/icons/dc-<name>.svg`, list it in `ASSETS.md`, and add it to `COMMAND_DRAWINGS` and
+  `ICONS` in `crates/ui-egui/src/custom_toolbars/icons.rs`. Drawings for other buttons belong in `icon_data.rs`.
+  A command whose button shows text by design, such as a size, is an entry of
+  `crates/ui-egui/src/custom_toolbars/text_buttons.txt` with its reason, and an
   option button that shows a word is an entry of `WORD_BUTTONS` in `xtask/src/test_lint/icons.rs`. The source scan can
   miss menu rows with computed command IDs and effects with IDs it cannot read. The test
   `a_button_without_an_icon_is_listed_as_text` in `crates/ui-egui` checks palette results, including every built-in
