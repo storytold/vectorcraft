@@ -2056,8 +2056,8 @@ fn hidden_objects_of_a_flattened_layer_keep_the_place_of_random_transforms() {
     }
 }
 
-/// A random Transform effect on a fill of a clipping layer that is hidden or has no paint draws nothing,
-/// so the layer flattens with its clipping path and the stroke of that path still shows.
+/// A clipping layer with a random Transform effect on a hidden fill, or on a fill without paint, flattens
+/// with its clipping path, and the stroke of that path still shows.
 #[test]
 fn a_random_transform_on_a_fill_that_draws_nothing_does_not_keep_a_clipping_path() {
     let _settings = settings_lock();
