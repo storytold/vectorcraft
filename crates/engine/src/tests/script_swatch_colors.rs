@@ -532,6 +532,7 @@ fn a_bad_range_paint_is_refused_with_nothing_changed() {
         ("fill", json!({"swatch": "Nowhere"}), "no swatch `Nowhere`"),
         ("fill", json!({"pattern": "Nowhere"}), "no pattern `Nowhere`"),
         ("fill", json!({"pattern": "Dots", "patternMatrix": [0, 0, 0, 0, 0, 0]}), "`patternMatrix` must be"),
+        ("fill", json!({"pattern": "Dots", "patternMatrix": [1e-305, 0, 0, 1, 10000, 0]}), "`patternMatrix` must be"),
         ("fill", json!({"swatch": null}), "bad fill colour"),
     ] {
         let e = s.execute("text.setRangeStyle", &json!({"id": id.0, key: paint})).unwrap_err().to_string();

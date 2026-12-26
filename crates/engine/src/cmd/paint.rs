@@ -1173,7 +1173,7 @@ fn named_pattern(s: &Session, p: &Value) -> Result<Option<Paint>> {
         None => Affine::IDENTITY,
         Some(m) => finite_numbers::<6>(m)
             .map(Affine::new)
-            .filter(|m| m.determinant().is_normal())
+            .filter(|m| m.determinant().is_normal() && m.inverse().is_finite())
             .ok_or_else(|| bad("paint", "`patternMatrix` must be [a, b, c, d, e, f], the numbers of a transformation that can be undone"))?,
     };
     Ok(Some(Paint::Pattern { pattern: name.to_string(), xf }))

@@ -1655,6 +1655,7 @@ fn a_paint_names_a_pattern_and_places_it() {
         (json!({"patternMatrix": m, "color": "#ff0000"}), "`patternMatrix` goes with a `pattern`"),
         (json!({"pattern": "Dots", "patternMatrix": [1, 0, 0, 1, 0]}), matrix),
         (json!({"pattern": "Dots", "patternMatrix": [1, 1, 1, 1, 0, 0]}), matrix),
+        (json!({"pattern": "Dots", "patternMatrix": [1e-305, 0, 0, 1, 10000, 0]}), matrix),
         (json!({"pattern": "Dots", "patternMatrix": "identity"}), matrix),
         (json!({"pattern": "Dots", "patternMatrix": null}), matrix),
     ];
