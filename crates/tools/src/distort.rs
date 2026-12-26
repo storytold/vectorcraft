@@ -19,7 +19,7 @@ mod width;
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Homography, Point, Rect};
+use craft_geom::{Homography, Point, Rect};
 use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, SymbolBoxes};
 
 use crate::Tool;
@@ -230,7 +230,7 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
     // A step from a point in front of the viewer can reach past the horizon, so a projection gives
     // its own derivative there.
-    let near = |p: Point| h.and_then(|h| projection_near(h, p)).unwrap_or_else(|| affine_near(f, p, eps));
+    let near = |p: Point| h.and_then(|h| h.affine_at(p)).unwrap_or_else(|| affine_near(f, p, eps));
     n.pin_gradients();
     // The steps follow the spine onto the plane. A puppet mesh does not cover the spine.
     let spine = h.and_then(|h| blend_spine(n).or_else(|| unused_spine(n, h)));
@@ -268,20 +268,6 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
         }
     }
     n.appearance.warp_gradients(&near);
-}
-
-/// The affine map that matches `h` at `p`: its value and its derivative there. `None` when `p` has no
-/// place in front of the viewer, or when the derivative is not finite.
-fn projection_near(h: &Homography, p: Point) -> Option<Affine> {
-    let q = h.apply(p)?;
-    // The map is the same at any scale of its entries.
-    let largest = h.0.iter().flatten().fold(0.0_f64, |k, v| k.max(v.abs()));
-    let [x, y, w] = h.0.map(|row| row.map(|v| v / largest));
-    let depth = w[0] * p.x + w[1] * p.y + w[2];
-    let along = |i: usize| [(x[i] - q.x * w[i]) / depth, (y[i] - q.y * w[i]) / depth];
-    let ([a, b], [c, d]) = (along(0), along(1));
-    let near = Affine::translate(q.to_vec2()) * Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::translate(-p.to_vec2());
-    near.is_finite().then_some(near)
 }
 
 /// Apply a point map to every anchor and handle of `path`.
@@ -394,7 +380,7 @@ pub(crate) fn ellipse_path(c: Point, rx: f64, ry: f64, angle_deg: f64) -> craft_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::{PathData, shapes};
+    use craft_geom::{Affine, PathData, shapes};
     use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::Appearance;
 
