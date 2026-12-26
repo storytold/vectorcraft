@@ -30,9 +30,9 @@
 //!   the arrays a stroke's variable width has, in a dictionary of the filter's, with `BSWidthSource`
 //!   2: the brush takes its width from them.
 //! - The settings a path gives its brush are the stroke's own where they differ from the brush's
-//!   ([`own_settings`]). A path with settings of its own, a width that varies or a brush that scales its
-//!   art proportionately opens with its brush where that draws the path's drawn look ([`as_drawn`]), and
-//!   keeps its drawn look otherwise.
+//!   ([`own_settings`]). A path with settings of its own, a width that varies, or a brush that scales its
+//!   art proportionately or has strokes in its art opens with its brush where that draws the path's drawn
+//!   look ([`as_drawn`]), and keeps its drawn look otherwise.
 //! - A Scatter, Art or Pattern brush's parameters are fields split by `/`: a number, the art's
 //!   section names (one for Scatter, five for Art and Pattern, empty where there is none, each
 //!   after a space for Art and Pattern), more fields, and last 15 numbers. Older files write
@@ -78,7 +78,7 @@ use std::sync::Arc;
 use kurbo::Affine;
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{ART_SCALE, ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, Variation};
-use vectorcraft_brush::{marks_a_point, points_alone, strokes_draw};
+use vectorcraft_brush::{marks_a_point, points_alone, strokes_bend, strokes_draw};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, StrokeLayer};
 
@@ -313,16 +313,15 @@ pub(super) enum PathBrush {
 
 /// Does an Art brush draw `art` as the file does? It bends paths in solid colors: other objects
 /// are left out of the pieces, a gradient or pattern stays where it was and takes no color from the
-/// stroke, an effect isn't bent with its path, a stroke's outline isn't stretched along it, and art
-/// with no length along the path draws nothing. A plain stroke with butt caps on a path that is one
-/// point draws nothing in either, so it doesn't count.
+/// stroke, an effect isn't bent with its path, some strokes aren't stretched along it
+/// ([`strokes_bend`]), and art with no length along the path draws nothing. A path whose brush has
+/// strokes that may draw is also checked against its drawn look ([`drawn_apart`]).
 pub(super) fn art_bends(art: &Node) -> bool {
-    let mut bends = art.geometric_bounds().is_some_and(|b| b.width() > 1e-9);
+    let mut bends = strokes_bend(art) && art.geometric_bounds().is_some_and(|b| b.width() > 1e-9);
     art.walk(&mut |n| {
         bends &= paints_alone(n)
             && n.appearance.effects.is_empty()
             && n.appearance.items.iter().all(|i| i.effects().is_empty())
-            && !strokes_draw(n)
             && vectorcraft_doc::swatches::node_paints(n).all(|p| matches!(p, Paint::Solid { .. } | Paint::None));
     });
     bends
@@ -336,6 +335,8 @@ pub(super) struct BrushArt {
     /// The art's width, which runs left to right, when an Art brush draws the art as the file does
     /// ([`art_bends`]).
     length: Option<f64>,
+    /// The art has a stroke that may draw ([`strokes_draw`]).
+    stroked: bool,
     /// [`Self::paints`], once a path in Tints and Shades has asked for them.
     paints: OnceCell<Option<ArtPaints>>,
     /// The most work that was left when that was too little to collect [`Self::paints`].
@@ -443,7 +444,17 @@ pub(super) fn draws_brushed(n: &Node) -> bool {
 impl BrushArt {
     pub(super) fn of(art: &Node) -> Self {
         let length = art.geometric_bounds().map(|b| b.width()).filter(|_| art_bends(art));
-        Self { weight: art_weight(art), length, paints: OnceCell::new(), short: Cell::new(0), copy: OnceCell::new(), taken: Cell::new(false) }
+        let mut stroked = false;
+        art.walk(&mut |n| stroked |= strokes_draw(n));
+        Self {
+            weight: art_weight(art),
+            length,
+            stroked,
+            paints: OnceCell::new(),
+            short: Cell::new(0),
+            copy: OnceCell::new(),
+            taken: Cell::new(false),
+        }
     }
 
     /// What a copy of the art `art` (the one this was worked out from) in a drawn look takes to
@@ -700,14 +711,21 @@ fn guide_lengths(s: &ArtSettings) -> (f64, f64) {
 }
 
 /// Does stroke `s` draw with a brush at settings of its own ([`own_settings`]), at a width that varies
-/// along the path, or with a brush that scales its art proportionately ([`proportional`]), whose size
-/// at the stroke's weight is VectorCraft's own? A path with such a stroke opens with it only where the
-/// brush draws the path's drawn look ([`as_drawn`]). `brush` gives a brush by its name.
-pub(super) fn drawn_apart<'a>(s: &StrokeLayer, brush: impl Fn(&str) -> Option<&'a BrushDraft>) -> bool {
+/// along the path, with a brush that scales its art proportionately ([`proportional`]), whose size
+/// at the stroke's weight is VectorCraft's own, or with an Art brush whose art has strokes
+/// ([`stroked`])? A path with such a stroke opens with it only where the brush draws the path's drawn
+/// look ([`as_drawn`]). `brush` gives a brush by its name, and `arts` holds the art of the brushes.
+pub(super) fn drawn_apart<'a>(s: &StrokeLayer, brush: impl Fn(&str) -> Option<&'a BrushDraft>, arts: &HashMap<String, BrushArt>) -> bool {
     let Some(name) = s.brush.as_deref() else { return false };
     let varies = s.brush_uses_width_profile && s.profile.is_some();
-    let scales = || matches!(brush(name).map(|d| &d.kind), Some(DraftKind::Art { settings: Some(d), .. }) if proportional(d));
-    !s.brush_options.is_empty() || varies || scales()
+    let scales = |d: &BrushDraft| matches!(&d.kind, DraftKind::Art { settings: Some(d), .. } if proportional(d));
+    !s.brush_options.is_empty() || varies || brush(name).is_some_and(|d| scales(d) || stroked(d, arts))
+}
+
+/// Is `draft` an Art brush whose art, in `arts`, has strokes that may draw? How they stretch along the
+/// path is VectorCraft's own.
+fn stroked(draft: &BrushDraft, arts: &HashMap<String, BrushArt>) -> bool {
+    matches!(&draft.kind, DraftKind::Art { art, .. } if arts.get(art).is_some_and(|a| a.stroked))
 }
 
 /// Do Art brush settings `s` scale the art proportionately?
@@ -1529,8 +1547,8 @@ pub(crate) struct BrushRead {
     /// its stroke: a Calligraphic brush, or an Art brush whose art an Art brush draws as the file
     /// does ([`art_bends`]) and whose settings VectorCraft draws as the file does ([`art_options`],
     /// with guides that leave art between them: [`guides_fit`]). For a brush in Tints and Shades or one
-    /// that scales its art proportionately, [`BrushesRead::style_reads`] also counts what each path
-    /// written with it takes to compare; nothing is collected here for a brush no path has.
+    /// that scales its art proportionately or has strokes in it, [`BrushesRead::style_reads`] also counts
+    /// what each path written with it takes to compare; nothing is collected here for a brush no path has.
     pub live: bool,
 }
 
@@ -1682,9 +1700,10 @@ impl BrushesRead {
         let (mut checked, mut random) = (false, false);
         for item in &st.items {
             let StyleItem::Stroke { brush: Some((name, settings)), profile, .. } = item else { continue };
-            let own = own_settings(self.draft(name)?, settings, &self.art)?;
+            let draft = self.draft(name)?;
+            let own = own_settings(draft, settings, &self.art)?;
             let scales = matches!(settings, PathBrush::Art(s) if proportional(s));
-            let apart = !own.is_empty() || profile.is_some() || scales;
+            let apart = !own.is_empty() || profile.is_some() || scales || stroked(draft, &self.art);
             if !st.effects.is_empty() && (apart || matches!(settings, PathBrush::Art(_))) {
                 return None;
             }

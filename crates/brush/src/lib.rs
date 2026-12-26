@@ -17,7 +17,7 @@ mod defaults;
 pub mod stored_art;
 pub mod track;
 mod warp;
-pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width};
+pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width, strokes_bend};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1680,10 +1680,12 @@ pub fn stroke_pieces_within_objects(
 }
 
 /// At least as many objects and points as drawing `brush` along `bp` for `stroke` works out, counted
-/// before any of it is drawn, and at least as many anchors as it then has. `None` when it is more than
-/// `most`, past which nothing is counted, and for a brush this doesn't count: one other than a
-/// Calligraphic or an Art brush, or an Art brush whose art has strokes that may draw
-/// ([`strokes_draw`]), opacity masks or objects other than paths, compound paths and groups.
+/// before any of it is drawn, and at least as many anchors as it then has. The strokes in an Art
+/// brush's art are outlined to count the points of their outlines, once a count of their segments and
+/// dashes leaves room for it. `None` when it is more than `most`, past which nothing is counted, and for
+/// a brush this doesn't count: one other than a Calligraphic or an Art brush, or an Art brush whose art
+/// has strokes that may draw ([`strokes_draw`]) and don't bend along `bp` ([`strokes_bend`]), opacity
+/// masks or objects other than paths, compound paths and groups.
 pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> Option<usize> {
     use kurbo::PathEl;
     let brush = with_stroke_settings(brush, stroke);

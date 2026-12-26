@@ -19309,10 +19309,11 @@ fn a_compound_path_with_an_art_brush_comes_in_brushed() {
     assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
 }
 
-/// An Art brush draws only art of paths, compound paths and groups in solid fills: not an image, a
-/// mask, an effect, a gradient or pattern, a stroke, or art with no length along the path.
+/// An Art brush draws only art of paths, compound paths and groups in solid colors: not an image, a
+/// mask, an effect, a gradient or pattern, a stroke of a group or with a brush, or art with no length
+/// along the path.
 #[test]
-fn an_art_brush_bends_only_paths_in_solid_fills() {
+fn an_art_brush_bends_only_paths_in_solid_colors() {
     use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
     use vectorcraft_doc::{Effect, ImageObject, NodeId, OpacityMask};
     let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
@@ -19343,20 +19344,26 @@ fn an_art_brush_bends_only_paths_in_solid_fills() {
             }),
         ),
         ("a gradient", with(&|n| n.appearance.set_fill(Paint::Gradient(Box::new(gradient.clone()))))),
-        ("a stroke", with(&|n| n.appearance.set_stroke(Paint::solid(Color::BLACK)))),
+        ("a stroke of a group", {
+            let mut group = Node::group(NodeId(90), vec![Arc::new(plain.clone())]);
+            group.appearance.set_stroke(Paint::solid(Color::BLACK));
+            group
+        }),
     ];
     let wrong: Vec<&str> = cases.iter().filter(|(_, art)| brush::art_bends(art)).map(|(why, _)| *why).collect();
     assert!(wrong.is_empty(), "{wrong:?}");
-    // Beside the art, a stroked path that is one point: it draws only with caps that mark it.
-    let beside = |to: f64, cap: LineCap| {
+    // Beside the art, a stroked path.
+    let beside = |to: f64, change: &dyn Fn(&mut vectorcraft_doc::StrokeLayer)| {
         let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(to, 0.0)], false));
         let mut line = Node::path(NodeId(91), path, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
-        line.appearance.stroke_mut().unwrap().cap = cap;
+        change(line.appearance.stroke_mut().unwrap());
         brush::art_bends(&Node::group(NodeId(92), vec![Arc::new(plain.clone()), Arc::new(line)]))
     };
-    assert!(beside(0.0, LineCap::Butt), "a point with butt caps");
-    assert!(!beside(0.0, LineCap::Round), "a point with round caps");
-    assert!(!beside(10.0, LineCap::Butt), "a line");
+    assert!(beside(0.0, &|_| {}), "a point with butt caps");
+    assert!(beside(0.0, &|s| s.cap = LineCap::Round), "a point with round caps");
+    assert!(beside(10.0, &|_| {}), "a line");
+    assert!(!beside(10.0, &|s| s.brush = Some("Ribbon".into())), "a line with a brush");
+    assert!(!beside(10.0, &|s| s.effects.push(Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true })), "an effect");
 }
 
 /// What a writer counts for a copy of a brush's art in a look is what the reader compares: each
@@ -20352,6 +20359,36 @@ fn a_path_with_a_proportional_art_brush_opens_with_it_where_it_draws_its_look() 
     assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 1));
     let stretched = ribbon_with(&[]).0;
     let (n, checks) = brushed_as(&def, &style, &drawn_with(&stretched, "Ribbon", &json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+}
+
+/// The setup of [`ribbon_with`]'s brush with a line beside the art's narrow block, stroked 2 wide in
+/// dashes and gaps of `dash`, and the style of a path with the brush.
+fn dashed_ribbon(dash: f64) -> (String, String) {
+    let (def, style) = ribbon_with(&[]);
+    let line = format!("f\n0 G\n0 J 0 j 2 w 10 M [{dash} {dash}]0 d\n20 6 m\n40 6 L\nS\n%AI8_EndBrushPattern");
+    (def.replace("f\n%AI8_EndBrushPattern", &line), style)
+}
+
+/// A path whose Art brush has a dashed stroke in its art opens with the brush where the stroke,
+/// stretched along the path with the art, draws the path's look. It keeps a look with other dashes.
+#[test]
+fn a_path_whose_art_brush_has_a_stroke_opens_with_it_where_it_draws_its_look() {
+    let none = serde_json::json!({});
+    let (def, style) = dashed_ribbon(10.0);
+    let r = read_ok(&format!("{def}{}", layer("")));
+    let vectorcraft_brush::BrushKind::Art(brush) = brush_named(&vectorcraft_brush::library(&r.doc), "Ribbon").clone() else { panic!("art") };
+    let mut dashes = vec![];
+    brush.art.walk(&mut |n| dashes.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).and_then(|s| s.dash.clone()).map(|d| d.pattern)));
+    assert_eq!(dashes, [[10.0, 10.0]], "{:#?}", brush.art);
+
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &none, None));
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 1));
+
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&dashed_ribbon(2.5).0, "Ribbon", &none, None));
     assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
     assert_eq!(checks, 1);
 }

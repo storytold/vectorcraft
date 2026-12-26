@@ -1103,7 +1103,7 @@ impl<'a> Reader<'a> {
                 };
                 alike.then_some(ap)
             }
-            Some(ap) if brushes_apart(&ap, |name| paints.brush(name)) => {
+            Some(ap) if brushes_apart(&ap, |name| paints.brush(name), &self.brushes_kept.art) => {
                 let brush = |name: &str| kept_brush(&self.brush_drafts, &self.brushes_kept.kept, name);
                 let sources = (&self.brush_art, &self.brushes_kept.art);
                 let layer = self.doc.alloc_id();
@@ -2019,10 +2019,15 @@ fn put_back_alike(
     look_alike(&group, appearance, &look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent)
 }
 
-/// Does `appearance` stroke with a brush at settings of the stroke's own, at a width that varies or
-/// with art scaled proportionately ([`crate::import::ai::brush::drawn_apart`], which takes `brush`)?
-fn brushes_apart<'a>(appearance: &Appearance, brush: impl Fn(&str) -> Option<&'a super::super::brush::BrushDraft>) -> bool {
-    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if super::super::brush::drawn_apart(s, &brush)))
+/// Does `appearance` stroke with a brush at settings of the stroke's own, at a width that varies, or
+/// with art scaled proportionately or with strokes in it ([`crate::import::ai::brush::drawn_apart`],
+/// which takes `brush` and `arts`)?
+fn brushes_apart<'a>(
+    appearance: &Appearance,
+    brush: impl Fn(&str) -> Option<&'a super::super::brush::BrushDraft>,
+    arts: &HashMap<String, super::super::brush::BrushArt>,
+) -> bool {
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if super::super::brush::drawn_apart(s, &brush, arts)))
 }
 
 /// `object` as it draws with `appearance` ([`crate::import::ai::brush::as_drawn`], which takes `brush`

@@ -351,16 +351,16 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   weight, where the brush's angle is on the page (#372, from a
   user's file of 6D Art Pen strokes: all 455 of its brushed styles), and a Calligraphic brush's Tilt, Bearing and
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
-  Paths with an Art brush open the same way when the brush bends art of solid-filled paths along the path, and
-  the path has no effects and no swatch stroke in Tints. A path that gives its brush settings of its own
+  Paths with an Art brush open the same way when the brush bends art of paths in solid fills and strokes along the
+  path, and the path has no effects and no swatch stroke in Tints. A path that gives its brush settings of its own
   (Calligraphic angle, roundness, size, variations and channels; Art width, flips, colorization, scale and guides),
-  or whose Art brush follows a variable width or scales its art proportionately, opens with them where the brush then draws the path's drawn look, for up to 256
+  or whose Art brush follows a variable width, scales its art proportionately or has strokes in its art, opens with them where the brush then draws the path's drawn look, for up to 256
   such paths in a file; saving writes them the same way. The brush may be
   in None, Tints or Tints and Shades (where the path's drawn look has the colors the brush gives its art), at a
   fixed width, stretched to the path or between guides, and flipped along or across.
   Other Art brushes (Hue Shift, a width that follows the pen, guides
   that leave no art between them, a `Spacing`, `Adjustment` or `FoldAdjustment` other than 0, 1 and 1, art with
-  strokes, gradients or patterns) and type with an Art brush keep the drawn look.
+  gradients, patterns, effects or masks, or with strokes past 10,000 segments and dashes) and type with an Art brush keep the drawn look.
 
 - **Done (2026-11-14):** Calligraphic paths whose brush filter holds an entry that isn't read or a variable width
   keep their drawn look. So do paths followed by samples of the pen (`(…) Xt n XD`) whose Calligraphic brush varies

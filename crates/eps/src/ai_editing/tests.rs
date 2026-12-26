@@ -21824,30 +21824,40 @@ fn brushed_compound_and_filled_paths_are_read_back_brushed() {
     }
 }
 
-/// A path with an Art brush in Tints whose art doesn't bend along the path (its art has a painted
-/// stroke) comes back as its drawn look, with the stroke warning; the brush itself comes back.
+/// A path with an Art brush in Tints whose art has painted strokes comes back with the brush, without a
+/// warning. With more dashes in the art than the brush bends along a path, it comes back as its drawn
+/// look, with the stroke warning, and the brush still comes back.
 #[test]
-fn an_art_brush_whose_art_doesnt_bend_keeps_its_paths_look() {
+fn an_art_brush_with_strokes_in_its_art_comes_back_on_its_path_where_they_bend() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
-    let mut art = brush_art_node();
-    if let Some(c) = art.children_mut() {
-        for m in c.iter_mut() {
-            Arc::make_mut(m).appearance = Appearance::basic(black_fill(), black_fill(), 1.0).into();
+    for (name, dash, bends) in [("plain", None, true), ("fine dashes", Some(0.01), false)] {
+        let mut art = brush_art_node();
+        if let Some(c) = art.children_mut() {
+            for m in c.iter_mut() {
+                let m = Arc::make_mut(m);
+                m.appearance = Appearance::basic(black_fill(), black_fill(), 1.0).into();
+                m.appearance.stroke_mut().unwrap().dash =
+                    dash.map(|on: f64| vectorcraft_doc::Dash { pattern: vec![on, on], offset: 0.0, align_corners: false });
+            }
         }
+        let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::Tints, ..ArtBrush::default() });
+        let brush = Brush { name: "Stroked ribbon".into(), kind };
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+        brushed(&mut doc, "Stroked ribbon", (20.0, 120.0), (280.0, 150.0), 1.0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STROKES), !bends, "{name}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "{name}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let object = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(object.kind, NodeKind::Path { .. }), bends, "{name}: {object:#?}");
+        if bends {
+            assert_eq!(object.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Stroked ribbon"));
+        }
+        let lib = vectorcraft_brush::library(&back);
+        let (BrushKind::Art(got), BrushKind::Art(want)) = (&lib[0].kind, &brush.kind) else { panic!("art") };
+        assert!(same_tree(&art_tree(&got.art), &art_tree(&want.art)), "{name}: {:#?}", got.art);
     }
-    let brush =
-        Brush { name: "Stroked ribbon".into(), kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::Tints, ..ArtBrush::default() }) };
-    let mut doc = Document::new(300.0, 200.0);
-    vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
-    brushed(&mut doc, "Stroked ribbon", (20.0, 120.0), (280.0, 150.0), 1.0);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
-    assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
-    let back = read_back(&doc);
-    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::Group { .. }));
-    let lib = vectorcraft_brush::library(&back);
-    let (BrushKind::Art(got), BrushKind::Art(want)) = (&lib[0].kind, &brush.kind) else { panic!("art") };
-    assert!(same_tree(&art_tree(&got.art), &art_tree(&want.art)), "{:#?}", got.art);
 }
 
 /// An opacity mask whose art is rectangle `r` filled in `paint`, with the options given.

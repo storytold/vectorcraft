@@ -506,7 +506,8 @@ fn new_brushes_from_params_and_selection() {
     let g = s.execute("object.expandBrush", &json!({"ids": [l.0]})).unwrap();
     let gid = NodeId(g["ids"][0].as_u64().unwrap());
     let b = bounds(&s, gid);
-    assert!((b.width() - 200.0).abs() < 0.5 && (b.height() - 8.0).abs() < 0.5, "{b:?}");
+    // The rectangle's stroke is 1 pt wide and is drawn as its outline, half of it outside the rectangle.
+    assert!((b.width() - 201.0).abs() < 0.1 && (b.height() - 9.0).abs() < 0.1, "{b:?}");
     let _ = a;
     // Undo removes the brush again; the library was not there before.
     assert!(s.execute("brush.new", &json!({"type": "nope"})).is_err());
@@ -2513,7 +2514,7 @@ fn scatter_art_and_pattern_brush_options_update_strokes() {
     };
     // Art: Width 300 % draws the art three times as wide across the path.
     let art = json!({"width": 300, "direction": "rightToLeft", "flip_across": true});
-    assert!((edit(&mut s, &bar, art) - 3.0).abs() < 1e-6);
+    assert!((edit(&mut s, &bar, art) - 3.0).abs() < 1e-3);
     s.execute("brush.options", &json!({"name": bar, "params": {"scale": {"mode": "betweenGuides", "start": 0.2, "end": 0.6}}})).unwrap();
     let b = s.execute("brush.get", &json!({ "name": bar })).unwrap();
     assert_eq!(

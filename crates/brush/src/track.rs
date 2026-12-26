@@ -290,6 +290,32 @@ impl Track {
         (p, unit(dp))
     }
 
+    /// The segment count through the run's end, allowing for rounding when it wraps.
+    fn run_end_segment_count(&self, s1: f64) -> usize {
+        let l = self.len();
+        let to = if self.closed && s1 > l { s1 - l } else { s1 };
+        let tol = (4.0 * f64::EPSILON * l).max(SAME_POINT / 2.0);
+        self.cum.partition_point(|c| *c < to - tol).min(self.segments())
+    }
+
+    /// The arc length, point and unit tangent of each end of the run over arc lengths `s0..s1`, as the
+    /// segments inside the run have them, which differ at a corner from those of the run beside it.
+    pub(crate) fn run_ends(&self, (s0, s1): (f64, f64)) -> [(f64, Point, Vec2); 2] {
+        let last = self.run_end_segment_count(s1).saturating_sub(1);
+        let ((p0, t0), (p1, t1)) = (self.frame(s0), self.frame_in(last, 1.0));
+        [(s0, p0, t0), (s1, p1, t1)]
+    }
+
+    /// Whether the segments inside the run and its end frames have one direction.
+    pub(crate) fn run_is_straight(&self, span: (f64, f64)) -> bool {
+        let [(s0, _, t0), (s1, _, t1)] = self.run_ends(span);
+        let first = self.cum.partition_point(|c| *c <= s0).saturating_sub(1);
+        let wraps = self.closed && s1 > self.len();
+        let end = self.run_end_segment_count(s1);
+        let (first_end, wrapped_end) = if wraps { (self.segments(), end) } else { (end, 0) };
+        aligned(t0, t1) && self.straight_segments((first..first_end).chain(0..wrapped_end))
+    }
+
     /// The point at arc length `s`, offset `d` along the left normal.
     pub fn map(&self, s: f64, d: f64) -> Point {
         let (p, t) = self.frame(s);
@@ -321,13 +347,14 @@ impl Track {
         // Past an open track's ends `frame` extrapolates along the end tangent, which is checked
         // against the end segment's direction below, so those segments are part of the span too.
         let ends = [(!self.closed && lo < 0.0).then_some(0), (!self.closed && hi > l).then(|| n - 1)];
-        let touched = (0..n).filter(|&i| {
-            let (a, b) = (self.cum.get(i), self.cum.get(i + 1));
-            matches!((a, b), (Some(a), Some(b)) if *a < hi + 1e-9 && *b > lo - 1e-9)
-        });
+        let first = self.cum.partition_point(|b| *b <= lo - 1e-9).saturating_sub(1);
+        let touched = first..self.cum.partition_point(|a| *a < hi + 1e-9).min(n);
+        self.straight_segments(touched.chain(ends.into_iter().flatten()))
+    }
+
+    fn straight_segments(&self, segments: impl Iterator<Item = usize>) -> bool {
         let mut dir: Option<Vec2> = None;
-        let mut any = false;
-        for i in touched.chain(ends.into_iter().flatten()) {
+        for i in segments {
             let Some((d, t0, t1)) = self.end_tangents(i) else {
                 return false;
             };
@@ -335,7 +362,6 @@ impl Track {
                 return false;
             }
             dir = Some(d);
-            any = true;
             // `frame` blends the two end tangents across a line, and follows a curve through them
             // on a curved chord. So a neighbour outside the span can still bend the tangent
             // inside it, and checking the directions alone would miss that: segments d, d, e
@@ -344,7 +370,7 @@ impl Track {
                 return false;
             }
         }
-        any
+        dir.is_some()
     }
 }
 
