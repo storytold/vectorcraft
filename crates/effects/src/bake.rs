@@ -1345,7 +1345,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         FACES.set(faces);
         return Some(bake_object(d, &framed).unwrap_or(framed));
     }
-    if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
+    if !baking_clipping_path()
+        && n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         && let Some(group) = separate_type_path(d, n)
     {
         // The frame keeps a 3D effect that is only its own past the effects around the type.
@@ -1634,7 +1635,8 @@ fn bake_around_repeaters(d: &mut Document, n: &Node, place: Place) -> Node {
 /// effects baked) paint behind the clipped art inside the clip, and its strokes paint over it
 /// outside the clip, in a group that `n` becomes with its clip group inside ([`Node::clip_paint`]).
 /// The other members are baked as usual, with ruler guides kept last outside the glyph clip.
-/// An empty glyph region keeps only frame artwork and guides. `None` when no baking applies.
+/// In a clipping path, only the glyph region clips, even when it is empty. Otherwise, an empty
+/// glyph region keeps only frame artwork and guides. `None` when no baking applies.
 fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let (first, rest) = n.children()?.split_first()?;
     if !n.clips()
@@ -1646,13 +1648,24 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     {
         return None;
     }
-    let Some(clip) = clip_region_path(first) else {
-        let separated = crate::separate_type_clip(n)?;
-        let mut baked = bake_node(d, &separated).unwrap_or(separated);
-        fresh_ids(d, &mut baked, &mut std::collections::HashSet::new());
-        return Some(baked);
+    let clipping = baking_clipping_path();
+    let clip = match clip_region_path(first) {
+        Some(clip) => clip,
+        None if clipping => {
+            let mut empty = Node::path(first.id, PathData::default(), Appearance::default());
+            empty.set_clipping_path(true);
+            (empty.name, empty.visible) = (first.name.clone(), first.visible);
+            empty.take_text_wrap(first);
+            empty
+        }
+        None => {
+            let separated = crate::separate_type_clip(n)?;
+            let mut baked = bake_node(d, &separated).unwrap_or(separated);
+            fresh_ids(d, &mut baked, &mut std::collections::HashSet::new());
+            return Some(baked);
+        }
     };
-    let mut paint = first.clip_paint();
+    let mut paint = if clipping { Default::default() } else { first.clip_paint() };
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     // The type's fills and strokes as art: baked with the type's id, as the renderer draws them,
     // then given ids of their own.

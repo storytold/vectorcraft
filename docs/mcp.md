@@ -12857,6 +12857,7 @@ where the layout puts it. The type's geometry effects and its perspective plane 
 on the canvas and in exports. Warp leaves an inline graphic containing an image with a linked opacity mask
 and its mask unchanged, and Expand Appearance keeps that type editable. The effects take their reference box from the letters and the type's painted frame,
 without the graphics, or from the graphics when the type has neither letters nor a painted frame.
+With visible Crop Marks and no painted fill or stroke on the frame, the effects use the bounds of the group containing the frame and the characters.
 
 ## Flatten Transparency
 

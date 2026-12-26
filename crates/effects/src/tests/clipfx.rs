@@ -2414,6 +2414,26 @@ fn art_that_members_draw_beside_their_shapes_leaves_the_exported_region_as_it_is
     }
 }
 
+#[test]
+fn crop_marks_on_an_unpainted_type_frame_leave_the_exported_region_as_it_is() {
+    let frame = Rect::new(50.0, 50.0, 150.0, 150.0);
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "H", vectorcraft_doc::CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+    let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+    look.effects.push(fx(crate::marks::CROP_MARKS, json!({})));
+    text.type_path_paint = Some(Box::new(look));
+    let text = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
+    for (what, clip) in [("clip group", clip_group(2, text.clone())), ("plain group", Node::group(NodeId(2), vec![Arc::new(text)]))] {
+        let canvas = bounds(&clip);
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, clip_group(1, clip)).unwrap();
+        let exported = bounds(&baked_clip(&doc));
+        assert!(canvas.width() < frame.width(), "{what}: {canvas:?}");
+        assert!(near_rect(exported, canvas), "{what}: baked bounds {exported:?}, canvas bounds {canvas:?}");
+    }
+}
+
 /// The art a group used as a clipping path would draw for a fill of its own with a geometry effect,
 /// or for a Trap effect, is not part of the region.
 #[test]
