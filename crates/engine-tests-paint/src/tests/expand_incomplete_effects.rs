@@ -437,8 +437,9 @@ fn flatten_transparency_refuses_an_incomplete_effect_of_a_fill_and_a_failing_plu
 
 /// The art a see-through object draws from elsewhere counts too: a member of a group, the art of a
 /// symbol, the tile of a pattern and an opacity mask. Hidden members do not count. A visible member at
-/// 0% opacity counts in a knockout group, where it removes the art below it. A fill at 0% opacity does
-/// not count either.
+/// 0% opacity counts in a knockout group, where it removes the art below it, and in a group with a fill,
+/// which paints its shape. A fill at 0% opacity does not count either, beside one that shows or on a page
+/// that is a knockout group.
 #[test]
 fn flatten_transparency_refuses_an_incomplete_effect_in_the_art_of_an_object() {
     use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
@@ -448,8 +449,10 @@ fn flatten_transparency_refuses_an_incomplete_effect_in_the_art_of_an_object() {
         ("hidden member", false),
         ("clear member", false),
         ("clear member of a knockout group", true),
+        ("clear member of a filled group", true),
         ("fill", true),
         ("clear fill", false),
+        ("clear fill on a page knockout", false),
         ("symbol", true),
         ("clear member of a symbol", false),
         ("pattern", true),
@@ -460,7 +463,7 @@ fn flatten_transparency_refuses_an_incomplete_effect_in_the_art_of_an_object() {
         let (shown, inner) = (rect(&mut s, 20), rect(&mut s, 30));
         add_effect(&mut s, inner, missing_plugin());
         let id = match case {
-            "member" | "hidden member" | "clear member" | "clear member of a knockout group" => {
+            "member" | "hidden member" | "clear member" | "clear member of a knockout group" | "clear member of a filled group" => {
                 select(&mut s, &[shown, inner]);
                 let group = id_of(&s.execute("object.group", &json!({})).unwrap());
                 edit(&mut s, inner, |n| {
@@ -470,9 +473,15 @@ fn flatten_transparency_refuses_an_incomplete_effect_in_the_art_of_an_object() {
                 if case.ends_with("knockout group") {
                     edit(&mut s, group, |n| n.knockout = vectorcraft_doc::Knockout::On);
                 }
+                if case.ends_with("filled group") {
+                    edit(&mut s, group, |n| n.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK)));
+                }
                 group
             }
-            "fill" | "clear fill" => {
+            "fill" | "clear fill" | "clear fill on a page knockout" => {
+                if case.ends_with("page knockout") {
+                    page_knockout(&mut s);
+                }
                 let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
                 let opacity = if case == "fill" { 1.0 } else { 0.0 };
                 let row = FillLayer { opacity, effects: vec![missing_plugin()], ..FillLayer::new(paint) };
@@ -510,8 +519,95 @@ fn flatten_transparency_refuses_an_incomplete_effect_in_the_art_of_an_object() {
         if refused {
             refuses(&mut s, FLATTEN, json!({"ids": [id.0]}), FLATTEN_ERROR, case);
         } else {
-            let out = s.execute(FLATTEN, &json!({"ids": [id.0]})).unwrap();
+            let out = s.execute(FLATTEN, &json!({"ids": [id.0]})).unwrap_or_else(|e| panic!("{case}: {e}"));
             assert!(out["vector"].as_u64().unwrap() + out["rasterized"].as_u64().unwrap() > 0, "{case}: {out}");
+        }
+    }
+}
+
+/// Make the page a knockout group.
+fn page_knockout(s: &mut Session) {
+    s.edit("Page knockout", |d, _| {
+        d.page_knockout = true;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Art at 0% opacity counts when what is around the flattened objects uses its shape: a group with a fill
+/// or with an effect that takes its members together, or a page whose layers knock each other out. The
+/// art can be in a flattened group or be flattened itself. The fill of a clip group paints the region of
+/// its clipping path instead, so clipped art does not count for it, and a blur takes only what the art
+/// paints.
+#[test]
+fn flatten_transparency_counts_clear_art_whose_shape_shows_around_it() {
+    let copies = || Effect { id: "distort.transform".into(), params: json!({"moveH": 30, "copies": 1}), visible: true };
+    for (around, refused) in [
+        ("plain group", false),
+        ("filled group", true),
+        ("filled clip group", false),
+        ("group with copies", true),
+        ("page knockout", true),
+        ("clear group on a page knockout", true),
+        ("page knockout that the group turns off", false),
+        ("page knockout with the shape of the opacity", false),
+        ("blurred group", false),
+        ("group on a white bitmap", true),
+    ] {
+        for direct in [false, true] {
+            let case = format!("{around}, the art itself: {direct}");
+            let mut s = session();
+            let (shown, clear) = (rect(&mut s, 20), rect(&mut s, 25));
+            add_effect(&mut s, clear, missing_plugin());
+            edit(&mut s, clear, |n| (n.opacity, n.knockout_shape) = (0.0, around.ends_with("the opacity")));
+            select(&mut s, &[shown, clear]);
+            let mut outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+            if around.ends_with("turns off") {
+                edit(&mut s, outer, |n| n.knockout = vectorcraft_doc::Knockout::Off);
+            }
+            let mut ids = vec![shown.0, clear.0];
+            if direct {
+                set_opacity(&mut s, shown, 50);
+            } else {
+                set_opacity(&mut s, outer, 50);
+                ids = vec![outer.0];
+                let other = rect(&mut s, 120);
+                select(&mut s, &[outer, other]);
+                outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+            }
+            if around == "filled clip group" {
+                let clip = rect(&mut s, 10);
+                outer = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [outer.0, clip.0]})).unwrap());
+            }
+            match around {
+                "filled group" | "filled clip group" => {
+                    edit(&mut s, outer, |n| {
+                        n.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+                        let fill = n.appearance.items.iter_mut().find(|i| i.is_fill()).unwrap();
+                        fill.effects_mut().push(copies());
+                    });
+                }
+                "group with copies" => add_effect(&mut s, outer, copies()),
+                "group on a white bitmap" => {
+                    let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+                    add_effect(&mut s, outer, Effect { id: "rasterize".into(), params, visible: true });
+                }
+                "blurred group" => {
+                    add_effect(&mut s, outer, Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+                }
+                _ if around.contains("page knockout") => page_knockout(&mut s),
+                _ => {}
+            }
+            if around.starts_with("clear group") {
+                edit(&mut s, outer, |n| n.opacity = 0.0);
+            }
+            let params = json!({"ids": ids});
+            if refused {
+                refuses(&mut s, FLATTEN, params, FLATTEN_ERROR, &case);
+            } else {
+                let out = s.execute(FLATTEN, &params).unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert!(out["vector"].as_u64().unwrap() > 0, "{case}: {out}");
+            }
         }
     }
 }
