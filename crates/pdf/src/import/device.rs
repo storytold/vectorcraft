@@ -9,9 +9,9 @@ use super::state::{
 };
 use super::stretched::DrawnLine;
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle, mesh_shading,
-    tag_key,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, Glyph, GlyphDrawMode, Image, ImageBlob, ImageData,
+    Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, background_paint, box_clip, extend_clip, is_rectangle,
+    mesh_shading, tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
@@ -182,6 +182,84 @@ impl Builder<'_> {
         (area != b).then(|| area.to_path(0.1))
     }
 
+    /// The box of the shading `sp` as a clip path, where it cuts what `draw_mode` paints with it along
+    /// `path`, which is `bp` in document space.
+    fn shading_box(
+        &self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        path: &BezPath,
+        bp: &BezPath,
+        transform: Affine,
+        draw_mode: &PathDrawMode,
+    ) -> Option<BezPath> {
+        sp.shading.clip_path.as_ref()?;
+        let outline = match draw_mode {
+            PathDrawMode::Fill(_) => None,
+            // It can open at its average width, in places wider than the file draws it.
+            PathDrawMode::Stroke(p) if self.has_uneven_weight(bp, transform, p) => return sp.shading.clip_path.clone(),
+            PathDrawMode::Stroke(p) => stroke_outline(path, transform, p, true),
+        };
+        box_clip(sp, outline.as_ref().unwrap_or(bp).bounding_box())
+    }
+
+    /// The area an `sh` fills isn't a shape of the file's: it stops at the shading's box instead of being
+    /// clipped to it. The part of the area `bp` in `boxed`, which is taken; empty when they don't meet.
+    /// `None` for other art, whose box stays.
+    fn area_in_box(
+        &self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        boxed: &mut Option<BezPath>,
+        bp: &BezPath,
+        draw_mode: &PathDrawMode,
+        drawn: Option<Walked>,
+    ) -> Option<BezPath> {
+        let clip = boxed.take_if(|clip| {
+            matches!(draw_mode, PathDrawMode::Fill(_))
+                && sp.shading.background.is_none()
+                && is_rectangle(clip)
+                && is_rectangle(bp)
+                && self.fills_by_sh(bp.bounding_box(), drawn)
+        })?;
+        let area = bp.bounding_box().intersect(clip.bounding_box());
+        Some(if area.area() > 0.0 { area.to_path(0.1) } else { BezPath::new() })
+    }
+
+    /// The paint of the background of `sp`, which `draw_mode` paints with at `drawn` in the page's walk.
+    /// Only for one that shows: its inks then count as used in the document.
+    fn shading_background(
+        &mut self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        draw_mode: &PathDrawMode,
+        drawn: Option<Walked>,
+    ) -> Option<super::Paint> {
+        let inks = drawn.and_then(|w| self.scan.ink(w, matches!(draw_mode, PathDrawMode::Stroke(_)), true));
+        background_paint(sp, &mut self.colors, inks)
+    }
+
+    /// Add the `meshes` of a mesh shading that fill `region`, the area `draw_mode` paints, over its
+    /// `background` and in its box `boxed` ([`Self::push_shaded`]).
+    fn push_meshes(
+        &mut self,
+        meshes: Vec<vectorcraft_doc::live::GradientMesh>,
+        region: &BezPath,
+        draw_mode: &PathDrawMode,
+        opacity: f32,
+        boxed: Option<&BezPath>,
+        background: Option<FillLayer>,
+    ) {
+        let under = background.map(|fill| {
+            let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            let mut n = Node::path(self.id(), PathData::from_bezpath(region), look);
+            if let (NodeKind::Path { rule: r, .. }, PathDrawMode::Fill(rule)) = (&mut n.kind, draw_mode) {
+                *r = fill_rule(*rule);
+            }
+            (n, opacity)
+        });
+        let opacity = if under.is_some() { 1.0 } else { opacity };
+        let art = self.mesh_art(meshes, region, opacity, matches!(draw_mode, PathDrawMode::Stroke(_)));
+        self.push_shaded(art, None, boxed, under);
+    }
+
     fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
         if let Some(warning) = self.scan.nested_image_warning(self.image_scope, key) {
             self.warn(warning);
@@ -256,6 +334,14 @@ impl<'a> Device<'a> for Builder<'_> {
         {
             bp = area;
         }
+        // The shading's box clips it, and its background too.
+        let mut boxed = shading.and_then(|sp| self.shading_box(sp, path, &bp, transform, draw_mode));
+        if let Some(area) = shading.and_then(|sp| self.area_in_box(sp, &mut boxed, &bp, draw_mode, walked)) {
+            if area.elements().is_empty() {
+                return;
+            }
+            bp = area;
+        }
         // Patch and triangle meshes are gradient meshes; a stroke's, clipped to the stroke's outline
         // (as Illustrator writes a freeform gradient on a stroke).
         if let Some(sp) = shading {
@@ -264,13 +350,17 @@ impl<'a> Device<'a> for Builder<'_> {
                 PathDrawMode::Fill(_) => None,
             };
             if let Some(meshes) = mesh_shading(sp, &mut self.colors, walked.and_then(|w| self.scan.ink(w, stroke.is_some(), true))) {
-                match stroke {
-                    None => return self.draw_meshes(meshes, &bp, opacity_in_range(sp.opacity), false),
-                    Some(p) => {
-                        if let Some(outline) = stroke_outline(path, transform, p, true) {
-                            return self.draw_meshes(meshes, &outline, opacity_in_range(sp.opacity), true);
-                        }
-                    }
+                let region = match stroke {
+                    None => Some(bp.clone()),
+                    Some(p) => stroke_outline(path, transform, p, true),
+                };
+                if let Some(region) = region {
+                    let background = self.shading_background(sp, draw_mode, walked).map(|paint| {
+                        let mut fill = FillLayer::new(paint);
+                        fill.overprint = overprint;
+                        fill
+                    });
+                    return self.push_meshes(meshes, &region, draw_mode, opacity_in_range(sp.opacity), boxed.as_ref(), background);
                 }
             }
         }
@@ -318,19 +408,24 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             (PathDrawMode::Fill(_), None) => bp.bounding_box(),
         };
-        let band = shading.and_then(|sp| extend_clip(sp, area));
+        let band = shading.and_then(|sp| extend_clip(sp, area, true));
         // Preserve a visible strip even if the average-width editable stroke would miss it.
         let strip = visible_off_page.is_some();
         if band.is_none() && outline.is_none() {
             outline = visible_off_page;
         }
-        let wrap = |b: &mut Self, n: Node| match &band {
-            Some(band) => {
-                let clip = b.clip_node(band, FillRule::EvenOdd);
-                let id = b.id();
-                clipped(clip, n, id)
-            }
-            None => n,
+        // A gradient that covers all of the area hides its background.
+        let background = shading.filter(|_| band.is_some()).and_then(|sp| self.shading_background(sp, draw_mode, walked));
+        let (opacity, both) = if background.is_some() { (1.0, opacity) } else { (opacity, 1.0) };
+        // The same shape painted with the background.
+        let under = |b: &mut Self, n: &Node| {
+            background.map(|paint| {
+                let mut under = Node { id: b.id(), ..n.clone() };
+                if let Some(item) = under.appearance.items.first_mut() {
+                    *item.paint_mut() = paint;
+                }
+                (under, both)
+            })
         };
         match draw_mode {
             PathDrawMode::Fill(rule) => {
@@ -342,14 +437,14 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 n.blend = cell_blend;
                 self.last_fill = (cell_blend == BlendMode::Normal).then(|| (n.id, bp, self.current_group()));
-                let n = wrap(self, n);
-                self.push_node(n);
+                let under = under(self, &n);
+                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
             }
             PathDrawMode::Stroke(props) => {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
                 // The fill just drawn that this strokes the outline of.
-                let filled = self.take_filled(&bp).filter(|_| band.is_none());
+                let filled = self.take_filled(&bp).filter(|_| band.is_none() && boxed.is_none());
                 if let Some(outline) = outline {
                     if let Some(fill) = filled {
                         fill.name = Some(STROKED_FILL.into());
@@ -358,8 +453,8 @@ impl<'a> Device<'a> for Builder<'_> {
                     let along = (!strip).then_some(bp);
                     let mut n = self.line_outline(&outline, along, st);
                     n.blend = cell_blend;
-                    let n = wrap(self, n);
-                    self.push_node(n);
+                    let under = under(self, &n);
+                    self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
                     return;
                 }
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
@@ -375,8 +470,8 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 let mut n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
                 n.blend = cell_blend;
-                let n = wrap(self, n);
-                self.push_node(n);
+                let under = under(self, &n);
+                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
             }
         }
     }

@@ -2583,7 +2583,7 @@ impl<'p> Builder<'p> {
             let mut filled = Node::path(self.id(), PathData::from_bezpath(area), look);
             filled.blend = blend;
             // A gradient that doesn't extend past its ends paints only between them.
-            Some(match shading.and_then(|sp| extend_clip(sp, area.bounding_box())) {
+            Some(match shading.and_then(|sp| extend_clip(sp, area.bounding_box(), false)) {
                 Some(band) => {
                     let clip = self.clip_node(&band, FillRule::EvenOdd);
                     clipped(clip, filled, self.id())
@@ -2600,14 +2600,7 @@ impl<'p> Builder<'p> {
     /// Mesh shadings filling `region` (document space): gradient meshes, clipped to the region
     /// when they reach past it, or always (`clip`: a stroke's outline, which a mesh can lie
     /// within the box of without filling it).
-    pub(super) fn draw_meshes(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) {
-        if let Some(art) = self.mesh_art(meshes, region, opacity, clip) {
-            self.push_node(art);
-        }
-    }
-
-    /// The object [`Self::draw_meshes`] adds; `None` without meshes.
-    fn mesh_art(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) -> Option<Node> {
+    pub(super) fn mesh_art(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) -> Option<Node> {
         let nodes: Vec<Arc<Node>> = meshes.into_iter().map(|m| Arc::new(Node::new(self.id(), NodeKind::Mesh(m)))).collect();
         let art = bounds(&nodes)?;
         let mut content = match <[Arc<Node>; 1]>::try_from(nodes) {
@@ -2620,6 +2613,32 @@ impl<'p> Builder<'p> {
             content = clipped(clip, content, self.id());
         }
         Some(content)
+    }
+
+    /// Add `art`, painted with a shading: clipped to `band` (even-odd) where the shading stops at
+    /// its ends, over `under`, the same shape in the shading's background, and both clipped to
+    /// `boxed`, the shading's box. The background and the art are one paint: the opacity given
+    /// with `under` (left out of both) applies to them together.
+    pub(super) fn push_shaded(&mut self, art: Option<Node>, band: Option<&BezPath>, boxed: Option<&BezPath>, under: Option<(Node, f32)>) {
+        let wrap = |b: &mut Self, path: Option<&BezPath>, rule: FillRule, n: Node| match path {
+            Some(path) => {
+                let clip = b.clip_node(path, rule);
+                clipped(clip, n, b.id())
+            }
+            None => n,
+        };
+        let art = art.map(|art| wrap(self, band, FillRule::EvenOdd, art));
+        let node = match (under, art) {
+            (Some((under, opacity)), art) => {
+                let mut both = Node::group(self.id(), std::iter::once(under).chain(art).map(Arc::new).collect());
+                both.opacity = opacity;
+                both
+            }
+            (None, Some(art)) => art,
+            (None, None) => return,
+        };
+        let node = wrap(self, boxed, FillRule::NonZero, node);
+        self.push_node(node);
     }
 
     /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript

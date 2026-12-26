@@ -3747,7 +3747,9 @@ What a PDF holds comes in as editable art: soft masks become opacity masks (an a
 the backdrop colour gives Clip, an inverting transfer function Invert, and another one changes the colours of the mask's
 art, with a warning where that isn't exact), transparency groups keep isolation and knockout,
 tiling patterns become pattern swatches, patch and triangle mesh shadings become gradient meshes, and gradients keep
-their stop opacity and stop where the shading doesn't extend. Text becomes point type, one object per run of a line in
+their stop opacity; one on a path stops where the shading doesn't extend (over the background color of a shading
+pattern) and at its box.
+Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
 that an available family lacks is listed there with its family and shows in the closest style of the family, an
 available font without a glyph for some of its type is listed there as for editing data, and

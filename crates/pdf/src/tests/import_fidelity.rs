@@ -3539,6 +3539,127 @@ fn a_shading_that_does_not_extend_paints_only_between_its_ends() {
     assert!(b.x0 <= 0.0 && (b.x1 - 80.0).abs() < 0.01, "{b:?}");
 }
 
+/// A red to blue shading from x = 20 to x = 80 with `entries`, as `/Sh0` and in pattern `/P0`
+/// (placed by `matrix`), drawn by `content`.
+fn boxed_shading(entries: &str, matrix: &str, content: &str) -> Document {
+    let shading = format!(
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [20 0 80 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> {entries} >>"
+    );
+    let resources = format!(
+        "/Shading << /Sh0 {shading} >> /Pattern << /P0 << /PatternType 2 /Matrix [{matrix}] /Shading {shading} >> >> /ExtGState << /Half << /ca 0.5 /BM /Multiply >> >>"
+    );
+    open(&one_page(content, &resources, &[]))
+}
+
+/// GUARDS: a stroke in an unevenly scaled space, which opens as wide as the file draws it, or at its
+/// average width when it is thinner than a hairline somewhere.
+#[test]
+fn a_shading_box_clips_an_unevenly_scaled_stroke() {
+    // Half a point to each side of the line, in the file and as it opens: all in the box.
+    let d = boxed_shading("/Extend [true true] /BBox [0 49 100 51]", UNMOVED, "/Pattern CS /P0 SCN 1 w 16 0 0 1 0 50 cm 1 0 m 5 0 l S");
+    assert!(clip_group_nodes(&d).is_empty(), "{:#?}", clip_group_nodes(&d));
+    // With round caps: a twentieth of a point to each side in the file, a fifth as it opens.
+    let d = boxed_shading("/Extend [true true] /BBox [0 49.9 100 50.1]", UNMOVED, "/Pattern CS /P0 SCN 1 J 0.1 w 16 0 0 1 0 50 cm 1 0 m 5 0 l S");
+    let clips = clip_group_nodes(&d);
+    let [c] = clips.as_slice() else { panic!("one clip group: {clips:#?}") };
+    assert!(c.geometric_bounds().unwrap().height() < 0.21, "{:?}", c.geometric_bounds());
+    // A line off the page whose stroke reaches 2 pt onto it: the strip stays, in the box.
+    let d = boxed_shading("/Extend [true true] /BBox [0 30 1 70]", UNMOVED, "/Pattern CS /P0 SCN 8 w 2 0 0 1 0 0 cm -3 0 m -3 100 l S");
+    assert_eq!(clip_group_nodes(&d).len(), 1);
+    let objs = objects(&d);
+    let [n] = objs.as_slice() else { panic!("one object: {objs:#?}") };
+    assert!(n.visual_bounds().unwrap().x1 > 1.0, "{:?}", n.visual_bounds());
+}
+
+/// The clip groups of `d`.
+fn clip_group_nodes(d: &Document) -> Vec<Node> {
+    all(d).into_iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).collect()
+}
+
+const UNMOVED: &str = "1 0 0 1 0 0";
+
+#[test]
+fn a_shading_paints_only_inside_its_box() {
+    // `sh` has no shape of its own: its area becomes the box.
+    let d = boxed_shading("/Extend [true true] /BBox [30 40 70 60]", UNMOVED, "/Sh0 sh");
+    let objs = objects(&d);
+    let [n] = objs.as_slice() else { panic!("one object: {objs:#?}") };
+    assert!(near(n.geometric_bounds().unwrap(), Rect::new(30.0, 40.0, 70.0, 60.0)), "{:?}", n.geometric_bounds());
+    assert!(clip_group_nodes(&d).is_empty());
+    let d = boxed_shading("/Extend [true true] /BBox [130 40 170 60]", UNMOVED, "/Sh0 sh");
+    assert!(objects(&d).is_empty(), "a box off the painted area leaves nothing");
+
+    // A shape or a stroke painted with the pattern keeps its outline, clipped to the box, which
+    // the pattern's matrix places (here 10 to the right and 20 up; the page's y runs down).
+    for paint in ["/Pattern cs /P0 scn 5 5 90 90 re f", "/Pattern CS /P0 SCN 10 w 10 10 80 80 re S"] {
+        let d = boxed_shading("/Extend [true true] /BBox [30 0 70 40]", "1 0 0 1 10 20", paint);
+        let clips = clip_group_nodes(&d);
+        let [c] = clips.as_slice() else { panic!("one clip group: {clips:#?}") };
+        assert!(near(c.geometric_bounds().unwrap(), Rect::new(40.0, 40.0, 80.0, 80.0)), "{paint}: {:?}", c.geometric_bounds());
+        assert!(objects(&d)[0].geometric_bounds().unwrap().width() > 75.0, "{paint}: the whole shape");
+    }
+
+    // A box around all that is painted clips nothing.
+    let d = boxed_shading("/Extend [true true] /BBox [0 0 100 100]", UNMOVED, "/Pattern cs /P0 scn 5 5 90 90 re f");
+    assert!(clip_group_nodes(&d).is_empty());
+}
+
+#[test]
+fn a_shading_background_shows_where_the_gradient_does_not_reach() {
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let fill = "/Pattern cs /P0 scn 5 5 90 90 re f";
+    let bounds = Rect::new(5.0, 5.0, 95.0, 95.0);
+    let d = boxed_shading("/Background [0 1 0]", UNMOVED, fill);
+    let objs = objects(&d);
+    let [under, gradient] = objs.as_slice() else { panic!("the background and the gradient: {objs:#?}") };
+    assert_eq!(fill_color(under), Some(green));
+    assert!(near(under.geometric_bounds().unwrap(), bounds), "{:?}", under.geometric_bounds());
+    assert!(matches!(gradient.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(_))));
+    let clips = clip_group_nodes(&d);
+    let [c] = clips.as_slice() else { panic!("only the gradient is clipped: {clips:#?}") };
+    assert!(c.geometric_bounds().unwrap().width() < 61.0, "{:?}", c.geometric_bounds());
+
+    // The box bounds the background too: a clip round both.
+    let d = boxed_shading("/Background [0 1 0] /BBox [10 30 90 70]", UNMOVED, fill);
+    let outer = clip_group_nodes(&d).into_iter().find(|c| near(c.geometric_bounds().unwrap(), Rect::new(10.0, 30.0, 90.0, 70.0))).expect("the box");
+    let mut inside = vec![];
+    outer.walk(&mut |n| inside.push(fill_color(n)));
+    assert!(inside.contains(&Some(green)), "{outer:#?}");
+
+    // The two are one paint: opacity and blending apply to them together.
+    let d = boxed_shading("/Background [0 1 0]", UNMOVED, &format!("/Half gs {fill}"));
+    assert!(objects(&d).iter().all(|n| n.appearance.items.iter().all(|i| i.opacity() == 1.0)));
+    let both = all(&d).into_iter().find(|n| matches!(n.kind, NodeKind::Group { clip: false, .. })).expect("a group of both");
+    assert!((both.opacity - 0.5).abs() < 0.01 && both.blend == BlendMode::Multiply, "{both:?}");
+
+    // `sh` ignores the background, and a gradient that covers the shape hides it.
+    for (entries, content) in [("/Background [0 1 0]", "/Sh0 sh"), ("/Background [0 1 0] /Extend [true true]", fill)] {
+        let d = boxed_shading(entries, UNMOVED, content);
+        assert!(!objects(&d).iter().any(|n| fill_color(n).is_some()), "{entries}: {content}");
+    }
+}
+
+/// GUARDS: a mesh shading's box and background, which take another way in than gradients do.
+#[test]
+fn a_mesh_shading_keeps_its_box_and_background() {
+    // One free-form triangle: a flag, x, y (0 to 100) and RGB per corner.
+    let data = "00 1A 1A FF0000 00 E6 1A 00FF00 00 80 E6 0000FF >";
+    let mesh = stream(
+        "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1] /BBox [0 0 50 100] /Background [1 1 0] /Filter /ASCIIHexDecode",
+        data,
+    );
+    let f = first_extra(1);
+    let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {f} 0 R >> >>");
+    let d = open(&one_page("/Pattern cs /P0 scn 0 0 100 100 re f", &resources, &[&mesh]));
+    assert!(objects(&d).iter().any(|n| fill_color(n) == Some(Color::rgb(1.0, 1.0, 0.0))), "the background");
+    let clips = clip_group_nodes(&d);
+    let [c] = clips.as_slice() else { panic!("the mesh in its box: {clips:#?}") };
+    assert!(near(c.geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 50.0, 100.0)), "{:?}", c.geometric_bounds());
+    let mut meshes = 0;
+    c.walk(&mut |n| meshes += usize::from(matches!(n.kind, NodeKind::Mesh(_))));
+    assert_eq!(meshes, 1);
+}
+
 /// ISO 32000-1 Type 3 radial shadings allow `r0 > r1` (outer-to-inner): the imported gradient must
 /// orient stops monotonically from the inner radius to the outer radius with the outer radius as
 /// its extent, and `extend_clip` must map `Extend[0]` to the outer circle and `Extend[1]` to the
@@ -3768,20 +3889,24 @@ fn a_radial_shading_between_circles_apart_paints_its_cone() {
 }
 
 /// A shape that a cone shading extended at both ends covers opens as one path, not in a clip
-/// group, and so does one whose shading pattern has a background around the cone.
+/// group. A background of the shading pattern shows around the cone, under the clip group.
 #[test]
 fn a_shape_inside_a_cone_shading_is_not_clipped() {
-    let clipped = |rect: &str, background: &str| {
+    let yellow = Some(Color::rgb(1.0, 1.0, 0.0));
+    let opens = |rect: &str, background: &str| {
         let pattern = format!(
             "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [30 50 20 60 50 10] /Extend [true true] {background} /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>"
         );
         let nodes = all(&open(&one_page(&format!("/Pattern cs /P0 scn {rect} re f"), &pattern, &[])));
         assert!(nodes.iter().any(|n| matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(_)))), "{rect}: a gradient fill");
-        nodes.iter().any(|n| matches!(n.kind, NodeKind::Path { rule: FillRule::EvenOdd, .. }))
+        let clipped = nodes.iter().any(|n| matches!(n.kind, NodeKind::Path { rule: FillRule::EvenOdd, .. }));
+        (clipped, nodes.iter().any(|n| fill_color(n) == yellow))
     };
-    assert!(!clipped("55 45 10 10", ""), "inside the cone");
-    assert!(clipped("55 5 10 90", ""), "across its sides");
-    assert!(!clipped("55 5 10 90", "/Background [1 1 0]"), "with a background");
+    let background = "/Background [1 1 0]";
+    assert_eq!(opens("55 45 10 10", ""), (false, false), "inside the cone");
+    assert_eq!(opens("55 5 10 90", ""), (true, false), "across its sides");
+    assert_eq!(opens("55 45 10 10", background), (false, false), "inside the cone, which hides the background");
+    assert_eq!(opens("55 5 10 90", background), (true, true), "across its sides, over the background");
 }
 
 /// GUARDS: an exponential function with N off 1 (how a gradient midpoint is written) keeps its
