@@ -91,6 +91,107 @@ fn pathfinder_operations_take_the_area() {
     assert!((node_area(&n) - 10_000.0).abs() < 0.5, "the 50 × 100 area and the 50 × 100 rectangle: {}", node_area(&n));
 }
 
+/// A compound shape made with another in front takes that one's fills and strokes, without the
+/// stroke that an Outline effect on the front one gives its outlines. When a Crop effect leaves
+/// nothing of the front one, the square behind it gives the paint.
+#[test]
+fn a_compound_shape_takes_the_paint_of_a_member_shape_with_a_pathfinder_effect() {
+    let paints = |effect: Option<&str>| {
+        let (mut s, _, _) = two_squares();
+        let inner = make(&mut s, "add");
+        if let Some(id) = effect {
+            let effect = vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
+            std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(inner).unwrap().appearance.effects.push(effect);
+        }
+        let back = square(&mut s, 200.0, "#00ff00");
+        run(&mut s, "object.arrange.sendToBack", json!({}));
+        run(&mut s, "select.set", json!({"ids": [back.0, inner.0]}));
+        let outer = make(&mut s, "add");
+        [outer, inner, back].map(|id| node(&s, id).appearance.items.clone())
+    };
+    for effect in [None, Some("pathfinder.outline")] {
+        let [outer, front, back] = paints(effect);
+        assert_eq!(outer, front, "{effect:?}");
+        assert_ne!(outer, back, "{effect:?}");
+    }
+    let [outer, _, back] = paints(Some("pathfinder.crop"));
+    assert_eq!(outer, back);
+}
+
+/// A compound shape with an Outline effect in the art of a symbol instance also gives its own fills
+/// and strokes, without the stroke of the outlines. One that Crop leaves nothing of gives none there,
+/// nor in an envelope.
+#[test]
+fn a_compound_shape_takes_the_own_paint_of_a_shape_in_a_symbol() {
+    for (effect, wrap, emptied) in [
+        ("pathfinder.outline", "symbol.new", false),
+        ("pathfinder.crop", "symbol.new", true),
+        ("pathfinder.crop", "object.envelope.makeWithMesh", true),
+    ] {
+        let (mut s, _, _) = two_squares();
+        let inner = make(&mut s, "add");
+        let e = vectorcraft_doc::Effect { id: effect.into(), params: json!({}), visible: true };
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(inner).unwrap().appearance.effects.push(e);
+        let own = node(&s, inner).appearance.items.clone();
+        run(&mut s, wrap, json!({}));
+        let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        let back = square(&mut s, 200.0, "#00ff00");
+        run(&mut s, "object.arrange.sendToBack", json!({}));
+        run(&mut s, "select.set", json!({"ids": [back.0, group.0]}));
+        let outer = make(&mut s, "add");
+        let want = if emptied { node(&s, back).appearance.items.clone() } else { own };
+        assert_eq!(node(&s, outer).appearance.items, want, "{effect} inside {wrap}");
+    }
+}
+
+/// Make Compound Shape takes the same paint from a front compound shape in a symbol instance as from
+/// the shape itself: no fill or stroke when it has none, and a gradient that has no place of its own.
+#[test]
+fn a_compound_shape_in_a_symbol_gives_the_paint_it_gives_outside() {
+    use vectorcraft_color::{Gradient, GradientPaint, Paint};
+    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+    let gradient = AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))));
+    let paint = |items: &[AppearanceItem], effect: &str, in_operation: bool, in_symbol: bool| {
+        // Two squares apart, so that the effect leaves several shapes.
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        let squares = [square(&mut s, 0.0, "#ff0000"), square(&mut s, 150.0, "#0000ff")];
+        run(&mut s, "select.set", json!({"ids": squares.map(|id| id.0)}));
+        let add_effect = |s: &mut Session, id: NodeId, effect: &str| {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(id).unwrap().appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        };
+        let group = |s: &mut Session| NodeId(run(s, "object.group", json!({}))["id"].as_u64().unwrap());
+        let mut front = make(&mut s, "add");
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(front).unwrap().appearance.items = items.to_vec();
+        add_effect(&mut s, front, effect);
+        if in_operation {
+            front = group(&mut s);
+            add_effect(&mut s, front, "pathfinder.divide");
+        }
+        if in_symbol {
+            run(&mut s, "symbol.new", json!({}));
+            front = group(&mut s);
+        }
+        let back = square(&mut s, 300.0, "#00ff00");
+        run(&mut s, "object.arrange.sendToBack", json!({}));
+        run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+        let outer = make(&mut s, "add");
+        node(&s, outer).appearance.items.clone()
+    };
+    for effect in ["pathfinder.divide", "pathfinder.outline"] {
+        for items in [vec![], vec![gradient.clone()]] {
+            for in_symbol in [false, true] {
+                assert_eq!(paint(&items, effect, false, in_symbol), items, "{effect}, in a symbol: {in_symbol}");
+            }
+        }
+        // So it does when the shape is in a group with a Pathfinder effect.
+        let items = [gradient.clone()];
+        let outside = paint(&items, effect, true, false);
+        assert_eq!(paint(&items, effect, true, true), outside, "{effect}, in a group and a symbol");
+    }
+}
+
 /// A bar (0–100 across, 10–30 down) behind a blend of two 20 pt squares at 0 and 80 (0–20 down)
 /// with one step between them, both selected → (session, bar, blend).
 fn bar_and_blend() -> (Session, NodeId, NodeId) {
