@@ -66,6 +66,8 @@ pub(super) struct PlacedParts {
     links: HashSet<String>,
     /// The inks that separated images have plates for, by the images' keys.
     image_links: HashMap<String, Vec<PlateInk>>,
+    /// A PDF whose art was read has a spot ink past [`MAX_INKS`].
+    inks_left_out: bool,
 }
 
 /// The name of a separated image's plate, and its ink.
@@ -210,6 +212,7 @@ impl PlacedParts {
 
     /// Keep the patterns, inks and image plates that `brought` adds.
     pub(super) fn keep(&mut self, brought: Brought) {
+        self.inks_left_out |= !brought.all_inks;
         self.links.extend(brought.inks.iter().map(|ink| ink.link.clone()));
         self.inks.extend(brought.inks);
         self.image_links.extend(brought.image_links);
@@ -218,6 +221,12 @@ impl PlacedParts {
             self.names.insert(def.name.clone());
             self.patterns.push(def);
         }
+    }
+
+    /// The warning when a placed PDF read has a spot ink past [`MAX_INKS`]. The PDF can be in a symbol
+    /// that is left out later, so the warning says how the inks are read and not that art has them.
+    pub(super) fn inks_warning(&self) -> Option<String> {
+        self.inks_left_out.then(|| format!("spot inks of placed PDFs past the first {MAX_INKS} are read as plain colors"))
     }
 
     /// The patterns kept that `used` or the tile of another of them paints with, taken out, with ids
@@ -487,13 +496,14 @@ mod tests {
         let another = link(&other, "Ink 0");
         assert!(another.is_some() && another != own, "{another:?} is not {own:?}");
         parts.keep(other);
-        assert_eq!(parts.inks.len(), MAX_INKS);
+        assert_eq!((parts.inks.len(), parts.inks_warning()), (MAX_INKS, None));
 
         let past = parts.read(&inks(&[("Ink 0".into(), cyan), ("Late".into(), cyan)]), &mut names);
         assert!(!past.all_inks);
         assert_eq!((link(&past, "Ink 0"), link(&past, "Late")), (own, None));
+        assert_eq!(parts.inks_warning(), None, "the PDF isn't kept yet");
         parts.keep(past);
-        assert_eq!(parts.inks.len(), MAX_INKS);
+        assert_eq!((parts.inks.len(), parts.inks_warning().is_some()), (MAX_INKS, true));
     }
 
     /// The plate of an ink past the most gets a number when a swatch of another color has its name, and

@@ -961,6 +961,8 @@ pub struct Symbols {
     pub symbols: Vec<(Symbol, crate::symbol_guides::Options)>,
     /// The warning when a symbol whose 9-slice guides are on doesn't have them.
     pub guides_warning: Option<String>,
+    /// The warning when the placed PDFs in symbols have more spot inks than an import keeps.
+    pub inks_warning: Option<String>,
     /// The image blobs the symbols' art and the tiles of `patterns` show, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
     /// The patterns that the content of placed PDFs in the symbols paints with, named apart from
@@ -1005,6 +1007,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     shown.symbols = std::mem::take(&mut r.doc.symbols);
     // The patterns and spot inks of the placed PDFs in the symbols.
     let mut parts = r.placed_parts.take().unwrap_or_default();
+    let inks_warning = parts.inks_warning();
     let mut used = PaintsUsed::default();
     shown.symbols.iter().for_each(|s| used.art(&s.art));
     let (patterns, renamed) = beside(parts.take_patterns(&mut used, &mut r.doc), &visible.patterns);
@@ -1072,7 +1075,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, guides_warning, images, patterns, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
+    let (canvas_scale, own_size) = (r.canvas_scale, r.symbols_own_size);
+    Some(Symbols { symbols, guides_warning, inks_warning, images, patterns, swatches, canvas_scale, own_size })
 }
 
 impl Reader<'_> {
@@ -1877,7 +1881,7 @@ impl<'a> Reader<'a> {
             return renamed;
         }
         // The spot swatches an ink of each name can take: the one of that name and those numbered
-        // for it.
+        // for it. A swatch numbered for `Harbor` isn't one for another ink, named `Harbor 2`.
         let mut spots: HashMap<String, Vec<(String, vectorcraft_color::Color)>> = HashMap::new();
         for s in doc.swatches_iter().filter(|s| s.spot) {
             if let Paint::Solid { color, .. } = &s.paint {
@@ -1885,7 +1889,7 @@ impl<'a> Reader<'a> {
             }
         }
         for (name, new) in &renamed {
-            if let Some(numbered) = spots.get(new).cloned() {
+            if let Some(numbered) = spots.remove(new) {
                 spots.entry(name.clone()).or_default().extend(numbered);
             }
         }
@@ -2271,6 +2275,7 @@ impl<'a> Reader<'a> {
         }
         // The patterns of placed PDFs that the art kept paints with, and their spot inks.
         let mut parts = self.placed_parts.take().unwrap_or_default();
+        self.warnings.extend(parts.inks_warning());
         let used = self.bring_placed_patterns(&mut parts, &mut doc, brushes.as_mut().map(|(lib, _)| lib));
         let placed_inks = parts.inks_in(&used);
         if let Some(u) = self.ruler_units.and_then(ruler_unit) {

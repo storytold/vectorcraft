@@ -12110,6 +12110,27 @@ fn a_placed_pdfs_spot_ink_takes_the_swatch_of_its_color() {
     }
 }
 
+/// The file's color Harbor is numbered `Harbor 2`, since a pattern swatch has its name. A placed PDF's
+/// ink Harbor takes that swatch, and its ink `Harbor 2` in the same color gets one of its own.
+#[test]
+fn a_placed_pdfs_ink_named_like_a_numbered_swatch_stays_apart() {
+    let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1 >>";
+    let space = |ink: &str| format!("[/Separation /{ink} /DeviceCMYK {tint}]");
+    let spaces = format!("/ColorSpace << /CS0 {} /CS1 {} >>", space("Harbor"), space("Harbor#202"));
+    let pdf = patterned_pdf(&[], &spaces, "/CS0 cs 1 scn 1 2 4 3 re f /CS1 cs 1 scn 1 5 4 3 re f");
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Harbor)\nPc\nPB\n%AI5_EndPalette\n";
+    let own = format!("1 0 0 0 (Harbor) 0 x\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0));
+    let doc = read_ok(&format!("{DOTS}{palette}{}", layer(&(own + &placed_pdf(&pdf, 0.0, 50.0))))).doc;
+    assert_eq!(spot_names(&doc), ["Harbor 2", "Harbor 2 2"]);
+    let mut links = vec![];
+    vectorcraft_doc::swatches::visit_node_paints(&doc.layers[0], &mut |paint| {
+        if let Paint::Solid { swatch: Some(link), .. } = paint {
+            links.push(link.clone());
+        }
+    });
+    assert_eq!(links, ["Harbor 2", "Harbor 2", "Harbor 2 2"]);
+}
+
 /// A PDF whose art is one image in two inks, black and the spot ink Harbor (magenta and yellow).
 pub(crate) fn separated_image_pdf() -> Vec<u8> {
     separated_image_pdf_in("Harbor")
@@ -12221,6 +12242,8 @@ fn a_placed_pdfs_separated_image_past_the_most_inks_takes_no_swatch() {
     let r = read(stream_with_header("%%CMYKCustomColor: 1 0 0 0 (Harbor)\n", &layer(&both(0.0, 50.0))).as_bytes()).unwrap();
     let spots = spot_names(&r.doc);
     assert_eq!((spots.len(), spots.contains(&"Harbor"), spots.contains(&"Harbor 2")), (MOST + 1, true, false));
+    let warned = |w: &String| w == "spot inks of placed PDFs past the first 1024 are read as plain colors";
+    assert_eq!(r.warnings.iter().filter(|w| warned(w)).count(), 1, "{:?}", r.warnings);
     let mut shown = vec![];
     r.doc.visit_images(|_, image| shown.push(plates(&r.doc.images[&image.key])));
     assert_eq!(shown, [["Harbor 2"]]);
@@ -12230,6 +12253,7 @@ fn a_placed_pdfs_separated_image_past_the_most_inks_takes_no_swatch() {
     page.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
     let read = super::symbols(data.as_bytes(), &page, &mut Names::default()).expect("the symbol");
     assert_eq!((read.swatches.len(), read.swatches.iter().any(|s| s.name.starts_with("Harbor"))), (MOST, false));
+    assert!(read.inks_warning.as_ref().is_some_and(warned), "{:?}", read.inks_warning);
     let mut shown = vec![];
     vectorcraft_doc::swatches::walk_with_masks(&read.symbols[0].0.art, &mut |n| {
         if let NodeKind::Image(image) = &n.kind {

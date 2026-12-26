@@ -3563,7 +3563,7 @@ color is the same, else a new one, numbered when its name is taken, and a separa
 swatch. That holds for placed PDFs on layers and in symbols. When the file opens from its page art, the brushes, graphic
 styles and pattern swatches read from the editing data don't keep the patterns and spot inks of the placed PDFs in them:
 what such a pattern paints is not drawn, and the colors of the inks are not linked. At most 1,024 spot inks of placed
-PDFs are kept, and the colors of the others are not linked. A separated image's plate for one of the others gets a
+PDFs are kept, and the colors of the others are not linked, with a warning. A separated image's plate for one of the others gets a
 number when its name is another color's, so it doesn't show in that color. At most 4,096 patterns of placed PDFs are
 kept: what the others paint is not drawn, with a warning, and a symbol with one of them isn't kept. A symbol that holds
 such content also isn't kept when the PDF can't be read whole or placed, has more than one page, draws nothing or past

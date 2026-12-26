@@ -935,10 +935,9 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, guides_warning, mut images, patterns, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else {
-        return;
-    };
-    warnings.extend(guides_warning);
+    let Some(read) = ai::symbols(data, doc, names) else { return };
+    let ai::Symbols { symbols, guides_warning, inks_warning, mut images, patterns, swatches, canvas_scale, own_size } = read;
+    warnings.extend(guides_warning.into_iter().chain(inks_warning));
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     let k = match page {
         _ if own_size => None,
