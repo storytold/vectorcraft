@@ -4071,15 +4071,33 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
   an RGB one that carry the file's profile. The document is
-  not tagged with the image's profile. With `profileChoice` `assign`, which gives the document of an image file an RGB
-  profile, the RGB policy compares an RGB image's profile with the profile assigned, and `convert` converts the image
-  into it. `warnings` say whether the image's RGB or CMYK profile was left out, or which profile its colors were
-  converted into, and the document opens with unsaved changes when its image changed. When Color Settings change while
+  not tagged with the image's profile. The `profileChoice` of `document.open` is about the image of such a file
+  (`file.newFromTemplate` takes none, so a template's images follow the policies): `useEmbedded`, `convert` and
+  `discard` take the place of its model's policy for an image whose profile is not the working space
+  (`useEmbedded` keeps the profile of a CMYK image that is not a TIFF, and a warning says that its inks show through
+  the working CMYK profile), and `assignWorking` and `assign` tag the document of an image without a
+  usable profile and give an RGB image that profile with its color numbers kept (inks show through the document's
+  CMYK profile, and a shape layer of a PSD or PSB file that comes in as a path keeps the color it was read with). A
+  choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
+  profile when the choice is about a missing one or the reverse, for one read into other colors than its
+  file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
+  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). `warnings` say whether the image's RGB
+  or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
+  changes when its image changed. When Color Settings change while
   the desktop app reads such a file, or a document tagged with a profile, for the user, the policies are applied again
   off the UI thread with the new settings before the document opens, and `file.cancelOpen` drops it. A document whose
-  profile question was answered stays as chosen, and an image whose inks were converted to RGB when it was read (below)
-  keeps those colors.
-  `profileChoice` is about the document's own profile, not the one its image embeds. The policies also apply
+  profile question was answered stays as chosen, an image file whose question was answered keeps the answer (`convert`
+  goes into the new working space), and a file whose inks were converted to RGB when it was read (below) is decoded
+  again when the working CMYK space or the black point compensation those inks went through changed, or
+  opens in the colors it was read with, with a warning, when that fails. A CDR, FreeHand or Affinity drawing with
+  bitmaps whose inks were converted to RGB when it was read is decoded again the same way, and the linked files of a
+  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. It does not
+  cover a CMYK image with transparency in an SVG or Word file (one that the SVG file links to included), or one that a
+  placed document links to: such an image keeps the colors it was first read in. The inks of a file that a document
+  links to go through that document's own settings also when `file.recovery.restore` opens it, or when it is the New
+  Document profile `file.new` starts with, whatever document is in front. The inks of a file that a placed document
+  links to, or that the defaults `file.newProfiles.applyDefaults` takes use, go through the settings of the document
+  that takes them in. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
@@ -4102,8 +4120,15 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
-  `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
-  file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
+  `cmykPolicy` is. For a file that is opened these are the working color settings, whatever profiles the document in
+  front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. For an image that is placed,
+  embedded or pasted they are those of the document that takes it in. When they changed since the image was read, it is
+  decoded again, or keeps the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule.
+  The CMYK bitmaps with
+  transparency of a CDR, FreeHand or Affinity drawing, and the 1-bit bitmaps of a CDR drawing that show a CMYK color,
+  are stored as RGB the same way when the drawing is opened, and through the document's settings when it is placed. An
+  Affinity document that embeds a usable CMYK profile converts its pixel layers through that profile. The images of an RGB PSD
+  or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
   of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
   or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
   image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
@@ -4135,13 +4160,16 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   app's File › Open asks before a document opens when the profile of its color mode is not the working space (use
   the embedded profile, convert the colors to the working space, or discard the profile); with `askMissingOpen` on,
   it asks when the document has no profile of its color mode (leave it, assign the working space, or assign a
-  profile). Each question starts on what the model's policy does, and Cancel leaves the file closed. Files opened
+  profile). For a raster image file the questions are about the profile its image embeds, in the image's own model, and
+  a gray image asks nothing. A name longer than 120 characters is cut, and control characters are left out of it.
+  Each question starts on what the model's policy does, except that a missing profile starts on assigning the working
+  space when the policy is Convert to Working Space, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
   while it is open (another working space), OK asks the new question instead of opening. A document that had no
   question when it was read asks too when Color Settings change before it opens so that it has one and the policies
-  would change it. `document.open` never asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`,
+  would change it, and an image file asks when it then has one. `document.open` never asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`,
   `assignWorking`, `assign` with `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
-  for the document's question, not what it did: `convert` from a profile that is not available keeps the profile,
+  for the file's question, not what it did: `convert` from a profile that is not available keeps the profile,
   and a warning says the colors were not converted. Copy remembers the profiles the colors showed through (a
   document's assigned profile that was removed since counts as the working space it draws through); pasting them
   into a document with another RGB or CMYK profile keeps their numbers or converts them, as `profileMismatch` on the
@@ -15589,6 +15617,9 @@ In a CMYK destination, a CMYK image that carries a CMYK profile other than the d
 profile to the destination with the same intent and written without it, while an untagged CMYK image and one in the
 destination's profile keep their numbers. A malformed profile or one that cannot be used with the selected rendering
 intent leaves the values unchanged and produces a warning.
+Where all CMYK images are converted (to an RGB destination, or with `destination` to another CMYK profile), their inks are
+read through the document's CMYK profile. An image that an RGB document shows through the profile it embeds is converted
+from that profile, so it has the colors the canvas shows.
 In both modes, any other image whose colors are converted (a CMYK image, an RGB image going to a CMYK destination, or
 with `destination` an RGB image going to an RGB one other than sRGB) but whose pixels are more than VectorCraft decodes
 or can't be written that way is left out with the warning "an image couldn't be converted to the Output destination and
@@ -17032,7 +17063,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Pen with Alt. A handle shorter than that leaves its anchor to be picked when pressed nearer the anchor.
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
   In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
-  inside the area elsewhere hits nothing.
+  inside the area elsewhere hits nothing. A gradient mesh that its own effects draw elsewhere is hit on its outline
+  there, and not on the edges between its colored pieces.
 - `selectBlendsAndEnvelopesByArt` (Selection & Anchor Display › Select Blends and Envelopes by Artwork, off by
   default): when on, a selection tool click or double-click hits a blend or an envelope only where its art paints, so one
   in a gap reaches the art underneath. A blend's text keys are hit on their characters and inline graphics, and not in
@@ -22966,8 +22998,9 @@ outlines. The outermost object made has the options once. The image that Rasteri
 wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
 instance that has wrap objects inside it, but no text wrap itself, keeps those in place of the instance's options. When
 the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
-objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, the art keeps
-its text wrap and the instance's is dropped. When a raster effect other than a drop shadow or outer glow (a blur, feather
+objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, art that has
+a text wrap, or wrap objects inside it, keeps those and the instance's options are dropped. Art without any gets the
+instance's options. When a raster effect other than a drop shadow or outer glow (a blur, feather
 or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
 with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
 whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
@@ -22976,6 +23009,25 @@ hidden image, so Release gives them back, tracing again gives them to a smaller 
 Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
 or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
 object and leaves those of the image. These rules are VectorCraft's own.
+
+An Object Mosaic has the options of its image, whether the image stays or not. A Vector Halftone has the options that
+type runs around all of its source art with, on the group of dots. It has none when they differ, when some of the art has
+none, or with Invert Wrap or a negative offset. When Flatten Transparency makes one group of several objects, the group
+keeps the options that all of the wrap objects in them have, and has none when these differ. Type runs around the regions
+and the image that part of a wrap object lies in, also under opaque art, unless one opaque fill covers all of that
+object. They are in a group of their own that has the options, over the regions of other art. A part of the object that
+one opaque fill covers stays in that group as a path without paint. These paths count toward the limits of 20,000 and
+800 anchors and subpaths: a result that has no options because of one of them does not have the paths either. An area
+without paint, such as the inside of an object with only a stroke, is open to type, except in an image that is not
+clipped to the art, as with a `balance` of 0 and without `clipComplexRegions`: type runs around the whole rectangle of the image. For Vector
+Halftone and Flatten Transparency, the options of a clipping path of several shapes count when they are on the group of
+the shapes, on all of the shapes, or on one of them when it clips to where they overlap. The clipping path needs no
+options when all of the visible art that it clips has them. The limit of 20,000 above holds for these groups too. The
+groups also have no options when the area type below them is so much that wrapping it would be past the limit of an edit, 2,000,000 anchors, subpaths and
+members copied. A mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a
+mosaic or flattened group of several pieces with more than 800 anchors and subpaths. All the groups that one type object
+wraps around share the work of joining their pieces, so next to others a smaller group can count by its bounding box, or
+by one of its pieces with Invert Wrap. These rules are VectorCraft's own.
 
 ### Vertical alignment
 
@@ -27458,7 +27510,9 @@ right/left/down/up; none stored means the smooth mesh through the points, as old
 `object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each), and are errors while the contents are
 edited. On the canvas a selected envelope
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
-adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
+adds a row and a column where it clicks inside. When a geometry effect of its own, such as Transform, draws an envelope
+or a gradient mesh away from its mesh, a Mesh tool click on the drawn art off the mesh selects the object (Shift adds it to
+the selection), and once it is selected the tool adds lines where the mesh shows. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
 point adds no line and records no undo step unless its `color` or `swatch` changes a gradient mesh's point (a mesh envelope's points
 have no color). `press_key` Escape during a drag of a point or handle of a mesh

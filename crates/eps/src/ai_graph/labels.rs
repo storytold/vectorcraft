@@ -540,7 +540,7 @@ mod tests {
         let st = CharStyle { size: 9.0, leading: Some(11.0), ..CharStyle::default() };
         (g.label_styles.values, g.label_styles.legend) = (Some(st.clone()), Some(st));
         let n = graphs::graph(&mut doc, g);
-        let mut r = records(&n, Affine::IDENTITY, &mut Designs::new(&doc), None).expect("records");
+        let mut r = records(&n, Affine::IDENTITY, false, &mut Designs::new(&doc), None).expect("records");
         assert!(r.styles_labels() && r.labels_as_text(&n, &|_, _| true));
         assert!(!r.labels_as_text(&n, &|_, t| t.plain_text() != "West"), "one label as outlines");
         r.style_labels(|_| ("0 g\n".into(), "/_Font 9 7 2 Tf\n".into()));
@@ -549,7 +549,7 @@ mod tests {
         let values = "%_2 Gi %_13 0 Gx %_GX %_4 Gi %_13 0 Gx %_GX";
         assert_eq!(list, format!("%_2 Gt {text} %_1 0 0 0 0 Gf %_1 Gp {values} %_10 Gp {values} {text} %_10 Gp %_15 0 Gx %_GX %_GT"));
         let plain = graphs::graph(&mut doc, graphs::spec(GraphKind::Column));
-        let r = records(&plain, Affine::IDENTITY, &mut Designs::new(&doc), None).expect("records");
+        let r = records(&plain, Affine::IDENTITY, false, &mut Designs::new(&doc), None).expect("records");
         assert!(!r.styles_labels() && r.labels_as_text(&plain, &|_, _| false), "no label style");
     }
 
