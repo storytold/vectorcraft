@@ -112,11 +112,13 @@ fn brushed_stroke(appearance: &Appearance, at: usize) -> Option<(&StrokeLayer, &
     }
 }
 
-/// How wide `brush`, an Art brush, draws its art across `stroke` where the stroke is widest.
+/// How wide `brush`, an Art brush, draws its art across `stroke` where the stroke is widest: by its
+/// width profile only where the brush follows it.
 fn art_width(brush: &Brush, stroke: &StrokeLayer) -> f64 {
     let BrushKind::Art(art) = &brush.kind else { return 0.0 };
     let across = art.art.geometric_bounds().map_or(0.0, |b| b.height());
-    across * art.width / 100.0 * stroke.width * stroke.profile.as_ref().map_or(1.0, |p| p.widest())
+    let widest = stroke.profile.as_ref().filter(|_| stroke.brush_uses_width_profile).map_or(1.0, |p| p.widest());
+    across * art.width / 100.0 * stroke.width * widest
 }
 
 /// The bounds of the art that the strokes at `strokes` in type `live` draw with the brushes `named`
@@ -293,6 +295,22 @@ mod tests {
         let mut room = MAX_BRUSHED_ART;
         assert!(!alike(&look(&thin), &thin, &mut room));
         assert_eq!(room, MAX_BRUSHED_ART);
+    }
+
+    /// A width profile that widens thin art has it compared only where the brush follows the profile.
+    #[test]
+    fn thin_art_is_widened_only_by_a_profile_its_brush_follows() {
+        // GUARDS: a profile the brush doesn't follow counted, so art too thin to tell apart was compared.
+        for follows in [false, true] {
+            let mut thin = ribbons(0.02, 1);
+            let AppearanceItem::Stroke(s) = &mut thin.items[0] else { panic!("a stroke") };
+            s.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 100.0, 100.0), (1.0, 100.0, 100.0)] });
+            s.brush_uses_width_profile = follows;
+            let mut room = MAX_BRUSHED_ART;
+            let same = alike(&look(&thin), &thin, &mut room);
+            assert_eq!(room < MAX_BRUSHED_ART, follows, "the brush follows the profile: {follows}");
+            assert!(follows || !same, "too thin to compare");
+        }
     }
 
     /// `frames` on the layer of a document with the brush "Ribbon", in one thread when there are
