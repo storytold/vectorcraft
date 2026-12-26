@@ -729,6 +729,28 @@ mod tests {
     }
 
     #[test]
+    fn text_that_a_tile_leaves_out_of_a_clip_group_warns_and_takes_no_copy_of_the_clipping_path() {
+        let text = crate::records::TextRec { xform: 0, text: 12, attrs: 0, props: vec![] };
+        // The clip group 15 holds the black square and two texts, clipped by the black square.
+        let mut file = tile_file(vec![
+            Rec::Str("Ink".into()),
+            Rec::Paragraph(crate::records::ParaRec { block: 10, runs: vec![] }),
+            Rec::Story { paras: vec![11] },
+            Rec::Text(text),
+            Rec::List { ids: vec![5, 5, 13, 13] },
+            Rec::Group { style: 0, elements: 14, xform: 0, clip: true },
+        ]);
+        file.names[12] = "TFOnPath".into();
+        // The clipping path and the square have four sides each, and there is no room for another path.
+        let mut builder = Builder::new(&file, &Limits { max_geometry: 8, ..Limits::default() });
+        let (tile, _) = filled(&mut builder, rec(15), false).expect("a tile");
+        assert_eq!(builder.geometry, 0);
+        assert!(!has_text(&tile.items), "{:?}", tile.items);
+        let left_out = "text whose path could not be read was left out of a tile fill";
+        assert_eq!(builder.notes.get(left_out), Some(&2), "{:?}", builder.notes);
+    }
+
+    #[test]
     fn the_stored_paths_stand_in_for_text_that_a_tile_leaves_out_of_a_blend() {
         let text = crate::records::TextRec { xform: 0, text: 12, attrs: 0, props: vec![] };
         // Blend 18 goes from text 13 to square 5, and list 16 holds the path of the text.

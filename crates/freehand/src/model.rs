@@ -190,6 +190,8 @@ const CUT_OFF: &str = "cyclic or deeply nested objects were left out";
 const MAX_STEPS: usize = 100_000;
 /// The warning for text on a path that has no usable path and no place of its own.
 const PATHLESS_TEXT: &str = "text whose path could not be read was placed at the top left of the first page";
+/// The warning for a perspective envelope whose art takes more than envelopes may spend.
+const ENVELOPE_PAST_LIMIT: &str = "art in perspective envelopes past the safety limit was left out";
 
 /// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
@@ -258,6 +260,11 @@ struct Builder<'a> {
     /// Perspective envelopes and content fills around the object that is read now. Text with a place of
     /// its own on the page waits in `page_text` until the outermost one is read.
     holders: usize,
+    /// How many of those are perspective envelopes.
+    envelopes: usize,
+    /// The `budget`, `geometry` and `attribute_bytes` of the art in perspective envelopes, a quarter as
+    /// large as those of the other art. That art is still read when an envelope has spent them.
+    envelope_room: [usize; 3],
     /// Segments that envelopes may still add to their curves. Starts at `Limits::max_geometry`.
     halvings: usize,
     /// Segments added that way so far, except in tiles and in content fills that were not drawn.
@@ -265,8 +272,8 @@ struct Builder<'a> {
     /// Objects and segments that envelopes may still project. Art that is in several envelopes
     /// counts for each one. Starts at twice what a drawing can hold.
     projected: usize,
-    /// Text of envelopes and content fills that already has its place on the page, and text that a tile
-    /// leaves out.
+    /// Text of envelopes and content fills that already has its place on the page, in clip groups when
+    /// it was in some, and text that a tile leaves out, without them.
     page_text: Vec<Item>,
     notes: BTreeMap<String, usize>,
     // Cache only local data by source record. Parent transforms and style overrides
@@ -332,6 +339,8 @@ impl<'a> Builder<'a> {
             blends: 0,
             lost: 0,
             holders: 0,
+            envelopes: 0,
+            envelope_room: [limits.max_items, limits.max_geometry, limits.max_decompressed].map(|limit| limit / 4),
             halvings: limits.max_geometry,
             added: 0,
             projected: limits.max_geometry.saturating_add(limits.max_items).saturating_mul(2),
@@ -666,7 +675,7 @@ impl<'a> Builder<'a> {
             }
             Step::Text(text) => Ok(self.text_item(id, text, matrix)?.into_iter().collect()),
             Step::Image(image) => Ok(self.image_item(image, matrix)?.into_iter().collect()),
-            Step::Perspective(envelope) => self.perspective(envelope, matrix),
+            Step::Perspective(envelope) => Ok(self.perspective(envelope, matrix)),
             Step::Movie => {
                 self.left_out("placed Flash movies were left out");
                 Ok(Vec::new())
@@ -712,24 +721,46 @@ impl<'a> Builder<'a> {
     }
 
     /// The art of a perspective envelope, drawn so that the corners of its box are at the corners of
-    /// the envelope.
-    fn perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Result<Vec<Item>, Error> {
+    /// the envelope. Art past a limit is left out with its text, and the rest of the drawing is still read.
+    fn perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Vec<Item> {
+        let outermost = self.envelopes == 0;
+        let texts = self.page_text.len();
+        if outermost {
+            self.swap_envelope_room();
+        }
+        self.envelopes += 1;
         self.holders += 1;
         let items = self.in_perspective(envelope, matrix);
         self.holders -= 1;
-        let mut items = items?;
+        self.envelopes -= 1;
+        if outermost {
+            self.swap_envelope_room();
+        }
+        let mut items = items.unwrap_or_else(|_| {
+            self.page_text.truncate(texts);
+            self.left_out(ENVELOPE_PAST_LIMIT);
+            Vec::new()
+        });
         items.extend(self.placed_page_text());
-        Ok(items)
+        items
     }
 
-    /// The text that goes to the page now, with its warning. There is none inside an envelope, a
-    /// content fill or a tile.
+    /// Change between what the art in perspective envelopes may spend and what the other art may.
+    fn swap_envelope_room(&mut self) {
+        let [budget, geometry, attribute_bytes] = &mut self.envelope_room;
+        std::mem::swap(&mut self.budget, budget);
+        std::mem::swap(&mut self.geometry, geometry);
+        std::mem::swap(&mut self.attribute_bytes, attribute_bytes);
+    }
+
+    /// The text that goes to the page now, with a warning for each one. There is none inside an
+    /// envelope, a content fill or a tile.
     fn placed_page_text(&mut self) -> Vec<Item> {
         if self.holders > 0 || self.corner.is_none() {
             return Vec::new();
         }
         let texts = std::mem::take(&mut self.page_text);
-        for _ in &texts {
+        for _ in 0..text_count(&texts) {
             self.note_text(PATHLESS_TEXT);
         }
         texts
@@ -738,15 +769,17 @@ impl<'a> Builder<'a> {
     fn in_perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Result<Vec<Item>, Error> {
         // The art is read on its own first, with y down, because its box is needed to place it.
         let down = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
-        let lost = self.lost;
+        let (lost, texts) = (self.lost, self.page_text.len());
         let items = self.one(envelope.art, down)?;
-        if !has_art(&items) {
+        let placed = self.page_text.split_off(texts);
+        // The clipping paths around text that goes to the page are drawn in perspective, so they are art too.
+        if !has_art(&items) && !placed.iter().any(|item| matches!(item, Item::ClipGroup { .. })) {
+            self.page_text.extend(placed);
             self.left_out("perspective envelopes without art were left out");
             return Ok(Vec::new());
         }
-        let Some(room) = self.projected.checked_sub(art_size(&items)) else {
-            self.left_out("art in nested perspective envelopes past the safety limit was left out");
-            return Ok(Vec::new());
+        let Some(room) = self.projected.checked_sub(art_size(&items).saturating_add(art_size(&placed))) else {
+            return Err(ENVELOPE_PAST_LIMIT.into());
         };
         self.projected = room;
         let to = envelope.corners.map(|corners| corners.map(|corner| apply(matrix, corner)));
@@ -758,7 +791,8 @@ impl<'a> Builder<'a> {
             self.note("art was drawn without its perspective, because its envelope could not be used");
             Projection::flat(mul(matrix, down))
         });
-        if self.styles(envelope.style)? != (0, 0, 0) {
+        // A style that cannot be read within the limits gives the warning too. The art is already read.
+        if !matches!(self.styles(envelope.style), Ok((0, 0, 0))) {
             self.note("the fill or stroke of a perspective envelope was left out");
         }
         if !envelope.plain {
@@ -767,7 +801,9 @@ impl<'a> Builder<'a> {
         let halvings = self.halvings;
         let mut bend = Bend::new(&map, &mut self.halvings, &mut self.step_art);
         let items = bend.items(items);
+        let placed = bend.clips_of(placed);
         let (notes, lost) = (bend.notes, bend.lost);
+        self.page_text.extend(placed);
         self.lost += lost;
         self.added += halvings - self.halvings;
         for note in notes {
@@ -798,7 +834,15 @@ impl<'a> Builder<'a> {
         for &id in rest {
             children.extend(self.one(id, matrix)?);
         }
-        if !has_text && matches!(mask.as_slice(), [Item::Path(_) | Item::Compound(_)]) {
+        if !has_text && let [Item::Path(clip) | Item::Compound(clip)] = mask.as_slice() {
+            if self.corner.is_some() && self.page_text.len() > texts {
+                // Text that goes to the page from in here is still clipped, so it takes a copy of the
+                // clipping path with it. A tile leaves the text out, so there the path is not copied.
+                self.charge_geometry(path_segments(clip))?;
+                let clip = Path { subpaths: clip.subpaths.clone(), even_odd: clip.even_odd, fill: Fill::None, stroke: None };
+                let children = self.page_text.split_off(texts);
+                self.page_text.push(Item::ClipGroup { clip, children });
+            }
             mask.extend(children);
             Ok(self.clip(mask))
         } else {
@@ -856,7 +900,7 @@ impl<'a> Builder<'a> {
             let (closed, even_odd, segs) = (*closed, *even_odd, segment_count(nodes.len(), *closed));
             even |= even_odd;
             self.charge_geometry(segs)?;
-            match subpath(nodes, closed)? {
+            match self.with_segments(subpath(nodes, closed)?) {
                 Some(sub) => {
                     let used = sub.cubics.len();
                     if used > segs {
@@ -878,6 +922,12 @@ impl<'a> Builder<'a> {
         Ok(Some(self.with_content(path, true, contents, matrix)?))
     }
 
+    /// `sub`, unless it is a closed path of one point, which draws nothing. A clipping path like that
+    /// stays, because it hides the art it clips.
+    fn with_segments(&self, sub: Option<Subpath>) -> Option<Subpath> {
+        sub.filter(|sub| self.mask_only || !sub.cubics.is_empty())
+    }
+
     fn path_item(&mut self, id: u32, style: u32, closed: bool, even_odd: bool, matrix: Matrix) -> Result<Option<Item>, Error> {
         let segs = match self.raw.get(id) {
             Some(Rec::Path { nodes, .. }) => segment_count(nodes.len(), closed),
@@ -889,7 +939,7 @@ impl<'a> Builder<'a> {
             Some(Rec::Path { nodes, .. }) => subpath(nodes, closed)?,
             _ => None,
         };
-        let Some(sub) = built else {
+        let Some(sub) = self.with_segments(built) else {
             self.refund_geometry(segs);
             self.skip_empty();
             return Ok(None);
@@ -965,6 +1015,7 @@ impl<'a> Builder<'a> {
             self.note("content fills were left unfilled");
             return Ok(plain(path));
         }
+        // Text in `page_text` has left the fill, so the shape does not clip it. The page shows it whole.
         let mut clip = path;
         let outline = if let Some(stroke) = clip.stroke.take() {
             self.charge_geometry(path_segments(&clip))?;
@@ -2086,6 +2137,11 @@ fn has_drawable(items: &[Item]) -> bool {
     })
 }
 
+/// How many texts are in `items`, which hold only text and clip groups of it.
+fn text_count(items: &[Item]) -> usize {
+    items.iter().map(|item| if let Item::ClipGroup { children, .. } = item { text_count(children) } else { 1 }).sum()
+}
+
 /// `items` as one object: a group, unless there is only one.
 fn one_item(mut items: Vec<Item>) -> Item {
     match items.pop() {
@@ -2478,6 +2534,7 @@ mod tests {
             for (what, empty, name, in_compound) in [
                 ("no points", line_through(&[], true), "Path", true),
                 ("one point", line_through(&[[3.0, 3.0]], false), "Path", true),
+                ("one point, closed", line_through(&[[3.0, 3.0]], true), "Path", true),
                 ("no height", Rec::Shape(ShapeRec::Rect { style: 0, xform: 0, b: [0., 4., 8., 4.], rx: 0., ry: 0. }), "Rectangle", false),
                 ("no letters", text(vec![]), "TextColumn", false),
                 ("no letters on a path", text(vec![line_id(1)]), "TFOnPath", false),
@@ -3316,6 +3373,115 @@ mod tests {
             assert!(matches!(items.as_slice(), [Item::Group(_) | Item::Path(_)]), "{id}: {items:?}");
             assert_eq!(builder.notes.contains_key(fitted), warns, "{id}: {:?}", builder.notes);
         }
+
+        // The text of an envelope that is left out is not drawn.
+        let mut builder = Builder::new(&file, &Limits::default());
+        builder.projected = 0;
+        assert!(builder.one(10, IDENTITY).unwrap().is_empty());
+        assert!(builder.notes.contains_key(ENVELOPE_PAST_LIMIT), "{:?}", builder.notes);
+        assert!(!builder.notes.contains_key(PATHLESS_TEXT), "{:?}", builder.notes);
+    }
+
+    /// Text that lost its path keeps its place on the page, and the clipping paths around it go through
+    /// the envelope with the art.
+    #[test]
+    fn page_text_of_an_envelope_stays_in_its_clip_groups() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let envelope = |art, corners| Rec::Perspective(PerspectiveRec { style: 0, art, corners, plain: true });
+        let square = |from: f64, to: f64| line_through(&[[from, from], [to, from], [to, to], [from, to]], true);
+        let clip_group = |elements| Rec::Group { style: 0, elements, xform: 0, clip: true };
+        let mut file = path_text_file(line_through(&[], false));
+        // Record 5 is the text. The first object of each list is the clipping path.
+        file.recs.extend([
+            Rec::Text(on_line(vec![])),
+            square(0.0, 10.0),
+            square(2.0, 8.0),
+            Rec::List { ids: vec![6, 7, 5] },
+            clip_group(8),
+            envelope(9, corners),
+            envelope(9, None),
+            envelope(10, corners),
+            Rec::List { ids: vec![6, 5] },
+            clip_group(13),
+            envelope(14, corners),
+            Rec::List { ids: vec![7, 14, 5] },
+            clip_group(16),
+            envelope(17, corners),
+            envelope(15, Some([[0.0, 0.0], [100.0, 20.0], [100.0, 60.0], [0.0, 80.0]])),
+        ]);
+        let run = |id| {
+            let mut builder = Builder::new(&file, &Limits::default());
+            builder.corner = Some([300.0, 50.0]);
+            let items = builder.one(id, IDENTITY).unwrap();
+            assert!(!builder.notes.contains_key("perspective envelopes without art were left out"), "{id}: {:?}", builder.notes);
+            (items, builder.notes.get(PATHLESS_TEXT).copied())
+        };
+        let in_place = |item: &Item| matches!(item, Item::Text(t) if [t.x, t.y] == [300.0, 50.0 + t.runs[0].size]);
+        let at_corner = |clip: &Path| {
+            let [x, y] = clip.subpaths[0].start;
+            (x - 50.0).hypot(y - 10.0) < 1e-6
+        };
+        // With other art in the clip group: in an envelope (10), in one that cannot be used (11), and in
+        // two envelopes (12).
+        for id in [10, 11, 12] {
+            let (items, warned) = run(id);
+            let [Item::ClipGroup { clip: around, children: art }, Item::ClipGroup { clip, children: texts }] = items.as_slice() else {
+                panic!("{id}: {items:?}")
+            };
+            assert!(matches!(art.as_slice(), [Item::Path(_)]), "{id}: {art:?}");
+            assert!(matches!(texts.as_slice(), [text] if in_place(text)), "{id}: {texts:?}");
+            assert_eq!(clip.subpaths, around.subpaths, "{id}");
+            assert_eq!(at_corner(clip), id != 11, "{id}: {clip:?}");
+            assert_eq!(warned, Some(1), "{id}");
+        }
+        // Without other art, in one clip group and in two. The clip group itself stays, and is empty.
+        let (items, warned) = run(15);
+        let [Item::ClipGroup { .. }, Item::ClipGroup { clip, children: texts }] = items.as_slice() else { panic!("{items:?}") };
+        assert!(at_corner(clip) && matches!(texts.as_slice(), [text] if in_place(text)), "{items:?}");
+        assert_eq!(warned, Some(1));
+        // An envelope around the first one is fitted to the clipping path too.
+        let (items, _) = run(19);
+        let [_, Item::ClipGroup { clip, .. }] = items.as_slice() else { panic!("{items:?}") };
+        let [x, y] = clip.subpaths[0].start;
+        assert!(x.hypot(y) < 1e-6, "{clip:?}");
+        let (items, warned) = run(18);
+        let [_, Item::ClipGroup { clip, children }] = items.as_slice() else { panic!("{items:?}") };
+        let [Item::ClipGroup { children: inner, .. }, text] = children.as_slice() else { panic!("{items:?}") };
+        assert!(at_corner(clip) && in_place(text) && matches!(inner.as_slice(), [text] if in_place(text)), "{items:?}");
+        assert_eq!(warned, Some(2));
+    }
+
+    #[test]
+    fn a_closed_path_of_one_point_does_not_take_the_rest_of_its_compound_path_away() {
+        // The horizon is 1.1 pt to the left of the square, and the point is behind it.
+        let corners = Some([[0.0, 0.0], [100.0, 45.0], [100.0, 55.0], [0.0, 100.0]]);
+        let recs = vec![
+            line_through(&[[-30.0, 5.0]], true),
+            line_through(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], true),
+            Rec::List { ids: vec![1, 2] },
+            Rec::Composite { style: 0, elements: 3 },
+            Rec::Perspective(PerspectiveRec { style: 0, art: 4, corners, plain: true }),
+            Rec::List { ids: vec![4, 2] },
+            Rec::Group { style: 0, elements: 6, xform: 0, clip: true },
+            Rec::Perspective(PerspectiveRec { style: 0, art: 7, corners, plain: true }),
+            Rec::Group { style: 0, elements: 3, xform: 0, clip: true },
+        ];
+        let file = RawFile { version: 10, block_id: 0, props_id: 0, fallback: None, names: vec![], recs };
+        let one = |id| Builder::new(&file, &Limits::default()).one(id, IDENTITY).unwrap();
+        for id in [4, 5] {
+            let items = one(id);
+            assert!(matches!(items.as_slice(), [Item::Compound(path)] if path_segments(path) == 4), "{id}: {items:?}");
+        }
+        let clipped = one(8);
+        let [Item::ClipGroup { clip, children }] = clipped.as_slice() else { panic!("{clipped:?}") };
+        assert!(path_segments(clip) == 4 && matches!(children.as_slice(), [Item::Path(_)]), "{clipped:?}");
+        // The point does not enlarge the box of the art, so the square still reaches the corner.
+        let [x, y] = clip.subpaths[1].start;
+        assert!(x.hypot(y) < 1e-6, "{clip:?}");
+        // As a clipping path of its own the point hides the art, so it stays.
+        let hidden = one(9);
+        assert!(matches!(hidden.as_slice(), [Item::ClipGroup { children, .. }] if children.len() == 1), "{hidden:?}");
+        assert!(one(1).is_empty(), "a point by itself draws nothing");
     }
 
     #[test]
@@ -3409,6 +3575,87 @@ mod tests {
                 assert_eq!(path.fill, Fill::Solid(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }), "{what}");
             }
         }
+    }
+
+    #[test]
+    fn page_text_of_a_drawn_content_fill_is_shown_whole() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let square = |style| {
+            let nodes = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+            Rec::Path { style, closed: true, even_odd: false, nodes }
+        };
+        let mut file = path_text_file(Rec::Str("contents".into()));
+        file.names[0] = "MName".into();
+        file.names[1] = "MName".into();
+        // The square 13 is filled with the group 11 of the text 5 and the red square 9. Record 2 names
+        // the fill of that square, and is the string of the text as well.
+        file.recs[1] = Rec::Str("fill".into());
+        file.recs.extend([
+            Rec::Text(on_line(vec![])),
+            Rec::Color(ColorRec::Rgb(1.0, 0.0, 0.0)),
+            Rec::Fill(FillRec::Solid(6)),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 7)] },
+            square(8),
+            Rec::List { ids: vec![5, 9] },
+            Rec::Group { style: 0, elements: 10, xform: 0, clip: false },
+            Rec::Pairs { parent: 0, pairs: vec![(1, 11)] },
+            square(12),
+            Rec::Perspective(PerspectiveRec { style: 0, art: 13, corners, plain: true }),
+        ]);
+        let mut builder = Builder::new(&file, &Limits::default());
+        let items = builder.one(14, IDENTITY).unwrap();
+        assert!(matches!(items.as_slice(), [Item::ClipGroup { .. }, Item::Text(_)]), "{items:?}");
+        assert_eq!(builder.notes.get(PATHLESS_TEXT), Some(&1), "{:?}", builder.notes);
+    }
+
+    /// The square 14 is filled with `art`, which can hold the text 5 and the red square 9. `more` starts
+    /// at record 10 and ends before 13.
+    fn filled_square(art: u32, more: [Rec; 3]) -> RawFile {
+        let square = |style| Rec::Shape(ShapeRec::Rect { style, xform: 0, b: [0.0, 0.0, 10.0, 10.0], rx: 0.0, ry: 0.0 });
+        let mut file = path_text_file(Rec::Str("contents".into()));
+        // Record 2 names the fill of the red square, and is the string of the text as well.
+        file.names[0] = "MName".into();
+        file.names[1] = "MName".into();
+        file.recs[1] = Rec::Str("fill".into());
+        file.recs.extend([
+            Rec::Text(on_line(vec![])),
+            Rec::Color(ColorRec::Rgb(1.0, 0.0, 0.0)),
+            Rec::Fill(FillRec::Solid(6)),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 7)] },
+            square(8),
+        ]);
+        file.recs.extend(more);
+        file.recs.extend([Rec::Pairs { parent: 0, pairs: vec![(1, art)] }, square(13)]);
+        file
+    }
+
+    #[test]
+    fn each_text_in_a_clip_group_of_a_content_fill_has_its_own_warning() {
+        // The clip group 11 holds the red square and two texts, clipped by the red square.
+        let file = filled_square(
+            11,
+            [Rec::List { ids: vec![9, 9, 5, 5] }, Rec::Group { style: 0, elements: 10, xform: 0, clip: true }, Rec::Str("unused".into())],
+        );
+        let mut builder = Builder::new(&file, &Limits::default());
+        let items = builder.one(14, IDENTITY).expect("within the budgets");
+        let [Item::Group(parts)] = items.as_slice() else { panic!("{items:?}") };
+        let [Item::ClipGroup { children: art, .. }, Item::ClipGroup { children: texts, .. }] = parts.as_slice() else { panic!("{parts:?}") };
+        assert!(matches!(art.as_slice(), [Item::ClipGroup { children, .. }] if matches!(children.as_slice(), [Item::Path(_)])), "{art:?}");
+        assert!(matches!(texts.as_slice(), [Item::Text(_), Item::Text(_)]), "{texts:?}");
+        assert_eq!(builder.notes.get(PATHLESS_TEXT), Some(&2), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn an_envelope_in_a_content_fill_spends_the_allowance_of_envelopes() {
+        let corners = Some([[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]]);
+        let envelope = Rec::Perspective(PerspectiveRec { style: 0, art: 9, corners, plain: true });
+        let file = filled_square(10, [envelope, Rec::Str("unused".into()), Rec::Str("unused".into())]);
+        let mut builder = Builder::new(&file, &Limits::default());
+        let (geometry, room) = (builder.geometry, builder.envelope_room[1]);
+        let items = builder.one(14, IDENTITY).expect("within the budgets");
+        assert!(matches!(items.as_slice(), [Item::ClipGroup { children, .. }] if matches!(children.as_slice(), [Item::Path(_)])), "{items:?}");
+        // Each square has four sides, and only the red one is in the envelope.
+        assert_eq!((geometry - builder.geometry, room - builder.envelope_room[1]), (4, 4));
     }
 
     /// A mask that holds text is not drawn, so nothing is said about where its text went.
@@ -3508,13 +3755,41 @@ mod tests {
         let items = builder.one(2, IDENTITY).unwrap();
         let [Item::Path(path)] = items.as_slice() else { panic!("{items:?}") };
         assert!(path.subpaths[0].cubics.len() > 3, "the curve was halved");
-        assert_eq!(builder.geometry, 1000 - 3, "added pieces leave the segments of other paths alone");
+        assert_eq!(builder.geometry, 1000, "an envelope leaves the segments of other paths alone");
+        assert_eq!(builder.envelope_room[1], 1000 / 4 - 3, "added pieces are counted apart");
 
-        // Forty envelopes would project the path forty times.
-        let limits = Limits { max_geometry: 3, max_items: 50, ..Limits::default() };
-        let mut builder = Builder::new(&file, &limits);
+        // Forty envelopes would project the path, its object and its three segments forty times.
+        let mut builder = Builder::new(&file, &Limits::default());
+        builder.projected = 100;
         assert!(builder.one(41, IDENTITY).unwrap().is_empty());
-        assert!(builder.notes.contains_key("art in nested perspective envelopes past the safety limit was left out"), "{:?}", builder.notes);
+        assert!(builder.notes.contains_key(ENVELOPE_PAST_LIMIT), "{:?}", builder.notes);
+    }
+
+    /// The group in the envelope shows the square four times. It takes 9 visits and 16 segments, a quarter
+    /// of the first limits. The layer around it takes 4 visits and 4 segments. The visit for the style of
+    /// the envelope is past the first limits, and the art stays.
+    #[test]
+    fn an_envelope_past_a_limit_leaves_the_rest_of_the_drawing() {
+        let nodes = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+        let corners = Some([[0.0, 0.0], [100.0, 20.0], [100.0, 70.0], [0.0, 90.0]]);
+        let recs = vec![
+            Rec::Path { style: 0, closed: true, even_odd: false, nodes },
+            Rec::List { ids: vec![1; 4] },
+            Rec::Group { style: 0, elements: 2, xform: 0, clip: false },
+            Rec::Perspective(PerspectiveRec { style: 6, art: 3, corners, plain: true }),
+            Rec::List { ids: vec![4, 1] },
+            Rec::Pairs { parent: 0, pairs: vec![] },
+        ];
+        let file = RawFile { version: 10, block_id: 0, props_id: 0, fallback: None, names: vec![], recs };
+        for (max_items, max_geometry, whole) in [(36, 64, true), (32, 64, false), (36, 60, false)] {
+            let what = format!("{max_items} visits, {max_geometry} segments");
+            let mut builder = Builder::new(&file, &Limits { max_items, max_geometry, ..Limits::default() });
+            let items = builder.children(5, IDENTITY).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(matches!(items.as_slice(), [Item::Group(_), Item::Path(_)]), whole, "{what}: {items:?}");
+            assert_eq!(matches!(items.as_slice(), [Item::Path(_)]), !whole, "{what}: {items:?}");
+            assert_eq!(builder.notes.contains_key(ENVELOPE_PAST_LIMIT), !whole, "{what}: {:?}", builder.notes);
+            assert_eq!((builder.budget, builder.geometry), (max_items - 4, max_geometry - 4), "{what}");
+        }
     }
 
     #[test]

@@ -17,6 +17,11 @@ const TOLERANCE: f64 = 0.01;
 const HALVINGS: u8 = 6;
 /// The warning for a curve that is still outside [`TOLERANCE`] after [`HALVINGS`].
 const TOO_ROUGH: &str = "curves in perspective that need more than 64 pieces were approximated";
+/// How far the circles of a radial gradient may be from their projected shape without a warning, as a
+/// share of the largest one.
+const ROUND: f64 = 1e-3;
+/// The warning for a gradient that does not follow the projection.
+const ROUGH_GRADIENT: &str = "gradients in perspective were approximated";
 /// The warning for text in an envelope.
 pub(crate) const SLANTED_TEXT: &str = "text in perspective was slanted and scaled, without its perspective";
 
@@ -209,6 +214,31 @@ impl<'a> Bend<'a> {
         items.into_iter().filter_map(|item| self.item(item)).collect()
     }
 
+    /// `items` with only their clipping paths drawn through the projection. A clipping path that cannot
+    /// be drawn is left out with all that it clips.
+    pub(crate) fn clips_of(&mut self, items: Vec<Item>) -> Vec<Item> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Item::ClipGroup { clip, children } = item else {
+                out.push(item);
+                continue;
+            };
+            let children = self.clips_of(children);
+            if let Some(clip) = self.path(clip) {
+                out.push(Item::ClipGroup { clip, children });
+            } else {
+                self.lose();
+            }
+        }
+        out
+    }
+
+    /// Count art that cannot be drawn, with its warning.
+    fn lose(&mut self) {
+        self.lost += 1;
+        self.notes.insert("art too far outside its perspective envelope was left out");
+    }
+
     fn item(&mut self, item: Item) -> Option<Item> {
         let bent = match item {
             Item::Group(kids) => Some(Item::Group(self.items(kids))),
@@ -225,8 +255,7 @@ impl<'a> Bend<'a> {
             Item::Image(image) => self.image(image).map(Item::Image),
         };
         if bent.is_none() {
-            self.lost += 1;
-            self.notes.insert("art too far outside its perspective envelope was left out");
+            self.lose();
         }
         bent
     }
@@ -309,6 +338,10 @@ impl<'a> Bend<'a> {
 
     fn subpath(&mut self, sub: &Subpath) -> Option<Subpath> {
         let mut from = point(sub.start);
+        if sub.cubics.is_empty() {
+            // One point draws nothing, so it is no reason to leave out the rest of the path.
+            from = self.map.inside(from);
+        }
         let (start, _) = self.map.at(from)?;
         let mut cubics = Vec::with_capacity(sub.cubics.len());
         for cubic in &sub.cubics {
@@ -385,7 +418,7 @@ impl<'a> Bend<'a> {
         if !self.map.is_flat() {
             self.notes.insert(match fill {
                 Fill::Tile { .. } => "tile fills in perspective were slanted and scaled, without their perspective",
-                _ => "gradients in perspective were approximated",
+                _ => ROUGH_GRADIENT,
             });
         }
         let (Some(before), Some(after)) = (outline_bounds(from, Affine::IDENTITY), outline_bounds(to, Affine::IDENTITY)) else { return fill };
@@ -398,6 +431,15 @@ impl<'a> Bend<'a> {
                 Fill::Linear { angle: gradient_angle(axis), start: pair(start), end: pair(start + axis), stops }
             }
             Fill::Radial { cx, cy, stops } => {
+                // The document draws circles that fill half of the longer side of the outline.
+                let radius = |outline: Rect| outline.width().max(outline.height()) / 2.0;
+                let (own, drawn) = (radius(before), radius(after));
+                let [right, down] = [[own, 0.0], [0.0, own]].map(|side| point(turned(near, side)).to_vec2());
+                let round = [right.hypot(), down.hypot()].iter().all(|r| (r - drawn).abs() <= drawn * ROUND)
+                    && right.dot(down).abs() <= drawn * drawn * ROUND;
+                if self.map.from.is_some() && !round {
+                    self.notes.insert(ROUGH_GRADIENT);
+                }
                 let center = near * Point::new(before.x0 + cx * before.width(), before.y0 + cy * before.height());
                 let share = |offset: f64, span: f64| {
                     let share = offset / span;
@@ -808,6 +850,43 @@ mod tests {
         let (items, notes) = bend(&small, vec![with(xf)]);
         assert!(matches!(items.as_slice(), [Item::Path(Path { fill: Fill::None, .. })]), "{items:?}");
         assert_eq!(notes, ["tile fills were left unfilled"]);
+    }
+
+    /// A radial gradient is drawn in circles that fill the longer side of the shape's box. A stretch or a
+    /// slant makes them ellipses, and a turn that enlarges the box makes them too large.
+    #[test]
+    fn a_radial_gradient_that_is_stretched_or_slanted_warns_and_a_linear_one_does_not() {
+        let with = |fill: Fill| vec![Item::Path(Path { fill, ..square(20.0, 20.0, 20.0) })];
+        let linear = || with(Fill::Linear { angle: 0.0, start: [20.0, 30.0], end: [40.0, 30.0], stops: stops() });
+        let radial = || with(Fill::Radial { cx: 0.5, cy: 0.5, stops: stops() });
+        for (what, to, warns) in [
+            ("twice as large", [[0.0, 40.0], [80.0, 40.0], [80.0, 0.0], [0.0, 0.0]], false),
+            ("stretched", [[0.0, 20.0], [200.0, 20.0], [200.0, 0.0], [0.0, 0.0]], true),
+            ("slanted", [[0.0, 20.0], [40.0, 20.0], [60.0, 0.0], [20.0, 0.0]], true),
+            ("in a larger box after an eighth turn", [[0.0, 0.0], [40.0, 40.0], [60.0, 20.0], [20.0, -20.0]], true),
+        ] {
+            let map = Projection::new(BOX, to).expect("a parallelogram");
+            assert_eq!(bend(&map, linear()).1, Vec::<&str>::new(), "{what}");
+            assert_eq!(bend(&map, radial()).1, if warns { vec![ROUGH_GRADIENT] } else { vec![] }, "{what}");
+        }
+        // Without an envelope there is no perspective to warn about.
+        assert_eq!(bend(&Projection::flat([5.0, 0.0, 0.0, 0.0, 1.0, 0.0]), radial()).1, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn placed_text_goes_with_a_clipping_path_that_cannot_be_drawn() {
+        // The horizon is at x = 5.6.
+        let map = Projection::new(BOX, [[0.0, 100.0], [100.0, 55.0], [100.0, 45.0], [0.0, 0.0]]).expect("a convex shape");
+        let placed = || Item::Text(text(0.0, 0.0, None));
+        let clipped = |clip| Item::ClipGroup { clip, children: vec![placed()] };
+        let (mut halvings, mut step_art) = (0, 0);
+        let mut bend = Bend::new(&map, &mut halvings, &mut step_art);
+        let kept = bend.clips_of(vec![placed(), clipped(square(0.0, 25.0, 5.0)), clipped(square(20.0, 25.0, 5.0))]);
+        let [bare, Item::ClipGroup { clip, children }] = kept.as_slice() else { panic!("{kept:?}") };
+        assert!(*bare == placed() && *children == [placed()], "the text stays in its place: {kept:?}");
+        assert!(close(clip.subpaths[0].start, shown(&map, Point::new(20.0, 25.0))), "{clip:?}");
+        assert_eq!(bend.lost, 1);
+        assert_eq!(bend.notes.into_iter().collect::<Vec<_>>(), ["art too far outside its perspective envelope was left out"]);
     }
 
     fn text(width: f64, height: f64, path: Option<Subpath>) -> Text {

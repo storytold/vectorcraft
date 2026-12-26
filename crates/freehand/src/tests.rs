@@ -1104,6 +1104,20 @@ fn path_nodes_do_not_spend_the_object_budget() {
     assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read");
 }
 
+/// The square and the triangle have 7 nodes, and the outline of the envelope has 4 more.
+#[test]
+fn the_outline_of_an_envelope_does_not_spend_the_nodes_of_the_paths() {
+    let corners = [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]];
+    for version in 8..=11u8 {
+        let bytes = synth::in_perspective(&[("Path", synth::perspective_test_square())], corners, version);
+        let limits = Limits { max_nodes: 7, ..Limits::default() };
+        let doc = read(&bytes, limits).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(matches!(doc.layers[0].items.as_slice(), [Item::Group(_), Item::Path(_)]), "v{version}: {:?}", doc.layers);
+        let err = read(&bytes, Limits { max_nodes: 6, ..limits }).expect_err("one node past the limit");
+        assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read", "v{version}");
+    }
+}
+
 #[test]
 fn a_compound_path_that_names_itself_keeps_its_own_paths() {
     let doc = read(&synth::cyclic_compound(), Limits::default()).expect("a drawing");
