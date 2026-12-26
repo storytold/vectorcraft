@@ -1553,6 +1553,76 @@ fn scroll_a_short_tools_rail(size: &str) {
     assert!(last.bottom() <= proxy.top(), "the last tool {last:?} stands above Fill and Stroke {proxy:?}");
 }
 
+/// In a window too short for a docked toolbar made with New Toolbar, its command buttons and Add Tool… scroll with its
+/// tools: its first tool starts in view, scrolling to the end brings the last command button and Add Tool… into view,
+/// where a click on the command button runs its command, and scrolling back shows the first tool again. This holds at
+/// the regular and the largest Tool Icon Size.
+#[test]
+fn a_new_toolbars_command_buttons_scroll_with_its_tools_in_a_short_window() {
+    scroll_a_short_new_toolbar("regular");
+    scroll_a_short_new_toolbar("extraLarge");
+}
+
+/// [`a_new_toolbars_command_buttons_scroll_with_its_tools_in_a_short_window`] at the Tool Icon Size `size`.
+fn scroll_a_short_new_toolbar(size: &str) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
+    app.run("shape.rectangle", json!({"x": 80, "y": 50, "width": 30, "height": 30})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("prefs.set", json!({ "key": "toolIconSize", "value": size })).unwrap();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    for tool in ["artboard", "slice"] {
+        app.run("toolbar.addTool", json!({"tool": tool, "toolbar": "Mine"})).unwrap();
+    }
+    // More buttons than the window has room for, with Group as the last.
+    for command in (1..=25).map(|n| format!("select.recall{n}")).chain(["object.group".to_owned()]) {
+        app.run("toolbar.addCommand", json!({"command": command, "toolbar": "Mine"})).unwrap();
+    }
+    app.run("window.toolbar.dock", json!({"name": "Mine"})).unwrap();
+
+    let height = 560.0;
+    let nodes = settled(&mut app, &ctx, 0.0, height);
+    let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Mine")).and_then(bounds).expect("the toolbar is drawn");
+    // Where the toolbar shows its button named `label`; other panels can have a button of the same name.
+    let in_view = |nodes: &[Node], label: &str| {
+        nodes
+            .iter()
+            .filter(|n| n.role() == Role::Button && n.label() == Some(label))
+            .filter_map(bounds)
+            .find(|r| shown(r) && rail.expand(0.5).contains_rect(*r))
+    };
+    assert!(in_view(&nodes, "Artboard Tool").is_some(), "{size}: the first tool starts in view");
+    assert_eq!(in_view(&nodes, "Group"), None, "{size}: the window is too short for the last command button");
+    assert_eq!(in_view(&nodes, "Add Tool…"), None, "{size}: Add Tool… starts out of view under the command buttons");
+
+    let scroll = |app: &mut VectorcraftApp, t0: f64, by: f32| {
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, by),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        };
+        for k in 0..10 {
+            frame(app, &ctx, t0 + f64::from(k) * 0.05, vec![Event::PointerMoved(rail.center()), wheel.clone()], height);
+        }
+        settled(app, &ctx, t0 + 1.0, height)
+    };
+    let nodes = scroll(&mut app, 1.0, -400.0);
+    let group = in_view(&nodes, "Group").unwrap_or_else(|| panic!("{size}: the last command button is in view after scrolling"));
+    let add = in_view(&nodes, "Add Tool…").unwrap_or_else(|| panic!("{size}: Add Tool… is in view after scrolling"));
+    assert!(group.bottom() <= add.top(), "{size}: Add Tool… {add:?} stays under the command buttons {group:?}");
+    let selected = |app: &VectorcraftApp| app.session.active().expect("a document is open").selection.objects.len();
+    assert_eq!(selected(&app), 2);
+    click(&mut app, &ctx, 3.0, group.center(), height);
+    assert_eq!(selected(&app), 1, "{size}: a click on the button groups the two objects");
+
+    let nodes = scroll(&mut app, 4.0, 400.0);
+    assert!(in_view(&nodes, "Artboard Tool").is_some(), "{size}: scrolling back shows the first tool");
+}
+
 /// What Tool Icon Size changes in a settled frame of the Tools panel, and what it leaves alone.
 struct SizedRail {
     /// A tool's button and its glyph.

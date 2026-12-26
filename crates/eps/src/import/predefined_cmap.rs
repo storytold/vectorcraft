@@ -1,9 +1,13 @@
 //! Strings in fonts over Adobe's predefined CMaps (<https://github.com/adobe-type-tools/cmap-resources>)
 //! read as characters: the codes of a predefined Unicode CMap are the characters; those of the
 //! others map to CIDs of a character collection, whose CID → Unicode CMap gives the characters.
-//! Used by legacy `.ai` type in composite fonts and by type in CID-keyed fonts found by name.
+//! Used by legacy `.ai` type in composite fonts and by type in CID-keyed fonts found by name, also
+//! over the Identity CMaps and the file's own, whose CIDs [`cid_text`] reads. A CMap of the file that
+//! extends a predefined one takes the CIDs of its codes from a [`ParentCMap`].
 
-use craft_pdf::interpret::hayro_cmap::{BfString, CMap, CMapName, load_embedded};
+use std::rc::Rc;
+
+use craft_pdf::interpret::hayro_cmap::{BfString, CMap, CMapName, CidFamily, load_embedded};
 
 /// How a composite font's strings decode.
 #[derive(Debug)]
@@ -291,23 +295,277 @@ fn stand_in(stem: &str) -> Option<Option<(&'static str, bool)>> {
     })
 }
 
+/// Whether [`codes`] reads predefined CMap `cmap` with a carried CMap that has other characters, or
+/// other forms of them, for some codes: a [`stand_in`] other than the EUC form of the same codes. A
+/// vertical CMap read with its own horizontal one gives the same characters.
+pub(super) fn read_by_near(cmap: &str) -> bool {
+    let stem = cmap.strip_suffix("-H").or_else(|| cmap.strip_suffix("-V"));
+    matches!(stem.and_then(stand_in), Some(Some((_, false))))
+}
+
 /// Predefined CMap `cmap`'s codes to CIDs, and its character collection's CID → Unicode CMap. A
 /// vertical CMap's codes are read with its horizontal CMap when VectorCraft carries that: the two
 /// differ only in the CIDs of vertical glyph forms. A CMap VectorCraft doesn't carry is read with
 /// its [`stand_in`].
 fn cid_codes(cmap: &str) -> Option<CMapCodes> {
-    let read = |name: &str| CMap::parse(load_embedded(predefined(name)?)?, load_embedded);
     let horizontal = cmap.strip_suffix('V').map(|stem| format!("{stem}H"));
     let stem = cmap.strip_suffix("-H").or_else(|| cmap.strip_suffix("-V"));
-    let (codes, high_bit) = horizontal.iter().map(String::as_str).chain([cmap]).find_map(|n| Some((read(n)?, false))).or_else(|| {
+    let (codes, high_bit) = horizontal.iter().map(String::as_str).chain([cmap]).find_map(|n| Some((read_carried(n)?, false))).or_else(|| {
         let (name, high_bit) = stand_in(stem?).flatten()?;
-        Some((read(name)?, high_bit))
+        Some((read_carried(name)?, high_bit))
     })?;
-    let table = codes.metadata().character_collection.as_ref()?.family.ucs2_cmap()?;
-    let unicode = CMap::parse(load_embedded(table)?, load_embedded)?;
+    let unicode = cid_unicode(codes.metadata().character_collection.as_ref()?.family.ucs2_cmap()?)?;
     // A row-and-cell code read in its EUC form falls in the EUC CMap's code space.
     let space = if high_bit { stand_in(stem?).flatten().and_then(|(name, _)| code_space(name)) } else { code_space(cmap) };
     Some(CMapCodes::Cids { codes: Box::new(codes), unicode: Box::new(unicode), high_bit, space })
+}
+
+/// A predefined CMap that a CMap of the file extends with `usecmap`: its code space, and the CIDs of
+/// its codes, looked up in the CMap VectorCraft carries for it.
+pub(super) struct ParentCMap {
+    /// The carried CMap; `None` when no carried CMap has its CIDs.
+    cids: Option<Rc<CMap>>,
+    form: CodeForm,
+    unicode: Option<Unicode>,
+    /// Whether the carried CMap gives each code the CID its own CMap file gives it.
+    exact: bool,
+    space: CodeSpace,
+    family: Option<CidFamily>,
+}
+
+/// How a predefined CMap's codes are looked up in the carried CMap that reads them.
+#[derive(Clone, Copy)]
+enum CodeForm {
+    /// As they are.
+    Same,
+    /// With the high bit of both bytes set (a row-and-cell code in its EUC form).
+    HighBit,
+    /// As the UTF-16 form of the character they encode.
+    Unicode(Unicode),
+}
+
+impl ParentCMap {
+    /// Predefined CMap `cmap`; `read` gives the carried CMap of a name. `None` when `cmap` isn't the
+    /// name of a predefined CMap whose code space is known.
+    pub(super) fn new(cmap: &str, read: impl FnOnce(&str) -> Option<Rc<CMap>>) -> Option<Self> {
+        let space = parent_space(cmap)?;
+        let (cids, form, exact) = match carried(cmap) {
+            Some((name, form, exact)) => (read(&name), form, exact),
+            None => (None, CodeForm::Same, true),
+        };
+        let family = match &cids {
+            Some(cids) => cids.metadata().character_collection.as_ref().map(|c| c.family.clone()),
+            None => uncarried_family(cmap),
+        };
+        Some(Self { cids, form, unicode: unicode_cmap(cmap), exact, space, family })
+    }
+
+    /// Whether the CIDs it gives are the predefined CMap's own, not those of a stand-in that has
+    /// another form of some characters.
+    pub(super) fn exact(&self) -> bool {
+        self.exact
+    }
+
+    /// The character encoded by a code of `len` bytes with value `code`.
+    pub(super) fn character(&self, code: u32, len: usize) -> Option<char> {
+        unicode_char(self.unicode?, code, len)
+    }
+
+    /// The ranges of its code space, each the bounds of a code's bytes.
+    pub(super) fn ranges(&self) -> impl Iterator<Item = Vec<(u8, u8)>> {
+        self.space.iter().map(|(lo, hi)| lo.iter().copied().zip(hi.iter().copied()).collect())
+    }
+
+    /// The CID of the code of `len` bytes whose value is `code`: that of its character mapping, else
+    /// of its notdef mapping. The notdef mappings of the predefined CMaps are those of the codes below
+    /// 0x20, which have no character mapping.
+    pub(super) fn cid(&self, code: u32, len: usize) -> Option<u32> {
+        if !self.has_code(code, len) {
+            return None;
+        }
+        let (code, len) = match self.form {
+            CodeForm::Same => (code, len),
+            CodeForm::HighBit => (code | 0x8080, len),
+            CodeForm::Unicode(form) => utf16_code(form, code, len)?,
+        };
+        self.cids.as_ref()?.lookup_cid_code(code, u8::try_from(len).ok()?)
+    }
+
+    /// Whether a lookup miss for this code leaves its CID unknown.
+    pub(super) fn unread(&self, code: u32, len: usize) -> bool {
+        (self.cids.is_none() || !self.exact) && self.has_code(code, len)
+    }
+
+    /// Whether its code space has the code of `len` bytes whose value is `code`.
+    fn has_code(&self, code: u32, len: usize) -> bool {
+        let bytes = code.to_be_bytes();
+        let Some(bytes) = bytes.len().checked_sub(len).and_then(|at| bytes.get(at..)) else { return false };
+        self.space.iter().any(|(lo, hi)| lo.len() == len && lo.iter().zip(*hi).zip(bytes).all(|((lo, hi), b)| (lo..=hi).contains(&b)))
+    }
+
+    /// The character collection of its CIDs.
+    pub(super) fn family(&self) -> Option<CidFamily> {
+        self.family.clone()
+    }
+}
+
+/// The character collection of predefined CMap `cmap` when no carried CMap has its CIDs; `None` for
+/// one of a collection without a carried CID → Unicode CMap (Adobe-Japan2, Adobe-KR).
+fn uncarried_family(cmap: &str) -> Option<CidFamily> {
+    match cmap.strip_suffix("-H").or_else(|| cmap.strip_suffix("-V"))? {
+        "GBT" | "GBT-EUC" | "GBTpc-EUC" => Some(CidFamily::AdobeGB1),
+        "CNS2" => Some(CidFamily::AdobeCNS1),
+        "KSC-Johab" => Some(CidFamily::AdobeKorea1),
+        _ => None,
+    }
+}
+
+/// The code of `len` bytes with value `code` in Unicode form `form`, as the UTF-16 code of its
+/// character: its value and its length in bytes. `None` when it encodes no character.
+fn utf16_code(form: Unicode, code: u32, len: usize) -> Option<(u32, usize)> {
+    if form == Unicode::Utf16 {
+        return Some((code, len));
+    }
+    let c = unicode_char(form, code, len)?;
+    let mut units = [0; 2];
+    let units = c.encode_utf16(&mut units);
+    Some((units.iter().fold(0, |code, &unit| (code << 16) | u32::from(unit)), 2 * units.len()))
+}
+
+/// The character encoded by a single code in Unicode form `form`.
+fn unicode_char(form: Unicode, code: u32, len: usize) -> Option<char> {
+    match form {
+        Unicode::Utf16 => match len {
+            2 => char::from_u32(code),
+            4 => char::decode_utf16([(code >> 16) as u16, code as u16]).next()?.ok().filter(|c| c.len_utf16() == 2),
+            _ => None,
+        },
+        Unicode::Utf8 => {
+            let bytes = code.to_be_bytes();
+            let bytes = bytes.get(bytes.len().checked_sub(len)?..)?;
+            std::str::from_utf8(bytes).ok()?.chars().next().filter(|c| c.len_utf8() == len)
+        }
+        Unicode::Utf32 => char::from_u32(code),
+    }
+}
+
+/// The name of the carried CMap with the CIDs of predefined CMap `cmap`, and the form its codes have
+/// there: `cmap` itself, the horizontal CMap of a vertical one, or its stand-in (the UTF-16 CMap of
+/// the same character collection for a Unicode CMap, or the half-width UCS-2 one for a half-width
+/// CMap, else its [`stand_in`]), the vertical one for a vertical CMap. With whether it gives each
+/// code the CID `cmap` gives it, which the encoding forms of one Unicode CMap and the row-and-cell
+/// forms of an EUC CMap do; the others have another form of some characters.
+fn carried(cmap: &str) -> Option<(String, CodeForm, bool)> {
+    let in_the_app = |name: String| Some(name).filter(|name| predefined(name).is_some());
+    if let Some(name) = in_the_app(cmap.to_string()) {
+        return Some((name, CodeForm::Same, true));
+    }
+    let horizontal = cmap.strip_suffix('V').map(|stem| format!("{stem}H"));
+    if let Some(name) = horizontal.and_then(in_the_app) {
+        return Some((name, CodeForm::Same, false));
+    }
+    let (name, form, exact) = match unicode_cmap(cmap) {
+        Some(form) => {
+            let (name, exact) = match cmap.split('-').next()? {
+                "UniJIS" => ("UniJIS-UTF16-H", true),
+                "UniJISPro" if cmap.contains("-UCS2-HW") => ("UniJIS-UCS2-HW-H", false),
+                "UniJISPro" | "UniJIS2004" | "UniJISX0213" | "UniJISX02132004" => ("UniJIS-UTF16-H", false),
+                "UniGB" => ("UniGB-UTF16-H", true),
+                "UniCNS" => ("UniCNS-UTF16-H", true),
+                "UniKS" => ("UniKS-UTF16-H", true),
+                // Adobe-Japan2 and Adobe-KR: VectorCraft carries no CMap to their CIDs.
+                _ => return None,
+            };
+            (name, CodeForm::Unicode(form), exact)
+        }
+        None => {
+            let (name, high_bit) = stand_in(cmap.strip_suffix("-H").or_else(|| cmap.strip_suffix("-V"))?).flatten()?;
+            (name, if high_bit { CodeForm::HighBit } else { CodeForm::Same }, high_bit)
+        }
+    };
+    let down = name.strip_suffix('H').filter(|_| vertical(cmap)).and_then(|stem| in_the_app(format!("{stem}V")));
+    Some((down.unwrap_or_else(|| name.to_string()), form, exact))
+}
+
+/// The code space of predefined CMap `cmap` as its own CMap file gives it, the Unicode and
+/// row-and-cell CMaps included ([`code_space`] has the others).
+fn parent_space(cmap: &str) -> Option<CodeSpace> {
+    const UCS2: CodeSpace = &[(b"\x00\x00", b"\xd7\xff"), (b"\xe0\x00", b"\xff\xff")];
+    const UTF16: CodeSpace = &[(b"\x00\x00", b"\xd7\xff"), (b"\xd8\x00\xdc\x00", b"\xdb\xff\xdf\xff"), (b"\xe0\x00", b"\xff\xff")];
+    const UTF8: CodeSpace =
+        &[(b"\x00", b"\x7f"), (b"\xc0\x80", b"\xdf\xbf"), (b"\xe0\x80\x80", b"\xef\xbf\xbf"), (b"\xf0\x80\x80\x80", b"\xf7\xbf\xbf\xbf")];
+    const UTF32: CodeSpace = &[(b"\x00\x00\x00\x00", b"\x00\x10\xff\xff")];
+    match unicode_cmap(cmap) {
+        Some(Unicode::Utf16) if cmap.contains("-UCS2") => Some(UCS2),
+        Some(Unicode::Utf16) => Some(UTF16),
+        Some(Unicode::Utf8) => Some(UTF8),
+        Some(Unicode::Utf32) => Some(UTF32),
+        None => {
+            let stem = cmap.strip_suffix("-H").or_else(|| cmap.strip_suffix("-V")).unwrap_or(cmap);
+            match stand_in(stem) {
+                Some(Some((_, true))) => code_space("H"),
+                _ => code_space(cmap),
+            }
+        }
+    }
+}
+
+/// The CMap VectorCraft carries as `name`.
+pub(super) fn read_carried(name: &str) -> Option<CMap> {
+    CMap::parse(load_embedded(predefined(name)?)?, load_embedded)
+}
+
+/// The CID → Unicode CMap `table` of a character collection ([`CidFamily::ucs2_cmap`]).
+pub(super) fn cid_unicode(table: CMapName<'static>) -> Option<CMap> {
+    CMap::parse(load_embedded(table)?, load_embedded)
+}
+
+/// The characters CID `cid` stands for in its character collection's CID → Unicode CMap
+/// `unicode`; `None` when it stands for none, or for a private-use character only. An accent on
+/// its own, which the CMap gives as a combining mark, is the character that takes a space of its
+/// own.
+pub(super) fn cid_text(unicode: &CMap, cid: u32) -> Option<String> {
+    let text: String = match unicode.lookup_bf_string(cid)? {
+        BfString::Char(c) => String::from(match c {
+            '\u{300}' => '`',
+            '\u{301}' => '´',
+            '\u{302}' => 'ˆ',
+            '\u{303}' => '~',
+            '\u{304}' => '¯',
+            '\u{305}' => '‾',
+            '\u{306}' => '˘',
+            '\u{307}' => '˙',
+            '\u{308}' => '¨',
+            '\u{30a}' => '˚',
+            '\u{30b}' => '˝',
+            '\u{30c}' => 'ˇ',
+            '\u{328}' => '˛',
+            c => c,
+        }),
+        BfString::String(s) => s,
+    };
+    // Private-use characters say nothing in another font: some CIDs have only one, others one
+    // before the characters it says how to join (U+F862).
+    let private = |c: char| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..);
+    let text: String = text.chars().filter(|&c| c != char::REPLACEMENT_CHARACTER && !c.is_control() && !private(c)).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The character collection of the CIDFonts that PostScript printers and PDF readers have
+/// installed, which files name without carrying them: the Japanese ones of Adobe Technical Note
+/// #5014 (appendix A.2, <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5014.CIDFont_Spec.pdf>)
+/// and those of the Asian font packs, as ReportLab lists them
+/// (<https://sources.debian.org/data/main/p/python-reportlab/1.13-1/pdfbase/_cidfontdata.py>).
+/// `None` for other names.
+pub(super) fn known_cid_font(name: &str) -> Option<CidFamily> {
+    Some(match name {
+        "Ryumin-Light" | "GothicBBB-Medium" | "HeiseiMin-W3" | "HeiseiKakuGo-W5" => CidFamily::AdobeJapan1,
+        "STSong-Light" => CidFamily::AdobeGB1,
+        "MSung-Light" | "MHei-Medium" => CidFamily::AdobeCNS1,
+        // Files spell the second name both ways.
+        "HYSMyeongJo-Medium" | "HYGoThic-Medium" | "HYGothic-Medium" => CidFamily::AdobeKorea1,
+        _ => return None,
+    })
 }
 
 /// The code space of predefined CMap `cmap`, as Adobe's CMap files give it

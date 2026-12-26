@@ -49,10 +49,11 @@ mod ppd;
 mod print;
 mod ps;
 mod scene;
+mod symbol_guides;
 mod tiff;
 
 pub use ai_editing::{
-    AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, CREATOR_VERSION_14, EpsEditingData, eps_editing_data, export_ai_editing,
+    AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing,
     private_data as ai_private_data,
 };
 #[cfg(any(test, feature = "work-count"))]
@@ -64,9 +65,9 @@ pub use import::{
     import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, page,
     page_widths_note,
 };
-pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
+pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
-pub use print::{DataFormat, PrintFonts, PrintJob, PrintPage, print};
+pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print};
 
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;

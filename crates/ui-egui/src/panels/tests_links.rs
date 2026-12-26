@@ -296,6 +296,7 @@ fn frames_that_fetch_nothing_reuse_the_cached_rows() {
     assert!(std::sync::Arc::ptr_eq(&first, &cache(&h)), "a frame that fetches nothing stores no new cache");
     assert!(shown(&h, "linked.png") && shown(&h, "40 × 20 px"));
     let start = now(&h);
+    #[allow(clippy::while_float, reason = "each step moves the window's clock on")]
     while now(&h) - start <= 2.1 {
         h.step();
     }
@@ -963,6 +964,62 @@ fn placement_options_dialog_applies_to_the_ids_it_was_given() {
     answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
     assert_eq!(preserve_of(&mut app, second), json!("fit"));
     assert_eq!(preserve_of(&mut app, first), json!("fill"), "the selected image keeps its options");
+}
+
+/// Placement Options opened on images whose options differ: OK sets only the fields picked in the dialog, and each
+/// image keeps its own values for the others. Bounds, which has nothing to align or clip, keeps each image's alignment
+/// and clip, and OK with nothing picked changes nothing.
+#[test]
+fn placement_options_dialog_keeps_the_options_that_differ() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-mixed");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("links.placementOptions", json!({"ids": [first], "align": "topLeft"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "align": "bottomRight", "clip": true})).unwrap();
+    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let undo = steps(&app);
+    let answer = |app: &mut VectorcraftApp, fields: &[(&str, serde_json::Value)]| {
+        app.run("ui.placementOptionsDialog", json!({"ids": [first, second]})).unwrap();
+        let open = open_dialogs(app);
+        assert_eq!(open.len(), 1, "the dialog is open");
+        let journal = app.session.journal.len();
+        answer_dialog(app, open[0].id, fields, true);
+        assert!(open_dialogs(app).is_empty(), "OK closes the dialog");
+        if fields.is_empty() {
+            assert_eq!(app.session.journal.len(), journal, "no command runs, so none is recorded");
+        }
+        [first, second].map(|id| app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"].clone())
+    };
+
+    let own = [json!({"preserve": "fill", "align": "topLeft", "clip": false}), json!({"preserve": "bounds", "align": "bottomRight", "clip": true})];
+    assert_eq!(answer(&mut app, &[]), own, "nothing was picked");
+    assert_eq!(steps(&app), undo, "nothing to undo");
+
+    let bounds = [json!({"preserve": "bounds", "align": "topLeft", "clip": false}), own[1].clone()];
+    assert_eq!(answer(&mut app, &[("preserve", json!("bounds"))]), bounds, "Bounds keeps each alignment and clip");
+    assert_eq!(steps(&app), undo + 1, "one undo step");
+
+    app.run("edit.undo", json!({})).unwrap();
+    let top = [json!({"preserve": "fill", "align": "top", "clip": false}), json!({"preserve": "bounds", "align": "top", "clip": true})];
+    assert_eq!(answer(&mut app, &[("align", json!(1))]), top, "only the alignment was picked");
+
+    app.run("ui.placementOptionsDialog", json!({"ids": [first, second]})).unwrap();
+    let fields = json!([{"field": "preserve", "value": "bounds"}, {"field": "align", "value": 0}]);
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"fields": fields}));
+    assert_eq!(r["ok"], false, "`align` takes no input with Bounds set in the same request: {r}");
+}
+
+/// An alignment and a clip picked before Bounds are not saved: the two fields take no input with it.
+#[test]
+fn placement_options_dialog_with_bounds_keeps_the_alignment_and_the_clip() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-bounds");
+    let (mut app, first, _) = two_links(&dir);
+    app.run("ui.placementOptionsDialog", json!({"ids": [first]})).unwrap();
+    let open = open_dialogs(&app);
+    answer_dialog(&mut app, open[0].id, &[("align", json!(0)), ("clip", json!(true)), ("preserve", json!("bounds"))], true);
+    let placement = app.run("links.placementOptions", json!({"ids": [first]})).unwrap()["placement"].clone();
+    assert_eq!(placement, json!({"preserve": "bounds", "align": "center", "clip": false}));
 }
 
 #[test]
@@ -1669,6 +1726,37 @@ fn unembed_asks_before_an_added_extension_replaces_a_file() {
         let info = app.run("links.info", json!({"id": embedded})).unwrap();
         assert_eq!(info["path"].as_str(), proceed.then_some(there.as_str()), "{}", app.ui.status);
         assert_eq!(std::fs::read(&there).unwrap() == b"another file", !proceed);
+    }
+}
+
+/// The replace question's OK writes nothing when, while it was open, an undo went to other art or the
+/// image was replaced by one of another format, whose file has another name.
+#[test]
+fn unembed_writes_nothing_when_the_image_changes_under_its_replace_question() {
+    use crate::tests::picks::{answer_replace, poll, replace_asked, scripted};
+    let undo = "Choose the command again after Undo, Redo or a canceled edit.";
+    for (name, says) in [("undo", undo), ("format", "The image changed: choose Unembed again")] {
+        let dir = Folder::new(&format!("unembed-replace-{name}"));
+        let (mut app, _, embedded) = app(&dir);
+        let there = dir.file("photo.png", b"another file");
+        let jpeg = dir.0.join("replacement.jpg").to_string_lossy().into_owned();
+        app.session.execute("document.export", &json!({"format": "jpg", "path": jpeg})).unwrap();
+        app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        let picker = scripted(&mut app);
+        super::links::unembed(&mut app, embedded, "embedded.png").unwrap();
+        picker.answer_saved(dir.0.join("photo").to_str().unwrap(), None);
+        poll(&mut app, &crate::testing::ui_context());
+        assert_eq!(replace_asked(&app).as_deref(), Some("photo.png"), "{name}");
+        if name == "undo" {
+            app.session.execute("edit.undo", &json!({})).unwrap();
+        } else {
+            app.session.execute("links.relink", &json!({"ids": [embedded], "path": jpeg})).unwrap();
+            app.session.execute("links.embed", &json!({"ids": [embedded]})).unwrap();
+        }
+        answer_replace(&mut app, true);
+        assert_eq!(app.ui.status, says, "{name}");
+        assert_eq!(std::fs::read(&there).unwrap(), b"another file", "{name}");
+        assert!(!dir.0.join("photo.jpg").exists(), "{name}");
     }
 }
 

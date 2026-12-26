@@ -2175,6 +2175,32 @@ fn installing_a_plugin_keeps_what_is_kept_for_other_objects() {
     assert!(Arc::ptr_eq(&before.1, &after.1), "the group's art is kept");
 }
 
+/// The image of a Rasterize effect around a guide that the view hides follows the plug-ins installed: in
+/// the next frame it holds the larger shape that the plug-in installed again draws.
+#[test]
+fn a_rasterize_image_beside_a_hidden_guide_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    use craft_geom::shapes::rectangle;
+    const ID: &str = "test.render.guided";
+    let mut d = Document::new(200.0, 100.0);
+    let plugin = effect(&format!("plugin.{ID}"), serde_json::json!({}));
+    let square = filled(&mut d, rectangle(Rect::new(20.0, 30.0, 60.0, 70.0)), Paint::solid(Color::BLACK), vec![plugin]);
+    let mut guide = filled(&mut d, rectangle(Rect::new(180.0, 10.0, 190.0, 20.0)), Paint::solid(Color::BLACK), vec![]);
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+    *is_guide = true;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(guide)]);
+    group.appearance.effects.push(effect("rasterize", serde_json::json!({"background": "white"})));
+    let d = with_art(d, vec![group]);
+    let opts = RenderOptions { background: None, hide_guides: true, ..Default::default() };
+    let mut r = Renderer::new();
+    install_shape(ID, &triangle(30.0, 40.0, 30.0));
+    let drawn = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+    assert_eq!(drawn.pixel(90, 45)[3], 0, "the image ends at x 60");
+    install_shape(ID, &triangle(30.0, 40.0, 120.0));
+    let drawn = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+    assert_eq!(drawn.pixel(90, 45)[3], 255, "the image holds the larger triangle");
+}
+
 /// The art drawn for an object's effects follows the plug-ins installed: in the next frame, a group
 /// with a plug-in effect, the same group feathered (Feather clips to the art's outline), a group
 /// with a Transform effect holding a square with a plug-in effect, an

@@ -351,7 +351,9 @@ fn the_quit_prompt_names_the_font_once_the_file_is_written() {
     assert!(matches!(app.close_decision(), CloseDecision::Hold));
     app.now_override = Some(2.0 * export_progress::DELAY);
     frame(&mut app);
-    assert!(prompt_message(&app).contains("a.vectorcraft"), "{}", prompt_message(&app));
+    // The document has its new file's name once the file is written.
+    let title = app.session.active().unwrap().title();
+    assert!(prompt_message(&app).contains(&title), "{title:?} in {}", prompt_message(&app));
     gate.open();
     background::wait_until(&mut app, |_| false);
     frame(&mut app);
@@ -490,6 +492,77 @@ fn a_control_clients_quit_replies_once_the_file_is_written() {
     assert!(waited.get(), "the request waited for the file");
     assert_eq!(r["result"], Value::Null, "{r}");
     assert_eq!((app.ui.status.as_str(), written(&files)), ("quit", vec![A.to_string()]));
+}
+
+/// A control client's close of another document does not take the place of a Quit whose Save answer is written, but
+/// whose document's export asks about replacing files.
+#[test]
+fn a_control_clients_close_keeps_a_quit_that_a_replace_question_holds() {
+    use crate::dialogs::confirm::{REPLACE_FILES, ask_replace_files};
+    let (mut app, held, saving) = answered_save("app.quit");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    let other = app.session.active().unwrap().uid;
+    let export = move |app: &mut VectorcraftApp| {
+        ask_replace_files(app, saving, &["/docs/Box.usda".to_string()], &[], "", "edit.undo", json!({}));
+        Ok(json!({}))
+    };
+    background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting docs".into(), export).unwrap();
+    held.open();
+    app.ui.answering_control = true;
+    let r = app.run("file.close", json!({})).unwrap();
+    app.ui.answering_control = false;
+    assert_eq!(r, json!({"pending": REPLACE_FILES}));
+    super::picks::answer_replace(&mut app, false);
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(uids(&app), [other], "the Quit closed the saved document");
+    assert!(asks_to_save(&app), "and went on to the next one");
+}
+
+/// A control client that answers a replace question can close the document before the next frame.
+#[test]
+fn a_control_clients_close_follows_its_answer_to_a_replace_question() {
+    use crate::dialogs::confirm::{REPLACE_FILES, ReplaceFilesPrompt, ask_replace_files};
+    let (mut app, _) = app(Gate::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let doc = app.session.active().unwrap().uid;
+    ask_replace_files(&mut app, doc, &["/docs/Box.usda".to_string()], &[], "", "edit.undo", json!({}));
+    app.ui.answering_control = true;
+    assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": REPLACE_FILES}));
+    assert!(uids(&app).contains(&doc));
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.dialogs().unwrap().with(|h| h.cancel::<ReplaceFilesPrompt>(&ctx)));
+    app.run("file.close", json!({})).unwrap();
+    app.ui.answering_control = false;
+    assert!(!uids(&app).contains(&doc), "the question has its answer");
+}
+
+/// Quit does not go through before the message about an export that failed under its prompt has shown.
+#[test]
+fn a_message_behind_the_prompt_shows_before_the_app_quits() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    start_save(&mut app, A);
+    let export = |app: &mut VectorcraftApp| {
+        crate::dialogs::confirm::tell(app, "Can't export", "disk full");
+        Ok(json!({}))
+    };
+    background::queue(&mut app, background::Waits::All, background::Kind::Export, "Exporting docs".into(), export).unwrap();
+    app.run("app.quit", json!({})).unwrap();
+    age(&mut app);
+    frame(&mut app);
+    assert!(prompt_open(&app));
+    // The save's result starts the queued export in the frame that dismisses the prompt.
+    gate.open();
+    background::wait_until(&mut app, |_| false);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.dialogs().unwrap().with(|h| h.is_open::<crate::dialogs::confirm::Message>()));
+    assert_ne!(app.ui.status, "quit");
+    close_dialogs(&mut app);
+    frame(&mut app);
+    assert_eq!(app.ui.status, "quit");
 }
 
 /// Work that takes long shows the prompt. Cancel gives up the close while the save goes on.
@@ -1214,6 +1287,133 @@ fn save_pressed_twice_during_a_save_runs_once_more() {
     let nodes = nodes(&files);
     assert_eq!(nodes[2], nodes[1] + 2);
     assert!(!app.session.active().unwrap().is_dirty(), "{}", app.ui.status);
+}
+
+/// A person's Close All counts for a document that a saved step closes too, whichever came first: the document can be
+/// reopened. Once the person cancels it, the document closes for the step alone.
+#[test]
+fn a_persons_close_all_counts_beside_a_saved_steps_close() {
+    for (person_first, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        let saving = start_save(&mut app, A);
+        let mut waits = |by_person: bool| {
+            let r = if by_person { app.run("file.closeAll", json!({})) } else { app.replay("file.close", json!({"index": 0})) };
+            assert_eq!(r.unwrap(), json!({"pending": "saving"}));
+        };
+        waits(person_first);
+        waits(!person_first);
+        if cancel {
+            // The prompt is about the Close All first.
+            age(&mut app);
+            frame(&mut app);
+            press(&mut app, PromptChoice::Cancel);
+        }
+        release(&mut app, &gate);
+        assert!(uids(&app).is_empty());
+        let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+        let kept = if cancel { vec![] } else { vec![saving] };
+        assert_eq!(listed, kept, "person first: {person_first}, canceled: {cancel}");
+    }
+}
+
+/// A document that nothing holds closes at once for a saved step, and it is listed when a person's Close All that waits
+/// for another one would close it too. Once the person cancels the Close All, the step's close is the step's.
+#[test]
+fn a_saved_steps_close_at_once_counts_as_a_waiting_close_alls() {
+    for cancel in [false, true] {
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let free = app.session.active().unwrap().uid;
+        let saving = start_save(&mut app, A);
+        assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+        if cancel {
+            age(&mut app);
+            frame(&mut app);
+            press(&mut app, PromptChoice::Cancel);
+        }
+        let closed = app.replay("file.close", json!({"index": 0})).unwrap();
+        assert!(closed.get("pending").is_none(), "{closed}");
+        assert_eq!(uids(&app), [saving]);
+        release(&mut app, &gate);
+        let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+        assert_eq!(listed, if cancel { vec![] } else { vec![saving, free] }, "canceled: {cancel}");
+    }
+}
+
+/// A control request's Close All waits for the files and closes everything before a person's Close All goes on. The
+/// documents are listed as the person's.
+#[test]
+fn a_requests_close_all_counts_as_a_waiting_close_alls() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let free = app.session.active().unwrap().uid;
+    let saving = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    gate.open();
+    crate::file_asks::as_automated(&mut app, true, |app| app.run("file.closeAll", json!({}))).unwrap();
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [saving, free]);
+}
+
+/// The document in front when a person asked for Close All is listed first, also when a saved step's close of it goes on
+/// before the Close All does.
+#[test]
+fn a_close_all_that_waits_lists_the_front_document_first() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let behind = app.session.active().unwrap().uid;
+    let front = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    assert_eq!(app.replay("file.close", json!({"index": 1})).unwrap(), json!({"pending": "saving"}));
+    release(&mut app, &gate);
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [front, behind]);
+}
+
+/// The document in front that the person closes on its own while their Close All waits is listed first too.
+#[test]
+fn a_close_beside_a_waiting_close_all_keeps_its_place() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    let saving = start_save(&mut app, A);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let front = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    app.run("file.close", json!({"index": 1})).unwrap();
+    assert_eq!(uids(&app), [saving]);
+    release(&mut app, &gate);
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [front, saving]);
+}
+
+/// A document opened while a Close All waits counts as in front of the others, and each goes back to the place its tab
+/// had when they closed.
+#[test]
+fn a_close_all_that_waits_takes_the_tabs_as_they_are_when_it_goes_on() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let first = app.session.active().unwrap().uid;
+    let saving = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let opened = app.session.active().unwrap().uid;
+    app.run("document.move", json!({"from": 0, "to": 1})).unwrap();
+    assert_eq!(uids(&app), [saving, first, opened]);
+    release(&mut app, &gate);
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [opened, saving, first]);
+    for _ in 0..3 {
+        app.run("file.reopenClosed", json!({})).unwrap();
+    }
+    assert_eq!(uids(&app), [saving, first, opened]);
 }
 
 /// Cancel Save drops the save that waits, too, and the document can be saved again.

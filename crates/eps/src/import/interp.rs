@@ -67,7 +67,7 @@ const fn max_live() -> usize {
 /// The most memory (bytes) the strings, arrays, dictionaries and graphics states a program holds
 /// take at one time: [`LIVE_LIMIT`] of this thread.
 #[cfg(test)]
-fn max_live() -> usize {
+pub(crate) fn max_live() -> usize {
     LIVE_LIMIT.get()
 }
 
@@ -87,8 +87,19 @@ pub(crate) fn with_live_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
 /// More operations a file may run for each byte of its program: a large file that draws a lot
 /// runs proportionally more, and stays bounded by its length.
 const OPS_PER_BYTE: u64 = 64;
-/// Deepest procedure nesting.
-const MAX_DEPTH: u32 = 400;
+/// Deepest procedure nesting, where the stack has room for it ([`Interp::stack_room`]).
+pub(super) const MAX_DEPTH: u32 = 400;
+/// Most operators other than the control ones ([`is_control`]) that may run procedures inside one
+/// another on the caller's thread. The engine that runs the web app keeps part of each level on a
+/// stack of its own, which can't be measured: a `kshow`, its procedure and the name that runs it
+/// take 17 kB together, 24 of them about 400 kB.
+pub(super) const MAX_NESTED_OPS: u32 = 24;
+/// Most stack (bytes) nested procedures may take on the caller's thread, whose stack may be 1 MB
+/// (the web's only one). A level takes 0.5 to 5.6 kB, by the operator that runs the procedure.
+pub(super) const STACK_ROOM: usize = 384 << 10;
+/// Most stack (bytes) nested procedures may take on a thread with a deep stack
+/// ([`vectorcraft_text::with_deep_stack`], 16 MB): the rest is left for what the innermost one runs.
+pub(super) const DEEP_STACK_ROOM: usize = 12 << 20;
 /// Most operands on the stack.
 const MAX_STACK: usize = 100_000;
 /// Largest array, string or dictionary a program may make.
@@ -104,13 +115,26 @@ const MAX_READONLY: usize = 1 << 16;
 /// their own, as large ([`max_live`]).
 const MAX_MEMORY: usize = 1 << 30;
 
+/// Whether `op` is a control operator: a level through one takes about 1 kB of stack, as a call does.
+fn is_control(op: Op) -> bool {
+    matches!(op, Op::Exec | Op::If | Op::IfElse | Op::For | Op::Repeat | Op::Loop | Op::Forall | Op::Stopped)
+}
+
+/// Where the stack of this thread has grown to: the address of a value on it.
+#[inline(never)]
+fn stack_address() -> usize {
+    let here = 0u8;
+    std::ptr::from_ref(std::hint::black_box(&here)).addr()
+}
+
 pub(crate) struct Interp<'a> {
     /// The list of the arrays and dictionaries made since this started ([`super::obj::track`]).
     made: u64,
     /// The bytes of the strings, arrays and dictionaries alive on this thread when this started
     /// ([`super::obj::live_bytes`]).
     live_before: usize,
-    /// The names the scanner made that the program can keep ([`Interp::count_name`]).
+    /// The names the scanner made that the program can keep ([`Interp::count_name`]), and those of the
+    /// inks of its color spaces ([`Interp::hold_name`]).
     names_scanned: super::obj::Names,
     /// The program's own file, one object whatever number of times `currentfile` gives it.
     pub program_file: Rc<RefCell<Stream>>,
@@ -132,6 +156,13 @@ pub(crate) struct Interp<'a> {
     /// Resources by category (`defineresource`).
     resources: DictRef,
     pub(super) depth: u32,
+    /// The operators running now other than the control ones ([`is_control`]).
+    nested_ops: u32,
+    /// Where the stack was when this was made ([`stack_address`]).
+    stack_start: usize,
+    /// Most stack (bytes) nested procedures may take from there: [`STACK_ROOM`], or
+    /// [`DEEP_STACK_ROOM`] where there is that much.
+    pub(super) stack_room: usize,
     ops: u64,
     /// Most operations this program may run: [`MAX_OPS`] and [`OPS_PER_BYTE`] for each byte.
     max_ops: u64,
@@ -175,11 +206,14 @@ pub(crate) struct Interp<'a> {
     /// What the `CharStrings` dictionaries of the fonts the file only names are copied from, by the installed font they are
     /// set in and the names they can have (see `text`).
     pub char_strings: HashMap<(Option<u32>, super::text::GlyphNames), Dict>,
-    /// The CIDFonts a FontSet's Compact Font Format data defined, by their dictionaries: the
-    /// data and the font's index in it (see `cid`).
+    /// The CIDFonts a FontSet's Compact Font Format data defined, by the dictionary that stands for
+    /// the data in theirs: the data and the font's index in it (see `cid`).
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,
     /// The decrypted subroutines of Type 0 CIDFonts (see `cid`).
     pub cid_subrs: super::cid::CidSubrs,
+    /// The character collections of the CIDFonts the file only names, by name, and the CID →
+    /// Unicode CMaps read for them (see `cid`).
+    pub cid_collections: super::cid::Collections,
     /// The font number `usefont` gave the CMap mappings that follow.
     pub cmap_font: i64,
     /// The predefined CMaps type was set in so far, by name, with how their strings decode
@@ -200,7 +234,7 @@ pub(crate) struct Interp<'a> {
     /// One of VectorCraft's own writers wrote the program. It writes `Interpolate false` for the
     /// document's pixelated images and nothing for the others, so an image without the entry is
     /// smoothed, as it was in the document.
-    pub own_file: bool,
+    pub own_writer: bool,
     /// Procedures that are read-only: those `bind` went into inside another procedure, and those
     /// given to `readonly`, `executeonly` or `noaccess`. `bind` leaves them alone (PLRM 3rd ed.,
     /// `bind` in chapter 8), so a procedure bound when it was defined keeps the names it didn't
@@ -384,6 +418,9 @@ impl<'a> Interp<'a> {
             fonts,
             resources,
             depth: 0,
+            nested_ops: 0,
+            stack_start: stack_address(),
+            stack_room: STACK_ROOM,
             ops: 0,
             max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
@@ -403,6 +440,7 @@ impl<'a> Interp<'a> {
             char_strings: HashMap::new(),
             cff: vec![],
             cid_subrs: vec![],
+            cid_collections: super::cid::Collections::default(),
             cmap_font: 0,
             predefined_cmaps: vec![],
             kshow_font: None,
@@ -412,7 +450,7 @@ impl<'a> Interp<'a> {
             saved: vec![],
             out,
             illustrator: false,
-            own_file: false,
+            own_writer: false,
             readonly: HashSet::new(),
             own_strings,
         }
@@ -715,7 +753,7 @@ impl<'a> Interp<'a> {
     /// Count one operation, and check what the program holds by then: the entries and elements made
     /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
     /// [`Self::alloc`].
-    fn tick(&mut self) -> Res {
+    pub(super) fn tick(&mut self) -> Res {
         if self.holds_too_much() {
             // Names the program dropped can still count. A program near the limit can sweep them
             // over and over, so the work is charged.
@@ -728,8 +766,13 @@ impl<'a> Interp<'a> {
         self.spend(1)
     }
 
+    /// The memory (bytes) of what the program holds now.
+    fn held(&self) -> usize {
+        super::obj::live_bytes().saturating_sub(self.live_before)
+    }
+
     fn holds_too_much(&self) -> bool {
-        super::obj::live_bytes().saturating_sub(self.live_before) > max_live()
+        self.held() > if self.sparing { max_live() / 2 } else { max_live() }
     }
 
     /// Charge for work on `n` bytes or objects in one operator: one operation per 256, as `search`
@@ -788,7 +831,9 @@ impl<'a> Interp<'a> {
     /// Would work the program can do without, which takes `cost` ([`Self::used`]), leave it half of
     /// what it may use?
     pub fn affords(&self, cost: (usize, u64)) -> bool {
-        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2 && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2
+            && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+            && self.held() <= max_live() / 2
     }
 
     /// Count the half of the operations that work the program can do without may take as used, so it
@@ -961,8 +1006,14 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Go one level deeper: every procedure, file and string run, by whatever operator, comes through
+    /// here. An error past [`MAX_DEPTH`] levels, when they took [`Self::stack_room`], or, on the
+    /// caller's stack, past [`MAX_NESTED_OPS`].
     fn enter(&mut self) -> Res {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= MAX_DEPTH
+            || self.stack_start.abs_diff(stack_address()) > self.stack_room
+            || (self.nested_ops > MAX_NESTED_OPS && self.stack_room <= STACK_ROOM)
+        {
             return Err(PsError::Limit("procedures nest too deeply"));
         }
         self.depth += 1;
@@ -1028,8 +1079,13 @@ impl<'a> Interp<'a> {
     /// each run makes its names anew. They don't count by [`Self::alloc`], which refuses every byte
     /// once an image left out has used up the memory, while the program goes on.
     pub fn count_name(&mut self, name: &Rc<str>) -> Res {
-        self.names_scanned.add(name);
+        self.hold_name(name);
         self.spend_bytes(name.len())
+    }
+
+    /// Count the text of `name` in what the program holds, once, for as long as anything has it.
+    pub fn hold_name(&mut self, name: &Rc<str>) {
+        self.names_scanned.add(name);
     }
 
     /// [`Self::count_name`] for scanned object `o`, or for the names in the procedure it is.
@@ -1122,7 +1178,11 @@ impl<'a> Interp<'a> {
     // ---------- operators ----------
 
     pub fn op(&mut self, op: Op) -> Res {
-        self.op_inner(op).map_err(|e| match e {
+        let counted = u32::from(!is_control(op));
+        self.nested_ops += counted;
+        let done = self.op_inner(op);
+        self.nested_ops -= counted;
+        done.map_err(|e| match e {
             PsError::Ps(name, at) => {
                 // The innermost operator raised it (`exec` running a procedure doesn't).
                 self.fault.get_or_insert(Fault { op: Some(op.name()), procs: vec![] });

@@ -1,7 +1,9 @@
+use craft::font_catalog::LocalizedName;
+
 use super::face::{MAX_AXES, Variation};
-use super::names::{MAX_LEGACY_NAMES, all_names, localized, name, native_family_name, norm};
+use super::names::{MAX_LEGACY_NAMES, all_names, family_names, localized, name, norm};
 use super::scan::named_instances;
-use super::{MetadataProvider, StringId};
+use super::{Arc, MetadataProvider, StringId};
 
 /// The names a face answers to besides its (English) family and style, normalized ([`norm`]):
 /// its family in every language (typographic, else legacy: `ヒラギノ角ゴシック`), its style likewise
@@ -510,8 +512,8 @@ pub(super) fn face_names(f: &skrifa::FontRef<'_>) -> Option<(String, String)> {
 #[derive(Clone, Debug)]
 pub(crate) struct FaceStyle {
     pub(super) family: String,
-    /// See [`FontFace::native_family`].
-    pub(super) native_family: Option<String>,
+    /// See [`FontFace::family_names`].
+    pub(super) family_names: Arc<[LocalizedName]>,
     pub(super) style: String,
     pub(super) keys: FaceKeys,
     /// A named instance's axis settings (user units); empty for the face itself.
@@ -528,7 +530,7 @@ pub(crate) struct FaceStyle {
 /// The styles of a face: the face itself, then its named instances when it is a variable font.
 pub(crate) fn face_styles(f: &skrifa::FontRef<'_>) -> Vec<FaceStyle> {
     let Some((family, style)) = face_names(f) else { return vec![] };
-    let native_family = native_family_name(f, &family);
+    let family_names = family_names(f);
     let mut keys = FaceKeys::of(f, &family, &style);
     let mut traits = FontTraits::of(f, &keys);
     // A variable font's default face renders at its `wght` default, whatever its name table and
@@ -546,7 +548,7 @@ pub(crate) fn face_styles(f: &skrifa::FontRef<'_>) -> Vec<FaceStyle> {
         let defaults: Vec<Variation> = f.axes().iter().map(|a| (a.tag().to_be_bytes(), a.default_value())).collect();
         traits.likeness = FontLikeness::of(f, &defaults, weight, None);
     }
-    let (mut instances, renamed) = named_instances(f, &family, &style, &mut keys, native_family.clone());
+    let (mut instances, renamed) = named_instances(f, &family, &style, &mut keys, &family_names);
     // Each named instance shares the face's kind; its likeness is measured at its own axis settings.
     // Without an `ital` or `slnt` axis, an instance of an italic face is italic too.
     for i in &mut instances {
@@ -555,6 +557,6 @@ pub(crate) fn face_styles(f: &skrifa::FontRef<'_>) -> Vec<FaceStyle> {
         i.traits = FontTraits { likeness: FontLikeness::of(f, &i.variations, i.weight, Some(italic)), ..traits };
     }
     let style = renamed.unwrap_or(style);
-    let face = FaceStyle { family, native_family, style, keys, variations: vec![], weight, italic: false, traits };
+    let face = FaceStyle { family, family_names, style, keys, variations: vec![], weight, italic: false, traits };
     std::iter::once(face).chain(instances).collect()
 }

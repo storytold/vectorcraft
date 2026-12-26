@@ -51,7 +51,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "easeArcEnds",
                     "keepEllipseAnchorsLive",
                     "paintbrushClickDrawsDot",
-                    "cornerToolUsesLastRadius",
                 ],
             ),
             section(
@@ -85,7 +84,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "repeaterLastSettings",
                     "repeatPreviewRadialMirror",
                     "repeaterReleaseSelectsShapes",
-                    "repeaterResizeChangesCount",
                 ],
             ),
             section(
@@ -106,6 +104,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "displayPrintSize",
                     "boundingBoxWhileMovingAndDrawing",
                     "wholeInkPercents",
+                    "showSelectionCountInControlBar",
                     "showToolTips",
                     "showToolCards",
                     "searchFindsSettings",
@@ -154,6 +153,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "ctrlClickSelectsBehind",
                     "keepDrawingToolDuringSelectionHold",
                     "zoomToSelection",
+                    "arrowKeysNudgeAfterLayersClick",
                     "reshapeKeepsHandleAngles",
                     "cmdDragScalesHandles",
                     "altDragKeepsCopy",

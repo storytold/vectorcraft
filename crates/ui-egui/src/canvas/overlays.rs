@@ -78,6 +78,14 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     });
 }
 
+/// Shows the text caret from `a` to `b` (document points), steady, where the text a drag holds over type goes.
+pub(super) fn show_drop_caret(ui: &mut egui::Ui, rect: ScreenRect, (a, b): (craft_geom::Point, craft_geom::Point), at: usize) {
+    let caret = [Overlay::TextCaret { a, b, dashed: false, at }];
+    ui.push_id("drop-caret", |ui| {
+        ToolMarks { common: Common::new(), overlays: &caret, options: PathOptionsSettings::default(), edit: None, typing: false }.show_at(ui, rect);
+    });
+}
+
 /// Filter cached feedback with the current preference before painting or announcing it.
 fn visible_grid_marks(overlays: &[Overlay], alignment_guides: bool) -> std::borrow::Cow<'_, [Overlay]> {
     if alignment_guides || !overlays.iter().any(|o| matches!(o, Overlay::GridSnapGuide { .. })) {
@@ -817,7 +825,7 @@ impl Component for HoverTips<'_> {
             cx.part(TIP.at(i as u64), shape)
                 .sense(Sense::HOVER)
                 .priority(HitPriority::new(HitLevel::Background, 1))
-                .tooltip(Label::from(crate::i18n::t(text).to_string()))
+                .tooltip(Label::from(crate::i18n::note(crate::i18n::current(), text)))
                 .pointer_only("a hint for the pointer; the tool's own marks carry the same facts");
         }
     }

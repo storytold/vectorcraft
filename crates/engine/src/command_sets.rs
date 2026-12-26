@@ -63,9 +63,9 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
 /// selected for Change Case or a library's Place Inline; the open drawings a font collection export lists by index; and the flag
-/// that keeps a screen export from writing a second time); an action leaves them out
-/// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 49] = [
+/// that keeps a screen export from writing a second time), and the library New Swatch also added to,
+/// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
+const REPLAY_ONLY: [(&str, &str); 51] = [
     ("action.batch", "resolvedBatchSteps"),
     ("command.batch", crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM),
     ("edit.copy", "artboard"),
@@ -115,13 +115,16 @@ const REPLAY_ONLY: [(&str, &str); 49] = [
     ("library.use", "selectedText"),
     ("document.exportFontCollection", "documents"),
     ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
+    ("swatch.new", "addToLibrary"),
+    ("swatch.new", "newLibrary"),
 ];
 
 pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
     id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
 }
 
-/// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values or batch step flags for files already written.
+/// `p`, the params of command `id` and those of a `command.batch`'s steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written,
+/// and those of an `action.batch`'s New Swatch steps without their library.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
@@ -144,9 +147,16 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     };
     strip(id, p);
     // Batches don't nest: one level of steps.
-    if id == "command.batch"
-        && let Some(Value::Array(steps)) = p.get_mut("commands")
-    {
+    let Some(Value::Array(steps)) = p.get_mut("commands") else { return };
+    // The app passes nothing to the steps of a Batch run: their artboards are the ones its caller
+    // gave, and only the library of a New Swatch is left out.
+    if id == "action.batch" {
+        for step in steps.iter_mut().filter(|step| step["command"] == "swatch.new") {
+            if let Some(Value::Object(p)) = step.get_mut("params") {
+                p.retain(|key, _| !matches!(key.as_str(), "addToLibrary" | "newLibrary"));
+            }
+        }
+    } else if id == "command.batch" {
         for step in steps {
             if let Some(step) = step.as_object_mut() {
                 step.remove(crate::cmd::fileio::PREVIEW_OUTPUT_RECORDED);
@@ -197,10 +207,19 @@ pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
 }
 
-/// Does command `id` change the fonts available and lay the type of the open documents out again as it runs? A selected
-/// range of text can then be lost, and the reply may hold a warning about the fonts.
+/// Does command `id` change the fonts available or the Language packs and lay the type of the open documents out again
+/// as it runs? A selected range of text can then be lost, and the reply may hold a warning about it.
 pub fn refreshes_fonts(id: &str) -> bool {
-    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts" | "document.installFont" | "document.removeInstalledFont")
+    matches!(
+        id,
+        "text.rescanFonts"
+            | "text.addFontFiles"
+            | "text.useDocumentFonts"
+            | "document.installFont"
+            | "document.removeInstalledFont"
+            | "proof.installPack"
+            | "proof.removePack"
+    )
 }
 
 /// Is command `id` a query that replaces the clipboard, or the copied Repeater geometry? A script's
@@ -216,6 +235,112 @@ pub(crate) fn query_replaces_clipboard(id: &str) -> bool {
 /// queries that only read, and view commands, go ahead while the plug-ins load.
 pub fn waits_for_plugin_loads(id: &str) -> bool {
     (id.starts_with(vectorcraft_plugins::PREFIX) && id != "plugin.capabilities") || waits_for_tool_edit(id)
+}
+
+/// Journaled commands that go ahead while type is laid out without the installed fonts: they open,
+/// close or show a document, and store nothing of how type is laid out. So do `select.…` and
+/// `file.new…`, except `file.newProfiles.applyDefaults`, which edits the open document. A recovery
+/// copy, which is also made at once when the window's graphics are lost, says that the fonts had not
+/// been read, and is laid out again as it is restored.
+const SKIPS_FONT_SCAN: &[&str] =
+    &["document.open", "document.activate", "document.move", "file.close", "file.closeAll", "file.recovery.save", "app.toast"];
+
+/// Queries that wait for the installed fonts: they run other commands, write what a document looks
+/// like, or tell which fonts are missing. So do `clipboard.export…`, `clipboard.import…` (what they
+/// read is pasted as it is) and [`writes_artwork`]'s. `css.selection`, `css.generate` and
+/// `document.svgSource` do not: the panels that show them ask again when the type is laid out again.
+const WAITS_FOR_FONT_SCAN: &[&str] = &[
+    "command.batch",
+    "cut.dryRun",
+    "cut.preview",
+    "document.auditFontOutlines",
+    "document.compare",
+    "document.installFont",
+    "document.json",
+    "document.preflight",
+    "document.removeInstalledFont",
+    "document.serialize",
+    "object.repeater.geometry.copy",
+    "print.preview",
+    "script.run",
+    "script.startup.run",
+    "text.addFontFiles",
+    "text.compareFonts",
+    "text.documentFonts",
+    "text.findFontFiles",
+    "text.fonts",
+    "text.missingFonts",
+    "text.similarFonts",
+    "text.useDocumentFonts",
+    "type.retypeFonts",
+    "type.retypeScan",
+    "type.retypeSimilar",
+    "webExport.optimizeToFileSize",
+];
+
+/// How the ids of the commands start that write, print or copy out the document, or open the dialog
+/// that does, the app's own included.
+const WRITES_ARTWORK: &[&str] = &[
+    "assets.export",
+    "css.copy",
+    "css.export",
+    "cut.export",
+    "docInfo.save",
+    "document.export",
+    "document.save",
+    "file.export",
+    "file.package",
+    "file.print",
+    "file.save",
+    "file.showPackage",
+    "ui.collectForExport",
+    "ui.cssProperties.copySelected",
+    "ui.cutDialog",
+    "ui.cutDryRun",
+    "ui.packageDialog",
+    "ui.savePdfDialog",
+];
+
+/// Does command `id`, the engine's or the app's own, write, print or copy out the document, or open
+/// the dialog that does? The app lays type out in the installed fonts first
+/// ([`crate::Session::finish_fonts`]). The export presets and settings, which panels read, hold no
+/// artwork.
+pub fn writes_artwork(id: &str) -> bool {
+    WRITES_ARTWORK.iter().any(|start| id.starts_with(start)) && !id.starts_with("document.exportPresets") && id != "document.exportSettings"
+}
+
+/// Queries, beside [`writes_artwork`]'s, whose reply holds or draws the document as it is laid out.
+const READS_LAYOUT: &[&str] = &[
+    "cut.dryRun",
+    "cut.preview",
+    "document.compare",
+    "document.json",
+    "document.preflight",
+    "document.serialize",
+    "print.preview",
+    "webExport.optimizeToFileSize",
+];
+
+/// Does engine command `id` write out, hold or draw the document as it is laid out without editing its
+/// art, so that it can read a copy laid out in the fonts now ([`crate::Session::with_layout_now`])? A
+/// save lays out the copy it writes itself, since it marks the open document as saved.
+pub(crate) fn reads_layout(id: &str) -> bool {
+    READS_LAYOUT.contains(&id) || (writes_artwork(id) && !["document.save", "file.save"].iter().any(|save| id.starts_with(save)))
+}
+
+/// Does engine command `id` wait for the installed fonts' first scan when type has been laid out
+/// without them ([`crate::Session::awaits_fonts`])? Every command that can edit, save, export or
+/// print does; queries that only read, selecting, and opening and closing documents do not.
+pub fn waits_for_fonts(id: &str) -> bool {
+    find_command(id).is_some_and(|spec| {
+        if spec.journal {
+            !(SKIPS_FONT_SCAN.contains(&id) || id.starts_with("select.") || (id.starts_with("file.new") && id != "file.newProfiles.applyDefaults"))
+        } else {
+            WAITS_FOR_FONT_SCAN.contains(&id)
+                || ["clipboard.export", "clipboard.import"].iter().any(|start| id.starts_with(start))
+                || writes_artwork(id)
+        }
+    })
 }
 
 /// Journaled commands that write a file and change nothing in the document: with an object of a

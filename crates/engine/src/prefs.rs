@@ -87,11 +87,6 @@ pub struct Prefs {
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
-    /// General › Corner Tool Uses Last Corner Radius: on, a corner radius or kind set in a
-    /// panel, the Control bar, the Contextual Task Bar or the Corners pop-up while the Corner Tool
-    /// is active, and the radius a drag with the tool leaves, are what its next click cuts with.
-    /// Off (the default), the tool keeps its own radius and kind.
-    pub corner_tool_uses_last_radius: bool,
     /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
     /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
     /// a standalone make only while it is still the document's last edit.
@@ -105,12 +100,15 @@ pub struct Prefs {
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
-    /// General › Repeat › Resize Repeater Grids by Changing the Copy Count (off by default). On,
-    /// stretching a Repeater with Grid geometry and no template (with its bounding box, turned or
-    /// not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the cells
-    /// keep their size and spacing, so more or fewer copies fit, and Fixed Tile Count fits the steps
-    /// to the new boundary ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater
-    /// scales, copies included.
+    /// Resize Repeater Grids by Changing the Copy Count (off by default): what new Repeaters start with as their own
+    /// Resize Changes Copy Count option in the Repeater panel
+    /// ([`vectorcraft_doc::repeater::RepeaterGrid::resize_changes_count`]). The panel sets it while no Repeater is
+    /// selected. A Repeater saved before that option existed follows it until a stretch by it, or a change of the
+    /// Repeater's options or geometry, gives the Repeater an option of its own. On, stretching a
+    /// Repeater with Grid geometry and no template (with its bounding box, turned or not, the Scale tool or the
+    /// Transform panel's W and H) resizes only its boundary: the cells keep their size and spacing, so more or fewer
+    /// copies fit, and Fixed Tile Count fits the steps to the new boundary
+    /// ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
     pub repeater_resize_changes_count: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
@@ -223,6 +221,11 @@ pub struct Prefs {
     /// spectrum pick or a hex value) stores whole percents. Off, they show and take up to two decimals. Colors already
     /// in the document keep their values.
     pub whole_ink_percents: bool,
+    /// General › Show Selection Count in Control Bar (off by default; #15375). On, when two or
+    /// more objects are selected, the Control bar prefixes its object label with the selection
+    /// count in parentheses (e.g. `(2) Mixed Objects`, `(5) Polygon`), counting each group as one
+    /// object. Off, the label omits the count.
+    pub show_selection_count_in_control_bar: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
@@ -291,6 +294,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
+    /// Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers Panel (VectorCraft's own, off
+    /// by default): a click on a row of the Layers panel leaves the arrow keys with the canvas, where they nudge the
+    /// selected art. Off, they move the highlight through the rows. A click there that selects art leaves them with the
+    /// canvas either way, and a click after it on the square or circle of a row with no art to select leaves them there
+    /// unless Tab gave them to the rows in between.
+    pub arrow_keys_nudge_after_layers_click: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
@@ -469,7 +478,8 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
-    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
+    /// contrast the system's settings ask for.
     pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
@@ -504,7 +514,7 @@ pub struct Prefs {
     pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
-    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
+    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes document tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
@@ -1015,7 +1025,6 @@ impl Default for Prefs {
             ease_arc_ends: false,
             keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
-            corner_tool_uses_last_radius: false,
             repeat_options_on_make: false,
             repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
@@ -1061,6 +1070,7 @@ impl Default for Prefs {
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             whole_ink_percents: false,
+            show_selection_count_in_control_bar: false,
             trackpad_rotate_view: true,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
@@ -1085,6 +1095,7 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
+            arrow_keys_nudge_after_layers_click: false,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
             cmd_drag_scales_handles: false,

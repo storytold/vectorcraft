@@ -64,8 +64,10 @@ impl VectorcraftApp {
     /// (a gesture, a mode, the screen mode), unless the menu bar is open or has the keys, where it
     /// only counts as the first of two Escapes that reset a rotated view; then a
     /// tool held by its key goes back once what deferred its return has ended. Both read only the
-    /// intents of their own pass, so a second pass of a frame applies none of the first's.
+    /// intents of their own pass, so a second pass of a frame applies none of the first's. The keys the Layers panel
+    /// holds after a click in its rows run first.
     pub(super) fn window_keys(&mut self, ctx: &egui::Context) {
+        crate::panels::layers::keys(self, ctx);
         // PLAN: assumed `craft::menu::bar::{is_open, is_focused}(&egui::Context) -> bool` (menus-w6's request names them; the framework tree has neither yet).
         if !craft::menu::bar::is_open(ctx) && !craft::menu::bar::is_focused(ctx) {
             shortcuts::escape(self, ctx);

@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
 use super::edit::{roots_of, selected_roots};
-use super::pathops::{Style, pf_leaves, shape_node, style_of, with_trim_param};
+use super::pathops::{Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -168,6 +168,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let no_area = order.iter().any(|n| adds_no_area(d, n, &hook));
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
+        super::intertwine::check_joining(d, &roots, C)?;
         let gid = d.alloc_id();
         let id = d.wrap(&roots, |children| {
             let children = children
@@ -233,13 +234,18 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
 /// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
 /// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode.
+/// a warped group, also takes that object's opacity and blend mode. `None` for a hidden object, and for a
+/// compound shape that its own effects leave nothing of, which add no area; a shape in that art that the
+/// effects leave no points of gives no paint.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
+    if !n.visible || (n.is_compound_shape() && super::pathops::effect_leaves_nothing(d, n)) {
+        return None;
+    }
     if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
         let mut lv = vec![];
         pf_leaves(d, &art, &mut lv);
         let inside = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !art.is_compound_shape();
-        return lv.last().map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
+        return lv.iter().rfind(|l| has_points(l)).map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
     }
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => {
@@ -249,7 +255,7 @@ fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style
         _ => {
             let mut lv = vec![];
             pf_leaves(d, n, &mut lv);
-            lv.last().map(style_of)
+            lv.iter().rfind(|l| has_points(l)).map(style_of)
         }
     }
 }

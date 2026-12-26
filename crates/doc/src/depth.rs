@@ -56,14 +56,20 @@ pub fn symbols_note() -> String {
 /// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
 /// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
 /// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
-/// the sink in effect here ([`crate::cancel::scope`]).
+/// the sink in effect here ([`crate::cancel::scope`]). The color settings in effect here
+/// ([`vectorcraft_color::cms::with_active`]) are in effect there.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use vectorcraft_color::cms;
         let carried = crate::cancel::carried();
+        let colors = cms::scoped();
         let threaded = std::thread::scope(|s| {
             let (relay, handover) = crate::cancel::relay();
-            let f = &f;
+            let f = || match colors {
+                Some(colors) => cms::with_active(colors, &f),
+                None => f(),
+            };
             let thread =
                 std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || crate::cancel::run_carried(carried, relay, f)).ok()?;
             // Returns once the thread has ended.
@@ -215,18 +221,22 @@ fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
     if c.knockout_shape || (c.blend != BlendMode::Normal && (n.blend != BlendMode::Normal || n.isolate)) {
         return;
     }
-    // Only a container isolates its art wherever it is drawn (a PDF isolates no single path), so
-    // an object whose fills or strokes blend stays as it is.
+    // Isolation has nothing to do for an object that is not a container, shows no symbol, and whose
+    // fills and strokes do not blend. What a container holds can be of any depth, so it isn't looked
+    // into, and neither is the art of a symbol.
     let container = c.children().is_some() && !matches!(c.kind, NodeKind::Compound { .. });
-    if n.isolate && !container && c.blends_through() {
-        return;
-    }
+    let shows_symbols = match &c.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+        _ => false,
+    };
+    let isolates = n.isolate && (container || shows_symbols || c.blends_through());
     let c = Arc::make_mut(c);
     c.opacity *= n.opacity;
     if n.blend != BlendMode::Normal {
         c.blend = n.blend;
     }
-    c.isolate |= n.isolate && container;
+    c.isolate |= isolates;
 }
 
 /// Bring `nodes` within the cap. An object that only its opacity mask takes past it stays without
@@ -650,18 +660,53 @@ impl Document {
     }
 
     /// [`Self::limit_depth`], adding [`merged_note`] and [`symbols_note`] to an importer's
-    /// `warnings` for what it did.
+    /// `warnings` for what it did, each once however often an import does it.
     pub fn limit_depth_noting(&mut self, warnings: &mut Vec<String>) {
         let (merged, left_out) = self.limit_depths();
-        warnings.extend(merged.then(merged_note));
-        warnings.extend(left_out.then(symbols_note));
+        note_once(merged, left_out, warnings);
+    }
+
+    /// Brings `nodes` within the caps for a place in this document's layers where each is `depth`
+    /// deep (at most [`MAX_DEPTH`]), as [`Self::limit_depth`] does to what the layers hold. The
+    /// notes of what it did go to `warnings`, each once. Returns whether anything changed.
+    pub fn limit_art_noting(&self, nodes: &mut Vec<Arc<Node>>, depth: usize, warnings: &mut Vec<String>) -> bool {
+        let merged = limit(nodes, depth, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas });
+        let left_out = !(self.symbols.is_empty() && self.patterns.is_empty()) && {
+            let heights = heights(&self.symbols, &self.patterns);
+            strip(nodes, depth, &|used: Def, at: usize| undrawable(&heights, used, at))
+        };
+        note_once(merged, left_out, warnings);
+        merged || left_out
+    }
+}
+
+/// Adds [`merged_note`] when objects were `merged`, and [`symbols_note`] when uses of symbols or
+/// patterns were `left_out`, to `warnings`, unless it has them.
+fn note_once(merged: bool, left_out: bool, warnings: &mut Vec<String>) {
+    for note in [merged.then(merged_note), left_out.then(symbols_note)].into_iter().flatten() {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_color::cms;
+
     use super::*;
-    use crate::{NodeId, OpacityMask};
+    use crate::{CharStyle, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
+
+    /// A thread with a deep stack converts colors as the thread that asked for it does.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_color_settings() {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        let green = vectorcraft_color::Color::rgb(0.2, 0.7, 0.3);
+        let usual = with_deep_stack(|| green.to_rgb());
+        let (here, there) = cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || (green.to_rgb(), with_deep_stack(|| green.to_rgb())));
+        assert_ne!(here, usual);
+        assert_eq!(there, here);
+    }
 
     /// One path in `levels` groups, each holding a second path beside the next group.
     fn nested(levels: usize) -> Arc<Node> {
@@ -998,6 +1043,37 @@ mod tests {
         (isolated.opacity, isolated.isolate) = (0.5, true);
         let d = in_group_at_cap(isolated);
         assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.isolate)), Some((0.5, false)));
+
+        // A path whose own fill blends isolates it as the group around it did, through an inner group.
+        let mut fill = bar(701, 0.0, 10.0);
+        fill.appearance = painted(1, "none").appearance.clone();
+        if let Some(crate::AppearanceItem::Fill(f)) = fill.appearance.items.first_mut() {
+            f.blend = BlendMode::Multiply;
+        }
+        assert!(fill.blends_through());
+        let mut inner = Node::group(NodeId(703), vec![Arc::new(fill)]);
+        inner.opacity = 0.5;
+        let mut fills = Node::group(NodeId(704), vec![Arc::new(inner)]);
+        fills.isolate = true;
+        let d = in_group_at_cap(fills);
+        assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.blend, n.isolate)), Some((0.5, BlendMode::Normal, true)));
+    }
+
+    /// The art of a symbol may blend with what is below it, so an instance or type with an inline
+    /// graphic isolates it when the group around it did.
+    #[test]
+    fn what_shows_a_symbol_in_an_isolated_group_at_the_cap_isolates_it() {
+        let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        t.runs = vec![TextRun::inline(InlineArt::new("Art"), CharStyle::default())];
+        for (name, kind) in [("instance", instance), ("type", NodeKind::Text(Box::new(t)))] {
+            for isolate in [false, true] {
+                let mut g = Node::group(NodeId(703), vec![Arc::new(Node::new(NodeId(701), kind.clone()))]);
+                (g.opacity, g.isolate) = (0.5, isolate);
+                let d = in_group_at_cap(g);
+                assert_eq!(d.node(NodeId(701)).map(|n| (n.opacity, n.isolate)), Some((0.5, isolate)), "{name}");
+            }
+        }
     }
 
     /// Objects keep their own look when a group at the cap holds several, or paints, blends or
@@ -1022,19 +1098,8 @@ mod tests {
         let (mut blends, mut isolates) = (group(vec![blended()]), group(vec![blended()]));
         blends.blend = BlendMode::Multiply;
         isolates.isolate = true;
-        // Isolation carries through the inner group to a path whose own fill blends.
-        let mut fill = one();
-        fill.appearance = painted(1, "none").appearance.clone();
-        if let Some(crate::AppearanceItem::Fill(f)) = fill.appearance.items.first_mut() {
-            f.blend = BlendMode::Multiply;
-        }
-        assert!(fill.blends_through());
-        let mut fills = Node::group(NodeId(704), vec![Arc::new(group(vec![fill]))]);
-        fills.isolate = true;
         let two = group(vec![one(), bar(702, 5.0, 15.0)]);
-        for (case, g) in
-            [("two", two), ("paints", paints), ("warps", warps), ("knocks", knocks), ("blends", blends), ("isolates", isolates), ("fills", fills)]
-        {
+        for (case, g) in [("two", two), ("paints", paints), ("warps", warps), ("knocks", knocks), ("blends", blends), ("isolates", isolates)] {
             assert_eq!(in_group_at_cap(g).node(NodeId(701)).map(|n| n.opacity), Some(1.0), "{case}");
         }
         // The object's own blend mode shows through a group that has only an opacity.
@@ -1235,6 +1300,50 @@ mod tests {
         // A chain of any length is measured, not walked by recursion.
         let mut d = symbols(100_000, 0, "none");
         assert!(d.too_deep(None) && d.limit_depth() && !d.too_deep(None));
+    }
+
+    #[test]
+    fn art_is_limited_for_the_depth_it_goes_to() {
+        // s0 draws one object less deep than is allowed: its instance fits only 1 deep.
+        let mut d = symbols(1, MAX_DEPTH - 1, "s1");
+        while d.symbols.len() < MAX_DRAWN_DEPTH / MAX_DEPTH {
+            let i = d.symbols.len();
+            // The last one is a path, one object less deep.
+            let last = i + 1 == MAX_DRAWN_DEPTH / MAX_DEPTH;
+            let mut art = if last { painted(4, "none") } else { instance(4, &format!("s{}", i + 1)) };
+            for _ in 0..MAX_DEPTH - 1 - usize::from(last) {
+                art = Arc::new(Node::group(NodeId(5), vec![art]));
+            }
+            d.symbols.push(crate::Symbol { dynamic: false, name: format!("s{i}"), art });
+        }
+        let mut warnings = vec![];
+        for (depth, kept) in [(1, 1), (2, 0), (3, 0)] {
+            let mut art = vec![instance(6, "s0")];
+            assert_eq!(d.limit_art_noting(&mut art, depth, &mut warnings), kept == 0, "{depth}");
+            assert_eq!(art.len(), kept, "{depth}");
+        }
+        assert_eq!(warnings, [symbols_note()], "each note once");
+        // Groups around a path, which is MAX_DEPTH deep in the first place and merged in the next.
+        for (depth, merged) in [(3, false), (4, true)] {
+            let mut art = vec![nested(MAX_DEPTH - 3)];
+            assert_eq!(d.limit_art_noting(&mut art, depth, &mut warnings), merged, "{depth}");
+            assert!(!nested_deeper(&art, depth), "{depth}");
+        }
+        assert_eq!(warnings, [symbols_note(), merged_note()]);
+    }
+
+    /// An import can bring its document within the caps again after it adds objects.
+    #[test]
+    fn a_document_limited_twice_has_the_note_once() {
+        let mut d = Document::new(10.0, 10.0);
+        let mut warnings = vec![];
+        for id in [1, 2] {
+            d.layers = vec![Arc::new(Node::group(NodeId(id), vec![nested(MAX_DEPTH + 3)]))];
+            assert!(d.too_deep(None), "{id}");
+            d.limit_depth_noting(&mut warnings);
+            assert!(!d.too_deep(None), "{id}");
+        }
+        assert_eq!(warnings, [merged_note()]);
     }
 
     #[test]

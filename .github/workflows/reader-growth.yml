@@ -1,0 +1,36 @@
+name: Reader growth
+
+# Every file reader takes time and memory in proportion to the file (`cargo xtask reader-growth`).
+# The command compares times, so it runs here and not in ci.yml: once a week on main, or by hand on
+# any branch or tag (`gh workflow run reader-growth.yml --ref <branch or tag>`).
+on:
+  # CI starts the fewest runs between 18:00 and 21:00 UTC (windows-tests.yml).
+  schedule:
+    - cron: "43 19 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A release build's cache would leave less room for the entries ci.yml restores, and GitHub would
+# drop it before the next weekly run: nothing is saved.
+cache-mode: read
+
+# Every run has a group of its own, except that one weekly run waits for another.
+concurrency:
+  group: reader-growth-${{ github.event_name == 'schedule' && 'weekly' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  growth:
+    # A fork that has Actions and its schedules turned on does not repeat the weekly run.
+    if: github.event_name != 'schedule' || github.repository == 'storytold/vectorcraft'
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      # The engine is built from source in release mode; the reads themselves take a few minutes.
+      timeout-minutes: 120
+      craft-fonts-ref: ""
+      targets: ""
+      tools: ""
+      command: cargo xtask reader-growth

@@ -15,8 +15,14 @@ pub(super) struct FlattenReport {
     pub which: Which,
     pub png_compression: PngCompression,
     pub shadow_cache: Option<ShadowCache>,
+    /// The spot inks that the job prints on plates of their own ([`super::spots::Spots::for_plates`]).
+    pub spot_plates: BTreeSet<String>,
+    /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
+    pub mask_definitions: BTreeSet<String>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
+    /// The keys of the images made at the resolution of an object's own Rasterize effect.
+    own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
     pub lost: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
@@ -96,13 +102,38 @@ impl FlattenReport {
             which,
             png_compression: PngCompression::default(),
             shadow_cache: None,
+            spot_plates: Default::default(),
+            mask_definitions: Default::default(),
             requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],
+            own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
         }
+    }
+
+    /// Run `make` on the art of the symbol or pattern `name`: as [`Self::in_mask`] when it is one of
+    /// `mask_definitions`. Keep decode losses under the source IDs, since a copy can lose an image
+    /// that the source does not. The source definition reports resolution reductions.
+    pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
+        if !self.mask_definitions.contains(name) {
+            return make(self);
+        }
+        let reductions = self.reductions.len();
+        let made = self.in_mask(make);
+        self.reductions.truncate(reductions);
+        made
+    }
+
+    /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
+    /// canvas does.
+    pub fn in_mask<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
+        let spot_plates = std::mem::take(&mut self.spot_plates);
+        let made = make(self);
+        self.spot_plates = spot_plates;
+        made
     }
 
     pub fn track_svg_previews(&mut self, doc: &Document) {
@@ -142,16 +173,31 @@ impl FlattenReport {
         }
     }
 
+    /// Note that the images in `image` have the resolution their Rasterize effect asks for, so that
+    /// [`Self::record`] does not take a lower one for the cap's.
+    pub fn keep_resolution(&mut self, image: &Node) {
+        image.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                self.own_resolution.insert(im.key.clone());
+            }
+        });
+    }
+
     /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution:
-    /// an image, or a group of images of one resolution.
+    /// an image, or a group of images of one resolution. One that [`Self::keep_resolution`] noted
+    /// has the resolution it was asked for.
     pub fn record(&mut self, original: &Node, image: &Node) {
         if let NodeKind::Group { children, clip: false } = &image.kind {
             if let Some(first) = children.first() {
                 self.record(original, first);
             }
-        } else if let NodeKind::Image(image) = &image.kind {
-            let [pixel_size, ..] = image.xf.as_coeffs();
-            let achieved_ppi = 72.0 / pixel_size;
+        } else if let NodeKind::Image(image) = &image.kind
+            && !self.own_resolution.contains(&image.key)
+        {
+            // The length of a pixel row's step, which stays the same when the image is turned or
+            // reflected.
+            let [a, b, ..] = image.xf.as_coeffs();
+            let achieved_ppi = 72.0 / a.hypot(b);
             if achieved_ppi + 1e-6 < self.requested_ppi {
                 self.reductions.push(Reduction { id: original.id, name: original.name.clone(), achieved_ppi });
             }
@@ -173,14 +219,15 @@ impl FlattenReport {
     }
 
     /// Give the reductions and lost images recorded since `checkpoint` on pieces the flattening
-    /// made to `original`, a document object (the innermost one, as the walk returns from it).
+    /// made to `original`, a document object (the innermost one, as the walk returns from it). A
+    /// reduction on a piece with the id of `original` but no name takes its name.
     pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
         let first_new_id = self.first_new_id;
         if original.id.0 >= first_new_id {
             return;
         }
         for reduction in self.reductions.iter_mut().skip(reductions) {
-            if reduction.id.0 >= first_new_id {
+            if reduction.id.0 >= first_new_id || (reduction.id == original.id && reduction.name.is_none()) {
                 reduction.id = original.id;
                 reduction.name.clone_from(&original.name);
             }
@@ -236,6 +283,32 @@ mod tests {
     }
 
     #[test]
+    fn a_mask_definition_keeps_its_decode_losses_under_the_source_id() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut source = image(72.0);
+        source.id = doc.alloc_id();
+        let NodeKind::Image(im) = &mut source.kind else { panic!("an image") };
+        (im.width, im.height) = (10, 10);
+        doc.images.insert(im.key.clone(), ImageBlob::png(b"\x89PNG\r\n\x1a\n".to_vec()));
+        let mut report = FlattenReport::new(Which::All, &doc);
+        report.mask_definitions.insert("Mask copy".into());
+        report.in_definition("Mask copy", |report| {
+            let before = vectorcraft_render::decode_failures();
+            super::super::render(
+                &mut doc,
+                vec![source.clone()],
+                craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
+                1.0,
+                vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },
+            );
+            report.record_lost(&source, before);
+            report.record(&source, &image(36.0));
+        });
+        assert!(matches!(&report.lost[..], [(id, loss)] if *id == source.id && loss.any()));
+        assert!(report.warnings().is_empty());
+    }
+
+    #[test]
     fn lowest_resolution_is_reported_when_multiple_images_belong_to_one_object() {
         let mut doc = Document::new(100.0, 100.0);
         doc.raster_effects_ppi = 2400.0;
@@ -251,6 +324,28 @@ mod tests {
         assert!(warnings[0].contains("achieved 1200.0 ppi"), "{:?}", warnings);
     }
 
+    /// A Transform effect after a Rasterize effect can turn or reflect the image.
+    #[test]
+    fn a_turned_or_reflected_image_has_the_resolution_of_its_pixels() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let original = &doc.layers[0];
+        let quarter_turn = Affine::rotate(std::f64::consts::FRAC_PI_2);
+        for map in [Affine::FLIP_X, Affine::FLIP_Y, quarter_turn, Affine::rotate(0.5)] {
+            let warnings = |ppi: f64| {
+                let mut image = image(ppi);
+                let NodeKind::Image(placed) = &mut image.kind else { panic!("an image") };
+                placed.xf = map * placed.xf;
+                let mut report = FlattenReport::new(Which::All, &doc);
+                report.record(original, &image);
+                report.warnings()
+            };
+            assert_eq!(warnings(300.0), Vec::<String>::new(), "{map:?}");
+            let capped = warnings(150.0);
+            assert!(matches!(&capped[..], [w] if w.contains("achieved 150.0 ppi")), "{map:?}: {capped:?}");
+        }
+    }
+
     #[test]
     fn parent_identity_is_reported_when_generated_pieces_are_attributed() {
         let doc = Document::new(100.0, 100.0);
@@ -264,6 +359,27 @@ mod tests {
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(&format!("object {}", original.id.0)), "{:?}", warnings);
+    }
+
+    /// A piece can keep the id of the object it is made of without its name.
+    #[test]
+    fn an_unnamed_piece_with_the_id_of_its_object_is_reported_under_its_name() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let id = doc.alloc_id();
+        let other = Node::group(doc.alloc_id(), vec![]);
+        let mut original = Node::group(id, vec![]);
+        original.name = Some("Logo".into());
+        let mut report = FlattenReport::new(Which::All, &doc);
+
+        report.record(&other, &image(150.0));
+        report.record(&Node::group(id, vec![]), &image(72.0));
+        report.attribute_since((0, 0), &original);
+
+        let warnings = report.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains(&format!("object {}:", other.id.0)), "another object keeps its own: {warnings:?}");
+        assert!(warnings[1].contains(&format!("object {} (Logo):", id.0)), "{warnings:?}");
     }
 
     #[test]

@@ -11,9 +11,12 @@ use super::*;
 use crate::tests_synthetic::key_frame;
 
 mod appearance_flyout;
+mod bar_popovers;
 mod color_flyout;
 mod font_menu;
+mod layers_keys;
 mod layers_locate;
+mod slim_strip;
 mod stop_popover;
 mod tool_options;
 mod tool_rail;
@@ -31,6 +34,8 @@ struct Harness {
     shapes: Vec<egui::epaint::ClippedShape>,
     /// The window each frame is drawn in.
     screen: Rect,
+    /// Held by a window from [`settled`], whose runs a test counts.
+    _steady: Option<crate::testing::SteadyInputs>,
 }
 
 impl Harness {
@@ -40,7 +45,7 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN, _steady: None };
         h.frames(3);
         h
     }
@@ -709,6 +714,39 @@ fn window_panels_peek_rejects_what_it_cannot_show_and_changes_nothing() {
     h.app.ui.screen_mode = 0;
 }
 
+/// In full screen Shift+Tab shows the docked panels on both sides of the canvas and leaves the Tools panel hidden, with
+/// its place kept. The Tools panel shows while its window edge is revealed, and Tab shows everything.
+#[test]
+fn shift_tab_in_full_screen_shows_the_panels_without_the_tools_panel() {
+    const TOOLS: &str = crate::toolbar::TOOLS;
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": "layers", "side": "Start"})).unwrap();
+    h.app.run("view.screenMode", json!({"mode": 2})).unwrap();
+    h.frames(3);
+    let layout = h.layout();
+    let canvas = h.canvas();
+    let shown = |h: &Harness| ["layers", "properties", TOOLS].map(|panel| (column_rect(&h.app, panel).is_some(), panel_body_shown(&h.app, panel)));
+    let toggle = |h: &mut Harness, toggle: ChromeToggle| {
+        request_chrome_toggle(&h.ctx, ViewportId::ROOT, toggle);
+        h.frames(3);
+    };
+    assert_eq!(shown(&h), [(false, false); 3], "full screen shows the canvas alone");
+
+    toggle(&mut h, ChromeToggle::PanelsKeepTools);
+    assert_eq!(shown(&h), [(true, true), (true, true), (false, false)], "the panels show and the Tools panel does not");
+    assert_eq!(h.canvas(), canvas, "the panels lie over the canvas");
+    assert_eq!(h.layout(), layout, "the Tools panel keeps its place");
+    toggle(&mut h, ChromeToggle::Reveal(Some(craft::ui::runtime::env::RevealEdge::Start)));
+    assert_eq!(shown(&h), [(true, true); 3], "the revealed edge shows its Tools panel too");
+    toggle(&mut h, ChromeToggle::Reveal(None));
+    assert_eq!(shown(&h), [(true, true), (true, true), (false, false)], "the Tools panel hides again");
+    toggle(&mut h, ChromeToggle::PanelsKeepTools);
+    assert_eq!(shown(&h), [(false, false); 3], "the second Shift+Tab hides the panels");
+
+    toggle(&mut h, ChromeToggle::Panels);
+    assert_eq!(shown(&h), [(true, true); 3], "Tab shows the Tools panel with the others");
+}
+
 #[test]
 fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     let layout = default_workspace(&[]).layout().clone();
@@ -859,6 +897,24 @@ fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Re
         egui::Shape::Text(t) if matches(t.galley.text()) => Some((transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
         _ => None,
     })
+}
+
+/// Where `label` is painted as the caption of a field in the last frame, with the clip it is painted in: the text a colon
+/// follows. The colon is a text of its own.
+fn painted_caption(h: &Harness, label: &str) -> Option<(Rect, Rect)> {
+    let texts: Vec<_> = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, clip)| match shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), transform * t.galley.rect.translate(t.pos.to_vec2()), clip)),
+            _ => None,
+        })
+        .collect();
+    let colon_after = |caption: &Rect| {
+        texts
+            .iter()
+            .any(|(text, colon, _)| text == ":" && caption.y_range().contains(colon.center().y) && (colon.left() - caption.right()).abs() < 1.0)
+    };
+    texts.iter().find(|(text, rect, _)| text == label && colon_after(rect)).map(|(_, rect, clip)| (*rect, *clip))
 }
 
 /// The Tabs, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
@@ -2038,20 +2094,61 @@ fn an_icon_flyout_opened_by_a_click_leaves_the_keys_to_the_canvas() {
     }
 }
 
+/// Each Tab hides or shows the panels while a document is open, also after it closed the flyout of a clicked icon and
+/// after it brought a floating panel back: neither the icon nor the floating panel keeps the key.
+#[test]
+fn every_tab_hides_or_shows_the_panels_after_a_flyout_or_a_floating_panel() {
+    let toggles = |h: &mut Harness, case: &str| {
+        let mut shown = panels_shown(&h.app);
+        assert!(shown, "{case}: the panels show first");
+        for press in 1..=6 {
+            h.press(egui::Key::Tab, egui::Modifiers::NONE);
+            h.frames(3);
+            let now = panels_shown(&h.app);
+            assert_ne!(now, shown, "{case}: Tab {press} hides or shows the panels, with the focus on {:?}", h.focused_node());
+            shown = now;
+        }
+    };
+
+    let mut h = Harness::new();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    h.click(h.icon("transform").expect("the Transform icon").center());
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
+    toggles(&mut h, "an open flyout");
+
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    h.click(h.tab("swatches").expect("the floating Swatches tab").center());
+    h.frames(3);
+    toggles(&mut h, "a floating panel");
+}
+
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
 /// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
 /// none scrolled or clipped away. The label of the last of them, the Advanced heading in Image Trace,
-/// is painted whole.
+/// is painted whole. Image Trace does so in German as well, whose buttons take two lines, and with the
+/// settings of Color mode, which has a Palette row.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until, last) in [
-        ("assetExport", "Asset Export", None, "Export"),
-        ("foldLines", "Fold Lines", None, "Fold Preview"),
-        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced"),
-        ("threeD", "3D and Materials", None, "Export 3D Object"),
+    let german = |s: &'static str| crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), s);
+    for (panel, title, until, last, language, color) in [
+        ("assetExport", "Asset Export", None, "Export", "en", false),
+        ("foldLines", "Fold Lines", None, "Fold Preview", "en", false),
+        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced", "en", false),
+        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced", "en", true),
+        ("imageTrace", german("Image Trace"), Some(german("Advanced")), german("Advanced"), "de", false),
+        ("imageTrace", german("Image Trace"), Some(german("Advanced")), german("Advanced"), "de", true),
+        ("threeD", "3D and Materials", None, "Export 3D Object", "en", false),
     ] {
         let mut h = Harness::new();
+        h.app.session.prefs.interface_language = language.into();
+        if color {
+            trace_in_color(&mut h);
+        }
         if panel == "threeD" {
             // A window with room for the whole panel, and an extruded object for it to show.
             h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1200.0));
@@ -2098,6 +2195,393 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
     }
 }
 
+/// Places a small image, half red and half white, and traces it with a preset of Color mode: the traced object stays
+/// selected, so the Image Trace panel shows its settings.
+fn trace_in_color(h: &mut Harness) {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    let pixels: Vec<u8> = (0..20 * 20).flat_map(|i| if i % 20 < 10 { [200, 30, 30, 255] } else { [255; 4] }).collect();
+    let image = Image::from_raw(20, 20, ChannelLayout::Rgba, SampleType::U8, pixels).unwrap();
+    let png = craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
+    h.app.run("file.place", json!({"name": "half.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+}
+
+/// A window in German with an object traced in Color mode selected: the Image Trace panel needs more height than
+/// [`floating_size`] gives it to show its Advanced heading.
+fn tall_trace_harness() -> Harness {
+    let mut h = Harness::new();
+    h.app.session.prefs.interface_language = "de".into();
+    trace_in_color(&mut h);
+    h.frames(2);
+    h
+}
+
+/// The new window of Image Trace grows only as far as the float area is tall, and stays inside it.
+#[test]
+fn a_new_float_grows_no_taller_than_the_float_area() {
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    let start = floating_size("imageTrace").y;
+    let needed = float_rect(&h, "imageTrace").height();
+    assert!(needed > start, "the window grew from {start} to {needed}");
+    let bars = h.screen.height() - float_area(&h.app).height();
+
+    let mut h = tall_trace_harness();
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN.width(), bars + (start + needed) / 2.0));
+    h.frames(3);
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    let (window, area) = (float_rect(&h, "imageTrace"), float_area(&h.app));
+    assert!(window.height() > start && window.height() < needed, "{window:?} grew part of the way to {needed}");
+    assert!(area.expand(0.5).contains_rect(window), "{window:?} is inside {area:?}");
+}
+
+/// A window keeps the height a command gives it, and the height the user left it at when it opens again.
+#[test]
+fn a_float_with_a_height_of_its_own_does_not_grow() {
+    // The height given may be the default height too.
+    for height in [300.0, floating_size("imageTrace").y] {
+        let window = Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, height));
+        let given = json!({"panel": "imageTrace", "x": 200, "y": 100, "width": 260, "height": height});
+        let mut h = tall_trace_harness();
+        h.app.run("window.panel.float", given.clone()).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace"), window);
+        h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        h.frames(2);
+        h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace"), window, "it opens again as it was");
+        // Opened at the default size and given a height before it is drawn.
+        let mut h = tall_trace_harness();
+        h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        h.app.run("window.panel.float", given).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace"), window);
+        // The same by each layout action that gives a rect.
+        let panel = || "imageTrace".to_owned();
+        let mut location = craft::behavior::dock::Location::new(None, DockPlacement::tab(None));
+        location.floating = Some(window);
+        for action in [
+            Action::float(panel(), window),
+            Action::move_floating(panel(), window),
+            Action::move_panel(panel(), Target::float(window)),
+            Action::move_group(panel(), Target::float(window)),
+            Action::move_column(panel(), Target::float(window)),
+            Action::move_window(panel(), Target::float(window)),
+            Action::restore(panel(), location),
+        ] {
+            let mut h = tall_trace_harness();
+            h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+            h.app.run("window.panel.layout", json!({"action": action})).unwrap();
+            h.frames(4);
+            assert_eq!(float_rect(&h, "imageTrace"), window, "{action:?}");
+        }
+    }
+}
+
+/// Adds Stroke to Image Trace's new floating window before it is drawn.
+fn add_stroke_to_new_float(h: &mut Harness) {
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    let action = Action::open_at("stroke".to_owned(), "imageTrace".to_owned(), DockPlacement::tab(None));
+    h.app.run("window.panel.layout", json!({"action": action})).unwrap();
+    assert_eq!(window_of(&h.layout(), "imageTrace").len(), 2);
+}
+
+/// A new window that another panel joins before it is drawn keeps its height when that panel closes: a command can have
+/// given the shared window that height through either tab.
+#[test]
+fn a_new_float_that_another_tab_joined_does_not_grow() {
+    let window = Rect::from_min_size(pos2(200.0, 100.0), floating_size("imageTrace"));
+    let mut h = tall_trace_harness();
+    add_stroke_to_new_float(&mut h);
+    let action = Action::move_floating("stroke".to_owned(), window);
+    h.app.run("window.panel.layout", json!({"action": action})).unwrap();
+    h.app.run("window.panel.close", json!({"panel": "stroke"})).unwrap();
+    assert_eq!(window_of(&h.layout(), "imageTrace"), ["imageTrace"]);
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), window);
+}
+
+/// A window closed and opened again before it was first drawn still grows: nothing gave it the default height it had.
+#[test]
+fn a_new_float_closed_before_it_is_drawn_grows_when_it_opens_again() {
+    let start = floating_size("imageTrace").y;
+    for (show, frames) in [("window.panel", 0), ("window.panel.activate", 0), ("window.panel.activate", 1)] {
+        let mut h = tall_trace_harness();
+        h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        h.frames(frames);
+        h.app.run(show, json!({"panel": "imageTrace"})).unwrap();
+        h.frames(4);
+        let height = float_rect(&h, "imageTrace").height();
+        assert!(height > start, "{show}, {frames} frames closed: the window grew from {start} to {height}");
+    }
+}
+
+/// Activating a new window does not size it, so a height or a top given with that command leaves it free to grow.
+#[test]
+fn activating_a_new_float_with_a_height_does_not_stop_its_growth() {
+    let start = floating_size("imageTrace").y;
+    for opened in [false, true] {
+        let mut h = tall_trace_harness();
+        if opened {
+            h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        }
+        h.app.run("window.panel.activate", json!({"panel": "imageTrace", "y": 100, "height": start})).unwrap();
+        assert!(h.app.dock_rt.float_growth.as_ref().is_some_and(|growth| !growth.keeps_top), "opened {opened}");
+        h.frames(4);
+        let height = float_rect(&h, "imageTrace").height();
+        assert!(height > start, "opened {opened}: the window grew from {start} to {height}");
+    }
+}
+
+/// A window that a workspace brings back keeps the height it was saved with, though the panel waited to grow in a new
+/// window of the layout before.
+#[test]
+fn a_float_of_a_workspace_keeps_its_saved_height() {
+    let start = floating_size("imageTrace").y;
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": 100, "width": 260, "height": start})).unwrap();
+    h.app.run("window.workspace.new", json!({"name": "My Traces"})).unwrap();
+    let saved = float_rect(&h, "imageTrace");
+    share_a_window_with_stroke(&mut h);
+    h.app.run("window.panel.float", json!({"panel": "imageTrace"})).unwrap();
+    assert!(h.app.dock_rt.float_growth.is_some(), "the new window waits to grow");
+    h.app.run("window.workspace.reset", json!({})).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), saved);
+}
+
+/// Opening a closed panel before its first draw preserves growth when it returns to a window of its own.
+#[test]
+fn opening_a_closed_new_float_preserves_growth_when_it_returns_alone() {
+    let start = floating_size("imageTrace").y;
+    let action = json!({"action": Action::open("imageTrace".to_owned(), None)});
+    let activate = json!({"panel": "imageTrace"});
+    for (shared, command, params) in [
+        (false, "window.panel.layout", &action),
+        (true, "window.panel.layout", &action),
+        (false, "window.panel.activate", &activate),
+        (true, "window.panel.activate", &activate),
+    ] {
+        let mut h = tall_trace_harness();
+        if shared {
+            add_stroke_to_new_float(&mut h);
+        } else {
+            h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        }
+        let window = float_rect(&h, "imageTrace");
+        assert_eq!(window.height(), start);
+        h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        h.app.run(command, params.clone()).unwrap();
+        assert_eq!(float_rect(&h, "imageTrace"), window, "{command}");
+        assert_eq!(window_of(&h.layout(), "imageTrace").len(), if shared { 2 } else { 1 }, "{command}");
+        if shared {
+            h.app.run("window.panel.close", json!({"panel": "stroke"})).unwrap();
+        }
+        h.frames(4);
+        let height = float_rect(&h, "imageTrace").height();
+        assert_eq!(height > start, !shared, "{command}: from {start} to {height}, shared: {shared}");
+    }
+}
+
+/// The Open action on a new window that is not drawn yet only brings its panel to the front: the window still grows.
+#[test]
+fn opening_a_new_float_again_before_it_is_drawn_preserves_growth() {
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    let action = Action::open("imageTrace".to_owned(), None);
+    h.app.run("window.panel.layout", json!({"action": action})).unwrap();
+    h.frames(4);
+    let start = floating_size("imageTrace").y;
+    let height = float_rect(&h, "imageTrace").height();
+    assert!(height > start, "the window grew from {start} to {height}");
+}
+
+/// Floats the Stroke panel in a window of its own 380 pt tall and adds Image Trace to it as a tab.
+fn share_a_window_with_stroke(h: &mut Harness) {
+    h.app.run("window.panel.float", json!({"panel": "stroke", "x": 500, "y": 300, "width": 340, "height": 380})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "onto": "stroke"})).unwrap();
+    h.frames(2);
+    assert_eq!(window_of(&h.layout(), "stroke").len(), 2, "Stroke and Image Trace share a window");
+    assert!(h.app.ui.float_rects.contains_key("imageTrace"), "the shared window is recorded for Image Trace");
+}
+
+/// A tab floated out of a window it shares opens at its default height and grows, though the shared window's rect is
+/// remembered for it: while it is open there, after it was closed there, and with a left edge given.
+#[test]
+fn a_float_split_off_a_shared_window_grows() {
+    let start = floating_size("imageTrace").y;
+    for (closed, params) in
+        [(false, json!({"panel": "imageTrace"})), (true, json!({"panel": "imageTrace"})), (false, json!({"panel": "imageTrace", "x": 200}))]
+    {
+        let mut h = tall_trace_harness();
+        share_a_window_with_stroke(&mut h);
+        let shared = float_rect(&h, "stroke");
+        if closed {
+            h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+            h.frames(2);
+        }
+        h.app.run("window.panel.float", params.clone()).unwrap();
+        h.frames(4);
+        assert_eq!(window_of(&h.layout(), "imageTrace"), ["imageTrace"], "it floats alone: closed {closed}, {params}");
+        let height = float_rect(&h, "imageTrace").height();
+        assert!(height > start, "the window grew from {start} to {height}: closed {closed}, {params}");
+        let heading = crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), "Advanced");
+        let (text, clip) = painted_text(&h, |text| text == heading).expect("the heading is painted");
+        assert!(clip.expand(0.5).contains_rect(text), "{text:?} is cut off at {clip:?}: closed {closed}, {params}");
+        assert_eq!(float_rect(&h, "stroke"), shared, "the window it left stays");
+    }
+}
+
+/// A tab docked from a window it shared floats again at the remembered rect of that window, which it keeps, and one
+/// split off with a height keeps that height.
+#[test]
+fn a_float_that_left_a_shared_window_keeps_a_remembered_or_given_height() {
+    let mut h = tall_trace_harness();
+    share_a_window_with_stroke(&mut h);
+    let shared = float_rect(&h, "stroke");
+    h.app.run("window.panel.dock", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(2);
+    assert!(floating_window(&h.layout(), "imageTrace").is_none(), "Image Trace docked");
+    h.app.run("window.panel.float", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), shared);
+
+    for height in [300.0, floating_size("imageTrace").y] {
+        let mut h = tall_trace_harness();
+        share_a_window_with_stroke(&mut h);
+        h.app.run("window.panel.float", json!({"panel": "imageTrace", "height": height})).unwrap();
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace").height(), height);
+    }
+}
+
+/// Image Trace added as a tab to a window with the default height, and alone there before the next draw, keeps that
+/// height, which was given to the window it joined: whether it was closed before or waited to grow in a window of its own,
+/// and whichever command moved it there.
+#[test]
+fn a_tab_left_alone_in_the_window_it_joined_does_not_grow() {
+    let start = floating_size("imageTrace").y;
+    let onto = json!({"panel": "imageTrace", "onto": "stroke"});
+    let action = Action::move_panel("imageTrace".to_owned(), Target::at("stroke".to_owned(), DockPlacement::tab(None)));
+    let open_at = Action::open_at("imageTrace".to_owned(), "stroke".to_owned(), DockPlacement::tab(None));
+    for (opened, closed, command, params) in [
+        (false, false, "window.panel.float", onto.clone()),
+        (true, false, "window.panel.float", onto),
+        (true, false, "window.panel.move", json!({"panel": "imageTrace", "anchor": "stroke"})),
+        (true, false, "window.panel.layout", json!({"action": action})),
+        (true, true, "window.panel.layout", json!({"action": open_at})),
+    ] {
+        let mut h = tall_trace_harness();
+        if opened {
+            h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+        }
+        if closed {
+            h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        }
+        h.app.run("window.panel.float", json!({"panel": "stroke", "x": 200, "y": 100, "width": 260, "height": start})).unwrap();
+        h.app.run(command, params).unwrap();
+        assert_eq!(window_of(&h.layout(), "imageTrace").len(), 2, "it joined the window: opened {opened}, closed {closed}, {command}");
+        h.app.run("window.panel.close", json!({"panel": "stroke"})).unwrap();
+        assert_eq!(window_of(&h.layout(), "imageTrace"), ["imageTrace"], "it is alone there: opened {opened}, closed {closed}, {command}");
+        h.frames(4);
+        assert_eq!(float_rect(&h, "imageTrace").height(), start, "opened {opened}, closed {closed}, {command}");
+    }
+}
+
+/// A window opened at the height of a float area shorter than its default height grows in the room the area has by the
+/// time it is first drawn.
+#[test]
+fn a_new_float_grows_after_the_float_area_does() {
+    let mut h = tall_trace_harness();
+    let start = floating_size("imageTrace").y;
+    let bars = h.screen.height() - float_area(&h.app).height();
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN.width(), bars + start - 20.0));
+    h.frames(3);
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    let opened = float_rect(&h, "imageTrace").height();
+    assert!(opened < start, "the area caps the window at {opened}");
+    h.screen = SCREEN;
+    h.frames(4);
+    let height = float_rect(&h, "imageTrace").height();
+    assert!(height > start, "the window grew from {opened} to {height}");
+}
+
+/// The room the panel asks for counts only once it is drawn in a window of its own: a command of the same pass can float
+/// it after its body was drawn as a tab.
+#[test]
+fn a_tab_of_a_shared_window_asks_for_no_room() {
+    let mut h = Harness::new();
+    share_a_window_with_stroke(&mut h);
+    let asked = |h: &mut Harness| {
+        let height = floating_size("imageTrace").y;
+        h.app.dock_rt.float_growth = Some(FloatGrowth { panel: "imageTrace".into(), height, keeps_top: false, more: None });
+        let input = egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() };
+        h.ctx.run_ui(input, |ui| ask_float_room(&mut h.app, ui, "imageTrace", SCREEN.bottom() + 50.0)).textures_delta.clear();
+        h.app.dock_rt.float_growth.take().unwrap().more.is_some()
+    };
+    assert!(!asked(&mut h), "a tab of a shared window");
+    h.app.run("window.panel.float", json!({"panel": "imageTrace"})).unwrap();
+    assert!(asked(&mut h), "alone in its window");
+}
+
+/// A new window keeps the top a command gives it, whether before or after it opens: it grows down to the bottom of the
+/// float area at most, and not at all where it already passes it.
+#[test]
+fn a_new_float_grows_down_from_the_top_it_is_given() {
+    let mut h = tall_trace_harness();
+    let (start, bottom) = (floating_size("imageTrace").y, float_area(&h.app).bottom());
+    let top = bottom - start - 10.0;
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": top})).unwrap();
+    h.frames(4);
+    let low = float_rect(&h, "imageTrace");
+    assert!((low.top() - top).abs() < 0.5, "{low:?} keeps its top at {top}");
+    assert!(low.height() > start && low.bottom() <= bottom + 0.5, "{low:?} grew within {bottom}");
+
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": top})).unwrap();
+    h.frames(4);
+    let low = float_rect(&h, "imageTrace");
+    assert!((low.top() - top).abs() < 0.5, "{low:?} is moved to {top}");
+    assert!(low.height() > start && low.bottom() <= bottom + 0.5, "{low:?} grew within {bottom}");
+
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": bottom - start / 2.0})).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace").height(), start, "a window past the bottom keeps its height");
+}
+
+/// The window grows once, as it opens: it opens in English, whose content fits the default height, and a language and
+/// settings that need more room later leave the height alone.
+#[test]
+fn a_float_that_has_opened_keeps_its_height_as_its_settings_change() {
+    let mut h = Harness::new();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    let opened = float_rect(&h, "imageTrace");
+    assert_eq!(opened.height(), floating_size("imageTrace").y, "the content fits as it opens");
+    h.app.session.prefs.interface_language = "de".into();
+    trace_in_color(&mut h);
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), opened);
+}
+
+/// With the Advanced section closed, the window grows to the heading as well.
+#[test]
+fn a_new_float_shows_the_heading_of_a_closed_section() {
+    let mut h = tall_trace_harness();
+    h.app.ui.image_trace_advanced = false;
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    let heading = crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), "Advanced");
+    let (text, clip) = painted_text(&h, |text| text == heading).expect("the heading is painted");
+    assert!(clip.expand(0.5).contains_rect(text), "{text:?} is cut off at {clip:?}");
+}
+
 /// At the size 3D and Materials floats at, the Lighting page of an extruded object shows whole, down to the last button,
 /// and the number field of each of its sliders stands on its label's line.
 #[test]
@@ -2117,22 +2601,25 @@ fn the_three_d_panel_opens_large_enough_for_its_lighting_page() {
     h.click(pos2((tab.x0 + tab.x1) as f32 / 2.0, (tab.y0 + tab.y1) as f32 / 2.0));
     h.frames(3);
     // What is painted, against its clip: the accessibility bounds are clipped to the scroll area.
-    let text = |label: &str| {
-        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+    let whole = |label: &str, painted: Option<(Rect, Rect)>| {
+        let (text, clip) = painted.unwrap_or_else(|| panic!("{label} is painted"));
         assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
         text
     };
     for label in ["Move Light to Back", "Shadows", "Export 3D Object"] {
-        text(label);
+        whole(label, painted_text(&h, |text| text == label));
     }
+    // Other panels have a Height field too.
+    let window = floating_window(&h.layout(), "threeD").expect("the panel floats").rect;
     for label in ["Intensity", "Rotation", "Height", "Softness", "Ambient Light"] {
-        // With its colon, as the Rotation tab has the same name.
-        let caption = text(&format!("{label}:"));
+        // The caption, as the Rotation tab has the same name.
+        let caption = whole(label, painted_caption(&h, label));
         let field = h
             .nodes
             .iter()
-            .find(|(_, node)| node.role() == egui::accesskit::Role::SpinButton && node.label() == Some(label))
-            .and_then(|(_, node)| node.bounds())
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::SpinButton && node.label() == Some(label))
+            .filter_map(|(_, node)| node.bounds())
+            .find(|field| window.contains(pos2(field.x0 as f32, field.y0 as f32)))
             .unwrap_or_else(|| panic!("{label} has a number field"));
         let line = field.y0 as f32..=field.y1 as f32;
         assert!(line.contains(&caption.center().y), "{label} at {caption:?} is on the line of its field {field:?}");
@@ -3021,12 +3508,10 @@ fn dock_runs_in(h: &mut Harness, frames: impl FnOnce(&mut Harness)) -> [u64; 2] 
 }
 
 /// A window with the default workspace after the installed fonts' scan and its first frames, with nothing left to
-/// settle.
+/// settle. While it lasts, no other test's plug-in or font runs the docked columns ([`crate::testing::steady_inputs`]).
 fn settled() -> Harness {
     let mut h = Harness::new();
-    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends, and the docked
-    // columns' versions hold that generation: wait for it, or a counted frame that it ends in runs the columns.
-    vectorcraft_text::FontDb::global().family_list();
+    h._steady = Some(crate::testing::steady_inputs());
     h.frames(10);
     h
 }

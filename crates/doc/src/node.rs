@@ -17,6 +17,7 @@ use crate::text::TextObject;
 mod attributes;
 mod changed;
 mod clip;
+mod clip_live;
 mod extras;
 mod ids;
 mod kind;
@@ -33,12 +34,12 @@ pub use attributes::{
 #[cfg(test)]
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
-pub use clip::{ClipPaint, Intersector, Uniter};
-pub use extras::{ClipPaintBounds, Extras, ExtrasMut, NodeExtras, ShapeSource};
+pub use clip::{ClipHooks, ClipPaint, Intersector, Uniter};
+pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, NodeExtras, ShapeSource};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};
 pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
-pub use live_shape::{LiveShape, Scaling, ellipse_arc_with_anchors};
+pub use live_shape::{LiveShape, RepeaterExtent, Scaling, ellipse_arc_with_anchors};
 pub use opacity::{Knockout, MaskId, OpacityMask, whiten};
 pub use ops::{flattens, keeps_gradient_fit};
 pub(crate) use ops::{held_guides, map_held, strip_held};

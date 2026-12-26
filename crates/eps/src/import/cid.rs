@@ -5,19 +5,26 @@
 //! `StartData` reads, or in a `GlyphDirectory`: PLRM 3rd ed., §5.11.3, and Adobe Technical Note
 //! #5014, "Adobe CMap and CIDFont Files Specification") and Type 2 CIDFonts (TrueType glyphs in
 //! `sfnts`, picked through `CIDMap`). CIDs carry no characters: the glyphs are drawn from the
-//! font's outlines, as a composite font's are.
+//! font's outlines, as a composite font's are. The CIDs of a CIDFont the file names without its
+//! glyphs are read as characters through its character collection's CID → Unicode CMap.
 
 use std::rc::Rc;
 
 use craft_geom::BezPath;
-use skrifa::raw::ps::cff::CffFontRef;
+use craft_pdf::interpret::hayro_cmap::{CMap as CarriedCMap, CMap as CidUnicode, CMapName, CidFamily};
 use skrifa::raw::ps::cff::index::Index;
+use skrifa::raw::ps::cff::v1::Cff as CffTable;
+use skrifa::raw::ps::cff::{CffFontRef, dict};
 use skrifa::raw::ps::cs::{CharstringContext, CharstringKind, CommandSink, NopFilterSink, TransformSink};
 use skrifa::raw::ps::error::Error as CsError;
 use skrifa::raw::types::{Fixed, GlyphId};
+use skrifa::raw::{FontData, FontRead};
 
 use super::interp::{Interp, matrix_obj};
 use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, Shared, ps_err};
+use super::predefined_cmap::ParentCMap;
+use super::text::Draw;
+use super::type1::Embedded;
 
 /// Most codespace ranges, character and notdef mappings a CMap may hold.
 const MAX_RANGES: usize = 1 << 16;
@@ -36,13 +43,61 @@ const NOTDEFS: &str = "NotDefRange";
 /// Mappings to a base font's character codes or glyph names (`[lo hi dst font …]`: `dst` a
 /// string, a name, or an array of them, one a code).
 const BASES: &str = "BFRange";
+/// The name of the predefined CMap that a CMap extends, itself or through the CMaps it takes its
+/// mappings from: the codes it has no mapping for are looked up there ([`ParentCMap`]).
+const PARENT: &str = "UseCMap";
+/// The ranges a code's lookup in a [`ParentCMap`] counts as compared: a binary search of a few
+/// thousand in each of up to three CMaps.
+const PARENT_WORK: u64 = 32;
 
-/// The mappings of the CMaps shown with so far, by their character mapping, codespace, notdef
-/// mapping and base-font mapping arrays, the most recent last.
-pub(super) type CMaps = Vec<([Option<Shared<Obj>>; 4], Rc<CMap>)>;
+/// The entries that hold a CIDFont's glyphs.
+const GLYPHS: [&str; 4] = ["GlyphData", "GlyphDirectory", "sfnts", "BuildGlyph"];
+/// The entry of a CIDFont from a FontSet that stands for its Compact Font Format data: a dictionary
+/// of its own, which scaled copies of the CIDFont share ([`Interp::cff`]).
+const CFF_DATA: &str = "CFFData";
+/// Longest registry or ordering string of a character collection that is read.
+const MAX_COLLECTION_NAME: usize = 64;
+/// Most names of CIDFonts looked for among the installed fonts for their character collection.
+const MAX_COLLECTIONS: usize = 256;
+
+/// The character collections of the CIDFonts a file only names ([`Interp::missing_cid_unicode`]).
+#[derive(Default)]
+pub(super) struct Collections {
+    /// The CID → Unicode CMap for each CIDFont name looked for among the installed fonts.
+    named: std::collections::BTreeMap<Rc<str>, Option<CMapName<'static>>>,
+    /// The CID → Unicode CMaps read (`None` for one that can't be read).
+    tables: Vec<(CMapName<'static>, Option<Rc<CidUnicode>>)>,
+    /// The carried CMaps read for the predefined CMaps that the file's own extend, by name (`None`
+    /// for one that can't be read).
+    parents: Vec<(String, Option<Rc<CarriedCMap>>)>,
+}
+
+/// The mappings of the CMaps shown with so far, the most recent last.
+pub(super) type CMaps = Vec<(CMapKey, Rc<CMap>)>;
+
+/// What a CMap's mappings were read from: its character mapping, codespace, notdef mapping and
+/// base-font mapping arrays, and the name of the predefined CMap it extends.
+pub(super) struct CMapKey {
+    arrays: [Option<Shared<Obj>>; 4],
+    parent: Option<Rc<str>>,
+}
+
+impl CMapKey {
+    /// Whether both are the same arrays, over the same predefined CMap.
+    fn same(&self, other: &Self) -> bool {
+        let same = |(a, b): (&Option<Shared<Obj>>, &Option<Shared<Obj>>)| match (a, b) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.parent == other.parent && self.arrays.iter().zip(&other.arrays).all(same)
+    }
+}
 
 /// A CMap's mappings, read from its dictionary.
 pub(super) struct CMap {
+    /// The predefined CMap it extends.
+    parent: Option<ParentCMap>,
     /// Codespace ranges: each byte's bounds.
     space: Vec<Vec<(u8, u8)>>,
     /// Character mappings (code length, first code, last code, first CID, font), latest first.
@@ -62,21 +117,37 @@ pub(super) enum Base {
 }
 
 /// A character of an `FMapType` 9 font: its code's descendant font and CID, and the notdef
-/// mapping's CID for when that font has no glyph for it.
+/// mapping's descendant font and CID for when the character has no glyph.
 pub(super) struct CidChar {
     pub font: usize,
-    pub cid: u32,
-    pub notdef: Option<u32>,
+    pub cid: Option<u32>,
+    /// The character encoded by a code whose CID comes from a predefined Unicode CMap.
+    pub unicode: Option<char>,
+    pub notdef: Option<(usize, u32)>,
     /// The base-font code or glyph name a `bfchar` or `bfrange` mapping gives it, instead of a
     /// CID.
     pub base: Option<Base>,
     /// The value of its code (`<8001>` is 32769).
     pub value: u32,
+    /// How well its CID is known.
+    pub known: Known,
+}
+
+/// How well the CID of a character is known.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Known {
+    /// It is the one the file's CMap, or the predefined CMap it extends, gives the code.
+    Exactly,
+    /// A stand-in gives the CID, which may select a different character or glyph form.
+    /// For a Unicode CMap, the code identifies the character and only the glyph form may differ.
+    Nearly,
+    /// VectorCraft doesn't have the CIDs of the predefined CMap, which may map the code.
+    Not,
 }
 
 impl CMap {
-    /// The mappings of CMap dictionary `d`.
-    fn read(d: &Dict) -> Self {
+    /// The mappings of CMap dictionary `d`, which extends predefined CMap `parent`.
+    fn read(d: &Dict, parent: Option<ParentCMap>) -> Self {
         let items = |k: &str| d.get(&Key::name(k)).and_then(|a| a.items().map(|i| i.to_vec())).unwrap_or_default();
         let bytes = |o: &Obj| match o {
             // A longer code is none, and isn't copied.
@@ -91,6 +162,7 @@ impl CMap {
                 let (lo, hi) = (bytes(lo)?, bytes(hi)?);
                 (!lo.is_empty() && lo.len() == hi.len() && lo.len() <= MAX_CODE).then(|| lo.into_iter().zip(hi).collect())
             })
+            .chain(parent.iter().flat_map(ParentCMap::ranges))
             .collect();
         let maps = |k: &str| -> Vec<(usize, u32, u32, u32, usize)> {
             items(k)
@@ -117,7 +189,14 @@ impl CMap {
                 (!lo.is_empty() && lo.len() == hi.len() && lo.len() <= MAX_CODE).then(|| (lo.len(), code(&lo), code(&hi), dst.clone(), font))
             })
             .collect();
-        Self { space, cids: maps(CIDS), notdefs: maps(NOTDEFS), bases }
+        Self { parent, space, cids: maps(CIDS), notdefs: maps(NOTDEFS), bases }
+    }
+
+    /// The CIDs the predefined CMap it extends gives the code of `n` bytes with value `c`: of its
+    /// character mapping, and of its notdef mapping (those of the codes below 0x20).
+    fn inherited(&self, c: u32, n: usize) -> (Option<u32>, Option<u32>) {
+        let cid = self.parent.as_ref().and_then(|p| p.cid(c, n));
+        if c < 0x20 { (None, cid) } else { (cid, None) }
     }
 
     /// The characters of show string `s` (PLRM 3rd ed., §5.11.5 "CMap Mapping" and "Handling
@@ -144,18 +223,31 @@ impl CMap {
                 *work += at.map_or(maps.len(), |k| k + 1) as u64;
                 at.and_then(|k| maps.get(k)).map(|m| (m.4, m.3.saturating_add(c - m.1), m.3))
             };
-            let notdef = find(&self.notdefs, &mut work).map(|(_, _, base)| base);
+            // The codes the CMap itself has no mapping for take those of the predefined CMap it
+            // extends, in font 0.
+            let (inherited, inherited_notdef) = self.inherited(c, n);
+            work += if self.parent.is_some() { PARENT_WORK } else { 0 };
+            let notdef = find(&self.notdefs, &mut work).map(|(font, _, cid)| (font, cid)).or(inherited_notdef.map(|cid| (0, cid)));
             let at = self.bases.iter().position(|m| m.0 == n && (m.1..=m.2).contains(&c));
             work += at.map_or(self.bases.len(), |k| k + 1) as u64;
             let base = at.and_then(|k| self.bases.get(k)).and_then(|m| Some((m.4, base_of(&m.3, c - m.1)?)));
-            out.push(match (matched.is_some(), find(&self.cids, &mut work), base) {
-                (true, Some((font, cid, _)), _) => CidChar { font, cid, notdef, base: None, value: c },
-                (true, None, Some((font, base))) => CidChar { font, cid: 0, notdef: None, base: Some(base), value: c },
+            let own = find(&self.cids, &mut work).map(|(font, cid, _)| (font, cid));
+            let cid = own.or(inherited.filter(|_| base.is_none()).map(|cid| (0, cid)));
+            let known = match &self.parent {
+                Some(p) if cid.is_none() && base.is_none() && inherited_notdef.is_none() && p.unread(c, n) => Known::Not,
+                Some(p) if own.is_none() && cid.is_some() && !p.exact() => Known::Nearly,
+                _ => Known::Exactly,
+            };
+            let none = CidChar { font: 0, cid: None, unicode: None, notdef: None, base: None, value: c, known };
+            out.push(match (matched.is_some(), cid, base) {
+                (true, Some((font, cid)), _) => {
+                    let unicode = self.parent.as_ref().filter(|_| own.is_none()).and_then(|p| p.character(c, n));
+                    CidChar { font, cid: Some(cid), unicode, notdef, ..none }
+                }
+                (true, None, Some((font, base))) => CidChar { font, base: Some(base), ..none },
                 // No character mapping: the notdef mapping's CID, else font 0's CID 0.
-                _ => match find(&self.notdefs, &mut work) {
-                    Some((font, _, base)) if matched.is_some() => CidChar { font, cid: base, notdef: None, base: None, value: c },
-                    _ => CidChar { font: 0, cid: 0, notdef: None, base: None, value: c },
-                },
+                (true, None, None) => CidChar { notdef, ..none },
+                (false, ..) => none,
             });
             i += n;
         }
@@ -195,6 +287,60 @@ fn base_of_leaf(dst: &Obj, k: u32) -> Option<Base> {
         Obj::Name(n) if k == 0 && !super::text::too_long(n) => Some(Base::Name(n.clone())),
         _ => None,
     }
+}
+
+/// The name under `key` of CMap dictionary `d`. No predefined CMap name is longer than 32 bytes: a
+/// longer one is none.
+fn cmap_name(d: &Dict, key: &str) -> Option<Rc<str>> {
+    match d.get(&Key::name(key)) {
+        Some(Obj::Name(n)) if n.len() <= 32 => Some(n.clone()),
+        _ => None,
+    }
+}
+
+/// Whether CMap dictionary `d` extends a predefined Unicode CMap the file doesn't define.
+pub(super) fn extends_unicode(d: &Dict) -> bool {
+    cmap_name(d, PARENT).is_some_and(|name| super::predefined_cmap::unicode_cmap(&name).is_some())
+}
+
+/// The predefined CMap whose mappings a CMap takes with those of CMap dictionary `d`: `d` itself
+/// when it stands for one the file doesn't define ([`Interp::find_cmap`]), else the one it extends.
+fn predefined_parent(d: &Dict) -> Option<Rc<str>> {
+    if d.contains_key(&Key::name(CODESPACE)) {
+        return cmap_name(d, PARENT);
+    }
+    cmap_name(d, PARENT).or_else(|| cmap_name(d, "CMapName").filter(|name| super::predefined_cmap::known(name)))
+}
+
+/// The character collection `CIDSystemInfo` dictionary `info` gives (PLRM 3rd ed., §5.11.2).
+fn collection(info: &Obj) -> Option<CidFamily> {
+    let Obj::Dict(d) = info else { return None };
+    let d = d.borrow();
+    let part = |k: &str| match d.get(&Key::name(k)) {
+        Some(Obj::Str(s)) if s.len() <= MAX_COLLECTION_NAME => Some(s.to_vec()),
+        _ => None,
+    };
+    Some(CidFamily::from_registry_ordering(&part("Registry")?, &part("Ordering")?))
+}
+
+/// The character collection of the installed CID-keyed font with PostScript name `name`. A font an
+/// open document uses from a file of its own isn't one: a file reads alike whatever is open.
+fn installed_collection(name: &str) -> Option<CidFamily> {
+    let face = vectorcraft_text::FontDb::global().installed_postscript(name)?;
+    let font = skrifa::FontRef::from_index(face.file_data(), face.face_index()).ok()?;
+    cff_collection(font.table_data(skrifa::Tag::new(b"CFF "))?.as_bytes())
+}
+
+/// The character collection of the CID-keyed font in Compact Font Format data `cff`, from its
+/// `ROS` operator (Adobe Technical Note #5176, §18).
+pub(super) fn cff_collection(cff: &[u8]) -> Option<CidFamily> {
+    let cff = CffTable::read(FontData::new(cff)).ok()?;
+    let top = cff.top_dicts().get(0)?;
+    let (registry, ordering) = dict::entries(top, None).filter_map(Result::ok).find_map(|e| match e {
+        dict::Entry::Ros { registry, ordering, .. } => Some((registry, ordering)),
+        _ => None,
+    })?;
+    Some(CidFamily::from_registry_ordering(cff.string(registry)?, cff.string(ordering)?))
 }
 
 /// Does code `bytes` (as long as `range`, at least) start in codespace range `range`?
@@ -295,6 +441,9 @@ impl Interp<'_> {
                 let name = self.pop()?;
                 let parent = self.find_cmap(&name)?;
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", "usecmap".into()))?;
+                // The mappings of a predefined CMap are not copied: its name is kept, and each code is
+                // looked up in it when type is shown.
+                let predefined = predefined_parent(&parent.borrow());
                 for k in [CODESPACE, CIDS, NOTDEFS, BASES] {
                     // Both arrays are copied into a new one: charged by its size first, as
                     // `cmap_append` charges its copy, so `usecmap` of a large CMap in a loop runs
@@ -314,6 +463,11 @@ impl Interp<'_> {
                         return Err(PsError::Limit("a CMap has too many mappings"));
                     }
                     self.insert(&d, Key::name(k), Some(Obj::array(all)))?;
+                }
+                if let Some(name) = predefined
+                    && !d.borrow().contains_key(&Key::name(PARENT))
+                {
+                    self.insert(&d, Key::name(PARENT), Some(Obj::Name(name)))?;
                 }
                 let w = parent.borrow().get(&Key::name("WMode")).cloned();
                 if let Some(w) = w
@@ -393,8 +547,8 @@ impl Interp<'_> {
     }
 
     /// CIDFont `name` (a name, or a dictionary itself): one the program defined, in the CIDFont
-    /// category or as a font, else a CIDFont of that name without glyphs (its glyphs show
-    /// nothing).
+    /// category or as a font, else a CIDFont of that name without glyphs (its characters are
+    /// set as type when they are known: [`Self::missing_cid_unicode`]).
     pub(super) fn find_cid_font(&mut self, name: &Obj) -> Res<DictRef> {
         if let Obj::Dict(d) = name {
             return Ok(d.clone());
@@ -416,6 +570,103 @@ impl Interp<'_> {
         d.insert(Key::name("FontType"), Obj::Int(9));
         d.insert(Key::name("FontMatrix"), matrix_obj(craft_geom::Affine::scale(0.001)));
         Ok(DictRef::new(d))
+    }
+
+    /// Whether `font` is a CIDFont the file names without its glyphs.
+    pub(super) fn missing_cid_font(&self, font: &DictRef) -> bool {
+        let named = {
+            let f = font.borrow();
+            let has = |k: &str| f.contains_key(&Key::name(k));
+            has("CIDFontType") && !GLYPHS.iter().any(|k| has(k))
+        };
+        named && self.cff_of(font).is_none()
+    }
+
+    /// The CID → Unicode CMap for the CIDs of descendant `number`, `font`, of a CID-keyed font over
+    /// CMap `cmap`, when `font` is a [missing CIDFont](Self::missing_cid_font): that of the character
+    /// collection its own `CIDSystemInfo` gives, else the CMap's (a dictionary, or an array of one a
+    /// descendant: PLRM 3rd ed., §5.11) unless that is Adobe-Identity, else for descendant 0 that of
+    /// the predefined CMap the CMap extends, else the one CIDFonts of its name have. Over a CMap that
+    /// gives Adobe-Identity, the name goes before the predefined CMap. `None` when the file carries
+    /// the glyphs, nothing tells the character collection, or the one given has no such CMap.
+    pub(super) fn missing_cid_unicode(&mut self, font: &DictRef, cmap: &DictRef, number: usize) -> Res<Option<Rc<CidUnicode>>> {
+        if !self.missing_cid_font(font) {
+            return Ok(None);
+        }
+        let (own, name) = {
+            let f = font.borrow();
+            let name = f.get(&Key::name("CIDFontName")).or_else(|| f.get(&Key::name("FontName"))).and_then(super::text::font_name);
+            (f.get(&Key::name("CIDSystemInfo")).and_then(collection), name)
+        };
+        let table = match own {
+            Some(family) => family.ucs2_cmap(),
+            None => {
+                let info = match cmap.borrow().get(&Key::name("CIDSystemInfo")) {
+                    Some(Obj::Array { items, .. }) => items.borrow().get(number).and_then(collection),
+                    info => info.and_then(collection),
+                };
+                let identity = info == Some(CidFamily::AdobeIdentity);
+                match info {
+                    Some(family) if !identity => family.ucs2_cmap(),
+                    // Adobe-Identity in a CMap says nothing of the characters.
+                    _ => {
+                        let parent = cmap_name(&cmap.borrow(), PARENT).filter(|_| number == 0);
+                        let parent = parent.and_then(|parent| self.parent_cmap(&parent)?.family());
+                        let named = match name {
+                            Some(name) if identity || parent.is_none() => self.named_collection(super::text::without_subset_tag(&name))?,
+                            _ => None,
+                        };
+                        named.or(parent.and_then(|family| family.ucs2_cmap()))
+                    }
+                }
+            }
+        };
+        let Some(table) = table else { return Ok(None) };
+        if let Some((_, read)) = self.cid_collections.tables.iter().find(|(t, _)| *t == table) {
+            return Ok(read.clone());
+        }
+        let read = super::predefined_cmap::cid_unicode(table).map(Rc::new);
+        // One of the four character collections' tables, so the list stays short.
+        self.cid_collections.tables.push((table, read.clone()));
+        Ok(read)
+    }
+
+    /// Predefined CMap `name`, for a CMap of the file that extends it (each carried CMap is read once
+    /// a file).
+    fn parent_cmap(&mut self, name: &str) -> Option<ParentCMap> {
+        let parents = &mut self.cid_collections.parents;
+        ParentCMap::new(name, |carried| {
+            if let Some((_, read)) = parents.iter().find(|(n, _)| n == carried) {
+                return read.clone();
+            }
+            let read = super::predefined_cmap::read_carried(carried).map(Rc::new);
+            // Only the names of carried CMaps reach here, so the list stays short.
+            parents.push((carried.to_string(), read.clone()));
+            read
+        })
+    }
+
+    /// The CID → Unicode CMap of the character collection of the CIDFonts named `name`: that of a
+    /// known printer or reader font, else that of the installed CID-keyed font of that name.
+    fn named_collection(&mut self, name: &str) -> Res<Option<CMapName<'static>>> {
+        if let Some(family) = super::predefined_cmap::known_cid_font(name) {
+            return Ok(family.ucs2_cmap());
+        }
+        if name.len() > super::text::MAX_FONT_NAME {
+            return Ok(None);
+        }
+        if let Some(table) = self.cid_collections.named.get(name) {
+            return Ok(*table);
+        }
+        // Once the list is full, other names are read as fonts that aren't installed.
+        if self.cid_collections.named.len() >= MAX_COLLECTIONS {
+            return Ok(None);
+        }
+        // Each new name is looked for among the installed fonts.
+        self.spend(64)?;
+        let table = installed_collection(name).and_then(|family| family.ucs2_cmap());
+        self.cid_collections.named.insert(Rc::from(name), table);
+        Ok(table)
     }
 
     /// `key cmap [fonts] composefont font`: a Type 0 font with `FMapType` 9 over `cmap` and the
@@ -558,29 +809,34 @@ impl Interp<'_> {
             d.insert(Key::name("CIDFontType"), Obj::Int(0));
             d.insert(Key::name("FontType"), Obj::Int(9));
             d.insert(Key::name("FontMatrix"), matrix_obj(craft_geom::Affine::scale(1.0 / upem)));
-            let d = DictRef::new(d);
-            self.instances(&Obj::name("CIDFont"))?.borrow_mut().insert(Key::name(&name), Obj::Dict(d.clone()));
-            self.cff.push((d, Rc::new(Cff::new(data.clone(), index))));
+            let key = DictRef::new(Dict::new());
+            d.insert(Key::name(CFF_DATA), Obj::Dict(key.clone()));
+            self.instances(&Obj::name("CIDFont"))?.borrow_mut().insert(Key::name(&name), Obj::Dict(DictRef::new(d)));
+            self.cff.push((key, Rc::new(Cff::new(data.clone(), index))));
         }
         Ok(())
+    }
+
+    /// The Compact Font Format data of CIDFont `font`, when it is from a FontSet or is a copy of
+    /// one that is.
+    fn cff_of(&self, font: &DictRef) -> Option<Rc<Cff>> {
+        let f = font.borrow();
+        let Some(Obj::Dict(key)) = f.get(&Key::name(CFF_DATA)) else { return None };
+        self.cff.iter().find(|(k, _)| k.same(key)).map(|(_, c)| c.clone())
     }
 
     /// The mappings of CMap dictionary `d` (read once while it stays the same).
     pub(super) fn cmap(&mut self, d: &DictRef) -> Res<Rc<CMap>> {
         let array = |k: &str| d.borrow().get(&Key::name(k)).and_then(|a| a.items().cloned());
-        let key = [array(CIDS), array(CODESPACE), array(NOTDEFS), array(BASES)];
-        let same = |a: &Option<Shared<Obj>>, b: &Option<Shared<Obj>>| match (a, b) {
-            (Some(a), Some(b)) => a.same(b),
-            (None, None) => true,
-            _ => false,
-        };
-        if let Some((_, m)) = self.cmaps.iter().find(|(k, _)| k.iter().zip(&key).all(|(a, b)| same(a, b))) {
+        let key = CMapKey { arrays: [array(CIDS), array(CODESPACE), array(NOTDEFS), array(BASES)], parent: cmap_name(&d.borrow(), PARENT) };
+        if let Some((_, m)) = self.cmaps.iter().find(|(k, _)| k.same(&key)) {
             return Ok(m.clone());
         }
         // Every entry of the arrays is copied and looked at, a mapping or not. A mapping has up to
         // four.
-        self.spend(key.iter().flatten().map(Shared::len).sum::<usize>().div_ceil(4) as u64)?;
-        let m = Rc::new(CMap::read(&d.borrow()));
+        self.spend(key.arrays.iter().flatten().map(Shared::len).sum::<usize>().div_ceil(4) as u64)?;
+        let parent = key.parent.as_ref().and_then(|name| self.parent_cmap(name));
+        let m = Rc::new(CMap::read(&d.borrow(), parent));
         if self.cmaps.len() >= MAX_CMAPS {
             self.cmaps.remove(0);
         }
@@ -589,21 +845,22 @@ impl Interp<'_> {
     }
 
     /// Glyph `cid` of CIDFont `font`: its outline in the CIDFont's glyph space and its width
-    /// there, or `None` when the font has no glyph for it (or isn't a CIDFont with glyphs).
-    pub(super) fn cid_glyph(&mut self, font: &DictRef, cid: u32) -> Res<Option<(BezPath, f64)>> {
+    /// there, or `None` when the font has no glyph for it (or isn't a CIDFont with glyphs). Each call
+    /// makes the outline again and counts its elements against the operation budget, also when the
+    /// caller only asks whether the font has the glyph.
+    pub(super) fn cid_glyph(&mut self, font: &DictRef, cid: u32, draw: Draw) -> Res<Option<(BezPath, f64)>> {
         let (kind, count) = {
             let f = font.borrow();
             let num = |k: &str| f.get(&Key::name(k)).and_then(Obj::as_num);
             (num("CIDFontType"), num("CIDCount"))
         };
-        if count.is_some_and(|c| f64::from(cid) >= c) {
-            return Ok(None);
-        }
         let glyph = match kind {
-            Some(2.0) => self.cid_type2(font, cid)?,
+            _ if count.is_some_and(|c| f64::from(cid) >= c) => None,
+            Some(2.0) => self.cid_type2(font, cid, draw)?,
             Some(0.0) => self.cid_type0(font, cid)?,
             _ => None,
         };
+        self.spend_outline(glyph.as_ref().map_or(0, |(outline, _)| outline.elements().len()))?;
         // Widths from the font's `Metrics` override the glyph's own (PLRM 3rd ed., §5.9.2).
         Ok(glyph.map(|(outline, w)| {
             let m = font.borrow().get(&Key::name("Metrics")).cloned();
@@ -631,7 +888,7 @@ impl Interp<'_> {
     /// Glyph `cid` of a Type 2 CIDFont: the TrueType glyph its `CIDMap` gives it (a string, or
     /// strings, of `GDBytes`-byte glyph indices by CID; a dictionary; or an integer added to the
     /// CID: PLRM 3rd ed., §5.11.3), its width in ems.
-    fn cid_type2(&mut self, font: &DictRef, cid: u32) -> Res<Option<(BezPath, f64)>> {
+    fn cid_type2(&mut self, font: &DictRef, cid: u32, draw: Draw) -> Res<Option<(BezPath, f64)>> {
         let Some(data) = self.type42_data(font)? else { return Ok(None) };
         let gid = {
             let f = font.borrow();
@@ -665,10 +922,10 @@ impl Interp<'_> {
             }
         };
         let Some(gid) = gid.and_then(|g| u32::try_from(g).ok()).filter(|g| *g <= u32::from(u16::MAX)) else { return Ok(None) };
-        if gid == 0 && cid != 0 {
+        if (gid == 0 && cid != 0) || data.is_past_end(gid) {
             return Ok(None);
         }
-        Ok(super::type42::glyph(&data.data, gid))
+        self.carried_glyph(&Embedded::TrueType(data), gid, draw)
     }
 
     /// Glyph `cid` of a Type 0 CIDFont: the Type 1 charstring its `GlyphDirectory` entry or
@@ -676,7 +933,7 @@ impl Interp<'_> {
     /// FDArray dictionary's `Private` dictionary, in the FDArray dictionary's glyph space under
     /// the CIDFont's; its width in the CIDFont's glyph space.
     fn cid_type0(&mut self, font: &DictRef, cid: u32) -> Res<Option<(BezPath, f64)>> {
-        if let Some(cff) = self.cff.iter().find(|(k, _)| k.same(font)).map(|(_, c)| c.clone()) {
+        if let Some(cff) = self.cff_of(font) {
             self.spend(64)?;
             let read = cff.gids_read().is_some();
             let glyph = cff.glyph(cid);

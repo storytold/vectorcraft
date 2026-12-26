@@ -7,10 +7,13 @@ use craft_geom::{Point, Rect};
 use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, LineCap, LineJoin, Node, NodeKind};
 
+use crate::import::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use crate::import::data::{max_data, measured, with_data_limit};
 use crate::import::graphics::{GState, Out, tilings_compared};
 use crate::import::interp::{Interp, max_ops, with_ops_limit};
 use crate::import::obj::Obj;
+use crate::import::testing::FINISHED;
+use crate::import::tests_illustrator::NAMED_PROLOG;
 use crate::import::{Dsc, import};
 use crate::{EpsOptions, Level, Preview, Raster};
 
@@ -335,6 +338,47 @@ fn closepath_stops_at_the_path_limit() {
         assert_eq!(objects(&r.document).len(), 1, "{body}: {:?}", r.warnings);
         assert!(r.warnings[0].contains("a path has too many points"), "{body}: {:?}", r.warnings);
     }
+}
+
+/// The page's long ink names are shortened as those of the editing data are, so that the two name
+/// the same swatch, and inks whose names start alike stay apart.
+#[test]
+fn long_ink_names_are_shortened_with_a_warning() {
+    let long = |end: &str| format!("{}{end}", "x".repeat(1024));
+    let ink = |end: &str| format!("[/Separation ({}) /DeviceCMYK {{0 0 0}}] setcolorspace 1 setcolor 0 0 9 9 rectfill ", long(end));
+    let r = read(&(ink("a") + &ink("b")));
+    let short = ["a", "b"].map(|end| short_swatch_name(&long(end)).unwrap());
+    assert_ne!(short[0], short[1]);
+    let links: Vec<String> = objects(&r.document)
+        .iter()
+        .map(|n| match fill(n) {
+            Some(Paint::Solid { swatch: Some(name), .. }) => name.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(links, short);
+    for name in &short {
+        assert!(r.document.swatch(name).is_some_and(|s| s.spot), "{name}");
+    }
+    assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED]);
+}
+
+/// Shortening a long ink name counts its bytes toward the operation budget each time its color space
+/// is selected, whatever number of inks the space has and whether a name or a string gives it. A
+/// space with too many inks is refused before their names are read.
+#[test]
+fn selecting_a_space_with_a_long_ink_name_runs_out_of_the_budget() {
+    // A name of 4 MiB counts for 16,384 operations: 100 of them go past the limit, one does not.
+    let select = |inks: &str, times: u32| {
+        let space = format!("/s 4194304 string def /n s cvn def /cs [{inks} /DeviceGray {{0}}] def");
+        with_ops_limit(200_000, || read(&format!("0 0 10 10 rectfill {space} {times} {{ cs setcolorspace }} repeat"))).warnings
+    };
+    for inks in ["/DeviceN [n /Other]", "/DeviceN [/Other n]", "/DeviceN [s /Other]", "/Separation n", "/Separation s"] {
+        let too_long = |times: u32| select(inks, times).iter().any(|w| w.contains("the program runs too long"));
+        assert_eq!([too_long(1), too_long(100)], [false, true], "{inks}");
+    }
+    let too_many = select(&format!("/DeviceN [{}]", "s ".repeat(33)), 1);
+    assert!(too_many.iter().any(|w| w.contains("limitcheck") && w.contains("DeviceN")), "{too_many:?}");
 }
 
 #[test]
@@ -1086,6 +1130,30 @@ fn an_unreadable_program_falls_back_to_the_preview() {
     let r = import(&ps).unwrap();
     assert!(!r.preview && objects(&r.document).len() == 1);
     assert!(r.warnings[0].contains("frobnicate"), "{:?}", r.warnings);
+}
+
+/// What a program drew before an error is made into a document only when the import gives that
+/// document: not for a file that comes in as its preview, or through its layers instead.
+#[test]
+fn art_drawn_before_an_error_is_made_into_a_document_only_when_the_import_gives_it() {
+    let finished = |bytes: &[u8]| {
+        FINISHED.set(0);
+        let read = import(bytes).unwrap();
+        (read, FINISHED.get())
+    };
+    let ps = eps("0 0 10 10 rectfill frobnicate");
+    let tiff = crate::tiff::encode(&Raster { width: 4, height: 4, rgba: [0, 128, 0, 255].repeat(16) }, false, false).unwrap();
+    let (read, count) = finished(&crate::dos_eps(&ps, &tiff).unwrap());
+    assert!(read.preview);
+    assert_eq!(count, 0, "the preview is shown");
+    // Its prolog draws, then uses a name it doesn't define; the reader of the layers skips it.
+    let layered = NAMED_PROLOG.replace("%%BeginProlog\n", "%%BeginProlog\n0 0 10 10 rectfill\n");
+    let (read, count) = finished(layered.as_bytes());
+    assert_eq!(read.document.layers.len(), 2);
+    assert_eq!(count, 0, "the layers are read");
+    let (read, count) = finished(&ps);
+    assert_eq!(objects(&read.document).len(), 1);
+    assert_eq!(count, 1, "the art up to the error is kept");
 }
 
 #[test]
