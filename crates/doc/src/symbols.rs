@@ -3127,7 +3127,9 @@ fn has_rebuilt_geometry(node: &Node) -> bool {
     use crate::LiveShape;
     let radii: &[f64] = match node.live_shape() {
         Some(LiveShape::Rectangle { radii, .. }) => radii,
-        Some(LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. }) => radii,
+        Some(LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Figure { radii, .. } | LiveShape::Path { radii, .. }) => {
+            radii
+        }
         _ => &[],
     };
     matches!(node.kind, NodeKind::Repeat(_)) || radii.iter().any(|r| *r > 0.0)

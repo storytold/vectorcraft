@@ -27,10 +27,11 @@
 //! [`INLINE_MAX`] bytes) after the JSON instead of in it: the JSON is followed by [`BLOB_MAGIC`] and
 //! the bytes, and such an entry says where they are (`"blob": [offset, length]`) instead of giving
 //! `data`; v5 may hold live stars; v6 may hold a document on an infinite canvas
-//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. A save
-//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, 5 for a
-//! standard one, so apps that read version 5 open it. Every
-//! version loads, and [`save_with`] writes any of them for older apps (under the
+//! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for; v7
+//! may hold live hearts, arrows and gears ([`LIVE_FIGURE_SINCE`]), which versions 1 to 6 get as
+//! plain paths. A save writes [`version_for`] the document unless told a version: 7 for one with a
+//! live heart, arrow or gear, else 6 for an infinite canvas and 5 for a standard one, so apps that
+//! read version 5 open it. Every version loads, and [`save_with`] writes any of them for older apps (under the
 //! format name `drawcraft`, which every version reads). Readers reject files whose `version` is
 //! newer than they support.
 //!
@@ -77,15 +78,15 @@ use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
-    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
-    PREVIEW_MAX, is_compressed, json_part, sniff,
+    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_FIGURE_SINCE, LIVE_STAR_SINCE,
+    MIN_VERSION, PREVIEW_MAX, is_compressed, json_part, sniff,
 };
 use stream::Out;
 
-/// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
-/// for live hearts, arrows and gears, which this document model does not hold: such a file is
-/// refused with [`FormatError::TooNew`].
-pub const VERSION: u32 = INFINITE_CANVAS_SINCE;
+/// The newest version VectorCraft writes and opens: documents with live hearts, arrows and gears.
+/// It is set here and not taken from the shared envelope crate, which may accept a newer version
+/// before this document model holds what that version adds.
+pub const VERSION: u32 = LIVE_FIGURE_SINCE;
 
 /// The first version whose files keep placed documents, Color Halftone's Max Radius in pixels and
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
@@ -371,6 +372,11 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < LIVE_STAR_SINCE {
         d.live_stars_to_paths();
     }
+    // Older apps don't know live hearts, arrows and gears: they get the outline each draws as a
+    // plain path.
+    if version < LIVE_FIGURE_SINCE {
+        d.live_figures_to_paths();
+    }
     d.prune_svg_source_ids();
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;
@@ -422,11 +428,18 @@ pub fn save(doc: &Document, pretty: bool) -> Vec<u8> {
     save_with(doc, &SaveOptions { pretty, version: version_for(doc), ..SaveOptions::default() }).unwrap_or_default()
 }
 
-/// The version a save writes `doc` in when no version is asked for: [`INFINITE_CANVAS_SINCE`] for
-/// a document on an infinite canvas, and [`LIVE_STAR_SINCE`] for one on a standard canvas, which
-/// holds everything such a document has and which apps that read version 5 open.
+/// The version a save writes `doc` in when no version is asked for: [`LIVE_FIGURE_SINCE`] for a
+/// document that holds a live heart, arrow or gear, [`INFINITE_CANVAS_SINCE`] for one on an
+/// infinite canvas, and [`LIVE_STAR_SINCE`] for one on a standard canvas, which holds everything
+/// such a document has and which apps that read version 5 open.
 pub fn version_for(doc: &Document) -> u32 {
-    if doc.canvas.is_infinite() { INFINITE_CANVAS_SINCE } else { LIVE_STAR_SINCE }
+    if doc.has_live_figures() {
+        LIVE_FIGURE_SINCE
+    } else if doc.canvas.is_infinite() {
+        INFINITE_CANVAS_SINCE
+    } else {
+        LIVE_STAR_SINCE
+    }
 }
 
 /// Documents up to this many objects are saved pretty-printed (readable, diffable); larger ones
@@ -2246,7 +2259,7 @@ mod tests {
     }
 
     /// A standard canvas is saved as version 5, which VectorCraft 0.25 and 0.26 read, and a
-    /// version 6 file reads, in each form a reader takes, with every version newer than 6 refused.
+    /// version 6 file reads, in each form a reader takes, with every version newer than 7 refused.
     #[test]
     fn standard_files_are_version_5_and_version_6_files_read() {
         let d = Document::new(10.0, 10.0);
@@ -2257,12 +2270,13 @@ mod tests {
             assert_eq!(load_info(bytes).unwrap().1.version, 5);
         }
         assert_eq!(load_info(&save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }).unwrap()).unwrap().1.version, 6);
-        assert!(matches!(save_with(&d, &SaveOptions { version: 7, ..SaveOptions::default() }), Err(FormatError::BadVersion(7))));
+        assert_eq!(load_info(&save_with(&d, &SaveOptions { version: 7, ..SaveOptions::default() }).unwrap()).unwrap().1.version, 7);
+        assert!(matches!(save_with(&d, &SaveOptions { version: 8, ..SaveOptions::default() }), Err(FormatError::BadVersion(8))));
 
         let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
         let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
         assert!(load(&array(5)).is_ok());
-        assert!(matches!(load(&array(7)), Err(FormatError::TooNew(7))));
+        assert!(matches!(load(&array(8)), Err(FormatError::TooNew(8))));
         let infinite_array = array(6);
         v["version"] = 6.into();
         let infinite = serde_json::to_vec(&v).unwrap();
@@ -2273,10 +2287,10 @@ mod tests {
             assert_eq!(load_info(bytes).unwrap().1.version, 6);
             assert!(preview_checked(bytes).is_ok());
         }
-        v["version"] = 7.into();
+        v["version"] = 8.into();
         let newer = serde_json::to_vec(&v).unwrap();
-        assert!(matches!(load(&newer), Err(FormatError::TooNew(7))));
-        assert!(matches!(preview_checked(&newer), Err(FormatError::TooNew(7))));
+        assert!(matches!(load(&newer), Err(FormatError::TooNew(8))));
+        assert!(matches!(preview_checked(&newer), Err(FormatError::TooNew(8))));
     }
 
     #[test]

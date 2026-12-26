@@ -4491,7 +4491,9 @@ fn weight(n: &Node) -> usize {
     let anchors = |p: &PathData| p.subpaths.iter().map(|s| s.anchors.len()).fold(p.subpaths.len(), usize::saturating_add);
     let own = match &n.kind {
         NodeKind::Path { path, live, .. } => anchors(path).saturating_add(live.as_deref().map_or(0, |live| match live {
-            LiveShape::Polygon { radii, kinds, .. } | LiveShape::Star { radii, kinds, .. } => radii.len().saturating_add(kinds.len()),
+            LiveShape::Polygon { radii, kinds, .. } | LiveShape::Star { radii, kinds, .. } | LiveShape::Figure { radii, kinds, .. } => {
+                radii.len().saturating_add(kinds.len())
+            }
             LiveShape::Path { base, radii, kinds, .. } => anchors(base).saturating_add(radii.len()).saturating_add(kinds.len()),
             _ => 0,
         })),

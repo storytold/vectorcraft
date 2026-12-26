@@ -105,14 +105,18 @@ impl PortFrame {
             (_, Some(LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. })) => {
                 (PortGeometry::Bounds(Rect::new(0.0, 0.0, *w, *h)), *xf)
             }
-            (_, Some(shape @ (LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. }))) => {
+            // A heart's, arrow's or gear's outline need not fill its box: its ports sit on the
+            // outline, as on the plain path a save for an older version makes of it.
+            (_, Some(shape @ (LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } | LiveShape::Figure { xf, .. }))) => {
                 let inverse = xf.inverse();
                 let path = if inverse.as_coeffs().into_iter().all(f64::is_finite) {
                     node.path_data()?.transformed(inverse)
                 } else {
                     // A flattened shape has no inverse. Regenerate its local path and place the ports with the same transform.
                     let mut local = shape.clone();
-                    let (LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. }) = &mut local else { return None };
+                    let (LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } | LiveShape::Figure { xf, .. }) = &mut local else {
+                        return None;
+                    };
                     *xf = Affine::IDENTITY;
                     local.to_path()
                 };
@@ -122,7 +126,10 @@ impl PortFrame {
             (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => path_port_frame(node, symbols)?,
             _ => return None,
         };
-        Some(Self { geometry, xf, drawn_center: live.and_then(LiveShape::center), projection: node.projection() })
+        // A figure's Center port is its outline's, as on the plain path a save makes of it: with an
+        // odd number of teeth, a gear's box centre is off its outline's.
+        let drawn_center = live.filter(|l| !matches!(l, LiveShape::Figure { .. })).and_then(LiveShape::center);
+        Some(Self { geometry, xf, drawn_center, projection: node.projection() })
     }
 
     fn resolve(self, port: Port) -> Option<(Point, Vec2)> {
@@ -393,6 +400,37 @@ mod tests {
 
         doc.node_mut(object).unwrap().transform(Affine::scale_non_uniform(0.0, 1.0), false);
         assert!(right.resolve_existing(&doc, &doc.symbol_boxes()).is_none());
+    }
+
+    /// A gear's straight roots keep its outline inside its box, so its ports sit on the outline,
+    /// and a save that makes it a plain path keeps them there.
+    #[test]
+    fn a_live_gears_ports_stay_put_when_it_is_saved_as_a_path() {
+        let mut doc = Document::new(500.0, 500.0);
+        let figure = crate::Figure::Gear { teeth: 3, depth: 0.2 };
+        let xf = Affine::translate((100.0, 120.0)) * Affine::rotate(0.4);
+        let live = LiveShape::Figure { figure, w: 80.0, h: 80.0, xf, radii: vec![], kinds: vec![], radii_relative: false };
+        let mut n = Node::path(doc.alloc_id(), live.to_path(), Appearance::default_art());
+        if let NodeKind::Path { live: l, .. } = &mut n.kind {
+            *l = Some(Box::new(live));
+        }
+        let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+        let ports = |doc: &Document| {
+            [Port::Top, Port::Right, Port::Bottom, Port::Left, Port::Center]
+                .map(|port| Binding { object: id, port }.resolve(doc, &doc.symbol_boxes()).unwrap().0)
+        };
+        let live_ports = ports(&doc);
+        // The three-tooth gear's bottom root lies above the box's bottom edge.
+        let bottom_edge = xf * Point::new(40.0, 80.0);
+        assert!(live_ports[2].distance(bottom_edge) > 1.0, "the bottom port {:?} on the outline", live_ports[2]);
+        // With three teeth the outline's centre is off the box's.
+        let box_center = xf * Point::new(40.0, 40.0);
+        assert!(live_ports[4].distance(box_center) > 1.0, "the center port {:?} at the outline's centre", live_ports[4]);
+        doc.live_figures_to_paths();
+        assert!(doc.node(id).unwrap().live_shape().is_none());
+        for (live, plain) in live_ports.iter().zip(ports(&doc)) {
+            assert!(live.distance(plain) < 1e-6, "{live:?} stays at {plain:?}");
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use craft_geom::curvature::{self, NoCircle};
 use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, Node, NodeKind, Selection, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Figure, LiveShape, Node, NodeKind, Selection, TextObject};
 
 use super::newart::NewArt;
 use super::{
@@ -140,6 +140,33 @@ pub fn specs() -> Vec<CommandSpec> {
             "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), points=5, rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star (a plain path when reversed or in a compound path) whose points and ratio object.setLiveShape changes",
             has_doc,
             star
+        ),
+        cmd!(
+            "shape.heart",
+            "Heart",
+            [],
+            None,
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}: a live heart filling the box, its notch at the top and its point at the bottom",
+            has_doc,
+            heart
+        ),
+        cmd!(
+            "shape.arrow",
+            "Arrow",
+            [],
+            None,
+            "{x, y, width, height, shaft=40 (% of the height: the shaft's thickness, 5 to 95), head=40 (% of the width: the head's length, 5 to 95), onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: pointing right), select?: bool = true (false keeps the prior selection)} → {id}: a live arrow filling the box, whose shaft and head object.setLiveShape changes",
+            has_doc,
+            arrow
+        ),
+        cmd!(
+            "shape.gear",
+            "Gear",
+            [],
+            None,
+            "{x, y, width, height, teeth=12 (a whole number from 3 to 1000), depth=20 (% of the radius: how far the teeth stand out, 1 to 90), onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: the first tooth straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live gear filling the box, whose teeth and depth object.setLiveShape changes",
+            has_doc,
+            gear
         ),
         cmd!(
             "shape.drawTrail",
@@ -505,7 +532,7 @@ pub fn constrain_click(s: &Session, cmd: &str, mut params: Value, pivot: Point) 
     let (Some(rotation), Some(axes)) = (craft_geom::constrain_rotation(base), craft_geom::constrain_axes(base)) else { return params };
     let Some(o) = params.as_object_mut().filter(|o| !o.contains_key("rotation")) else { return params };
     match cmd {
-        "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" => {
+        "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" | "shape.heart" | "shape.arrow" | "shape.gear" => {
             let num = |k: &str| o.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
             let (Some(x), Some(y), Some(w), Some(h)) = (num("x"), num("y"), num("width"), num("height")) else { return params };
             // The box's centre along the turned axes from the pivot; the command turns it there.
@@ -564,6 +591,30 @@ fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
     let select = switch_or(p, "select", true, "shape.rectangle")?;
     let placing = Placing::given(p, true, "shape.rectangle")?;
     add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), placing, select)
+}
+
+/// A live heart, arrow or gear (#3865) with `figure`'s numbers in the box of `p`, placed and
+/// turned as `shape.rectangle` places its box.
+fn figure(s: &mut Session, p: &Value, cmd: &str, figure: Figure) -> Result<Value> {
+    check_numbers(p, &["rotation"], cmd)?;
+    let figure = super::object::FigureValues::read(p, cmd)?.on(figure);
+    let r = rect_of(p, cmd)?;
+    let xf = rect_transform(r, p, cmd)?;
+    let live = LiveShape::Figure { figure, w: r.width(), h: r.height(), xf, radii: vec![], kinds: vec![], radii_relative: false };
+    let select = switch_or(p, "select", true, cmd)?;
+    add_art_turned(s, figure.label(), path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), Placing::ALIGNED, select)
+}
+
+fn heart(s: &mut Session, p: &Value) -> Result<Value> {
+    figure(s, p, "shape.heart", Figure::Heart)
+}
+
+fn arrow(s: &mut Session, p: &Value) -> Result<Value> {
+    figure(s, p, "shape.arrow", Figure::arrow())
+}
+
+fn gear(s: &mut Session, p: &Value) -> Result<Value> {
+    figure(s, p, "shape.gear", Figure::gear())
 }
 
 /// The most anchors `shape.ellipse` draws, as many as a polygon's sides.

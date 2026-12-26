@@ -73,7 +73,7 @@ fn a_shift_constrained_rotated_shape_shows_its_corner_alignment() {
     let (selection, paint) = (Selection::default(), paint());
     let c = ToolContext { snap_to_grid: true, alignment_guides: true, constrain_angle: 30.0, ..cx(&doc, &selection, &paint) };
     let guides = |tool: &ShapeTool| tool.overlays(&c).into_iter().filter(|o| matches!(o, Overlay::GridSnapGuide { .. })).count();
-    for id in ["rectangle", "roundedRectangle", "ellipse"] {
+    for id in ["rectangle", "roundedRectangle", "ellipse", "heart", "arrow", "gear"] {
         let mut tool = ShapeTool::new(id);
         tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
         tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));
@@ -1126,7 +1126,7 @@ fn escape_puts_back_the_options_a_drag_changed() {
     let p = paint();
     let mut cx = cx(&d, &s, &p);
     cx.smart_guides = false;
-    for (id, field) in [("polygon", "sides"), ("star", "points"), ("roundedRectangle", "radius")] {
+    for (id, field) in [("polygon", "sides"), ("star", "points"), ("roundedRectangle", "radius"), ("gear", "teeth")] {
         let mut t = ShapeTool::new(id);
         let value = |a: Vec<Action>| match a.last() {
             Some(Action::Preview(_, v)) => v[field].clone(),
@@ -2271,6 +2271,48 @@ fn the_anchor_count_is_checked_against_its_range() {
     for bad in [json!(1), json!(1001), json!(4.5), json!("4")] {
         assert_eq!(t.check_option("anchors", &bad), Err("`anchors` must be a whole number from 2 to 1000".into()), "{bad}");
     }
+}
+
+/// Heart, Arrow and Gear (#3865) drag out a box as the Rectangle does, with the tool's options, and a click asks for
+/// the size.
+#[test]
+fn heart_arrow_and_gear_drag_out_a_box_with_their_options() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    cx.smart_guides = false;
+    for (id, cmd, label) in [("heart", "shape.heart", "Heart"), ("arrow", "shape.arrow", "Arrow"), ("gear", "shape.gear", "Gear")] {
+        let mut t = ShapeTool::new(id);
+        assert_eq!(t.id(), id);
+        t.set_option("head", &json!(25.0));
+        t.set_option("teeth", &json!(9));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 300.0));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 380.0, 340.0));
+        assert_eq!(a[0], Action::Begin(label.into()));
+        let Action::Preview(c, v) = &a[1] else { panic!("{a:?}") };
+        assert_eq!(c, cmd);
+        assert_eq!((&v["x"], &v["y"], &v["width"], &v["height"]), (&json!(300.0), &json!(300.0), &json!(80.0), &json!(40.0)));
+        match id {
+            "arrow" => assert_eq!(&v["head"], &json!(25.0)),
+            "gear" => assert_eq!(&v["teeth"], &json!(9)),
+            _ => assert!(v.get("head").is_none() && v.get("teeth").is_none(), "{v}"),
+        }
+        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 380.0, 340.0)), vec![Action::Commit]);
+    }
+}
+
+/// The Arrow and Gear options take what `shape.arrow` and `shape.gear` take, and nothing else.
+#[test]
+fn the_arrow_and_gear_options_are_checked_against_their_ranges() {
+    let t = ShapeTool::new("gear");
+    for (key, good) in [("shaft", json!(40.0)), ("head", json!(95)), ("teeth", json!(3)), ("depth", json!(1))] {
+        assert_eq!(t.check_option(key, &good), Ok(()), "{key}");
+    }
+    for (key, bad) in [("shaft", json!(1.0)), ("head", json!(96)), ("teeth", json!(2)), ("teeth", json!(12.5)), ("depth", json!("deep"))] {
+        assert!(t.check_option(key, &bad).is_err(), "{key}: {bad}");
+    }
+    assert_eq!(t.check_option("heads", &json!(2)), Err("unknown option `heads`".into()));
 }
 
 /// A drag event to `(x, y)` with Backtick held or not.

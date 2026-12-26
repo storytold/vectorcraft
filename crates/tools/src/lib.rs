@@ -512,7 +512,9 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         "dimension" => Box::new(dimension::DimensionTool::default()),
         connector::ID => Box::new(connector::ConnectorTool::default()),
         "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" => Box::new(text::TypeTool::new(id)),
-        "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "lineSegment" => Box::new(shape::ShapeTool::new(id)),
+        "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "heart" | "arrow" | "gear" | "lineSegment" => {
+            Box::new(shape::ShapeTool::new(id))
+        }
         circle::ID => Box::new(circle::CircleTool::default()),
         curvature_circle::ID => Box::new(curvature_circle::CurvatureCircleTool::default()),
         quickpen::ID => Box::new(quickpen::QuickPenTool::default()),

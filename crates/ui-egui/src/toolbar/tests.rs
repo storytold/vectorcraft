@@ -17,6 +17,15 @@ fn saved_slot_keys_keep_their_order_when_circle_moves() {
 }
 
 #[test]
+fn heart_arrow_and_gear_leave_the_saved_slot_keys_alone() {
+    // Their numbers from before the three tools, as saved last-used memories have them.
+    assert_eq!(["flare", "paintbrush", "shaper"].map(slot_id), [35, 36, 38]);
+    let added = ["heart", "arrow", "gear"];
+    let last = vectorcraft_tools::catalog::all_tools().filter(|t| !added.contains(&t.id)).map(|t| slot_id(t.id)).max().unwrap();
+    assert!(added.iter().all(|id| slot_id(id) > last && slot_id(id) != SlotId::MAX));
+}
+
+#[test]
 fn a_custom_polygon_slot_keeps_its_saved_star_selection() {
     let tools = ["polygon", "star"];
     let mut bar: CustomToolbar = serde_json::from_value(json!({"id": 1, "name": "Shapes", "slots": [tools]})).unwrap();

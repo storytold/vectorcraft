@@ -1,10 +1,12 @@
-//! Shape tools: Rectangle, Rounded Rectangle, Ellipse, Polygon, Star, Line Segment.
+//! Shape tools: Rectangle, Rounded Rectangle, Ellipse, Polygon, Star, Heart, Arrow, Gear, Line
+//! Segment.
 //!
 //! Drag draws (Shift constrains to square/circle/45°, Alt draws from the centre, Space held moves
 //! the shape being drawn); a click without a drag asks the UI for the size dialog (like
 //! Illustrator). ↑/↓ during a polygon/star drag change the side/point count; during a star drag,
 //! Ctrl/Cmd keeps the inner radius where it is while the outer one follows the pointer, and Alt
-//! keeps the star's shoulders straight (#812). The start point and
+//! keeps the star's shoulders straight (#812). Heart, Arrow and Gear (#3865) draw in a box as the
+//! Rectangle does; ↑/↓ during a gear drag change its tooth count. The start point and
 //! the dragged corner snap to Smart Guides ([`DrawSnap`]), hovering before the press too. With Snap
 //! to Tangent on, a line pressed on one convex curved path and dragged near another lands on a
 //! common tangent of the two, both its ends moving to the touch points ([`TangentLine`]).
@@ -23,7 +25,7 @@
 //! click does, and the shape goes on the plane.
 //!
 //! The selection keeps its bounding box and its Live Shape widgets on show with the Rectangle,
-//! Rounded Rectangle, Ellipse, Polygon and Star tools, so a shape just drawn can be adjusted at
+//! Rounded Rectangle, Ellipse, Polygon, Star, Heart, Arrow and Gear tools, so a shape just drawn can be adjusted at
 //! once: a drag on a live rectangle's or polygon's corner widget rounds its corners and a drag on
 //! a live ellipse's pie widget sets its pie angle and a drag on a live polygon's side widget sets
 //! its number of sides, as with the Selection tool; a drag on one of the
@@ -38,7 +40,7 @@
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::OrientedBox;
+use vectorcraft_doc::{Figure, OrientedBox};
 
 use crate::bbox::{Handle, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::corners::{self, CornerDrag};
@@ -77,8 +79,22 @@ fn handle_reach(cx: &ToolContext) -> f64 {
 /// Does tool `id` keep the selection's bounding box and Live Shape widgets on show and let its
 /// corner and pie widgets be dragged (#5477)? The shape tools that draw a box: not Line Segment.
 pub fn shows_shape_widgets(id: &str) -> bool {
-    matches!(id, "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star")
+    matches!(id, "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "heart" | "arrow" | "gear")
 }
+
+/// The range in percent of value `key` of `figure` (an arrow's shaft and head, a gear's depth), as
+/// `shape.arrow` and `shape.gear` take it.
+fn percent_range(figure: Figure, key: &str) -> (f64, f64) {
+    figure.ranges().into_iter().find(|(k, _)| *k == key).map_or((0.0, 100.0), |(_, r)| (r.min * 100.0, r.max * 100.0))
+}
+
+/// The default in percent of value `key` of `figure`.
+fn percent_default(figure: Figure, key: &str) -> f64 {
+    figure.ranges().into_iter().find(|(k, _)| *k == key).map_or(0.0, |(_, r)| r.default * 100.0)
+}
+
+/// The fewest and most teeth a gear has.
+const TEETH: (u64, u64) = (craft_pathops::addons::pathtools::shapes::MIN_COUNT as u64, craft_pathops::addons::pathtools::shapes::MAX_COUNT as u64);
 
 /// A drag on a Live Shape widget of the selection, taken by a shape tool.
 enum WidgetDrag {
@@ -133,6 +149,13 @@ pub struct ShapeTool {
     pub line_length: f64,
     pub line_angle: f64,
     pub fill_line: bool,
+    /// Arrow Tool Options: the shaft's thickness (% of the height) and the head's length (% of the
+    /// width).
+    pub shaft: f64,
+    pub head: f64,
+    /// Gear Tool Options: the teeth and how far they stand out (% of the radius).
+    pub teeth: u32,
+    pub depth: f64,
     snap: DrawSnap,
     /// The artwork's boxes at the press, before the new shape is previewed.
     spacing_targets: Option<Box<ShownTargets>>,
@@ -190,6 +213,7 @@ struct DragOptions {
     anchors: u32,
     corner_radius: f64,
     star_ratio: f64,
+    teeth: u32,
 }
 
 /// The inner-to-outer radius ratio that keeps a star of `points` points' shoulders straight (each
@@ -207,6 +231,9 @@ impl ShapeTool {
             "ellipse" => "ellipse",
             "polygon" => "polygon",
             "star" => "star",
+            "heart" => "heart",
+            "arrow" => "arrow",
+            "gear" => "gear",
             "lineSegment" => "lineSegment",
             _ => "rectangle",
         };
@@ -231,6 +258,10 @@ impl ShapeTool {
             line_length: 100.0,
             line_angle: 0.0,
             fill_line: false,
+            shaft: percent_default(Figure::arrow(), "shaft"),
+            head: percent_default(Figure::arrow(), "head"),
+            teeth: craft_pathops::addons::pathtools::shapes::ShapeKind::Gear.default_count(),
+            depth: percent_default(Figure::gear(), "depth"),
             before_drag: None,
             widget: None,
             selection: None,
@@ -297,7 +328,14 @@ impl ShapeTool {
     }
 
     fn drag_options(&self) -> DragOptions {
-        DragOptions { sides: self.sides, points: self.points, anchors: self.anchors, corner_radius: self.corner_radius, star_ratio: self.star_ratio }
+        DragOptions {
+            sides: self.sides,
+            points: self.points,
+            anchors: self.anchors,
+            corner_radius: self.corner_radius,
+            star_ratio: self.star_ratio,
+            teeth: self.teeth,
+        }
     }
 
     /// Put back the options a canceled drag changed.
@@ -307,6 +345,7 @@ impl ShapeTool {
         self.anchors = o.anchors;
         self.corner_radius = o.corner_radius;
         self.star_ratio = o.star_ratio;
+        self.teeth = o.teeth;
     }
 
     /// A press on a corner, pie or side widget of the selection: the drag adjusts it.
@@ -563,6 +602,9 @@ impl ShapeTool {
             "ellipse" => "Ellipse",
             "polygon" => "Polygon",
             "star" => "Star",
+            "heart" => "Heart",
+            "arrow" => "Arrow",
+            "gear" => "Gear",
             "lineSegment" => "Line",
             _ => "Rectangle",
         }
@@ -637,12 +679,20 @@ impl ShapeTool {
                 ("shape.line".into(), v)
             }
             _ => {
-                let cmd = if self.id == "ellipse" { "shape.ellipse" } else { "shape.rectangle" };
+                let cmd = match self.id {
+                    "ellipse" => "shape.ellipse",
+                    "heart" => "shape.heart",
+                    "arrow" => "shape.arrow",
+                    "gear" => "shape.gear",
+                    _ => "shape.rectangle",
+                };
                 let mut v = box_params(start, p, m, base);
-                if self.id == "roundedRectangle" {
-                    v["radius"] = json!(self.corner_radius);
-                } else if self.id == "ellipse" && self.anchors != 4 {
-                    v["anchors"] = json!(self.anchors);
+                match self.id {
+                    "roundedRectangle" => v["radius"] = json!(self.corner_radius),
+                    "ellipse" if self.anchors != 4 => v["anchors"] = json!(self.anchors),
+                    "arrow" => (v["shaft"], v["head"]) = (json!(self.shaft), json!(self.head)),
+                    "gear" => (v["teeth"], v["depth"]) = (json!(self.teeth), json!(self.depth)),
+                    _ => {}
                 }
                 (cmd.into(), v)
             }
@@ -917,8 +967,8 @@ impl Tool for ShapeTool {
         if self.widget.is_some() { self.key(cx, ToolKey::Escape, Mods::default()) } else { vec![] }
     }
 
-    /// ↑/↓ change a polygon's sides, a star's points or the rounded rectangle's radius while it is
-    /// drawn; Escape turns a widget or selection drag back.
+    /// ↑/↓ change a polygon's sides, a star's points, a gear's teeth or the rounded rectangle's
+    /// radius while it is drawn; Escape turns a widget or selection drag back.
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
         // A drag of the selection: Escape turns it back, as with the Selection tool.
         if self.selection.is_some() {
@@ -969,6 +1019,14 @@ impl Tool for ShapeTool {
             }
             ("star", ToolKey::Down) => {
                 self.points = self.points.saturating_sub(1).max(3);
+                true
+            }
+            ("gear", ToolKey::Up) => {
+                self.teeth = (u64::from(self.teeth) + 1).min(TEETH.1) as u32;
+                true
+            }
+            ("gear", ToolKey::Down) => {
+                self.teeth = (u64::from(self.teeth).saturating_sub(1)).max(TEETH.0) as u32;
                 true
             }
             ("ellipse", ToolKey::Up) => {
@@ -1086,7 +1144,7 @@ impl Tool for ShapeTool {
                     o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
                     o.extend(crate::guides::grid_snap_guides(cx, [vertex]));
                 }
-                "rectangle" | "roundedRectangle" | "ellipse" => {
+                "rectangle" | "roundedRectangle" | "ellipse" | "heart" | "arrow" | "gear" => {
                     // Shift squares the box in the drawing axes, potentially moving its corner
                     // off the gridline reached by the cursor.
                     let (r, axes) = turned_box(start, self.last, self.mods, cx.constrain_angle);
@@ -1209,6 +1267,10 @@ impl Tool for ShapeTool {
             "length": self.line_length,
             "angle": self.line_angle,
             "fillLine": self.fill_line,
+            "shaft": self.shaft,
+            "head": self.head,
+            "teeth": self.teeth,
+            "depth": self.depth,
         })
     }
     fn set_option(&mut self, key: &str, v: &Value) {
@@ -1222,6 +1284,16 @@ impl Tool for ShapeTool {
             "length" => self.line_length = finite.map_or(self.line_length, |n| n.abs().min(1e6)),
             "angle" => self.line_angle = finite.map_or(self.line_angle, |n| n.rem_euclid(360.0)),
             "fillLine" => self.fill_line = v.as_bool().unwrap_or(self.fill_line),
+            "shaft" | "head" => {
+                let (lo, hi) = percent_range(Figure::arrow(), key);
+                let value = finite.unwrap_or(percent_default(Figure::arrow(), key)).clamp(lo, hi);
+                if key == "shaft" { self.shaft = value } else { self.head = value }
+            }
+            "teeth" => self.teeth = v.as_u64().map_or(self.teeth, |n| n.clamp(TEETH.0, TEETH.1) as u32),
+            "depth" => {
+                let (lo, hi) = percent_range(Figure::gear(), key);
+                self.depth = finite.unwrap_or(percent_default(Figure::gear(), key)).clamp(lo, hi);
+            }
             _ => {}
         }
         // An option set while a shape is dragged out stays when Escape cancels the drag.
@@ -1232,6 +1304,7 @@ impl Tool for ShapeTool {
                 "anchors" => b.anchors = self.anchors,
                 "cornerRadius" => b.corner_radius = self.corner_radius,
                 "starRatio" => b.star_ratio = self.star_ratio,
+                "teeth" => b.teeth = self.teeth,
                 _ => {}
             }
         }
@@ -1248,6 +1321,15 @@ impl Tool for ShapeTool {
             "length" => c::number(key, v, 0.0, 1e6),
             "angle" => c::finite(key, v),
             "fillLine" => c::boolean(key, v),
+            "shaft" | "head" => {
+                let (lo, hi) = percent_range(Figure::arrow(), key);
+                c::number(key, v, lo, hi)
+            }
+            "teeth" => c::whole(key, v, TEETH.0, TEETH.1),
+            "depth" => {
+                let (lo, hi) = percent_range(Figure::gear(), key);
+                c::number(key, v, lo, hi)
+            }
             _ => Err(c::unknown(key)),
         }
     }

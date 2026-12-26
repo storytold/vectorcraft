@@ -1,7 +1,7 @@
 //! The 3D Box and customizable shapes add-on in the interface: its submenu (Object › Plug-ins ›
 //! 3D Box), which selects the 3D Box tool, and the context-sensitive Control bar options shown
-//! when a shape tool (`rectangle`, `roundedRectangle`, `ellipse`, `polygon`, `star`, `spiral`,
-//! `box3d`) is active. Canceling a numeric edit restores its future-tool options, including coupled
+//! when a shape tool (`rectangle`, `roundedRectangle`, `ellipse`, `polygon`, `star`, `heart`,
+//! `arrow`, `gear`, `spiral`, `box3d`) is active. Canceling a numeric edit restores its future-tool options, including coupled
 //! scalar and per-corner radii; a retired edit cannot restore options into a different tool.
 
 use std::ops::RangeInclusive;
@@ -19,7 +19,9 @@ use craft::ui::text::NumberField;
 use craft_geom::shapes::EllipseMode;
 use egui::Ui;
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::Figure;
 use vectorcraft_tools::addons::box3d::{self, CustomShape};
+use vectorcraft_tools::addons::parametric_shape::{MAX_COUNT, MIN_COUNT};
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 
 use crate::VectorcraftApp;
@@ -42,7 +44,7 @@ pub fn menu() -> Vec<Node> {
 /// leaves members out from the reading end, last first.
 pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let tool = app.session.tool_id().to_string();
-    if !matches!(tool.as_str(), "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "spiral" | "box3d") {
+    if !matches!(tool.as_str(), "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "heart" | "arrow" | "gear" | "spiral" | "box3d") {
         return false;
     }
     let opts = app.session.tool_options();
@@ -79,6 +81,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
         "ellipse" => draw_ellipse_controls(app, ui, &opts, selected_custom),
         "rectangle" | "roundedRectangle" => draw_rectangle_controls(app, ui, &opts, selected_custom),
         "polygon" | "star" => draw_polygon_controls(app, ui, &opts, &active_shape, selected_custom),
+        "heart" | "arrow" | "gear" => draw_figure_controls(app, ui, &opts, &active_shape),
         "spiral" => draw_spiral_controls(app, ui, &opts, selected_custom),
         "box3d" => draw_box3d_controls(app, ui, &opts, selected_custom),
         _ => return false,
@@ -476,6 +479,60 @@ fn draw_polygon_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, ac
             &[("rounded", json!(0.0)), ("randomized", json!(0.0)), ("arcMode", json!("whole")), ("arcStart", json!(0.0)), ("arcEnd", json!(0.0))],
             json!({ "reset": true }),
         );
+    }
+}
+
+/// The numbers of the first selected live figure of kind `tool` (`heart`, `arrow` or `gear`).
+fn selected_figure(app: &VectorcraftApp, tool: &str) -> Option<Figure> {
+    let st = app.session.active()?;
+    st.selection
+        .objects
+        .iter()
+        .find_map(|&id| st.doc.node(id).and_then(|n| n.live_shape()?.figure()).filter(|f| f.label().eq_ignore_ascii_case(tool)))
+}
+
+/// An arrow's Shaft and Head, a gear's Teeth and Depth (the heart has no numbers of its own): the
+/// tool's options, or those of the selected figure of that kind, which an edit also sets
+/// (`object.setLiveShape`). The percentages are of the arrow's height and width and of the gear's
+/// radius, in the ranges the command takes.
+fn draw_figure_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, tool: &str) {
+    let selected = selected_figure(app, tool);
+    let percent = |figure: Figure, key: &str| {
+        figure.ranges().into_iter().find(|(k, _)| *k == key).map_or(0.0..=100.0, |(_, r)| (r.min * 100.0)..=(r.max * 100.0))
+    };
+    let mut fields: Vec<(&'static str, &'static str, f64, RangeInclusive<f64>, usize)> = vec![];
+    match (tool, selected) {
+        ("arrow", sel) => {
+            let (shaft, head) = match sel {
+                Some(Figure::Arrow { shaft, head }) => (shaft * 100.0, head * 100.0),
+                _ => (opts["shaft"].as_f64().unwrap_or(40.0), opts["head"].as_f64().unwrap_or(40.0)),
+            };
+            fields.push(("shaft", "Shaft:", shaft, percent(Figure::arrow(), "shaft"), 1));
+            fields.push(("head", "Head:", head, percent(Figure::arrow(), "head"), 1));
+        }
+        ("gear", sel) => {
+            let (teeth, depth) = match sel {
+                Some(Figure::Gear { teeth, depth }) => (f64::from(teeth), depth * 100.0),
+                _ => (opts["teeth"].as_f64().unwrap_or(12.0), opts["depth"].as_f64().unwrap_or(20.0)),
+            };
+            fields.push(("teeth", "Teeth:", teeth, f64::from(MIN_COUNT)..=f64::from(MAX_COUNT), 0));
+            fields.push(("depth", "Depth:", depth, percent(Figure::gear(), "depth"), 1));
+        }
+        _ => {}
+    }
+    let edits_selection = selected.is_some();
+    for (key, caption, value, range, decimals) in fields {
+        let unit = (decimals > 0).then_some(UnitKind::Percent);
+        let bounds = range.clone();
+        let field = move |ui: &Ui| plain(caption, value, unit, decimals, Some(bounds.clone()), ui);
+        number(app, ui, key, caption, field, move |app, v, phase| {
+            let v = v.clamp(*range.start(), *range.end());
+            let v = if decimals == 0 { json!(v.round() as u64) } else { json!(v) };
+            app.run("tool.setOption", json!({ "key": key, "value": v.clone() })).ok();
+            if edits_selection {
+                live_run(app, "Live Shape", "object.setLiveShape", json!({ key: v }), phase);
+            }
+        });
     }
 }
 

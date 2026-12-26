@@ -49,6 +49,7 @@ pub(in crate::ai_editing) fn redrawn(n: &Node) -> bool {
         vectorcraft_doc::LiveShape::Rectangle { radii, .. } => radii.iter().any(|r| *r > 0.0),
         vectorcraft_doc::LiveShape::Polygon { radii, .. }
         | vectorcraft_doc::LiveShape::Star { radii, .. }
+        | vectorcraft_doc::LiveShape::Figure { radii, .. }
         | vectorcraft_doc::LiveShape::Path { radii, .. } => radii.iter().any(|r| *r > 0.0),
         vectorcraft_doc::LiveShape::Ellipse { .. } | vectorcraft_doc::LiveShape::Line { .. } => false,
     };

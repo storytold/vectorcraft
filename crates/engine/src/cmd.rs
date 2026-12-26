@@ -565,7 +565,10 @@ pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result
         PANIC_IN.set(None);
         panic!("{} panicked", spec.id);
     }
-    if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
+    if matches!(
+        spec.id,
+        "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "shape.heart" | "shape.arrow" | "shape.gear" | "path.create"
+    ) {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
     }
     if crate::DRAWS_NEW_ART.contains(&spec.id) {

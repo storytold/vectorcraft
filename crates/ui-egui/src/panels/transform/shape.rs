@@ -1,5 +1,5 @@
-//! The Transform panel's live-shape rows: the Rectangle, Polygon, Star, Ellipse and Line Properties, also shown by
-//! the Properties panel and the Contextual Task Bar.
+//! The Transform panel's live-shape rows: the Rectangle, Polygon, Star, Heart, Arrow, Gear, Ellipse and Line
+//! Properties, also shown by the Properties panel and the Contextual Task Bar.
 
 use std::ops::RangeInclusive;
 
@@ -14,7 +14,7 @@ use craft::ui::value_drag::Slider;
 use craft_geom::shapes::CornerKind;
 use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{LiveShape, Node, NodeKind};
+use vectorcraft_doc::{Figure, LiveShape, Node, NodeKind};
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
@@ -30,13 +30,16 @@ enum Quantity {
     Length,
     /// A fraction from 0.001 to 1, three decimals.
     Ratio,
+    /// A percentage from `lo` to `hi`, one decimal.
+    Percent { lo: f64, hi: f64 },
 }
 
 /// The side counts Polygon Properties' Sides slider spans; the field beside it takes 3 to 1000.
 const SIDES_SLIDER: RangeInclusive<f64> = 3.0..=20.0;
 
-/// A live rectangle's, polygon's, star's, ellipse's or line's properties (Transform and Properties panels, and for
-/// the first four the Contextual Task Bar). `headed` adds the Rectangle, Polygon and Star Properties headings; an
+/// A live rectangle's, polygon's, star's, heart's, arrow's, gear's, ellipse's or line's properties (Transform and
+/// Properties panels, and but for a line's the Contextual Task Bar). `headed` adds the Rectangle, Polygon, Star,
+/// Heart, Arrow and Gear Properties headings; an
 /// ellipse's and a line's heading always show. Returns false, drawing nothing, for other live shapes, and for a line unless
 /// every selected object is one.
 pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShape, headed: bool) -> bool {
@@ -58,6 +61,10 @@ pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, l
             let target = shape_edit_target(app);
             angle_row(app, ui, live, "ellipseAngle", target);
             pie_rows(app, ui, *pie, target);
+        }),
+        LiveShape::Figure { figure, .. } => under_heading(ui, headed.then(|| figure_heading(*figure)), |ui| {
+            let target = shape_edit_target(app);
+            figure_rows(app, ui, n, *figure, target);
         }),
         LiveShape::Line { .. } => return line_rows(app, ui, live),
         _ => return false,
@@ -125,6 +132,7 @@ fn number_row(
             Quantity::Length => NumberField::length(label, bind, general_lengths(app)),
             Quantity::Degrees => NumberField::new(label, bind).unit("°").commit_decimals(1),
             Quantity::Ratio => NumberField::new(label, bind).range(0.001..=1.0).step(0.001).commit_decimals(3),
+            Quantity::Percent { lo, hi } => NumberField::new(label, bind).unit("%").range(lo..=hi).commit_decimals(1),
         };
         edit = Some(field.edit_target(target).show(ui).edit);
     });
@@ -248,7 +256,7 @@ fn sides_row(app: &mut VectorcraftApp, ui: &mut Ui, sides: u32, target: IdSalt) 
     count_row(app, ui, tl!("Sides"), "sides", sides, 3.0, target);
 }
 
-/// A count row (Polygon Properties' Sides, Star Properties' Points) whose edits set `key`: a field that takes `min`
+/// A count row (Polygon Properties' Sides, Star Properties' Points, Gear Properties' Teeth) whose edits set `key`: a field that takes `min`
 /// to 1000 and a slider over [`SIDES_SLIDER`], as [`sides_row`] describes. The field drops an unfinished value when
 /// `target` changes.
 fn count_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key: &'static str, sides: u32, min: f64, target: IdSalt) {
@@ -298,6 +306,39 @@ fn star_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape, target: Id
     let Some(points) = live.star_points() else { return };
     count_row(app, ui, tl!("Points"), "points", points, 2.0, target);
     number_row(app, ui, tl!("Ratio"), live.star_ratio(), Quantity::Ratio, target, |r| json!({ "ratio": r }));
+}
+
+/// The heading of a live heart's, arrow's or gear's rows.
+fn figure_heading(figure: Figure) -> &'static str {
+    match figure {
+        Figure::Heart => tl!("Heart Properties:"),
+        Figure::Arrow { .. } => tl!("Arrow Properties:"),
+        Figure::Gear { .. } => tl!("Gear Properties:"),
+    }
+}
+
+/// A live heart's, arrow's or gear's properties (#3865): an arrow's shaft (% of its height) and head (% of its
+/// width), a gear's teeth (a field that takes 3 to 1000 and a slider over 3 to 20) and tooth depth (% of its
+/// radius), and for each the Corner kind and the corner radius, as a polygon's.
+fn figure_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, figure: Figure, target: IdSalt) {
+    // A value in percent, in the range `object.setLiveShape` takes for `key`.
+    let percent = |key: &str| {
+        let r = figure.ranges().into_iter().find(|(k, _)| *k == key).map(|(_, r)| r);
+        r.map_or(Quantity::Percent { lo: 0.0, hi: 100.0 }, |r| Quantity::Percent { lo: r.min * 100.0, hi: r.max * 100.0 })
+    };
+    match figure {
+        Figure::Heart => {}
+        Figure::Arrow { shaft, head } => {
+            number_row(app, ui, tl!("Shaft"), Some(shaft * 100.0), percent("shaft"), target, |v| json!({ "shaft": v }));
+            number_row(app, ui, tl!("Head"), Some(head * 100.0), percent("head"), target, |v| json!({ "head": v }));
+        }
+        Figure::Gear { teeth, depth } => {
+            count_row(app, ui, tl!("Teeth"), "teeth", teeth, 3.0, target);
+            number_row(app, ui, tl!("Depth"), Some(depth * 100.0), percent("depth"), target, |v| json!({ "depth": v }));
+        }
+    }
+    corner_kind_row(app, ui, corner_style(app, n).1);
+    Field::new(tl!("Corner Radius")).show(ui, |ui, _| corner_radius_field(app, ui, n));
 }
 
 /// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), as wide as its widest kind so

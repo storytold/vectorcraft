@@ -618,7 +618,9 @@ pub(super) fn in_recorded_model(recorded: &Value, picked: &Value) -> Option<Valu
 /// Stroke unit, and a type size, leading and baseline shift in the Type unit.
 fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Setting) -> Option<LengthUnits> {
     let general: &[&str] = match command {
-        "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" => &["x", "y", "width", "height", "radius"],
+        "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" | "shape.heart" | "shape.arrow" | "shape.gear" => {
+            &["x", "y", "width", "height", "radius"]
+        }
         "shape.polygon" | "shape.star" | "shape.spiral" => &["cx", "cy", "radius", "radius1", "radius2", "edgeLength"],
         "shape.line" | "shape.arc" => &["x1", "y1", "x2", "y2", "x", "y", "lengthX", "lengthY"],
         "shape.flare" => &["cx", "cy", "x2", "y2"],

@@ -914,6 +914,7 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
             | LiveShape::Ellipse { .. }
             | LiveShape::Polygon { .. }
             | LiveShape::Star { .. }
+            | LiveShape::Figure { .. }
             | LiveShape::Line { .. }
             | LiveShape::Path { .. },
         ) => None,
