@@ -2578,6 +2578,14 @@ fn a_group_without_a_fallback_keeps_the_format_only_when_its_members_show_it() {
     hidden.visible = false;
     let spaces = text_node(9004, TextObject::point(Point::new(0.0, 60.0), "  ", styled(48.0, Color::BLACK)));
     unpainted.children_mut().unwrap().extend([Arc::new(hidden), Arc::new(spaces)]);
+    // Nor does it paint what a hidden group holds, such as a Repeat of an instance.
+    let instance = Node::new(NodeId(9005), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::IDENTITY });
+    let repeat = Node::new(NodeId(9006), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(instance)], 3, Some(40.0))));
+    let mut hidden_group = Node::group(NodeId(9007), vec![Arc::new(repeat)]);
+    hidden_group.visible = false;
+    let mut over_hidden_group = plain.clone();
+    over_hidden_group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    over_hidden_group.children_mut().unwrap().push(Arc::new(hidden_group));
     let mut moved = plain.clone();
     moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
     let written = |group: &Node, room: u64| {
@@ -2601,17 +2609,18 @@ fn a_group_without_a_fallback_keeps_the_format_only_when_its_members_show_it() {
     no_width.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.0)));
     let mut no_width_moved = no_width.clone();
     no_width_moved.appearance.items[0].effects_mut().append(&mut moved.appearance.effects);
-    for (what, group, paths) in [
-        ("no paint", &plain, 8),
-        ("a fill over an instance, a hidden path and spaces", &unpainted, 9),
-        ("a stroke without width", &no_width, 8),
-        ("one with an effect", &no_width_moved, 8),
+    for (what, group, images_paths) in [
+        ("no paint", &plain, (0, 8)),
+        ("a fill over an instance, a hidden path and spaces", &unpainted, (0, 9)),
+        ("a fill over an instance and a hidden group", &over_hidden_group, (1, 8)),
+        ("a stroke without width", &no_width, (0, 8)),
+        ("one with an effect", &no_width_moved, (0, 8)),
     ] {
         let payload = written(group, S3_OBJECTS).expect("the art is complete");
         assert!(payload.nodes[0].fallback.is_none() && payload.nodes[0].requires.is_empty(), "{what}");
         let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
         let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-        assert_eq!(images_and_paths(&back.nodes[0]), (0, paths), "{what}");
+        assert_eq!(images_and_paths(&back.nodes[0]), images_paths, "{what}");
     }
 }
 
@@ -2678,6 +2687,64 @@ fn the_symbol_art_limit_counts_what_each_object_shows() {
     other.symbols[3].art = other.symbols[0].art.clone();
     budget.forget_symbols();
     assert_eq!(budget.room_for(&other, &clip.nodes[0]), Ok(2));
+}
+
+/// A PNG draws every copy that nested Repeats make and every step of a Blend, also of plain paths, so all of
+/// them count: in the art of an instance and in an object of symbol art that has a PNG of its own. The
+/// objects written hold a Repeat or a Blend once.
+#[test]
+fn pngs_count_each_copy_and_step_of_plain_paths_in_symbol_art() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, RepeatSpec, Symbol};
+
+    // Ten Repeats of three copies, each in the next one: 59,049 squares.
+    let mut repeat = small_square(1, 0.0);
+    for id in 2..12 {
+        let spec = RepeatSpec::radial(vec![Arc::new(repeat)], 3, Some(40.0));
+        assert_eq!(spec.instances(None), 3, "Repeat {id}");
+        repeat = Node::new(NodeId(id), NodeKind::Repeat(spec));
+    }
+    let key = |id: u64, x: f64| {
+        let squares = (0..100_u32).map(|i| Arc::new(small_square(id + 1 + u64::from(i), x + 12.0 * f64::from(i)))).collect();
+        Arc::new(Node::group(NodeId(id), squares))
+    };
+    let keys = vec![key(1000, 0.0), key(2000, 5000.0)];
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..BlendSpec::default() };
+    assert_eq!(blend_steps(&keys, &spec), [1000]);
+
+    let blend = Node::new(NodeId(3000), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+
+    // The boundary of a Repeater counts once: one object, and one more for every 32 of its 960 points.
+    let boundary = path(5001, shapes::polygon(Point::new(5.0, 5.0), 100.0, 960, 0.0), vec![]);
+    let repeater = RepeatSpec::repeater(vec![Arc::new(small_square(5000, 0.0))], Arc::new(boundary));
+    let doc = Clipboard::default().to_document();
+    let copies = repeater.instances(Some(&doc)) as u64;
+    assert!(copies > 16, "{copies} copies");
+    let repeater = Node::new(NodeId(5002), NodeKind::Repeat(repeater));
+    let used = MAX_SYMBOL_NODES - (1 + copies * 2 + 31).max(512);
+    let mut budget = SymbolBudget::with_room(used);
+    budget.spend(used).unwrap();
+    budget.give_back(used);
+    assert_eq!(budget.fallback(&doc, &repeater, true, true), Ok(()));
+
+    // Each copy of a Repeat is a group of what it repeats, so its PNG draws 3^11 - 2 objects. That of the
+    // Blend draws 1 + 1002 * 101.
+    for (art, held, fit) in [(repeat, 11, 90), (blend, 203, 158)] {
+        let mut clip = Clipboard::default();
+        clip.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(art.clone()), dynamic: false });
+        let instance = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Plain".into(), xf: Affine::IDENTITY });
+        let doc = clip.to_document();
+        assert_eq!(SymbolBudget::default().room_for(&doc, &instance), Ok(held + 1));
+        for (what, n, inside) in [("an instance", &instance, false), ("an object in symbol art", &art, true)] {
+            let mut budget = SymbolBudget::default();
+            for _ in 0..fit {
+                assert_eq!(budget.fallback(&doc, n, true, inside), Ok(()), "{what}: {:?}", n.id);
+            }
+            assert_eq!(budget.fallback(&doc, n, true, inside), Err(NoRoom), "{what}: {:?}", n.id);
+        }
+    }
 }
 
 /// PNG work excludes disabled masks, while retained symbol art includes them.

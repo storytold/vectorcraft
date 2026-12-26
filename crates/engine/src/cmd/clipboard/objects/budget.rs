@@ -2,8 +2,10 @@
 //! others multiply at each level, which the limit on nesting does not stop.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData};
+use vectorcraft_doc::blend::blend_steps;
 use vectorcraft_doc::{Document, MAX_SYMBOL_NODES, Node, NodeKind};
 use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
 
@@ -132,10 +134,11 @@ impl SymbolBudget {
     }
 
     /// Count a fallback of `n`, an object of `doc`: the symbol art its PNG draws with `drawn`, as much
-    /// as one PNG draws at most. One that draws such art, or of an object in it (`inside`), counts at
-    /// least [`FALLBACK_OBJECTS`].
+    /// as one PNG draws at most. All that an object in such art (`inside`) draws is symbol art. A
+    /// fallback that draws such art, or of an object in it, counts at least [`FALLBACK_OBJECTS`].
     pub(super) fn fallback(&mut self, doc: &Document, n: &Node, drawn: bool, inside: bool) -> Result<(), NoRoom> {
-        let art = if drawn { self.shown(doc, n, true).min(MAX_SYMBOL_NODES) } else { 0 };
+        let own = if drawn && inside { weight_for(doc, n, true) } else { 0 };
+        let art = if drawn { self.shown(doc, n, true).saturating_add(own).min(MAX_SYMBOL_NODES) } else { 0 };
         let cost = if inside || art > 0 { art.max(FALLBACK_OBJECTS) } else { 0 };
         self.fallbacks_left = self.fallbacks_left.checked_sub(cost).ok_or(NoRoom)?;
         Ok(())
@@ -143,14 +146,11 @@ impl SymbolBudget {
 
     /// The objects that the symbol instances and inline graphics in `n` show, each with the group that
     /// holds its art and with what the instances in that art show, all the way down. What a Repeat holds
-    /// counts for each of its copies. With `drawn`, what a PNG of `n` draws: placed documents count too
-    /// ([`PLACED_FILE_OBJECTS`]), and disabled opacity masks do not. Hidden members count, because the
-    /// steps of a blend draw them.
+    /// counts for each of its copies. With `drawn`, what a PNG of `n` draws: the steps of a Blend and
+    /// placed documents count too ([`PLACED_FILE_OBJECTS`]), and disabled opacity masks do not. Hidden
+    /// members count, because the steps of a Blend draw them.
     fn shown(&mut self, doc: &Document, n: &Node, drawn: bool) -> u64 {
-        let mut all = 0_u64;
-        for c in n.children().into_iter().flatten() {
-            all = all.saturating_add(self.shown(doc, c, drawn));
-        }
+        let mut all = placed_members(doc, n, drawn, 0, |c| self.shown(doc, c, drawn));
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
                 // Placing art through 9-slice guides keeps an instance in it whole.
@@ -162,7 +162,6 @@ impl SymbolBudget {
                     all = all.saturating_add(self.art(doc, &graphic.symbol, drawn)).saturating_add(1);
                 }
             }
-            NodeKind::Repeat(repeat) if all > 0 => all = all.saturating_mul(repeat.instances(Some(doc)) as u64),
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !drawn || !mask.disabled) {
@@ -183,6 +182,32 @@ impl SymbolBudget {
         let art = weight_for(doc, &found.art, drawn).saturating_add(self.shown(doc, &found.art, drawn));
         self.arts.insert(key, art);
         art
+    }
+}
+
+/// The sum of `count` over the members of `n`, an object of `doc`, each counted once. What a Repeat copies
+/// counts for each copy, with `group` more for the group that holds the copy, and a Repeater's boundary
+/// counts once. With `steps`, each step of a Blend counts as the larger of the two keys it is between.
+/// That is an estimate: a step can hold a member of one key several times, or none of them.
+fn placed_members(doc: &Document, n: &Node, steps: bool, group: u64, mut count: impl FnMut(&Node) -> u64) -> u64 {
+    let sum = |counts: &[u64]| counts.iter().fold(0_u64, |sum, c| sum.saturating_add(*c));
+    let mut counts = |nodes: &[Arc<Node>]| nodes.iter().map(|c| count(c)).collect::<Vec<u64>>();
+    match &n.kind {
+        NodeKind::Repeat(repeat) => {
+            let copy = sum(&counts(repeat.repeated())).saturating_add(group);
+            let copies = if copy > 0 { repeat.instances(Some(doc)) as u64 } else { 0 };
+            copy.saturating_mul(copies).saturating_add(repeat.boundary().map_or(0, |boundary| count(boundary)))
+        }
+        NodeKind::Blend { children, spec } if steps => {
+            let keys = counts(children);
+            let all = sum(&keys);
+            if all == 0 {
+                return 0;
+            }
+            let larger = keys.windows(2).map(|pair| pair.iter().copied().max().unwrap_or(0));
+            blend_steps(children, spec).into_iter().zip(larger).fold(all, |all, (made, key)| all.saturating_add(key.saturating_mul(made as u64)))
+        }
+        _ => sum(&counts(n.children().map_or(&[], Vec::as_slice))),
     }
 }
 
@@ -225,7 +250,8 @@ pub(super) fn weight(doc: &Document, n: &Node) -> u64 {
     weight_for(doc, n, false)
 }
 
-/// [`weight`], without the disabled opacity masks when `drawn`.
+/// [`weight`], or with `drawn` that of what a PNG of `n` draws: each copy that a Repeat makes and each
+/// step of a Blend counts ([`placed_members`]), and disabled opacity masks do not.
 fn weight_for(doc: &Document, n: &Node, drawn: bool) -> u64 {
     let more = match &n.kind {
         NodeKind::Path { path, .. } => anchor_objects(path),
@@ -234,8 +260,12 @@ fn weight_for(doc: &Document, n: &Node, drawn: bool) -> u64 {
         _ => 0,
     };
     let mut total = (more as u64).saturating_add(1);
-    for child in n.children().into_iter().flatten() {
-        total = total.saturating_add(weight_for(doc, child, drawn));
+    if drawn {
+        total = total.saturating_add(placed_members(doc, n, true, 1, |c| weight_for(doc, c, true)));
+    } else {
+        for child in n.children().into_iter().flatten() {
+            total = total.saturating_add(weight_for(doc, child, false));
+        }
     }
     if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !drawn || !mask.disabled) {
         total = total.saturating_add(weight_for(doc, &mask.art, drawn));

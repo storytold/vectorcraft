@@ -1257,12 +1257,18 @@ fn shown_art(symbols: &mut SymbolBudget, doc: &Document, n: &Node, projected: bo
 /// shapes of its members, and no symbol instance or image ([`effects::member_shapes`]). A compound shape or
 /// live object that holds an instance counts as a shape: the instance's art is not made here.
 fn may_paint(n: &Node) -> bool {
+    // As `member_shapes` does, leave out what is in a hidden group and what a clip group clips: only its
+    // clipping path is a shape.
+    fn unknown(n: &Node) -> bool {
+        if n.is_compound_shape() || vectorcraft_doc::live::is_live(n) {
+            return holds_instance(n);
+        }
+        !n.clips() && n.children().into_iter().flatten().any(|c| c.visible && unknown(c))
+    }
     if !n.appearance.items.iter().any(|i| effects::paints(i) && (i.opacity() > 0.0 || !i.effects().is_empty())) {
         return false;
     }
-    let mut unknown = n.children().is_none();
-    n.walk(&mut |c| unknown |= c.visible && (c.is_compound_shape() || vectorcraft_doc::live::is_live(c)) && holds_instance(c));
-    unknown || !effects::member_shapes(None, n).is_empty()
+    n.children().is_none() || unknown(n) || !effects::member_shapes(None, n).is_empty()
 }
 
 /// The swatch `name` that `clip` carries for its objects or for the Normal styles its text styles
