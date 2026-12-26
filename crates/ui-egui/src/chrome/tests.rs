@@ -3642,6 +3642,70 @@ fn the_control_bar_label_follows_every_selected_object() {
     assert!(has(&control_frame(&mut app, &ctx, vec![]), "Layer"), "the targeted layer");
 }
 
+/// With `showSelectionCountInControlBar` enabled (off by default), the Control bar prefixes its
+/// object label with the selection count in parentheses when two or more objects are selected,
+/// counting a group as one object, and omits the count for zero/one object or a targeted layer
+/// (#15375).
+#[test]
+fn the_control_bar_shows_selected_object_count_only_when_enabled_for_multiple_objects() {
+    use crate::tests_removeanchors::{control_frame, has};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = |v: serde_json::Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let polys: Vec<_> =
+        (0..5).map(|i| id(app.run("shape.polygon", json!({"cx": 30 + i * 40, "cy": 40, "radius": 15, "sides": 6})).unwrap())).collect();
+    let t = id(app.run("text.create", json!({"x": 10, "y": 120, "text": "Hi"})).unwrap());
+    let ctx = crate::testing::ui_context();
+
+    // Off by default: multiple polygons show plain "Polygon".
+    assert!(!app.session.prefs.show_selection_count_in_control_bar);
+    app.run("select.set", json!({ "ids": polys })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Polygon") && !has(&bar, "(5) Polygon"), "{bar:?}");
+
+    // Turn preference on.
+    app.run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": true})).unwrap();
+
+    // No selection: no count.
+    app.run("select.set", json!({ "ids": [] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "No Selection"), "{bar:?}");
+
+    // Single polygon: plain kind label without count.
+    app.run("select.set", json!({ "ids": [polys[0]] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Polygon") && !has(&bar, "(1) Polygon"), "{bar:?}");
+
+    // Five polygons: "(5) Polygon".
+    app.run("select.set", json!({ "ids": polys })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "(5) Polygon"), "{bar:?}");
+
+    // Two mixed objects: "(2) Mixed Objects".
+    app.run("select.set", json!({ "ids": [polys[0], t] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "(2) Mixed Objects"), "{bar:?}");
+
+    // Targeted layer with multiple objects selected: plain "Layer" without count.
+    let layer = app.session.active().unwrap().doc.default_layer().unwrap();
+    app.session.active_mut().unwrap().selection.target = Some(layer);
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Layer") && !has(&bar, "(2) Layer"), "{bar:?}");
+    app.session.active_mut().unwrap().selection.target = None;
+
+    // A group counts as one object (no count), and a group + another object counts as two.
+    app.run("select.set", json!({ "ids": [polys[0], polys[1]] })).unwrap();
+    let group_id = id(app.run("object.group", json!({})).unwrap());
+    app.run("select.set", json!({ "ids": [group_id] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Group") && !has(&bar, "(1) Group") && !has(&bar, "(2) Group"), "{bar:?}");
+
+    app.run("select.set", json!({ "ids": [group_id, t] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "(2) Mixed Objects"), "{bar:?}");
+}
+
 /// A group of options that is off takes no room in the Control bar: with Fill and Stroke, Opacity
 /// and Graphic Style off, or Transform off, the Align buttons fit a narrower window, and the panel
 /// menu button still shows there.
