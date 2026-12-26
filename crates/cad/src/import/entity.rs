@@ -125,7 +125,7 @@ impl Props {
     }
 }
 
-/// A line of text.
+/// Text, of one line or several.
 #[derive(Clone, Debug)]
 pub(crate) struct TextItem {
     pub text: String,
@@ -145,6 +145,8 @@ pub(crate) struct TextItem {
     pub leading: Option<f64>,
     /// The distance aligned and fit text run along their baseline.
     pub span: Option<Span>,
+    /// The width the drawing wraps the lines of multiline text to (drawing units).
+    pub column: Option<f64>,
 }
 
 /// How text fills the distance between its two points (drawing units).
@@ -384,6 +386,11 @@ impl Converter {
     /// The parts of an entity that can have several: points, leaders and multilines. `None` for
     /// any other entity.
     fn parts(&mut self, e: &EntityRecord<'_>, m: &model::Entity) -> Option<Vec<Item>> {
+        use model::EntityKind::{Leader, MLeader, MLine, Point};
+        // A block's art on a hidden layer is never drawn, so it takes nothing from the limits.
+        if self.in_block && matches!(m.kind, Point { .. } | Leader(_) | MLeader(_) | MLine(_)) && !self.shows_in_block(&m.common.layer) {
+            return Some(vec![]);
+        }
         match &m.kind {
             // The points a dimension's block measures between, which don't print.
             model::EntityKind::Point { .. } if self.in_dimension && m.common.layer.eq_ignore_ascii_case(DEFPOINTS) => Some(vec![]),
@@ -401,10 +408,6 @@ impl Converter {
         if !parts.iter().all(|p| in_range(&p.geom)) {
             self.warn(FAR_AWAY);
             return;
-        }
-        // A block's art on a hidden layer is never drawn, so it takes none of the allowance.
-        if self.in_block {
-            parts.retain(|p| self.shows_in_block(&p.props.layer));
         }
         let elements = parts.iter().fold(self.part_elements, |n, p| match &p.geom {
             Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => n.saturating_add(bp.elements().len()),
@@ -463,7 +466,7 @@ impl Converter {
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
             model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
             // The block shows its constant attributes itself.
-            model::EntityKind::AttDef(_) if self.in_block => constant_attribute(e).map(Geom::Text),
+            model::EntityKind::AttDef(_) if self.in_block => constant_attribute(e).map(|(t, _)| Geom::Text(t)),
             model::EntityKind::Insert(ins) => self.insert(ins, &e.followers, ocs),
             // A dimension draws the anonymous block of its lines, arrows and text.
             model::EntityKind::Dimension(d) => {
@@ -615,13 +618,15 @@ impl Converter {
                 continue;
             }
             let a = model::Attrib::read("ATTRIB", r.tags);
-            let Some(t) = attribute_text(&a, r.tags, ocs(c.extrusion)) else { continue };
+            let Some((t, multiline)) = attribute_text(&a, r.tags, ocs(c.extrusion)) else { continue };
             if let Some(constants) = constants.filter(|c| !c.is_empty()) {
-                // An insert may repeat multiline text on one line, with its codes.
-                let coded = super::text::mtext(&r.groups().s(1).unwrap_or_default()).0;
-                let repeats = [t.text.clone(), coded].into_iter().any(|text| {
-                    let layer = constants.get(&(a.tag.to_uppercase(), text));
-                    layer.is_some_and(|l| self.shows_in_block(l))
+                // An insert may repeat multiline text on one line, with its codes. In the text of any
+                // other attribute they are characters.
+                let coded = (!multiline).then(|| super::text::mtext(&r.groups().s(1).unwrap_or_default()).0);
+                let same = [(t.text.clone(), false), (t.text.clone(), true)];
+                let repeats = same.into_iter().chain(coded.map(|text| (text, true))).any(|(text, multiline)| {
+                    let layers = constants.get(&(a.tag.to_uppercase(), text, multiline));
+                    layers.is_some_and(|l| l.show(|layer| self.shows_in_block(layer)))
                 });
                 if repeats {
                     continue;
@@ -1085,8 +1090,9 @@ fn text(t: &model::Text, g: &Groups<'_>, attrib: bool, ocs: Affine) -> Option<Te
 }
 
 /// The text of a constant attribute (bit 2 of group 70), which ATTDEF `e` holds and every insert of
-/// its block shows. `None` for any other definition, and for one that shows nothing.
-pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<TextItem> {
+/// its block shows, and whether it is multiline text. `None` for any other definition, and for one
+/// that shows nothing.
+pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<(TextItem, bool)> {
     let c = model::Common::read(e.tags);
     let a = model::Attrib::read("ATTDEF", e.tags);
     if !c.visible || a.flags & 2 == 0 {
@@ -1096,14 +1102,14 @@ pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<TextItem> {
 }
 
 /// The text of `a`, an ATTRIB or ATTDEF with the groups `tags`: its embedded multiline text, else its
-/// own line. `None` for an invisible one.
-fn attribute_text(a: &model::Attrib, tags: &[craft_dxf::Tag], ocs: Affine) -> Option<TextItem> {
+/// own line; and whether it is the multiline text. `None` for an invisible one.
+fn attribute_text(a: &model::Attrib, tags: &[craft_dxf::Tag], ocs: Affine) -> Option<(TextItem, bool)> {
     if a.flags & 1 != 0 {
         return None;
     }
     match embedded_text(a, tags).filter(|(m, _)| !m.contents.is_empty()) {
-        Some((m, embedded)) => mtext(&m, embedded),
-        None => text(&a.text, &Groups(tags), true, ocs),
+        Some((m, embedded)) => mtext(&m, embedded).map(|t| (t, true)),
+        None => text(&a.text, &Groups(tags), true, ocs).map(|t| (t, false)),
     }
 }
 
@@ -1184,6 +1190,7 @@ fn placed_text(t: &model::Text, s: String, v: i64, ocs: Affine) -> Option<TextIt
         family: None,
         leading: None,
         span,
+        column: None,
     })
 }
 
@@ -1198,8 +1205,15 @@ pub(super) fn mtext(t: &model::MText, tags: &[craft_dxf::Tag]) -> Option<TextIte
 
 /// The multiline text value `raw` set as `t`.
 pub(super) fn multiline_as(t: &model::MText, raw: &str) -> Option<TextItem> {
-    let lines =
-        Lines { height: t.height, spacing: t.line_spacing, attach: i64::from(t.attach), at: point(t.insert), angle: t.angle(), style: &t.style };
+    let lines = Lines {
+        height: t.height,
+        spacing: t.line_spacing,
+        attach: i64::from(t.attach),
+        at: point(t.insert),
+        angle: t.angle(),
+        style: &t.style,
+        column: t.columns.as_ref().map(|c| c.width).filter(|w| *w > 0.0).unwrap_or(t.width),
+    };
     multiline(raw, &lines)
 }
 
@@ -1214,9 +1228,11 @@ pub(super) struct Lines<'a> {
     pub at: Point,
     pub angle: f64,
     pub style: &'a str,
+    /// The width the lines wrap to; 0 when they don't.
+    pub column: f64,
 }
 
-/// The multiline text value `raw` set as `l` says.
+/// The multiline text value `raw` set as `l` says, its lines not wrapped.
 pub(super) fn multiline(raw: &str, l: &Lines<'_>) -> Option<TextItem> {
     let (s, family) = super::text::mtext(raw);
     if s.trim().is_empty() {
@@ -1236,5 +1252,6 @@ pub(super) fn multiline(raw: &str, l: &Lines<'_>) -> Option<TextItem> {
         _ => (lines - 1.0) * leading,
     };
     let xf = Affine::translate(l.at.to_vec2()) * Affine::rotate(l.angle) * Affine::translate((0.0, first));
-    Some(TextItem { text: s, height, xf, width: 1.0, justify, style: l.style.to_uppercase(), family, leading: Some(leading), span: None })
+    let column = Some(l.column).filter(|w| *w > 0.0);
+    Some(TextItem { text: s, height, xf, width: 1.0, justify, style: l.style.to_uppercase(), family, leading: Some(leading), span: None, column })
 }

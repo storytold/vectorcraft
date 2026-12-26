@@ -749,6 +749,7 @@ impl<'a> Reader<'a> {
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         let Some(n) = self.layers_object(id) else { return };
         (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = before;
+        self.restore_paths_transparency(id);
         self.layer_state = Some(state);
     }
 
@@ -759,17 +760,22 @@ impl<'a> Reader<'a> {
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
         // Not `last_object`: a stroke style before the `Xd` ends what follows the group.
+        if self.parts_transparency() {
+            return;
+        }
         let last = self.frames.last_mut().and_then(|f| f.children.last_mut());
         if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. })) {
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = state;
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-            self.container_undo = in_layer.then_some((n.id, before));
+            self.container_undo = in_layer.then_some((id, before));
+            self.replace_paths_transparency(id);
         }
     }
 
-    /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance or text that
-    /// was never updated whose art is one clipping path ([`Reader::legacy_clip`]), theirs too, and
+    /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance, text that
+    /// was never updated whose art is one clipping path or a compound clipping path that is type alone
+    /// ([`Reader::legacy_clip`]), theirs too, and
     /// right after a gradient mesh's `/End X!`, a blend's record or a plug-in group's `XP` (before
     /// their `Xd` and `6 () XW`), theirs, unless the layer's `LB` follows: then it is the layer's
     /// ([`Self::last_object_before_layer_state`]).
@@ -797,15 +803,20 @@ impl<'a> Reader<'a> {
         if let Some(n) = self.last_object().filter(|n| own(n)) {
             // The mesh's, blend's or plug-in group's, or the layer's when it is the layer's last object:
             // kept for either.
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-            self.mesh_undo = Some((n.id, before));
+            self.mesh_undo = Some((id, before));
+            self.replace_paths_transparency(id);
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
+        } else if self.after_object && self.parts_transparency() {
+            // A container's whose objects are parts of the compound path around it.
+            self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })) {
-            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            let (id, before) = (n.id, (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-            self.container_undo = in_layer.then_some((n.id, before));
+            self.container_undo = in_layer.then_some((id, before));
+            self.replace_paths_transparency(id);
             self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || clip == Some(n.id)) {
             // A symbol instance's or such text's, as a group's.
@@ -1135,7 +1146,9 @@ impl<'a> Reader<'a> {
             if self.style_links.len() < MAX_NODES {
                 self.style_links.push((object.id, style.clone()));
             }
+            let id = object.id;
             f.children.push(object);
+            self.replace_paths_transparency(id);
             return;
         }
         let is_text = slot_of(object.name.as_deref()).is_some();
@@ -2722,9 +2735,10 @@ pub(crate) struct ParsedStyle {
 }
 
 /// Art style `name` of `section` (the text between `%AI9_BeginArtStyles` and its end) as the reader
-/// parses it. `None` when the section doesn't define it.
-pub(crate) fn parse_art_style(section: &[u8], name: &str) -> Option<ParsedStyle> {
-    crate::import::ai::style::art_styles(section).remove(name).map(|style| ParsedStyle { style })
+/// parses it in a file whose raster effects resolution is `ppi`. `None` when the section doesn't
+/// define it.
+pub(crate) fn parse_art_style(section: &[u8], name: &str, ppi: f64) -> Option<ParsedStyle> {
+    crate::import::ai::style::art_styles_at(section, ppi).remove(name).map(|style| ParsedStyle { style })
 }
 
 /// The color type takes from art style `parsed` when a character's fill or stroke names it (key 5

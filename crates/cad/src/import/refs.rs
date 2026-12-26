@@ -18,7 +18,8 @@ use super::reader::point;
 /// The longest name a lookup keeps, in bytes: every entity using it copies it. CAD apps allow 255
 /// characters.
 const MAX_NAME: usize = 1024;
-/// The most bytes of leaders' texts that are measured for want of a stored width.
+/// The most bytes of leaders' texts, formatting codes included, that are measured for want of a
+/// stored width.
 const MAX_MEASURED_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 /// The block that names no arrowhead.
 pub(super) const NO_ARROW: &str = "_NONE";
@@ -41,11 +42,13 @@ pub(crate) struct Refs {
     /// The attribute definitions of the blocks, by handle.
     pub attributes: HashMap<u64, Attribute>,
     /// The layers of the constant attributes of each block, by the block's name, then the
-    /// attribute's tag and text (the names in upper case). A tag that another attribute, not
-    /// constant, has too is left out: an insert's value for it can be that one's.
-    pub constants: HashMap<String, HashMap<(String, String), String>>,
+    /// attribute's tag and text (the names in upper case) and whether it is multiline text. A tag
+    /// that another attribute, not constant, has too is left out: an insert's value for it can be
+    /// that one's.
+    pub constants: HashMap<String, HashMap<(String, String, bool), ConstantLayers>>,
     /// The dimension styles by upper-case name.
     dims: HashMap<String, Dim>,
+    /// The multiline styles, their linetypes in upper case.
     mlines: Vec<MLineStyle>,
     mline_handles: HashMap<u64, usize>,
     mline_names: HashMap<String, usize>,
@@ -76,8 +79,12 @@ impl TextWidth {
         if let Some(width) = stored_width(&Groups(own), 42) {
             return Some(Self::Stored(width));
         }
+        // The contents as stored, codes included: text past the limit is not read at all.
+        let chunks = own.iter().filter(|t| t.code == 3).chain(own.iter().find(|t| t.code == 1));
+        let stored = chunks.filter_map(Tag::str_ref).map(str::len).sum();
+        let left = bytes.checked_sub(stored)?;
         let mut text = mtext(&model::MText::read(e.tags), e.tags).filter(|t| !t.text.contains('\t'))?;
-        *bytes = bytes.checked_sub(text.text.len())?;
+        *bytes = left;
         text.family = family_of(&text, styles).map(str::to_string);
         Some(Self::Drawn { text: Box::new(text), width: OnceCell::new() })
     }
@@ -169,6 +176,22 @@ pub(crate) enum Attribute {
 pub(crate) struct Constant {
     pub layer: String,
     pub text: String,
+}
+
+/// The layers of the constant attributes of a block that have one tag and text, all multiline or
+/// none.
+#[derive(Debug, Default)]
+pub(crate) struct ConstantLayers {
+    names: Vec<String>,
+    shown: OnceCell<bool>,
+}
+
+impl ConstantLayers {
+    /// Whether the block shows the text: one of the layers does, as `shows` says. It is asked once,
+    /// as all the blocks of a drawing come in under the same external reference.
+    pub fn show(&self, shows: impl Fn(&str) -> bool) -> bool {
+        *self.shown.get_or_init(|| self.names.iter().any(|name| shows(name)))
+    }
 }
 
 /// An attribute definition of a block.
@@ -281,7 +304,10 @@ impl Refs {
             refs.dims.insert(style.name.to_uppercase(), dim);
         }
         let named = |s: &MLineStyle| s.elements.iter().all(|e| e.linetype.len() <= MAX_NAME);
-        for style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read).filter(named) {
+        for mut style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read).filter(named) {
+            for e in &mut style.elements {
+                e.linetype = e.linetype.trim().to_uppercase();
+            }
             let at = refs.mlines.len();
             if let Some(handle) = style.handle {
                 refs.mline_handles.insert(handle, at);
@@ -291,17 +317,17 @@ impl Refs {
         }
         for b in &doc.blocks {
             let name = upper(b.name).map(Rc::<str>::from);
-            let mut constants = HashMap::new();
+            let mut constants: HashMap<_, ConstantLayers> = HashMap::new();
             let mut valued = HashSet::new();
             for e in b.entities.iter().filter(|e| e.kind == "ATTDEF") {
                 let tag = model::Attrib::read("ATTDEF", e.tags).tag.to_uppercase();
                 let place = e.record().handle().zip(name.clone());
-                if let Some(t) = constant_attribute(e).filter(text_in_range) {
+                if let Some((t, multiline)) = constant_attribute(e).filter(|(t, _)| text_in_range(t)) {
                     let constant = Constant { layer: model::Common::read(e.tags).layer, text: t.text };
                     if let Some((handle, block)) = place {
                         refs.attributes.insert(handle, Attribute::Constant(block, constant.clone()));
                     }
-                    constants.insert((tag, constant.text), constant.layer);
+                    constants.entry((tag, constant.text, multiline)).or_default().names.push(constant.layer);
                     continue;
                 }
                 valued.insert(tag);
@@ -314,7 +340,7 @@ impl Refs {
                     });
                 refs.attributes.insert(handle, def);
             }
-            constants.retain(|(tag, _), _| !valued.contains(tag));
+            constants.retain(|(tag, ..), _| !valued.contains(tag));
             // Of two blocks with one name the import keeps the last.
             refs.constants.insert(b.name.to_uppercase(), constants);
         }

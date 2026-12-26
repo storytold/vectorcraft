@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, Point, Rect};
 use kurbo::{BezPath, PathEl, Shape};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, LineCap, Node, NodeKind, Unit};
+use vectorcraft_doc::{Document, Justify, LineCap, Node, NodeKind, Unit};
 
 use super::*;
 
@@ -336,12 +336,15 @@ fn a_leader_without_the_width_of_its_text_takes_it_from_the_text() {
     // A leader that points to no text of the drawing, or to one that can't be measured: it shows
     // nothing, holds a tab (which reaches as far at every type size), or is too long.
     let long: &'static str = "x".repeat(5 << 10).leak();
+    // Codes that show nothing count too.
+    let codes: &'static str = "\\H7;".repeat(5 << 8).leak();
     for (to, height, more) in [
         ("B8", "7", vec![(42, "50")]),
         ("0", "7", vec![(42, "50")]),
         ("B7", "0", vec![]),
         ("B7", "7", vec![(3, "1^I")]),
         ("B7", "7", vec![(3, long)]),
+        ("B7", "7", vec![(3, codes)]),
     ] {
         let mut p = leader_to_text(to, "0", &more);
         p.entities.iter_mut().filter(|t| t.0 == 40).for_each(|t| t.1 = height);
@@ -670,6 +673,44 @@ fn a_multileaders_text_takes_its_own_color_and_place() {
 }
 
 #[test]
+fn a_multileaders_text_hangs_from_any_attachment_point() {
+    // Two lines 3 high and 5 apart: around (60, 52) from its middle, then above it, right-aligned.
+    for (attach, justify, baseline) in [("5", Justify::Center, 53.0), ("9", Justify::Right, 57.0)] {
+        let mut e = [NOTE, TWO_LINES, &[(170, "0"), (172, "2")]].concat();
+        e.iter_mut().filter(|t| t.0 == 171).for_each(|t| t.1 = attach);
+        let r = Parts::entities(&e).open();
+        let only = art_only(&r.document);
+        let NodeKind::Text(t) = &only.kind else { panic!("not text: {:?}", only.kind) };
+        assert_eq!(t.para.justify, justify);
+        let h = r.document.artboards[0].rect.height();
+        assert!((t.xf * Point::ZERO).distance(Point::new(60.0, h - baseline)) < 1e-6, "{attach}: {:?}", t.xf);
+    }
+}
+
+#[test]
+fn a_multileaders_text_wider_than_its_box_is_reported() {
+    // `Note` is over 5 wide at 3 high. The width does not have the content's scale (40) in it.
+    let boxed: [(&[(i32, &str)], bool); 3] = [(&[(43, "5")], true), (&[(43, "50")], false), (&[(40, "10"), (43, "5")], false)];
+    for (width, over) in boxed {
+        let r = Parts::entities(&[NOTE, width, TWO_LINES, &[(170, "0"), (172, "2")]].concat()).open();
+        assert_eq!(text(&art_only(&r.document)), "Note\nTwo");
+        assert_eq!(warned(&r, "its own line breaks"), over, "{width:?}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn an_arrowhead_of_one_multileader_line_is_reported() {
+    // The second line's arrowhead, listed after the context: another block, none named, and the
+    // multileader's own.
+    for (arrow, other) in [("A2", true), ("0", true), ("A1", false)] {
+        let mut p = note(&[(170, "1"), (172, "0"), (342, "A1"), (94, "1"), (345, arrow)]);
+        arrow_blocks(&mut p);
+        let r = p.open();
+        assert_eq!(warned(&r, "a look of their own"), other, "{arrow}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn multileaders_report_what_is_left_out() {
     let with = |tag: (i32, &'static str)| note(&[(170, "1"), (172, "2"), tag]).open();
     assert!(warned(&with((292, "1")), "frames"));
@@ -897,6 +938,41 @@ fn attributes_the_block_does_not_show_stay_the_inserts() {
 }
 
 #[test]
+fn one_shown_constant_attribute_of_several_alike_is_enough() {
+    // Two constant attributes with one tag and text, the first or the second on a layer that is off:
+    // the block shows the other, so an insert that repeats the text adds nothing.
+    let (tables, blocks) = tag_block(2);
+    let off = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
+    let tables: OwnedTags = tables.into_iter().chain(off.map(|(c, v)| (c, v.to_string()))).collect();
+    let constant = with_flags(&with_flags(&blocks, "2"), "2");
+    let definitions: Vec<usize> = (0..constant.len()).filter(|i| constant[*i].1 == "ATTDEF").collect();
+    assert_eq!(definitions.len(), 2);
+    for at in definitions {
+        let mut blocks = constant.clone();
+        blocks[at + 1].1 = "Off".to_string();
+        let r = owned_drawing(&tables, &blocks, &tag_insert("default"));
+        assert_eq!(symbol_words(&r), ["default"]);
+        assert!(texts(&r.document).is_empty(), "a copy with the definition at {at} off");
+    }
+}
+
+#[test]
+fn codes_in_an_inserts_attribute_are_read_only_for_multiline_constants() {
+    let (tables, blocks) = tag_block(1);
+    let line = with_flags(&blocks, "2");
+    // The constant text is a single line: the braces are part of the insert's text.
+    let r = owned_drawing(&tables, &line, &tag_insert("{default}"));
+    assert_eq!((symbol_words(&r), words(&texts(&r.document))), (vec!["default".to_string()], vec!["{default}".to_string()]));
+    // It is multiline text: the braces are codes, and the insert repeats it.
+    let mut lines = line.clone();
+    let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (1, "default")];
+    lines.splice(lines.len() - 1..lines.len() - 1, embedded.map(|(c, v)| (c, v.to_string())));
+    let r = owned_drawing(&tables, &lines, &tag_insert("{default}"));
+    assert_eq!(symbol_words(&r), ["default"]);
+    assert!(texts(&r.document).is_empty());
+}
+
+#[test]
 fn multiline_attributes_keep_their_lines() {
     let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (1, "LINE A\\PLINE B")];
     let embedded = embedded.map(|(c, v)| (c, v.to_string()));
@@ -939,6 +1015,17 @@ fn multiline_attributes_keep_their_lines() {
     assert_eq!(words(&texts), ["LINE A\nLINE B"]);
     let NodeKind::Text(t) = &texts[0].kind else { panic!() };
     assert_eq!(t.first_style().font_family, "DejaVuSans");
+    for (width, over) in [("1", true), ("500", false)] {
+        let mut insert = insert.clone();
+        insert.insert(insert.len() - 1, (41, width.to_string()));
+        let r = owned_drawing(&tables, &blocks, &insert);
+        assert_eq!(warned(&r, "its own line breaks"), over, "insert at width {width}: {:?}", r.warnings);
+
+        let mut lines = lines.clone();
+        lines.insert(lines.len() - 1, (41, width.to_string()));
+        let r = owned_drawing(&tables, &lines, &note);
+        assert_eq!(warned(&r, "its own line breaks"), over, "multileader at width {width}: {:?}", r.warnings);
+    }
 }
 
 #[test]
@@ -1014,6 +1101,23 @@ fn cuts_in_a_multilines_lines_stay_open() {
     assert_extent(&r.document, before, (0.0, 30.0), (5.0, 5.0));
     assert_extent(&r.document, after, (60.0, 200.0), (5.0, 5.0));
     assert_extent(&r.document, &rails[1], (0.0, 200.0), (-5.0, -5.0));
+}
+
+#[test]
+fn cuts_in_a_tilted_multiline_are_measured_along_it() {
+    // The first segment climbs 75 over its 100, 125 in all: 30 and 60 along it are 24 and 48 from
+    // above. The second is level. The first line lies 5 along the miter, so a miter height of 15 also adds 75.
+    for (offset, height) in [(2, (31, "75")), (6, (33, "15"))] {
+        let mut e = wall(true, "1");
+        let climbs: Vec<usize> = e.iter().enumerate().filter(|(_, t)| t.0 == 11 && t.1 != "0").map(|(i, _)| i).collect();
+        climbs.into_iter().rev().for_each(|i| e.insert(i + offset, height));
+        let r = Parts::entities(&e).open();
+        let rails = parts(&r.document);
+        let NodeKind::Compound { children, .. } = &rails[0].kind else { panic!("{:?}", rails[0].kind) };
+        let [before, after] = &children[..] else { panic!("{} pieces", children.len()) };
+        assert_extent(&r.document, before, (0.0, 24.0), (5.0, 5.0));
+        assert_extent(&r.document, after, (48.0, 200.0), (5.0, 5.0));
+    }
 }
 
 #[test]
@@ -1144,6 +1248,39 @@ fn the_names_multilines_copy_are_limited() {
     assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (1, false));
     let r = owned_drawing(&[], &[], &[one.clone(), one].concat());
     assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (1, true));
+}
+
+#[test]
+fn a_blocks_hidden_multilines_take_no_names() {
+    // A multiline in each of two blocks, on layers with names of 10,000 bytes, the first one off:
+    // counted together their names go past the 64 KB that tests allow.
+    let own = |t: &[(i32, &str)]| t.iter().map(|(c, v)| (*c, v.to_string())).collect::<OwnedTags>();
+    let mut tables = own(&[(0, "TABLE"), (2, "LAYER")]);
+    let (mut blocks, mut inserts) = (vec![], vec![]);
+    for (block, layer, color) in [("Survey", "H", "-1"), ("Mark", "S", "1")] {
+        let layer = layer.repeat(10_000);
+        tables.extend(own(&[(0, "LAYER"), (2, layer.as_str()), (70, "0"), (62, color), (6, "CONTINUOUS")]));
+        blocks.extend(own(&[(0, "BLOCK"), (8, "0"), (2, block), (70, "0"), (10, "0"), (20, "0")]));
+        blocks.extend(wall(false, "1").into_iter().map(|(c, v)| (c, if c == 8 { layer.clone() } else { v.to_string() })));
+        blocks.extend(own(&[(0, "ENDBLK")]));
+        inserts.extend(own(&[(0, "INSERT"), (8, "0"), (2, block), (10, "0"), (20, "0")]));
+    }
+    tables.extend(own(&[(0, "ENDTAB")]));
+    let r = owned_drawing(&tables, &blocks, &inserts);
+    assert_eq!(r.document.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Mark"]);
+    assert!(!warned(&r, "256 MB"), "{:?}", r.warnings);
+}
+
+#[test]
+fn the_names_multilines_copy_count_in_upper_case() {
+    // A linetype of 1,024 bytes that takes 1,536 in upper case, as the parts keep it: up to 5 parts
+    // of a multiline copy it, so 8 of the 10 multilines fit in the 64 KB that tests allow.
+    let long: &'static str = "\u{149}".repeat(512).leak();
+    let mut p = Parts::entities(&wall(false, "1").repeat(10));
+    p.objects = wall_style("0");
+    p.objects.iter_mut().filter(|t| t.0 == 6).for_each(|t| t.1 = long);
+    let r = p.open();
+    assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (8, true));
 }
 
 // ---------- the rest ----------

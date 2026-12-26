@@ -52,7 +52,7 @@ impl Converter {
         let refs = self.refs.clone();
         let style = refs.mline(m);
         // Its fill, lines, joints and caps are at most twice the lines and one more.
-        let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.trim()).filter(|t| !t.is_empty());
+        let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.as_str()).filter(|t| !t.is_empty());
         let names = linetypes.fold(self.name_bytes(&own.layer, &own.linetype), |n, t| n.max(self.name_bytes(&own.layer, t)));
         let names = self.mline_names.saturating_add(names.saturating_mul(2 * count + 1));
         if names > MAX_NAME_BYTES {
@@ -111,10 +111,21 @@ struct Ends {
     out: (Vec2, Vec2),
 }
 
-/// The points of line `i`: along each vertex's miter by the first of the line's parameters there.
-/// `None` when a vertex does not have the line.
+/// How far line `i` lies from vertex `v` along its miter: the first of the line's parameters there.
+/// `None` when the vertex does not have the line.
+fn rail_offset(v: &MLineVertex, i: usize) -> Option<f64> {
+    Some(v.element_params.get(i)?.first().copied().unwrap_or(0.0))
+}
+
+/// The points of line `i`, seen from above. `None` when a vertex does not have the line.
 fn rail(vertices: &[MLineVertex], i: usize) -> Option<Vec<Point>> {
-    vertices.iter().map(|v| Some(point(v.location) + point(v.miter).to_vec2() * v.element_params.get(i)?.first().copied().unwrap_or(0.0))).collect()
+    vertices.iter().map(|v| Some(point(v.location) + point(v.miter).to_vec2() * rail_offset(v, i)?)).collect()
+}
+
+/// The height (z) of line `i` at vertex `v`.
+fn rail_height(v: &MLineVertex, i: usize) -> f64 {
+    let ([_, _, z], [_, _, miter]) = (v.location, v.miter);
+    z + miter * rail_offset(v, i).unwrap_or(0.0)
 }
 
 /// The color of a part of a multiline: `color` of its style, or the multiline's own when that is
@@ -128,9 +139,8 @@ fn element_props(style: Option<&MLineStyle>, i: usize, own: &Props) -> Props {
     let mut props = own.clone();
     if let Some(e) = style.and_then(|s| s.elements.get(i)) {
         props.color = part_color(own, e.color);
-        let linetype = e.linetype.trim().to_uppercase();
-        if !matches!(linetype.as_str(), "" | "BYLAYER" | "BYBLOCK") {
-            props.linetype = linetype;
+        if !matches!(e.linetype.as_str(), "" | "BYLAYER" | "BYBLOCK") {
+            props.linetype.clone_from(&e.linetype);
         }
     }
     props
@@ -174,7 +184,9 @@ fn cut_rail(vertices: &[MLineVertex], i: usize, pts: &[Point], closed: bool) -> 
             piece(a, b);
             continue;
         }
-        let length = a.distance(b);
+        // The cuts are measured along the line in space, which seen from above can be shorter.
+        let height = |k: usize| vertices.get(k).map_or(0.0, |v| rail_height(v, i));
+        let length = a.distance(b).hypot(height((k + 1) % n) - height(k));
         // The line's own points at its ends, so that uncut segments join.
         let at = |d: f64| match d {
             d if d <= 0.0 => a,

@@ -1961,11 +1961,19 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
             if let Some(item) = got[list].get(0) {
                 let _ = no_panic(s.execute("library.use", &json!({"library": lib, "kind": kind, "item": item[key]})));
                 // Opened for editing, changed and saved back into the library, then closed.
-                if kind == "graphic" && no_panic(s.execute("library.editGraphic", &json!({"library": lib, "item": item[key]}))).is_ok() {
-                    let _ = no_panic(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})));
+                let edit = match kind {
+                    "graphic" => Some(("library.editGraphic", "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}))),
+                    "text" => Some(("library.editText", "text.setText", json!({"text": "Edited"}))),
+                    _ => None,
+                };
+                if let Some((open, change, params)) = edit
+                    && no_panic(s.execute(open, &json!({"library": lib, "item": item[key]}))).is_ok()
+                {
+                    let _ = no_panic(s.execute("select.all", &json!({})));
+                    let _ = no_panic(s.execute(change, &params));
                     let _ = no_panic(s.execute("document.save", &json!({})));
                     let closed = no_panic(s.execute("file.close", &json!({})));
-                    assert!(closed.is_ok(), "the graphic's document closes: {closed:?}");
+                    assert!(closed.is_ok(), "the {kind}'s document closes: {closed:?}");
                 }
                 let to = json!({"library": lib, "kind": kind, "item": item[key], "group": got["groups"][0]["name"]});
                 let _ = no_panic(s.execute("library.moveItem", &to));
@@ -4215,7 +4223,7 @@ fn arb_dxf_entity() -> impl Strategy<Value = Vec<(i32, String)>> {
     ]);
     let code = prop::sample::select(vec![
         1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 20, 21, 22, 23, 40, 41, 42, 43, 44, 45, 48, 50, 51, 60, 62, 66, 67, 70, 71, 72, 73, 74, 75, 76, 90, 91, 92,
-        93, 94, 95, 96, 97, 170, 172, 210, 211, 220, 221, 230, 300, 301, 302, 303, 304, 305, 330, 341, 342, 344, 370, 420, 440, 450,
+        93, 94, 95, 96, 97, 170, 171, 172, 210, 211, 220, 221, 230, 300, 301, 302, 303, 304, 305, 330, 341, 342, 344, 345, 370, 420, 440, 450,
     ]);
     let value = prop_oneof![
         arb_num(),
