@@ -966,8 +966,9 @@ fn shows_repeater_symbol(n: &Node, in_blend: bool) -> bool {
     PLACING.with(|p| {
         p.borrow().as_ref().is_some_and(|p| {
             let mut shows = false;
-            if !p.repeaters.is_empty() {
-                shown_instances(n, in_blend, p.layers, &mut |symbol| shows |= p.repeaters.contains(symbol));
+            let layers = p.layers.get();
+            if let Some((_, repeaters)) = p.repeaters.iter().find(|(written, names)| *written == layers && !names.is_empty()) {
+                shown_instances(n, in_blend, layers, &mut |symbol| shows |= repeaters.contains(symbol));
             }
             shows
         })
@@ -1040,8 +1041,9 @@ struct Placing {
     /// the instances of other such symbols in it ([`drawn_symbols`]).
     symbols: HashSet<String>,
     /// The names of the symbols whose art shows a distorted Repeater, directly or through the
-    /// instances of other such symbols in it ([`repeater_symbols`]).
-    repeaters: HashSet<String>,
+    /// instances of other such symbols in it ([`repeater_symbols`]), for each value that
+    /// [`Self::layers`] takes.
+    repeaters: Vec<(WrittenLayers, HashSet<String>)>,
     /// The ids of the objects in the art of the document's symbols ([`own_piece_ids`]).
     symbol_ids: HashSet<NodeId>,
     /// Whether 9-slice cells are clipped ([`Document::place_symbol_art`]) or not
@@ -1053,8 +1055,8 @@ struct Placing {
     /// How deep the document's symbols and patterns draw, for the instances and pattern paints
     /// left in placed art.
     heights: vectorcraft_doc::depth::DrawnHeights,
-    /// The hidden layers and layers that do not print that the export writes.
-    layers: WrittenLayers,
+    /// What the export writes in the top-level layer being baked.
+    layers: std::cell::Cell<WrittenLayers>,
 }
 
 /// Are the 9-slice cells of symbol instances placed clipped? They are, except while
@@ -1099,13 +1101,13 @@ impl WrittenLayers {
 /// Does the export leave `n` and everything in it out ([`WrittenLayers::leave_out`]), while
 /// [`bake_document_placing_symbols`] bakes?
 fn unwritten(n: &Node) -> bool {
-    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.leave_out(n)))
+    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.get().leave_out(n)))
 }
 
 /// Does the export write some hidden layers or other hidden objects ([`WrittenLayers`])? False in a bake
 /// that places no symbols.
 fn writes_hidden() -> bool {
-    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.with_hidden()))
+    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.get().with_hidden()))
 }
 
 /// Does `n` draw nothing outside a blend, so that a bake leaves it and everything in it out of what
@@ -2060,12 +2062,22 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     // compound path's paths before the compound path's own ([`bake_clip`]). The symbol instances in
     // it stay as they are.
     let clip = usize::from(n.clips());
+    let boundary = match &n.kind {
+        NodeKind::Repeat(r) if !r.distorted() && r.boundary().is_some() => ch.len().checked_sub(1),
+        _ => None,
+    };
     let baked: Vec<Arc<Node>> = ch
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            // Repeater placement uses the boundary only as a path or compound path, so an object of another
+            // kind stays as it is, and what is in it takes nothing from the limits.
+            let unused = |n: &Node| boundary == Some(i) && !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+            if unused(c) {
+                return c.clone();
+            }
             let baked = if i < clip { with_clipping_path(true, || baked_with_lobes(|| bake_clip(d, c))) } else { one_deeper(|| bake_node(d, c)) };
-            baked.map_or_else(|| c.clone(), Arc::new)
+            baked.filter(|b| !unused(b)).map_or_else(|| c.clone(), Arc::new)
         })
         .collect();
     if let Some(ch) = m.children_mut() {
@@ -3296,6 +3308,13 @@ pub fn bake_document_placing_symbols(doc: &Document, clip_slices: bool, layers: 
     bake(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)))
 }
 
+/// [`bake_document_placing_symbols`] for an exporter that does not write the same in every layer:
+/// `layers` gives what it writes in each top-level layer. The distorted Repeaters in the art of placed
+/// files stay live, as in [`bake_document_leaving_files`].
+pub fn bake_document_placing_symbols_by_layer(doc: &Document, clip_slices: bool, layers: &dyn Fn(&Node) -> WrittenLayers) -> Option<Document> {
+    bake_with(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)), None, &[])
+}
+
 /// Restores what [`bake`] changes in the thread's baking state when it ends.
 struct Restore(Option<Rc<Placing>>, u64, u64, usize, bool, bool, bool);
 
@@ -3383,29 +3402,47 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
-    let masks = placing.is_none_or(|(_, _, layers)| !layers.no_masks);
-    bake_with(doc, placing, Some(masks), &[])
+    let Some((clip_slices, most_nodes, layers)) = placing else { return bake_with(doc, None, Some(true), &[]) };
+    let every: &dyn Fn(&Node) -> WrittenLayers = &|_| layers;
+    bake_with(doc, Some((clip_slices, most_nodes, every)), Some(!layers.no_masks), &[])
 }
 
-/// [`bake`] with the `faces` of [`bake_isolated_document`]. `files`: whether the export draws opacity
-/// masks, when the art of the placed files is baked too ([`PlacedFiles::of`]).
-fn bake_with(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, files: Option<bool>, faces: &[bool]) -> Option<Document> {
+/// The [`Placing::layers`] of each top-level layer.
+type LayersOf<'a> = &'a dyn Fn(&Node) -> WrittenLayers;
+
+/// [`bake`] with the `faces` of [`bake_isolated_document`], and with [`Placing::layers`] by top-level
+/// layer. `files`: whether the export draws opacity masks, when the art of the placed files is baked
+/// too ([`PlacedFiles::of`]), as an export that writes the same in every layer does.
+fn bake_with(doc: &Document, placing: Option<(bool, u64, LayersOf<'_>)>, files: Option<bool>, faces: &[bool]) -> Option<Document> {
     let mut placed = doc.with_placed_art();
-    let layers = placing.map(|(_, _, layers)| layers);
+    let written = placing.map(|(_, _, layers)| layers);
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
         let symbols = drawn_symbols(&placed);
         // Only placed art is measured.
         let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
         // Also those that show one in a placed document only, which are not among the symbols above.
-        let repeaters = repeater_symbols(&placed, layers);
+        let mut repeaters: Vec<(WrittenLayers, HashSet<String>)> = vec![];
+        for layer in &placed.layers {
+            let layers = layers(layer);
+            if !repeaters.iter().any(|(written, _)| *written == layers) {
+                repeaters.push((layers, repeater_symbols(&placed, layers)));
+            }
+        }
         let mut symbol_ids = HashSet::new();
         for s in &placed.symbols {
             s.art.walk(&mut |n| {
                 symbol_ids.insert(n.id);
             });
         }
+        // The placed files are baked before the first layer is entered.
+        let layers = std::cell::Cell::new(placed.layers.first().map(|l| layers(l)).unwrap_or_default());
         Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers }
     });
+    let enter_layer = |l: &Node| {
+        if let Some(written) = written {
+            PLACING.with(|p| p.borrow().iter().for_each(|p| p.layers.set(written(l))));
+        }
+    };
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(
         PLACING.with(|p| p.replace(placing.map(Rc::new))),
@@ -3426,16 +3463,20 @@ fn bake_with(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, files:
     };
     if let (Some(files), Cow::Owned(d)) = (&mut files, &mut placed)
         && files.bake_drawn(d)
-        && let Some(layers) = layers
     {
-        let repeaters = repeater_symbols(d, layers);
+        let written: Vec<WrittenLayers> = PLACING.with_borrow(|p| p.iter().flat_map(|p| p.repeaters.iter().map(|(layers, _)| *layers)).collect());
+        let repeaters: Vec<_> = written.into_iter().map(|layers| (layers, repeater_symbols(d, layers))).collect();
         PLACING.with_borrow_mut(|p| {
             if let Some(placing) = p.as_mut().and_then(Rc::get_mut) {
                 placing.repeaters = repeaters;
             }
         });
     }
-    if !placed.layers.iter().any(|l| needs_bake(l) || holds_placed_symbol(l)) {
+    let to_bake = |l: &Arc<Node>| {
+        enter_layer(l);
+        needs_bake(l) || holds_placed_symbol(l)
+    };
+    if !placed.layers.iter().any(to_bake) {
         let Cow::Owned(mut d) = placed else { return None };
         if let Some(files) = &mut files {
             files.bake_others(&mut d);
@@ -3447,6 +3488,7 @@ fn bake_with(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, files:
     NESTED_DROPPED.with(|c| c.set(0));
     let layers = d.layers.clone();
     let mut bake_layer = |l: &Arc<Node>| {
+        enter_layer(l);
         if !faces.contains(&true) {
             return bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone());
         }
