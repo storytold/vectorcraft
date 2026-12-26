@@ -2325,26 +2325,34 @@ fn a_graphic_warns_of_a_wrap_object_that_holds_area_type() {
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), "{r}");
 }
 
-/// Of two wrap objects over the frame of another layer's type, only the one that changes its lines
-/// loses its text wrap options. The other one is below the last line.
+/// Of up to eight wrap objects over the frame of another layer's type, only the one that changes its
+/// lines loses its text wrap options. The others are below the last line. Of more objects, all lose
+/// them.
 #[test]
 fn a_placed_graphic_releases_only_the_wrap_object_that_changes_the_lines() {
-    let mut s = session();
-    let text = square_of_type(&mut s, 0.0, 10);
-    let plain = line_ends(&s, &text);
-    run(&mut s, "layer.new", json!({"name": "Art"}));
-    let [over_lines, under_lines] = [10, 170].map(|y| {
-        let art = run(&mut s, "shape.rectangle", json!({"x": 50, "y": y, "width": 60, "height": 20}))["id"].clone();
-        run(&mut s, "object.textWrap.make", json!({"ids": [art]}));
-        art
-    });
-    run(&mut s, "library.create", json!({"name": "Brand"}));
-    let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [text, over_lines, under_lines]}))["id"].clone();
-    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
-    let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
-    assert_eq!(line_ends(&s, &r["ids"][0]), plain);
-    assert_eq!([has_wrap(&s, &r["ids"][1]), has_wrap(&s, &r["ids"][2])], [false, true]);
-    assert!(r["warning"].is_null(), "{r}");
+    for (below_lines, kept) in [(1, true), (7, true), (8, false)] {
+        let mut s = session();
+        let text = square_of_type(&mut s, 0.0, 10);
+        let plain = line_ends(&s, &text);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let mut ids = vec![text, run(&mut s, "shape.rectangle", json!({"x": 50, "y": 10, "width": 60, "height": 20}))["id"].clone()];
+        for i in 0..below_lines {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": 5 + 20 * i, "y": 170, "width": 10, "height": 20}))["id"].clone());
+        }
+        for art in &ids[1..] {
+            run(&mut s, "object.textWrap.make", json!({"ids": [art]}));
+        }
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": ids}))["id"].clone();
+        run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+        let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+        assert_eq!(line_ends(&s, &r["ids"][0]), plain, "{below_lines} objects below the lines");
+        let mut wraps = vec![kept; below_lines + 1];
+        wraps[0] = false;
+        let placed: Vec<bool> = r["ids"].as_array().unwrap()[1..].iter().map(|id| has_wrap(&s, id)).collect();
+        assert_eq!(placed, wraps, "{below_lines} objects below the lines");
+        assert!(r["warning"].is_null(), "{r}");
+    }
 }
 
 /// A save that would leave the graphic without art, and one after the graphic or its library is
