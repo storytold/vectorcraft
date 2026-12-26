@@ -944,15 +944,20 @@ impl<'o> Art<'o> {
     /// Note the elements around `place` and the resources they pass on this round.
     fn take_around(&mut self, (at, start): Place, around: &mut HashSet<Place>, todo: &mut Vec<Place>) {
         let Some(file) = self.files.get_mut(at) else { return };
-        let mut up = file.elements.get(start).and_then(|element| element.parent);
-        let in_unshown_text = file.elements.get(start).is_some_and(|element| element.unshown_text);
+        let Some(element) = file.elements.get(start) else { return };
+        let mut up = element.parent;
+        if element.rejected || element.unshown_text {
+            // Nothing draws with the paint this would take. The elements around it are only written, and
+            // aren't noted in `around`, so that shown art in them still takes what they pass on.
+            while let Some(n) = up.filter(|n| file.around.insert(*n)) {
+                up = file.elements.get(n).and_then(|element| element.parent);
+            }
+            return;
+        }
         while let Some(n) = up.filter(|n| around.insert((at, *n))) {
             let Some(element) = file.elements.get(n) else { break };
             file.around.insert(n);
-            // The spans of a `<text>` usvg doesn't show take no paint from it.
-            if !(in_unshown_text && element.unshown_text) {
-                todo.extend(file.resources(&element.passed_on()).into_iter().map(|to| (at, to)));
-            }
+            todo.extend(file.resources(&element.passed_on()).into_iter().map(|to| (at, to)));
             up = element.parent;
         }
     }

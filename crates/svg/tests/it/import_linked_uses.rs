@@ -553,6 +553,35 @@ fn art_whose_conditions_fail_reads_no_files() {
     }
 }
 
+/// Art whose conditions fail draws nothing with the paint of the group around it, so the files of that paint
+/// aren't read. A pattern in the same group, which inherits that paint, still reads them, whichever comes first.
+#[test]
+fn the_paint_around_art_whose_conditions_fail_reads_no_files() {
+    let pattern = |id: &str, art: &str| format!(r#"<pattern id="{id}" patternUnits="userSpaceOnUse" width="9" height="9">{art}</pattern>"#);
+    let paint = pattern("paint", r#"<use href="more.svg#a"/>"#);
+    let tile = pattern("tile", r#"<rect width="5" height="5"/>"#);
+    let (hidden, shown) = (r##"<use href="sheet.svg#hidden"/>"##, r##"<use href="sheet.svg#shown"/>"##);
+    for art in [
+        r#"<text id="hidden" y="20" requiredExtensions="unsupported">a<tspan>b</tspan></text>"#,
+        r#"<rect id="hidden" width="20" height="20" requiredExtensions="unsupported"/>"#,
+    ] {
+        let rect = r##"<rect id="shown" width="20" height="20" fill="url(#tile)"/>"##;
+        let sheet = svg(&format!(r##"{paint}<g fill="url(#paint)">{art}{tile}</g>{rect}"##));
+        let files = [("sheet.svg", sheet), ("more.svg", svg(r#"<rect id="a" width="9" height="9"/>"#))];
+        for (uses, asked, painted) in [
+            (hidden.to_string(), &["art/sheet.svg"][..], 0),
+            (format!("{hidden}{shown}"), &["art/sheet.svg", "art/more.svg"], 1),
+            (format!("{shown}{hidden}"), &["art/sheet.svg", "art/more.svg"], 1),
+        ] {
+            let opened = open(&svg(&format!(r#"<rect width="5" height="5"/>{uses}"#)), &files);
+            assert_eq!(opened.asked, asked, "{art} {uses}");
+            let fills: Vec<Paint> = paints(&opened.doc).into_iter().map(|(fill, _)| fill).collect();
+            assert_eq!(fills.len(), 1 + painted, "{art} {uses}: {fills:?}");
+            assert_eq!(fills.iter().filter(|fill| matches!(fill, Paint::Pattern { .. })).count(), painted, "{art} {uses}: {fills:?}");
+        }
+    }
+}
+
 /// The text in a pattern of another file takes its underline and language from its own file.
 #[test]
 fn text_in_a_linked_pattern_keeps_its_language_and_decoration() {
