@@ -653,6 +653,75 @@ fn a_package_follows_the_replace_question_of_a_picked_file() {
     }
 }
 
+/// Replace writes the document whose save asked, also when another one is in front by then. When that document was closed
+/// or reverted, Replace writes nothing and the status bar says why.
+#[test]
+fn replacing_a_picked_file_writes_the_document_that_asked() {
+    for case in ["behind", "closed", "reverted"] {
+        let dir = Folder::new(&format!("replace-{case}"));
+        let mut app = saved(&dir);
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        let picker = crate::tests::picks::scripted(&mut app);
+        let (second, out) = (dir.path("second.vectorcraft"), dir.path("out"));
+        let packaged = std::path::Path::new(&out).join("card Folder/second.vectorcraft");
+        std::fs::write(&second, OTHER).unwrap();
+        package_over_a_changed_file(&mut app, &dir, &out);
+        answer_changed_file(&mut app, Some("alternate"));
+        picker.answer_saved(&dir.path("second"), None);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        let asked = app.session.active().unwrap();
+        let (uid, nodes) = (asked.uid, asked.doc.node_count());
+        match case {
+            "reverted" => app.session.active_mut().unwrap().reverts += 1,
+            _ => {
+                app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+            }
+        }
+        if case == "closed" {
+            assert!(app.session.close_document(0));
+        }
+        crate::tests::picks::answer_replace(&mut app, true);
+        crate::tests::picks::poll(&mut app, &ctx);
+        background::wait_all(&mut app);
+        let written = std::fs::read(&second).unwrap();
+        if case == "behind" {
+            assert_eq!(vectorcraft_format::load(&written).unwrap().node_count(), nodes, "the document that asked: {}", app.ui.status);
+            let other = app.session.documents().iter().find(|d| d.uid != uid).unwrap();
+            assert_eq!(other.path, None, "the other document keeps no file");
+        } else {
+            assert_eq!(written, OTHER, "{case}: the picked file stays");
+            let why = if case == "closed" { crate::file_asks::closed() } else { crate::file_asks::reverted() };
+            assert_eq!(app.ui.status, why, "{case}");
+        }
+        assert_eq!(packaged.is_file(), case == "behind", "{case}: {}", app.ui.status);
+    }
+}
+
+/// A save that waits in the queue behind a job of the document compares its file again when another app wrote it
+/// meanwhile: it asks before it replaces that file.
+#[test]
+fn a_queued_save_asks_about_a_file_written_while_it_waited() {
+    let dir = Folder::new("written-in-queue");
+    let gate = Gate::default();
+    let mut app = saved(&dir);
+    let doc = dir.path("card.vectorcraft");
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    hold_document(&mut app, &gate);
+    app.run("file.save", json!({})).unwrap();
+    assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Saving card.vectorcraft"], "the save waits for the job");
+    std::fs::write(&doc, OTHER).unwrap();
+    gate.open();
+    background::wait_all(&mut app);
+    crate::io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    assert_eq!(std::fs::read(&doc).unwrap(), OTHER, "nothing is written before the answer: {}", app.ui.status);
+    answer_changed_file(&mut app, Some("proceed"));
+    background::wait_all(&mut app);
+    assert_ne!(std::fs::read(&doc).unwrap(), OTHER, "Replace writes the document: {}", app.ui.status);
+    assert!(!app.session.active().unwrap().is_dirty(), "the document is saved");
+}
+
 /// A second package in the queue waits while the save of the first one asks whether to replace the picked file. Both are
 /// then made with that file.
 #[test]
@@ -1434,6 +1503,30 @@ fn a_package_after_the_changed_file_question_keeps_the_automation_roots() {
     answer_changed_file(&mut app, Some("proceed"));
     background::wait_all(&mut app);
     assert_eq!(written(&files), [doc], "only the save, inside the roots");
+    assert!(!std::path::Path::new(&out).join("card Folder").exists(), "no package folder outside the roots");
+    assert!(app.ui.status.contains("failed"), "the package was refused: {}", app.ui.status);
+}
+
+/// A person's package that goes on after a Save As a request asked for keeps to the automation roots of that request, though
+/// the Save As finishes in the background after the request.
+#[test]
+fn a_package_after_a_requests_save_as_keeps_the_requests_roots() {
+    let (dir, elsewhere) = (Folder::new("save-as-scope"), Folder::new("save-as-scope-elsewhere"));
+    let (second, out) = (dir.path("second.vectorcraft"), elsewhere.path("out"));
+    let mut app = saved(&dir);
+    let files = Files::default();
+    let recorded = files.clone();
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        vectorcraft_engine::file_access::check_write(p)?;
+        recorded.lock().unwrap().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    package_over_a_changed_file(&mut app, &dir, &out);
+    let roots = AutomationRoots::new(&[dir.0.as_path()], &[dir.0.as_path()]).unwrap();
+    let r = vectorcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.saveAs", json!({"path": second}))).unwrap();
+    assert_eq!(r["background"], true, "{r}");
+    background::wait_all(&mut app);
+    assert_eq!(written(&files), [second], "the Save As, no file of the package");
     assert!(!std::path::Path::new(&out).join("card Folder").exists(), "no package folder outside the roots");
     assert!(app.ui.status.contains("failed"), "the package was refused: {}", app.ui.status);
 }

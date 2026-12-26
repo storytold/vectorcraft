@@ -1435,6 +1435,43 @@ fn a_copy_over_the_own_file_answers_the_pending_comparison() {
     }
 }
 
+/// Another app's file, written as soon as a copy is over the document's own file, is not taken for that copy: the save that
+/// compared the file meanwhile asks before it replaces it.
+#[test]
+fn a_file_written_right_after_a_copy_is_asked_about() {
+    const OTHER: &[u8] = b"another app wrote this";
+    let (d, path, mut app) = opened_then_put_back("written-after-copy", false);
+    app.services.write = Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).and_then(|()| std::fs::write(p, OTHER)).map_err(|e| e.to_string())));
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.saveCopy", json!({"path": path, "format": "vectorcraft"})).unwrap();
+    crate::background::wait_all(&mut app);
+    // The first answer is about the file before the copy, so the file is compared again.
+    io::save::wait_for_checks(&mut app);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let (asked, dirty) = (app.any_dialog_open(), app.session.active().unwrap().is_dirty());
+    let kept = std::fs::read(&path).unwrap() == OTHER;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(asked && dirty && kept, "asked {asked}, unsaved {dirty}, the other file kept {kept}: {}", app.ui.status);
+}
+
+/// A save whose comparison found the bytes it knows compares the file again when another app writes it before the save
+/// goes on.
+#[test]
+fn a_file_written_after_its_comparison_is_asked_about() {
+    let (d, path, mut app) = opened_then_put_back("written-after-comparison", true);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    io::save::wait_for_answers(&mut app);
+    put_back(&path, b"another app wrote this");
+    io::save::wait_for_checks(&mut app);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let (asked, dirty) = (app.any_dialog_open(), app.session.active().unwrap().is_dirty());
+    let kept = std::fs::read(&path).unwrap() == b"another app wrote this";
+    let _ = std::fs::remove_dir_all(d);
+    assert!(asked && dirty && kept, "asked {asked}, unsaved {dirty}, the other file kept {kept}: {}", app.ui.status);
+}
+
 /// Cancel Save during a copy's write also ends the document's File › Save that still compares the file.
 #[test]
 fn cancel_save_ends_a_save_that_still_compares_beside_a_copy() {
