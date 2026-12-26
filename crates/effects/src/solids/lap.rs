@@ -347,7 +347,11 @@ impl Edges {
         [(seam / 2.0 + SURFACE_LAP, SURFACE_LAP), (under, UNDER_LAP)].map(|(limit, diagonal)| {
             let past: Vec<Past> = past.iter().map(|p| Past { lap: p.lap.min(limit), ..*p }).collect();
             let curves = curves.iter().map(|(curve, p)| (curve.clone(), Past { lap: p.lap.min(limit), ..*p })).collect();
-            Reach { page: reached(face.page, &past), past, partial: partial.clone(), curves, diagonal }
+            let page = reached(face.page, &past);
+            // The cut along a partial span needs the grown polygon: without it the edge stays.
+            let stays = |spans: &[Span]| page.is_none() && !spans.is_empty();
+            let past = past.into_iter().zip(&partial).map(|(p, spans)| if stays(spans) { Past { lap: 0.0, ..p } } else { p }).collect();
+            Reach { page, past, partial: partial.clone(), curves, diagonal }
         })
     }
 }
@@ -416,24 +420,70 @@ impl Reach {
         straight.chain(curved.map(|(_, past)| past.lap)).reduce(f64::min).unwrap_or(0.0)
     }
 
-    /// The triangle `page` of a face with `n` corners that cannot be moved out as a whole, by the
-    /// laps of the edges it has of the face, whose corners `corners` it has, and by `diagonal` past
-    /// its other edges. `None` when nothing moves. An edge shared in part stays.
-    pub(super) fn triangle(&self, page: &[Point], corners: [usize; 3], n: usize, diagonal: f64) -> Option<Vec<Point>> {
+    /// The triangle of `face`, which cannot be moved out as a whole, with the corners `corners`, by
+    /// the laps of the edges it has of the face and by `diagonal` over the face's other triangle.
+    /// `None` when nothing moves. An edge shared in part stays, and so does the diagonal where the
+    /// overlap would leave the face and those beside it ([`Self::diagonal_limits`]).
+    pub(super) fn triangle(&self, face: &[Point], corners: [usize; 3], diagonal: f64) -> Option<Vec<Point>> {
+        let page = corners.iter().map(|k| face.get(*k).copied()).collect::<Option<Vec<Point>>>()?;
+        let limits = if diagonal > 0.0 { self.diagonal_limits(face, corners) } else { None };
+        let diagonal = if limits.is_some() { diagonal } else { 0.0 };
         let [a, b, c] = corners;
         let past = [(a, b), (b, c), (c, a)].map(|(from, to)| {
-            if (from + 1) % n != to {
-                return Past { lap: diagonal, ..Past::default() };
-            }
-            let whole = self.partial.get(from).is_none_or(Vec::is_empty);
-            self.past.get(from).filter(|_| whole).copied().unwrap_or_default()
+            if (from + 1) % face.len() == to { self.past.get(from).copied().unwrap_or_default() } else { Past { lap: diagonal, ..Past::default() } }
         });
-        lapped(page, &past)
+        let grown = lapped(&page, &past)?;
+        let grown = limits.into_iter().flatten().fold(grown, |grown, (p, out, by)| clip_side(&grown, |q| by - (q - p).dot(out)));
+        Some(self.clip_corners(grown, &page, face))
     }
 
-    /// Clip a region to the open corners of its face.
-    pub(super) fn clip_corners(&self, region: Vec<Point>, face: &[Point]) -> Vec<Point> {
-        clip_corners(region, moved_edges(face, &self.past, turn(face).signum()))
+    /// The lines that the triangle of the quad `face` with the corners `corners` ends at where it
+    /// reaches past the diagonal: for each, a point on it, the way out and how far past it the
+    /// triangle may go. `None` where it may not reach past the diagonal: the other triangle is not on
+    /// the far side, or the overlap would pass the end of the face beside an open corner.
+    fn diagonal_limits(&self, face: &[Point], corners: [usize; 3]) -> Option<Vec<(Point, Vec2, f64)>> {
+        let n = face.len();
+        let other = (0..n).find(|k| !corners.contains(k))?;
+        let [before, after, far] = [n - 1, 1, 2].map(|step| (other + step) % n);
+        let [q, a, b, f] = [other, before, after, far].map(|k| face.get(k).copied().unwrap_or_default());
+        if turn(&[a, q, b]) * turn(&[a, b, f]) <= 0.0 {
+            return None;
+        }
+        // The unit normal of `v` on the side that `from` does not point to.
+        let away = |v: Vec2, from: Vec2| {
+            let normal = Vec2::new(-v.y, v.x) / v.hypot();
+            if normal.dot(from) > 0.0 { -normal } else { normal }
+        };
+        let mut limits = vec![];
+        // Each end of the diagonal with the edge of this triangle there and the other triangle's, as
+        // the index of the edge and which of its ends it is.
+        for (p, end, (own, at), (beyond, tip)) in [(a, b, (far, 1), (before, 0)), (b, a, (after, 0), (other, 1))] {
+            let (own, beyond) = (self.past.get(own)?, self.past.get(beyond)?);
+            // The way out of the other triangle past its edge. Where the face turns inward, this
+            // triangle goes past the line along that edge.
+            let out = away(q - p, end - p);
+            let inward = (f - p).dot(out) > EDGE_TOLERANCE;
+            let open = own.lap > 0.0 && own.limits.get(at).is_some_and(Option::is_some);
+            if !inward {
+                let around = beyond.limits.get(tip).is_some_and(Option::is_none);
+                limits.push((p, out, if around || own.lap > 0.0 { beyond.lap } else { 0.0 }));
+            }
+            if open && (inward || beyond.lap <= 0.0) {
+                // The face beside this triangle's edge ends along `v`.
+                let line = own.ends.get(at).copied().flatten().map(|v| away(v, f - p));
+                match line.filter(|line| (end - p).dot(*line) <= EDGE_TOLERANCE) {
+                    Some(line) => limits.push((p, line, 0.0)),
+                    None if inward => return None,
+                    None => {}
+                }
+            }
+        }
+        Some(limits)
+    }
+
+    /// Clip `region`, the polygon `page` on `face` moved out, at the corners of the face that it has.
+    pub(super) fn clip_corners(&self, region: Vec<Point>, page: &[Point], face: &[Point]) -> Vec<Point> {
+        clip_corners(region, page, moved_edges(face, &self.past, turn(face).signum()))
     }
 }
 
@@ -447,11 +497,16 @@ fn moved_edges<'a>(page: &'a [Point], past: &'a [Past], sign: f64) -> impl Itera
     })
 }
 
-/// Clip the grown polygon at corners where both edges move: at the seam where the corner is open,
-/// and within the faces around it where it is not.
-fn clip_corners(mut grown: Vec<Point>, edges: impl Iterator<Item = Moved> + Clone) -> Vec<Point> {
+/// Clip `grown`, the polygon `page` moved out, at its corners where both edges of its face move: at
+/// the seam where the corner is open, and within the faces around it where it is not. A face that is
+/// not convex goes on past the lines that such cuts follow, so a corner where it turns inward and one
+/// that `page` does not have are left.
+fn clip_corners(mut grown: Vec<Point>, page: &[Point], edges: impl Iterator<Item = Moved> + Clone) -> Vec<Point> {
     for (e1, e2) in edges.clone().zip(edges.cycle().skip(1)) {
-        if e1.past.lap <= 0.0 || e2.past.lap <= 0.0 || e1.along.cross(e2.along).abs() < 1e-9 {
+        if e1.past.lap <= 0.0 || e2.past.lap <= 0.0 || e1.out.dot(e2.along) > -1e-9 {
+            continue;
+        }
+        if !page.iter().any(|p| p.distance(e1.to) <= EDGE_TOLERANCE) {
             continue;
         }
         let out = e1.out + e2.out;
@@ -697,7 +752,7 @@ pub(super) fn lapped(page: &[Point], past: &[Past]) -> Option<Vec<Point>> {
             grown.push(p1 + e1.along * ahead);
         }
     }
-    let grown = clip_corners(grown, edges);
+    let grown = clip_corners(grown, page, edges);
     convex(&grown, sign).then_some(grown)
 }
 
@@ -902,6 +957,78 @@ pub(super) fn bridged(cuts: &[Vec<Point>], window: &[Point], rule: FillRule) -> 
     })
 }
 
+/// The contours of a piece cut to one window of a face, on the unrolled surface.
+pub(super) struct Cuts<'a> {
+    pub(super) contours: Vec<Vec<Point>>,
+    /// The convex window they are cut to, with the laps of the face.
+    pub(super) window: &'a [Point],
+    /// The window without the laps.
+    pub(super) own: &'a [Point],
+}
+
+/// The part of a piece, filled under `rule`, that `cuts` hold, as a path on the page and the rule to
+/// fill it under. `at` takes a point of the cuts with that index onto the page. The part is cut to
+/// `rim`, the outline with its strips, or else to `outline`, the face's own when that is not the
+/// polygon of its corners. On a face without one, the part ends at the windows without the laps where
+/// the sweep budget `work` does not hold the cut to `rim` or the cut fails: the lap along an edge
+/// shared in part would go past the surface. The points cut again there add to `cut_points`: `None`
+/// past [`MAX_SURFACE_CUTS`].
+pub(super) fn part(
+    mut cuts: Vec<Cuts<'_>>,
+    at: &dyn Fn(usize, Point) -> Point,
+    rule: FillRule,
+    (rim, outline): (Option<&PathData>, Option<&PathData>),
+    (cut_points, work): (&mut usize, &mut usize),
+) -> Option<(BezPath, FillRule)> {
+    let mut path = joined(&cuts, at);
+    if path.elements().is_empty() {
+        return Some((path, rule));
+    }
+    if let Some(rim) = rim {
+        let points = points_in(&cuts).saturating_add(super::anchors(rim));
+        let cut = if outline.is_some() || charge_sweep(points, work) { inside(&path, rule, rim) } else { None };
+        let cut = cut.or_else(|| outline.filter(|own| !std::ptr::eq(*own, rim)).and_then(|own| inside(&path, rule, own)));
+        if let Some(cut) = cut {
+            return Some((cut, FillRule::NonZero));
+        }
+        if outline.is_some() {
+            return Some((BezPath::new(), rule));
+        }
+        *cut_points = cut_points.saturating_add(points_in(&cuts));
+        if *cut_points > MAX_SURFACE_CUTS {
+            return None;
+        }
+        for cut in &mut cuts {
+            cut.contours = cut.contours.iter().map(|c| super::map_art::clip_convex(c, cut.own)).filter(|c| !c.is_empty()).collect();
+            cut.window = cut.own;
+        }
+        path = joined(&cuts, at);
+    }
+    if cuts.iter().any(|cut| bridged(&cut.contours, cut.window, rule)) {
+        return Some(clear_within_budget(path, rule, points_in(&cuts), work));
+    }
+    Some((path, rule))
+}
+
+/// How many points the contours of `cuts` have.
+fn points_in(cuts: &[Cuts<'_>]) -> usize {
+    cuts.iter().flat_map(|cut| &cut.contours).map(Vec::len).sum()
+}
+
+/// The contours of `cuts` on the page, where `at` takes them.
+fn joined(cuts: &[Cuts<'_>], at: &dyn Fn(usize, Point) -> Point) -> BezPath {
+    let mut path = BezPath::new();
+    for (k, cut) in cuts.iter().enumerate() {
+        for contour in &cut.contours {
+            let Some((first, rest)) = contour.split_first() else { continue };
+            path.move_to(at(k, *first));
+            rest.iter().for_each(|p| path.line_to(at(k, *p)));
+            path.close_path();
+        }
+    }
+    path
+}
+
 /// Charge a sweep's squared point count if it fits within the budget.
 pub(super) fn charge_sweep(points: usize, work: &mut usize) -> bool {
     let steps = points.saturating_mul(points);
@@ -915,7 +1042,7 @@ pub(super) fn charge_sweep(points: usize, work: &mut usize) -> bool {
 }
 
 /// Clear bridged edges within the sweep budget.
-pub(super) fn clear_within_budget(path: BezPath, rule: FillRule, points: usize, work: &mut usize) -> (BezPath, FillRule) {
+fn clear_within_budget(path: BezPath, rule: FillRule, points: usize, work: &mut usize) -> (BezPath, FillRule) {
     if charge_sweep(points, work) { cleared(path, rule) } else { (path, rule) }
 }
 

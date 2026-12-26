@@ -1225,7 +1225,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                     _ if curved.is_some() => None,
                     (Some(face), Some(line)) => Some(lap::beside(face, lap::moved(line, past(reach.diagonal)))),
                     (Some(face), None) => Some(face.clone()),
-                    (None, _) => reach.triangle(&page, *corners, cell.page.len(), past(reach.diagonal)),
+                    (None, _) => reach.triangle(&cell.page, *corners, past(reach.diagonal)),
                 };
                 let back = map.inverse();
                 let mut lapped: Vec<Point> = part.into_iter().flatten().map(|p| back * p).collect();
@@ -1289,16 +1289,16 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             for (place, k) in near.into_iter().enumerate() {
                 let Some(piece) = pieces.get(k) else { continue };
                 let level = takes_lap(piece).then(|| usize::from(clear.is_some_and(|c| place < c)));
-                let window = level.and_then(|l| windows.get(l)).map_or(window.as_slice(), Vec::as_slice);
+                let own = window.as_slice();
+                let window = level.and_then(|l| windows.get(l)).map_or(own, Vec::as_slice);
                 let rim = level.and_then(|l| rims.get(l)).and_then(Option::as_ref).or(exact_rim.as_ref());
-                let mut path = BezPath::new();
                 // Each contour is cut only where its own bounds reach the triangle. Each bounds test
                 // counts as one point cut, whether or not the contour reaches it.
                 cut_points = cut_points.saturating_add(piece.boxes.len());
                 if cut_points > MAX_SURFACE_CUTS {
                     return None;
                 }
-                let mut cuts = vec![];
+                let mut contours = vec![];
                 let mut points = 0usize;
                 for (polygon, b) in piece.polygons.iter().zip(&piece.boxes) {
                     if b.x1 < reach.x0 || b.x0 > reach.x1 || b.y1 < reach.y0 || b.y0 > reach.y1 {
@@ -1309,31 +1309,17 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                         return None;
                     }
                     let cut = map_art::clip_convex(polygon, window);
-                    let Some((first, rest)) = cut.split_first() else { continue };
-                    path.move_to(map * *first);
-                    rest.iter().for_each(|q| path.line_to(map * *q));
-                    path.close_path();
-                    points = points.saturating_add(cut.len());
-                    cuts.push(cut);
+                    if !cut.is_empty() {
+                        points = points.saturating_add(cut.len());
+                        contours.push(cut);
+                    }
                 }
                 drawn = drawn.saturating_add(points);
                 if drawn > MAX_SURFACE_POINTS {
                     return None;
                 }
-                if path.elements().is_empty() {
-                    continue;
-                }
-                let (path, rule) = match rim {
-                    Some(outline) if curved.is_some() || lap::charge_sweep(points.saturating_add(anchors(outline)), &mut clear_work) => {
-                        lap::inside(&path, piece.rule, outline)
-                            .or_else(|| {
-                                exact_rim.as_ref().filter(|rim| !std::ptr::eq(*rim, outline)).and_then(|rim| lap::inside(&path, piece.rule, rim))
-                            })
-                            .map_or_else(|| (if curved.is_some() { BezPath::new() } else { path }, piece.rule), |cut| (cut, FillRule::NonZero))
-                    }
-                    None if lap::bridged(&cuts, window, piece.rule) => lap::clear_within_budget(path, piece.rule, points, &mut clear_work),
-                    _ => (path, piece.rule),
-                };
+                let cuts = vec![lap::Cuts { contours, window, own }];
+                let (path, rule) = lap::part(cuts, &|_, q| map * q, piece.rule, (rim, exact_rim.as_ref()), (&mut cut_points, &mut clear_work))?;
                 if path.elements().is_empty() {
                     continue;
                 }

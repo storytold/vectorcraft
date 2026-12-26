@@ -152,7 +152,7 @@ fn the_lap_at_an_open_corner_ends_at_the_seam() {
     for seam in [0.0, SEAM] {
         let [reach, _] = edges.reach(page, seam);
         let triangle = lapped(&square[..3], &[reach.past[0], reach.past[1], Past::default()]).unwrap();
-        let grown_triangle = reach.clip_corners(triangle, &square);
+        let grown_triangle = reach.clip_corners(triangle, &square[..3], &square);
         let grown_face = reach.page.unwrap();
         assert!(turn(&grown_triangle) > turn(&square[..3]));
         assert!(turn(&grown_face) > turn(&square));
@@ -225,19 +225,92 @@ fn a_lap_goes_around_a_corner_no_farther_than_the_thinnest_face_there() {
 }
 
 #[test]
-fn the_triangles_of_a_face_that_is_not_convex_reach_past_its_edges_and_its_diagonal() {
-    let page = [(0.0, 0.0), (10.0, 0.0), (4.0, 4.0), (0.0, 10.0)].map(Point::from);
+fn the_triangles_of_a_face_that_is_not_convex_reach_past_its_edges() {
+    let page = NOTCHED.map(Point::from);
     let above = corners(Rect::new(0.0, -10.0, 10.0, 0.0));
     let [reach, _] = edges_of(&[face(0, &page), face(0, &above)]).reach(face(0, &page), SEAM);
     assert!(reach.page.is_none());
     let lap = SEAM / 2.0 + SURFACE_LAP;
-    let first = reach.triangle(&page[..3], [0, 1, 2], 4, 0.0).unwrap();
+    let first = reach.triangle(&page, [0, 1, 2], 0.0).unwrap();
     assert!(near(first.iter().map(|p| p.y).fold(0.0, f64::min), -lap), "{first:?}");
-    // The diagonal runs along x = y, and this triangle lies below it.
-    let second = reach.triangle(&[page[0], page[2], page[3]], [0, 2, 3], 4, 0.5).unwrap();
-    let across = second.iter().map(|p| (p.x - p.y) / 2f64.sqrt()).fold(0.0, f64::max);
-    assert!(near(across, 0.5), "{second:?}");
-    assert!(reach.triangle(&[page[0], page[2], page[3]], [0, 2, 3], 4, 0.0).is_none());
+    assert!(near(first.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), 0.0), "{first:?}");
+
+    // An edge shared in part stays: only the grown polygon of a convex face is cut to its spans.
+    let part = PathData::from_bezpath(&Rect::new(0.0, -10.0, 5.0, 0.0).to_path(0.1));
+    let above = Face { outline: Some(&part), ..face(0, &above) };
+    let [reach, _] = edges_of(&[face(0, &page), above]).reach(face(0, &page), SEAM);
+    assert!(near(reach.most(), 0.0), "{:?}", laps(&reach));
+    assert!(reach.triangle(&page, [0, 1, 2], 0.0).is_none());
+}
+
+/// A face that turns inward at its third corner. Its diagonal runs along x = y.
+const NOTCHED: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 0.0), (4.0, 4.0), (0.0, 10.0)];
+
+#[test]
+fn the_overlap_across_the_diagonal_stays_on_the_surface() {
+    let across = |points: &[Point]| points.iter().map(|p| (p.x - p.y) / 2f64.sqrt()).fold(0.0, f64::max);
+    let area = |points: &[Point]| {
+        let mut path = BezPath::new();
+        contour(&mut path, points, 1.0);
+        path
+    };
+    let page = NOTCHED.map(Point::from);
+    for (beside, reaches) in [
+        (None, 0.5),
+        // Past the edge that only the other triangle has.
+        (Some([(0.0, 0.0), (10.0, 0.0), (10.0, -10.0), (-10.0, -10.0)]), 0.5),
+        // Past an edge of this triangle, with less room at the corner than the diagonal leaves.
+        (Some([(0.0, 0.0), (0.0, 10.0), (-10.0, 10.0), (-10.0, 4.0)]), 0.5),
+        (Some([(4.0, 4.0), (0.0, 10.0), (5.0, 20.0), (8.0, 14.0)]), 0.5),
+        // Where the face turns in, this one ends past the diagonal but does not fill the corner.
+        (Some([(4.0, 4.0), (0.0, 10.0), (10.0, 20.0), (14.0, 8.0)]), 0.0),
+    ] {
+        let beside = beside.map(|p| p.map(Point::from));
+        let mut edges = edges_of(&[face(0, &page)]);
+        let mut surface = area(&page);
+        if let Some(beside) = &beside {
+            edges.add(face(0, beside));
+            surface.extend(area(beside));
+        }
+        let second = edges.reach(face(0, &page), SEAM)[0].triangle(&page, [0, 2, 3], 0.5).unwrap();
+        assert!(near(across(&second), reaches), "{beside:?} {second:?}");
+        let within = inside(&area(&second), FillRule::NonZero, &PathData::from_bezpath(&surface)).unwrap();
+        assert!((within.area().abs() - area(&second).area().abs()).abs() < 1e-6, "{beside:?} {second:?}");
+    }
+
+    // With faces all around, the overlap goes on over them.
+    let outer = [(-10.0, -10.0), (20.0, -10.0), (20.0, 20.0), (-10.0, 20.0)].map(Point::from);
+    let ring: Vec<[Point; 4]> = (0..4).map(|k| [page[k], page[(k + 1) % 4], outer[(k + 1) % 4], outer[k]]).collect();
+    let mut edges = edges_of(&[face(0, &page)]);
+    ring.iter().for_each(|f| edges.add(face(0, f)));
+    let [reach, _] = edges.reach(face(0, &page), SEAM);
+    let second = reach.triangle(&page, [0, 2, 3], 0.5).unwrap();
+    assert!(near(across(&second), 0.5), "{second:?}");
+    // The corner the face turns in at does not cut off the far end of a triangle.
+    let first = reach.triangle(&page, [0, 1, 2], 0.0).unwrap();
+    assert!(first.iter().any(|p| p.x >= 10.0), "{first:?}");
+
+    // The line of the cut at the open corner (10, 0) runs through the triangle that ends at (20, 30),
+    // and through the lap of the one that ends at (13.6, 30). Neither triangle has that corner.
+    for end in [(20.0, 30.0), (13.6, 30.0)] {
+        let long = [(0.0, 0.0), (10.0, 0.0), (2.0, 2.0), end].map(Point::from);
+        let [near_b, near_d] = [(30.0, 5.0), (30.0, 25.0)].map(Point::from);
+        let faces = [[long[1], long[0], outer[0], outer[1]], [long[2], long[1], near_b, near_d], [long[3], long[2], near_b, near_d]];
+        let mut edges = edges_of(&[face(0, &long)]);
+        faces.iter().for_each(|f| edges.add(face(0, f)));
+        let [reach, _] = edges.reach(face(0, &long), SEAM);
+        assert!(reach.past[..3].iter().all(|p| p.lap > 0.0), "{:?}", laps(&reach));
+        let far = reach.triangle(&long, [0, 2, 3], 0.0).unwrap();
+        let uncut = lapped(&[long[0], long[2], long[3]], &[Past::default(), reach.past[2], Past::default()]).unwrap();
+        assert!(near(turn(&far), turn(&uncut)), "{far:?} {uncut:?}");
+    }
+
+    // This face turns inward off the diagonal, which runs outside it.
+    let [a, b, c, d] = page;
+    let turned = [d, a, b, c];
+    let [reach, _] = edges_of(&[face(0, &turned)]).reach(face(0, &turned), SEAM);
+    assert!(reach.page.is_none());
+    assert!(reach.triangle(&turned, [0, 2, 3], 0.5).is_none());
 }
 
 #[test]

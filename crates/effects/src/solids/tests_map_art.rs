@@ -433,12 +433,20 @@ fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
         let mut budget = MapBudget { clear_work: start, ..MapBudget::default() };
         let before = crate::graphics_work();
         let drawn = cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).unwrap();
-        let charged = if swept { steps } else { 0 };
+        // Without the cut to the shared span, the part is cut to the cell again and cleared.
+        let charged = if swept { steps } else { 8 * 8 };
         assert_eq!(budget.clear_work, start + charged);
         assert_eq!(crate::graphics_work() - before, charged as u64);
+        assert_eq!(budget.cuts, 2 + 8 + if swept { 0 } else { 8 });
         let path = drawn[0].path_data().unwrap().to_bezpath();
-        assert_eq!(path.winding(Point::new(10.1, 9.0)) != 0, !swept, "{path:?}");
+        let covers = |x: f64, y: f64| path.winding(Point::new(x, y)) != 0;
+        assert_eq!(covers(10.1, 1.0), swept, "{path:?}");
+        assert!(covers(9.9, 1.0) && covers(9.9, 9.0), "{path:?}");
+        assert!(!covers(9.9, 5.0) && !covers(10.1, 9.0), "{path:?}");
     }
+    // The points cut again count against the limit on cuts.
+    let mut budget = MapBudget { cuts: MAX_SURFACE_CUTS - (2 + 8), clear_work: MAX_SURFACE_CUTS, ..MapBudget::default() };
+    assert!(cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).is_none());
 }
 
 #[test]

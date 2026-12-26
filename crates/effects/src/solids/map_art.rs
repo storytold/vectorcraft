@@ -841,7 +841,7 @@ fn lapped_window(window: &[Point], mapper: &Mapper, past: &[lap::Past], cell: &M
     let page: Vec<Point> = window.iter().map(|p| mapper.at(*p)).collect();
     let grown = lap::lapped(&page, past);
     // A diagonal has no lap, but its endpoints still take the cuts of the whole face.
-    let grown = grown.map(|grown| if window.len() < cell.page.len() { reach.clip_corners(grown, &cell.page) } else { grown });
+    let grown = grown.map(|grown| if window.len() < cell.page.len() { reach.clip_corners(grown, &page, &cell.page) } else { grown });
     let back = grown.and_then(|grown| grown.iter().map(|p| mapper.back(*p).filter(|q| mapper.holds(*q))).collect::<Option<Vec<Point>>>());
     let Some(mut back) = back else { return window.to_vec() };
     if lap::turn(&back) < 0.0 {
@@ -909,42 +909,32 @@ fn cell_art(
         let near: Vec<&Vec<Point>> = piece.polygons.iter().zip(&piece.boxes).filter(|(_, b)| !apart(b)).map(|(p, _)| p).collect();
         let level = takes_lap(piece).then(|| usize::from(clear.is_some_and(|c| place < c)));
         let windows = level.and_then(|l| lapped.get(l));
-        let mut path = BezPath::new();
-        let (mut points, mut bridged) = (0usize, false);
-        for (k, (window, mapper)) in regions.iter().enumerate() {
-            let window = windows.and_then(|w| w.get(k)).unwrap_or(window);
-            let mut cuts = Vec::with_capacity(near.len());
+        let mut points = 0usize;
+        let mut cuts = Vec::with_capacity(regions.len());
+        for (k, (own, _)) in regions.iter().enumerate() {
+            let window = windows.and_then(|w| w.get(k)).unwrap_or(own);
+            let mut contours = Vec::with_capacity(near.len());
             for polygon in &near {
                 budget.cuts = budget.cuts.saturating_add(polygon.len());
                 if budget.cuts > MAX_SURFACE_CUTS {
                     return None;
                 }
                 let cut = clip_convex(polygon, window);
-                let Some((first, rest)) = cut.split_first() else { continue };
-                path.move_to(mapper.at(*first));
-                rest.iter().for_each(|q| path.line_to(mapper.at(*q)));
-                path.close_path();
+                if cut.is_empty() {
+                    continue;
+                }
                 budget.points = budget.points.saturating_add(cut.len());
                 points = points.saturating_add(cut.len());
-                cuts.push(cut);
+                contours.push(cut);
             }
-            bridged = bridged || lap::bridged(&cuts, window, piece.rule);
+            cuts.push(lap::Cuts { contours, window, own });
         }
         if budget.points > MAX_SURFACE_POINTS {
             return None;
         }
-        if path.elements().is_empty() {
-            continue;
-        }
-        let (path, rule) = match level.and_then(|l| lapped_outlines.get(l)).unwrap_or(&outline) {
-            Some(rim) if outline.is_some() || lap::charge_sweep(points.saturating_add(anchors(rim)), &mut budget.clear_work) => {
-                lap::inside(&path, piece.rule, rim)
-                    .or_else(|| outline.as_ref().filter(|exact| !std::ptr::eq(*exact, rim)).and_then(|exact| lap::inside(&path, piece.rule, exact)))
-                    .map_or_else(|| (if outline.is_some() { BezPath::new() } else { path }, piece.rule), |cut| (cut, FillRule::NonZero))
-            }
-            None if bridged => lap::clear_within_budget(path, piece.rule, points, &mut budget.clear_work),
-            _ => (path, piece.rule),
-        };
+        let rim = level.and_then(|l| lapped_outlines.get(l)).unwrap_or(&outline).as_ref();
+        let at = |k: usize, q: Point| regions.get(k).map_or(q, |(_, mapper)| mapper.at(q));
+        let (path, rule) = lap::part(cuts, &at, piece.rule, (rim, outline.as_ref()), (&mut budget.cuts, &mut budget.clear_work))?;
         if path.elements().is_empty() || !path.elements().iter().all(el_is_finite) {
             continue;
         }

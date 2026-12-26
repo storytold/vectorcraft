@@ -544,12 +544,9 @@ fn an_opaque_part_under_clear_art_covers_less_of_the_face_before() {
     assert!(under > 5.0 && under < alone * 0.8, "{under} {alone}");
 }
 
-#[test]
-fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
-    use vectorcraft_three_d::{Face, SurfaceCell};
-
-    let [a, b, c, d, e] = [(10.0, 10.0), (0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (20.0, 10.0)].map(Point::from);
-    let face = |page: [Point; 4], outline| Face {
+/// A face with corners `page`, whose unrolled surface is the page.
+fn cell_face(page: [Point; 4], outline: Option<PathData>) -> vectorcraft_three_d::Face {
+    vectorcraft_three_d::Face {
         points: page.to_vec(),
         depth: 0.0,
         normal: [0.0, 0.0, 1.0],
@@ -562,9 +559,68 @@ fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
         outline,
         cap: false,
         visibility_pieces: None,
-        surface: Some(SurfaceCell { page: page.to_vec(), uv: page.to_vec(), outward: true }),
+        surface: Some(vectorcraft_three_d::SurfaceCell { page: page.to_vec(), uv: page.to_vec(), outward: true }),
         plane: None,
-    };
+    }
+}
+
+/// The red paths of symbol `symbol` of `doc` on the first of `faces`.
+fn red_on_first(doc: &Document, symbol: &str, faces: &[vectorcraft_three_d::Face]) -> Vec<BezPath> {
+    let graphics = crate::solids::mapped_graphics(&json!({"graphics": [{"symbol": symbol}]}));
+    let mut symbols = SymbolArt::new(Some(doc));
+    let shade = |_: &vectorcraft_three_d::Face, c| Paint::solid(c);
+    let drawn = graphics::surface_parts(&mut symbols, NodeId(0), (&graphics, PlanarFace::Front), faces, &shade, &mut 0).unwrap();
+    parts(&Node::group(NodeId(0), drawn[0].clone()), false).iter().map(|(path, _)| path.to_bezpath()).collect()
+}
+
+#[test]
+fn a_part_past_the_sweep_limit_ends_at_its_face_beside_a_cut_neighbor() {
+    use craft_geom::kurbo::Shape;
+
+    let mut doc = document();
+    let page = vec![Point::new(-20.0, -20.0), Point::new(20.0, -20.0), Point::new(20.0, 20.0), Point::new(-20.0, 20.0)];
+    // More than the square root of the limit, inside the face and wound as the page around it.
+    let mut teeth = vec![Point::new(2.0, 0.2), Point::new(9.0, 0.2)];
+    teeth.extend((0..8200).map(|k| Point::new(9.0 - 7.0 * f64::from(k) / 8200.0, if k % 2 == 0 { 0.5 } else { 1.0 })));
+    doc.symbols.push(contours_symbol("Plain", &[page.clone()]));
+    doc.symbols.push(contours_symbol("Teeth", &[page, teeth]));
+    let square = |x: f64| [(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)].map(Point::from);
+    let cut = PathData::from_bezpath(&Rect::new(10.0, 0.0, 20.0, 2.0).to_path(0.1));
+    let faces = [cell_face(square(0.0), None), cell_face(square(10.0), Some(cut))];
+    for (symbol, laps) in [("Plain", true), ("Teeth", false)] {
+        let drawn = red_on_first(&doc, symbol, &faces);
+        let covers = |x: f64, y: f64| drawn.iter().any(|path| path.winding(Point::new(x, y)) != 0);
+        assert_eq!(covers(10.1, 1.5), laps, "{symbol}");
+        assert!(covers(9.9, 1.5) && covers(9.9, 9.0), "{symbol}");
+        assert!(!covers(10.1, 5.0) && !covers(10.1, 9.0), "{symbol}");
+    }
+}
+
+#[test]
+fn the_parts_on_a_face_that_is_not_convex_stay_inside_it() {
+    use craft_geom::kurbo::Shape;
+
+    let mut doc = document();
+    doc.symbols.push(Symbol {
+        dynamic: false,
+        name: "Opaque".into(),
+        art: Arc::new(bar(Rect::new(-20.0, -20.0, 20.0, 20.0), Color::rgb(1.0, 0.0, 0.0))),
+    });
+    let page = [(0.0, 0.0), (10.0, 0.0), (4.0, 4.0), (0.0, 10.0)].map(Point::from);
+    let drawn = red_on_first(&doc, "Opaque", &[cell_face(page, None)]);
+    let covers = |x: f64, y: f64| drawn.iter().filter(|path| path.winding(Point::new(x, y)) != 0).count();
+    // The two triangles overlap along the diagonal, and neither goes past the corner at its start.
+    assert_eq!(covers(2.3, 2.0), 2);
+    assert!(covers(0.5, 0.1) > 0 && covers(0.1, 0.5) > 0);
+    let bounds = drawn.iter().map(Shape::bounding_box).reduce(|a, b| a.union(b)).unwrap();
+    assert!(bounds.x0 > -1e-9 && bounds.y0 > -1e-9 && bounds.x1 < 10.0 + 1e-9 && bounds.y1 < 10.0 + 1e-9, "{bounds:?}");
+    // Just past the corner that the face turns in at.
+    assert_eq!(covers(4.1, 4.1), 0);
+}
+
+#[test]
+fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
+    let [a, b, c, d, e] = [(10.0, 10.0), (0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (20.0, 10.0)].map(Point::from);
     let rect = Rect::new(-20.0, -20.0, 20.0, 20.0);
     let red = bar(rect, Color::rgb(1.0, 0.0, 0.0));
     let mut blue = bar(rect, Color::rgb(0.0, 0.0, 1.0));
@@ -596,7 +652,7 @@ fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
             outline.close_path();
             PathData::from_bezpath(&outline)
         });
-        let faces = [face(page, outline), face([c, d, e, a], None)];
+        let faces = [cell_face(page, outline), cell_face([c, d, e, a], None)];
         let mut copies = 0;
         let drawn = graphics::surface_parts(
             &mut SymbolArt::new(Some(&doc)),
