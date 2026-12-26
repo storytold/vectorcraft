@@ -35,6 +35,12 @@ fn clamp_tint(tint: f32) -> f32 {
     if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 }
 }
 
+/// Does stop `s` have process plates ([`vectorcraft_color::GradientStop::plates`]) that print:
+/// one with an amount above 0?
+fn prints_plates(s: &vectorcraft_color::GradientStop) -> bool {
+    s.plates.is_some_and(|p| p.into_iter().any(|v| clamp_tint(v) > 0.0))
+}
+
 /// The process ink that a spot swatch named `name` prints as: one named exactly like a process
 /// plate prints on that plate ([`vectorcraft_doc::inks::inks`]).
 pub(super) fn process_ink(name: &str) -> Option<Process> {
@@ -888,15 +894,16 @@ impl Exporter<'_> {
 
     /// The spot swatch stop `s` prints: the one it is linked to, when the stop colors something
     /// that draws (`drawn`, [`vectorcraft_color::Gradient::drawn_stops`]) at a tint above 0 or
-    /// with process plates ([`vectorcraft_color::GradientStop::plates`]), which print in the same
-    /// DeviceN space. `None` in a plain RGB file ([`Exporter::plain_rgb`]).
+    /// with process plates that print ([`prints_plates`]), in the same DeviceN space. `None` in a
+    /// plain RGB file ([`Exporter::plain_rgb`]).
     fn printed_spot<'s>(&self, s: &'s vectorcraft_color::GradientStop, drawn: bool) -> Option<&'s str> {
-        let prints = drawn && !self.plain_rgb && (clamp_tint(s.tint) > 0.0 || s.plates.is_some());
+        let prints = drawn && !self.plain_rgb && (clamp_tint(s.tint) > 0.0 || prints_plates(s));
         s.swatch.as_deref().filter(|n| prints && self.doc.swatch(n).is_some_and(|w| w.spot))
     }
 
     /// Does stop `s` add no ink to a Separation or DeviceN shading: is it paper white
-    /// ([`Self::paper_stop`]) or linked to a spot swatch at a tint of 0 without process plates?
+    /// ([`Self::paper_stop`]) or linked to a spot swatch at a tint of 0 without process plates that
+    /// print?
     fn inkless_stop(&self, s: &vectorcraft_color::GradientStop) -> bool {
         let spot = s.swatch.as_deref().is_some_and(|n| self.doc.swatch(n).is_some_and(|w| w.spot));
         self.paper_stop(s) || (spot && self.printed_spot(s, true).is_none())
@@ -908,11 +915,7 @@ impl Exporter<'_> {
     fn one_spot_ink<'g>(&self, g: &'g vectorcraft_color::Gradient) -> Option<&'g str> {
         let drawn = g.drawn_stops();
         let ink = g.stops.iter().zip(&drawn).find_map(|(s, &d)| self.printed_spot(s, d))?;
-        g.stops
-            .iter()
-            .zip(&drawn)
-            .all(|(s, &d)| !d || (s.swatch.as_deref() == Some(ink) && s.plates.is_none()) || self.inkless_stop(s))
-            .then_some(ink)
+        g.stops.iter().zip(&drawn).all(|(s, &d)| !d || (s.swatch.as_deref() == Some(ink) && !prints_plates(s)) || self.inkless_stop(s)).then_some(ink)
     }
 
     /// Is stop `s` of a spot gradient written in inks where the file keeps the colors shown
