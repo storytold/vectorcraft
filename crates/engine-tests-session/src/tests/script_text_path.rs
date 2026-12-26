@@ -339,6 +339,7 @@ fn opening_a_path_drops_an_end_bracket_before_the_start() {
     for (ends, want) in [
         ((0.75, Some(0.25)), (0.75, None)),
         ((0.25, Some(0.25)), (0.25, None)),
+        ((0.25, Some(0.250_000_000_5)), (0.25, None)),
         ((0.25, Some(0.75)), (0.25, Some(0.75))),
         ((1.0, None), (0.0, None)),
         ((1.0, Some(0.5)), (0.0, Some(0.5))),

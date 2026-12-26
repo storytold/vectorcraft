@@ -1946,8 +1946,8 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
 /// Replace type on a path's path with `path`, given in document space. A path that is the old one
 /// moved or scaled along the page's axes takes the gradients of the type path's paint with it. A
 /// path that opens loses an end bracket at or before its start, where only a closed path has room
-/// for text, and text that starts at the closed path's end starts at its start. False, changing nothing, when the path cannot be replaced or would be out of reach
-/// ([`type_path_in_reach`]).
+/// for text, and text that starts at the closed path's end starts at its start. False, changing
+/// nothing, when the path cannot be replaced or would be out of reach ([`type_path_in_reach`]).
 pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -> bool {
     let Some(old) = t.type_path_outline() else { return false };
     let mut changed = t.clone();
@@ -1965,7 +1965,8 @@ pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -
         if *start >= 1.0 - 1e-9 {
             *start = 0.0;
         }
-        if end.is_some_and(|e| e <= *start) {
+        // The two are in one place within this ([`vectorcraft_doc::TextKind::path_span`]).
+        if end.is_some_and(|e| e - *start < 1e-9) {
             *end = None;
         }
     }
