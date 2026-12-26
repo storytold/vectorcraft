@@ -35,8 +35,9 @@ pub(crate) struct Entry {
 }
 
 /// The cache key of brush art: node id, stroke item index, [`path_key`] of the stroked path,
-/// coverage mode.
-type BrushKey = (u64, usize, u64, bool);
+/// coverage mode, and whether the art blends with the modes of spot inks
+/// ([`crate::proof::shows_spot_plates_alone`]).
+type BrushKey = (u64, usize, u64, bool, bool);
 
 /// The area of brush art ([`Renderer::brush_area`]) and what it was measured with: the path, the
 /// stroke, the inputs of a raster of the object (the brush library among them), and the stroke
@@ -352,6 +353,11 @@ pub(crate) fn without_brush_art<T>(measure: impl FnOnce() -> T) -> T {
     leaving_brush_art_out(true, measure)
 }
 
+/// Is [`without_brush_art`] measuring on this thread?
+pub(crate) fn leaves_brush_art_out() -> bool {
+    BRUSH_ART_LEFT_OUT.get()
+}
+
 /// What `make` returns with brush art in every measure, also when [`without_brush_art`] measures: for
 /// art that is kept for drawing.
 pub(crate) fn with_brush_art<T>(make: impl FnOnce() -> T) -> T {
@@ -410,7 +416,7 @@ fn brush_key(f: &Frame, n: &Node, bp: &BezPath, source: &AppearanceItem) -> Brus
     // Coverage drawing can normalize an owned copy of a stroke. Identify its original item
     // so two brushed rows of the same node still have independent cached pieces.
     let idx = n.appearance.items.iter().position(|i| std::ptr::eq(i, source)).unwrap_or(usize::MAX);
-    (n.id.0, idx, path_key(bp), f.opts.coverage_opacity)
+    (n.id.0, idx, path_key(bp), f.opts.coverage_opacity, crate::proof::shows_spot_plates_alone(f.opts))
 }
 
 impl Renderer {
@@ -491,7 +497,11 @@ impl Renderer {
         {
             self.brushes.made += 1;
         }
-        let pieces: Arc<Vec<Arc<Node>>> = Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
+        let mut made = vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st);
+        if crate::proof::shows_spot_plates_alone(f.opts) {
+            made.iter_mut().for_each(crate::proof::blend_generated_on_spot_plates);
+        }
+        let pieces: Arc<Vec<Arc<Node>>> = Arc::new(made.into_iter().map(Arc::new).collect());
         let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
         let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };

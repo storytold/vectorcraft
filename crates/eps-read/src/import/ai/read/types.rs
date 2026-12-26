@@ -31,7 +31,8 @@ pub const MAX_NODES: usize = 4_000_000;
 
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
 /// live; past it, blends keep their drawn steps. In a blend of type an object counts as more than one
-/// by the type, members and anchors in it.
+/// by the type, members and anchors in it, and in other blends by the members and anchors laid out past
+/// those drawn.
 pub const BLEND_BUDGET: usize = 50_000;
 
 /// Most points in one path.
@@ -386,6 +387,16 @@ pub(super) struct Frame {
     pub(super) unread: Vec<String>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
+}
+
+/// What VectorCraft's own entries in a group's dictionary say that it stands for.
+#[derive(Clone, Debug)]
+pub(super) enum LayerMark {
+    /// All the art of a layer, whose opacity mask the group has ([`crate::ai_editing::LAYER_MASK_KEY`]).
+    Art,
+    /// A sublayer in such a group ([`crate::ai_editing::SUBLAYER_KEY`]): its color, whether it is a
+    /// template, prints and shows in Preview, and the percentage its images are dimmed to.
+    Sublayer((LayerColor, bool, bool, bool, Option<u8>)),
 }
 
 /// The marks of the objects that hold something unread, in reading order, each object marked once,

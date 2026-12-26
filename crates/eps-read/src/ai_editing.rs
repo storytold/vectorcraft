@@ -4,6 +4,14 @@
 /// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
 pub const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
 
+/// Private Boolean key in the dictionary of a group that is all of a layer's art: the group's opacity
+/// mask is the layer's.
+pub const LAYER_MASK_KEY: &str = "VectorCraftLayerMask";
+
+/// Private string key in the dictionary of a group that is a sublayer in the group of a masked layer's
+/// art: the settings that only layers have, as JSON (`[color, template, print, preview, dim images]`).
+pub const SUBLAYER_KEY: &str = "VectorCraftSublayer";
+
 /// `%%Creator`: the creator line VectorCraft writes in the header of the editing data. It names
 /// VectorCraft and the format's app, and holds no version number; the version is written on its
 /// own in `%%AI8_CreatorVersion`. In an older version's data the version number

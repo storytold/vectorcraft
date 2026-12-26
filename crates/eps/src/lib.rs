@@ -52,7 +52,7 @@ pub use ai_editing::{
     AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing,
     private_data as ai_private_data,
 };
-pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
+pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
 pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print};
 /// The reader's function, without its module of the same name.
