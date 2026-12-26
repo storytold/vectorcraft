@@ -118,7 +118,7 @@ mod tests {
     fn doc(names: &[String]) -> Document {
         let mut d = Document::new(100.0, 100.0);
         let paint = Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1));
-        d.swatches = names.iter().map(|n| Swatch { name: n.clone(), paint: paint.clone(), global: true, spot: true }).collect();
+        *d.swatches = names.iter().map(|n| Swatch { name: n.clone(), paint: paint.clone(), global: true, spot: true }).collect();
         d
     }
 
