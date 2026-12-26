@@ -7,6 +7,7 @@ use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
+use super::super::textwrap_results::drop_costly_wraps;
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
@@ -532,6 +533,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
+        let before = d.clone();
         let threaded = crate::cmd::threads::frames(d);
         // The same groups, with the same ids, as in `src`, which the plan is made of.
         group_clip_layers(d, vec![], &clip_layers);
@@ -564,6 +566,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
+        drop_costly_wraps(&before, d, &out.0);
         Ok(out)
     })?;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });

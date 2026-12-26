@@ -2721,7 +2721,7 @@ impl SymbolNodes {
     }
 
     /// Run `f`, which gives an envelope the art of an object in its contents.
-    fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
+    pub(crate) fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = self.in_envelope.replace(true);
         let out = f();
         self.in_envelope.set(before);
