@@ -538,7 +538,9 @@ impl Node {
     /// than its own.
     pub fn text_wrap_to_give<'a>(&self, objects: impl IntoIterator<Item = &'a Node>) -> Option<crate::TextWrap> {
         let wrap = self.extras().wrap?;
-        wrap_fits(shown_outline_units(objects), crate::text::wrap_outline_units(self)).then_some(wrap)
+        // Measuring a live object goes through all it holds, so it waits until the size matters.
+        let units = shown_outline_units(objects);
+        (units <= crate::text::MAX_TAKEN_WRAP || units <= crate::text::wrap_outline_units(self)).then_some(wrap)
     }
 
     /// `n` with the text wrap options `wrap` when there are some and it is shown, else as it is.
@@ -570,7 +572,13 @@ impl Node {
     /// together.
     pub fn take_shared_text_wrap(&mut self, sources: &[&Node]) {
         let shared = same_text_wrap(sources.iter().filter(|n| n.visible).map(|n| n.found_text_wrap()));
-        if shared.is_some() && wrap_fits(crate::text::wrap_outline_units(self), shown_outline_units(sources.iter().copied())) {
+        if shared.is_none() {
+            return;
+        }
+        // The sources can be in different layers, so each is measured on its own.
+        let shown = sources.iter().filter(|n| n.visible);
+        let from = shown.fold(0, |all: usize, n| all.saturating_add(crate::text::wrap_outline_units(n)));
+        if wrap_fits(crate::text::wrap_outline_units(self), from) {
             self.extras_mut().wrap = shared;
         }
     }
@@ -587,13 +595,33 @@ impl Node {
     }
 
     /// Replace the text wrap options that the shown members of this group, which has none itself, share
-    /// ([`Self::take_shared_text_wrap`]) by `wrap`. Returns whether they share some.
-    pub fn replace_shared_text_wrap(&mut self, wrap: crate::TextWrap) -> bool {
-        let shared = self.extras().wrap.is_none() && self.found_text_wrap().is_some();
-        if shared {
-            self.set_found_text_wrap(wrap);
+    /// ([`Self::take_shared_text_wrap`]) by those of `from`, which this group takes the place of. Returns
+    /// whether they were replaced: not when `from` has none, when the members share none, or when the
+    /// outlines of the objects with the options are together over [`crate::text::MAX_TAKEN_WRAP`] and
+    /// larger than that of `from`.
+    pub fn replace_shared_text_wrap(&mut self, from: &Node) -> bool {
+        let Some(wrap) = from.extras().wrap else { return false };
+        if self.extras().wrap.is_some() || self.found_text_wrap().is_none() {
+            return false;
         }
-        shared
+        let mut found = vec![];
+        self.found_wrap_objects(&mut found);
+        if !wrap_fits(shown_outline_units(found), crate::text::wrap_outline_units(from)) {
+            return false;
+        }
+        self.set_found_text_wrap(wrap);
+        true
+    }
+
+    /// Put the objects whose options [`Self::found_text_wrap`] finds in `found`.
+    fn found_wrap_objects<'a>(&'a self, found: &mut Vec<&'a Node>) {
+        if self.extras().wrap.is_some() {
+            found.push(self);
+        } else if let NodeKind::Group { children, .. } = &self.kind {
+            for c in children.iter().filter(|c| c.visible && !c.is_clipping_path()) {
+                c.found_wrap_objects(found);
+            }
+        }
     }
 
     /// Set the options that [`Self::found_text_wrap`] finds to `wrap`.
@@ -616,7 +644,7 @@ impl Node {
     }
 
     /// Does this object or anything in it have text wrap options?
-    fn holds_text_wrap(&self) -> bool {
+    pub fn holds_text_wrap(&self) -> bool {
         self.extras().wrap.is_some() || self.children().into_iter().flatten().any(|c| c.holds_text_wrap())
     }
 
@@ -691,7 +719,7 @@ fn same_text_wrap(mut wraps: impl Iterator<Item = Option<crate::TextWrap>>) -> O
 /// The anchors and subpaths of the outlines type would wrap around with each shown object of
 /// `objects` a wrap object ([`crate::text::wrap_outline_units`]).
 fn shown_outline_units<'a>(objects: impl IntoIterator<Item = &'a Node>) -> usize {
-    objects.into_iter().filter(|n| n.visible).fold(0, |all, n| all.saturating_add(crate::text::wrap_outline_units(n)))
+    crate::text::outline_units_together(objects.into_iter().filter(|n| n.visible))
 }
 
 /// May an outline of `units` take the text wrap of one of `from`: it is within

@@ -176,9 +176,9 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             let wrap = n.text_wrap_to_give(children.iter().map(Arc::as_ref));
             nodes.extend(children.iter().map(|c| Arc::unwrap_or_clone(Node::with_text_wrap(c, wrap))));
             // What the blend itself carries stays on a group around what it gave back, but for the
-            // text wrap options that the keys take and the visible Pathfinder effects, which would
-            // combine the keys. They stay where a 3D effect builds faces from the keys
-            // (`take_group_effects`).
+            // text wrap options, which the keys take unless they are too large together, and the
+            // visible Pathfinder effects, which would combine the keys. These stay where a 3D effect
+            // builds faces from the keys (`take_group_effects`).
             if n.name.is_some()
                 || n.opacity < 1.0
                 || n.blend != vectorcraft_color::BlendMode::Normal
@@ -189,7 +189,7 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             {
                 let mut g = n.clone();
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
-                g.extras_mut().wrap = n.extras().wrap.filter(|_| wrap.is_none());
+                g.extras_mut().wrap = None;
                 take_group_effects(d, &mut g, &n, || in_clipping_path(d, *b));
                 groups.push(g.id);
                 nodes = vec![g];

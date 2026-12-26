@@ -689,12 +689,10 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
 /// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has. When the
-/// art is a group whose objects share text wrap options, these objects take the instance's instead
-/// ([`Node::replace_shared_text_wrap`]).
+/// art is a group whose objects share text wrap options, these objects take the instance's instead,
+/// unless they are too large together ([`Node::replace_shared_text_wrap`]).
 fn take_instance_wrap(art: &mut Node, inst: &Node) {
-    if let Some(wrap) = inst.extras().wrap
-        && art.replace_shared_text_wrap(wrap)
-    {
+    if art.replace_shared_text_wrap(inst) {
         return;
     }
     let own = art.extras().wrap;

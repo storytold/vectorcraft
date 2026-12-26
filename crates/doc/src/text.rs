@@ -51,6 +51,7 @@ pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
     TabAlign, TabStop,
 };
+pub(crate) use wrap::outline_units_together;
 pub use wrap::{
     MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap, resolve_wrap,
     resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units, wrap_members, wrap_outline, wrap_outline_units,

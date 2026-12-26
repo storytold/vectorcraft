@@ -151,7 +151,21 @@ fn stands_in_for_children(n: &Node) -> bool {
 /// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
 /// none.
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
-    let n = d.node(id).filter(|n| n.visible && n.extras().wrap.is_none())?;
+    wrap_from_holder(wrap_holder_left(d, id, from, to)?, std::slice::from_ref(d.node(id)?))
+}
+
+/// The text wrap options that `art`, an object or the pieces copied of one, takes along from `holder`
+/// ([`wrap_holder_left`]). None when its outlines together are too large for them.
+pub(crate) fn wrap_from_holder(holder: &Node, art: &[Node]) -> Option<TextWrap> {
+    // An object is no larger than the compound path it was in.
+    let part = matches!(holder.kind, NodeKind::Compound { .. });
+    if part { holder.extras().wrap } else { holder.text_wrap_to_give(art) }
+}
+
+/// The live object or compound path whose text wrap options object `id` takes along
+/// ([`wrap_to_take_along`]).
+pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<&Node> {
+    d.node(id).filter(|n| n.visible && n.extras().wrap.is_none())?;
     let stays_in = to.and_then(|to| d.ancestry(to)).unwrap_or_default();
     // The object left last, and whether it is the sources group of the Live Paint group around it.
     let (mut left, mut is_sources) = (id, false);
@@ -162,9 +176,7 @@ pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Opt
                 return None;
             }
             if holder.extras().wrap.is_some() {
-                // An object is no larger than the compound path it was in.
-                let part = matches!(holder.kind, NodeKind::Compound { .. });
-                return if part { holder.extras().wrap } else { holder.text_wrap_to_give([n]) };
+                return Some(holder);
             }
             is_sources = false;
         } else {
@@ -215,11 +227,14 @@ pub(crate) fn wrap_objects(
 }
 
 /// Take the text wrap options off the shown objects that live object or compound path `n` is made
-/// of, and those drawn in a Live Paint group, so they do not come back when it is released.
+/// of, and those drawn in a Live Paint group, so they do not come back when it is released. The live
+/// objects among them lose the options they hold in the same way, with or without some of their own.
 fn clear_held_wrap(n: &mut Node) {
     fn clear(c: &mut Arc<Node>) {
-        if c.visible && c.extras().wrap.is_some() {
-            Arc::make_mut(c).extras_mut().wrap = None;
+        let own = c.extras().wrap.is_some() || image_holds_wrap(c);
+        // An object without options in it stays shared with the undo history.
+        if c.visible && (own || (is_live_paint(c) || stands_in_for_children(c)) && c.holds_text_wrap()) {
+            set_wrap(Arc::make_mut(c), None);
         }
     }
 
@@ -1351,6 +1366,107 @@ mod tests {
         }
     }
 
+    /// Break Link leaves objects that share text wrap options theirs when their outlines are together
+    /// past the outline limit, as it does one object that large. Up to the limit they take the
+    /// instance's.
+    #[test]
+    fn break_link_leaves_shared_text_wrap_past_the_outline_limit() {
+        use std::sync::Arc;
+
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node, Symbol, text::MAX_TAKEN_WRAP};
+
+        // The square has 4 anchors and 1 subpath, and the zigzag 1 subpath.
+        for (anchors, expected) in [(MAX_TAKEN_WRAP - 6, OTHER), (MAX_TAKEN_WRAP - 5, WRAP)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            s.edit("Add", |d, sel| {
+                let mut members = vec![];
+                for path in [shapes::rectangle(Rect::new(0.0, 20.0, 10.0, 30.0)), zigzag(anchors)] {
+                    let mut n = Node::path(d.alloc_id(), path, Appearance::default_art());
+                    n.extras_mut().wrap = Some(WRAP);
+                    members.push(Arc::new(n));
+                }
+                let art = Node::group(d.alloc_id(), members);
+                d.symbols.push(Symbol { name: "Pair".into(), dynamic: false, art: Arc::new(art) });
+                let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+                instance.extras_mut().wrap = Some(OTHER);
+                let layer = d.default_layer();
+                sel.set([d.insert(layer, 0, instance)?]);
+                Ok(())
+            })
+            .unwrap();
+            run(&mut s, "symbol.breakLink", json!({}));
+            let mut wraps = vec![];
+            s.doc().unwrap().doc.layers[0].children().unwrap()[0].walk(&mut |n| wraps.extend(n.extras().wrap));
+            assert_eq!(wraps, [expected, expected], "{anchors} anchors");
+        }
+    }
+
+    /// Release Text Wrap on an envelope takes the options off the objects of a live object or compound
+    /// path in it too, whether that one had options of its own or not.
+    #[test]
+    fn a_released_text_wrap_does_not_come_back_from_a_nested_live_object() {
+        for (command, p) in
+            [("object.blend.make", json!({"steps": 2})), ("object.compoundPath.make", json!({})), ("object.intertwine.make", json!({}))]
+        {
+            for inner_wrap in [Some(WRAP), None] {
+                let name = format!("{command}, {inner_wrap:?}");
+                let (mut s, t, plain) = type_page();
+                let sources = [ellipse(&mut s), square(&mut s)];
+                wrap_each(&mut s, &[(sources[0], Some(WRAP)), (sources[1], Some(OTHER))]);
+                let inner = apply(&mut s, &sources, command, &p).unwrap();
+                let made = apply(&mut s, &[inner], "object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap();
+                wrap_each(&mut s, &[(made, Some(WRAP)), (inner, inner_wrap)]);
+                let held: Vec<_> = [(made, Some(WRAP)), (inner, inner_wrap), (sources[0], Some(WRAP)), (sources[1], Some(OTHER))]
+                    .into_iter()
+                    .filter_map(|(id, wrap)| Some((id, wrap?)))
+                    .collect();
+                assert_eq!(above_type(&s).1, held, "{name}");
+                run(&mut s, "object.textWrap.release", json!({"ids": [made]}));
+                assert_eq!((above_type(&s).1, lines(&s, t)), (vec![], plain), "{name}: text wrap released");
+            }
+        }
+    }
+
+    /// A piece copied out of an Intertwine group with Direct Selection has the group's text wrap
+    /// options when the piece is within the outline limit, also when its path is past it. Pieces that
+    /// are past it together, and a copy of that whole path, have none.
+    #[test]
+    fn a_small_piece_of_a_large_path_takes_the_text_wrap_of_the_group_it_leaves() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node, text::MAX_TAKEN_WRAP};
+
+        let anchors = MAX_TAKEN_WRAP + 2;
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        let large = s
+            .edit("Add", |d, _| {
+                let large = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
+                let id = large.id.0;
+                let small = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 20.0, 10.0, 30.0)), Appearance::default_art());
+                let mut group = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(large), Arc::new(small)] });
+                group.extras_mut().wrap = Some(WRAP);
+                let layer = d.default_layer();
+                d.insert(layer, 0, group)?;
+                Ok(id)
+            })
+            .unwrap();
+        run(&mut s, "select.anchors", json!({"id": large, "anchors": [[0, 0], [0, 1], [0, 2], [0, 3]], "mode": "set"}));
+        run(&mut s, "edit.copy", json!({}));
+        let copied = |s: &Session| s.clipboard.nodes.iter().map(|n| (n.path_data().unwrap().anchors().count(), n.extras().wrap)).collect::<Vec<_>>();
+        assert_eq!(copied(&s), [(4, Some(WRAP))]);
+        // All but two anchors: a piece from anchor 9,001 to 17,999, and one from 18,001 round to 8,999.
+        let rest: Vec<[usize; 2]> = (0..anchors).filter(|a| ![9_000, 18_000].contains(a)).map(|a| [0, a]).collect();
+        run(&mut s, "select.anchors", json!({"id": large, "anchors": rest, "mode": "set"}));
+        run(&mut s, "edit.copy", json!({}));
+        assert_eq!(copied(&s), [(8_999, None), (11_001, None)]);
+        apply(&mut s, &[large], "edit.copy", &json!({}));
+        assert_eq!(copied(&s), [(anchors, None)]);
+    }
+
     /// Release Text Wrap on a live object or compound path takes the options off the objects in it
     /// too, so Release does not bring them back.
     #[test]
@@ -1584,6 +1700,42 @@ mod tests {
         let (ids, wraps) = above_type(&s);
         assert_eq!((ids.len(), wraps), (1, keys.map(|id| (id, WRAP)).to_vec()));
         assert_eq!(lines(&s, t), around);
+    }
+
+    /// Keys past the outline limit do not take the blend's text wrap on Release and keep their own. The
+    /// group that a see-through blend leaves around them has none either.
+    #[test]
+    fn the_group_a_blend_leaves_around_large_keys_has_no_text_wrap() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Node, text::MAX_TAKEN_WRAP};
+
+        for (anchors, takes) in [(100, true), (MAX_TAKEN_WRAP + 1, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let (small, large) = s
+                .edit("Add", |d, sel| {
+                    let mut small = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 20.0, 10.0, 30.0)), Appearance::default_art());
+                    small.extras_mut().wrap = Some(OTHER);
+                    let large = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
+                    let ids = (small.id.0, large.id.0);
+                    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+                    let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(small), Arc::new(large)], spec });
+                    blend.extras_mut().wrap = Some(WRAP);
+                    blend.opacity = 0.5;
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, blend)?]);
+                    Ok(ids)
+                })
+                .unwrap();
+            run(&mut s, "object.blend.release", json!({}));
+            let group = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{anchors} anchors");
+            let mut wraps = vec![];
+            group.walk(&mut |n| wraps.extend(n.extras().wrap.map(|w| (n.id.0, w))));
+            assert_eq!(wraps, if takes { vec![(small, WRAP), (large, WRAP)] } else { vec![(small, OTHER)] }, "{anchors} anchors");
+        }
     }
 
     /// A blend that takes more keys keeps its own text wrap options. The keys of another blend it
