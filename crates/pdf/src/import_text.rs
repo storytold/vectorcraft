@@ -328,7 +328,7 @@ pub(crate) struct TextLine {
     /// The glyphs filled without a stroke, in drawing order, for a stroke drawn over them later
     /// ([`stroke_filled`](Self::stroke_filled)), those of an ActualText span among them.
     filled: Vec<Filled>,
-    /// The glyphs of ActualText spans, in drawing order.
+    /// The glyphs of ActualText spans, and the others from the first of those on, in drawing order.
     pens: Vec<SpanPen>,
     /// How many of those spans were placed since the line started ([`start_span`](Self::start_span)).
     spans: usize,
@@ -441,18 +441,29 @@ struct Filled {
     actual: Option<bool>,
 }
 
-/// A glyph of an ActualText span on a line, as it was added.
+/// The text a glyph on a line has.
+#[derive(Clone, Copy, Debug)]
+enum PenText {
+    /// The characters it stands for ([`TextContent::Mapped`]).
+    Mapped,
+    /// Replacement text, or the first part of it ([`TextContent::Actual`]).
+    Actual,
+    /// A later part of replacement text ([`TextContent::Divided`]).
+    Divided,
+}
+
+/// A glyph of an ActualText span on a line, or one after it, as it was added.
 #[derive(Clone, Copy, Debug)]
 struct SpanPen {
-    /// Its span, by how many were placed on the line before it ([`TextLine::start_span`]).
+    /// Its span, or the last one before it, by how many were placed on the line before that
+    /// ([`TextLine::start_span`]).
     span: usize,
     /// Its index in the line's baseline.
     glyph: usize,
     /// How many characters the line had before it.
     before: usize,
-    /// The part of the replacement it took: how many bytes, and whether it is a later part
-    /// ([`TextContent::Divided`]).
-    part: Option<(usize, bool)>,
+    /// How many bytes of text it has, and which text that is; `None` for one without text.
+    part: Option<(usize, PenText)>,
     at: Placement,
     /// How far the next glyph of a horizontal line is (points).
     advance: f64,
@@ -1042,8 +1053,18 @@ impl TextLine {
         self.authored.contains(&true)
     }
 
+    /// The glyph just added, if it is one of [`pens`](Self::pens).
+    fn last_pen(&mut self) -> Option<&mut SpanPen> {
+        let glyphs = self.baseline.len();
+        self.pens.last_mut().filter(|pen| pen.glyph.saturating_add(1) == glyphs)
+    }
+
     /// Note the ink of the glyph just added, whose `outline` is in document space.
     pub fn add_ink(&mut self, outline: &BezPath) {
+        let index = self.ink.len();
+        if let Some(pen) = self.last_pen() {
+            pen.ink = Some(index);
+        }
         self.ink.push(outline.bounding_box());
         self.ink_areas.push(OutlineArea::of(outline));
         self.ink_chars.push(self.authored.len().saturating_sub(1));
@@ -1063,22 +1084,6 @@ impl TextLine {
         let mut rest = text.get(replaced.drawn..).unwrap_or_default().chars();
         replaced.alike = shown(draws).all(|c| rest.find(|next| !next.is_whitespace()) == Some(c));
         replaced.drawn = text.len().saturating_sub(rest.as_str().len());
-    }
-
-    /// [`add_ink`](Self::add_ink) for a glyph of an ActualText span.
-    pub fn add_span_ink(&mut self, outline: &BezPath) {
-        if let Some(pen) = self.pens.last_mut() {
-            pen.ink = Some(self.ink.len());
-        }
-        self.add_ink(outline);
-    }
-
-    /// [`note_spaces`](Self::note_spaces) for a glyph of an ActualText span.
-    pub fn note_span_spaces(&mut self, spaces: Option<usize>) {
-        if let Some(pen) = self.pens.last_mut() {
-            pen.spaces = spaces;
-        }
-        self.note_spaces(spaces);
     }
 
     /// The paint the last glyph is filled with.
@@ -1191,7 +1196,10 @@ impl TextLine {
 
     /// The glyph just added shows nothing and draws `spaces` characters of whitespace, or shows
     /// something (`None`).
-    fn note_spaces(&mut self, spaces: Option<usize>) {
+    pub fn note_spaces(&mut self, spaces: Option<usize>) {
+        if let Some(pen) = self.last_pen() {
+            pen.spaces = spaces;
+        }
         self.end_spaces = spaces.map_or(0, |n| self.end_spaces.saturating_add(n));
         if spaces.is_some()
             && let Some(before) = self.visible_before.take()
@@ -1347,13 +1355,19 @@ impl TextLine {
         self.stroke_filled_at(index, opacity, stroke, overprint)
     }
 
-    /// Note glyph `content` of an ActualText span, which the line takes next at `at` (advancing
-    /// `advance` points, or in a column at `top`), for the strokes over the span
-    /// ([`stroked_piece`](Self::stroked_piece)).
+    /// Note glyph `content`, which the line takes next at `at` (advancing `advance` points, or in a
+    /// column at `top`), for the strokes that come off the line
+    /// ([`stroked_piece`](Self::stroked_piece)). None does before the first glyph of an ActualText
+    /// span.
     fn record_pen(&mut self, at: Placement, advance: f64, top: Option<Upright>, content: TextContent<'_>) {
-        if content.authored() {
-            let part = content.replaces().then(|| (content.text().len(), matches!(content, TextContent::Divided(_))));
-            let part = part.filter(|(len, _)| *len > 0);
+        let text = match content {
+            TextContent::Mapped(_) => Some(PenText::Mapped),
+            TextContent::Actual(_) => Some(PenText::Actual),
+            TextContent::Divided(_) => Some(PenText::Divided),
+            TextContent::Pen => None,
+        };
+        let part = text.map(|text| (content.text().len(), text)).filter(|(len, _)| *len > 0);
+        if content.authored() || (part.is_some() && !self.pens.is_empty()) {
             let (span, glyph, before) = (self.spans, self.baseline.len(), self.slots.len());
             self.pens.push(SpanPen { span, glyph, before, part, at, advance, top, spaces: None, ink: None });
         }
@@ -1580,8 +1594,8 @@ impl TextLine {
     }
 
     /// The strokes at `opacity` over the characters `chars` of the line, which make up `runs`: the
-    /// glyphs of the ActualText spans drawn there ([`SpanPen`]) are set on a line of their own as
-    /// they were on this one. A glyph that line doesn't take starts another.
+    /// glyphs drawn there ([`SpanPen`]) are set on a line of their own as they were on this one. A
+    /// glyph that line doesn't take starts another.
     fn stroked_piece<'a>(&self, opacity: f32, chars: std::ops::Range<usize>, mut runs: impl Iterator<Item = (&'a Look, &'a str)>) -> Vec<Self> {
         let first = self.pens.partition_point(|pen| pen.before < chars.start);
         let pens = self.pens.get(first..).unwrap_or_default().iter().skip_while(|pen| pen.part.is_none());
@@ -1595,17 +1609,35 @@ impl TextLine {
             pen.before == chars.end && pen.part.is_none() && span == Some(pen.span)
         });
         let mut lines: Vec<Piece> = vec![];
-        let mut run: Option<(Look, &str)> = None;
-        for pen in pens {
-            if pen.part.is_some() {
-                run = runs.next().map(|(look, text)| (Look { fill: None, overprint_fill: false, ..look.clone() }, text));
+        // The look of the run read last, what is left of its text, and how many characters of the line
+        // are before that.
+        let (mut look, mut rest, mut at): (Option<Look>, &str, usize) = (None, "", chars.start);
+        'pens: for pen in pens {
+            let mut content = TextContent::Pen;
+            if let Some((len, of)) = pen.part {
+                // No glyph has the space read from a gap in a column.
+                while rest.is_empty() || at < pen.before {
+                    let mut left = rest.chars();
+                    if left.next().is_some() {
+                        rest = left.as_str();
+                        at = at.saturating_add(1);
+                    } else if let Some((next, text)) = runs.next() {
+                        look = Some(Look { fill: None, overprint_fill: false, ..next.clone() });
+                        rest = text;
+                    } else {
+                        break 'pens;
+                    }
+                }
+                let (own, after) = rest.split_at_checked(len).unwrap_or((rest, ""));
+                rest = after;
+                at = at.saturating_add(own.chars().count());
+                content = match of {
+                    PenText::Mapped => TextContent::Mapped(own),
+                    PenText::Actual => TextContent::Actual(own),
+                    PenText::Divided => TextContent::Divided(own),
+                };
             }
-            let Some((look, text)) = &run else { break };
-            let content = match pen.part {
-                Some((len, true)) => TextContent::Divided(text.get(..len).unwrap_or(text)),
-                Some((len, false)) => TextContent::Actual(text.get(..len).unwrap_or(text)),
-                None => TextContent::Pen,
-            };
+            let Some(look) = &look else { break };
             if !lines.last_mut().is_some_and(|piece| piece.push(self, look, opacity, pen, content)) {
                 let mut piece = Piece { line: Self::new(pen.at, opacity), from: pen.before, glyphs: vec![] };
                 piece.push(self, look, opacity, pen, content);
@@ -3348,13 +3380,9 @@ mod tests {
         }
     }
 
-    /// The line of a see-through stroke over the second part of a span has that part's characters,
-    /// glyphs and ink, its characters at the same glyphs, also where a blank glyph took the part
-    /// before the first one painted.
-    #[test]
-    fn a_stroke_over_part_of_a_line_has_its_glyphs_alone() {
-        use TextContent::{Actual, Divided, Pen};
-        let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+    /// The look of 20 point type filled in black, in font 1, and a stroke in black 1 point wide.
+    fn filled_and_stroke() -> (Look, TypeStroke) {
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
         let look = Look {
             font: 1,
             family: "Source Sans 3".into(),
@@ -3362,11 +3390,52 @@ mod tests {
             version: None,
             size: 20.0,
             h_scale: 100.0,
-            fill: Some(Paint::solid(vectorcraft_color::Color::BLACK)),
+            fill: Some(black.clone()),
             stroke: None,
             overprint_fill: false,
             overprint_stroke: false,
         };
+        let (cap, join) = (LineCap::Butt, LineJoin::Miter);
+        (look, TypeStroke { paint: black, width: 1.0, cap, join, miter_limit: 10.0, dash: None, round_pen: true, opacity: None })
+    }
+
+    /// Type of its own stroked in a column after a span whose see-through stroke it may touch is a
+    /// line of its characters and glyphs over that stroke, with the space read from a gap between
+    /// them.
+    #[test]
+    fn a_stroke_over_type_after_a_span_in_a_column_has_its_glyphs() {
+        let at = |y: f64| Placement { origin: Point::new(100.0, y), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let ink = |y: f64| Rect::new(92.0, y - 14.0, 108.0, y + 2.0).to_path(0.1);
+        let (look, stroke) = filled_and_stroke();
+        let mut line = TextLine::new(at(100.0), 1.0);
+        assert!(line.push_upright_content(&look, at(100.0), 1.0, Upright { top: Point::new(100.0, 82.0) }, TextContent::Actual("x")));
+        line.note_span_glyph("x", "x");
+        line.add_ink(&ink(100.0));
+        assert!(line.stroke_actual(1, at(100.0), 0.5, stroke.clone(), false));
+        let stroked = Look { fill: None, stroke: Some(stroke), ..look };
+        for (y, text) in [(120.0, "a"), (160.0, "b")] {
+            assert!(line.push_upright(&stroked, at(y), 1.0, Upright { top: Point::new(100.0, y - 18.0) }, text), "{text}");
+            line.add_ink(&ink(y));
+        }
+        let strokes = line.split_strokes().lines;
+        let text = |line: &TextLine| line.runs.iter().map(|(.., text)| text.as_str()).collect::<String>();
+        let looks: Vec<(usize, f32, String)> = strokes.iter().map(|(layer, line)| (*layer, line.opacity, text(line))).collect();
+        assert_eq!(looks, [(0, 0.5, "x".to_string()), (1, 1.0, "a b".to_string())]);
+        let Some((_, over)) = strokes.last() else { panic!("no strokes") };
+        assert_eq!(over.baseline, [at(120.0).origin, at(160.0).origin]);
+        let placed: Vec<Option<usize>> = over.slots.iter().map(|slot| slot.map(|slot| slot.glyph)).collect();
+        assert_eq!(placed, [Some(0), None, Some(1)]);
+        assert_eq!(over.ink.iter().map(|ink| ink.y0).collect::<Vec<_>>(), [106.0, 146.0]);
+    }
+
+    /// The line of a see-through stroke over the second part of a span has that part's characters,
+    /// glyphs and ink, its characters at the same glyphs, also where a blank glyph took the part
+    /// before the first one painted.
+    #[test]
+    fn a_stroke_over_part_of_a_line_has_its_glyphs_alone() {
+        use TextContent::{Actual, Divided, Pen};
+        let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let (look, stroke) = filled_and_stroke();
         let mut line = TextLine::new(at(0.0), 1.0);
         // The character each glyph draws of the part placed last, if it is painted. The last two
         // glyphs are of another span, which draws a space before its text.
@@ -3384,15 +3453,12 @@ mod tests {
                 line.start_span();
             }
             assert!(line.push_content(&look, at(x), 1.0, 10.0, content), "the glyph at {x}");
-            line.note_span_spaces(draws.is_none().then_some(1));
+            line.note_spaces(draws.is_none().then_some(1));
             if let Some(index) = draws {
                 line.place_actual(index);
-                line.add_span_ink(&Rect::new(x, 90.0, x + 8.0, 100.0).to_path(0.1));
+                line.add_ink(&Rect::new(x, 90.0, x + 8.0, 100.0).to_path(0.1));
             }
         }
-        let black = Paint::solid(vectorcraft_color::Color::BLACK);
-        let (cap, join) = (LineCap::Butt, LineJoin::Miter);
-        let stroke = TypeStroke { paint: black, width: 1.0, cap, join, miter_limit: 10.0, dash: None, round_pen: true, opacity: None };
         assert!(line.stroke_actual(1, at(20.0), 0.5, stroke, false));
         let strokes = line.split_strokes().lines;
         let [(_, over)] = strokes.as_slice() else { panic!("{} lines of strokes", strokes.len()) };

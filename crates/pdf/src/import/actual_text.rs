@@ -744,7 +744,7 @@ impl Builder<'_> {
             started = true;
         }
         if let Some(line) = &mut self.text {
-            line.note_span_spaces(spaces);
+            line.note_spaces(spaces);
             line.note_span_glyph(&text, g.draws(spaces.is_some()));
             if let Some(part) = &part {
                 line.runs_on = part.end < self.actual.replacement.len();
@@ -821,7 +821,7 @@ impl Builder<'_> {
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
-            line.add_span_ink(&ink);
+            line.add_ink(&ink);
             line.has_painted_ink |= painted;
         }
     }

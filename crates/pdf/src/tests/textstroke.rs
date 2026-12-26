@@ -746,6 +746,27 @@ fn a_see_through_stroke_over_part_of_an_actual_text_span_repeats_no_other_text()
     }
 }
 
+/// An opaque stroke over type drawn after a span, whose corners may reach the see-through stroke of
+/// the span, is over that one, with the text it goes over: that type alone, or with another span
+/// before or after it.
+#[test]
+fn an_opaque_stroke_over_type_after_a_see_through_stroke_of_a_span_is_kept() {
+    let span = |c: &str| format!("/Span << /ActualText ({c}) >> BDC ({c}) Tj EMC");
+    for (show, over) in [
+        ("(B) Tj".to_string(), "B"),
+        ("(BC D) Tj".to_string(), "BC D"),
+        (format!("{} (C) Tj", span("B")), "BC"),
+        // Spaced so that the corners of the first stroke reach the second one, not the fill below it.
+        (format!("3 Tc (B) Tj {}", span("C")), "BC"),
+    ] {
+        let content = format!("/G gs 1 w BT /F1 48 Tf 20 80 Td 2 Tr {} /O gs {show} 0 Tr ET", span("A"));
+        let types = drawn_types(&with_states("/G << /ca 1 /CA 0.5 >> /O << /CA 1 >>", &content));
+        let stroke = |text: &str| vec![drawn(text, false, Some((false, 1.0)))];
+        let want = [(1.0, vec![drawn(&format!("A{over}"), true, None)]), (128.0 / 255.0, stroke("A")), (1.0, stroke(over))];
+        assert_eq!(types, want, "{content}");
+    }
+}
+
 /// The characters of a stroke over part of a line are where the filled type below draws them, also
 /// where letter spacing of the type before, or a font of other widths, spaces that type.
 #[test]
