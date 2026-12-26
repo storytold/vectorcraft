@@ -1824,6 +1824,12 @@ fn an_image_that_fails_stops_counting_its_buffers() {
             "[/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def \
              << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1 0 1] /ImageMatrix {M} /DataSource <c0> >> image"
         ),
+        // The same once the image's ink amounts are counted too: no ink at all fails, each ink alone
+        // doesn't.
+        format!(
+            "[/DeviceN [/A /B] /DeviceCMYK {{ 2 copy add 0 eq {{ stop }} if pop 0 0 0 }}] setcolorspace \
+             << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1 0 1] /ImageMatrix {M} /DataSource <c0000000> >> image"
+        ),
         // The rows of an image read at a lower resolution, from data that isn't compressed.
         "9000 9000 1 [9000 0 0 -9000 0 9000] currentfile /FlateDecode filter image".to_string(),
     ];
@@ -1947,4 +1953,201 @@ fn coarse_images_of_a_file_vectorcraft_wrote_stay_smooth() {
         assert!(pixelated(other, operands), "{other}");
         assert!(pixelated(other, &dict("")), "{other}");
     }
+}
+
+/// An image in the DeviceN space `space`, `w` pixels wide and `h` high, its samples `data` in
+/// hexadecimal, with the entries `more` in its dictionary.
+fn devicen_image(space: &str, inks: usize, (w, h): (u32, u32), more: &str, data: &str) -> String {
+    format!(
+        "{space} setcolorspace gsave 80 80 scale << /ImageType 1 /Width {w} /Height {h} /BitsPerComponent 8 /Decode [{}] \
+         /ImageMatrix [{w} 0 0 -{h} 0 {h}] {more} /DataSource <{data}> >> image grestore ",
+        "0 1 ".repeat(inks)
+    )
+}
+
+/// Black and the spot ink S, which stands for magenta.
+const BLACK_AND_S: &str = "[/DeviceN [/Black (S) cvn] /DeviceCMYK { 0 exch 0 4 -1 roll }]";
+/// The same inks, S shown by the square of its tint.
+const SQUARED_S: &str = "[/DeviceN [/Black (S) cvn] /DeviceCMYK { dup mul 0 exch 0 4 -1 roll }]";
+
+/// An image whose matrix has no area is left out, and its pixels stop counting.
+#[test]
+fn a_skipped_devicen_image_releases_its_pixel_bytes() {
+    let image = devicen_image(BLACK_AND_S, 2, (2, 2), "", "8080").replace("[2 0 0 -2 0 2]", "[2 0 0 0 0 2]");
+    let without_image = image.replace(">> image", ">> pop");
+    let used = |body: &str| super::tests::run_looking(body, |it| it.used().0);
+    assert_eq!(used(&image), used(&without_image));
+}
+
+/// The image EPS export writes for art flattened with its spot inks, a DeviceN image whose tint
+/// transform adds its inks up: it opens as a separated image with each ink's plate, and each spot
+/// ink as a swatch of its color. It came in as RGB, its inks lost.
+#[test]
+fn a_devicen_image_keeps_a_plate_for_each_of_its_inks() {
+    let space = "[/DeviceN [/Magenta (Spot Orange) cvn (Foil Blue) cvn] /DeviceCMYK {3 array astore 0 1 index 2 get 1 mul add \
+                 0 2 index 0 get 1 mul add 2 index 1 get 0.6 mul add 2 index 2 get 0.45 mul add \
+                 0 3 index 1 get 1 mul add 0 4 index 2 get 0.2 mul add 5 -1 roll pop}]";
+    let (orange, blue) = ([0.0, 0.6, 1.0, 0.0], [1.0, 0.45, 0.0, 0.2]);
+    let r = read(&devicen_image(space, 3, (2, 2), "", "8040ff 00ff80 ff0000 000000"));
+    let n = first_image(&r);
+    let image = blob(&r, &n).separated().expect("a separated image");
+    assert_eq!((image.width, image.height), (2, 2));
+    let plates: Vec<_> = image.plates.iter().map(|p| (p.name.as_str(), p.cmyk, p.data.as_slice())).collect();
+    assert_eq!(
+        plates,
+        [
+            ("Magenta", [0.0, 1.0, 0.0, 0.0], &[0x80, 0, 0xff, 0][..]),
+            ("Spot Orange", orange, &[0x40, 0xff, 0, 0][..]),
+            ("Foil Blue", blue, &[0xff, 0x80, 0, 0][..])
+        ]
+    );
+    assert!(n.extras().mask.is_none());
+    for (name, [c, m, y, k]) in [("Spot Orange", orange), ("Foil Blue", blue)] {
+        let swatch = r.document.swatch(name).expect("a swatch of the ink");
+        assert!(swatch.spot && swatch.paint == Paint::solid(vectorcraft_color::Color::cmyk(c, m, y, k)), "{swatch:?}");
+    }
+}
+
+/// The transparent pixels of such an image become its opacity mask, and its Decode array is read.
+#[test]
+fn a_devicen_image_with_transparent_pixels_keeps_its_plates_under_a_mask() {
+    let image = devicen_image(BLACK_AND_S, 2, (3, 1), "/MaskColor [0 255]", "ff40 00ff 8000")
+        .replace("/ImageType 1", "/ImageType 4")
+        .replace("/Decode [0 1 0 1 ]", "/Decode [1 0 0 1]");
+    let r = read(&image);
+    let n = first_image(&r);
+    let plates: Vec<_> = blob(&r, &n).separated().expect("a separated image").plates.iter().map(|p| p.data.clone()).collect();
+    assert_eq!(plates, [vec![0, 0xff, 0x7f], vec![0x40, 0xff, 0]]);
+    assert_eq!(gray_samples(&r, &n.extras().mask.as_ref().expect("an opacity mask").art), [255, 0, 255]);
+}
+
+/// A DeviceN image of process inks alone is a CMYK image, whatever order the space names them in.
+#[test]
+fn a_devicen_image_of_process_inks_is_a_cmyk_image() {
+    let space = "[/DeviceN [/Black /Cyan] /DeviceCMYK { exch 0 0 3 -1 roll }]";
+    let r = read(&devicen_image(space, 2, (2, 1), "", "80ff 0040"));
+    assert_eq!(inks(&r).data, [0xff, 0, 0, 0x80, 0x40, 0, 0, 0]);
+    assert!(!blob(&r, &first_image(&r)).is_separated());
+}
+
+/// An image whose tint transform doesn't show its inks mixed, gives a spot ink another color than
+/// the program gave it before, or cannot be probed opens in its pixel colors with a warning.
+/// The program keeps its operand stack and reads the art after the image.
+#[test]
+fn a_devicen_image_whose_plates_would_show_other_colors_stays_rgb() {
+    let cyan_s = "[/Separation (S) /DeviceCMYK { 0 0 0 }] setcolorspace 1 setcolor 90 90 5 5 rectfill ";
+    let fails = "[/DeviceN [/Black (S) cvn] /DeviceCMYK { 2 copy add 1 eq { pop pop pop stop } if 0 exch 0 4 -1 roll }]";
+    let full_tint_loop = "[/DeviceN [/Black (S) cvn] /DeviceCMYK { 2 copy add 1 eq { 10000000 { 0 pop } repeat } if 0 exch 0 4 -1 roll }]";
+    for (case, before, space, listed) in [
+        ("squared", "", SQUARED_S, false),
+        ("another color", cyan_s, BLACK_AND_S, true),
+        ("an ink alone fails", "", fails, false),
+        ("a loop at a full tint absent from the pixels", "", full_tint_loop, false),
+    ] {
+        let image = devicen_image(space, 2, (2, 1), "", "0080 8000");
+        let r = super::interp::with_ops_limit(100_000, || {
+            read(&format!("{before} 7 {image} count 1 eq {{ 7 eq {{ 0 setgray 95 0 5 5 rectfill }} if }} if"))
+        });
+        assert!(matches!(&r.warnings[..], [w] if w.contains("mix spot inks")), "{case}: {:?}", r.warnings);
+        let image = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
+        let kept = blob(&r, &image);
+        assert!(!kept.is_separated() && !kept.is_cmyk(), "{case}");
+        assert_eq!(r.document.swatch("S").is_some(), listed, "{case}");
+        let magenta = pixel(&r.document, 0, 0);
+        assert!(magenta[1] < magenta[0] && magenta[1] < magenta[2], "{case}: {magenta:?}");
+        assert_eq!(objects(&r.document).len(), if listed { 3 } else { 2 }, "{case}: the operand stack is as it was");
+    }
+}
+
+/// An additive transform can differ from the stored plates after tint rounding.
+#[test]
+fn a_devicen_image_whose_rounded_plates_would_show_other_colors_stays_rgb() {
+    let space = "[/DeviceN [/S1 /S2 /S3 /S4 /S5] /DeviceCMYK { add add add add 0 exch 0 0 }]";
+    let image = |data| devicen_image(space, 5, (1, 1), "", data).replace("/BitsPerComponent 8", "/BitsPerComponent 12");
+    let zero = read(&image("000 000 000 000 000 0"));
+    assert!(blob(&zero, &first_image(&zero)).is_separated());
+
+    // Each 8/4095 tint is about 0.498 of an 8-bit step and rounds to zero.
+    // Together they give 40/4095 magenta, about 2.49 steps above the stored mix.
+    let r = read(&image("008 008 008 008 008 0"));
+    assert!(!r.preview);
+    assert!(matches!(&r.warnings[..], [w] if w.contains("mix spot inks")), "{:?}", r.warnings);
+    let image = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
+    assert_eq!(blob(&r, &image).mime, "image/png");
+}
+
+/// What a transform allocates while its inks are probed stops counting once they are known.
+#[test]
+fn a_devicen_image_releases_the_arrays_allocated_by_its_probes() {
+    let space = "[/DeviceN [/Black /S] /DeviceCMYK { 1 array pop pop pop 0 0 0 0 }]";
+    let image = devicen_image(space, 2, (1, 1), "", "8080");
+    let count = |image: &str| super::tests::run_looking(&format!("/make /array load def {image}"), |it| it.used().0);
+    // Both transforms run the same operators for pixels. The alias prevents full-tint probes.
+    assert_eq!(count(&image), count(&image.replace("1 array", "1 make")));
+}
+
+/// A tint transform that changes the program's dictionaries, itself or through an operator the
+/// program defined again, is run for the colors of the pixels only: the image stays RGB.
+#[test]
+fn a_devicen_image_runs_a_stateful_transform_only_for_its_pixel_colors() {
+    for (setup, count) in
+        [("/Calls 0 def", "/Calls Calls 1 add def"), ("/Calls 0 def /dup { /Calls Calls 1 add def systemdict /dup get exec } def", "dup pop")]
+    {
+        let space = format!("[/DeviceN [/Black /S] /DeviceCMYK {{ {count} 0 exch 0 4 -1 roll }}]");
+        let image = devicen_image(&space, 2, (3, 1), "", "0080 8000 0080").replace("setcolorspace gsave", "setcolorspace /Calls 0 def gsave");
+        let r = read(&format!("{setup} {image} Calls 2 eq {{ 0 setgray 95 0 5 5 rectfill }} if"));
+        assert!(!r.preview);
+        assert!(matches!(&r.warnings[..], [w] if w.contains("mix spot inks")), "{:?}", r.warnings);
+        let image = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
+        let kept = blob(&r, &image);
+        assert!(!kept.is_separated() && !kept.is_cmyk());
+        assert_eq!(objects(&r.document).len(), 2, "the program counted two distinct pixel colors");
+    }
+}
+
+/// The plates an image keeps count against the memory its program may use, a byte per ink a pixel,
+/// and those it can't keep stop counting.
+#[test]
+fn the_plates_of_a_devicen_image_are_counted_while_it_keeps_them() {
+    for (space, bytes) in [(BLACK_AND_S, 6_000_000), (SQUARED_S, 4_000_000)] {
+        let used = super::tests::run_looking(&devicen_image(space, 2, (1000, 1000), "", "8080"), |it| it.used().0);
+        assert!((bytes..bytes + 100_000).contains(&used), "{space}: {used} bytes");
+    }
+}
+
+/// An image falls back to RGB when two sets of plate bytes cannot fit together.
+#[test]
+fn a_devicen_image_stays_rgb_when_its_temporary_planes_do_not_fit() {
+    use craft_geom::{Affine, Rect};
+
+    use super::graphics::{GState, Out};
+    use super::interp::Interp;
+
+    const SIDE: u32 = 512;
+    const PIXELS: usize = SIDE as usize * SIDE as usize;
+    const MEMORY_LIMIT: usize = 1 << 30;
+    let program = devicen_image(BLACK_AND_S, 2, (SIDE, SIDE), "", "55").replace("/BitsPerComponent 8", "/BitsPerComponent 1");
+    let run = |charged| {
+        let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut it = Interp::new(program.as_bytes(), GState::default(), Out::new(Document::new(100.0, 100.0), page, frame));
+        it.alloc(charged).unwrap();
+        it.run().unwrap();
+        let used = it.used().0 - charged;
+        let image = it.out.doc.images.values().next().expect("an image");
+        let separated = image.is_separated();
+        assert!(separated || image.mime == "image/png");
+        let warnings = std::mem::take(&mut it.out.warnings);
+        it.release();
+        (used, separated, warnings)
+    };
+    let (with_plates, separated, warnings) = run(0);
+    assert!(separated && warnings.is_empty(), "{warnings:?}");
+
+    // Decoding needs 4 RGBA bytes, 2 ink bytes, and 1/4 sample byte per pixel.
+    // Splitting the plates needs 8 bytes per pixel, beyond the 7 left here.
+    let (rgb_only, separated, warnings) = run(MEMORY_LIMIT - 7 * PIXELS);
+    assert!(!separated);
+    assert!(matches!(&warnings[..], [w] if w.contains("mix spot inks")), "{warnings:?}");
+    assert_eq!(with_plates - rgb_only, 2 * PIXELS);
 }

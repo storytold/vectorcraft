@@ -204,6 +204,27 @@ impl Separated {
     }
 }
 
+/// How far a tint transform may show a process ink from what the inks it stands for give together
+/// ([`mixes_inks`]): two steps of an 8-bit sample.
+const MIX_TOLERANCE: f32 = 2.0 / 255.0;
+
+/// Does a file's tint transform show the ink amounts `amounts` as the inks printed together? It
+/// gives the process inks `shown` for them, and each ink alone at 100 % the process inks
+/// `equivalents` holds for it (all 0..1). Each process ink must lie between the inks mixed as
+/// [`Separated::composite`] mixes them and their sum, at most 1: files use either, and both show
+/// one ink alone the same. `false` when there isn't one equivalent per amount.
+pub fn mixes_inks(amounts: &[f32], equivalents: &[[f32; 4]], shown: [f32; 4]) -> bool {
+    let (mut clear, mut sum) = ([1.0f32; 4], [0.0f32; 4]);
+    for (t, equivalent) in amounts.iter().zip(equivalents) {
+        for ((c, s), e) in clear.iter_mut().zip(&mut sum).zip(equivalent) {
+            *c *= 1.0 - t * e;
+            *s += t * e;
+        }
+    }
+    amounts.len() == equivalents.len()
+        && shown.iter().zip(clear).zip(sum).all(|((v, c), s)| (1.0 - c - MIX_TOLERANCE..=s.min(1.0) + MIX_TOLERANCE).contains(v))
+}
+
 /// A plate's ImageDescription: the mark, its equivalent and its name in hexadecimal (TIFF text is
 /// ASCII).
 fn description(p: &InkPlate) -> String {
@@ -516,6 +537,23 @@ mod tests {
         // Magenta: 0.6 × 128/255; yellow: 128/255.
         assert_eq!(&c.data[..4], &[255, 77, 128, 0]);
         assert_eq!(&c.data[4..], &[0, 0, 0, 0]);
+    }
+
+    /// Half of cyan and half of an ink of 60 % cyan and 100 % yellow: 65 % cyan mixed as the
+    /// composite mixes them, 80 % added up. A transform within that range shows both inks.
+    #[test]
+    fn a_tint_transform_shows_the_inks_mixed_or_added_up() {
+        let equivalents = [[1.0, 0.0, 0.0, 0.0], [0.6, 0.0, 1.0, 0.0]];
+        let shows = |cyan: f32, yellow: f32| mixes_inks(&[0.5, 0.5], &equivalents, [cyan, 0.0, yellow, 0.0]);
+        assert!(shows(0.65, 0.5), "mixed as the composite");
+        assert!(shows(0.8, 0.5), "added up");
+        assert!(!shows(0.5, 0.5), "the second ink left out of the cyan");
+        assert!(!shows(0.9, 0.5), "more than the inks hold");
+        assert!(!shows(0.65, 0.25), "a tint that isn't proportional");
+        assert!(!mixes_inks(&[0.5, 0.5], &equivalents, [0.65, 0.2, 0.5, 0.0]), "an ink neither holds");
+        assert!(!mixes_inks(&[0.5], &equivalents, [0.5, 0.0, 0.0, 0.0]), "an equivalent without an amount");
+        // Three quarters of each add up past 1: the sum stops there.
+        assert!(mixes_inks(&[0.75, 0.75], &equivalents, [1.0, 0.0, 0.75, 0.0]));
     }
 
     #[test]

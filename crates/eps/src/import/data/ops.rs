@@ -1,10 +1,14 @@
 use super::filters::{Cost, Filter, Predictor, Stream, decode, decode_into, encoded_len, fax_settings, io};
-use super::pixels::{Pixels, Spec, by_rows, by_samples, masked, source};
+use super::pixels::{Pixels, Plates, Spec, by_rows, by_samples, ink_amount, masked, source};
 use super::{
     Affine, Color, DictRef, HashMap, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint, PsError,
     Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
 };
 use kurbo::Shape;
+use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::swatch::REGISTRATION;
+use vectorcraft_doc::cmyk::reserved;
+use vectorcraft_doc::separated::{MAX_NAME, Separated};
 
 /// Most bytes one filter or image reads.
 const MAX_DATA: usize = 1 << 28;
@@ -73,6 +77,47 @@ pub(crate) fn last_split() -> Option<(usize, usize)> {
 
 /// Most data sources one image may name (a DeviceN space has up to 32 components).
 const MAX_SOURCES: usize = 32;
+/// Most objects of a tint transform looked at to see what it acts on.
+const MAX_TINT_TOKENS: usize = 1024;
+/// How deep the procedures of such a transform may nest.
+const MAX_TINT_DEPTH: usize = 16;
+
+/// What [`Interp::plate_tint_is_local`] has seen of a tint transform.
+struct TintWalk {
+    /// How many more objects it may look at.
+    left: usize,
+    /// How many ink operands each probe starts with.
+    inks: usize,
+    /// It holds a procedure.
+    nested: bool,
+    /// It collects its tints in an array of its own.
+    fresh_array: bool,
+}
+
+impl TintWalk {
+    /// Keep copies small and run each branch at most once, where it is written.
+    fn allows_op(&mut self, op: Op, index: usize, previous_int: Option<usize>, branches: usize) -> bool {
+        use Op::*;
+        match op {
+            If => branches == 1,
+            IfElse => branches == 2,
+            _ if branches != 0 => false,
+            Copy => previous_int.is_some_and(|n| n <= MAX_SOURCES),
+            NewArray => {
+                // The writer starts with `n array astore` to collect the tints.
+                self.fresh_array = !self.nested && index == 1 && previous_int.is_some_and(|n| n <= self.inks);
+                self.fresh_array
+            }
+            Astore => index == 2 && self.fresh_array,
+            Get => self.fresh_array,
+            Pop | Exch | Dup | Index | Roll | Clear | Count | Mark | ClearToMark | CountToMark | Add | Sub | Mul | Div | Idiv | Mod | Neg | Abs
+            | Sqrt | Sin | Cos | Atan | Exp | Ln | Log | Round | Floor | Ceiling | Truncate | Cvi | Cvr | Eq | Ne | Gt | Ge | Lt | Le | And | Or
+            | Xor | Not | Bitshift | Stop => true,
+            _ => false,
+        }
+    }
+}
+
 /// The longest chain of filters over one pending file (real programs stack two or three).
 const MAX_FILTER_CHAIN: usize = 64;
 /// Operations one run of a filter counts as, whatever it reads: a decoder sets up its tables and
@@ -88,6 +133,9 @@ const DEPTHS: [u8; 6] = [1, 2, 4, 8, 12, 16];
 const TOO_LARGE: &str = "images too large to read were left out";
 /// Why an image is at a lower resolution than the file's.
 const REDUCED: &str = "images of more than 67 million pixels were read at a lower resolution";
+
+/// Why an image in several inks has none of its spot inks.
+const LOST_INKS: &str = "images that mix spot inks came in as RGB where their inks couldn't be kept as plates";
 
 /// Most distinct colours an image converts through a tint transform.
 const MAX_TINTS: usize = 1 << 16;
@@ -1024,7 +1072,7 @@ impl Interp<'_> {
                 Ok(m) => Ok(Some((img, m))),
                 Err(e) => {
                     // The image goes with its mask: its pixels stop counting too.
-                    self.unalloc(img.rgba.len() + img.inks.as_ref().map_or(0, Vec::len));
+                    self.unalloc(img.bytes());
                     Err(e)
                 }
             },
@@ -1041,7 +1089,7 @@ impl Interp<'_> {
         img.mask_interpolate = m.interpolate;
         // The mask's pixels stop counting: the image keeps only what they make of its own, or the
         // alpha of a finer one. (A CMYK JPEG as the mask's data has ink amounts too.)
-        let mask_bytes = m.rgba.len() + m.inks.as_ref().map_or(0, Vec::len);
+        let mask_bytes = m.bytes();
         // A finer mask keeps its own resolution, as an image's soft mask does in PDF import.
         if mw > w || mh > h {
             let alpha: Vec<u8> = m.rgba.iter().step_by(4).map(|v| if *v < 128 { 255 } else { 0 }).collect();
@@ -1188,8 +1236,8 @@ impl Interp<'_> {
         }
     }
 
-    /// The image's pixels, straight RGBA, rows from the first one read, and a CMYK image's ink
-    /// amounts. Only the pixels it gives still count against the memory the program may use.
+    /// The image's pixels and any CMYK or DeviceN ink amounts, in rows from the first one read.
+    /// The returned buffers still count against the program's memory limit.
     fn decode_image(&mut self, s: Spec) -> Res<Option<Pixels>> {
         let mut held = 0;
         let img = self.decode_holding(s, &mut held);
@@ -1321,6 +1369,10 @@ impl Interp<'_> {
         } else {
             None
         };
+        // Samples in a DeviceN space over CMYK keep theirs, while its tint transform shows them mixed.
+        // (An image mask's space is gray.)
+        let mut plates = self.plates_of(&space, ow as u32, oh as u32)?;
+        *held += plates.as_ref().map_or(0, Plates::bytes);
         let mut cache: HashMap<Vec<u32>, [u8; 3]> = HashMap::new();
         let mut raw = vec![0u32; n];
         let mut comps = vec![0f64; n];
@@ -1342,8 +1394,8 @@ impl Interp<'_> {
                     let (d0, d1) = (decode.get(2 * c).copied().unwrap_or(0.0), decode.get(2 * c + 1).copied().unwrap_or(1.0));
                     *slot = d0 + f64::from(*raw.get(c).unwrap_or(&0)) * (d1 - d0) / max;
                 }
-                if let Some(inks) = inks.as_mut() {
-                    inks.extend(comps.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                if let Some(inks) = inks.as_mut().or(plates.as_mut().map(|p| &mut p.amounts)) {
+                    inks.extend(comps.iter().copied().map(ink_amount));
                 }
                 let rgb = match (&space, raw.as_slice()) {
                     (Space::Gray, [v]) if bpc == 8 && decode == [0.0, 1.0] => [*v as u8; 3],
@@ -1351,7 +1403,10 @@ impl Interp<'_> {
                     _ => match cache.get(&raw) {
                         Some(c) => *c,
                         None => {
-                            let c = self.sample_rgb(&space, &comps)?;
+                            let color = self.sample_color(&space, &comps)?;
+                            *held -= self.drop_unmixed(&mut plates, color, &comps);
+                            let [r, g, b, _] = color.to_rgba8(1.0);
+                            let c = [r, g, b];
                             if cache.len() < MAX_TINTS {
                                 cache.insert(raw.clone(), c);
                             }
@@ -1362,6 +1417,7 @@ impl Interp<'_> {
                 rgba.extend([rgb[0], rgb[1], rgb[2], if masked { 0 } else { 255 }]);
             }
         }
+        self.warn_of_lost_inks(&space, &plates);
         // The pixels are the image's from here: they still count.
         *held = plane_bytes;
         // The reduced samples cover the image's area: image space scaled to them.
@@ -1372,6 +1428,7 @@ impl Interp<'_> {
             h: oh as u32,
             rgba,
             inks,
+            plates,
             paint,
             matrix,
             reduced,
@@ -1382,8 +1439,8 @@ impl Interp<'_> {
         }))
     }
 
-    /// One pixel's colour in `space` as display RGB.
-    fn sample_rgb(&mut self, space: &Space, comps: &[f64]) -> Res<[u8; 3]> {
+    /// One pixel's color in `space`.
+    fn sample_color(&mut self, space: &Space, comps: &[f64]) -> Res<Color> {
         let color = match space {
             Space::Gray | Space::Rgb | Space::Cmyk => process(space, comps),
             _ => match self.paint_of(space, comps)? {
@@ -1391,23 +1448,198 @@ impl Interp<'_> {
                 _ => None,
             },
         };
-        let [r, g, b, _] = color.unwrap_or(Color::BLACK).to_rgba8(1.0);
-        Ok([r, g, b])
+        Ok(color.unwrap_or(Color::BLACK))
+    }
+
+    /// Plates for the ink amounts of a `w` × `h` image in `space`, still empty but counted (a byte
+    /// per ink a pixel). Two or more inks over CMYK each get the color of their full-tint probe.
+    /// Returns `None` for other spaces, plates that do not fit, or transforms that cannot be
+    /// probed or give colors that disagree with the inks.
+    fn plates_of(&mut self, space: &Space, w: u32, h: u32) -> Res<Option<Plates>> {
+        let Space::Inks { names, alt, tint } = space else { return Ok(None) };
+        let plate = |name: &str| !name.is_empty() && name.len() <= MAX_NAME && !["All", "None", REGISTRATION].contains(&name);
+        if !matches!(**alt, Space::Cmyk)
+            || names.len() < 2
+            || !names.iter().enumerate().all(|(i, name)| plate(name) && !names.iter().take(i).any(|prior| prior == name))
+            || !Separated::fits(w, h, names.len())
+        {
+            return Ok(None);
+        }
+        let mut walk = TintWalk { left: MAX_TINT_TOKENS, inks: names.len(), nested: false, fresh_array: false };
+        if !matches!(tint, Obj::Array { exec: true, .. }) || !self.plate_tint_is_local(tint, 0, &mut walk, 0, None, 0)? {
+            return Ok(None);
+        }
+        let before = std::mem::take(&mut self.stack);
+        let fault = self.fault.take();
+        let allocated = self.used().0;
+        let equivalents = self.equivalents_of(names, alt, tint);
+        self.stack = before;
+        self.fault = fault;
+        // Return the charges for local probe arrays and copies after dropping the probe stack.
+        self.unalloc(self.used().0.saturating_sub(allocated));
+        let Some(equivalents) = equivalents? else { return Ok(None) };
+        let pixels = w as usize * h as usize;
+        let bytes = pixels * names.len();
+        if self.alloc(bytes).is_err() {
+            return Ok(None);
+        }
+        let Ok(amounts) = reserved(bytes) else {
+            self.unalloc(bytes);
+            return Ok(None);
+        };
+        Ok(Some(Plates { names: names.clone(), equivalents, amounts, pixels }))
+    }
+
+    /// Check that a probe uses only its own operands and runs each object at most once.
+    /// Array access is confined to transforms with no nested procedures.
+    fn plate_tint_is_local(
+        &mut self,
+        obj: &Obj,
+        depth: usize,
+        walk: &mut TintWalk,
+        index: usize,
+        previous_int: Option<usize>,
+        branches: usize,
+    ) -> Res<bool> {
+        if depth > MAX_TINT_DEPTH || walk.left == 0 {
+            return Ok(false);
+        }
+        walk.left -= 1;
+        self.spend(1)?;
+        let op = match obj {
+            Obj::Int(_) | Obj::Real(_) | Obj::Bool(_) => return Ok(branches == 0),
+            Obj::Array { items, exec: true } => {
+                walk.nested |= depth != 0;
+                if (walk.nested && walk.fresh_array) || items.len() > walk.left {
+                    return Ok(false);
+                }
+                let mut previous_int = None;
+                let mut branches = 0;
+                for (index, item) in items.borrow().iter().enumerate() {
+                    if !self.plate_tint_is_local(item, depth + 1, walk, index, previous_int, branches)? {
+                        return Ok(false);
+                    }
+                    previous_int = match item {
+                        Obj::Int(n) => usize::try_from(*n).ok(),
+                        _ => None,
+                    };
+                    branches = if matches!(item, Obj::Array { exec: true, .. }) { branches + 1 } else { 0 };
+                }
+                return Ok(branches == 0);
+            }
+            Obj::Op(op) => *op,
+            Obj::Exec(name) => match self.plate_tint_builtin(name)? {
+                Some(Obj::Op(op)) if op.name() == name.as_ref() => op,
+                Some(Obj::Bool(v)) => return Ok(branches == 0 && name.as_ref() == if v { "true" } else { "false" }),
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        Ok(walk.allows_op(op, index, previous_int, branches))
+    }
+
+    /// Resolve a name only if it comes from systemdict, charging for the dictionary search.
+    fn plate_tint_builtin(&mut self, name: &Rc<str>) -> Res<Option<Obj>> {
+        let n = self.dicts.len();
+        self.spend((n / 16 + n.saturating_mul(name.len() / 256)) as u64)?;
+        let key = Key::Name(name.clone());
+        Ok(self
+            .dicts
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, d)| d.borrow().get(&key).map(|v| (i, v.clone())))
+            .and_then(|(i, v)| (i == 0).then_some(v)))
+    }
+
+    /// The CMYK the tint transform gives each of `names` alone at 100%, or `None` when a probe
+    /// fails or disagrees with an ink's color. The caller restores the stack, even on error.
+    fn equivalents_of(&mut self, names: &[Rc<str>], alt: &Space, tint: &Obj) -> Res<Option<Vec<[f32; 4]>>> {
+        let mut equivalents = Vec::with_capacity(names.len());
+        let mut alone = vec![0.0; names.len()];
+        for (i, name) in names.iter().enumerate() {
+            let Some(slot) = alone.get_mut(i) else { return Ok(None) };
+            *slot = 1.0;
+            let color = match self.tint_color(alt, tint, &alone) {
+                Ok(color) => color,
+                Err(PsError::Quit) => return Err(PsError::Quit),
+                Err(PsError::Limit(_)) => {
+                    // An allocation refusal leaves room for other work. Overspent operations stay counted.
+                    self.spend(0)?;
+                    return Ok(None);
+                }
+                Err(_) => return Ok(None),
+            };
+            alone.fill(0.0);
+            let Color::Cmyk { c, m, y, k } = color else { return Ok(None) };
+            let shown = [c, m, y, k];
+            let same = |own: [f32; 4]| shown.iter().zip(own).all(|(a, b)| (a - b).abs() <= 0.5 / 255.0);
+            if let Some(plate) = PROCESS_PLATES.iter().position(|p| **p == **name) {
+                let own = std::array::from_fn(|i| if i == plate { 1.0 } else { 0.0 });
+                if !same(own) {
+                    return Ok(None);
+                }
+                equivalents.push(own);
+                continue;
+            }
+            if let Some(Color::Cmyk { c, m, y, k }) = self.spot_color(name)
+                && !same([c, m, y, k])
+            {
+                return Ok(None);
+            }
+            equivalents.push(shown);
+        }
+        Ok(Some(equivalents))
+    }
+
+    /// Warn when an image in `space`, of a spot ink and other inks, has no `plates` to keep them.
+    fn warn_of_lost_inks(&mut self, space: &Space, plates: &Option<Plates>) {
+        let spot = |name: &Rc<str>| **name != *"None" && !PROCESS_PLATES.contains(&&**name);
+        if plates.is_none() && matches!(space, Space::Inks { names, .. } if names.len() > 1 && names.iter().any(spot)) {
+            self.out.warn(LOST_INKS);
+        }
+    }
+
+    /// Drop `plates` when the transform's color at `comps` disagrees with the stored amounts.
+    /// Returns the freed byte count.
+    fn drop_unmixed(&mut self, plates: &mut Option<Plates>, color: Color, comps: &[f64]) -> usize {
+        let bytes = plates.take_if(|p| !p.mixed_in(color, comps)).map_or(0, |p| p.bytes());
+        self.unalloc(bytes);
+        bytes
+    }
+
+    /// Make an image from the plates and register its spot swatches if it succeeds.
+    fn plate_image(&mut self, plates: Plates, w: u32, h: u32) -> Option<ImageBlob> {
+        let bytes = plates.bytes();
+        let blob = self.alloc(bytes).ok().and_then(|()| {
+            let spots: Vec<_> =
+                plates.names.iter().cloned().zip(plates.equivalents.iter().copied()).filter(|(name, _)| !PROCESS_PLATES.contains(&&**name)).collect();
+            let blob = plates.into_image(w, h);
+            self.unalloc(bytes);
+            let blob = blob?;
+            for (name, [c, m, y, k]) in spots {
+                if self.spot_color(&name).is_none() {
+                    self.list_spot(&name, Color::cmyk(c, m, y, k));
+                }
+            }
+            Some(blob)
+        });
+        if blob.is_none() {
+            self.unalloc(bytes);
+            self.out.warn(LOST_INKS);
+        }
+        blob
     }
 
     /// Place decoded pixels in user space (its unit square through the image matrix).
     fn place_image(&mut self, mut img: Pixels) -> Res {
         let m = img.matrix;
-        if m.determinant().abs() < 1e-12 {
+        let xf = (!self.g.null && m.determinant().abs() >= 1e-12).then(|| self.xf() * m.inverse());
+        let Some(xf) = xf.filter(|xf| xf.as_coeffs().iter().all(|v| v.is_finite()) && xf.determinant().abs() >= 1e-12) else {
+            let mask_bytes = img.fine_mask.as_ref().map_or(0, |(alpha, _, _)| alpha.len());
+            self.unalloc(img.bytes() + mask_bytes);
             return Ok(());
-        }
-        let xf = self.xf() * m.inverse();
-        if !xf.as_coeffs().iter().all(|v| v.is_finite()) || xf.determinant().abs() < 1e-12 {
-            return Ok(());
-        }
-        if self.g.null {
-            return Ok(());
-        }
+        };
         // A coarse image is drawn with hard pixels, and so is its mask, each by its own samples
         // and `Interpolate`. A file VectorCraft wrote says `Interpolate false` for its pixelated
         // images, whatever their size, and nothing for the others.
@@ -1422,10 +1654,10 @@ impl Interp<'_> {
             }
         };
         let (pixelated, mask_pixelated) = (hard(img.interpolate, img.reduced), hard(img.mask_interpolate, img.mask_reduced));
-        // An image keeps its transparent pixels in itself, unless it has no room for them (CMYK) or
-        // they are drawn otherwise than its colors: then they are its opacity mask, as a mask finer
-        // than the image is.
-        let apart = img.inks.is_some() || pixelated != mask_pixelated;
+        // An image keeps its transparent pixels in itself, unless it has no room for them (CMYK and
+        // plates) or they are drawn otherwise than its colors: then they are its opacity mask, as a
+        // mask finer than the image is.
+        let apart = img.inks.is_some() || img.plates.is_some() || pixelated != mask_pixelated;
         let alpha = img.fine_mask.take().or_else(|| apart.then(|| (alpha_of(&img.rgba), img.w, img.h)));
         let mask = alpha.and_then(|(alpha, w, h)| {
             let grid = Affine::scale_non_uniform(f64::from(img.w) / f64::from(w), f64::from(img.h) / f64::from(h));
@@ -1434,6 +1666,11 @@ impl Interp<'_> {
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps an 8- or
         // 16-bit CMYK image's samples.
         if let Some(blob) = img.inks.and_then(|i| Inks::new(img.w, img.h, i)).and_then(|i| i.into_cmyk_tiff(None, None)) {
+            return self.add_image(blob, img.w, img.h, xf, mask, pixelated);
+        }
+        // Samples in a DeviceN space keep a plate per ink, as in PDF import, and its spot inks are
+        // swatches.
+        if let Some(blob) = img.plates.and_then(|plates| self.plate_image(plates, img.w, img.h)) {
             return self.add_image(blob, img.w, img.h, xf, mask, pixelated);
         }
         if let Some(paint) = img.paint {

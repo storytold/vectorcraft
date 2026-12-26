@@ -182,14 +182,11 @@ impl Interp<'_> {
                         Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0).tinted(t), swatch: Some(REGISTRATION.into()), tint: t }
                     }
                     [one] => {
-                        let full = match self.out.spot_colors.get(one) {
-                            Some(c) => *c,
+                        let full = match self.spot_color(one) {
+                            Some(c) => c,
                             None => {
                                 let c = self.tint_color(alt, tint, &[1.0])?;
-                                self.out.spots.push((one.to_string(), c));
-                                // The tint transform may have listed this ink already: the color
-                                // listed first stays.
-                                self.out.spot_colors.entry(one.clone()).or_insert(c);
+                                self.list_spot(one, c);
                                 c
                             }
                         };
@@ -209,6 +206,18 @@ impl Interp<'_> {
             Space::Pattern(_) => Paint::None,
             s => Paint::solid(process(s, comps).unwrap_or(Color::BLACK)),
         })
+    }
+
+    /// The color at full tint of spot ink `name`, when the art used it already.
+    pub fn spot_color(&self, name: &str) -> Option<Color> {
+        self.out.spot_colors.get(name).copied()
+    }
+
+    /// List spot ink `name`, of `color` at full tint, among those the art uses. A color listed for
+    /// it already stays: its tint transform may use the ink itself.
+    pub fn list_spot(&mut self, name: &Rc<str>, color: Color) {
+        self.out.spots.push((name.to_string(), color));
+        self.out.spot_colors.entry(name.clone()).or_insert(color);
     }
 
     /// Count `bytes` that a paint or a type style takes ([`super::paint_bytes`]) in the art drawn.
