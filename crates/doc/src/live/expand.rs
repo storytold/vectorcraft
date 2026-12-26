@@ -2297,7 +2297,8 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// only their overrides show included ([`crate::SymbolBoxes::shown_art`]), grown by
 /// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does. Unpainted Repeater boundary subtrees are excluded.
+/// does. The strokes of a blend's steps count where they reach past those of its keys
+/// ([`crate::blend::steps_outset`]). Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
     outset_of(nodes, symbols, Some(false))
 }
@@ -2340,14 +2341,18 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         {
             let reach = if s.art_strokes() {
                 let (stretch, k) = (s.placed_stretch(symbol, *xf), c.art_stroke_scale());
-                let shown = s.shown_art(c, symbol).map_or(0.0, |shown| shown.placed_reach(stretch, k));
+                let shown = s.shown_art(c, symbol, true).map_or(0.0, |shown| shown.placed_reach(stretch, k));
                 art.placed_reach(stretch, k).max(shown)
             } else {
                 0.0
             };
             o = o.max(reach + s.scaled_brush_pad(c, symbol));
         }
-        o = o.max(outset_of(art, symbols, turned.map(|turned| turned || turns)));
+        let inner = outset_of(art, symbols, turned.map(|turned| turned || turns));
+        o = o.max(inner);
+        if let NodeKind::Blend { children, .. } = &c.kind {
+            o = o.max(crate::blend::steps_outset(children, inner));
+        }
     }
     o
 }
@@ -2361,7 +2366,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
     match &art.kind {
         NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()).max(symbols.inline_reach(t)),
         NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |own| {
-            let shown = symbols.shown_art(art, symbol).map_or(0.0, |shown| shown.char_reach);
+            let shown = symbols.shown_art(art, symbol, true).map_or(0.0, |shown| shown.char_reach);
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
         NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),
