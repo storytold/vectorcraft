@@ -5,7 +5,7 @@ use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::Selection;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::analysis::painted;
+use super::analysis::{has_effects, painted};
 use super::apply::{
     Plan, apply_with_repeat_placement, flattens_own_look, group_clip_layers, group_flattened_layers, knocks_out_nothing,
     needs_selected_repeat_placement, normalize_own_transparency, opaque, overprints, place_selected_repeat_sources, plan, plan_placed_sources,
@@ -186,7 +186,7 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
         let group = groups.entry(g.id).or_insert_with(|| {
             roots.push(g.id);
             paths.insert(g.id, path);
-            LayerGroup { stands_for: if alone { id } else { layer }, objects: vec![] }
+            LayerGroup { layer, alone, objects: vec![] }
         });
         group.objects.push(id);
     }
@@ -197,10 +197,11 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
 
 /// A group of [`group_layer_looks`].
 pub(super) struct LayerGroup {
-    /// The object of the live document it stands for: its only member when the group has one,
-    /// has no clipping path and the options change none of its own overprints. Otherwise it stands
-    /// for the layer.
-    stands_for: NodeId,
+    /// The layer of the live document whose look it has.
+    layer: NodeId,
+    /// Whether it counts as its only member: the group has one, has no clipping path and the options
+    /// change none of its own overprints. Otherwise it counts as the layer.
+    alone: bool,
     /// The objects in it that are flattened, in paint order.
     pub(super) objects: Vec<NodeId>,
 }
@@ -406,8 +407,10 @@ pub struct FlattenReport {
     /// placed, or with the art of layers in the groups of `layer_groups`.
     prepared: Option<Document>,
     /// The groups of the scratch document that hold art of a layer ([`group_clip_layers`],
-    /// [`group_layer_looks`]), each with the object of the live document it stands for.
+    /// [`group_layer_looks`]), each with that layer of the live document.
     layer_groups: HashMap<NodeId, NodeId>,
+    /// Those of `layer_groups` that count as their only member ([`LayerGroup::alone`]), with that object.
+    only_members: HashMap<NodeId, NodeId>,
     /// Top-level objects with transparency of their own.
     pub transparent: Vec<NodeId>,
     /// Top-level objects flattening changes: the overlapping groups with transparency, and those
@@ -471,14 +474,25 @@ impl FlattenReport {
         let art = self.prepared.as_ref().unwrap_or(doc);
         let symbols = art.symbol_boxes();
         let ids = self.objects(h);
-        let shown_as = |id: NodeId| self.layer_groups.get(&id).copied().unwrap_or(id);
+        // A pattern of the group itself is the layer's, also when the group counts as its only member.
+        let member = |id: NodeId| self.only_members.get(&id).filter(|_| h != Highlight::ExpandedPatterns);
+        let shown_as = |id: NodeId| member(id).or_else(|| self.layer_groups.get(&id)).copied().unwrap_or(id);
         let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().map(|id| shown_as(*id))));
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
         // An object that holds other art too is measured without its symbol instances that draw nothing.
         let mut drawn: Vec<_> = ids.iter().filter_map(|id| art.node_arc(*id).cloned()).collect();
         art.empty_artless_objects(&mut drawn);
+        // The effects of a layer that only reshape its art can move it: its groups are measured where
+        // the canvas draws them.
+        let measure = |n: &Node| {
+            if self.layer_groups.contains_key(&n.id) && has_effects(n) && !composites(n) {
+                vectorcraft_render::drawn_bounds_with(&symbols, n)
+            } else {
+                n.visual_bounds_with(&symbols)
+            }
+        };
         let objects = drawn.iter().filter_map(|n| {
-            let bounds = rect(n.visual_bounds_with(&symbols).or_else(|| art.node(n.id)?.visual_bounds_with(&symbols))?);
+            let bounds = rect(measure(n).or_else(|| measure(art.node(n.id)?))?);
             let id = shown_as(n.id);
             Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(&id)) {
                 json!({"id": id.0, "bounds": bounds})
@@ -561,7 +575,8 @@ fn report_targets(doc: &Document, targets: Targets, groups: &HashMap<NodeId, Lay
         r.layer_groups.extend(clip_groups);
         r
     };
-    r.layer_groups.extend(groups.iter().map(|(id, g)| (*id, g.stands_for)));
+    r.layer_groups.extend(groups.iter().map(|(id, g)| (*id, g.layer)));
+    r.only_members = groups.iter().filter(|(_, g)| g.alone).filter_map(|(id, g)| Some((*id, *g.objects.first()?))).collect();
     Ok(r)
 }
 
@@ -683,12 +698,15 @@ impl Session {
 }
 
 pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "flattener.preview";
     let h = match str_param(p, "highlight") {
-        Some(v) => Highlight::parse(v).ok_or_else(|| bad("flattener.preview", format!("unknown highlight `{v}`")))?,
+        Some(v) => Highlight::parse(v).ok_or_else(|| bad(C, format!("unknown highlight `{v}`")))?,
         None => Highlight::None,
     };
     let (o, r) = s.flattener_report(p)?;
-    let mut out = r.to_json(&s.doc()?.doc, h);
+    let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
+    let doc = &s.doc()?.doc;
+    let mut out = with_trim_inner_lobes(trim, || r.to_json(doc, h));
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
     Ok(out)
 }

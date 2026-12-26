@@ -13979,7 +13979,10 @@ A set uses the layer's `id`. An object that is alone in its set keeps its own `i
 or the options change overprints of a fill or stroke of the layer's own. The `id` of a layer can occur
 more than once in `regions`, once for each set of overlapping objects. Objects in a set without transparency that
 only the outline or overprint options change are listed with their own `id`, unless the layer has a clipping mask or
-the options also change overprints of its own. The art of a top layer at 0% opacity is not counted, because EPS export
+the options also change overprints of its own. `expandedPatterns` lists a pattern in a fill or stroke of the layer's own
+with the layer's `id`, also when the set holds one object. When the layer has an effect that only reshapes its art, the
+bounds of a set are where the canvas draws it. An object listed by itself inside a layer, group or set with an effect
+has the bounds it has without that effect. The art of a top layer at 0% opacity is not counted, because EPS export
 and print output do not flatten it. A PDF 1.3, PDF/X-1a or PDF/X-3 export can still flatten the art below such a layer.
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
 for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in

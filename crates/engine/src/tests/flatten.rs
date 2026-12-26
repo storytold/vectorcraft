@@ -574,6 +574,56 @@ fn a_preview_counts_the_art_of_a_layer_with_a_transform_effect_as_one_object() {
     assert_eq!(kept, [false, false, false], "what a flattened document keeps");
 }
 
+/// The bounds that the Flattener Preview gives for the art of a top layer with a Transform effect are
+/// where the effect puts that art, also when the art is one object. Art of other layers keeps its own.
+#[test]
+fn a_preview_measures_the_art_of_a_layer_where_its_transform_effect_puts_it() {
+    let _settings = settings_lock();
+    // The left edges and widths of the regions, to a thousandth of a point.
+    let reach = |s: &mut Session, highlight: &str| -> Vec<(u64, f64, f64)> {
+        let v = run(s, "flattener.preview", json!({"highlight": highlight}));
+        let round = |v: &Value| (v.as_f64().unwrap() * 1000.0).round() / 1000.0;
+        let regions = v["regions"].as_array().unwrap().iter();
+        regions.map(|r| (r["id"].as_u64().unwrap(), round(&r["bounds"]["x"]), round(&r["bounds"]["width"]))).collect()
+    };
+    let mut s = session();
+    let green = rect(&mut s, 130.0, 20.0, 40.0, 40.0, "#20a040");
+    let red = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+    let blue = rect(&mut s, 80.0, 20.0, 40.0, 40.0, "#0080ff");
+    run(&mut s, "transparency.set", json!({"ids": [red], "opacity": 50}));
+    let layer = move_to_layer_above(&mut s, &[red, blue]);
+    run(&mut s, "effect.apply", json!({"ids": [layer.0], "effect": "distort.transform", "item": null, "params": {"moveH": 30}}));
+    assert_eq!(reach(&mut s, "transparentObjects"), [(layer.0, 50.0, 100.0)]);
+    assert_eq!(reach(&mut s, "allAffected"), [(green, 130.0, 40.0), (layer.0, 50.0, 100.0)]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(blue)).unwrap().visible = false;
+    assert_eq!(reach(&mut s, "allAffected"), [(red, 50.0, 40.0)], "one object");
+}
+
+/// The Flattener Preview lists a pattern of a layer's own fill with the id of the layer, and that of the
+/// only object in the layer with the id of the object, which is the object that is flattened.
+#[test]
+fn a_preview_lists_the_pattern_of_a_layer_with_one_object_as_the_layers() {
+    use vectorcraft_doc::{Appearance, Knockout, PatternDef};
+    let _settings = settings_lock();
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#0080ff");
+    run(&mut s, "transparency.set", json!({"ids": [square], "opacity": 50}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let tile = doc.remove(NodeId(tile)).unwrap();
+    doc.patterns.push(PatternDef::new("Tile", vec![tile]));
+    let look = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    doc.node_mut(NodeId(square)).unwrap().appearance = look.clone().into();
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.knockout = Knockout::On;
+    layer.appearance = look.into();
+    let layer = layer.id.0;
+    assert_eq!(previewed(&mut s, "expandedPatterns", json!({})), [layer, square]);
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [square]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [square]);
+}
+
 /// The Flattener Preview gives the id of a sublayer with a fill and a random effect of its own that stands
 /// apart in an isolated top layer.
 #[test]
