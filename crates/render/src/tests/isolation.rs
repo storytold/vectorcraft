@@ -407,7 +407,9 @@ fn only_a_drawn_symbol_that_holds_itself_widens_the_offscreen_box_of_a_group() {
             let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Self".into(), xf: Affine::IDENTITY });
             let mark = rect(d, Rect::new(40.0, 40.0, 50.0, 50.0), S);
             let art = group(d, vec![mark, inner], 1.0, Blend::Normal, false);
-            let shown = instance_of(d, "Self", art);
+            let mut shown = instance_of(d, "Self", art);
+            // The square that stands for the art in the bounds of the group lies inside `square`.
+            shown.kind = NodeKind::SymbolInstance { symbol: "Self".into(), xf: Affine::translate((50.0, 50.0)) };
             let mut hidden = shown.clone();
             hidden.visible = false;
             let held = match what {
