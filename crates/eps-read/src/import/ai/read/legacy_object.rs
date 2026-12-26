@@ -208,7 +208,13 @@ impl Reader<'_> {
         // A group that just ended before one left out can still be a plug-in group's drawn art.
         if !left_out {
             self.look_ended = art.last().filter(|_| art.len() == 1).map(|n| n.id);
-            parent.wraps |= wraps && !hidden && !self.gs.hidden;
+            if wraps && !hidden && !self.gs.hidden {
+                parent.wraps.note(parent.children.len());
+                // Which of several objects wraps isn't known.
+                if art.len() > 1 {
+                    parent.wraps.unplace(parent.children.len());
+                }
+            }
         }
         let at = parent.children.len();
         self.group_ended = clips.is_empty() && matches!(art.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. }));

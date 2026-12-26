@@ -1339,7 +1339,9 @@ impl<'a> Reader<'a> {
     fn note_object_wrap(&mut self) {
         let Some(f) = self.frames.last_mut() else { return };
         let Some((object, before)) = f.children.split_last() else { return };
-        f.wraps = f.wraps || (f.clips.last().copied() != Some(before.len()) && is_wrap_object(object));
+        if f.clips.last().copied() != Some(before.len()) && is_wrap_object(object) {
+            f.wraps.note(before.len());
+        }
     }
 
     /// Set the object's text wrap options and record its outline the first time it gets options.

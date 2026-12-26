@@ -177,6 +177,7 @@ impl Reader<'_> {
         let same = |n: &Node| thread.is_some() && self.linked_clips.get(&n.id).copied() == thread;
         let before = f.children.get(start..at).map_or(0, |c| c.iter().rev().take_while(|n| same(n)).count());
         let mut frames: Vec<Node> = f.children.drain(at - before..=at).collect();
+        f.wraps.remove(at - before, at);
         let taken = frames.len();
         clips.retain(|i| !(at - before..=at).contains(i));
         for i in &mut clips {
@@ -217,6 +218,8 @@ impl Reader<'_> {
         for i in &mut clips {
             *i += if *i >= at { behind + fills.len() } else { behind };
         }
+        f.wraps.insert(at, fills.len());
+        f.wraps.insert(start, behind);
         f.children.splice(at..at, fills);
         f.children.splice(start..start, paint.behind);
         f.clips.append(&mut clips);
@@ -364,9 +367,24 @@ impl Reader<'_> {
         }
         let clips_start = clips_start.min(f.clips.len());
         let mut children = f.children.split_off(start);
+        let ids: Vec<_> = children.iter().map(|n| n.id).collect();
         let mut clips: Vec<_> = f.clips[clips_start..].iter().filter_map(|i| i.checked_sub(start)).collect();
         let result = self.take_wraparound_looks(&mut children, &mut clips);
         if let Some(f) = self.frames.last_mut() {
+            let mut kept = 0;
+            let mut removed = Vec::new();
+            for (i, id) in ids.into_iter().enumerate() {
+                if children.get(kept).is_some_and(|n| n.id == id) {
+                    kept += 1;
+                } else {
+                    removed.push(start + i);
+                }
+            }
+            if kept == children.len() {
+                f.wraps.remove_many(&removed);
+            } else {
+                f.wraps.unplace(start);
+            }
             f.children.append(&mut children);
             for (index, local) in f.clips[clips_start..].iter_mut().filter(|i| **i >= start).zip(clips) {
                 *index = start + local;
@@ -393,6 +411,7 @@ impl Reader<'_> {
         }
         self.take_mask_wraparound_looks(start, clips_start)?;
         let Some(f) = self.frames.last_mut() else { return Ok(()) };
+        f.wraps.unplace(start);
         // A clipping path painted among the masked objects clips the whole layer or group, as
         // outside a mask: it stays in the frame, outside the masked objects' group.
         let (kept, painted): (Vec<usize>, Vec<usize>) = f.clips.drain(clips_start.min(f.clips.len())..).partition(|i| *i < start);
@@ -430,7 +449,9 @@ impl Reader<'_> {
                 self.copy_slots(read, copy, false, self.nesting() + 1);
             }
             if let Some(f) = self.frames.last_mut() {
-                f.wraps |= wraps;
+                if wraps {
+                    f.wraps.note(f.children.len());
+                }
                 f.children.push(group);
                 f.children.extend(copies);
             }

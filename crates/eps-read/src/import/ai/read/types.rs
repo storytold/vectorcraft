@@ -382,10 +382,8 @@ pub(super) struct Frame {
     pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
-    /// Does it hold wrap objects, those of wraparound text that ended in it included ([`Reader::end_wraparound`])?
-    pub(super) wraps: bool,
-    /// The value of `wraps` before the last container in it ended.
-    pub(super) wraps_below: bool,
+    /// Its wrap objects, those of wraparound text that ended in it included ([`Reader::end_wraparound`]).
+    pub(super) wraps: WrapPlaces,
     /// The objects that the last container in it added to this one.
     pub(super) parts: Option<AddedParts>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
@@ -394,6 +392,90 @@ pub(super) struct Frame {
     pub(super) unread: Vec<String>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
+}
+
+/// The places, among a container's objects, of those that are or hold wrap objects. One that leaves the container takes its
+/// place along, so type after it no longer counts as after a wrap object.
+#[derive(Debug, Default)]
+pub(super) struct WrapPlaces {
+    /// Lowest first, each once.
+    places: Vec<usize>,
+    /// Is there one whose place isn't known? It stays, whatever leaves.
+    unplaced: bool,
+}
+
+impl WrapPlaces {
+    /// Does the container hold wrap objects?
+    pub(super) fn any(&self) -> bool {
+        self.unplaced || !self.places.is_empty()
+    }
+
+    /// Does it hold any below place `at`?
+    pub(super) fn any_below(&self, at: usize) -> bool {
+        self.unplaced || self.places.first().is_some_and(|&p| p < at)
+    }
+
+    /// The object at place `at`, the last one or the next one added, is or holds a wrap object.
+    pub(super) fn note(&mut self, at: usize) {
+        self.unplace(at.saturating_add(1));
+        if self.places.last() != Some(&at) {
+            self.places.push(at);
+        }
+    }
+
+    /// The objects from place `from` on take other places: theirs aren't known.
+    pub(super) fn unplace(&mut self, from: usize) {
+        let kept = self.places.len();
+        self.forget_from(from);
+        self.unplaced |= self.places.len() < kept;
+    }
+
+    /// The objects from place `from` on hold no wrap objects of the container.
+    pub(super) fn forget_from(&mut self, from: usize) {
+        self.places.truncate(self.places.partition_point(|&p| p < from));
+    }
+
+    /// The object at place `at` no longer is or holds a wrap object there. Whether it did.
+    pub(super) fn forget(&mut self, at: usize) -> bool {
+        self.places.binary_search(&at).map(|i| self.places.remove(i)).is_ok()
+    }
+
+    /// `count` objects that hold no wrap objects go in at place `at`, and those from there on move up.
+    pub(super) fn insert(&mut self, at: usize, count: usize) {
+        let from = self.places.partition_point(|&p| p < at);
+        for p in self.places.iter_mut().skip(from) {
+            *p += count;
+        }
+    }
+
+    /// The objects at places `start` to `end` leave, `end` included, and those after them move down.
+    pub(super) fn remove(&mut self, start: usize, end: usize) {
+        let first = self.places.partition_point(|&p| p < start);
+        let after = self.places.partition_point(|&p| p <= end);
+        self.places.drain(first..after);
+        for p in self.places.iter_mut().skip(first) {
+            *p -= end - start + 1;
+        }
+    }
+
+    /// Objects at `removed`, in ascending order, leave and those after them move down.
+    pub(super) fn remove_many(&mut self, removed: &[usize]) {
+        let Some(&start) = removed.first() else { return };
+        let first = self.places.partition_point(|&p| p < start);
+        let mut kept = first;
+        let mut shift = 0;
+        for i in first..self.places.len() {
+            let place = self.places[i];
+            while removed.get(shift).is_some_and(|&at| at < place) {
+                shift += 1;
+            }
+            if removed.get(shift) != Some(&place) {
+                self.places[kept] = place - shift;
+                kept += 1;
+            }
+        }
+        self.places.truncate(kept);
+    }
 }
 
 /// What VectorCraft's own entries in a group's dictionary say that it stands for.

@@ -364,7 +364,7 @@ impl Reader<'_> {
         if !self.hidden_ids.contains(&id) || !self.perspective.plugin_art.remove(&id) || f.clips.contains(&at) {
             return;
         }
-        super::containers::remove_group(f, at, None, &mut self.wrapped_masks, &mut self.type_paints);
+        super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
         self.hidden_ids.remove(&id);
     }
 

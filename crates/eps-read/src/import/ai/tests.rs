@@ -10402,17 +10402,18 @@ fn legacy_linked_area_type_in_a_compound_path_clips_with_its_paths() {
     }
 }
 
-/// Under nonzero, a path clips with linked type over the first frame, but warns and clips without type over the frame that
-/// winds against it. Under even-odd, the path clips with linked type in either place.
+/// Under nonzero, paths clip with linked type over the first frame and on both sides of the frame that winds against it, but
+/// a path over that frame warns, and the paths clip without type. Under even-odd, they clip with linked type in every place.
 #[test]
 fn legacy_linked_area_type_with_mixed_frame_orientations_clips_by_path_overlap() {
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
     let linked = large_linked_type(20).replace("1 0 0 1 60 40 0 Tp", "-1 0 0 1 110 40 0 Tp");
-    for (x, over_mirrored) in [(5.0, false), (65.0, true)] {
-        let path = clip_rect([x, 10.0, x + 20.0, 45.0], true);
+    // The frame that winds against the first one is from x 60 to x 110.
+    for (at, over_mirrored) in [(vec![5.0], false), (vec![65.0], true), (vec![5.0, 120.0], false), (vec![5.0, 120.0, 65.0], true)] {
+        let paths: String = at.iter().map(|x| clip_rect([*x, 10.0, x + 20.0, 45.0], true)).collect();
         for rule in [0, 1] {
-            let r = legacy_read(&format!("{rule} XR\nq\n*u\n{linked}{path}*U\n{square}Q\n"));
-            let label = format!("{rule} XR, path at x {x}");
+            let r = legacy_read(&format!("{rule} XR\nq\n*u\n{linked}{paths}*U\n{square}Q\n"));
+            let label = format!("{rule} XR, paths at x {at:?}");
             let unclips_type = rule == 0 && over_mirrored;
             if unclips_type {
                 assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{label}: {:?}", r.warnings);
@@ -16086,8 +16087,9 @@ fn an_envelopes_hidden_group_takes_its_lifted_type_masks() {
     assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
 }
 
-/// A perspective object's editing copy leaves with its lifted masks. Later area type clips its own objects alone, with a
-/// warning, whatever is before the copy.
+/// A perspective object's editing copy leaves with its lifted masks and its wrap objects. Later area type clips what is
+/// around its wraparound text, but its own objects alone, with a warning, after a wrap object that stays: before the copy
+/// or in the drawn art.
 #[test]
 fn a_perspective_editing_copy_takes_its_lifted_type_masks() {
     let square = masked(20.0);
@@ -16097,16 +16099,44 @@ fn a_perspective_editing_copy_takes_its_lifted_type_masks() {
         point_type("4 Tr", "Painted mask"),
         point_type("7 Tr", "Mask"),
     ));
-    let drawn = format!("u\n{square}U\n(Adobe Perspective Plugin Group) 1 0 0 XP\n");
+    let drawn = |art: &str| format!("u\n{art}U\n(Adobe Perspective Plugin Group) 1 0 0 XP\n");
     let path = format!("{}h W n\n", rect_path(0.0, 0.0, 80.0, 80.0));
-    let own = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
-    for earlier in [String::new(), format!("{square}{own}")] {
+    let wrap = format!("{square}{}", wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]));
+    for (earlier, drawn) in [(wrap.as_str(), drawn(&square)), ("", drawn(&wrap))] {
         let r = legacy_read(&format!("q\n{path}{earlier}{edit}{drawn}*w\n{area}{square}*W\nQ\n"));
         let a = art(&r.doc);
         let (clip, _) = clip_and_art(&a[0]);
         assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{clip:?}");
         assert_eq!(texts_in(&a[0]).len(), 1, "{a:?}");
         assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+    }
+    let r = legacy_read(&format!("q\n{edit}{}*w\n{area}{square}*W\nQ\n", drawn(&square)));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(clip.kind, NodeKind::Text(_)), "{clip:?}");
+    assert_eq!((texts_in(&a[0]).len(), clipped.len()), (1, 2), "{a:?}");
+    assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{:?}", r.warnings);
+}
+
+/// Area type used as a mask clips what is around its wraparound text after a blend's own art or a styled object with a wrap
+/// object in it, on `%_` lines, left the container, or stays hidden while the blend waits for its type.
+#[test]
+fn wrap_objects_that_leave_with_their_group_keep_no_later_type_from_clipping() {
+    let square = masked(20.0);
+    let area = wrapped_area("7");
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let key = "%_(B) /String (ShapeBlendPathID) ,\n";
+    let blend = blend.replacen(key, &format!("{key}%_3 /Real (AI11TextWrapOffset) ,\n"), 1);
+    let typed = blend.replacen(&self::square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), &commented(&slot_object(0)), 1);
+    let styled = format!("0 Ae\nu\n{square}U\n9 () XW\n{}1 (Gone style) XW\n", on_hidden_lines(&format!("u\n*w\n{square}*W\nU\n")));
+    for (what, earlier, waits) in [("blend", &blend, false), ("blend of type", &typed, true), ("styled group", &styled, false)] {
+        assert!(earlier.contains("AI11TextWrapOffset") || earlier.contains("%_*W"), "{what}: {earlier}");
+        let r = legacy_read(&format!("q\n{earlier}*w\n{area}{square}*W\nQ\n"));
+        assert_eq!(!r.typed_blends.is_empty(), waits, "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        let (clip, _) = clip_and_art(&a[0]);
+        assert!(matches!(clip.kind, NodeKind::Text(_)), "{what}: {clip:?}");
+        assert!(!r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{what}: {:?}", r.warnings);
     }
 }
 

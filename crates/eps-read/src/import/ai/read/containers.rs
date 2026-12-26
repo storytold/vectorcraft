@@ -6,7 +6,7 @@ use super::masks::{copy_weight, fill_weight, weight_with_looks};
 use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::types::{
     AddedParts, BlendArt, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, MAX_TAGS, PartState, PendingEnvelope, SetFor, UNSET_BLACK,
-    default_black, settle_black,
+    WrapPlaces, default_black, settle_black,
 };
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, ColorMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
@@ -78,8 +78,7 @@ impl<'a> Reader<'a> {
             base,
             start: self.lex.offset(),
             clips: Vec::new(),
-            wraps: false,
-            wraps_below: false,
+            wraps: WrapPlaces::default(),
             parts: None,
             compound_members: false,
             unread: Vec::new(),
@@ -101,10 +100,11 @@ impl<'a> Reader<'a> {
                 };
                 // Legacy text passes its clipping paths to the parent below any lifted type.
                 let wraps = can_wrap
-                    && (f.wraps || (!matches!(f.kind, Kind::LegacyText) && f.clips.iter().any(|&i| f.children.get(i).is_some_and(is_wrap_object))));
+                    && (f.wraps.any()
+                        || (!matches!(f.kind, Kind::LegacyText) && f.clips.iter().any(|&i| f.children.get(i).is_some_and(is_wrap_object))));
                 let closed = self.pop_frame().ok_or_else(|| format!("`{what}` closes nothing"));
-                if let Some(parent) = self.frames.last_mut() {
-                    parent.wraps |= wraps;
+                if let Some(parent) = self.frames.last_mut().filter(|_| wraps) {
+                    parent.wraps.note(parent.children.len());
                 }
                 closed
             }
@@ -166,9 +166,6 @@ impl<'a> Reader<'a> {
 
     pub(super) fn end_container(&mut self, what: &str, hidden: bool) -> Result<(), String> {
         self.multi_mask_container_ends()?;
-        if let [.., parent, _] = self.frames.as_mut_slice() {
-            parent.wraps_below = parent.wraps;
-        }
         let f = match what {
             "U" => self.close(what, |k| matches!(k, Kind::Group))?,
             "*U" => self.close(what, |k| matches!(k, Kind::Compound))?,
@@ -218,7 +215,7 @@ impl<'a> Reader<'a> {
         {
             // The lifted paths stay below any wraparound type in the parent.
             if let Some(parent) = self.frames.last_mut() {
-                parent.wraps = parent.wraps_below;
+                parent.wraps.forget_from(parent.children.len());
             }
             return self.add_group_clips(kids, &gs, opened_hidden || hidden, holds_lifted);
         }
@@ -341,7 +338,8 @@ impl<'a> Reader<'a> {
         if gs.hidden {
             return true;
         }
-        let stays = !self.in_wraparound_groups() && self.frames.last().is_some_and(|f| f.wraps_below) && kids.iter().any(holds_area_type);
+        let after_wraps = self.frames.last().is_some_and(|f| f.wraps.any_below(f.children.len()));
+        let stays = !self.in_wraparound_groups() && after_wraps && kids.iter().any(holds_area_type);
         if stays {
             self.warn(MASK_NOT_CLIPPED);
         }
@@ -354,7 +352,7 @@ impl<'a> Reader<'a> {
             && clips.iter().any(|&i| kids.get(i).is_some_and(is_wrap_object))
             && let Some(parent) = self.frames.last_mut()
         {
-            parent.wraps = true;
+            parent.wraps.note(parent.children.len());
         }
     }
 
@@ -412,13 +410,16 @@ impl<'a> Reader<'a> {
         let wraps = kids.iter().enumerate().any(|(i, k)| !type_masks.contains(&i) && is_wrap_object(k));
         let no_place = self.right_in_definition() || self.frames.iter().any(is_legacy_text);
         let Some(parent) = self.frames.last_mut() else { return Ok(false) };
-        let wraps_before = parent.wraps;
-        parent.wraps |= wraps;
+        let wraps_before = parent.wraps.any();
         let mask_count = type_masks.len();
         if no_place {
             type_masks.clear();
         } else if wraps_before {
             type_masks.retain(|&i| !kids.get(i).is_some_and(holds_area_type));
+        }
+        if wraps {
+            // The group of the other objects comes after the type that moves out.
+            parent.wraps.note(parent.children.len() + type_masks.len());
         }
         if type_masks.len() < mask_count {
             self.warn(MASK_NOT_CLIPPED);
@@ -1155,8 +1156,8 @@ impl<'a> Reader<'a> {
     /// winding number rule the letters together wind once, in the direction of PostScript outlines as the first text object
     /// is placed, and each subpath winds once in the direction of its area, or with the letters where that is 0. These
     /// windings are VectorCraft's own rule: the file has no outlines of the type. Linked type with both
-    /// mirrored and other frames can't clip under this rule where the bounds of the paths together overlap a frame that winds
-    /// against that direction.
+    /// mirrored and other frames can't clip under this rule where the bounds of a subpath overlap a frame that winds against that
+    /// direction.
     fn type_shape(&mut self, kids: &[Node], clips: &[usize]) -> Option<TypeShape> {
         if kids.iter().any(|k| self.masked_parts.contains_key(&k.id) || (self.looks.contains(&k.id) && paints_apart(k)))
             || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask)).any(|f| matches!(f.kind, Kind::Compound))
@@ -1194,7 +1195,7 @@ impl<'a> Reader<'a> {
             return fits.then_some(if one { TypeShape::United } else { TypeShape::EvenOdd });
         }
         let mirrored = types.first().is_some_and(|n| type_objects(n).first().is_some_and(|t| t.xf.determinant() < 0.0));
-        if self.paths_over_mixed_frames(&types, &paths, mirrored) {
+        if self.paths_over_mixed_frames(&types, &subpaths, mirrored) {
             return None;
         }
         let turns: Vec<i32> = subpaths.iter().map(|s| turn_of(s, mirrored)).collect();
@@ -1238,19 +1239,22 @@ impl<'a> Reader<'a> {
         fits.then_some(TypeShape::Wound { cut, added })
     }
 
-    /// Are `paths`, taken together, over a frame of linked type among `types` that winds against `mirrored`, the direction of
-    /// the story's other frames ([`mixed_frames_overlap_paths`])?
-    fn paths_over_mixed_frames(&self, types: &[&Node], paths: &[&Node], mirrored: bool) -> bool {
-        let mut linked = types.iter().filter(|n| self.linked_type_in(n).is_some()).peekable();
-        let [first, rest @ ..] = paths else { return false };
-        if linked.peek().is_none() {
+    /// Are the bounds of any of `subpaths` over a frame of linked type among `types` that winds against `mirrored`, the
+    /// direction of the story's other frames ([`frames_against`])? A frame without bounds counts as under them, and so does
+    /// one that the subpaths surround when comparing it with each takes more than what is left of [`Reader::type_cut_work`].
+    fn paths_over_mixed_frames(&mut self, types: &[&Node], subpaths: &[&SubPath], mirrored: bool) -> bool {
+        let linked = types.iter().filter(|n| self.linked_type_in(n).is_some());
+        let frames: Vec<Option<Rect>> = linked.flat_map(|n| frames_against(n, mirrored)).collect();
+        if frames.is_empty() {
             return false;
         }
-        let mut bounds = first.geometric_bounds();
-        for path in rest {
-            bounds = bounds.zip(path.geometric_bounds()).map(|(all, one)| all.union(one));
-        }
-        linked.any(|n| mixed_frames_overlap_paths(n, mirrored, bounds))
+        let bounds: Vec<Rect> = subpaths.iter().filter_map(|s| PathData::single((*s).clone()).bounds()).collect();
+        let Some(all) = bounds.iter().copied().reduce(|a, b| a.union(b)) else { return false };
+        let over = |a: Rect, b: Rect| a.intersect(b).area() > 0.0;
+        frames.into_iter().any(|frame| {
+            let Some(frame) = frame else { return true };
+            over(all, frame) && bounds.iter().any(|b| !self.spend_type_cut(1) || over(*b, frame))
+        })
     }
 
     /// Is `n` type, or the group of the frames of linked type used as a mask ([`Self::linked_type_group`])? As a member of a
@@ -2598,7 +2602,7 @@ impl<'a> Reader<'a> {
             LEGACY_TEXT => {
                 // Linked type used as a mask is one object, which what is written after the dictionary is for.
                 let (children, clips) = self.group_linked_type(children, &clips, self.nesting());
-                self.legacy_text(children, clips, wraps)?;
+                self.legacy_text(children, clips, wraps.any())?;
             }
             // A dictionary of another type that holds art: left out, but not silently.
             ty if children.iter().any(holds_art) => {
@@ -2908,8 +2912,7 @@ impl<'a> Reader<'a> {
         if let Some(f) = self.frames.last_mut()
             && let Some(at) = f.children.len().checked_sub(1)
         {
-            let wraps = f.wraps_below;
-            let mut group = remove_group(f, at, Some(wraps), &mut self.wrapped_masks, &mut self.type_paints);
+            let mut group = remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
             show_look_members(&mut group, &self.own_states, &self.joined_hidden);
             // The type of a blend among the contents stays with them, as the type of its steps.
             kept_steps = drop_waiting_blends(&mut group, &mut self.typed_blends, &mut self.blend_art);
@@ -2971,7 +2974,7 @@ impl<'a> Reader<'a> {
         if !matches!(steps.kind, NodeKind::Group { clip: false, .. }) {
             // The steps aren't a group of drawn steps: the blend's own art goes all the same, so
             // its keys and spine aren't drawn over what the file draws.
-            remove_group(f, at, None, &mut self.wrapped_masks, &mut self.type_paints);
+            remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
             self.warn(crate::import::ai::blend::DRAWN);
             return;
         }
@@ -2980,8 +2983,13 @@ impl<'a> Reader<'a> {
         let mut budget = self.blend_budget;
         let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
         self.blend_budget = budget;
+        let wraps = f.wraps.forget(drawn);
         let mut steps = f.children.remove(drawn);
-        remove_group(f, at, None, &mut self.wrapped_masks, &mut self.type_paints);
+        remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
+        // The steps, or the blend in their place, go after text left out that followed them.
+        if wraps {
+            f.wraps.note(f.children.len());
+        }
         // A hidden blend's steps are hidden as one, and so is what its keys hold.
         show_look_members(&mut steps, &self.own_states, &self.joined_hidden);
         match live {
@@ -3094,6 +3102,7 @@ impl<'a> Reader<'a> {
             && let Some(own) = f.children.get_mut(at)
         {
             own.visible = false;
+            f.wraps.forget(at);
             self.blend_art.waits.insert(drawn, edit);
             self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots });
             return true;
@@ -3119,7 +3128,7 @@ impl<'a> Reader<'a> {
                 n.id == blend.edit
             };
             if let Some(at) = f.children.iter().rposition(own) {
-                remove_group(f, at, None, &mut self.wrapped_masks, &mut self.type_paints);
+                remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
             }
             self.warn(crate::import::ai::blend::DRAWN);
         }
@@ -3133,7 +3142,7 @@ impl<'a> Reader<'a> {
             drop_waiting_blends(object, &mut self.typed_blends, &mut self.blend_art);
         }
         let Some(f) = self.frames.last_mut().filter(|_| !hidden) else { return };
-        if drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art) > 0 {
+        if drop_waiting_blends_in_last(f, &mut self.typed_blends, &mut self.blend_art) > 0 {
             self.warn(crate::import::ai::blend::DRAWN);
         }
     }
@@ -3536,18 +3545,19 @@ fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend:
     gone.len()
 }
 
-/// [`drop_waiting_blends`] for the last of `children`. Where that is itself the drawn steps of a
+/// [`drop_waiting_blends`] for the last object of `frame`. Where that is itself the drawn steps of a
 /// blend that waits, the blend's own art goes from beside it.
 pub(super) fn drop_waiting_blends_in_last(
-    children: &mut Vec<Node>,
+    frame: &mut Frame,
     waiting: &mut Vec<crate::import::ai::blend::TypedBlend>,
     art: &mut BlendArt,
 ) -> usize {
-    let Some(last) = children.last_mut() else { return 0 };
+    let Some(last) = frame.children.last_mut() else { return 0 };
     let own = waiting.iter().find(|b| b.drawn == last.id).map(|b| b.edit);
     let count = drop_waiting_blends(last, waiting, art);
-    if let Some(at) = own.and_then(|own| children.iter().rposition(|n| n.id == own)) {
-        children.remove(at);
+    if let Some(at) = own.and_then(|own| frame.children.iter().rposition(|n| n.id == own)) {
+        frame.children.remove(at);
+        frame.wraps.remove(at, at);
     }
     count
 }
@@ -3654,18 +3664,15 @@ pub(super) struct TypePaint {
 /// The places of a compound path's paths in the group that holds them and type, each with the path's transparency.
 pub(super) type PathStates = Vec<(usize, PartState)>;
 
-/// Remove a group and the lifted masks immediately before it, adjusting the remaining clip indexes.
+/// Remove a group and the lifted masks immediately before it, adjusting the places of the remaining clipping paths and wrap
+/// objects.
 pub(super) fn remove_group(
     frame: &mut Frame,
     at: usize,
-    wraps_before: Option<bool>,
     wrapped_masks: &mut HashMap<NodeId, NodeId>,
     type_paints: &mut HashMap<NodeId, TypePaint>,
 ) -> Node {
     let group = frame.children.remove(at);
-    if let Some(wraps) = wraps_before {
-        frame.wraps = wraps;
-    }
     let mut start = at;
     if !wrapped_masks.is_empty() {
         while let Some(mask) = start.checked_sub(1).and_then(|i| frame.children.get(i)).map(|n| n.id) {
@@ -3680,6 +3687,7 @@ pub(super) fn remove_group(
     if start < at {
         frame.children.drain(start..at);
     }
+    frame.wraps.remove(start, at);
     if frame.clips.last().is_some_and(|&i| i >= start) {
         frame.clips.retain_mut(|i| {
             if *i > at {
@@ -3753,23 +3761,19 @@ fn type_objects(n: &Node) -> Vec<&TextObject> {
     }
 }
 
-/// Does linked type `n` have both frame orientations and a frame that winds against `mirrored` and overlaps the
-/// combined path bounds? Missing bounds count as overlap.
-fn mixed_frames_overlap_paths(n: &Node, mirrored: bool, path_bounds: Option<Rect>) -> bool {
-    let mut same = false;
-    let mut opposite_overlaps = false;
+/// The bounds of the frames of linked type `n` that wind against `mirrored`, where others of its frames don't. Empty when
+/// all its frames wind one way.
+fn frames_against(n: &Node, mirrored: bool) -> Vec<Option<Rect>> {
+    let (mut same, mut against) = (false, vec![]);
     for frame in n.children().into_iter().flatten() {
         let Some(text) = type_object(frame) else { continue };
         if (text.xf.determinant() < 0.0) == mirrored {
             same = true;
-        } else if !opposite_overlaps {
-            opposite_overlaps = path_bounds.is_none_or(|paths| frame.geometric_bounds().is_none_or(|b| paths.intersect(b).area() > 0.0));
-        }
-        if same && opposite_overlaps {
-            return true;
+        } else {
+            against.push(frame.geometric_bounds());
         }
     }
-    false
+    if same { against } else { vec![] }
 }
 
 /// The text objects of `n` ([`type_objects`]), those of linked type each with the part of the story that it has room for.
@@ -4408,6 +4412,65 @@ fn dropped_look_slots(n: &Node, out: &mut Vec<Arc<Node>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wrap objects count at the places of their objects. An object that leaves takes its own along and moves the later ones
+    /// down, but one whose place isn't known stays.
+    #[test]
+    fn wrap_objects_leave_with_the_objects_that_hold_them() {
+        let mut wraps = WrapPlaces::default();
+        for at in [1, 1, 4, 6] {
+            wraps.note(at);
+        }
+        assert_eq!([1, 2].map(|at| wraps.any_below(at)), [false, true]);
+        // 0 to 2 leave: those at 4 and 6 are at 1 and 3.
+        wraps.remove(0, 2);
+        assert_eq!([1, 2].map(|at| wraps.any_below(at)), [false, true]);
+        assert_eq!([1, 2].map(|at| wraps.forget(at)), [true, false]);
+        wraps.insert(4, 1);
+        wraps.insert(3, 2);
+        assert_eq!([5, 6].map(|at| wraps.any_below(at)), [false, true]);
+        wraps.remove(0, 1);
+        assert_eq!([3, 4].map(|at| wraps.any_below(at)), [false, true]);
+        wraps.forget_from(3);
+        assert!(!wraps.any());
+        for at in [2, 5, 7] {
+            wraps.note(at);
+        }
+        // 1, 5 and 6 leave: those at 2 and 7 are at 1 and 4.
+        wraps.remove_many(&[1, 5, 6]);
+        assert_eq!([0, 1, 2, 3, 4].map(|at| wraps.forget(at)), [false, true, false, false, true]);
+        assert!(!wraps.any());
+        wraps.note(5);
+        wraps.unplace(5);
+        wraps.remove(0, 9);
+        assert!(wraps.any() && wraps.any_below(0));
+    }
+
+    /// A story with frames of both orientations clips beside paths on both sides of the frame that winds against the others,
+    /// but not under a path over it, nor once comparing the frame with each path takes more work than is left.
+    #[test]
+    fn paths_around_a_mirrored_frame_are_not_over_it() {
+        let rect = |x: f64| SubPath::polyline(&[(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 20.0), (x, 20.0)].map(craft_geom::Point::from), true);
+        let frame = |id, x: f64, xf| {
+            let mut t = TextObject::point(Point::ORIGIN, "", Default::default());
+            (t.kind, t.xf) = (TextKind::Area { frame: PathData::single(rect(x)) }, xf);
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        // The mirrored frame is from x 50 to x 60.
+        let frames = vec![frame(2, -60.0, kurbo::Affine::scale_non_uniform(-1.0, 1.0)), frame(1, 0.0, kurbo::Affine::IDENTITY)];
+        let linked = Node::new(NodeId(3), NodeKind::Group { children: frames, clip: false });
+        let mut reader = Reader::new(&[]);
+        reader.linked_clips.extend([1, 2].map(|id| (NodeId(id), NodeId(1))));
+        let [left, over, right] = [20.0, 55.0, 80.0].map(rect);
+        let mut over_frame = |paths: &[&SubPath], work: usize| {
+            reader.type_cut_work = work;
+            (reader.paths_over_mixed_frames(&[&linked], paths, false), reader.type_cut_work)
+        };
+        assert_eq!(over_frame(&[&left, &right], 2), (false, 0));
+        assert_eq!(over_frame(&[&left, &right], 1), (true, 0));
+        assert_eq!(over_frame(&[&left, &over, &right], 3), (true, 1));
+        assert_eq!(over_frame(&[&left], 0), (false, 0));
+    }
 
     /// The frames of several linked text objects used as masks, the first and the last object of the container included,
     /// go into one group each in the place of the lowest frame. The other objects keep their order, and every clipping
