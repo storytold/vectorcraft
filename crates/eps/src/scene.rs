@@ -1439,16 +1439,25 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Paint character stroke `st` of the glyphs `bp` in text space ([`Self::placed`]). A stroke
-    /// written as its outline is drawn in a space enlarged to about the size it is shown at
-    /// ([`stroke::enlarged_for_writer`]), whose coordinates keep their precision in the decimals a
-    /// number is written with.
+    /// Paint character stroke `st` of the glyphs `bp` in text space, which [`Self::placed`] places.
+    /// A stroke written as its outline is drawn in a space enlarged to about the size it is shown at
+    /// ([`stroke::enlarged_for_writer`]). Other strokes are drawn in text space. The inner lobes
+    /// trimmed are those the stroke loses at its own size, as on the canvas.
     fn char_stroke(&mut self, bp: &BezPath, st: &StrokeLayer, bounds: Rect) {
         let clear = matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops());
-        let area_paint = paints_area(&st.paint);
-        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, self.placed, area_paint) };
+        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, self.placed, paints_area(&st.paint)) };
         let Some((enlarged, area)) = enlarged else {
-            self.stroke(bp, FillRule::NonZero, st, bounds);
+            let stretch = max_stretch(self.placed).max(1.0);
+            if matches!(st.paint, Paint::Pattern { .. }) {
+                // The strokes in the pattern's tiles are trimmed at the size they are placed at.
+                let (path, placed) = (PathData::from_bezpath(bp), self.placed);
+                let area = stroke::with_enlarged_lobe_cutoff(stretch, || stroke::outline_region_placed(&path, FillRule::NonZero, st, placed));
+                self.note_item(st.opacity, st.blend);
+                let overprint = self.overprints(st.overprint, &st.paint);
+                self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint, st.paint_bounds(bounds), overprint);
+            } else {
+                stroke::with_enlarged_lobe_cutoff(stretch, || self.stroke(bp, FillRule::NonZero, st, bounds));
+            }
             return;
         };
         let st = &enlarged.stroke;
@@ -1460,13 +1469,16 @@ impl<'a> Scene<'a> {
         self.region = larger.transform_rect_bbox(region);
         self.placed = placed * larger.inverse();
         match area {
-            // Where the enlarged space is still drawn larger, the area is outlined as fine as it is shown.
-            Some(area) if max_stretch(self.placed) <= 1.0 + 1e-6 => {
+            Some(area) => {
                 self.note_item(st.opacity, st.blend);
                 let overprint = self.overprints(st.overprint, &st.paint);
                 self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), st.paint_bounds(bounds), overprint);
             }
-            _ => enlarged.outlined(|| self.stroke(&enlarged.path, FillRule::NonZero, st, bounds)),
+            None => {
+                // A path enlarged by less than it is shown at is outlined larger by the rest.
+                let scale = enlarged.scale * max_stretch(self.placed).max(1.0);
+                stroke::with_enlarged_lobe_cutoff(scale, || self.stroke(&enlarged.path, FillRule::NonZero, st, bounds));
+            }
         }
         (self.region, self.placed) = (region, placed);
         self.line("Q");
