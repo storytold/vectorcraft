@@ -889,7 +889,7 @@ impl Builder<'_> {
         if let Some(line) = &mut self.text {
             line.note_spaces(spaces);
             if g.look.fill.is_some() && g.look.stroke.is_none() {
-                line.note_filled_glyph(SpanGlyphId(g.glyph));
+                line.note_filled_glyph(SpanGlyphId(g.glyph), spaces.is_some());
             }
             line.note_span_glyph(&text, g.draws(spaces.is_some()));
             if let Some(part) = &part {

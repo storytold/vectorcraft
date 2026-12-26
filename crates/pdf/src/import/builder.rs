@@ -1831,7 +1831,7 @@ impl<'p> Builder<'p> {
             return None;
         }
         let opacities = strokes.opacities();
-        if !opacities.is_empty() && paint_over_without_strokes(glyphs, &opacities, &mut self.overlap_work_left) == Some(false) {
+        if !opacities.is_empty() && paint_over_without_strokes(glyphs, opacities, &mut self.overlap_work_left) == Some(false) {
             self.warn(SPAN_STROKES_OVER_FILLS);
             return None;
         }

@@ -46,8 +46,9 @@ fn group_with(effect: &str) -> Node {
     g
 }
 
+/// The area of path or compound path `n`.
 fn area(n: &Node) -> f64 {
-    po::area(n.path_data().unwrap(), FillRule::NonZero).abs()
+    po::area(&geometry(n).unwrap().0, FillRule::NonZero).abs()
 }
 
 fn overlap_cmyk(g: &Node) -> [f32; 4] {

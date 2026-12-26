@@ -532,6 +532,9 @@ impl CssUnits {
     }
 }
 
+/// The warning of [`css_rules_with`] about rasterized art without a picture.
+pub const WITHOUT_PICTURE: &str = "art that paints nothing, or that its clips hide, is written as its box without a picture";
+
 /// What [`css_rules`] writes (CSS Properties → Export Options). Deserializes from camelCase JSON
 /// with every field optional.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,7 +726,7 @@ impl Rules<'_> {
         match &image {
             None if rasterized => {
                 props.extend(transparency(n));
-                self.warn("art that paints nothing, or that its clips hide, is written as its box without a picture");
+                self.warn(WITHOUT_PICTURE);
             }
             Some(file) => {
                 props.push(("background-image", format!("url({file})")));

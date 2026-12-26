@@ -236,6 +236,20 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
     })
 }
 
+/// Takes the members of the compound shapes inside `art` that their own effects leave nothing of: they
+/// add no area, so they give no paint.
+fn empty_shapes_without_area(d: &Document, art: &mut Node) {
+    for c in art.children_mut().into_iter().flatten() {
+        if c.is_compound_shape() {
+            if super::pathops::effect_leaves_nothing(d, c) {
+                *c = Arc::new(Node::group(c.id, vec![]));
+            }
+        } else if c.children().is_some() {
+            empty_shapes_without_area(d, Arc::make_mut(c));
+        }
+    }
+}
+
 /// The paint and transparency of the frontmost shape `n` adds to a compound shape's area, from the
 /// same objects the area takes: a blend, an envelope or an object with a warp gives those of the
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
@@ -248,7 +262,8 @@ fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style
     if !n.visible || (n.is_compound_shape() && super::pathops::effect_leaves_nothing(d, n)) {
         return None;
     }
-    if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
+    if let Some(mut art) = effects::shape_art(Some(d), n, Some(hook)) {
+        empty_shapes_without_area(d, &mut art);
         let mut lv = vec![];
         pf_leaves(d, &art, &mut lv);
         let inside = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !art.is_compound_shape();

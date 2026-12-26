@@ -1031,13 +1031,7 @@ fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom:
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let alone = alone(doc, ids);
     let apart = alone.with_read_symbols_apart();
-    let mut drawn = apart.layers.clone();
-    Document::empty_template_sublayers(&mut drawn);
-    let held = drawn.clone();
-    apart.without_template_layers().empty_artless_objects(&mut drawn);
-    for (l, held) in drawn.iter_mut().zip(&held) {
-        restore_picked_clips(l, held, &keep);
-    }
+    let drawn = layers_with_art(&apart, &keep);
     let filtered = apart.without_template_sublayers();
     // The file draws brush art without the fills that Don't Fill Open Paths leaves out.
     let filtered = filtered.with_open_fills_hidden();
@@ -1045,6 +1039,20 @@ fn crop_by(doc: &Document, ids: &[NodeId], kind: CropKind) -> Option<craft_geom:
     let bounds = drawn.iter().filter_map(|l| kind.bounds(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     let layout = || drawn.iter().filter_map(|l| kind.layout(&symbols, l, &keep)).reduce(|a, b| a.union(b));
     bounds.or_else(layout)
+}
+
+/// The layers of `apart`, the objects `keep` [`alone`] with the symbols that appearances read apart
+/// ([`Document::with_read_symbols_apart`]), without the template sublayers and the objects that hold no
+/// art ([`Document::empty_artless_objects`]).
+fn layers_with_art(apart: &Document, keep: &HashSet<NodeId>) -> Vec<Arc<Node>> {
+    let mut drawn = apart.layers.clone();
+    Document::empty_template_sublayers(&mut drawn);
+    let held = drawn.clone();
+    apart.without_template_layers().empty_artless_objects(&mut drawn);
+    for (l, held) in drawn.iter_mut().zip(&held) {
+        restore_picked_clips(l, held, keep);
+    }
+    drawn
 }
 
 /// Puts back into `n`, which is `held` with its artless objects emptied, the clipping groups and layers
@@ -1305,6 +1313,29 @@ impl OutputCrops {
             return own.crop_as(ids, kind);
         }
         self.measure_reading(alone(&self.full, ids), |full| crop_by(full, ids, kind))
+    }
+
+    /// Those of objects `ids` that have a box without the clips around them. One that holds no art, such
+    /// as an instance of a symbol with only template art, has none. Art that paints nothing has one, and
+    /// so has art that its clips hide.
+    pub(crate) fn with_boxes(&self, ids: &[NodeId]) -> HashSet<NodeId> {
+        let mut found = HashSet::new();
+        if ids.is_empty() {
+            return found;
+        }
+        let keep: HashSet<NodeId> = ids.iter().copied().collect();
+        let alone = alone(&self.full, ids);
+        let apart = alone.with_read_symbols_apart();
+        let filtered = apart.without_template_sublayers();
+        let symbols = filtered.symbol_boxes();
+        for l in layers_with_art(&apart, &keep) {
+            l.walk(&mut |n| {
+                if keep.contains(&n.id) && n.geometric_bounds_with(&symbols).is_some() {
+                    found.insert(n.id);
+                }
+            });
+        }
+        found
     }
 
     /// Objects `ids` [`alone`], with one artboard named `name`: their [`Self::crop`] (`None` when
