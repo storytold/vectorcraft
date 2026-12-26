@@ -2093,6 +2093,7 @@ impl Renderer {
                 bounds,
                 kept: None,
                 split: None,
+                blend: item.blend(),
             };
             self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None));
             ctx.set_transform(Affine::IDENTITY);

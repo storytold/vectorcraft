@@ -3601,6 +3601,7 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
@@ -3655,6 +3656,7 @@ fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let child = Content { cache: None, ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
@@ -3717,6 +3719,7 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let blur_rect = Rect::new(3.0, 3.0, 9.0, 5.5);
         let child = Content { reach: blur_rect, object: blur_rect, ..content };
@@ -3759,6 +3762,7 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
@@ -3815,6 +3819,7 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let chain = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let before = crate::rasterize_band_fallbacks();
@@ -3861,6 +3866,7 @@ fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let blur = [RasterFx::Pixel(PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6, center: [0.5, 0.5] })];
@@ -3907,6 +3913,7 @@ fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let outer = [RasterFx::Rasterize(effect)];
         let nested = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(36.0), ..effect })];
@@ -4023,6 +4030,7 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         for reject in [false, true] {
@@ -4244,6 +4252,7 @@ fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let cached_child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(effect)];
@@ -4486,6 +4495,7 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();

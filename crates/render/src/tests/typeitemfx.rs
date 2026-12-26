@@ -372,6 +372,47 @@ fn a_transform_after_a_shadow_on_a_fill_of_type_with_an_inline_graphic_does_not_
     }
 }
 
+/// The pixels that a blur, a Feather or a Rasterize effect makes of a Multiply fill or stroke
+/// multiply with the art under it, as an object with that blend mode does. A shadow of it keeps its
+/// own mode.
+#[test]
+fn a_fill_made_into_pixels_keeps_its_blend_mode() {
+    let blur = || fx("blur.gaussian", json!({"radius": 4}));
+    let stacks = [
+        vec![blur()],
+        vec![fx("stylize.feather", json!({"radius": 4}))],
+        vec![fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72}))],
+        vec![fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), blur()],
+    ];
+    let over_green = |blend_row: bool, effects: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let rect = |d: &mut Document, r: Rect, paint: Paint| {
+            let look = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint))], ..Default::default() };
+            Node::path(d.alloc_id(), shapes::rectangle(r), look)
+        };
+        let under = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), solid(0.0, 1.0, 0.0));
+        let mut over = rect(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0), solid(1.0, 0.0, 0.0));
+        let AppearanceItem::Fill(fill) = &mut over.appearance.items[0] else { panic!("a fill") };
+        fill.effects = effects;
+        let multiply = vectorcraft_color::BlendMode::Multiply;
+        if blend_row {
+            fill.blend = multiply;
+        } else {
+            over.blend = multiply;
+        }
+        let art = Node::group(d.alloc_id(), vec![Arc::new(under), Arc::new(over)]);
+        draw(d, art, Affine::IDENTITY)
+    };
+    for effects in stacks {
+        let drawn = over_green(true, effects.clone());
+        assert_eq!(drawn.pixel(100, 100), [0, 0, 0, 255], "{effects:?}: red multiplies with green");
+        assert!(worst(&drawn, &over_green(false, effects.clone())) <= 2, "{effects:?}: as an object that multiplies");
+    }
+    let shadowed = over_green(true, vec![blur(), shadow(75.0, 0.0)]);
+    assert_eq!(shadowed.pixel(100, 100), [0, 0, 0, 255], "red multiplies with green");
+    assert_eq!(shadowed.pixel(180, 100), [0, 0, 255, 255], "the Normal shadow covers the green");
+}
+
 /// The area of a compound shape takes no effect from the fills of the type in it.
 #[test]
 fn a_compound_shape_of_type_takes_no_shadow_from_the_types_own_fill() {

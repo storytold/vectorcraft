@@ -1029,15 +1029,17 @@ fn loses_inner_glow(n: &Node) -> bool {
 /// Does an Inner Glow with a blend mode, of `n` or of a fill or stroke of it, blend with the art under
 /// what it paints on, through translucent paint?
 fn inner_glow_blends(n: &Node) -> bool {
-    let blends =|fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
-    let translucent =
-        |i: &AppearanceItem| i.opacity() < 1.0 || matches!(i.paint(), Paint::Pattern { .. }) || effects::opaque_paint(i.paint()).1.is_some();
+    let blends = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
+    let see_through = |paint: &Paint| matches!(paint, Paint::Pattern { .. }) || effects::opaque_paint(paint).1.is_some();
+    let translucent = |i: &AppearanceItem| i.opacity() < 1.0 || see_through(i.paint());
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
         && effects::raster_effects(&n.appearance.effects).iter().any(blends)
     {
         // An opaque fill covers all that the glow paints on, and a stroke does not.
         let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
-        return rows.peek().is_some() && rows.all(|i| !i.is_fill() || translucent(i));
+        // Type without fills and strokes of its own has those of its characters.
+        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.style.fill.is_none() && see_through(&r.style.fill)));
+        return (characters || rows.peek().is_some()) && rows.all(|i| !i.is_fill() || translucent(i));
     }
     draws_rows_directly(n)
         && n.appearance

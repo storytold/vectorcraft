@@ -13789,7 +13789,7 @@ the document's raster effects resolution (shadows and outer glows under the art,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
 glow replaces the object with the image). When a fill or stroke of a path, compound path or type has a blend mode, or a shadow or outer glow
 has one, each fill and stroke becomes an object or an image of its own, so it blends with the art behind the object as on
-the canvas. PDF export does the same. When one image has to hold effects with a blend mode, as for a fill with both a Multiply Drop
+the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a fill with both a Multiply Drop
 Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the result and the export include a
 `warning` (VectorCraft's own rule). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays

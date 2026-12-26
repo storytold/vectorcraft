@@ -1045,6 +1045,7 @@ impl Renderer {
             bounds,
             kept,
             split: None,
+            blend: Default::default(),
         };
         let mut items = cached.map(|cache| &mut cache.items);
         self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
@@ -1306,6 +1307,7 @@ impl Renderer {
                     bounds,
                     kept: image.as_deref().filter(|_| rasterizes),
                     split: None,
+                    blend: Default::default(),
                 };
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
                     r.fx_placed = inside.clone();
@@ -1909,6 +1911,7 @@ impl Renderer {
                     bounds: content.bounds,
                     kept: kept.as_ref(),
                     split: None,
+                    blend: content.blend,
                 };
                 let outline = image.as_ref().map(|g| (g, FillRule::NonZero)).or(content.outline);
                 // When the split comes before the Rasterize, the part from it on draws the content
@@ -1924,6 +1927,7 @@ impl Renderer {
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
                     split: kept.as_ref(),
+                    blend: content.blend,
                 };
                 let bitmap = split > at && matches!(&rfx[at], RasterFx::Rasterize(r) if transparent_bitmap(r));
                 // The image holds the colors of the draw that made it. A shadow with Darkness draws the
@@ -2053,7 +2057,16 @@ impl Renderer {
         // and looked blocky as the view moved by parts of a pixel (#755).
         let blurs = rfx.iter().any(|fx| matches!(fx, RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } if *radius > 0.0));
         if blurs || rfx.iter().any(|fx| matches!(fx, RasterFx::Pixel(_) | RasterFx::Rasterize(_))) {
-            self.pixel_content(ctx, f, content, rfx, paint);
+            // The pixels are made over nothing, so their blend mode applies where they are drawn.
+            let blended = content.blend != vectorcraft_doc::color::BlendMode::Normal;
+            if blended {
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(blend_mode(content.blend)), None, None, None);
+                self.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint));
+                ctx.pop_layer();
+            } else {
+                self.pixel_content(ctx, f, content, rfx, paint);
+            }
         } else {
             paint(self, ctx, f);
         }

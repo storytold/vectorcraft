@@ -41,6 +41,9 @@ pub(super) struct Content<'a> {
     /// The image of the part of a split stack before these effects, which drawing this content
     /// draws: a raster of the content can hold its charge ([`super::work`]).
     pub(super) split: Option<&'a Kept>,
+    /// The blend mode that the pixels effects make of this content are drawn with: that of the fill
+    /// or stroke it is.
+    pub(super) blend: vectorcraft_doc::color::BlendMode,
 }
 
 /// The image of the last Rasterize before a split in an effect stack ([`Renderer::raster_fx`]). It
