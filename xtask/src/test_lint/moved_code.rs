@@ -17,8 +17,8 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
-    Lines, body_open, find, hunk_range, hunk_side, inert_deleted_line, lines_affecting_tests, lines_in_literals, mask, mask_parts, matching, name_at,
-    parallel, patch_path, skip_ws,
+    Lines, body_open, find, hunk_range, hunk_side, inert_deleted_line, is_ident, lines_affecting_tests, lines_in_literals, mask, mask_parts,
+    matching, name_at, parallel, patch_path, skip_ws,
 };
 
 /// The most cells of the table that compares the lines of two items. The lines of larger items that
@@ -239,10 +239,16 @@ fn line_keys(src: &str, m: &[u8]) -> Vec<Option<String>> {
             continue;
         }
         let mut key: Vec<u8> = if literal { vec![b'\n'] } else { vec![] };
-        let mut comment = false;
+        let (mut comment, mut gap) = (false, false);
         for i in from..end {
             let c = src.as_bytes()[i];
-            if !is_space(c) || literals[i] == b' ' {
+            if is_space(c) && literals[i] != b' ' {
+                gap = true;
+            } else {
+                if gap && key.last().is_some_and(|&before| would_merge(before, c)) {
+                    key.push(b' ');
+                }
+                gap = false;
                 key.push(c);
             }
             comment |= !is_space(c) && m[i] == b' ' && literals[i] != b' ';
@@ -253,6 +259,21 @@ fn line_keys(src: &str, m: &[u8]) -> Vec<Option<String>> {
         keys.push((!key.is_empty()).then(|| String::from_utf8_lossy(&key).into_owned()));
     }
     keys
+}
+
+/// Whether two tokens, the first with `before` as its last byte and the second with `after` as its
+/// first, can read as one without the whitespace between them: `n as` or `& &`.
+fn would_merge(before: u8, after: u8) -> bool {
+    let is_word = |c: u8| is_ident(c) || c >= 0x80;
+    let is_operator = match after {
+        b'=' => b"=!<>+-*/%^&|".contains(&before),
+        // Two `>` apart only close generic arguments.
+        b'>' => b"-=".contains(&before),
+        b'*' => before == b'/',
+        b'&' | b'|' | b'<' | b'.' | b':' | b'/' => before == after,
+        _ => false,
+    };
+    is_operator || (is_word(before) && is_word(after))
 }
 
 /// Where the text of `line` starts after its indentation and a `pub` or `pub(…)`.
@@ -275,6 +296,9 @@ fn joined(keys: &[Option<String>], lines: impl IntoIterator<Item = usize>) -> (S
         let Some(key) = &keys[line - 1] else { continue };
         if text.ends_with(',') && key.starts_with([')', ']', '}']) {
             text.pop();
+        }
+        if text.bytes().last().zip(key.bytes().next()).is_some_and(|(before, after)| would_merge(before, after)) {
+            text.push(' ');
         }
         starts.push((text.len(), line));
         text += key;
@@ -848,6 +872,12 @@ mod tests {
         let keys = |src: &str| line_keys(src, &mask(src));
         assert_eq!(keys("    pub(in crate::a) fn f( ) {\n\n}"), keys("fn f() {\n\n}"));
         assert_eq!(keys("struct S(\n    pub (A, B),\n);"), keys("struct S(\n    (A, B),\n);"), "a visible tuple");
+        assert_ne!(keys("f(n as u64)"), keys("f(nasu64)"), "two words");
+        assert_ne!(keys("a & &b"), keys("a && b"), "two operators");
+        assert_eq!(keys("f::<A<B> >()"), keys("f::<A<B>>()"));
+        assert_eq!(keys("a*-b"), keys("a * -b"), "operators that never read as one");
+        assert_eq!(joined(&keys("a\n    & &b"), 1..=2).0, joined(&keys("a & &b"), 1..=1).0);
+        assert_eq!(joined(&keys("n as\n    u64"), 1..=2).0, joined(&keys("n as u64"), 1..=1).0);
         assert_ne!(keys("f(\"a b\")"), keys("f(\"ab\")"), "the spaces of a literal");
         assert_ne!(keys("f(\"\n  a\")"), keys("f(\"\na\")"), "the indentation inside a literal");
         assert_eq!(keys("use a::{\n    b,\n};\nf();"), [None, None, None, Some("f();".to_owned())]);
