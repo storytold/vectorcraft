@@ -19,11 +19,13 @@ use crate::lru::{self, FrameCache};
 /// The address of a tile's raster, and the size it is averaged down to.
 type AveragedKey = (usize, u16, u16);
 
+/// Tiles averaged down, with the raster each was made from. The `Weak` keeps the raster's address
+/// from being used again.
+type AveragedTiles = FrameCache<AveragedKey, (Weak<Pixmap>, Arc<Pixmap>), std::hash::RandomState>;
+
 thread_local! {
-    /// The tiles averaged down for the paints on this thread, with the raster each was made from. The
-    /// `Weak` keeps the raster's address from being used again.
-    static AVERAGED: RefCell<FrameCache<AveragedKey, (Weak<Pixmap>, Arc<Pixmap>), std::hash::RandomState>> =
-        RefCell::new(FrameCache::new(lru::AVERAGED_TILE_BUDGET, usize::MAX));
+    /// The tiles averaged down for the paints on this thread.
+    static AVERAGED: RefCell<AveragedTiles> = RefCell::new(FrameCache::new(lru::AVERAGED_TILE_BUDGET, usize::MAX));
 }
 
 /// The most pixels of the tile that a device pixel crosses, with a start of at most
