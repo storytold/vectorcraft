@@ -1841,6 +1841,24 @@ fn a_gradient_of_one_spot_ink_named_for_a_process_plate_keeps_the_color_of_the_i
     assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
 }
 
+/// A stop of Gold Ink at 0% with empty process plates adds no ink: beside a spot ink named for a
+/// process plate that ink is still the only one, and beside an RGB stop an RGB export keeps the
+/// colors the stops store.
+#[test]
+fn a_spot_stop_with_empty_process_plates_adds_no_ink() {
+    let bare = GradientStop { tint: 0.0, plates: Some([0.0; 4]), ..spot_stop(1.0, "Gold Ink", Color::rgb(1.0, 1.0, 1.0), 1.0) };
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), bare.clone()]);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
+    assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Cyan)"), "{ps}");
+    let d = spot_gradient_doc(vec![GradientStop::new(0.0, Color::rgb(0.2, 0.7, 0.4)), bare]);
+    let out = export(&d, &EpsOptions { level: Level::Three, cmyk: false, ..opts(&d) }, None, None).unwrap();
+    let page = checked_page(&text(&out));
+    assert!(page.contains("/ColorSpace /DeviceRGB") && page.contains("/C0 [0.2 0.7 0.4] /C1 [1 1 1]"), "{page}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
 /// The process ink that a spot ink named for its plate prints on counts toward the 32 colorants.
 #[test]
 fn a_spot_ink_named_for_a_process_plate_counts_toward_the_32_colorants() {

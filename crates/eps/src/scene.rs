@@ -375,9 +375,14 @@ fn spot_link<'s>(doc: &Document, s: &'s vectorcraft_color::GradientStop) -> Opti
     s.swatch.as_deref().filter(|n| doc.swatch(n).is_some_and(|w| w.spot))
 }
 
-/// Whether a spot stop contributes its tint or process plates.
+/// Whether a spot stop has a tint above 0 or process plates, empty ones too.
 fn spot_stop_has_ink(s: &vectorcraft_color::GradientStop) -> bool {
     s.tint > 0.0 || s.plates.is_some()
+}
+
+/// Whether a spot stop prints: its tint or the amount of one of its process plates is above 0.
+fn spot_stop_prints(s: &vectorcraft_color::GradientStop) -> bool {
+    unit(s.tint) > 0.0 || s.plates.is_some_and(|p| p.into_iter().any(|v| unit(v) > 0.0))
 }
 
 /// Whether each stop of `g` with ink is a tint of swatch `name` alone. `inks` holds the ink coverage
@@ -391,10 +396,7 @@ fn in_one_swatch(g: &vectorcraft_color::Gradient, inks: &[Vec<f32>], name: &str)
 /// Whether a stop that colors a stretch is linked to a spot swatch named for a process plate and
 /// has a positive tint or process plate amount.
 fn has_process_named_ink(doc: &Document, g: &vectorcraft_color::Gradient, reached: &[bool]) -> bool {
-    g.stops.iter().zip(reached).any(|(s, &r)| {
-        let has_ink = unit(s.tint) > 0.0 || s.plates.is_some_and(|p| p.into_iter().any(|v| unit(v) > 0.0));
-        r && has_ink && spot_link(doc, s).and_then(process_plate).is_some()
-    })
+    g.stops.iter().zip(reached).any(|(s, &r)| r && spot_stop_prints(s) && spot_link(doc, s).and_then(process_plate).is_some())
 }
 
 pub(crate) struct Scene<'a> {
@@ -1853,7 +1855,7 @@ impl<'a> Scene<'a> {
             let Some(n) = spot_link(doc, s) else { continue };
             if let Some(i) = process_plate(n) {
                 plate_named[i] = true;
-            } else if seen.insert(n) {
+            } else if spot_stop_prints(s) && seen.insert(n) {
                 names.push(n.to_string());
                 if names.len() > MAX_DEVICE_N {
                     break;
@@ -2082,7 +2084,7 @@ impl<'a> Scene<'a> {
         if g.gradient.method.is_hue() && g.gradient.is_spread() && g.gradient.spread == vectorcraft_color::GradientSpread::Reflect {
             let doc = self.doc;
             let spot = |s: &vectorcraft_color::GradientStop| {
-                (s.tint > 0.0 || s.plates.is_some()) && s.swatch.as_deref().is_some_and(|n| doc.swatch(n).is_some_and(|w| w.spot))
+                spot_stop_prints(s) && s.swatch.as_deref().is_some_and(|n| doc.swatch(n).is_some_and(|w| w.spot))
             };
             if g.gradient.stops.iter().zip(g.gradient.reached_stops()).any(|(s, r)| r && spot(s)) {
                 self.warn(SPOT_GRADIENTS_HUE);
