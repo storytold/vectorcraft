@@ -7,11 +7,13 @@
 //! tiling, the whole printed area (the artboard grown by its bleed and marks) from its top-left
 //! corner, of which each page shows one tile.
 
+use std::sync::Arc;
+
 use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_doc::marks::{PrinterMarks, outset};
 use vectorcraft_doc::range::parse_range;
-use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, SymbolBoxes};
 
 use super::{Emulsion, Orientation, PrintArtboards, PrintScaling, PrintSettings};
 use crate::PdfError;
@@ -99,15 +101,151 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
     }
 }
 
+/// Does the box `b` of an object, which can have no area, reach into the region `r`?
+fn overlaps(b: Rect, r: Rect) -> bool {
+    b.intersect(r).area() > 0.0 || r.contains_rect(b)
+}
+
+/// Is a visible effect on `n` or on an object in it, or on one of their fills and strokes?
+fn has_effects(n: &Node) -> bool {
+    let mut any = false;
+    n.walk(&mut |n| {
+        let items = n.appearance.items.iter().flat_map(|item| item.effects());
+        any |= n.appearance.effects.iter().chain(items).any(|e| e.visible);
+    });
+    any
+}
+
 /// Is there art that prints in `r`? The box of a symbol instance whose art holds brushed strokes
 /// grows by as far as their brush art can paint ([`SymbolBoxes::with_brush_art`]).
 pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
     let symbols = doc.symbol_boxes().with_brush_art();
     let mut any = false;
     for l in &doc.layers {
-        printed(l, &symbols, &mut |b| any |= b.intersect(r).area() > 0.0 || r.contains_rect(b));
+        printed(l, &symbols, &mut |b| any |= overlaps(b, r));
     }
     any
+}
+
+/// Finds the regions that no art prints in, for Skip Blank Artboards.
+struct Blanks<'a> {
+    doc: &'a Document,
+    symbols: SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// The objects left to look at. Those past them count as drawing.
+    left: usize,
+}
+
+impl<'a> Blanks<'a> {
+    fn new(doc: &'a Document) -> Self {
+        let symbols = doc.symbol_boxes().with_brush_art();
+        Self { doc, symbols, brushes: Default::default(), left: vectorcraft_effects::MAX_LOOKED_AT }
+    }
+
+    /// Does no art draw in `r`? [`has_art`] can count art there that draws nothing, such as fully
+    /// transparent art. No ink prints for it, so `r` is blank.
+    fn is_blank(&mut self, r: Rect) -> bool {
+        let doc = self.doc;
+        !doc.layers.iter().any(|l| self.draws(l, r))
+    }
+
+    /// Does `n` draw in `r`? The members of layers and groups are looked at one by one, inside
+    /// their clipping path. A symbol instance or live object draws wherever its box is.
+    fn draws(&mut self, n: &Node, r: Rect) -> bool {
+        if !n.visible || n.opacity <= 0.0 || n.is_template() {
+            return false;
+        }
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
+            return self.reaches(n, r) && self.art_draws(n);
+        };
+        // Effects can move the members or spread clipped art past them, so art with those draws
+        // anywhere in the box of the layer or group.
+        let lists = || n.appearance.items.iter().map(|item| item.effects()).chain([&n.appearance.effects]);
+        if lists().any(|fx| vectorcraft_effects::has_geometry(fx)) || (n.clips() && has_effects(n)) {
+            return self.reaches(n, r) && self.art_draws(n);
+        }
+        // Its raster effects paint past the members, so members that far from `r` count.
+        let spreads = lists().flatten().any(|e| e.visible);
+        let bounds = if spreads { n.visual_bounds_with(&self.symbols).unwrap_or_default() } else { Rect::ZERO };
+        let spread = lists().map(|fx| vectorcraft_effects::outset(fx, bounds, n.id.0)).fold(0.0, f64::max);
+        let r = r.inflate(spread, spread);
+        // The fills and strokes of the layer or group paint the shapes of its members, or of its
+        // clipping path, where those draw nothing themselves, and strokes reach past the shapes.
+        if n.appearance.paints_members() {
+            let shapes = if n.clips() { children.get(..1).unwrap_or_default() } else { children.as_slice() };
+            // A visible, unpainted member lets art_draws check each container fill or stroke.
+            let member = Node::path(n.id, Default::default(), Appearance::default());
+            let mut container = Node::group(n.id, vec![Arc::new(member)]);
+            if n.appearance.items.iter().any(|item| {
+                let mut item = item.clone();
+                item.effects_mut().clear();
+                container.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+                if !container.appearance.paints_members() {
+                    return false;
+                }
+                let reach = vectorcraft_brush::reach(&container);
+                shapes.iter().any(|c| self.member_paint_reaches(c, &container.appearance, reach, r)) && self.art_draws(&container)
+            }) {
+                return true;
+            }
+        }
+        let (r, members) = match children.split_first() {
+            Some((clip, members)) if n.clips() => {
+                // The clipping path draws only the parts it paints as a clip.
+                let paint = clip.clip_paint();
+                if [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(|p| self.draws(p, r)) {
+                    return true;
+                }
+                let Some(shown) = clip.clip_box(Some(&self.symbols)).map(|b| b.intersect(r)).filter(|b| b.area() > 0.0) else {
+                    return false;
+                };
+                (shown, members)
+            }
+            _ => (r, children.as_slice()),
+        };
+        // Some effects of the layer or group draw where its members draw nothing.
+        members.iter().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members.iter().any(|c| self.covers(c, r)))
+    }
+
+    /// Does the box of `n`, or of an object in it, reach into `r`?
+    fn covers(&self, n: &Node, r: Rect) -> bool {
+        let mut any = false;
+        printed(n, &self.symbols, &mut |b| any |= overlaps(b, r));
+        any
+    }
+
+    /// Does the box of `n`, or what its effects paint past it, reach into `r`?
+    fn reaches(&self, n: &Node, r: Rect) -> bool {
+        use vectorcraft_effects::preview::{Measure, bounds_in_with};
+        let painted = || bounds_in_with(&self.symbols, n, Affine::IDENTITY, Measure { preview: true, glyphs: false });
+        self.covers(n, r) || (has_effects(n) && painted().is_some_and(|b| overlaps(b, r)))
+    }
+
+    /// Does the container's paint `ap` on `c` reach into `r`, including its brush art?
+    fn member_paint_reaches(&self, c: &Node, ap: &Appearance, reach: f64, r: Rect) -> bool {
+        if !c.visible || c.is_template() || c.is_guide() || matches!(c.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) {
+            return false;
+        }
+        match &c.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if !c.clips() => {
+                children.iter().any(|c| self.member_paint_reaches(c, ap, reach, r))
+            }
+            _ => c
+                .painted_by_container(ap, Some(&self.symbols))
+                .or_else(|| c.visual_bounds_with(&self.symbols))
+                .is_some_and(|b| overlaps(b.inflate(reach, reach), r)),
+        }
+    }
+
+    fn art_draws(&mut self, n: &Node) -> bool {
+        let Self { doc, brushes, left, .. } = self;
+        vectorcraft_effects::art_draws(doc, n, false, left, &mut |path, st, left| brushes.art_along(doc, path, st, left))
+    }
+
+    /// Do raster effects of the layer or group `n` draw where its art doesn't?
+    fn effects_draw(&mut self, n: &Node) -> bool {
+        vectorcraft_effects::raster_effects_draw(self.doc, n, false, &mut self.left, &mut |_, _, _| None)
+    }
 }
 
 /// The bounds of all the art that prints, with the brush art it paints. The box of a symbol
@@ -135,7 +273,8 @@ pub(crate) fn regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option
     };
     let mut out: Vec<(Option<usize>, Rect)> = picked.into_iter().filter_map(|i| Some((Some(i), doc.artboards.get(i)?.rect))).collect();
     if set.skip_blank {
-        out.retain(|(_, r)| has_art(doc, *r));
+        let mut blanks = Blanks::new(doc);
+        out.retain(|(_, r)| !blanks.is_blank(*r));
         if out.is_empty() {
             return Err(PdfError::BadSetting("nothing to print: every artboard picked is blank".into()));
         }

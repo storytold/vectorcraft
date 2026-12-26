@@ -20851,12 +20851,13 @@ See [Production Preflight](production-preflight.md) for the panel and coverage l
 File → Print lays the job out as a print-ready PDF, in which each page is a sheet of the chosen paper. The desktop app
 sends the PDF to the system's print service, and the web build opens the browser's print dialog on it. With PDF File
 picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?, format?}`
-returns `{pages, format, path | dataBase64, bytes, warnings}`. The reply from `print.preview {settings?, format?}`
-describes the layout without writing a file. It contains `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
+returns `{pages, format, path | dataBase64, bytes, warnings}`. The reply from `print.preview {settings?, format?,
+flattenerPreset?}` describes the layout without writing a file. It contains `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
 height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, rows, printed, tiles}] (document
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
 settings, layout: {settings, imageable}}`. Set `format` to `postscript` for PostScript setting notes. The default is `pdf`.
+`flattenerPreset` names the preset of a PostScript job as in `file.print`, and the warnings follow it.
 The preview's `layout.settings` records the resolved paper settings,
 and `layout.imageable` records the unprintable edges (`[left, top, right, bottom]` in points on the upright paper,
 or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
@@ -20979,11 +20980,12 @@ image that prints can't be decoded or isn't in the document. `file.print` also s
 prints left an image out because there was no memory to decode it. It doesn't say it of a JPEG whose data the
 PDF holds as it is, or of an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
 doesn't either without a flattener preset; with one, and in PostScript, it names them, and the hidden images of
-pattern tiles, without working out which images the flattener draws. The warnings of `file.print` and `print.preview`
-list what the job leaves out of the document or prints differently first (art outside the imageable area or type in a
-fallback font). Only the PostScript writer reports when it flattens transparency. Notes on settings follow. They
-describe an option not applied or applied another way, including halftone screens, fixed flatness, and copies per
-sheet that don't fit. Each kind keeps the order it is given in.
+pattern tiles, without working out which images the flattener draws. For PostScript separations with a preset
+that preserves overprints, it leaves out the overprinting colorized images that put no ink on the plates printed.
+The warnings of `file.print` and `print.preview` list what the job leaves out of the document or prints differently
+first (art outside the imageable area or type in a fallback font). Only the PostScript writer reports
+when it flattens transparency. Notes on settings follow. They describe an option not applied or applied another way,
+including halftone screens, fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
@@ -21005,6 +21007,10 @@ each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) a
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning. An image
 with partly transparent pixels, and at Level 2 one with fully clear pixels, is flattened with the art under it, as in
 EPS export.
+
+PostScript separations (`output.mode: "separations"`) make the plate of each ink first and flatten each plate by itself,
+so see-through spot art stays on the plate of its ink. A preset with `preserveOverprints: false` drops the overprints of
+the art, that of brushes included; `output.overprintBlack` still makes solid black overprint.
 
 PostScript separations apply brush overprint to symbol paints and colorized images in brush stamps. They warn when
 the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels

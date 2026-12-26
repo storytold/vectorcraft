@@ -313,7 +313,7 @@ fn lerp_freeform(a: &Freeform, b: &Freeform, t: f64, tc: f32) -> Option<Freeform
         opacity: lerp_f32(x.opacity, y.opacity, tc),
         spread: lerp_f32(x.spread, y.spread, tc),
     });
-    Some(Freeform { points: points.collect(), lines: near.lines.clone(), mode: near.mode })
+    Some(Freeform { points: points.collect(), lines: near.lines.clone(), mode: near.mode, clears_paper: near.clears_paper })
 }
 
 /// Unplaced gradient angle `a` (degrees) turned toward `b` by `t`, the shorter way round.

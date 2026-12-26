@@ -125,6 +125,12 @@ fn a_ps_path_prints_postscript_and_pdf_stays_the_default() {
     for bad in [json!({"format": "ps2"}), json!({"format": "postscript", "level": 1}), json!({"format": "postscript", "flattenerPreset": "nope"})] {
         assert!(matches!(s.execute("file.print", &bad), Err(EngineError::BadParams { .. })), "{bad}");
     }
+    for preset in [json!("nope"), json!(5)] {
+        for command in ["file.print", "print.preview"] {
+            let bad = json!({"format": "postscript", "flattenerPreset": preset});
+            assert!(matches!(s.execute(command, &bad), Err(EngineError::BadParams { .. })), "{command} {bad}");
+        }
+    }
 }
 
 #[test]

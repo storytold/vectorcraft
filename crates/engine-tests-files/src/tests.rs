@@ -70,6 +70,7 @@ mod place;
 mod placed_document;
 mod print;
 mod printadvanced;
+mod printplates;
 mod printppd;
 mod printpresets;
 mod printpreview;

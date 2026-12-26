@@ -317,6 +317,47 @@ fn plan_noting(
     }
 }
 
+/// Draw the overprinting art `nodes` of `plate`, a plate of PostScript separations
+/// ([`FlattenOptions::plate`]), over the ink it leaves as it is
+/// ([`vectorcraft_doc::overprint::darken_uneven_overprints`]). Brushed strokes do so as they are
+/// drawn ([`vectorcraft_doc::BrushPlate::drawn`]).
+fn darken_plate_nodes<'a>(plate: &Document, nodes: impl Iterator<Item = &'a mut Arc<Node>>) {
+    let brushes = BrushLookup::default();
+    for n in nodes {
+        vectorcraft_doc::overprint::darken_uneven_overprints(n, &plate.images, &|st| brushes.stroke(plate, st).is_some());
+    }
+}
+
+/// Do brushed strokes of `n`, art of `plate` after [`darken_plate_nodes`], overprint, or the art of
+/// its brushes, looked up in `brushes`? They show the ink under them as they are drawn.
+fn darkens_as_drawn(plate: &Document, brushes: &BrushLookup, n: &Node) -> bool {
+    let overprints = |st: &vectorcraft_doc::StrokeLayer| {
+        brushes.stroke(plate, st).is_some_and(|b| st.overprint || b.art().into_iter().any(vectorcraft_doc::overprint::any_overprints))
+    };
+    let mut found = false;
+    n.walk(&mut |n| {
+        found |= n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if overprints(st)));
+    });
+    found
+}
+
+/// [`darken_plate_nodes`] for art that is in no document.
+fn darkened_nodes(plate: &Document, nodes: Vec<Node>) -> Vec<Node> {
+    let mut nodes: Vec<Arc<Node>> = nodes.into_iter().map(Arc::new).collect();
+    darken_plate_nodes(plate, nodes.iter_mut());
+    nodes.into_iter().map(Arc::unwrap_or_clone).collect()
+}
+
+/// `plate` with the overprinting art of its layers, symbols and patterns darkened
+/// ([`darken_plate_nodes`]).
+fn darkened_plate(plate: &Document) -> Document {
+    let mut out = plate.clone();
+    let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
+    let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    darken_plate_nodes(plate, out.layers.iter_mut().chain(symbols).chain(tiles));
+    out
+}
+
 /// [`plan_noting`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and
 /// the objects flattened groups are composited over, each with the area the group's output covers.
 fn plan_keeping(
@@ -401,6 +442,23 @@ fn plan_keeping(
         swatches: vec![],
         output_regions: regions.map(<[Rect]>::to_vec),
     };
+    // On a plate, an overprint is no transparency by itself, so art that only overprints stays
+    // live. Where it flattens and leaves ink under it as it is, the art under it flattens too.
+    let mut joining = see_through.clone();
+    let (plain, art, baked) = if o.plate {
+        let mut drawn = darkened_plate(&baked);
+        drawn.brush_plate = drawn.brush_plate.as_ref().map(vectorcraft_doc::BrushPlate::drawn);
+        let plain = darkened_nodes(&baked, plain);
+        let brushes = BrushLookup::default();
+        // The parts of an overprinting gradient that leave ink are clear now.
+        joining
+            .iter_mut()
+            .zip(&plain)
+            .for_each(|(joins, n)| *joins |= reads_backdrop(n) || o.shows_transparency(&baked, n) || darkens_as_drawn(&baked, &brushes, n));
+        (plain, darkened_nodes(&baked, art), drawn)
+    } else {
+        (plain, art, baked)
+    };
     let shared_wrap = |g: &[usize]| shared_by_wrap_objects(g.iter().map(|&i| &plain[i]));
     let outlines = |g: &[usize]| {
         let (mut out, keeps_wrap) = (vec![], shared_wrap(g).is_some());
@@ -410,10 +468,11 @@ fn plan_keeping(
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
-    let groups = groups(src, roots, &plain, &reaches, &see_through, o)?;
+    let groups = groups(src, roots, &plain, &reaches, &joining, o)?;
     let tops: Vec<Vec<usize>> = groups.iter().filter(|g| o.in_layers && g.len() > 1).cloned().collect();
     // The fills of clipping paths go behind the art as the canvas shows them.
     let as_drawn = src.with_open_fills_hidden();
+    let as_drawn = if o.plate { std::borrow::Cow::Owned(darkened_plate(&as_drawn)) } else { as_drawn };
     let mut queue = if preserve_source_order {
         let blending: Vec<bool> = plain.iter().map(reads_backdrop).collect();
         split_placed_source_groups(src, roots, &reaches, &blending, groups)?
@@ -1713,6 +1772,11 @@ fn region_color<'a>(c: &mut Composer<'a>, elems: &'a [Elem], o: &FlattenOptions,
     Composited { inks: k.map(|k| planes_cmyk(rgb, k)), px, k, painted: alone[3] >= 0.5 / 255.0 }
 }
 
+/// The display color `rgb` of flat art as `o` writes it: gray ink on a plate, else working RGB.
+fn flat_color(rgb: [f32; 3], o: &FlattenOptions) -> Color {
+    if o.plate { Color::from_display_rgb_in(rgb, vectorcraft_color::cms::Model::Gray) } else { Color::from_display_rgb(rgb) }
+}
+
 /// The flat color of a region covered by `sources` (CMYK in a `cmyk` document).
 fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool) -> Filled {
     let mut c = Composer::new(sources);
@@ -1723,7 +1787,7 @@ fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool
     if !painted {
         return Filled::Nothing;
     }
-    let color = inks.map_or_else(|| Color::from_display_rgb([px[0], px[1], px[2]]), |[c, m, y, k]| Color::cmyk(c, m, y, k));
+    let color = inks.map_or_else(|| flat_color([px[0], px[1], px[2]], o), |[c, m, y, k]| Color::cmyk(c, m, y, k));
     original_or_process(c.top, color, px, k, o)
 }
 
@@ -1811,7 +1875,7 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
     if !painted || stops.iter().all(|(_, c)| c[4] < 0.5 / 255.0) {
         return Filled::Nothing;
     }
-    let color = |[a, b, c, d, _]: RampColor| if cmyk { Color::cmyk(a, b, c, d) } else { Color::from_display_rgb([a, b, c]) };
+    let color = |[a, b, c, d, _]: RampColor| if cmyk { Color::cmyk(a, b, c, d) } else { flat_color([a, b, c], o) };
     // Art over the gradient that hides it leaves one color.
     if let Some((_, first)) = stops.first().copied()
         && constant

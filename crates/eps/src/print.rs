@@ -308,9 +308,22 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
 /// Write the sheets `pages` in `order` (indices into `pages`; copies repeat them) as one
 /// PostScript file of `order.len()` pages. Each sheet is drawn once and repeated for its copies.
 pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<EpsOutput, String> {
+    print_preparing(pages, order, job, |_| Ok(None))
+}
+
+/// [`print()`] with each document of `pages` replaced by the one `prepare` makes of it, as a plate is
+/// by its flattened copy (`None`: it is drawn as it is). `prepare` takes the index of the first
+/// sheet that prints the document. The sheets that share a document are drawn together, and the
+/// prepared one is dropped before the next is made.
+pub fn print_preparing(
+    pages: &[PrintPage],
+    order: &[usize],
+    job: &PrintJob,
+    prepare: impl FnMut(usize) -> Result<Option<Document>, String>,
+) -> Result<EpsOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| print_inner(pages, order, job));
+    let (out, fallback) = with_lobe_fallback(|| print_inner(pages, order, job, prepare));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -319,11 +332,16 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
 }
 
 /// Write the PostScript print job and collect its warnings.
-fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<EpsOutput, String> {
+fn print_inner(
+    pages: &[PrintPage],
+    order: &[usize],
+    job: &PrintJob,
+    mut prepare: impl FnMut(usize) -> Result<Option<Document>, String>,
+) -> Result<EpsOutput, String> {
     if order.is_empty() {
         return Err("nothing to print".into());
     }
-    let mut drawn = Vec::with_capacity(pages.len());
+    let mut drawn = vec![String::new(); pages.len()];
     let mut custom: Vec<(String, [f32; 4])> = vec![];
     let mut warnings: Vec<String> = vec![];
     let mut has_image_arrays = false;
@@ -337,31 +355,42 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
             *p = true;
         }
     }
-    for (p, printed) in pages.iter().zip(printed) {
-        if !printed {
-            drawn.push(String::new());
-            continue;
+    // The printed sheets of each document, the documents in the order of their first sheets.
+    let mut sharing: Vec<(&Document, Vec<usize>)> = vec![];
+    for (i, (p, _)) in pages.iter().zip(printed).enumerate().filter(|(_, (_, printed))| *printed) {
+        match sharing.iter_mut().find(|(doc, _)| std::ptr::eq(*doc, p.doc)) {
+            Some((_, sheets)) => sheets.push(i),
+            None => sharing.push((p.doc, vec![i])),
         }
+    }
+    for (doc, sheets) in sharing {
+        let Some(first) = sheets.first() else { continue };
         vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
-        let (s, found) = sheet(p, job, fonts.as_ref())?;
-        for (face, gids) in used_glyphs(&found) {
-            used.entry(face).or_default().extend(gids);
-        }
-        for page in found {
-            has_image_arrays |= page.has_image_arrays;
-            for c in page.custom {
-                if !custom.iter().any(|(n, _)| *n == c.0) {
-                    custom.push(c);
+        let prepared = prepare(*first)?;
+        let doc = prepared.as_ref().unwrap_or(doc);
+        for i in sheets {
+            let (Some(p), Some(slot)) = (pages.get(i), drawn.get_mut(i)) else { continue };
+            vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+            let (s, found) = sheet(&PrintPage { doc, ..p.clone() }, job, fonts.as_ref())?;
+            for (face, gids) in used_glyphs(&found) {
+                used.entry(face).or_default().extend(gids);
+            }
+            for page in found {
+                has_image_arrays |= page.has_image_arrays;
+                for c in page.custom {
+                    if !custom.iter().any(|(n, _)| *n == c.0) {
+                        custom.push(c);
+                    }
+                }
+                for w in page.warnings {
+                    if !warnings.contains(&w) {
+                        warnings.push(w);
+                    }
                 }
             }
-            for w in page.warnings {
-                if !warnings.contains(&w) {
-                    warnings.push(w);
-                }
-            }
+            *slot = s;
+            vectorcraft_doc::cancel::progress_step("Drawing PostScript sheets");
         }
-        drawn.push(s);
-        vectorcraft_doc::cancel::progress_step("Drawing PostScript sheets");
     }
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     // A Complete job defines every glyph of each face it shows once, before the first page.

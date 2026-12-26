@@ -180,6 +180,25 @@ fn the_grid_is_clipped_to_the_path_and_takes_the_object_opacity() {
     assert!(near(r.pixel(50, 50), want, 6), "{:?} vs {want:?}", r.pixel(50, 50));
 }
 
+/// [`Freeform::clears_paper`] shows what lies below around a paper white point, on every ink plane,
+/// and nothing of it where there is ink.
+#[test]
+fn a_freeform_gradient_that_clears_paper_is_clear_only_at_paper_white() {
+    use crate::ink::Ink;
+    let mut f = pair(Color::gray(0.0), Color::gray(0.6));
+    f.points.iter_mut().for_each(|p| p.spread = 0.2);
+    let alphas = |f: &Freeform, ink| {
+        let grid = crate::freeform::rasterize(f, Rect::new(0.0, 0.0, 101.0, 101.0), 17, 17, ink);
+        [3, 8, 13].map(|col| grid.sample(col, 8).a)
+    };
+    for ink in [Ink::Display, Ink::Cmy, Ink::K] {
+        f.clears_paper = false;
+        assert_eq!(alphas(&f, ink), [255; 3], "{ink:?}");
+        f.clears_paper = true;
+        assert_eq!(alphas(&f, ink), [0, 255, 255], "{ink:?}");
+    }
+}
+
 #[test]
 fn unplaced_freeform_gradients_seed_points_on_the_box() {
     // Without points: the automatic ones, coloured white → black along the default stops.
