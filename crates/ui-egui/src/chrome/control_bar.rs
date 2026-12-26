@@ -8,6 +8,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
+use craft::ui::runtime::env::Label;
 use craft::ui::shell::{BarGrip, OptionsBarPlace};
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::NumberField;
@@ -691,7 +692,7 @@ fn object_name(app: &VectorcraftApp, anchors: AnchorControls) -> Option<(&'stati
 
 /// The Control bar's object label, `label`. For one selected image (`image`: Linked File or Embedded) it is a
 /// link, and a click opens the Links panel on the image with its Link Info.
-fn object_label(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, image: bool) {
+fn object_label(app: &mut VectorcraftApp, ui: &mut Ui, label: Label, image: bool) {
     if !image {
         Text::new(label).elide(Elide::End).show(ui);
     } else if crate::panels::option_link(label).show(ui).clicked() {
@@ -708,13 +709,24 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let count = st.selection.objects.len();
     let has_first = st.selection.objects.first().is_some_and(|id| st.doc.node(*id).is_some());
+    let show_count = app.session.prefs.show_selection_count_in_control_bar;
     if group_on(app, "snapping") {
         snapping_menu(app, ui);
     }
     let anchors = anchor_controls(app);
-    let (label, image) = match object_name(app, anchors) {
-        Some(named) => named,
-        None => (tl!(crate::panels::appearance::summary(app).map_or("No Selection", |s| s.label)), false),
+    let (label, image): (Label, bool) = match object_name(app, anchors) {
+        Some((name, image)) => (name.into(), image),
+        None => {
+            let summary = crate::panels::appearance::summary(app);
+            let name = tl!(summary.as_deref().map_or("No Selection", |s| s.label));
+            let selected = summary.as_deref().map_or(0, |s| s.count);
+            if show_count && selected > 1 {
+                let count = selected.to_string();
+                (crate::i18n::fmt(tl!("({count}) {name}"), &[("count", &count), ("name", name)]).into(), false)
+            } else {
+                (name.into(), false)
+            }
+        }
     };
     object_label(app, ui, label, image);
     // With the Artboard tool in use, the bar shows the active artboard's controls in place
