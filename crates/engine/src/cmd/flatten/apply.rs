@@ -1511,13 +1511,7 @@ fn layer_state(d: &Document, id: NodeId) -> (bool, bool, bool) {
 /// them and the objects under them, or those over the fills of other clipping paths and the others
 /// ([`over_fills_and_apart`]). `None` when the group can leave them, or every object is inside them.
 /// `reaches` gives where each of `roots` can paint, and `layered` holds objects that keep their layer.
-fn inside_and_under(
-    src: &Document,
-    roots: &[NodeId],
-    reaches: &[Option<Rect>],
-    g: &[usize],
-    layered: &[NodeId],
-) -> Option<(Vec<usize>, Vec<usize>)> {
+fn inside_and_under(src: &Document, roots: &[NodeId], reaches: &[Option<Rect>], g: &[usize], layered: &[NodeId]) -> Option<(Vec<usize>, Vec<usize>)> {
     if !clips_count() || g.len() < 2 {
         return None;
     }
