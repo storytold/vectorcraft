@@ -1,6 +1,6 @@
 //! Width points, Liquify, Puppet Warp and Perspective Grid commands and tools.
 
-use craft_geom::{PathData, Point, Rect, Shape};
+use craft_geom::{PathData, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
@@ -853,6 +853,233 @@ fn rectangle_tool_draws_in_perspective_on_the_active_plane() {
     assert!(ys.iter().any(|y| (y - 320.0).abs() > 0.5 && (y - 400.0).abs() > 0.5), "{ys:?}");
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.doc().unwrap().doc.node(id).is_none());
+}
+
+/// Where a drag starts on each plane of the two-point grid, away from the horizon.
+const PLANE_PRESSES: [(Plane, Point); 3] =
+    [(Plane::Left, Point::new(300.0, 320.0)), (Plane::Right, Point::new(500.0, 320.0)), (Plane::Ground, Point::new(400.0, 480.0))];
+
+/// The four diagonal directions of a drag.
+const DIAGONALS: [Vec2; 4] = [Vec2::new(50.0, 40.0), Vec2::new(-50.0, 40.0), Vec2::new(-50.0, -40.0), Vec2::new(50.0, -40.0)];
+
+/// A session with the two-point grid showing, `plane` active and Snap to Grid off.
+fn on_unsnapped_plane(plane: Plane) -> Session {
+    let mut s = session();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    s.execute("perspective.plane.set", &json!({"plane": plane.id()})).unwrap();
+    s.execute("perspective.grid.snap", &json!({"on": false})).unwrap();
+    s
+}
+
+/// Drag `tool` from `from` to `to` on the active plane; the path it drew there.
+fn drag_on_plane(s: &mut Session, tool: &str, from: Point, to: Point) -> PathData {
+    let mid = from.midpoint(to);
+    gesture(s, tool, &[(from.x, from.y), (mid.x, mid.y), (to.x, to.y), (to.x, to.y)], Mods::default());
+    assert_eq!(s.journal.last().unwrap().0, "perspective.draw", "{tool}");
+    let id = *s.doc().unwrap().selection.objects.last().unwrap();
+    let g = grid(s);
+    assert_eq!(g.attached_plane(id), Some(g.plane), "{tool}");
+    path(s, id)
+}
+
+/// Whether the first two anchors of `p` are at `from` and `to`.
+fn runs_between(p: &PathData, from: Point, to: Point) -> bool {
+    let a = &p.subpaths[0].anchors;
+    close(a[0].p, from, 1e-6) && close(a[1].p, to, 1e-6)
+}
+
+/// A line or an arc dragged out on a plane starts at the press and ends at the pointer whichever
+/// way the drag goes. The arc still lies on the plane: it leaves the press along the plane's
+/// horizontal axis, toward the pointer's side.
+#[test]
+fn lines_and_arcs_drawn_in_perspective_end_at_the_pointer_in_every_direction() {
+    for (plane, from) in PLANE_PRESSES {
+        for d in DIAGONALS {
+            let to = from + d;
+            let line = drag_on_plane(&mut on_unsnapped_plane(plane), "lineSegment", from, to);
+            assert!(runs_between(&line, from, to), "line on {plane:?} by {d:?}: {line:?}");
+            let mut s = on_unsnapped_plane(plane);
+            let arc = drag_on_plane(&mut s, "arc", from, to);
+            assert!(runs_between(&arc, from, to), "arc on {plane:?} by {d:?}: {arc:?}");
+            let g = grid(&s);
+            let flat = |p: Point| g.to_plane(plane, p).unwrap();
+            let (base, run) = (flat(arc.subpaths[0].anchors[0].h_out) - flat(from), flat(to) - flat(from));
+            assert!(base.y.abs() < 1e-6 && base.x * run.x > 0.0, "arc on {plane:?} by {d:?} leaves along {base:?}, not toward {run:?}");
+        }
+    }
+}
+
+/// A line that Shift keeps level or upright on the page lies along the plane's own axis from the
+/// press, whichever way it is dragged, and reaches as far along that axis as the pointer.
+#[test]
+fn level_and_upright_lines_drawn_in_perspective_lie_along_the_plane_from_the_press() {
+    for (plane, from) in PLANE_PRESSES {
+        for d in [Vec2::new(50.0, 0.0), Vec2::new(-50.0, 0.0), Vec2::new(0.0, -40.0)] {
+            let mut s = on_unsnapped_plane(plane);
+            let to = from + d;
+            let line = json!({"command": "shape.line", "params": {"x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y}});
+            let r = s.execute("perspective.draw", &line).unwrap();
+            let p = path(&s, NodeId(r["id"].as_u64().unwrap()));
+            let g = grid(&s);
+            let flat = |q: Point| g.to_plane(plane, q).unwrap();
+            let (a, b) = (flat(from), flat(to));
+            let end = g.to_page(plane, if d.y == 0.0 { Point::new(b.x, a.y) } else { Point::new(a.x, b.y) }).unwrap();
+            assert!(runs_between(&p, from, end), "{plane:?} by {d:?}: {p:?}, not to {end:?}");
+        }
+    }
+}
+
+/// A Line Segment drag with Shift held, a little off level, starts at the press and lies along the
+/// plane's horizontal axis.
+#[test]
+fn a_shift_dragged_line_in_perspective_lies_along_the_plane() {
+    for (plane, from) in [PLANE_PRESSES[0], PLANE_PRESSES[1]] {
+        let mut s = on_unsnapped_plane(plane);
+        let shift = Mods { shift: true, ..Mods::default() };
+        gesture(&mut s, "lineSegment", &[(from.x, from.y), (from.x - 25.0, from.y + 2.0), (from.x - 50.0, from.y + 3.0)], shift);
+        let p = path(&s, *s.doc().unwrap().selection.objects.last().unwrap());
+        let g = grid(&s);
+        let run = g.to_plane(plane, p.subpaths[0].anchors[1].p).unwrap() - g.to_plane(plane, from).unwrap();
+        assert!(close(p.subpaths[0].anchors[0].p, from, 1e-6), "{plane:?}: {p:?}");
+        assert!(run.y.abs() < 1e-6 && run.x.abs() > 1.0, "{plane:?}: {run:?}");
+    }
+}
+
+/// An arc dragged exactly level or upright on the page is a straight line, and unlike such a line it
+/// still ends at the pointer.
+#[test]
+fn a_level_or_upright_arc_drawn_in_perspective_ends_at_the_pointer() {
+    for (plane, from) in PLANE_PRESSES {
+        for d in [Vec2::new(50.0, 0.0), Vec2::new(-50.0, 0.0), Vec2::new(0.0, -40.0)] {
+            let mut s = on_unsnapped_plane(plane);
+            let to = from + d;
+            let arc = json!({"command": "shape.arc", "params": {"x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y}});
+            let r = s.execute("perspective.draw", &arc).unwrap();
+            let p = path(&s, NodeId(r["id"].as_u64().unwrap()));
+            assert!(runs_between(&p, from, to), "{plane:?} by {d:?}: {p:?}, not to {to:?}");
+        }
+    }
+}
+
+/// With a Constrain Angle an arc in perspective still runs from the press to the pointer, and
+/// leaves the press along the plane's horizontal turned by that angle, for a small angle too.
+#[test]
+fn an_arc_drawn_in_perspective_follows_the_plane_turned_by_the_constrain_angle() {
+    for (plane, from) in PLANE_PRESSES {
+        for d in DIAGONALS {
+            for angle in [1.0, 30.0] {
+                let mut s = on_unsnapped_plane(plane);
+                s.execute("prefs.set", &json!({"key": "constrainAngle", "value": angle})).unwrap();
+                let to = from + d;
+                let arc = drag_on_plane(&mut s, "arc", from, to);
+                assert!(runs_between(&arc, from, to), "{plane:?} by {d:?} at {angle}: {arc:?}");
+                let g = grid(&s);
+                let base = g.to_plane(plane, arc.subpaths[0].anchors[0].h_out).unwrap() - g.to_plane(plane, from).unwrap();
+                let turn = base.y.abs().atan2(base.x.abs()).to_degrees();
+                assert!((turn - angle).abs() < 1e-6, "{plane:?} by {d:?} at {angle}: leaves at {turn}");
+            }
+        }
+    }
+}
+
+/// An arc dragged along one of the axes that a Constrain Angle of 45° turns is a straight line, and
+/// runs from the press to the pointer too, on every plane.
+#[test]
+fn an_arc_drawn_in_perspective_along_a_turned_axis_ends_at_the_pointer() {
+    for (plane, from) in PLANE_PRESSES {
+        for d in [Vec2::new(40.0, 40.0), Vec2::new(-40.0, 40.0), Vec2::new(-40.0, -40.0), Vec2::new(40.0, -40.0)] {
+            let mut s = on_unsnapped_plane(plane);
+            s.execute("prefs.set", &json!({"key": "constrainAngle", "value": 45})).unwrap();
+            let to = from + d;
+            let arc = drag_on_plane(&mut s, "arc", from, to);
+            assert!(runs_between(&arc, from, to), "{plane:?} by {d:?}: {arc:?}");
+        }
+    }
+}
+
+/// With Snap to Grid, each end of a line dragged up and to the right moves onto the gridlines
+/// within a quarter cell of it, and stays put on an axis with none that near.
+#[test]
+fn a_line_drawn_in_perspective_snaps_each_end_to_the_grid() {
+    let (from, to) = (Point::new(300.0, 320.0), Point::new(350.0, 280.0));
+    let mut s = on_unsnapped_plane(Plane::Left);
+    s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
+    let p = drag_on_plane(&mut s, "lineSegment", from, to);
+    let g = grid(&s);
+    let cells = |q: Point| g.to_plane(Plane::Left, q).unwrap().to_vec2() / g.cell;
+    let (a, b) = (cells(p.subpaths[0].anchors[0].p), cells(p.subpaths[0].anchors[1].p));
+    // The press is by the seventh gridline across; the pointer by the third across and seventh up.
+    assert!((a - Vec2::new(7.0, cells(from).y)).hypot() < 1e-6, "{a:?}");
+    assert!((b - Vec2::new(3.0, 7.0)).hypot() < 1e-6, "{b:?}");
+}
+
+/// Draw the shape command `command` with `params` on the left plane with Snap to Grid; its anchors
+/// in cells of the plane.
+fn snapped_cells(command: &str, params: Value) -> Vec<Vec2> {
+    let mut s = on_unsnapped_plane(Plane::Left);
+    s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
+    let r = s.execute("perspective.draw", &json!({"command": command, "params": params})).unwrap();
+    let g = grid(&s);
+    let p = path(&s, NodeId(r["id"].as_u64().unwrap()));
+    p.subpaths[0].anchors.iter().map(|a| g.to_plane(Plane::Left, a.p).unwrap().to_vec2() / g.cell).collect()
+}
+
+/// The page point `u` cells across and `v` cells up the left plane.
+fn left_cell(u: f64, v: f64) -> Point {
+    let g = grid(&on_unsnapped_plane(Plane::Left));
+    g.to_page(Plane::Left, Point::new(u * g.cell, v * g.cell)).unwrap()
+}
+
+/// With Snap to Grid, a line drawn with both ends by one intersection of the gridlines keeps its
+/// extent along its longer axis instead of shrinking to a point, a level one and an upright one
+/// too, and the closer end lands on the gridline.
+#[test]
+fn a_short_line_drawn_in_perspective_by_one_intersection_keeps_its_length() {
+    let line = |a: Point, b: Point| {
+        let c = snapped_cells("shape.line", json!({"x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y}));
+        (c[0], c[1])
+    };
+    let near = |a: Vec2, u: f64, v: f64| (a - Vec2::new(u, v)).hypot() < 1e-6;
+    let from = left_cell(7.1, 5.1);
+    let (a, b) = line(from, left_cell(6.95, 5.05));
+    assert!(near(a, 7.15, 5.0) && near(b, 7.0, 5.0), "slanted: {a:?} {b:?}");
+    let (a, b) = line(from, Point::new(left_cell(6.95, 5.1).x, from.y));
+    assert!(near(a, 7.15, 5.0) && near(b, 7.0, 5.0), "level: {a:?} {b:?}");
+    let (a, b) = line(from, Point::new(from.x, left_cell(7.1, 4.95).y));
+    assert!(near(a, 7.0, 5.15) && near(b, 7.0, 5.0), "upright: {a:?} {b:?}");
+}
+
+/// With Snap to Grid, a rectangle and an arc drawn with both corners by one intersection of the
+/// gridlines keep their size on the plane on both axes instead of being flattened.
+#[test]
+fn a_small_shape_drawn_in_perspective_by_one_intersection_keeps_its_size() {
+    let (from, to) = (left_cell(7.1, 5.1), left_cell(6.95, 4.95));
+    let (w, h) = (to.x - from.x, to.y - from.y);
+    assert!(w > 0.0 && h > 0.0, "from the top left to the bottom right of the page: {w} by {h}");
+    let rect = snapped_cells("shape.rectangle", json!({"x": from.x, "y": from.y, "width": w, "height": h}));
+    let arc = snapped_cells("shape.arc", json!({"x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y}));
+    for (name, anchors) in [("rectangle", rect), ("arc", arc)] {
+        let span = |of: fn(&Vec2) -> f64| {
+            let v = anchors.iter().map(of);
+            (v.clone().fold(f64::INFINITY, f64::min), v.fold(f64::NEG_INFINITY, f64::max))
+        };
+        let ((u0, u1), (v0, v1)) = (span(|a| a.x), span(|a| a.y));
+        assert!((u0 - 7.0).abs() < 1e-6 && (u1 - 7.15).abs() < 1e-6, "{name}: {u0} to {u1} across");
+        assert!((v0 - 5.0).abs() < 1e-6 && (v1 - 5.15).abs() < 1e-6, "{name}: {v0} to {v1} up");
+    }
+}
+
+/// A line with one end beyond the plane's horizon is refused, and nothing is drawn.
+#[test]
+fn a_line_to_beyond_the_horizon_is_refused_in_perspective() {
+    let mut s = on_unsnapped_plane(Plane::Ground);
+    let before = history(&s);
+    let objects = s.doc().unwrap().doc.clone();
+    let line = json!({"command": "shape.line", "params": {"x1": 400, "y1": 480, "x2": 450, "y2": 200}});
+    let e = s.execute("perspective.draw", &line).unwrap_err();
+    assert!(e.to_string().contains("horizon"), "{e}");
+    assert_eq!(history(&s), before);
+    assert_eq!(s.doc().unwrap().doc, objects);
 }
 
 /// Draw in Perspective refuses a `snap` given as text or as another value that is not true or false

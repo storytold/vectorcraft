@@ -2553,6 +2553,35 @@ fn shifted_grid_letters_during_a_drag_go_to_the_grid_tool() {
     }
 }
 
+/// Headless `press_key` gives the Paintbrush a plain `]`, which steps the stroke weight, and runs Bring Forward for
+/// Cmd+].
+#[test]
+fn brackets_step_the_paintbrush_weight_and_with_cmd_arrange() {
+    let mut s = server();
+    let square = json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50});
+    let r = call(&mut s, 1, "draw_shape", square);
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let weight = |s: &mut Server, id: u64| {
+        let r = call(s, id, "run_command", json!({"command": "appearance.newArt", "params": {}}));
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        let items = v["appearance"]["items"].as_array().unwrap().clone();
+        items.iter().find(|item| item["kind"] == "stroke").and_then(|item| item["width"].as_f64()).unwrap_or_else(|| panic!("{v}"))
+    };
+    let before = weight(&mut s, 3);
+    let r = call(&mut s, 4, "press_key", json!({"key": "]"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let stepped = weight(&mut s, 5);
+    assert!(stepped > before, "{before} to {stepped}");
+    let r = call(&mut s, 6, "press_key", json!({"key": "]", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.arrange.bringForward", "{r}");
+    // No shortcut is bound to Ctrl+] alone, and the idle tool does not take it either.
+    let r = call(&mut s, 7, "press_key", json!({"key": "]", "mods": {"ctrl": true}}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(weight(&mut s, 8), stepped);
+}
+
 /// A number key with the Paintbrush and a Bristle brush sets the brush's paint opacity, and with Cmd
 /// it still runs the command bound to it (Cmd+3 hides the selection).
 #[test]

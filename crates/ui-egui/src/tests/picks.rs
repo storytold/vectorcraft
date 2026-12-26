@@ -486,7 +486,7 @@ fn a_replace_files_question_runs_its_command_under_the_access_it_was_asked_with(
     let there = [inside.join("Art.svg").to_string_lossy().into_owned()];
     file_access::confine(roots.as_ref(), || {
         file_asks::as_automated(&mut app, true, |app| {
-            crate::dialogs::confirm::ask_replace_files(app, doc, &there, &[], "file.open", json!({ "path": elsewhere }));
+            crate::dialogs::confirm::ask_replace_files(app, doc, &there, &[], "", "file.open", json!({ "path": elsewhere }));
         })
     });
     assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(there.to_vec()));

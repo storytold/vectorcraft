@@ -19,6 +19,8 @@
 //!   no spot ink; a colorized image takes its color's plates, as a fill of it does. Opaque
 //!   colorized images apply each sample's darkness to their source color before mapping plates. An image
 //!   placed from a DCS file shows its own plates, spot plates included ([`plates_shown`]).
+//!   A spot ink that only a placed file has shows on a plate of its own, as printed separations
+//!   write it ([`placed_plates`]).
 //! * **Overprint Preview** (and Separations Preview, which implies it): fills and strokes that
 //!   overprint ([`vectorcraft_doc::FillLayer::overprint`], characters' too) are drawn with
 //!   Darken, which approximates their inks printing over the inks below: a zero ink lets the
@@ -28,18 +30,21 @@
 //! [`crate::RenderOptions`] with [`active_proof`] and [`overprint_preview_on`].
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
+use vectorcraft_brush::serde_json::{Map, Value};
 use vectorcraft_color::cms::{self, Cms, CmykLut, PROCESS_PLATES, ProofLut, lab};
 pub use vectorcraft_color::cms::{Intent, ProofSetup, ProofTarget};
 use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
 pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plates, spot_color};
-use vectorcraft_doc::inks::{StopPlates, map_node_inks, stop_inks};
+use vectorcraft_doc::inks::{StopPlates, map_node_inks, node_blends_on_spot_ink, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
+pub use vectorcraft_doc::placed_document::PlacedFiles;
+use vectorcraft_doc::placed_document::{PlacedInputs, PlacedSources, reads_revision};
 use vectorcraft_doc::symbol_overrides::changed_parts;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
@@ -67,6 +72,172 @@ pub(crate) fn document_separations(doc: &Document, opts: &RenderOptions) -> Opti
         visible.retain(|name| available(name));
     }
     Some(adjusted)
+}
+
+/// A plate list and the state of the placed files when it was collected.
+pub struct PlacedPlates {
+    pub plates: Vec<Plate>,
+    /// False if a placed file could not be read or was past the limits on nested files.
+    pub complete: bool,
+    /// The placed files that could not be read.
+    unread: Vec<String>,
+    reads: u64,
+    sources: PlacedSources,
+}
+
+impl PlacedPlates {
+    /// Whether every preview-only source had its full bytes available at the end of the scan.
+    pub fn has_full_bytes(&self) -> bool {
+        self.sources.has_full_bytes()
+    }
+
+    /// Which placed files could not be read, and which preview-only sources had their full bytes
+    /// available: it changes when a file read later draws in place of its preview, also when it adds
+    /// no plate.
+    pub fn read_state(&self) -> (Vec<String>, Vec<bool>) {
+        (self.unread.clone(), self.sources.cached())
+    }
+
+    /// Whether the list still reflects the placed files for the same document and scan mode.
+    pub fn is_current(&self) -> bool {
+        placed_scan_is_current(self.reads, self.complete, &self.sources)
+    }
+}
+
+fn placed_scan_is_current(reads: u64, complete: bool, sources: &PlacedSources) -> bool {
+    // A complete scan survives parsed-file eviction while its preview-only sources still have the same bytes available.
+    reads == reads_revision() || (complete && sources.unchanged())
+}
+
+/// The plates of `doc` with those of the spot inks that only its placed `files` have, as printed
+/// separations list them. A name is one ink: the document's swatch of that name defines it, else that
+/// of the first file read. When that swatch is a process color there is no spot plate of the name.
+pub fn placed_plates(doc: &Document, files: PlacedFiles) -> PlacedPlates {
+    let reads = reads_revision();
+    if doc.images.is_empty() {
+        return PlacedPlates { plates: plates(doc), complete: true, unread: Vec::new(), reads, sources: PlacedSources::default() };
+    }
+    if files == PlacedFiles::Read && !doc.may_show_placed_reads() {
+        return PlacedPlates { plates: plates(doc), complete: false, unread: Vec::new(), reads, sources: PlacedSources::default() };
+    }
+    let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(files);
+    let plates = if found.swatches.is_empty() {
+        plates(doc)
+    } else {
+        let mut joined = doc.clone();
+        joined.swatches.extend(found.swatches);
+        plates(&joined)
+    };
+    PlacedPlates { plates, complete: found.complete, unread: found.unread, reads, sources: found.sources }
+}
+
+/// The swatches of a document drawn with Separations Preview joined with those of its placed files
+/// ([`Document::placed_swatches`]), kept from frame to frame with what they were made from.
+pub(crate) struct PlacedInks {
+    /// The art, brushes and swatches of the document.
+    roots: Vec<Arc<Node>>,
+    library: Shared<Map<String, Value>>,
+    own: Shared<Vec<Swatch>>,
+    groups: Shared<Vec<SwatchGroup>>,
+    /// The images and kept reads the placed files came from.
+    inputs: PlacedInputs,
+    /// The placed-file cache revision before the swatch scan.
+    reads: u64,
+    complete: bool,
+    sources: PlacedSources,
+    /// `None` when the placed files bring no swatch.
+    joined: Option<Shared<Vec<Swatch>>>,
+}
+
+impl PlacedInks {
+    fn is_of(&self, doc: &Document) -> bool {
+        Shared::ptr_eq(&self.own, &doc.swatches)
+            && Shared::ptr_eq(&self.groups, &doc.swatch_groups)
+            && Shared::ptr_eq(&self.library, &doc.unknown)
+            && self.roots.iter().map(Arc::as_ptr).eq(doc.art_roots().map(Arc::as_ptr))
+            && self.inputs.are_of(doc)
+            && placed_scan_is_current(self.reads, self.complete, &self.sources)
+    }
+}
+
+/// `doc` as Separations Preview draws it, with the swatches of its placed files after its own
+/// ([`placed_plates`]); `None` when they bring none or the preview is off. The files are read as
+/// the canvas reads them to draw them.
+pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut Option<PlacedInks>) -> Option<Document> {
+    if doc.images.is_empty() || opts.proof.as_ref().is_none_or(|proof| proof.separations.is_none()) {
+        *kept = None;
+        return None;
+    }
+    if kept.as_ref().is_none_or(|k| !k.is_of(doc)) {
+        let reads = reads_revision();
+        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(PlacedFiles::Drawn);
+        let joined = (!found.swatches.is_empty()).then(|| {
+            let mut all = doc.swatches.clone();
+            all.extend(found.swatches);
+            // The same swatches as before keep their allocation, which the art and tables made from
+            // them are compared by.
+            kept.as_ref().and_then(|k| k.joined.clone()).filter(|was| *was == all).unwrap_or(all)
+        });
+        *kept = Some(PlacedInks {
+            roots: doc.art_roots().cloned().collect(),
+            library: doc.unknown.clone(),
+            own: doc.swatches.clone(),
+            groups: doc.swatch_groups.clone(),
+            inputs: doc.placed_inputs(),
+            reads,
+            complete: found.complete,
+            sources: found.sources,
+            joined,
+        });
+    }
+    let swatches = kept.as_ref()?.joined.clone()?;
+    let mut joined = doc.clone();
+    joined.swatches = swatches;
+    Some(joined)
+}
+
+/// Whether Separations Preview draws `new` with other swatches of placed files than `old`, the
+/// document before an edit of its art: a file placed or removed can redefine an ink that the other
+/// placed files use too.
+pub(crate) fn placed_inks_changed(old: &Document, new: &Document, opts: &RenderOptions) -> bool {
+    let swatches = |doc: &Document| vectorcraft_brush::with_placed_brushes(doc).placed_swatches(PlacedFiles::Drawn).swatches;
+    opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some())
+        && (!old.images.is_empty() || !new.images.is_empty())
+        && swatches(old) != swatches(new)
+}
+
+/// The swatches a placed file is separated with in the document that shows it.
+#[derive(PartialEq)]
+pub(crate) struct HostInks {
+    swatches: Shared<Vec<Swatch>>,
+    groups: Shared<Vec<SwatchGroup>>,
+    spot_use_lab: bool,
+}
+
+impl HostInks {
+    pub(crate) fn of(host: &Document) -> Self {
+        Self { swatches: host.swatches.clone(), groups: host.swatch_groups.clone(), spot_use_lab: host.spot_use_lab }
+    }
+
+    /// `file`, the document of a placed file, with these swatches and those of its own whose name
+    /// none of these has: a color linked to a name prints on the plate of the spot swatch that the
+    /// document showing the file has under that name. When that swatch is a process color, the color
+    /// separates as it is stored ([`inks`]), as in printed separations.
+    pub(crate) fn applied_to(&self, file: &Document) -> Document {
+        let own = {
+            let held = self.swatches.iter().chain(self.groups.iter().flat_map(|g| &g.swatches));
+            let mut names: HashSet<&str> = held.map(|w| w.name.as_str()).chain([vectorcraft_color::swatch::REGISTRATION]).collect();
+            file.swatches_iter().filter(|w| names.insert(w.name.as_str())).cloned().collect::<Vec<_>>()
+        };
+        let mut doc = file.clone();
+        doc.swatches = self.swatches.clone();
+        if !own.is_empty() {
+            doc.swatches.extend(own);
+        }
+        doc.swatch_groups = self.groups.clone();
+        doc.spot_use_lab = self.spot_use_lab;
+        doc
+    }
 }
 
 /// Whether the frame is showing a single plate in ink color.
@@ -303,6 +474,30 @@ pub(crate) fn opaque_tint_table(doc: &Document, paint: &Paint, proof: &ProofSetu
 pub(crate) fn effect_color(doc: &Document, opts: &RenderOptions, color: Color) -> Color {
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| Some((p, p.separations.as_deref()?))) else { return color };
     plate_color(doc, &cms::active(), proof, visible, &color, None, None)
+}
+
+/// Whether Separations Preview shows spot plates alone, where art blends with the modes of spot
+/// inks, as print makes a spot plate. With a process plate visible the inks show as one picture,
+/// which keeps the modes of the art.
+pub(crate) fn shows_spot_plates_alone(opts: &RenderOptions) -> bool {
+    opts.proof.as_ref().and_then(|p| p.separations.as_deref()).is_some_and(spot_plates_alone)
+}
+
+/// [`shows_spot_plates_alone`] of the `visible` plates.
+fn spot_plates_alone(visible: &[String]) -> bool {
+    !visible.is_empty() && visible.iter().all(|plate| !PROCESS_PLATES.contains(&plate.as_str()))
+}
+
+/// Give `n` and its members, art made after the document was prepared, the blending modes that spot
+/// inks blend with ([`node_blends_on_spot_ink`]). The members of an object that an effect draws in
+/// their own colors keep theirs, as in [`prepare_node`].
+pub(crate) fn blend_generated_on_spot_plates(n: &mut Node) {
+    node_blends_on_spot_ink(n, &crate::fx::effects_in_source_colors);
+    if !crate::fx::draws_from_whole_color(&n.appearance.effects) {
+        for child in n.children_mut().into_iter().flatten() {
+            blend_generated_on_spot_plates(Arc::make_mut(child));
+        }
+    }
 }
 
 /// Separate vector colors generated after the document was prepared, such as COLR glyph layers.
@@ -774,7 +969,8 @@ impl PartialEq for Plates {
 
 /// What [`prepare`] does to the fills and strokes of each node: overprinting ones darken
 /// ([`darken_overprints`]), and with Separations Preview every color shows as the visible plates
-/// print it ([`plate_color`]).
+/// print it ([`plate_color`]), with the blending modes of spot inks where only those show
+/// ([`How::blend_on_spot_plates`]).
 struct How<'a> {
     doc: &'a Document,
     discard_white: &'a DiscardWhite,
@@ -783,6 +979,14 @@ struct How<'a> {
 }
 
 impl How<'_> {
+    /// With Separations Preview showing spot plates alone, give `n` the blending modes that spot
+    /// inks blend with ([`shows_spot_plates_alone`], [`node_blends_on_spot_ink`]).
+    fn blend_on_spot_plates(&self, n: &mut Arc<Node>) {
+        if self.plates.is_some_and(|(.., visible)| spot_plates_alone(visible)) {
+            node_blends_on_spot_ink(Arc::make_mut(n), &crate::fx::effects_in_source_colors);
+        }
+    }
+
     /// Whether [`Self::apply`] can change `n`: with Separations Preview any node, else a node with
     /// an overprinting fill or stroke, or a colorized image whose color overprints.
     fn changes(&self, n: &Node) -> bool {
@@ -809,6 +1013,8 @@ impl How<'_> {
     /// their own colors before Separations Preview maps them to the visible plates; the renderer
     /// darkens the others.
     fn apply(&self, a: &mut Arc<Node>) {
+        // First: an overprint whose mode becomes Normal darkens as any other.
+        self.blend_on_spot_plates(a);
         darken_overprints(a, self.discard_white, &self.doc.images);
         // A transparent Bitmap's cutoff and the filters that redraw the art from its tones use the
         // source paint, before mapping it to visible plates.
@@ -961,6 +1167,7 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     if how.plates.is_some() && crate::fx::draws_from_whole_color(&n.appearance.effects) {
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
         let mut source = Arc::new(Node::clone(n));
+        how.blend_on_spot_plates(&mut source);
         darken_overprints(&mut source, how.discard_white, &how.doc.images);
         return source;
     }

@@ -330,6 +330,8 @@ fn for_drawing(mut doc: Document, art: Node) -> (Document, Node) {
 /// draw the placed documents in it, whose files can place others.
 pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     let _drawing = Drawing::enter()?;
+    // The document model keeps what is read, its type as measured here: in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     #[cfg(test)]
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
     let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
@@ -1181,7 +1183,7 @@ fn replace_placed(d: &mut Document, out: Node, dimensions: bool) -> Result<()> {
         return Ok(());
     }
     let dimension = dimensions || out.extras().dimension.is_some();
-    // Document::reid clears connectors in ordinary descendants. The root keeps its extras.
+    // Document::reid_connector_parts notes the connectors in the copied art. The root keeps its extras.
     let connector = out.extras().connector.is_some();
     *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     d.dimensions |= dimension;
