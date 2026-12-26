@@ -13317,11 +13317,22 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
                  /FillStyle : 0 O\n{paint}0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n"
             )
         });
+        let mut stroke = format!(
+            "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n\
+             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+             1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n"
+        );
+        // A stroke's opacity is in a filter beside it.
+        if opacity != 1 {
+            stroke = format!(
+                "/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}\
+                 /BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                 /BlendStyle : 0 {opacity} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n"
+            );
+        }
         let edge = format!(
             "/KnownStyle :\n(Edge) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{effect}\
-             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n\
-             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 {opacity} 0 0 0 Xy\n0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
-             1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}\
              /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{under};\n /Part ,\n;\n"
         );
         read_type(edge, look)

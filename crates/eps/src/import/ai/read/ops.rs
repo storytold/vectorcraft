@@ -1637,19 +1637,19 @@ fn tick(vals: &[V]) -> Option<(Affine, Rect, String)> {
 /// look's fills alone (type keeps taking it from either). `moved` gets each gradient and pattern that
 /// the look also places elsewhere than its first placement, as the topmost of them has it. A compound
 /// path draws with its own paint, so the paints its members were read with are left out, as are the
-/// objects that aren't `drawn`.
+/// objects that aren't `drawn` and the fills and strokes that aren't `painted`.
 fn placed_paints(
     look: &Node,
     out: &mut HashMap<String, Paint>,
     moved: &mut HashMap<String, Paint>,
     fill_patterns: bool,
-    drawn: &dyn Fn(&Node) -> bool,
+    (drawn, painted): (&dyn Fn(&Node) -> bool, &dyn Fn(&AppearanceItem) -> bool),
     depth: usize,
 ) {
     if depth > MAX_DEPTH || !drawn(look) {
         return;
     }
-    for item in &look.appearance.items {
+    for item in look.appearance.items.iter().filter(|i| painted(i)) {
         let key = match item.paint() {
             Paint::Gradient(g) => g.swatch.clone(),
             Paint::Pattern { pattern, .. } if item.is_fill() || !fill_patterns => Some(format!("{PATTERN_KEY}{pattern}")),
@@ -1676,8 +1676,13 @@ fn placed_paints(
         return;
     }
     for c in look.children().into_iter().flatten() {
-        placed_paints(c, out, moved, fill_patterns, drawn, depth + 1);
+        placed_paints(c, out, moved, fill_patterns, (drawn, painted), depth + 1);
     }
+}
+
+/// Is fill or stroke `item` shown, with an opacity above 0?
+fn item_shows(item: &AppearanceItem) -> bool {
+    item.visible() && item.opacity() > 0.0
 }
 
 /// Do placed gradients `a` and `b` lie at the same place, within what the file's numbers round to (a
@@ -2185,7 +2190,8 @@ fn only_images(look: &Node, depth: usize) -> bool {
 
 /// Where `look`, the drawn look of an object with style `st`, has its gradients and patterns, and
 /// those it places in more than one way, as the topmost has each ([`placed_paints`]), and the names of
-/// those it draws, not only on copies, hidden objects and objects at 0% opacity. A style's
+/// those it draws, not only on copies, hidden objects and objects, fills and strokes that are hidden
+/// or at 0% opacity. A style's
 /// gradients are written in a space of the object's bounds that isn't documented; its drawn look has
 /// each where the app placed it. `stacked` is for several fills and strokes, `as_look` for Zig Zag
 /// with a look that draws.
@@ -2200,11 +2206,11 @@ fn look_placements(
     let none = HashSet::new();
     let copies = paints.copies.unwrap_or(&none);
     let (mut placed, mut moved) = (HashMap::new(), HashMap::new());
-    placed_paints(look, &mut placed, &mut moved, stacked, &|n: &Node| paints.drawn_in(look, n), 0);
+    placed_paints(look, &mut placed, &mut moved, stacked, (&|n: &Node| paints.drawn_in(look, n), &|_| true), 0);
     // Nothing at 0% opacity in the look draws. The look's own opacity is the object's.
     let mut shown = HashMap::new();
     let shows = |n: &Node| paints.drawn_in(look, n) && (n.id == look.id || n.opacity > 0.0);
-    placed_paints(look, &mut shown, &mut HashMap::new(), stacked, &shows, 0);
+    placed_paints(look, &mut shown, &mut HashMap::new(), stacked, (&shows, &item_shows), 0);
     let drawn = shown.into_keys().collect();
     // What the look only has on copies and hidden objects is placed as they have it, except under
     // Zig Zag and for a stack when the look draws something: only a fill the style turns off, which
@@ -2224,7 +2230,7 @@ fn look_placements(
         .collect();
     if !only_off || !turned_off.is_empty() {
         let (mut every, mut every_moved) = (HashMap::new(), HashMap::new());
-        placed_paints(look, &mut every, &mut every_moved, stacked, &|_| true, 0);
+        placed_paints(look, &mut every, &mut every_moved, stacked, (&|_| true, &|_| true), 0);
         for (key, paint) in every {
             if only_off && !turned_off.contains(&key) {
                 continue;
@@ -3771,6 +3777,27 @@ mod tests {
             *clip = true;
         }
         assert!(!moves_alike(&Node::group(NodeId(1), vec![Arc::new(clipped)]), 1));
+    }
+
+    /// A gradient that a look has only on a hidden fill, or on one at 0% opacity, isn't one it draws.
+    #[test]
+    fn a_look_draws_no_gradient_of_a_fill_that_does_not_show() {
+        use vectorcraft_color::gradient::GradientPaint;
+        let sky = || Paint::Gradient(Box::new(GradientPaint { swatch: Some("Sky".into()), ..GradientPaint::new(Gradient::default()) }));
+        for (visible, opacity, draws) in [(true, 1.0, true), (true, 0.5, true), (false, 1.0, false), (true, 0.0, false)] {
+            let mut n = Node::clone(&square(2, sky()));
+            for item in &mut n.appearance.items {
+                if let AppearanceItem::Fill(f) = item {
+                    (f.visible, f.opacity) = (visible, opacity);
+                }
+            }
+            let look = Node::group(NodeId(1), vec![Arc::new(n)]);
+            let (mut placed, mut shown) = (HashMap::new(), HashMap::new());
+            placed_paints(&look, &mut placed, &mut HashMap::new(), false, (&|_| true, &|_| true), 0);
+            placed_paints(&look, &mut shown, &mut HashMap::new(), false, (&|_| true, &item_shows), 0);
+            assert!(placed.contains_key("Sky"), "{visible} {opacity}");
+            assert_eq!(shown.contains_key("Sky"), draws, "{visible} {opacity}");
+        }
     }
 
     #[test]
