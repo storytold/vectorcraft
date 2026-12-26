@@ -98,10 +98,21 @@ pub(crate) fn label(mask: &[bool], w: usize, h: usize) -> (Vec<u32>, Vec<usize>)
 /// whose upper neighbour is outside, found by scanning the pixels in order; one flag per pixel
 /// records whether the walk has been along its top edge, so that each loop is walked once.
 pub fn trace_mask(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
+    trace_mask_within(mask, w, h, usize::MAX).unwrap_or_default()
+}
+
+/// [`trace_mask`], or `None` when the mask has more than `max_components` components, before any
+/// of them is traced: each one gives at least one anchor, so a caller whose output may hold at
+/// most that many anchors is told as soon as the components are counted, not after the storage and
+/// loops of millions of specks have been allocated.
+pub fn trace_mask_within(mask: &[bool], w: usize, h: usize, max_components: usize) -> Option<Vec<Component>> {
     if w.checked_mul(h) != Some(mask.len()) {
-        return vec![];
+        return Some(vec![]);
     }
     let (comp, sizes) = label(mask, w, h);
+    if sizes.len() > max_components {
+        return None;
+    }
     let inside = |x: i32, y: i32| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask.get(y as usize * w + x as usize) == Some(&true);
     // The pixels ahead of corner (x, y) going `d`: on the right of the way and on its left.
     let ahead = |x: i32, y: i32, d: u8| {
@@ -178,7 +189,7 @@ pub fn trace_mask(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
             out.push(Component { outer, holes: hs, pixels });
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -281,6 +292,15 @@ mod walk_tests {
             }
         }
         out
+    }
+
+    /// A mask of many specks is refused once its components are counted, before any is traced.
+    #[test]
+    fn a_mask_of_too_many_components_is_refused_before_tracing() {
+        // A checkerboard of squares that touch only at corners: 8 components in 4 x 4.
+        let mask: Vec<bool> = (0..16).map(|i| (i % 4 + i / 4) % 2 == 0).collect();
+        assert_eq!(trace_mask_within(&mask, 4, 4, 8).map(|c| c.len()), Some(8));
+        assert!(trace_mask_within(&mask, 4, 4, 7).is_none());
     }
 
     /// The walk computing its turns from the pixels gives exactly the stored-direction walk's

@@ -76,6 +76,12 @@ fn inside_or_near(p: Point, o: &Outer) -> bool {
 /// The most paths grouped.
 const MAX_GROUPED_PATHS: usize = 20_000;
 
+/// The most steps up the nesting all of one grouping's order checks take together ([`comes_after`]).
+/// Each check climbs at most the nesting depth, and 20,000 paths nested as deep as they can be
+/// would make billions of them. A drawing nests a few dozen deep; a grouping that spends this many
+/// steps leaves the paths it has not reached ungrouped, each as it was traced.
+const MAX_CLIMB: usize = 200_000_000;
+
 /// For each of `paths` (bottom-most first), the path it lies inside, if any: the smallest filled
 /// path whose outer contour holds all of its own. The path that covers the whole `w` × `h` image
 /// (the paper) is nobody's parent: everything would be inside it.
@@ -91,6 +97,7 @@ pub(crate) fn parents(paths: &[TracedPath], w: usize, h: usize, stacked: bool) -
     let outers: Vec<Option<Outer>> = paths.iter().map(outer).collect();
     let paper = Rect::new(1.0, 1.0, w as f64 - 1.0, h as f64 - 1.0);
     let mut parent: Vec<Option<usize>> = vec![None; paths.len()];
+    let climb = std::cell::Cell::new(MAX_CLIMB);
     // How many paths each is inside of.
     let mut depth = vec![0usize; paths.len()];
     // The paths something can lie inside, by the area of their boxes.
@@ -155,7 +162,7 @@ pub(crate) fn parents(paths: &[TracedPath], w: usize, h: usize, stacked: bool) -
         };
         let found = holders.find(|&(p, op)| {
             ox.pts.first().is_some_and(|pt| inside_or_near(*pt, op))
-                && (!stacked || under().iter().all(|&y| !comes_after(&parent, &depth, y, p)))
+                && (!stacked || under().iter().all(|&y| !comes_after(&parent, &depth, y, p, &climb)))
                 && ox.pts.iter().all(|pt| inside_or_near(*pt, op))
         });
         if let (Some((p, _)), Some(slot)) = (found, parent.get_mut(x)) {
@@ -234,10 +241,20 @@ impl Grid {
 
 /// Whether `y` is drawn after `p` and all that is inside `p`: it is in another branch of the
 /// nesting, and that branch starts above the one `p` is in.
-fn comes_after(parent: &[Option<usize>], depth: &[usize], y: usize, p: usize) -> bool {
-    let up = |i: usize| parent.get(i).copied().flatten();
+///
+/// Each step up the nesting is taken from `climb`; with none left the answer is `true`, which
+/// keeps `p` from being a parent.
+fn comes_after(parent: &[Option<usize>], depth: &[usize], y: usize, p: usize, climb: &std::cell::Cell<usize>) -> bool {
     let deep = |i: usize| depth.get(i).copied().unwrap_or(0);
     let (mut a, mut b) = (y, p);
+    // The most steps the walks below can take: down to the same depth, then up together.
+    let cost = deep(a).abs_diff(deep(b)).saturating_add(deep(a).min(deep(b))).saturating_add(1);
+    let Some(left) = climb.get().checked_sub(cost) else {
+        climb.set(0);
+        return true;
+    };
+    climb.set(left);
+    let up = |i: usize| parent.get(i).copied().flatten();
     while deep(a) > deep(b) {
         let Some(q) = up(a) else { break };
         a = q;
@@ -388,7 +405,7 @@ mod tests {
             };
             let found = holders.find(|&(p, op)| {
                 ox.pts.first().is_some_and(|pt| inside_or_near(*pt, op))
-                    && (!stacked || under().iter().all(|&y| !comes_after(&parent, &depth, y, p)))
+                    && (!stacked || under().iter().all(|&y| !comes_after(&parent, &depth, y, p, &std::cell::Cell::new(usize::MAX))))
                     && ox.pts.iter().all(|pt| inside_or_near(*pt, op))
             });
             if let Some((p, _)) = found {
@@ -397,6 +414,22 @@ mod tests {
             }
         }
         parent
+    }
+
+    /// Climbing a deep nesting is paid for from one allowance; with none left a check answers
+    /// "after", which keeps a path from being made a parent, and the allowance stays empty.
+    #[test]
+    fn order_checks_stop_climbing_when_the_allowance_is_spent() {
+        let n = 1000;
+        let parent: Vec<Option<usize>> = (0..n).map(|i: usize| i.checked_sub(1)).collect();
+        let depth: Vec<usize> = (0..n).collect();
+        let plenty = std::cell::Cell::new(usize::MAX);
+        assert!(!comes_after(&parent, &depth, 10, 900, &plenty), "a chain is one branch");
+        assert!(plenty.get() < usize::MAX, "the climb was charged");
+        let spent = std::cell::Cell::new(5);
+        assert!(comes_after(&parent, &depth, 10, 900, &spent));
+        assert_eq!(spent.get(), 0);
+        assert!(comes_after(&parent, &depth, 10, 900, &spent), "and stays that way");
     }
 
     #[test]

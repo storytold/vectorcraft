@@ -321,8 +321,20 @@ impl Prepared<'_> {
     }
 
     /// The pixel count of the largest layer's box (at least 1).
+    ///
+    /// Overlapping traces each layer over every color above it (`Layers::contours`), within the box
+    /// that holds all of those colors' pixels, so a layer's mask can be as large as the box round
+    /// all of them: small patches far apart are each tiny but their union is not. That box is what
+    /// counts then.
     fn largest(&self) -> usize {
-        self.boxes.iter().flatten().map(|b| (b.2 - b.0) * (b.3 - b.1)).max().unwrap_or(1).max(1)
+        let area = |b: &(usize, usize, usize, usize)| (b.2.saturating_sub(b.0)).saturating_mul(b.3.saturating_sub(b.1));
+        if self.params.method == Method::Overlapping {
+            let union = self.boxes.iter().flatten().fold(None, |u: Option<(usize, usize, usize, usize)>, b| {
+                Some(u.map_or(*b, |u| (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3))))
+            });
+            return union.map_or(1, |u| area(&u)).max(1);
+        }
+        self.boxes.iter().flatten().map(area).max().unwrap_or(1).max(1)
     }
 
     /// The result of `paths`, the layers traced together ([`Prepared::stacks`]).
@@ -622,4 +634,34 @@ pub(crate) fn bw_tones(img: &Raster, q: &Quantized) -> [f64; 2] {
         none
     };
     [percentile(&hist[0], 0.98, 255.0), percentile(&hist[1], 0.02, 0.0)]
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    use crate::Palette;
+
+    /// Overlapping traces a layer over all the colors above it, so the memory a layer takes follows
+    /// the box round every color, not the box of its own: two small patches in opposite corners.
+    #[test]
+    fn overlapping_sizes_a_layer_by_the_box_round_all_colors() {
+        let img = Raster::from_fn(200, 200, |x, y| {
+            if x < 10 && y < 10 {
+                [0, 0, 0, 255]
+            } else if x >= 190 && y >= 190 {
+                [220, 30, 30, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+        let largest = |method| {
+            let params = TraceParams { mode: Mode::Color, palette: Palette::Limited, colors: 2, method, ..TraceParams::default() };
+            match prepare(Source::Borrowed(&img), &params, usize::MAX, &|_, _| true).unwrap() {
+                Begun::Layers(p) => p.largest(),
+                Begun::Done(_) => panic!("layers expected"),
+            }
+        };
+        assert!(largest(Method::Overlapping) >= 190 * 190, "the union of the colors' boxes counts");
+        assert!(largest(Method::Abutting) < 190 * 190, "abutting layers are each their own color's");
+    }
 }

@@ -8,9 +8,10 @@ use super::pipeline::{bw_tones, left_out};
 #[cfg(test)]
 use super::quantize;
 use super::raster::{Raster, TraceError};
+#[cfg(test)]
+use super::trace_mask;
 use super::{
     AtomicUsize, Crack, Loop, Ordering, PathData, Quantized, TRANSPARENT, TracedGradient, TracedShape, centerline, contour, fit, logo, shapes,
-    trace_mask,
 };
 
 /// What tracing one colour layer needs.
@@ -286,16 +287,18 @@ impl Layers<'_> {
     fn one_colour_within(&self, l: &Loop) -> bool {
         let mut first = None;
         let (y0, y1) = l.pts.iter().fold((i32::MAX, i32::MIN), |m, p| (m.0.min(p.1), m.1.max(p.1)));
-        for y in y0..y1 {
-            // The loop's upright edges that pass this row of pixels, left to right: the pixels
-            // between the first and the second are inside, and so on.
-            let mut xs: Vec<i32> = l
-                .pts
-                .iter()
-                .zip(l.pts.iter().cycle().skip(1))
-                .filter(|(a, b)| a.0 == b.0 && a.1.min(b.1) <= y && y < a.1.max(b.1))
-                .map(|(a, _)| a.0)
-                .collect();
+        // The loop's upright edges that pass each row of pixels, filed under the rows they pass in
+        // one walk round the loop: a row is not searched for its edges among all of the loop's.
+        let mut rows: Vec<Vec<i32>> = vec![Vec::new(); usize::try_from(y1.saturating_sub(y0)).unwrap_or(0)];
+        for (a, b) in l.pts.iter().zip(l.pts.iter().cycle().skip(1)).filter(|(a, b)| a.0 == b.0) {
+            for y in a.1.min(b.1)..a.1.max(b.1) {
+                if let Some(row) = usize::try_from(y - y0).ok().and_then(|k| rows.get_mut(k)) {
+                    row.push(a.0);
+                }
+            }
+        }
+        for (y, mut xs) in (y0..y1).zip(rows) {
+            // Left to right: the pixels between the first and the second are inside, and so on.
             xs.sort_unstable();
             for pair in xs.as_chunks::<2>().0 {
                 for x in pair[0]..pair[1] {
@@ -462,7 +465,8 @@ impl Layers<'_> {
         if !own_color {
             return Some(vec![]);
         }
-        let mut comps = trace_mask(&mask, bw, bh);
+        // Every component gives an anchor at least: more than the output may hold is too complex.
+        let mut comps = contour::trace_mask_within(&mask, bw, bh, self.max_anchors)?;
         drop(mask);
         // Overlapping: a part of the mask with no pixel of this color holds only colors above it,
         // whose own layers fill it, and is left out. The layer reaches under the colors above it
