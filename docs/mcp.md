@@ -1808,6 +1808,8 @@ Appearance item, they recolor the active proxy's fills or strokes of the objects
 `target: "contents"` leaves the group's own fills or strokes as they are. `paint.lastColor` /
 `paint.lastGradient` re-apply the last solid color or gradient, and `paint.recent` returns the recent colors that every
 paint command (and the eyedropper) feeds: up to 30, newest first and each once, kept across documents for the session.
+In a `command.batch`, a `standalonePaints` step, also a shape of a `shape.drawTrail` step, updates all three as it ends, so
+a later step can use its paint. The other steps update them once, with the last paint, when the batch ends, as does a preview.
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
 objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). When the selected characters
 have only solid colors or None for a proxy, that proxy shows their first paint and compares only those characters.
