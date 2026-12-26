@@ -5234,6 +5234,7 @@ fn a_hidden_group_keeps_the_effect_on_its_text_clip() {
     let hidden = hidden_group(&parent, vec![Arc::new(member)], &mut || doc.alloc_id()).unwrap();
     let copied = &hidden.children().unwrap()[0];
     let NodeKind::Text(text) = &copied.kind else { panic!("expected a text clip") };
+    assert!(!text.runs.is_empty(), "the text keeps its characters");
     assert!(text.runs.iter().all(|run| run.style.fill.is_none() && run.style.stroke.is_none()));
     assert!(text.type_path_paint.is_none());
     assert_eq!(copied.appearance.effects, clip.appearance.effects);
