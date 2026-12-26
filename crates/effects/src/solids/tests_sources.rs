@@ -12,6 +12,46 @@ use super::*;
 
 const TYPES: [&str; 5] = [EXTRUDE, CLASSIC_EXTRUDE, INFLATE, ROTATE, crate::REVOLVE];
 
+fn area_with_raster_frame(raster: bool) -> Node {
+    let style = vectorcraft_doc::CharStyle { size: 24.0, fill: red_to_blue(), ..Default::default() };
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "x", style);
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 100.0)) };
+    if raster {
+        let mut paint = Appearance::basic(Paint::None, Paint::None, 0.0);
+        paint.effects.push(crate::new_effect(crate::RASTERIZE, &json!({"background": "white"})).unwrap());
+        text.type_path_paint = Some(Box::new(paint));
+    }
+    Node::new(NodeId(33), NodeKind::Text(Box::new(text)))
+}
+
+#[test]
+fn a_raster_only_type_frame_adds_no_extrude_profile() {
+    let plain = area_with_raster_frame(false);
+    let raster = area_with_raster_frame(true);
+    let drawn = crate::outline_text(&raster).unwrap();
+    let frame = &drawn.children().unwrap()[0];
+    assert_eq!(frame.path_data(), raster.type_path_shape().unwrap().path_data(), "drawing keeps the frame");
+    assert!(!frame.appearance.effects.is_empty(), "drawing keeps the frame's raster effect");
+    let want = profile(&plain).unwrap();
+    assert!(!want.0.is_empty(), "the characters supply a profile");
+    assert_eq!(profile(&raster).unwrap(), want);
+    let [plain, raster] = [plain, raster].map(|n| three_d_meshes(&with(n, EXTRUDE, json!({}))).unwrap());
+    assert!(!plain.is_empty(), "Extrude draws the characters");
+    assert_eq!(raster.len(), plain.len());
+    for (raster, plain) in raster.iter().zip(&plain) {
+        assert_eq!(raster.mesh, plain.mesh);
+    }
+}
+
+#[test]
+fn a_raster_only_type_frame_keeps_the_character_gradient_on_the_layout() {
+    let n = area_with_raster_frame(true);
+    let NodeKind::Text(t) = &n.kind else { panic!("the fixture is area type") };
+    let layout = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    assert_ne!(n.type_path_shape().unwrap().path_data().unwrap().bounds().unwrap(), layout);
+    assert_eq!(mesh_gradient(&with(n, EXTRUDE, json!({}))), fitted(layout));
+}
+
 /// Rotate facing the viewer: the art drawn where it is.
 fn front() -> Value {
     json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0})

@@ -1358,8 +1358,10 @@ fn a_blends_steps_show_the_effects_of_a_key_at_zero_opacity() {
     assert!(near(measured, Rect::new(150.0, 150.0, 210.0, 230.0), 1e-6), "{measured:?}");
 }
 
+/// Type without characters paints nothing with its own fill, so the shadow on that fill is not
+/// painted either. An image on white has the room for it.
 #[test]
-fn a_live_object_leaves_out_the_shadows_on_its_types_own_fills() {
+fn a_live_object_measures_the_shadows_on_its_types_own_fills() {
     let mut d = doc();
     let shadowed_fill = |d: &mut Document, dx: f64| {
         let mut n = member_type(&[], false)(d, dx);
@@ -1371,21 +1373,21 @@ fn a_live_object_leaves_out_the_shadows_on_its_types_own_fills() {
     let measured = assert_measured_as_painted(d, n, 1e-6, "type with a shadow on its fill");
     assert!(near(measured, editing, 1e-6), "{measured:?}, not {editing:?}");
 
-    // An image on white has the room of the type's own shadow and none for the one on its fill.
+    // The type's own shadow falls around the one on its fill.
     let mut d = doc();
     let both = |d: &mut Document, dx: f64| with(shadowed_fill(d, dx), &[shadow(0.0, 5.0)]);
     let n = live_object(&mut d, "grid", &both);
     let editing = n.visual_bounds_with(&d.symbol_boxes()).unwrap();
     let n = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
     let measured = assert_measured_as_painted(d, n, 1.5, "an image on white of type with two shadows");
-    assert!(near(measured, editing.inflate(5.0, 5.0), 1.5), "{measured:?} around {editing:?}");
+    assert!(near(measured, editing.inflate(65.0, 65.0), 1.5), "{measured:?} around {editing:?}");
 }
 
-/// A symbol of type with a shadow 60 pt below its own fill. An instance without effects draws the
-/// type live, without that shadow, on its own, in a Grid Repeat and in the art of another symbol. An
-/// envelope draws it as outlines, and an image on white around the envelope has 60 pt of room for it.
+/// A symbol of type without characters, with a shadow 60 pt below its own fill, which paints nothing.
+/// An image on white around an instance, on its own, in a Grid Repeat, in an envelope and in the art
+/// of another symbol, has 60 pt of room for the shadow.
 #[test]
-fn the_shadow_on_a_fill_of_type_in_symbol_art_is_measured_only_where_it_is_drawn() {
+fn an_image_has_the_room_of_the_shadow_on_a_fill_of_type_in_symbol_art() {
     for nested in [false, true] {
         let member = |d: &mut Document, dx: f64| {
             let mut letters = member_type(&[], false)(d, dx);
@@ -1393,7 +1395,7 @@ fn the_shadow_on_a_fill_of_type_in_symbol_art_is_measured_only_where_it_is_drawn
             let n = instance(d, with_fill(letters, &[shadow(0.0, 60.0)]), Affine::IDENTITY);
             if nested { instance(d, n, Affine::IDENTITY) } else { n }
         };
-        for (kind, room) in [("instance", 0.0), ("grid", 0.0), ("envelope", 60.0)] {
+        for kind in ["instance", "grid", "envelope"] {
             for image in [false, true] {
                 let mut d = doc();
                 let n = if kind == "instance" { member(&mut d, 0.0) } else { live_object(&mut d, kind, &member) };
@@ -1401,7 +1403,8 @@ fn the_shadow_on_a_fill_of_type_in_symbol_art_is_measured_only_where_it_is_drawn
                 let n = if image { with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]) } else { n };
                 let what = format!("{kind}, nested {nested}, image {image}");
                 let measured = assert_measured_as_painted(d, n, 1.5, &what);
-                if image || room == 0.0 {
+                if image || kind != "envelope" {
+                    let room = if image { 60.0 } else { 0.0 };
                     assert!(near(measured, editing.inflate(room, room), 1.5), "{what}: {measured:?} around {editing:?}");
                 }
             }
@@ -1410,8 +1413,8 @@ fn the_shadow_on_a_fill_of_type_in_symbol_art_is_measured_only_where_it_is_drawn
 }
 
 /// An envelope measures the art of instances at different scales, with a shadow on the fill of its
-/// type, once as the instances draw it and once as outlines. They count once toward the 4,096 that an
-/// object can have.
+/// type, twice: as the instances draw it and as the envelope bends it. They count once toward the
+/// 4,096 that an object can have.
 #[test]
 fn an_envelope_counts_the_instances_whose_type_it_outlines_once() {
     for (count, limited) in [(2100, false), (4097, true)] {
@@ -1437,11 +1440,11 @@ fn an_envelope_counts_the_instances_whose_type_it_outlines_once() {
 }
 
 #[test]
-fn a_live_object_that_outlines_its_type_takes_in_the_shadows_on_that_types_fills() {
+fn a_live_object_takes_in_the_painted_shadows_on_its_types_fills() {
     let _fonts = crate::tests_fontchange::fonts_steady();
-    // A grid or a symbol instance with a shadow of its own outlines the type in it, also in a grid
-    // inside it.
-    for (nested, in_symbol) in [(false, false), (true, false), (false, true)] {
+    // A grid or a symbol instance, with a shadow of its own and without one, also in a grid inside it.
+    let cases = [(false, false, true), (true, false, true), (false, true, true), (false, false, false), (true, false, false), (false, true, false)];
+    for (nested, in_symbol, shadowed) in cases {
         let mut d = doc();
         let letter = |d: &mut Document, dx: f64| {
             let mut t = vectorcraft_doc::TextObject::point(Point::new(20.0 + dx, 20.0), "I", vectorcraft_doc::CharStyle::default());
@@ -1455,13 +1458,35 @@ fn a_live_object_that_outlines_its_type_takes_in_the_shadows_on_that_types_fills
         let inner = |d: &mut Document, dx: f64| if nested { live_object(d, "grid", &letter) } else { letter(d, dx) };
         let n = live_object(&mut d, "grid", &inner);
         let n = if in_symbol { instance(&mut d, n, Affine::IDENTITY) } else { n };
-        let n = with(n, &[shadow(5.0, 0.0)]);
+        let n = if shadowed { with(n, &[shadow(5.0, 0.0)]) } else { n };
         let id = insert(&mut d, n);
+        let what = format!("nested {nested}, in a symbol {in_symbol}, with a shadow of its own {shadowed}");
         let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
         let below = painted(&d).unwrap().y1;
-        assert!(measured.y1 >= below - 0.5, "nested {nested}: {measured:?}, painted down to {below}");
+        assert!(measured.y1 >= below - 0.5, "{what}: {measured:?}, painted down to {below}");
         let editing = effects::preview::visual_bounds(&d.symbol_boxes(), d.node(id).unwrap()).unwrap();
-        assert!(below > editing.y1 + 30.0, "nested {nested}: painted down to {below}, {editing:?}");
+        assert!(below > editing.y1 + 30.0, "{what}: painted down to {below}, {editing:?}");
+    }
+}
+
+/// Use Preview Bounds measures type with a shadow on its own fill as its editing box with the pixels
+/// of the shadow, and leaves out a hidden shadow and one on a hidden fill.
+#[test]
+fn type_with_a_shadow_on_its_own_fill_measures_as_it_is_painted() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    for (hidden_effect, hidden_fill) in [(false, false), (true, false), (false, true)] {
+        let mut d = doc();
+        let t = vectorcraft_doc::TextObject::point(Point::new(100.0, 100.0), "HI", vectorcraft_doc::CharStyle::default());
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut fill = vectorcraft_doc::FillLayer::new(black());
+        fill.visible = !hidden_fill;
+        fill.effects = vec![Effect { visible: !hidden_effect, ..shadow(0.0, 60.0) }];
+        n.appearance.items.push(AppearanceItem::Fill(fill));
+        let editing = n.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let what = format!("hidden effect {hidden_effect}, hidden fill {hidden_fill}");
+        let measured = assert_measured_as_painted(d, n, 1.0, &what);
+        let past = measured.y1 - editing.y1;
+        assert!(if hidden_effect || hidden_fill { past.abs() <= 1.0 } else { past > 30.0 }, "{what}: {measured:?}, {editing:?}");
     }
 }
 
