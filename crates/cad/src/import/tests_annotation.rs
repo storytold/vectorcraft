@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, Point, Rect};
 use kurbo::{BezPath, PathEl, Shape};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, LineCap, Node, NodeKind, Unit};
+use vectorcraft_doc::{Document, Justify, LineCap, Node, NodeKind, Unit};
 
 use super::*;
 
@@ -615,6 +615,44 @@ fn a_multileaders_text_takes_its_own_color_and_place() {
 }
 
 #[test]
+fn a_multileaders_text_hangs_from_any_attachment_point() {
+    // Two lines 3 high and 5 apart: around (60, 52) from its middle, then above it, right-aligned.
+    for (attach, justify, baseline) in [("5", Justify::Center, 53.0), ("9", Justify::Right, 57.0)] {
+        let mut e = [NOTE, TWO_LINES, &[(170, "0"), (172, "2")]].concat();
+        e.iter_mut().filter(|t| t.0 == 171).for_each(|t| t.1 = attach);
+        let r = Parts::entities(&e).open();
+        let only = art_only(&r.document);
+        let NodeKind::Text(t) = &only.kind else { panic!("not text: {:?}", only.kind) };
+        assert_eq!(t.para.justify, justify);
+        let h = r.document.artboards[0].rect.height();
+        assert!((t.xf * Point::ZERO).distance(Point::new(60.0, h - baseline)) < 1e-6, "{attach}: {:?}", t.xf);
+    }
+}
+
+#[test]
+fn a_multileaders_text_wider_than_its_box_is_reported() {
+    // `Note` is over 5 wide at 3 high. The width does not have the content's scale (40) in it.
+    let boxed: [(&[(i32, &str)], bool); 3] = [(&[(43, "5")], true), (&[(43, "50")], false), (&[(40, "10"), (43, "5")], false)];
+    for (width, over) in boxed {
+        let r = Parts::entities(&[NOTE, width, TWO_LINES, &[(170, "0"), (172, "2")]].concat()).open();
+        assert_eq!(text(&art_only(&r.document)), "Note\nTwo");
+        assert_eq!(warned(&r, "its own line breaks"), over, "{width:?}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn an_arrowhead_of_one_multileader_line_is_reported() {
+    // The second line's arrowhead, listed after the context: another block, none named, and the
+    // multileader's own.
+    for (arrow, other) in [("A2", true), ("0", true), ("A1", false)] {
+        let mut p = note(&[(170, "1"), (172, "0"), (342, "A1"), (94, "1"), (345, arrow)]);
+        arrow_blocks(&mut p);
+        let r = p.open();
+        assert_eq!(warned(&r, "a look of their own"), other, "{arrow}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn multileaders_report_what_is_left_out() {
     let with = |tag: (i32, &'static str)| note(&[(170, "1"), (172, "2"), tag]).open();
     assert!(warned(&with((292, "1")), "frames"));
@@ -981,6 +1019,21 @@ fn cuts_in_a_multilines_lines_stay_open() {
 }
 
 #[test]
+fn cuts_in_a_tilted_multiline_are_measured_along_it() {
+    // The first segment climbs 75 over its 100, 125 in all: 30 and 60 along it are 24 and 48 from
+    // above. The second is level.
+    let mut e = wall(true, "1");
+    let climbs: Vec<usize> = e.iter().enumerate().filter(|(_, t)| t.0 == 11 && t.1 != "0").map(|(i, _)| i).collect();
+    climbs.into_iter().rev().for_each(|i| e.insert(i + 2, (31, "75")));
+    let r = Parts::entities(&e).open();
+    let rails = parts(&r.document);
+    let NodeKind::Compound { children, .. } = &rails[0].kind else { panic!("{:?}", rails[0].kind) };
+    let [before, after] = &children[..] else { panic!("{} pieces", children.len()) };
+    assert_extent(&r.document, before, (0.0, 24.0), (5.0, 5.0));
+    assert_extent(&r.document, after, (48.0, 200.0), (5.0, 5.0));
+}
+
+#[test]
 fn a_multilines_cut_fill_is_reported() {
     // The parameters of the first line's fill, without a cut and from 30 to 60.
     let own = [vec![(75, "1"), (42, "0")], vec![(75, "3"), (42, "0"), (42, "30"), (42, "60")]];
@@ -1108,6 +1161,27 @@ fn the_names_multilines_copy_are_limited() {
     assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (1, false));
     let r = owned_drawing(&[], &[], &[one.clone(), one].concat());
     assert_eq!((art_len(&r.document), warned(&r, "256 MB")), (1, true));
+}
+
+#[test]
+fn a_blocks_hidden_multilines_take_no_names() {
+    // A multiline in each of two blocks, on layers with names of 10,000 bytes, the first one off:
+    // counted together their names go past the 64 KB that tests allow.
+    let own = |t: &[(i32, &str)]| t.iter().map(|(c, v)| (*c, v.to_string())).collect::<OwnedTags>();
+    let mut tables = own(&[(0, "TABLE"), (2, "LAYER")]);
+    let (mut blocks, mut inserts) = (vec![], vec![]);
+    for (block, layer, color) in [("Survey", "H", "-1"), ("Mark", "S", "1")] {
+        let layer = layer.repeat(10_000);
+        tables.extend(own(&[(0, "LAYER"), (2, layer.as_str()), (70, "0"), (62, color), (6, "CONTINUOUS")]));
+        blocks.extend(own(&[(0, "BLOCK"), (8, "0"), (2, block), (70, "0"), (10, "0"), (20, "0")]));
+        blocks.extend(wall(false, "1").into_iter().map(|(c, v)| (c, if c == 8 { layer.clone() } else { v.to_string() })));
+        blocks.extend(own(&[(0, "ENDBLK")]));
+        inserts.extend(own(&[(0, "INSERT"), (8, "0"), (2, block), (10, "0"), (20, "0")]));
+    }
+    tables.extend(own(&[(0, "ENDTAB")]));
+    let r = owned_drawing(&tables, &blocks, &inserts);
+    assert_eq!(r.document.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Mark"]);
+    assert!(!warned(&r, "256 MB"), "{:?}", r.warnings);
 }
 
 #[test]

@@ -48,6 +48,8 @@ const MAX_DASH_VALUES: usize = if cfg!(test) { 1_000 } else { 4_000_000 };
 /// The most bytes of text, font names and symbol names an import copies into objects (a block's
 /// text and name are copied for every placement).
 const MAX_TEXT_BYTES: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
+/// The most bytes of multiline text an import measures to tell whether its lines fit their column.
+const MAX_COLUMN_BYTES: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 /// The longest font family a text style may name; a longer one is not a font, and is set in the
 /// default.
 const MAX_FAMILY_BYTES: usize = 256;
@@ -65,6 +67,8 @@ const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to pl
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
 const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
+const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
+const UNCHECKED_COLUMNS: &str = "only the first 1 MB of multiline text is compared with the width it wraps to";
 const NO_IMAGE_FILE: &str = "images that name no image file are left out";
 const FAR_CLIPS: &str = "images whose clip boundaries reach out of range are left out";
 const IMAGE_SIZE: &str = "images with no size in pixels, or more than 1,048,576 pixels a side, are left out";
@@ -74,8 +78,9 @@ const MAX_IMAGE_SIDE: f64 = 1_048_576.0;
 /// the file is read.
 const IMAGE_KEY: &str = "dxf-image-";
 
-/// An object, with the number of the entity it is a part of ([`Item::entity`]).
-type Part = (Option<u32>, Node);
+/// An object, with the number of the entity it is a part of ([`Item::entity`]). Every object of a
+/// drawing goes through a list of these, so they hold it by reference.
+type Part = (Option<u32>, Arc<Node>);
 
 /// How a path paints.
 #[derive(Clone, Copy)]
@@ -246,6 +251,8 @@ pub(crate) struct Build<'d, 'a> {
     /// Dash lengths and text bytes kept so far.
     dash_values: usize,
     text_bytes: usize,
+    /// Bytes of text measured so far to compare its lines with their column.
+    column_bytes: usize,
     warnings: Vec<String>,
 }
 
@@ -324,6 +331,7 @@ impl<'d, 'a> Build<'d, 'a> {
             elements: 0,
             dash_values: 0,
             text_bytes: 0,
+            column_bytes: 0,
             warnings: vec![],
         }
     }
@@ -938,7 +946,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 layers.len() - 1
             });
             if let Some((_, children)) = layers.get_mut(i) {
-                children.push((it.entity, node));
+                children.push((it.entity, Arc::new(node)));
             }
         }
         layers
@@ -957,7 +965,7 @@ impl<'d, 'a> Build<'d, 'a> {
                     }
                 }
                 if let Some(c) = l.children_mut() {
-                    *c = self.gathered(children).into_iter().map(Arc::new).collect();
+                    *c = self.gathered(children);
                 }
                 Arc::new(l)
             })
@@ -966,7 +974,7 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// `nodes` with the parts of each entity in a group. At the object limit the parts stay as they
     /// are, with a warning.
-    fn gathered(&mut self, nodes: Vec<Part>) -> Vec<Node> {
+    fn gathered(&mut self, nodes: Vec<Part>) -> Vec<Arc<Node>> {
         let mut out = Vec::with_capacity(nodes.len());
         let mut rest = nodes.into_iter().peekable();
         while let Some((entity, node)) = rest.next() {
@@ -985,8 +993,8 @@ impl<'d, 'a> Build<'d, 'a> {
                 continue;
             }
             self.nodes += 1;
-            let children = std::iter::once(node).chain(parts).map(Arc::new).collect();
-            out.push(Node::group(self.doc.alloc_id(), children));
+            let children = std::iter::once(node).chain(parts).collect();
+            out.push(Arc::new(Node::group(self.doc.alloc_id(), children)));
         }
         out
     }
@@ -1167,6 +1175,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if !self.charge_text(t.text.len().saturating_add(family.map_or(0, str::len))) {
             return None;
         }
+        self.check_column(t, family);
         let style = CharStyle { fill: Paint::solid(rgb_color(self.rgb(p, inh))), ..char_style(t, family, s) };
         let mut obj = TextObject::point(Point::ZERO, &t.text, style);
         obj.xf = m * Affine::scale(1.0 / s);
@@ -1175,6 +1184,22 @@ impl<'d, 'a> Build<'d, 'a> {
             fill_span(&mut obj, span, s);
         }
         Some(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj))))
+    }
+
+    /// Warn when an imported line of `t`, set in the font `family`, is wider than the column the
+    /// drawing wraps it to. One warning stands for every text, so nothing is measured after the first.
+    fn check_column(&mut self, t: &TextItem, family: Option<&str>) {
+        let Some(column) = t.column.filter(|_| !self.warnings.iter().any(|w| w == UNWRAPPED)) else { return };
+        let bytes = self.column_bytes.saturating_add(t.text.len());
+        if bytes > MAX_COLUMN_BYTES {
+            self.warn(UNCHECKED_COLUMNS);
+            return;
+        }
+        self.column_bytes = bytes;
+        // A line that just fits can measure a little more than the width stored.
+        if text_width(t, family) > column * 1.001 {
+            self.warn(UNWRAPPED);
+        }
     }
 
     /// The non-empty, trimmed file path that image `im`'s IMAGEDEF names.
@@ -1407,14 +1432,14 @@ impl<'d, 'a> Build<'d, 'a> {
             if self.d.layer(self.layer_name(&it.props, inh)).is_some_and(|l| l.hidden) && it.props.layer != "0" {
                 continue;
             }
-            nodes.extend(self.item(it, map, inh, inner).map(|n| (it.entity, n)));
+            nodes.extend(self.item(it, map, inh, inner).map(|n| (it.entity, Arc::new(n))));
         }
         self.stack.pop();
         let mut nodes = self.gathered(nodes);
         match nodes.len() {
             0 => None,
-            1 => nodes.pop(),
-            _ => Some(Node::group(self.doc.alloc_id(), nodes.into_iter().map(Arc::new).collect())),
+            1 => nodes.pop().map(Arc::unwrap_or_clone),
+            _ => Some(Node::group(self.doc.alloc_id(), nodes)),
         }
     }
 

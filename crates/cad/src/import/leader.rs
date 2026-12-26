@@ -237,11 +237,13 @@ impl Converter {
         let lines = Lines {
             height: m.text_height.unwrap_or(0.0),
             spacing: m.line_spacing.unwrap_or(1.0),
-            // The text hangs from its location: 1 left, 2 center, 3 right.
-            attach: m.text_alignment.filter(|a| (1..=3).contains(a)).unwrap_or(1),
+            // As a multiline text's attachment point: 1 left, 2 center and 3 right hang from it.
+            attach: m.text_alignment.filter(|a| (1..=9).contains(a)).unwrap_or(1),
             at: point(m.text_location?),
             angle: along.map(|d| d.atan2()).or(m.text_rotation).unwrap_or(0.0),
             style: m.context_text_style.or(m.text_style).and_then(|h| refs.styles.get(&h)).map_or("STANDARD", String::as_str),
+            // Stored before the content's scale, unlike the height.
+            column: m.text_width.unwrap_or(0.0) * more.scale.filter(|s| *s > 0.0).unwrap_or(1.0),
         };
         let text = multiline(&more.text, &lines)?;
         if more.frame {
@@ -343,6 +345,8 @@ struct More {
     /// Groups 91 and 171: the lines' color and lineweight.
     line_color: model::Color,
     lineweight: model::Lineweight,
+    /// Group 40 of the context: the scale of the content.
+    scale: Option<f64>,
     /// Groups 90 and 93 of the context.
     text_color: model::Color,
     block_color: model::Color,
@@ -350,8 +354,10 @@ struct More {
     frame: bool,
     /// A line has breaks (group 11 of a line, 12 of a leader).
     breaks: bool,
-    /// Group 93 of a line: it overrides the look of the entity.
+    /// A line overrides the look of the entity: group 93 of the line, or an arrowhead of its own.
     line_looks: bool,
+    /// Group 345, one for each group 94 (the index of a line): the arrowheads of single lines.
+    line_arrows: Vec<Option<u64>>,
 }
 
 /// The part of a MULTILEADER a group belongs to: the parts use the same codes.
@@ -384,6 +390,7 @@ impl More {
                 }
             };
         }
+        m.line_looks |= m.line_arrows.iter().any(|arrow| *arrow != m.arrow);
         m
     }
 
@@ -394,6 +401,8 @@ impl More {
             (Part::Entity, 292) => self.frame = t.i64() != 0,
             (Part::Entity, 341) => self.linetype = model::parse_handle(&t.str()),
             (Part::Entity, 342) => self.arrow = model::parse_handle(&t.str()).filter(|h| *h != 0),
+            (Part::Entity, 345) => self.line_arrows.push(model::parse_handle(&t.str()).filter(|h| *h != 0)),
+            (Part::Context, 40) => self.scale = Some(t.f64()),
             (Part::Context, 90) => self.text_color = raw_color(t.i64()),
             (Part::Context, 93) => self.block_color = raw_color(t.i64()),
             (Part::Context, 304) => self.text = t.str(),

@@ -111,10 +111,21 @@ struct Ends {
     out: (Vec2, Vec2),
 }
 
-/// The points of line `i`: along each vertex's miter by the first of the line's parameters there.
-/// `None` when a vertex does not have the line.
+/// How far line `i` lies from vertex `v` along its miter: the first of the line's parameters there.
+/// `None` when the vertex does not have the line.
+fn rail_offset(v: &MLineVertex, i: usize) -> Option<f64> {
+    Some(v.element_params.get(i)?.first().copied().unwrap_or(0.0))
+}
+
+/// The points of line `i`, seen from above. `None` when a vertex does not have the line.
 fn rail(vertices: &[MLineVertex], i: usize) -> Option<Vec<Point>> {
-    vertices.iter().map(|v| Some(point(v.location) + point(v.miter).to_vec2() * v.element_params.get(i)?.first().copied().unwrap_or(0.0))).collect()
+    vertices.iter().map(|v| Some(point(v.location) + point(v.miter).to_vec2() * rail_offset(v, i)?)).collect()
+}
+
+/// The height (z) of line `i` at vertex `v`.
+fn rail_height(v: &MLineVertex, i: usize) -> f64 {
+    let ([_, _, z], [_, _, miter]) = (v.location, v.miter);
+    z + miter * rail_offset(v, i).unwrap_or(0.0)
 }
 
 /// The color of a part of a multiline: `color` of its style, or the multiline's own when that is
@@ -173,7 +184,9 @@ fn cut_rail(vertices: &[MLineVertex], i: usize, pts: &[Point], closed: bool) -> 
             piece(a, b);
             continue;
         }
-        let length = a.distance(b);
+        // The cuts are measured along the line in space, which seen from above can be shorter.
+        let height = |k: usize| vertices.get(k).map_or(0.0, |v| rail_height(v, i));
+        let length = a.distance(b).hypot(height((k + 1) % n) - height(k));
         // The line's own points at its ends, so that uncut segments join.
         let at = |d: f64| match d {
             d if d <= 0.0 => a,

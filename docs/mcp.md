@@ -20219,7 +20219,8 @@ radial gradient at their angle, in their two colors or one color shaded or tinte
 and dots and stroked at the lineweight without the linetype; a pattern hatch with no usable pattern lines, with more
 than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping and dash steps, or past the drawing's budget of
 2,000,000 dashes or 200,000,000 clipping steps, as its boundary),
-text and multiline text point type, named blocks symbols
+text and multiline text point type (multiline text keeps its own line breaks, not the ones a drawing adds to fit it in a
+width, with a warning when a line comes in wider than that), named blocks symbols
 (one per look when their art takes colour "by block"; one per insert scale when they draw dashes or wide polylines,
 which scale with the insert; and one per depth or set of ancestors when the nesting limit or a block placing one of its
 own ancestors changes the art they draw), anonymous blocks such as dimensions groups. 3D faces, polyface
