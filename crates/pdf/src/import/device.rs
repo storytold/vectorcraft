@@ -194,10 +194,11 @@ impl Builder<'_> {
     }
 
     /// Does the image `st`, drawn now, keep the soft mask it has as an opacity mask, whatever its color
-    /// space? In a knockout group it does: a soft mask is an opacity (ISO 32000-1, 11.6.4.3), which does not
-    /// lessen what the image knocks out, and an alpha in its pixels does.
+    /// space? In a knockout group it does: a soft mask can be an opacity (ISO 32000-1, 11.6.4.3), which does
+    /// not lessen what the image knocks out, and an alpha in its pixels does. One that is a shape stays apart
+    /// too, at its own resolution ([`Self::placed_image_mask`]).
     fn keeps_soft_mask_apart(&self, st: &craft::pdf::syntax::object::Stream<'_>) -> bool {
-        self.open_groups.in_knockout() && crate::import_image::has_mask(st) && !crate::import_image::mask_is_shape(st)
+        self.open_groups.in_knockout() && crate::import_image::has_mask(st) && !crate::import_image::has_explicit_mask(st)
     }
 
     /// Draws the image `r` from its decoded samples: RGB, or RGBA when the image has an alpha channel or is
@@ -259,7 +260,7 @@ impl Builder<'_> {
             if self.keep_alpha(key ^ ALPHA_KEY, soft_mask).is_err() {
                 return;
             }
-            mask = self.placed_alpha_mask(key ^ ALPHA_KEY, r.width(), r.height(), transform);
+            mask = self.placed_image_mask(key ^ ALPHA_KEY, r, transform);
         }
         self.raster_scales.insert(key, sf);
         let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
@@ -632,7 +633,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     && !ambiguous
                     && let Some(sf) = self.raster_scales.get(&raster_key).copied().filter(|_| self.image_keys.contains_key(&raster_key))
                 {
-                    let mask = if apart { self.placed_alpha_mask(raster_key ^ ALPHA_KEY, w, h, transform) } else { None };
+                    let mask = if apart { self.placed_image_mask(raster_key ^ ALPHA_KEY, &r, transform) } else { None };
                     let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
                     self.add_image_masked(raster_key, || None, xf, mask, None, false);
                     return;
@@ -651,7 +652,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 if known || cmyk.is_some() {
                     // Its mask (read by the interpreter, whatever its kind) becomes an opacity
                     // mask, so the inks stay as they are.
-                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, transform) } else { Ok(None) }) else {
                         return;
                     };
                     self.cmyk_keys.insert(key);
@@ -672,7 +673,7 @@ impl<'a> Device<'a> for Builder<'_> {
                         }
                     };
                     if let Some((paint, gray)) = found {
-                        let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                        let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, transform) } else { Ok(None) }) else {
                             self.separation_paints.remove(&key);
                             return;
                         };
@@ -686,7 +687,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 let known = retain_jpeg && self.jpeg_keys.contains(&key);
                 let jpeg = if known || !retain_jpeg { None } else { crate::import_image::plain_jpeg(st) };
                 if known || jpeg.is_some() {
-                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, transform) } else { Ok(None) }) else {
                         return;
                     };
                     self.jpeg_keys.insert(key);

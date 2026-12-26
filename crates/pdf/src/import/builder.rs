@@ -1357,12 +1357,12 @@ impl<'p> Builder<'p> {
     }
 
     /// The element of a knockout group that `n` makes when it is an area filled with a pattern through
-    /// an image mask ([`Self::fill_stencil`]) or an image with a color key or an explicit mask
-    /// ([`Self::alpha_mask`]); any other object as it is. Such a mask bounds the shape of what is painted
-    /// (ISO 32000-1, 8.9.6 and 11.4.6), and an object's own opacity mask does not lessen what it knocks
-    /// out. So the area goes in a group that does not knock out, one more object, and the group takes its
-    /// opacity and blend mode. A group with a soft mask round one such area is that group already. Without
-    /// room for the object, the area stays as it is, with a warning.
+    /// an image mask ([`Self::fill_stencil`]) or an image with a color key, an explicit mask or a soft mask
+    /// under `/AIS` ([`Self::placed_image_mask`]); any other object as it is. Such a mask bounds the shape of
+    /// what is painted (ISO 32000-1, 8.9.6, 11.4.6 and 11.6.4.3), and an object's own opacity mask does not
+    /// lessen what it knocks out. So the area goes in a group that does not knock out, one more object, and
+    /// the group takes its opacity and blend mode. A group with a soft mask round one such area is that
+    /// group already. Without room for the object, the area stays as it is, with a warning.
     fn stencil_element(&mut self, mut n: Arc<Node>) -> Arc<Node> {
         let stencil = |n: &Node, masks: &HashSet<NodeId>| n.extras().mask.as_ref().is_some_and(|m| masks.contains(&m.art.id));
         // Leaves the area opaque, and gives the opacity and the blend mode it had.
@@ -2673,18 +2673,9 @@ impl<'p> Builder<'p> {
     }
 
     /// This returns the image's alpha (its soft mask, stencil mask or color key, at its own resolution)
-    /// as a grayscale image over the image's `w` × `h` pixels (`transform`). `Ok(None)` means the
-    /// decoded alpha is opaque. `Err(())` means the image or mask could not be decoded or stored. A mask
-    /// that bounds what the image paints ([`crate::import_image::mask_is_shape`]) goes in
-    /// [`Self::stencil_masks`].
-    pub(super) fn alpha_mask(
-        &mut self,
-        key: u128,
-        r: &craft::pdf::interpret::RasterImage<'_>,
-        w: u32,
-        h: u32,
-        transform: Affine,
-    ) -> Result<Option<OpacityMask>, ()> {
+    /// as a grayscale image over the image's pixels (`transform`). `Ok(None)` means the decoded alpha is
+    /// opaque. `Err(())` means the image or mask could not be decoded or stored.
+    pub(super) fn alpha_mask(&mut self, key: u128, r: &craft::pdf::interpret::RasterImage<'_>, transform: Affine) -> Result<Option<OpacityMask>, ()> {
         let mkey = key ^ ALPHA_KEY;
         if self.opaque.contains(&mkey) {
             return Ok(None);
@@ -2695,13 +2686,18 @@ impl<'p> Builder<'p> {
             let alpha = alpha.ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
             self.keep_alpha(mkey, alpha)?;
         }
-        let mask = self.placed_alpha_mask(mkey, w, h, transform);
-        if let Some(m) = &mask
-            && crate::import_image::mask_is_shape(r.stream())
-        {
-            self.stencil_masks.insert(m.art.id);
+        Ok(self.placed_image_mask(mkey, r, transform))
+    }
+
+    /// The opacity mask that [`Self::keep_alpha`] kept with key `mkey`, over the pixels of the image `r`
+    /// (`transform`). One that bounds what the image paints ([`crate::import_image::mask_is_shape`]) goes in
+    /// [`Self::stencil_masks`]. `None`: the alpha is opaque.
+    pub(super) fn placed_image_mask(&mut self, mkey: u128, r: &craft::pdf::interpret::RasterImage<'_>, transform: Affine) -> Option<OpacityMask> {
+        let mask = self.placed_alpha_mask(mkey, r.width(), r.height(), transform)?;
+        if crate::import_image::mask_is_shape(r) {
+            self.stencil_masks.insert(mask.art.id);
         }
-        Ok(mask)
+        Some(mask)
     }
 
     /// Keeps the decoded `alpha` of an image as a grayscale image of key `mkey`, which
@@ -3433,10 +3429,10 @@ fn shared_opacity(runs: &[GlyphRun]) -> Option<f32> {
 
 /// Moves the opacity that all the fills and strokes of `n` share to the object. An element of a PDF
 /// knockout group knocks out all of the area it paints, whatever its constant alpha (ISO 32000-1,
-/// 11.6.4.4; the reader does not report `/AIS`). An object's opacity does not lessen what it knocks
-/// out, and that of its fills, strokes and contents does. Different opacities stay where they are, and
-/// so do those of a path that isolates its blending: it was drawn in a group of its own
-/// ([`isolates_inside`]), where its fill shows through its stroke.
+/// 11.6.4.4; `/AIS`, which makes that alpha a shape, is not followed here). An object's opacity does not
+/// lessen what it knocks out, and that of its fills, strokes and contents does. Different opacities stay
+/// where they are, and so do those of a path that isolates its blending: it was drawn in a group of its
+/// own ([`isolates_inside`]), where its fill shows through its stroke.
 fn lift_opacity(n: &mut Node) {
     if n.isolate && n.appearance.items.len() > 1 {
         return;
