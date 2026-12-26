@@ -496,6 +496,15 @@ fn unlinked_scale(visible: Option<&Document>, small: Option<&Document>, unit: f6
     if visible.is_none() || small.is_some() { unit } else { 1.0 }
 }
 
+/// Puts the wrap offsets in the opacity masks of `nodes`, which VectorCraft writes at their own size,
+/// into the units of the document read, `to_units` times as large. The document is scaled once it is
+/// read, and these offsets with it.
+fn wrap_offsets_to_units<'a>(nodes: impl Iterator<Item = &'a mut Node>, to_units: f64) {
+    if to_units != 1.0 {
+        nodes.for_each(|n| scale_mask_wrap_offsets(n, to_units, true, true));
+    }
+}
+
 /// [`build_from`]. When the layers with their live envelopes don't draw as the page, and don't with
 /// the drawn art of every live envelope put back either, `free` is set to the envelopes of type
 /// (by their place among them, as read) that opened live and that the page doesn't hold against
@@ -578,13 +587,9 @@ pub(super) fn build_weighing(
         v
     });
     let visible = small.as_deref().or(visible);
-    // The document is scaled once it is read: until then the wrap offsets in the opacity masks that are
-    // scaled with it, which VectorCraft writes at their own size, are in its units too.
-    let to_units = 1.0 / unlinked_scale(visible, small.as_deref(), unit);
-    if symbols_own_size && to_units != 1.0 {
-        for n in doc.layers.iter_mut().map(Arc::make_mut).chain(envelopes_drawn.iter_mut().map(|(_, n)| n)) {
-            scale_mask_wrap_offsets(n, to_units, true, true);
-        }
+    if symbols_own_size {
+        let nodes = doc.layers.iter_mut().map(Arc::make_mut).chain(envelopes_drawn.iter_mut().map(|(_, n)| n));
+        wrap_offsets_to_units(nodes, 1.0 / unlinked_scale(visible, small.as_deref(), unit));
     }
     let (mut shown, mut hidden) = (vec![], vec![]);
     // The outlines of lines in the page's text objects, which hold their strokes until the objects
