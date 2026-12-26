@@ -543,6 +543,13 @@ mod tests {
             clipped.set_clips(true);
             assert_eq!(shared_by_all([&clipped]), whole.then_some(NEAR), "{overlap}");
         }
+        // The options can be on the group of the shapes, or on all of the art they clip.
+        for (clip, inside, shared) in [(Some(NEAR), None, Some(NEAR)), (None, Some(NEAR), Some(NEAR)), (Some(FAR), Some(NEAR), None)] {
+            let shapes = group(clip, vec![art(1, None), art(2, None)]);
+            let mut clipped = group(None, vec![shapes, art(3, inside)]);
+            clipped.set_clips(true);
+            assert_eq!(shared_by_all([&clipped]), shared, "{clip:?} {inside:?}");
+        }
         // Inside another group, the members clip together whatever their group is set to.
         let mut inner = group(None, vec![art(1, Some(NEAR)), art(2, None)]);
         inner.extras_mut().clip_intersect = true;
