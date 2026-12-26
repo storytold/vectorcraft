@@ -8990,6 +8990,44 @@ fn install_draw_rectangle_then_remove(s: &mut Session, id: &str) {
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
 }
 
+/// A filter may return a gradient of its input, with a contour distance no command sets, once a
+/// command it called has repainted the object.
+#[test]
+fn a_filter_returns_the_gradient_it_was_given_after_a_call_replaced_it() {
+    use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint};
+    let id = "test.engine.repaints";
+    let mut s = session();
+    let r = rect(&mut s, 10.0, "#ff0000");
+    let mut g = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
+    g.contour = Some(ContourGradient { distance: 0.0, ..ContourGradient::default() });
+    let fill = Paint::Gradient(Box::new(g));
+    s.edit("Set up", |d, _| {
+        if let Some(n) = d.node_mut(r) {
+            n.appearance.set_fill(fill.clone());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["paint.setFill"]}}"#);
+    let args = json!({"ids": [r.0], "color": "#0000ff"}).to_string();
+    let imports = format!(
+        r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "paint.setFill")
+  (data (i32.const 0x2100) "{}")"#,
+        tpl::string(&args)
+    );
+    let first = format!("(drop (call $vc_call (i32.const 0x2000) (i32.const 13) (i32.const 0x2100) (i32.const {})))", args.len());
+    let output = json!({"objects": [{"id": r.0, "fills": [fill]}]}).to_string();
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, &imports, &first, &output)).unwrap();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    run(&mut s, "plugin.run", json!({"id": id}));
+    assert_eq!(node(&s, r).appearance.fill_paint(), fill);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 /// Runs the job of a run that [`FilterRun::begin_calls`] started as the web build's plug-in worker
 /// does, making each command call in `s` → its output.
 fn run_job_away(s: &mut Session, job: &cmd::plugin::FilterJob) -> Vec<u8> {

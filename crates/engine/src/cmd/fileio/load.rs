@@ -2499,8 +2499,9 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// read with [`jxlread`] and stored as PNG, with the ICC profile their colors are left in.
 /// A PNG, JPEG, GIF, WebP or TIFF whose orientation ([`vectorcraft_doc::cmyk::exif_orientation`]) turns or flips it is
 /// stored as it is shown, with its resolution's axes swapped when it turns a quarter; a CMYK JPEG
-/// or TIFF keeps its inks, at the 8 or 16 bits the file has, and its CMYK ICC profile as a CMYK
-/// TIFF ([`vectorcraft_doc::cmyk::turned_cmyk`]). An image the decoder reads and that is stored as
+/// or TIFF keeps its inks at the 8 or 16 bits the file has, or at 16 bits when its samples are
+/// deeper, and keeps its CMYK ICC profile as a CMYK TIFF
+/// ([`vectorcraft_doc::cmyk::turned_cmyk`]). An image the decoder reads and that is stored as
 /// PNG keeps its gray or RGB samples at 8 or 16 bits, and the gray or RGB ICC profile they are in;
 /// other samples become 8-bit RGBA. A PSD/PSB composite's stored image keeps its imported
 /// clipping path ([`image_clip`]), and a PNG or TIFF that keeps such a path (as Unembed writes

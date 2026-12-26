@@ -67,6 +67,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
+use vectorcraft_plugins::gradients::GivenGradients;
 use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
 
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, has_doc, ids_param, str_param, switch_or};
@@ -246,6 +247,9 @@ pub struct FilterRun {
     /// The symbols that the 3D effects of those objects name as the plug-in is given them: a command
     /// it calls may rename one before its output is applied.
     given_symbols: GivenSymbols,
+    /// The settings of the gradients of those objects as the plug-in is given them: a command it
+    /// calls may replace a gradient before its output, which may return it, is applied.
+    given_gradients: GivenGradients,
     /// Objects whose editability depends on retaining newly drawn art on locked artboards.
     locked_new_art: Vec<NodeId>,
     /// The type, images and symbol instances among them (a filter that asks for them): its output
@@ -484,6 +488,7 @@ impl FilterRun {
         };
         limits.fuel_base = limits.fuel_base.saturating_sub(charged);
         let given_symbols = GivenSymbols::of(&st.doc, inputs.iter().filter_map(|id| st.doc.node(*id)));
+        let given_gradients = GivenGradients::of_objects(inputs.iter().filter_map(|id| st.doc.node(*id)));
         Ok(FilterRun {
             plugin,
             command,
@@ -491,6 +496,7 @@ impl FilterRun {
             params,
             inputs,
             given_symbols,
+            given_gradients,
             locked_new_art,
             read_only,
             parent,
@@ -691,7 +697,7 @@ impl FilterRun {
             let before = (!may_write).then(|| d.layers.clone());
             let art = self.given_symbols.mapped_art();
             let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
-            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit).map_err(err)?;
+            let ids = objects::apply_output_given(&mut d, &inputs, &self.given_gradients, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
