@@ -573,7 +573,8 @@ impl Scratch {
     /// Return the fresh ids of paths and compounds that could not be baked before bending,
     /// so the caller can keep their strokes and report the failure. In a clipping path only the
     /// shapes count: strokes and symbol instances do not clip, and an envelope drops the opacity
-    /// masks of its contents. The work counts toward the budget that symbol instances share. `None`
+    /// masks of its contents and with Distort Appearance bends its paths with their geometry effects
+    /// applied. The work counts toward the budget that symbol instances share. `None`
     /// past it.
     fn live_art(&mut self, placed: &Node, output: Option<OutlineOutput<'_>>) -> Option<(Node, BTreeSet<NodeId>)> {
         use vectorcraft_doc::live::{Hooks, expanded_group_charged, generation_refusals};
@@ -626,6 +627,8 @@ impl Scratch {
                 outline: effects::text_outliner(),
                 symbols: Some(doc),
                 clipping: true,
+                appearance: Some(&effects::bake_clip_appearance),
+                clip_appearance: Some(&effects::bake_clip_appearance),
                 visible_appearance_only: true,
                 without_masks: true,
                 ..Default::default()
@@ -3933,6 +3936,41 @@ mod tests {
             assert!(matches!(sc.plain(&over_instance).kind, NodeKind::Envelope { .. }), "art past the budget stays live");
             assert!(sc.live_refused);
             assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(TOO_MANY_LIVE_OBJECTS));
+        }
+    }
+
+    /// The plain art of an envelope that clips gives the region the envelope clips to, with the
+    /// geometry effects of its contents, whether they bend with the art or apply after it.
+    #[test]
+    fn plain_clipping_envelopes_keep_the_geometry_effects_of_their_contents() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::live::EnvelopeOptions;
+
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            let mut d = Document::new(40.0, 40.0);
+            let mut art = black_square(&mut d, Rect::new(30.0, 30.0, 40.0, 40.0));
+            let mut clips = vec![arched(&mut d, vec![art.clone()], options)];
+            let params = serde_json::json!({"offset": 4});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+            clips.push(arched(&mut d, vec![art], options));
+            let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
+            let groups = [0, 1].map(|i| {
+                let children = vec![Arc::new(clips[i].clone()), Arc::new(shown.clone())];
+                Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+            });
+            let mut sc = Scratch::new(d, Default::default());
+            let region = |n: &Node| effects::clip_outline(n).unwrap().0;
+            assert_ne!(region(&clips[0]), region(&clips[1]), "the effect reshapes the region");
+            for (clip, group) in clips.iter().zip(&groups) {
+                let plain = sc.plain(group);
+                assert!(sc.outline_error.is_none());
+                let plain = &plain.children().unwrap()[0];
+                assert!(!vectorcraft_doc::live::subtree_has_live(plain));
+                let (want, got) = (region(clip).bounding_box(), region(plain).bounding_box());
+                let edges = [want.x0 - got.x0, want.y0 - got.y0, want.x1 - got.x1, want.y1 - got.y1];
+                assert!(edges.iter().all(|d| d.abs() < 1e-3), "distort appearance {distort_appearance}: {want:?} and {got:?}");
+            }
         }
     }
 
