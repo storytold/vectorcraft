@@ -412,17 +412,18 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             Ok(r)
         };
         let Some(batch) = staged else { return finish(app, r) };
-        let then = move |app: &mut VectorcraftApp| {
+        let then = move |app: &mut VectorcraftApp, written: Option<u64>| {
             let mut r = r;
             if let Some(out) = r.as_object_mut() {
                 out.remove("replaces");
+                out.insert("exportAsWrite".into(), json!(written));
             }
             finish(app, r)
         };
         let note = committed_note(batch.written());
         let resume = move |app: &mut VectorcraftApp| {
             let asking = ReplaceAsk::new(app, "");
-            batch.write(app, asking, Box::new(then)).inspect_err(|e| report_write_error(app, true, &failed, e))
+            batch.write_numbered(app, asking, export_as_scope, then).inspect_err(|e| report_write_error(app, true, &failed, e))
         };
         asking.ask_noting(app, &replaces, note, Box::new(resume))
     })?;
@@ -1696,36 +1697,40 @@ impl OutputBatch {
     }
 
     /// Resume these exact bytes, leaving every completed output alone.
-    pub(crate) fn write(mut self, app: &mut VectorcraftApp, asking: ReplaceAsk, then: crate::dialogs::confirm::Then) -> Result<Value, String> {
+    pub(crate) fn write(self, app: &mut VectorcraftApp, asking: ReplaceAsk, then: crate::dialogs::confirm::Then) -> Result<Value, String> {
+        self.write_numbered(app, asking, None, move |app, _| then(app))
+    }
+
+    /// [`OutputBatch::write`], where `then` gets the number of the write that ends the batch when it belongs to
+    /// Export As (`scope`).
+    fn write_numbered(
+        mut self,
+        app: &mut VectorcraftApp,
+        asking: ReplaceAsk,
+        scope: Option<crate::dialogs::export_as::Scope>,
+        then: impl FnOnce(&mut VectorcraftApp, Option<u64>) -> Result<Value, String> + Send + 'static,
+    ) -> Result<Value, String> {
         let (create, engine_writer) = export_writers(app, self.engine_fallback);
-        let result = self.commit(&asking.rules(), create.as_ref(), &mut |path, bytes| {
-            if engine_writer {
-                fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, bytes)).map_err(|error| error.to_string())
-            } else {
-                super::write_to(&mut app.services, path, bytes)
-            }
+        let (result, written) = crate::dialogs::export_as::record_write(scope, || {
+            self.commit(&asking.rules(), create.as_ref(), &mut |path, bytes| {
+                if engine_writer {
+                    fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, bytes)).map_err(|error| error.to_string())
+                } else {
+                    super::write_to(&mut app.services, path, bytes)
+                }
+            })
         })?;
         let replaces = ReplaceAsk::replaces(&result);
         if replaces.is_empty() {
-            return then(app);
+            return then(app, written);
         }
-        self.ask(app, asking, &replaces, then)
-    }
-
-    pub(crate) fn ask(
-        self,
-        app: &mut VectorcraftApp,
-        asking: ReplaceAsk,
-        replaces: &[String],
-        then: crate::dialogs::confirm::Then,
-    ) -> Result<Value, String> {
         asking.ask_noting(
             app,
-            replaces,
+            &replaces,
             committed_note(self.written),
             Box::new(move |app| {
                 let asking = ReplaceAsk::new(app, "");
-                self.write(app, asking, then)
+                self.write_numbered(app, asking, scope, then)
             }),
         )
     }

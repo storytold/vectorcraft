@@ -398,6 +398,42 @@ fn an_export_asks_about_a_file_that_only_its_writer_finds() {
     }
 }
 
+/// The write that OK starts sets the Export As defaults, also when another export succeeds while the question is open.
+#[test]
+fn an_export_resumed_after_a_late_file_sets_the_export_as_defaults() {
+    use crate::dialogs::export_as::{Scope, scoped};
+    use vectorcraft_engine::cmd::fileio;
+
+    let (mut app, _, dir) = on_disk("writer-export-defaults");
+    app.session.prefs.background_export = false;
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+    let (path, late) = (in_dir(&dir, "Art.png"), in_dir(&dir, "Art-B.png"));
+    app.services.write_new = Some(crate::testing::new_file_writer());
+    let name = late.clone();
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        arrives(p, &name);
+        fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+    }));
+
+    fileio::expect_new(&path);
+    let scope = Scope::new(&app, true);
+    let params = json!({"format": "png", "useArtboards": true, "path": path});
+    scoped(&mut app, Some(scope), |app| app.run("file.exportAs", params)).unwrap();
+    assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![late.clone()]));
+
+    let scope = Scope::new(&app, false);
+    let params = json!({"format": "jpg", "path": in_dir(&dir, "Other.jpg")});
+    scoped(&mut app, Some(scope), |app| app.run("file.exportAs", params)).unwrap();
+    assert_eq!(app.ui.export_as_last.as_ref().unwrap().format, "jpg");
+
+    answer_replace(&mut app, true);
+    assert!(std::fs::read(&late).unwrap().starts_with(b"\x89PNG"));
+    let last = app.ui.export_as_last.as_ref().unwrap();
+    assert_eq!((last.format.as_str(), last.use_artboards), ("png", true));
+    fileio::settle_new(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The exports that write bytes made already ask about a file that only their writer finds, with no error
 /// beside the question. Cancel keeps that file, and OK replaces it.
 #[test]
