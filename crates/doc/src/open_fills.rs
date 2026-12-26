@@ -1413,8 +1413,8 @@ mod tests {
         assert_eq!(fills(&drawn, 21), (1, vec![OpenFill::Kept]));
     }
 
-    fn effect(id: &str, visible: bool) -> Effect {
-        Effect { id: id.into(), params: serde_json::json!({}), visible }
+    fn hidden_effect(id: &str) -> Effect {
+        Effect { visible: false, ..effect(id) }
     }
 
     /// The members of an object `kind` with `effects`, as they are drawn.
@@ -1460,16 +1460,16 @@ mod tests {
             assert_eq!(plain.len(), 2, "{what}");
             assert!(keeps_fill(&plain[0]) && !keeps_fill(&plain[1]), "{what}: the open path loses its fill");
             for id in ["pathfinder.add", "pathfinder.divide"] {
-                assert_eq!(drawn_members(&kind, &[effect(id, true)]), plain, "{what} with {id}");
+                assert_eq!(drawn_members(&kind, &[effect(id)]), plain, "{what} with {id}");
             }
             // A 3D effect builds no faces from an Intertwine group.
             if matches!(kind, NodeKind::Intertwine { .. }) {
-                let solid = [effect("threeD.extrude", true), effect("pathfinder.add", true)];
+                let solid = [effect("threeD.extrude"), effect("pathfinder.add")];
                 assert_eq!(drawn_members(&kind, &solid), plain, "{what} with a 3D effect too");
             }
             // The fill of a group around it paints the closed subpaths alone.
             let mut inner = Node::new(NodeId(10), kind);
-            inner.appearance.effects = vec![effect("pathfinder.add", true)];
+            inner.appearance.effects = vec![effect("pathfinder.add")];
             let mut g = Node::group(NodeId(20), vec![Arc::new(inner)]);
             g.appearance = filled().into();
             assert!(fills_closed_parts(&doc(vec![]).with_open_fills_hidden_in(&g).appearance), "{what} in a group with a fill");
@@ -1478,7 +1478,7 @@ mod tests {
 
     #[test]
     fn a_pathfinder_effect_joins_the_members_of_groups_layers_and_solids() {
-        let (add, extrude) = (effect("pathfinder.add", true), effect("threeD.extrude", true));
+        let (add, extrude) = (effect("pathfinder.add"), effect("threeD.extrude"));
         let mut layer = Node::layer(NodeId(10), "Layer", crate::LayerColor::Preset(0));
         layer.children_mut().unwrap().extend(closed_and_open());
         let group = |clip: bool| NodeKind::Group { children: closed_and_open(), clip };
@@ -1501,9 +1501,9 @@ mod tests {
             };
             assert!(open_keeps(&[extrude.clone(), add.clone()]), "{what}: with a 3D effect");
             assert_eq!(open_keeps(std::slice::from_ref(&add)), !solid, "{what}: alone");
-            assert_eq!(open_keeps(&[effect("threeD.extrude", false), add.clone()]), !solid, "{what}: with a hidden 3D effect");
-            assert!(!open_keeps(&[extrude.clone(), effect("pathfinder.add", false)]), "{what}: hidden");
-            assert!(!open_keeps(&[extrude.clone(), effect("pathfinder.trap", true)]), "{what}: Trap");
+            assert_eq!(open_keeps(&[hidden_effect("threeD.extrude"), add.clone()]), !solid, "{what}: with a hidden 3D effect");
+            assert!(!open_keeps(&[extrude.clone(), hidden_effect("pathfinder.add")]), "{what}: hidden");
+            assert!(!open_keeps(&[extrude.clone(), effect("pathfinder.trap")]), "{what}: Trap");
         }
         let mut shape = Node::group(NodeId(10), closed_and_open());
         shape.extras_mut().compound_shape = true;

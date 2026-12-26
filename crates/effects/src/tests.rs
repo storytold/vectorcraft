@@ -367,7 +367,7 @@ fn the_path_of_a_moved_image_finds_the_closed_subpaths_after_its_effects() {
         fx("stylize.dropShadow", json!({})),
     ];
     let group = crate::placed_image_group(&n).expect("the image is moved");
-    let [piece] = group.children().unwrap() else { panic!("one path") };
+    let [piece] = group.children().unwrap().as_slice() else { panic!("one path") };
     assert_eq!(piece.appearance.effects.len(), 3);
     let AppearanceItem::Fill(fill) = &piece.appearance.items[0] else { panic!("the fill comes first") };
     assert_eq!(fill.effects, [fx(open_fills::CLOSED_PARTS, Value::Null)]);
