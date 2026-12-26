@@ -27,6 +27,7 @@ mod document_move;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
+mod effect_inks;
 mod envelope_edit;
 pub(super) mod expand;
 mod expand_incomplete_effects;
