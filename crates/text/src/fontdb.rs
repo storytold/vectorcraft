@@ -41,6 +41,7 @@ mod traits;
 #[cfg(not(target_arch = "wasm32"))]
 mod type1;
 mod unavailable;
+mod wait;
 mod wanted;
 
 #[cfg(test)]
@@ -96,6 +97,7 @@ pub use unavailable::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE,
     UnavailableFonts, for_each_text,
 };
+pub use wait::{FontWait, FontWaitGuard};
 pub use wanted::{LookedAt, WantedFont, WantedFonts};
 
 /// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
@@ -123,6 +125,13 @@ pub struct FontDb {
     /// never depends on what ran before them. The first lookup registers the bundled faces,
     /// read from the binary in place.
     catalog: Arc<Catalog>,
+    /// A catalog without fonts, for lookups that don't wait for the first scan ([`FontWait`]).
+    no_installed: std::sync::OnceLock<Arc<Catalog>>,
+    /// Whether a lookup was answered without the installed fonts ([`FontDb::answers_without_installed`]).
+    stood_in: std::sync::atomic::AtomicBool,
+    /// Whether the first scan was started in the background ([`FontDb::scan_in_background`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    scan_asked: std::sync::atomic::AtomicBool,
     /// The faces open documents use from font files where they are ([`FontDb::use_document_fonts`]).
     documents: RwLock<Vec<document::DocumentFace>>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
