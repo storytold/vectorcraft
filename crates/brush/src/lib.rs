@@ -1212,7 +1212,7 @@ impl BrushLookup {
 
     /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
     /// ([`resolve_stroke`]).
-    fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+    pub fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
         resolve_stroke(doc, stroke, |key, name| {
             let Some(key) = key else { return self.get(doc, name).map(|brush| (brush, false)) };
             doc.placed_brush_owner(key)?;

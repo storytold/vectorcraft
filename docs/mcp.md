@@ -22160,8 +22160,10 @@ inside a clipping mask, opacity mask, knockout group, Shaper group or object wit
 blend mode of its own; or more blending objects, counting the groups that hold them, than are left of the 2000 that one
 file splits out of its layers. A brush tile that the path is too short for counts too, and every tile of the brush counts
 for a stroke with dashes or effects, and where an effect, a symbol, a placed document or a live object can change the
-path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a symbol, one in type with Shrink Text or Dynamic Text does, because a larger
-instance may draw it). A placed document drawn from its saved preview doesn't count either. When the layers split this
+path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
+symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
+A placed document drawn from its saved preview doesn't count either, also in brush art. In a placed document's own art
+and brushes, every inline graphic and saved preview counts. When the layers split this
 way would pass what a file holds (4 GB of layers, 32767 layer records), every layer with blending objects stays one
 pixel layer; when the whole layers pass it too, the export is an error. When that art overlaps the layers below it,
 `warnings` names the layer: a reader that shows the layers no longer blends the art with them, while the merged image is

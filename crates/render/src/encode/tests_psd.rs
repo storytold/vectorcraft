@@ -1115,6 +1115,25 @@ fn blending_that_cant_be_split_out_is_reported() {
     let over = vectorcraft_doc::SymbolOverride { path: vec![0], blend: Some(BlendMode::Multiply), ..Default::default() };
     placed.extras_mut().symbol_overrides.push(over);
     assert_eq!(export_lost(&dynamic, PsdOptions::default()).1, ["Shading"]);
+    // The instance's own paint for a fill in Multiply that has none. At 0% it draws nothing.
+    for (painted, opacity) in [(false, 1.0), (true, 1.0), (true, 0.0)] {
+        let doc = shaded(|b| {
+            let mut square = grey(b, "Shade");
+            let Some(AppearanceItem::Fill(fill)) = square.appearance.items.first_mut() else { panic!("a filled square") };
+            (fill.blend, fill.opacity, fill.paint) = (BlendMode::Multiply, opacity, vectorcraft_color::Paint::None);
+            let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(square)]));
+            b.doc.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: true });
+            let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut placed = Node::new(b.alloc(), kind);
+            if painted {
+                let fill = Some(vectorcraft_color::Paint::solid(Color::rgb8(200, 200, 200)));
+                placed.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { path: vec![0], fill, ..Default::default() });
+            }
+            b.add(placed);
+        });
+        let want: &[&str] = if painted && opacity > 0.0 { &["Shading"] } else { &[] };
+        assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "the instance paints the fill: {painted}, at {opacity}");
+    }
     let effect = Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true };
     for (what, doc) in [
         ("an opacity mask", with(&|l| l.extras_mut().mask = Some(Box::new(OpacityMask::new(mask.clone(), true))))),
@@ -1203,19 +1222,31 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
         b.add(n);
     });
     assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a stroke of None draws no brush art");
-    let preview = shaded(|b| {
-        let art = multiply(grey(b, "Shade"));
-        let n = placed(b, "psd-blending preview", art);
-        // A linked file that has not been read: the document holds only its preview.
-        let NodeKind::PlacedDocument(mut p) = n.kind else { panic!("a placed document") };
-        p.key = "psd-blending missing".into();
-        let mut blob = ImageBlob::new("image/png", b"preview".to_vec());
-        blob.proxy = Some(blob.bytes.clone());
-        b.doc.images.insert(p.key.clone(), blob);
-        let n = Node::new(b.alloc(), NodeKind::PlacedDocument(p));
-        b.add(n);
-    });
-    assert!(export_lost(&preview, PsdOptions::default()).1.is_empty(), "a file that is not read draws no blend mode");
+    let preview = first_artboard_png(&doc(), 32).unwrap().unwrap();
+    for in_brush in [false, true] {
+        let build = |missing: bool| {
+            shaded(|b| {
+                let art = multiply(grey(b, "Shade"));
+                let art = Node::group(b.alloc(), vec![Arc::new(art)]);
+                let mut n = placed(b, "psd-blending preview", art);
+                if missing {
+                    // A linked file that has not been read: the document holds only its preview.
+                    let NodeKind::PlacedDocument(mut p) = n.kind else { panic!("a placed document") };
+                    p.key = "psd-blending missing".into();
+                    assert!(p.preview_image(&preview).is_some(), "the preview is a picture");
+                    let mut blob = ImageBlob::new("image/png", preview.clone());
+                    blob.proxy = Some(blob.bytes.clone());
+                    b.doc.images.insert(p.key.clone(), blob);
+                    n = Node::new(b.alloc(), NodeKind::PlacedDocument(p));
+                }
+                let n = if in_brush { brushed(b, n, black.clone()) } else { n };
+                b.add(n);
+            })
+        };
+        let lost = |missing: bool| export_lost(&build(missing), PsdOptions::default()).1;
+        assert_eq!(lost(false), ["Shading"], "a file that is read, in a brush: {in_brush}");
+        assert!(lost(true).is_empty(), "a file that is not read draws no blend mode, in a brush: {in_brush}");
+    }
 }
 
 /// For paths and type paths drawn as stored, only open paths use the start tile. A malformed entry
@@ -1393,11 +1424,12 @@ fn a_fill_that_an_object_does_not_paint_blends_nothing() {
 /// lost, and point type in its layer stays editable. The same type in a taller frame draws it.
 #[test]
 fn an_inline_graphic_past_the_frame_blends_nothing() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
     use vectorcraft_doc::text::{InlineArt, TextRun};
-    use vectorcraft_doc::{AreaFit, NodeKind, Symbol, TextKind};
+    use vectorcraft_doc::{Appearance, AreaFit, NodeKind, Symbol, TextKind};
     // Two lines of 12 pt type, the graphic on the second, in a frame of `height`: on the layer
-    // itself or in the art of a symbol shown there.
-    let build = |height: f64, fit: AreaFit, in_symbol: bool| {
+    // itself, or in the art of a symbol or a brush shown there.
+    let build = |height: f64, fit: AreaFit, on: &str| {
         let mut doc = shaded(|b| {
             let square = grey(b, "Shade");
             let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(multiply(square))]));
@@ -1409,11 +1441,16 @@ fn an_inline_graphic_past_the_frame_blends_nothing() {
                 let style = t.runs[0].style.clone();
                 t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
             });
-            if in_symbol {
+            if on == "a symbol" {
                 let art = Arc::new(Node::group(b.alloc(), vec![Arc::new(area)]));
                 b.doc.symbols.push(Symbol { name: "Card".into(), art, dynamic: false });
                 let kind = NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY };
                 area = Node::new(b.alloc(), kind);
+            } else if on == "a brush" {
+                store(&mut b.doc, &[Brush { name: "Card".into(), kind: BrushKind::Scatter(Scatter { art: area, ..Default::default() }) }]);
+                let mut look = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(Color::BLACK), 1.0);
+                look.stroke_mut().unwrap().brush = Some("Card".into());
+                area = Node::path(b.alloc(), craft_geom::shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), look);
             }
             b.add(area);
             let typed = type_node(b, (10.0, 55.0), "Type", |_| {});
@@ -1424,10 +1461,10 @@ fn an_inline_graphic_past_the_frame_blends_nothing() {
         });
         doc
     };
-    for in_symbol in [false, true] {
+    for on in ["the layer", "a symbol", "a brush"] {
         for (height, want, type_layers) in [(20.0, &[][..], 1), (45.0, &["Shading"][..], 0)] {
-            let doc = build(height, AreaFit::None, in_symbol);
-            let what = format!("a frame of {height} pt, in a symbol: {in_symbol}");
+            let doc = build(height, AreaFit::None, on);
+            let what = format!("a frame of {height} pt on {on}");
             assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "{what}");
             let (file, lost) = export_lost(&doc, PsdOptions { preserve_text: true, ..PsdOptions::default() });
             assert_eq!(lost, want, "{what}, with Preserve Text");
@@ -1436,10 +1473,12 @@ fn an_inline_graphic_past_the_frame_blends_nothing() {
         }
     }
     // Shrink Text still has no room for the second line at half size. It fits the type in document
-    // points, so in a symbol, whose instances can be larger, the graphic counts.
+    // points, so in a symbol or a brush, whose art can be drawn larger, the graphic counts.
     let shrink = AreaFit::ShrinkText { min_percent: 50.0 };
-    assert!(export_lost(&build(10.0, shrink, false), PsdOptions::default()).1.is_empty(), "Shrink Text on the layer");
-    assert_eq!(export_lost(&build(10.0, shrink, true), PsdOptions::default()).1, ["Shading"], "Shrink Text in a symbol");
+    assert!(export_lost(&build(10.0, shrink, "the layer"), PsdOptions::default()).1.is_empty(), "Shrink Text on the layer");
+    for on in ["a symbol", "a brush"] {
+        assert_eq!(export_lost(&build(10.0, shrink, on), PsdOptions::default()).1, ["Shading"], "Shrink Text in {on}");
+    }
 }
 
 /// Maximum Editability names the object that can't blend, and a layer with a blend mode of its own

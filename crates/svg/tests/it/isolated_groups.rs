@@ -353,9 +353,8 @@ fn groups_around_a_file_or_a_brushed_stroke_come_back_from_svg_as_they_were() {
     use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, placed_document};
 
     let page = Rect::new(0.0, 0.0, 40.0, 40.0);
-    let rect = |d: &mut Document, color: Color| {
-        Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
-    };
+    let rect =
+        |d: &mut Document, color: Color| Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
     for what in ["file", "brush"] {
         for (blend, isolate) in [(BlendMode::Multiply, false), (BlendMode::Multiply, true), (BlendMode::Normal, false)] {
             let mut d = Document::new(40.0, 40.0);

@@ -902,7 +902,7 @@ impl Parts<'_> {
             doc: &self.base,
             symbols: &self.symbols,
             boxes: self.boxes,
-            brushes: self.brushes,
+            brushes: Some(self.brushes),
             placed: &self.placed,
             in_symbol: false,
             changed_paths,
@@ -1057,11 +1057,12 @@ struct Blending<'a> {
     symbols: &'a HashSet<String>,
     /// What tells whether the art of its placed files and brushes blends.
     boxes: &'a SymbolBoxes<'a>,
-    /// The brushes its strokes draw with.
-    brushes: &'a BrushBlends,
+    /// The brushes its strokes draw with; `None` in the art of a brush, whose strokes are drawn without
+    /// their own.
+    brushes: Option<&'a BrushBlends>,
     /// The type in it laid out so far.
     placed: &'a RefCell<PlacedInlines>,
-    /// The art is a symbol's, which its instances can scale.
+    /// The art is a symbol's or a brush's, which its instances or strokes can scale.
     in_symbol: bool,
     /// Stroke paths can differ from the stored paths when this art is drawn.
     changed_paths: bool,
@@ -1078,10 +1079,10 @@ impl Blending<'_> {
 /// document, which stays as it is during the export ([`inline_blends`]).
 type PlacedInlines = HashMap<*const TextObject, Vec<usize>>;
 
-/// The placement and the name by which a stroke names its brush.
+/// The placement whose file holds a brush, if one does, and the name by which strokes name it.
 type BrushName = (Option<Arc<str>>, String);
 
-/// The blending tiles of each brush, by the placement and name on the stroke.
+/// The blending tiles of each brush.
 type BlendingTiles = HashMap<BrushName, HashSet<usize>>;
 
 /// The path a brush can follow when checking which tiles it draws.
@@ -1108,13 +1109,21 @@ impl BrushBlends {
     /// answer for a stored path is kept by the addresses of the object and the stroke, because
     /// objects can share one appearance. It is kept only once the brush is found: a brush in a
     /// placed file is not found until the file is read.
-    fn stroke_blends(&self, stroke: &StrokeLayer, boxes: &SymbolBoxes, path: BrushPath<'_>) -> bool {
+    fn stroke_blends(&self, stroke: &StrokeLayer, by: Blending, path: BrushPath<'_>) -> bool {
         let Some(name) = &stroke.brush else { return false };
-        let Some(brush) = self.lookup.stroke(boxes.document(), stroke) else { return false };
+        let Some((brush, resolved)) = self.lookup.resolved_stroke(by.boxes.document(), stroke) else { return false };
+        let placement = &resolved.brush_placement;
+        // Every stroke with the brush shares this answer, whatever its own art.
+        let inside = Blending { brushes: None, in_symbol: true, ..by };
+        // The art of a placed file's brush can name symbols of that file, which `by.symbols` lacks.
+        let blends = |tile: &Node| match placement {
+            Some(_) => by.boxes.brush_tile_blends(tile),
+            None => tile.blend != BlendMode::Normal || !tile.isolate && blends_through(tile, inside),
+        };
         let mut cache = self.tiles.borrow_mut();
-        let tiles = cache.entry((stroke.brush_placement.clone(), name.clone())).or_insert_with(|| {
-            brush.numbered_art().into_iter().filter_map(|(number, tile)| boxes.brush_tile_blends(tile).then_some(number)).collect()
-        });
+        let tiles = cache
+            .entry((placement.clone(), name.clone()))
+            .or_insert_with(|| brush.numbered_art().into_iter().filter_map(|(number, tile)| blends(tile).then_some(number)).collect());
         if tiles.is_empty() {
             return false;
         }
@@ -1211,10 +1220,11 @@ fn item_blends(n: &Node, i: &AppearanceItem) -> bool {
 /// - Those of an image paint only with an effect that gives them a shape.
 /// - Those of a symbol instance only stain its art, and other live objects don't draw theirs.
 ///
-/// An instance blends when its symbol does or when it gives an object of its art a blend mode. One
-/// that takes its symbol's blend modes away still counts. Type blends when the symbol of an inline
-/// graphic that it draws does ([`inline_blends`]). A placed document blends when the art of its file
-/// does, and a painted stroke with a brush when the brush's art does.
+/// An instance blends when its symbol does, or when it gives an object of its art a blend mode or
+/// paints a fill or stroke that has one. One that takes its symbol's blend modes away still counts.
+/// Type blends when the symbol of an inline graphic that it draws does ([`inline_blends`]). A placed
+/// document blends when the art of its file does, and a painted stroke with a brush when the brush's
+/// art does.
 fn blends_through(n: &Node, by: Blending) -> bool {
     let items = || n.appearance.items.iter().filter(|i| item_blends(n, i));
     let inside = |c: &Node, by| c.blend != BlendMode::Normal || !c.isolate && blends_through(c, by);
@@ -1239,9 +1249,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             (by.boxes.document().mounted_placement(p).is_some() || read()) && by.boxes.shown_art_blends(n)
         }
         NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
-        NodeKind::SymbolInstance { symbol, .. } => {
-            by.symbols.contains(symbol) || n.extras().symbol_overrides.iter().any(|o| o.blend.is_some_and(|b| b != BlendMode::Normal))
-        }
+        NodeKind::SymbolInstance { symbol, .. } => by.symbols.contains(symbol) || by.boxes.overrides_blend(n, symbol),
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
             // A Shaper group doesn't draw its first member, and a compound shape draws its members
             // as one area in its own fills and strokes, unless they are too many to combine.
@@ -1272,7 +1280,7 @@ fn backdrop_brush(item: &AppearanceItem) -> Option<&StrokeLayer> {
 /// every tile counts ([`vectorcraft_brush::Brush::drawn_art`]).
 fn brush_blends(look: &Appearance, by: Blending, path: BrushPath<'_>) -> bool {
     let path = if by.changed_paths { BrushPath::Changed } else { path };
-    look.items.iter().filter_map(backdrop_brush).any(|s| by.brushes.stroke_blends(s, by.boxes, path))
+    by.brushes.is_some_and(|brushes| look.items.iter().filter_map(backdrop_brush).any(|s| brushes.stroke_blends(s, by, path)))
 }
 
 /// Does an inline graphic of type `t` blend? Only the ones the layout places are drawn: one past
@@ -1303,7 +1311,9 @@ fn blending_symbols(doc: &Document, boxes: &SymbolBoxes, brushes: &BrushBlends) 
     let placed = RefCell::default();
     // Until a round finds no more: symbols nest, and a damaged file may nest them in a circle.
     loop {
-        let by = Blending { doc, symbols: &found, boxes, brushes, placed: &placed, in_symbol: true, changed_paths: true };
+        // Whether a brush's tiles blend depends on the symbols found so far.
+        brushes.tiles.borrow_mut().clear();
+        let by = Blending { doc, symbols: &found, boxes, brushes: Some(brushes), placed: &placed, in_symbol: true, changed_paths: true };
         let blends = |art: &Node| art.blend != BlendMode::Normal || !art.isolate && blends_through(art, by);
         let more: Vec<String> = doc.symbols.iter().filter(|s| !found.contains(&s.name) && blends(&s.art)).map(|s| s.name.clone()).collect();
         if more.is_empty() {

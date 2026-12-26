@@ -1545,15 +1545,8 @@ fn a_corner_tile_of_a_flipped_repeat_reports_a_lost_blend_mode() {
         let path = BezPath::from_svg("M5 10 H15 V20 H5 Z").unwrap();
         let art = Node::path(d.alloc_id(), PathData::from_bezpath(&path), look);
         let art = if repeated {
-            let kind = RepeatKind::Grid {
-                h_spacing: 4.0,
-                v_spacing: 0.0,
-                rows: 1,
-                cols: 2,
-                grid_type: TileType::Grid,
-                flip_rows: false,
-                flip_cols: true,
-            };
+            let kind =
+                RepeatKind::Grid { h_spacing: 4.0, v_spacing: 0.0, rows: 1, cols: 2, grid_type: TileType::Grid, flip_rows: false, flip_cols: true };
             Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![art.into()] }))
         } else {
             art

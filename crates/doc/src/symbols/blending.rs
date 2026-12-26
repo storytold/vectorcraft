@@ -273,10 +273,11 @@ impl SymbolBoxes<'_> {
         blends
     }
 
-    /// Whether the overrides of instance `inst` of the symbol named `name` add a blend mode to its art.
-    /// They go onto the darkened art, as in Separations Preview: paint on a fill whose own white
-    /// Discard White Overprint knocks out is drawn without Darken there, and does not count.
-    fn overrides_blend(&self, inst: &Node, name: &str) -> bool {
+    /// Whether the overrides of instance `inst` of the symbol named `name` add a blend mode to its art:
+    /// one of its own, or paint on a fill or stroke that has one. They go onto the darkened art, as in
+    /// Separations Preview: paint on a fill whose own white Discard White Overprint knocks out is drawn
+    /// without Darken there, and does not count.
+    pub fn overrides_blend(&self, inst: &Node, name: &str) -> bool {
         let overrides = &inst.extras().symbol_overrides;
         let Some(art) = self.symbol_art(name).filter(|_| !overrides.is_empty()) else { return false };
         crate::symbol_overrides::adds_blend(&self.darkened(art), overrides)
