@@ -8,7 +8,7 @@ use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
     TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
-use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, wrap_stored_art};
+use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
 use super::symbol_type::{
     InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type, take_symbol_type,
     without_instance_type,
@@ -3364,39 +3364,47 @@ fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
 
 /// [`scale_wrap_offsets`] for the art of the opacity masks on `n` and in it that is scaled with the
 /// document ([`scale_read_document`]): with `own_size`, that of the masks that move with their object,
-/// where `n` is itself scaled (`with`), and of the compact ones. Art without wrap options stays shared.
+/// where `n` is itself scaled (`with`), and of the compact ones. Art whose offsets stay as they are stays
+/// shared.
 fn scale_mask_wrap_offsets(n: &mut Node, k: f64, own_size: bool, with: bool) {
-    let wraps = |art: &Node| {
-        let mut wraps = false;
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| wraps |= n.extras().wrap.is_some());
-        wraps
-    };
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && wraps(&mask.art)
-    {
-        let compact = mask.art.extras().compact_unlinked_mask;
-        let with = !own_size || if mask.linked { with } else { compact };
-        let art = Arc::make_mut(&mut mask.art);
-        if with {
-            scale_wrap_offsets(art, k);
-        }
-        scale_mask_wrap_offsets(art, k, own_size, with);
-    }
-    if let Some(children) = n.children_mut() {
-        for c in children {
-            scale_mask_wrap_offsets(Arc::make_mut(c), k, own_size, with);
-        }
+    if let Some(scaled) = with_scaled_mask_wraps(n, k, own_size, with, false) {
+        *n = Arc::unwrap_or_clone(scaled);
     }
 }
 
-/// The text wrap offsets of `n` and what it holds, without its opacity masks, times `k` (within the
-/// -1000 to 1000 points they may be).
+/// `n` with the offsets [`scale_mask_wrap_offsets`] scales times `k`, or `None` when none of them changes.
+/// `in_mask`: `n` is in a mask's art, where its own offset is one of them.
+fn with_scaled_mask_wraps(n: &Node, k: f64, own_size: bool, with: bool, in_mask: bool) -> Option<Arc<Node>> {
+    let offset = n.extras().wrap.filter(|_| in_mask && with).map(|w| (w.offset, scaled_wrap_offset(w.offset, k)));
+    let offset = offset.filter(|(was, scaled)| was != scaled).map(|(_, scaled)| scaled);
+    let mask = n.extras().mask.as_ref().and_then(|m| {
+        let with = !own_size || if m.linked { with } else { m.art.extras().compact_unlinked_mask };
+        with_scaled_mask_wraps(&m.art, k, own_size, with, true)
+    });
+    let children = made_of(n.children().into_iter().flatten(), |c| with_scaled_mask_wraps(c, k, own_size, with, in_mask));
+    if offset.is_none() && mask.is_none() && children.is_empty() {
+        return None;
+    }
+    let mut copy = PlacedMoves::copy_with(n, None, false, mask, children);
+    if let Some(offset) = offset
+        && let Some(w) = Arc::make_mut(&mut copy).extras_if_any().and_then(|e| e.wrap.as_mut())
+    {
+        w.offset = offset;
+    }
+    Some(copy)
+}
+
+/// The text wrap offset `offset` times `k`, within the -1000 to 1000 points it may be.
+fn scaled_wrap_offset(offset: f64, k: f64) -> f64 {
+    let v = offset * k;
+    if v.is_nan() { offset } else { v.clamp(-1000.0, 1000.0) }
+}
+
+/// The text wrap offsets of `n` and what it holds, without its opacity masks, times `k`
+/// ([`scaled_wrap_offset`]).
 fn scale_wrap_offsets(n: &mut Node, k: f64) {
     if let Some(w) = n.extras_if_any().and_then(|e| e.wrap.as_mut()) {
-        let v = w.offset * k;
-        if !v.is_nan() {
-            w.offset = v.clamp(-1000.0, 1000.0);
-        }
+        w.offset = scaled_wrap_offset(w.offset, k);
     }
     if let Some(children) = n.children_mut() {
         for c in children {
@@ -4393,6 +4401,35 @@ mod candidate_tests {
                 assert_eq!(doc.node(id).and_then(offset), Some(on_layers), "layer, own size {own_size}, linked {linked}");
                 assert_eq!(offset(&doc.symbols[0].art), Some(in_symbols), "symbol, own size {own_size}, linked {linked}");
             }
+        }
+    }
+
+    /// Mask art that two objects share stays shared where no wrap offset in it is scaled: in a mask at its
+    /// own size, in one without wrap options, and beside the object whose offset is.
+    #[test]
+    fn mask_art_whose_wrap_offsets_stay_stays_shared() {
+        let mut ids = (1..).map(NodeId);
+        let mut path = |offset: Option<f64>| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(ids.next().unwrap(), shape, Default::default());
+            n.extras_mut().wrap = offset.map(|offset| vectorcraft_doc::TextWrap { offset, invert: false });
+            n
+        };
+        for (linked, offset, scaled) in [(false, Some(6.0), false), (true, None, false), (true, Some(6.0), true)] {
+            let art = Arc::new(Node::group(NodeId(900), vec![Arc::new(path(None)), Arc::new(path(offset))]));
+            let mut holder = path(None);
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(901), vec![]), true);
+            (mask.art, mask.linked) = (art.clone(), linked);
+            holder.extras_mut().mask = Some(Box::new(mask));
+            let holder = Arc::new(holder);
+            let mut n = Node::group(NodeId(902), vec![holder.clone()]);
+            scale_mask_wrap_offsets(&mut n, 10.0, true, true);
+            let held = &n.children().unwrap()[0];
+            let now = &held.extras().mask.as_ref().unwrap().art;
+            assert_eq!((Arc::ptr_eq(held, &holder), Arc::ptr_eq(now, &art)), (!scaled, !scaled), "linked {linked}, {offset:?}");
+            let (was, now) = (art.children().unwrap(), now.children().unwrap());
+            assert!(Arc::ptr_eq(&was[0], &now[0]), "the object without wrap options");
+            assert_eq!(now[1].extras().wrap.map(|w| w.offset), if scaled { Some(60.0) } else { offset });
         }
     }
 

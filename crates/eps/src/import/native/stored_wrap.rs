@@ -57,7 +57,7 @@ pub(super) fn wrap_stored_art(doc: &mut Document, left: usize) -> bool {
 }
 
 /// What `f` makes of each of `items`, with its index, where it makes something.
-fn made_of<T, U>(items: impl Iterator<Item = T>, mut f: impl FnMut(T) -> Option<U>) -> Vec<(usize, U)> {
+pub(super) fn made_of<T, U>(items: impl Iterator<Item = T>, mut f: impl FnMut(T) -> Option<U>) -> Vec<(usize, U)> {
     items.enumerate().filter_map(|(i, item)| Some((i, f(item)?))).collect()
 }
 
