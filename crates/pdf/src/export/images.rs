@@ -15,6 +15,9 @@ const PLATES_IN_PROCESS: &str =
 /// The warning for an image with spot plates in a file that holds none of them for it.
 const PLATES_LEFT_OUT: &str = "the spot plates of images are written in their composite colors in PDF/A files, in files whose colors are RGB and in images with a color profile of their own";
 
+/// The warning for an image with spot plates that is written with its opacity mask as its alpha.
+const PLATES_MASKED: &str = "the spot plates of an image written with its opacity mask as its alpha are written in process colors";
+
 /// The byte count of a repeated color channel, within [`crate::images::max_color_bytes`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     let bytes = samples.checked_mul(pixels)?;
@@ -281,6 +284,23 @@ impl Exporter<'_> {
         img
     }
 
+    /// Whether the document has a spot swatch named `name`.
+    fn has_spot_swatch(&self, name: &str) -> bool {
+        self.doc.swatch(name).is_some_and(|w| w.spot)
+    }
+
+    /// Whether `blob` has a spot plate with a spot swatch of its name, outside a print job in sRGB
+    /// ([`Self::plain_rgb`]).
+    fn has_spot_plates(&self, blob: &vectorcraft_doc::ImageBlob) -> bool {
+        !self.plain_rgb && blob.is_separated() && blob.spot_plates().iter().any(|(name, _)| self.has_spot_swatch(name))
+    }
+
+    /// Whether one of those plates of `blob` has ink, or the plates can't be read.
+    fn has_spot_ink(&self, blob: &vectorcraft_doc::ImageBlob) -> bool {
+        let inked = |p: &vectorcraft_doc::separated::InkPlate| self.has_spot_swatch(&p.name) && p.data.iter().any(|v| *v > 0);
+        self.has_spot_plates(blob) && blob.separated().is_none_or(|image| image.spots().any(inked))
+    }
+
     /// Image `blob` placed `size` points wide and high in a DeviceN space of its process inks and its
     /// spot inks, when it holds a spot plate ([`vectorcraft_doc::separated`]) that has ink and a
     /// spot swatch of its name; a plate without one prints as its process equivalent. `None` for
@@ -289,15 +309,10 @@ impl Exporter<'_> {
     /// share a DeviceN space): those are written in their composite colors, with a warning except in
     /// a print job in sRGB ([`Self::plain_rgb`]), where every spot ink is.
     fn separated_image(&mut self, blob: &vectorcraft_doc::ImageBlob, size: (f64, f64), interpolate: bool) -> Option<Image> {
-        if !blob.is_separated() || self.plain_rgb {
+        if !self.has_spot_plates(blob) {
             return None;
         }
         let out = self.out.clone();
-        let doc = self.doc;
-        let spot = |name: &str| doc.swatch(name).is_some_and(|w| w.spot);
-        if !blob.spot_plates().iter().any(|(name, _)| spot(name)) {
-            return None;
-        }
         if self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
             // The plates are not decoded, so ones without ink warn too.
             self.warn(PLATES_LEFT_OUT);
@@ -531,8 +546,11 @@ impl Exporter<'_> {
                 }
             }
             let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha), inks);
-            for w in [r.warning, r.note].into_iter().flatten().filter(|_| r.image.is_some()) {
-                self.warn(w);
+            if r.image.is_some() {
+                let plates = self.has_spot_ink(blob).then_some(PLATES_MASKED);
+                for w in [r.warning, r.note, plates].into_iter().flatten() {
+                    self.warn(w);
+                }
             }
             let written = r.written_alpha.filter(|(_, _, a)| retain_alpha && a.iter().any(|v| *v < 255));
             r.image.map(|i| (i, written))

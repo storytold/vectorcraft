@@ -664,6 +664,35 @@ fn a_composite_pdf_warns_of_an_image_whose_spot_plates_are_too_large() {
     }
 }
 
+/// An image with a spot plate and an opacity mask of its own pixels is written in its composite
+/// colors, with a warning when the plate has ink; the same image without the mask keeps the plate.
+#[test]
+fn a_composite_pdf_warns_of_a_masked_image_with_a_spot_plate() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    for (data, inked) in [([128, 255], true), ([0, 0], false)] {
+        let cyan = InkPlate { name: "Cyan".into(), cmyk: [1.0, 0.0, 0.0, 0.0], data: vec![255, 0] };
+        let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.6, 1.0, 0.0], data: data.to_vec() };
+        let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, vec![cyan, ink]).unwrap(), None, &[]).unwrap();
+        let mut d = image_doc(blob, 2, 1);
+        d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+        d.images.insert("mask".into(), ImageBlob::png(png(image::GrayImage::from_raw(2, 1, vec![255, 128]).unwrap())));
+        let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
+        let image = children[0].kind.clone();
+        let mut art = image.clone();
+        let NodeKind::Image(im) = &mut art else { panic!("an image") };
+        im.key = "mask".into();
+        let mask = vectorcraft_doc::OpacityMask::new(Node::new(d.alloc_id(), art), true);
+        let n = Node::new(d.alloc_id(), image).with_mask(Some(Box::new(mask)));
+        d.insert(d.default_layer(), 1, n).unwrap();
+        let out = export_with_report(&d, &opts(json!({}))).unwrap();
+        let images = written(&out.bytes);
+        assert_eq!(images.iter().any(|w| w.space == "DeviceN" && !w.smask), inked, "the image without a mask: {images:?}");
+        assert!(images.iter().any(|w| w.space == "DeviceCMYK" && w.smask), "the masked image: {images:?}");
+        let warned = out.warnings.iter().any(|w| w.starts_with("the spot plates of an image written with its opacity mask"));
+        assert_eq!(warned, inked, "{:?}", out.warnings);
+    }
+}
+
 #[test]
 fn a_composite_pdf_warns_of_unreadable_image_plates_with_a_spot_swatch() {
     use vectorcraft_doc::separated::{InkPlate, Separated};
