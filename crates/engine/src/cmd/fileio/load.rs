@@ -1788,12 +1788,11 @@ impl TakenImages {
     }
 }
 
-/// Reads the linked files of `doc` ([`crate::cmd::links::resolve`]) with the color settings the document
-/// opens with, whatever document is in front → what became of them, and the settings noted when inks of
-/// a file became RGB as it was read.
+/// Reads the linked files of `doc` with the color settings the document opens with
+/// ([`crate::cmd::links::resolve_in_own_colors`]) → what became of them, and the settings noted when inks
+/// of a file became RGB as it was read.
 fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
-    let through = crate::cmd::colormgmt::doc_cms(doc);
-    watch_inks(|| vectorcraft_color::cms::with_active(through, || crate::cmd::links::resolve(doc, base, update, low_res_proxy_eps)))
+    watch_inks(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
 }
 
 /// The part of [`read_for_open`] left once the profile answer is applied: the colors of a raster
