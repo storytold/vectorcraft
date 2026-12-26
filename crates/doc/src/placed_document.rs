@@ -2041,8 +2041,7 @@ impl Document {
                     found.push((key, kept.read, true));
                 } else {
                     let placement = if kept.here
-                        || (d.images.get(&key).is_none_or(ImageBlob::is_proxy)
-                            && kept.placed.as_ref().is_none_or(|p| !may_read(&p.link.path)))
+                        || (d.images.get(&key).is_none_or(ImageBlob::is_proxy) && kept.placed.as_ref().is_none_or(|p| !may_read(&p.link.path)))
                     {
                         None
                     } else {
@@ -2346,8 +2345,7 @@ impl Document {
             None => self.placed_reads.named.get(key).cloned().or_else(|| {
                 let kept = kept_read(key)?;
                 let placements = (!kept.here
-                    && (self.images.get(key).is_some_and(|blob| !blob.is_proxy())
-                        || kept.placed.as_ref().is_some_and(|p| may_read(&p.link.path))))
+                    && (self.images.get(key).is_some_and(|blob| !blob.is_proxy()) || kept.placed.as_ref().is_some_and(|p| may_read(&p.link.path))))
                 .then(|| self.read_placements());
                 let placement = placements.as_ref().and_then(|placements| placements.get(key, kept.placed.as_ref()));
                 read_for_caller(kept, self.images.get(key), placement)
