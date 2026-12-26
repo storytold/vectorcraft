@@ -83,34 +83,38 @@ fn parse(src: &'static str) -> Vec<(&'static str, Art)> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let line = strip_comment(line).trim_end();
+        if line.is_empty() {
+            continue;
+        }
         if line == "[[cursor]]" {
             finish(&mut out, std::mem::take(&mut row), at);
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
             log::warn!("map.toml:{at}: not a `key = value` line: {line:?}");
+            row.invalid = true;
             continue;
         };
         match key.trim() {
             "id" => row.id = unquote(value),
             "icon" => row.icon = unquote(value),
             "hotspot" => row.hotspot = pair(value),
-            "badge" => {
-                row.badge = unquote(value).and_then(badge).or_else(|| {
+            "badge" => match unquote(value).and_then(badge) {
+                Some(found) => row.badge = Some(found),
+                None => {
                     log::warn!("map.toml:{at}: unknown badge {value:?}");
-                    None
-                })
-            }
-            "pointer" => {
-                row.pointer = match unquote(value) {
-                    Some("Arrow") => Some(PointerGlyph::Arrow),
-                    Some("Crosshair") => Some(PointerGlyph::Crosshair),
-                    other => {
-                        log::warn!("map.toml:{at}: unknown pointer {other:?}");
-                        None
-                    }
+                    row.invalid = true;
                 }
-            }
+            },
+            "pointer" => match unquote(value) {
+                Some("Arrow") => row.pointer = Some(PointerGlyph::Arrow),
+                Some("Crosshair") => row.pointer = Some(PointerGlyph::Crosshair),
+                other => {
+                    log::warn!("map.toml:{at}: unknown pointer {other:?}");
+                    row.invalid = true;
+                }
+            },
             key => log::warn!("map.toml:{at}: unknown key {key:?}"),
         }
     }
@@ -125,9 +129,38 @@ struct Row<'a> {
     hotspot: Option<Vec2>,
     badge: Option<CursorBadge>,
     pointer: Option<PointerGlyph>,
+    invalid: bool,
+}
+
+/// `line` without a TOML `#` comment that is outside quoted strings.
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '#' => return &line[..i],
+                _ => {}
+            },
+        }
+    }
+    line
 }
 
 fn finish(out: &mut Vec<(&'static str, Art)>, row: Row<'static>, at: usize) {
+    if row.invalid {
+        return;
+    }
     let Some(id) = row.id else { return };
     let art = match (row.pointer, row.icon, row.hotspot, row.badge) {
         (Some(pointer), Some(icon), _, badge) => Some(Art::Pointer { pointer, icon, badge }),
@@ -179,6 +212,17 @@ mod tests {
         assert_eq!(rows[0].1, Art::Tool { icon: "pen-tool", hotspot: Vec2::new(2.0, 2.0), badge: Some(CursorBadge::Add) });
         assert_eq!(rows[1].1, Art::Pointer { pointer: PointerGlyph::Crosshair, icon: "slice", badge: None });
         assert_eq!(rows[2].1, Art::Badged { badge: CursorBadge::Add });
+    }
+
+    #[test]
+    fn accepts_inline_comments_and_rejects_bad_optional_fields() {
+        let src: &'static str = "[[cursor]]\nid = \"Pen#Add\" # name\nicon = \"pen-tool\"\nhotspot = [2.0, 2.0] # tip\nbadge = \"Add\" # chip\n\n\
+            [[cursor]]\nid = \"BadBadge\"\nicon = \"i\"\nhotspot = [1, 2]\nbadge = \"Ad\"\n\n\
+            [[cursor]]\nid = \"BadPointer\"\nicon = \"i\"\nhotspot = [1, 2]\npointer = \"Pointer\"\n";
+        let rows = parse(src);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "Pen#Add");
+        assert_eq!(rows[0].1, Art::Tool { icon: "pen-tool", hotspot: Vec2::new(2.0, 2.0), badge: Some(CursorBadge::Add) });
     }
 
     #[test]

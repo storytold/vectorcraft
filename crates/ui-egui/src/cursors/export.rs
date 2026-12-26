@@ -218,8 +218,9 @@ fn content(env: &Env, c: Cursor, fit: f32, cx: f32, cy: f32, counts: &mut Counts
     {
         counts.inline += 1;
         let root = if attrs.is_empty() { String::new() } else { format!(" {attrs}") };
+        let place = format!("translate({bx:.2},{by:.2}) scale({k:.4})");
         let art = format!(
-            "<rect class=\"box\" x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{ART:.0}\" height=\"{ART:.0}\"/><g data-icon=\"\" data-hotspot=\"{} {}\" data-root-attrs=\"{}\" transform=\"translate({bx:.2},{by:.2}) scale({k:.4})\"{root}>{inner}</g>",
+            "<rect class=\"box\" x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{ART:.0}\" height=\"{ART:.0}\"/><g transform=\"{place}\"><g data-icon=\"\" data-hotspot=\"{} {}\" data-root-attrs=\"{}\" data-place=\"{place}\"{root}>{inner}</g></g>",
             hotspot.x,
             hotspot.y,
             esc(&attrs),
@@ -279,11 +280,36 @@ fn content(env: &Env, c: Cursor, fit: f32, cx: f32, cy: f32, counts: &mut Counts
 fn asset_svg(icon: &str) -> Option<(String, String)> {
     let (_, bytes) = CURSOR_ICONS.icons.iter().find(|(name, _)| *name == icon)?;
     let svg = std::str::from_utf8(bytes).ok()?;
-    let open_end = svg.find('>')?;
-    let attrs = root_attrs(&svg[..open_end]);
-    let body = svg[open_end + 1..].trim_end();
-    let inner = body.strip_suffix("</svg>")?.trim_end_matches('\n').to_string();
+    svg_parts(svg)
+}
+
+/// The root `<svg>` tag's presentation attributes and the inner markup before `</svg>`, skipping
+/// XML declarations or comments ahead of the root element.
+fn svg_parts(svg: &str) -> Option<(String, String)> {
+    let open = svg.find("<svg")?;
+    let open_end = svg_tag_end(svg, open)?;
+    let close = svg.rfind("</svg>")?;
+    if close <= open_end {
+        return None;
+    }
+    let attrs = root_attrs(&svg[open..open_end]);
+    let inner = svg[open_end..close].trim_end_matches('\n').to_string();
     Some((attrs, inner))
+}
+
+/// The offset after the `>` of the tag opened at `at`, respecting quoted attribute values.
+fn svg_tag_end(src: &str, at: usize) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, c) in src[at..].char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some(at + i + 1),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Presentation attributes of an `<svg …>` open tag, excluding its namespace and viewport size.
@@ -467,4 +493,17 @@ fn manifest(docs: &BTreeMap<String, Doc>) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_parts_skips_xml_declaration_before_the_root() {
+        let svg = "<?xml version=\"1.0\"?>\n<!-- icon -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#000\"><path d=\"M2 2H22\"/></svg>\n";
+        let (attrs, inner) = svg_parts(svg).unwrap_or_default();
+        assert_eq!(attrs, "fill=\"none\" stroke=\"#000\"");
+        assert_eq!(inner.trim(), "<path d=\"M2 2H22\"/>");
+    }
 }

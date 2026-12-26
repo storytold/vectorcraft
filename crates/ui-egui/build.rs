@@ -149,17 +149,30 @@ fn cursor_icons(kit: Option<&Path>) {
     };
     println!("cargo::rerun-if-changed={}", source.display());
     let mut icons: Vec<String> = Vec::new();
-    match std::fs::read_dir(&source) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".svg") {
-                    icons.push(name);
-                }
-            }
-            icons.sort();
+    let entries = match std::fs::read_dir(&source) {
+        Ok(entries) => entries,
+        Err(e) => {
+            println!("cargo::error={}: {e}", source.display());
+            return;
         }
-        Err(e) => println!("cargo::warning={}: {e}; no cursor icons", source.display()),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                println!("cargo::error={}: {e}", source.display());
+                return;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".svg") {
+            icons.push(name);
+        }
+    }
+    icons.sort();
+    if icons.is_empty() {
+        println!("cargo::error={}: no cursor SVGs", source.display());
+        return;
     }
     let icon_dir = match kit {
         Some(_) => {
