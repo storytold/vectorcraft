@@ -1192,8 +1192,8 @@ mod tests {
         assert_eq!(builder.warnings, ["the color or the see-through white of a gray image was left off"]);
     }
 
-    /// Fill takes only black, white and spot colors on gray pixels with an alpha channel, and so does
-    /// the import.
+    /// Fill takes only black, white and spot colors on gray pixels with an alpha channel. The import
+    /// links no spot color, so it takes black and white.
     #[test]
     fn a_gray_picture_with_an_alpha_channel_takes_black_and_warns_of_another_color() {
         let gray_alpha = encoded(image::GrayAlphaImage::from_pixel(4, 2, image::LumaA([90, 128])).into(), image::ImageFormat::Png);
