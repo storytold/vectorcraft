@@ -874,7 +874,10 @@ fn a_list_read_drops_previews_past_the_first_rows() {
     let open = rig.app.artcraft_generate.open.as_mut().unwrap();
     let mut ready = open.list.jobs[0].clone();
     ready.state = JobState::Ready { file: PathBuf::from("picture.png") };
-    let jobs: Vec<_> = (0..=PREVIEWS).map(|n| Job { id: JobId::parse(&format!("{n:032x}")).unwrap(), ..ready.clone() }).collect();
+    let mut jobs = vec![ready; PREVIEWS + 1];
+    for (n, job) in jobs.iter_mut().enumerate() {
+        job.id = JobId::parse(&format!("{n:032x}")).unwrap();
+    }
     let kept = jobs[PREVIEWS - 1].id.clone();
     let dropped = jobs[PREVIEWS].id.clone();
     for id in [&kept, &dropped] {
