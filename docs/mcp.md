@@ -3114,6 +3114,21 @@ and reflected or repeated gradients (`spreadMethod`) import as gradients that re
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
+A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
+(`icons.svg#leaf`). The file is read by the rules for `<image>` files, and keeps its own ids and style sheets. The art
+inherits from the `<use>`. The file's own links to other files are followed as long as the shortest way to an element
+goes through at most four files. `warnings` counts the `<use>` elements left out: the file or the element can't be read,
+the link names no element or leads back to itself, or the SVG with the art of other files is past an import limit (then
+none of that art comes in). A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+out and counted too.
+Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
+one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
+size, and a file linked from an embedded SVG image. A TIFF, and an image its orientation turns, is converted, and left out when its pixels can't be read
+(a linked one becomes a placeholder). So is a raster image whose size can't be read. Any other raster image whose pixels
+can't be read is kept, with a warning. An image with `visibility="hidden"` is not imported, without a warning when it can
+be read, and with the warning of a shown one when it or its pixels can't. Import checks a limited amount of pixels of these
+other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
+others give no warning.
 A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
 (`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.

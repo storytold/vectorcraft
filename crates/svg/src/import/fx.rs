@@ -79,7 +79,16 @@ pub(super) fn sources(xml: &roxmltree::Document, markers: &str, href: impl Fn(&s
         .filter_map(|(order, n)| {
             let id = n.attribute("id")?.to_string();
             let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
-            let xml = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            let mut xml = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            // A filter of another file is under an id made up for it, with its own as its label.
+            // That may be longer than the name of an effect.
+            let name: String = n.attribute("data-name").unwrap_or_default().trim().chars().take(vectorcraft_effects::svg_filter::MAX_NAME).collect();
+            if super::made_up(&id)
+                && !name.is_empty()
+                && let Some(named) = vectorcraft_effects::svg_filter::with_id(&xml, &name)
+            {
+                xml = named;
+            }
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
             Some((id, Source { xml, primitives, order, styled, ..Default::default() }))
         })
@@ -164,6 +173,28 @@ pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String
             Some(Effect { id: vectorcraft_effects::SVG_FILTER.into(), params, visible: true })
         })
         .collect()
+}
+
+/// The images the `<feImage>`s of `filters` show.
+pub(super) fn images(filters: &[Arc<Filter>]) -> Vec<&usvg::Image> {
+    let primitives = filters.iter().flat_map(|f| f.primitives());
+    let mut groups: Vec<&usvg::Group> = primitives
+        .filter_map(|p| match p.kind() {
+            Kind::Image(image) => Some(image.root()),
+            _ => None,
+        })
+        .collect();
+    let mut images: Vec<&usvg::Image> = vec![];
+    while let Some(group) = groups.pop() {
+        for node in group.children() {
+            match node {
+                usvg::Node::Group(g) => groups.push(g),
+                usvg::Node::Image(i) => images.push(i),
+                _ => {}
+            }
+        }
+    }
+    images
 }
 
 /// The object's alpha, blurred (σ), moved and maybe inverted.

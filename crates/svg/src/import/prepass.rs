@@ -260,12 +260,13 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 ///
 /// Whether each is there at all is read from `markers`: `svg` with its data URLs left out
 /// ([`depth::prescan`]), so an embedded picture isn't searched a dozen times. The edits are made
-/// in `svg` itself.
+/// in `svg` itself. `read` is what was read of linked files already.
 pub(super) fn prepass<'s>(
     svg: &'s str,
     markers: &str,
     xml: &roxmltree::Document,
     opts: &ImportOptions,
+    read: files::Spent,
     intact: bool,
 ) -> Result<(Cow<'s, str>, Found), crate::SvgError> {
     let mut found = Found::default();
@@ -365,7 +366,7 @@ pub(super) fn prepass<'s>(
             vector_effect::find(svg, xml, &css, &mut edits, &mut found);
         }
     }
-    found.files = files::Files::read(svg, xml, opts, &mut edits, &mut found.warnings);
+    found.files = files::Files::read(svg, xml, opts, read, &mut edits, &mut found.warnings);
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
     }

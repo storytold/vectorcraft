@@ -76,7 +76,8 @@ pub(super) fn note(xml: &roxmltree::Document) -> Option<String> {
     }
 }
 
-fn is_foreign(n: XNode) -> bool {
+/// Is `n` an SVG `<foreignObject>`?
+pub(super) fn is_foreign(n: XNode) -> bool {
     n.is_element() && n.tag_name().name() == "foreignObject" && matches!(n.tag_name().namespace(), None | Some(SVG_NS))
 }
 
@@ -350,7 +351,7 @@ fn browser_shows(n: XNode) -> bool {
 }
 
 /// Do the conditions on element `n` hold in usvg?
-fn usvg_reads(n: XNode) -> bool {
+pub(super) fn usvg_reads(n: XNode) -> bool {
     let known = |f: &str| f.split(' ').all(|f| f.strip_prefix(FEATURE).is_some_and(|f| FEATURES.contains(&f)));
     !n.has_attribute("requiredExtensions") && n.attribute("requiredFeatures").is_none_or(known) && is_english(n)
 }

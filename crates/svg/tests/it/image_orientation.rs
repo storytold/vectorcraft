@@ -291,7 +291,7 @@ fn a_cmyk_tiff_with_alpha_converts_through_its_profile() {
 
 /// A turned TIFF whose header claims more strips than the decoder can count (2^31 + 1 rows a
 /// strip each, times 5 planes) is refused without a panic: linked, it is a placeholder with a
-/// warning; as a data URL, it is left out.
+/// warning; as a data URL, it is left out with one.
 #[test]
 fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
     let mut tif = tiff(3, 1 << 31 | 1, 5, &[0; 30], 6);
@@ -308,8 +308,33 @@ fn a_tiff_with_more_strips_than_can_be_counted_is_refused() {
     let [(_, im)] = images(&d)[..] else { panic!("{} images", images(&d).len()) };
     assert!(d.images[&im.key].is_proxy(), "a placeholder");
     let data = format!("data:image/tiff;base64,{}", base64_encode(&tif));
-    let (d, _) = import_with_report(&svg(&format!(r#"<image href="{data}" width="20" height="40"/>"#))).unwrap();
+    let (d, w) = import_with_report(&svg(&format!(r#"<image href="{data}" width="20" height="40"/>"#))).unwrap();
     assert!(images(&d).is_empty());
+    assert!(w.iter().any(|w| w.starts_with("images were left out: their data URLs are damaged")), "{w:?}");
+}
+
+/// A TIFF whose header gives more pixels than may be decoded is called too large, not damaged or of a
+/// type that isn't read: linked, it is a placeholder; as a data URL, it is left out.
+#[test]
+fn a_tiff_of_too_many_pixels_is_called_too_large_linked_or_not() {
+    for orientation in [1, 6] {
+        let tif = tiff(40_000, 40_000, 1, &[0; 30], orientation);
+        assert_eq!(vectorcraft_doc::cmyk::oversized_tiff(&tif), None, "its strips can be counted");
+        let read = |path: &str| path.ends_with("large.tif").then(|| (tif.clone(), LinkInfo::new(path)));
+        let opts = ImportOptions { folder: Some("/f"), read: Some(&read) };
+        let import = |href: &str| import_with(&svg(&format!(r#"<image href="{href}" width="20" height="20"/>"#)), &opts).unwrap();
+        let (d, w) = import("large.tif");
+        assert_eq!(
+            w,
+            ["linked image 'large.tif' is too large for the available memory: a placeholder keeps its place until it is relinked"],
+            "orientation {orientation}"
+        );
+        let [(_, im)] = images(&d)[..] else { panic!("{} images", images(&d).len()) };
+        assert!(d.images[&im.key].is_proxy(), "a placeholder");
+        let (d, w) = import(&format!("data:image/tiff;base64,{}", base64_encode(&tif)));
+        assert!(images(&d).is_empty(), "orientation {orientation}");
+        assert_eq!(w, ["images were left out: they are too large for the available memory"], "orientation {orientation}");
+    }
 }
 
 /// A turned JPEG inside an SVG shown as an image is turned too.
