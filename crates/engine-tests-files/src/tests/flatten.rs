@@ -1737,6 +1737,16 @@ fn assert_clip_paint_shows(before: &Rendered, after: &Rendered, case: &str) {
     }
 }
 
+/// The document of `s` written as PDF 1.3 and as EPS and opened again.
+fn files_without_transparency(s: &mut Session) -> [(&'static str, vectorcraft_doc::Document); 2] {
+    let bytes = |v: Value| vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    let pdf = bytes(run(s, "document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})));
+    let (pdf, _) = crate::cmd::fileio::page_document(&pdf, 0, &Default::default()).unwrap();
+    let eps = json!({"artboards": [0], "previewFormat": "none", "thumbnails": false, "cmykPostScript": false});
+    let eps = vectorcraft_eps::import_with(&bytes(run(s, "document.exportEps", eps)), false).unwrap().document;
+    [("PDF 1.3", pdf), ("EPS", eps)]
+}
+
 /// Files without transparency show the opaque paint of a clipping path under see-through art of a
 /// layer above, as the canvas does.
 #[test]
@@ -1747,12 +1757,7 @@ fn files_show_the_paint_of_a_clipping_path_under_see_through_art_above() {
         let before = picture(&s);
         let painted = Point::new(if kind == "fill" { 105.0 } else { 125.0 }, 80.0);
         assert_ne!(pixel(&before, painted), pixel(&before, Point::new(145.0, 65.0)), "{kind}: the paint shows on the canvas");
-        let bytes = |v: Value| vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
-        let pdf = bytes(run(&mut s, "document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})));
-        let (pdf, _) = crate::cmd::fileio::page_document(&pdf, 0, &Default::default()).unwrap();
-        let eps = json!({"artboards": [0], "previewFormat": "none", "thumbnails": false, "cmykPostScript": false});
-        let eps = vectorcraft_eps::import_with(&bytes(run(&mut s, "document.exportEps", eps)), false).unwrap().document;
-        for (format, file) in [("PDF 1.3", pdf), ("EPS", eps)] {
+        for (format, file) in files_without_transparency(&mut s) {
             assert!(!file.layers.iter().any(|l| l.shows_transparency()), "{kind}, {format}");
             let after = Renderer::new().render_region(&file, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
             assert_clip_paint_shows(&before, &after, &format!("{kind}, {format}"));
@@ -1889,43 +1894,165 @@ fn a_clipping_layer_keeps_its_filled_clipping_path_when_flat_art_overlaps_its_ar
     }
 }
 
-/// A clipping layer with a random Transform effect, on the layer or on a fill of the layer, stays a
-/// clipping layer under see-through art of a layer above, and its art stays where the effect drew it.
+/// The clipping layer of [`painted_clip_under_a_square`] with a random Transform effect on the layer, or
+/// on a yellow fill of the layer (`on_fill`), its clipping path at 50% opacity when `see_through`.
+fn randomly_moved_clip(on_fill: bool, see_through: bool) -> (Session, NodeId) {
+    let (mut s, holder) = painted_clip_under_a_square("stroke");
+    s.edit("Random transform", |d, _| {
+        let layer = d.node_mut(holder).unwrap();
+        if see_through {
+            Arc::make_mut(&mut layer.children_mut().unwrap()[0]).opacity = 0.5;
+        }
+        let params = json!({"moveH": 60, "moveV": 60, "random": true});
+        let random = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+        if on_fill {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::from_hex("#ffe000").unwrap()));
+            fill.effects.push(random);
+            layer.appearance.items.push(AppearanceItem::Fill(fill));
+        } else {
+            layer.appearance.effects.push(random);
+        }
+        Ok(())
+    })
+    .unwrap();
+    (s, holder)
+}
+
+const RANDOMLY_MOVED_CLIPS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+/// Points of [`randomly_moved_clip`] away from its edges: on the stroke of the clipping path under the
+/// green square, near the right and lower edges of the art and the fill that the effect moves, on the
+/// art of the layer, and on the paper.
+const RANDOMLY_MOVED_POINTS: [(f64, f64); 7] =
+    [(125.0, 80.0), (180.0, 130.0), (125.0, 168.0), (170.0, 130.0), (125.0, 158.0), (60.0, 60.0), (10.0, 10.0)];
+
+/// `after` looks like `before`, art of [`randomly_moved_clip`], at [`RANDOMLY_MOVED_POINTS`].
+fn assert_moved_clip_shows(before: &Rendered, after: &Rendered, case: &str) {
+    for (x, y) in RANDOMLY_MOVED_POINTS {
+        let (was, is) = (pixel(before, Point::new(x, y)), pixel(after, Point::new(x, y)));
+        for (a, b) in was.into_iter().zip(is) {
+            assert!(a.abs_diff(b) <= 8, "{case}, at {x}, {y}: {was:?} became {is:?}");
+        }
+    }
+}
+
+/// Flatten Transparency keeps the art of a clipping layer where a random Transform effect on the layer
+/// or on a fill of the layer draws it, and the opaque or see-through stroke of its clipping path under
+/// see-through art of a layer above. One undo brings the layer back with its id and its effect.
 #[test]
-fn a_clipping_layer_with_a_random_transform_keeps_its_clipping_path_and_its_art() {
+fn flattening_a_clipping_layer_keeps_the_place_of_its_random_transform() {
     let _settings = settings_lock();
-    for on_fill in [false, true] {
-        let (mut s, holder) = painted_clip_under_a_square("stroke");
-        s.edit("Random transform", |d, _| {
-            let layer = d.node_mut(holder).unwrap();
-            // The art now ends at x 60 pt, well before the square, which overlaps the stroke alone.
-            let art = Arc::make_mut(&mut layer.children_mut().unwrap()[1]);
-            let NodeKind::Path { path, .. } = &mut art.kind else { panic!("the art is a path") };
-            *path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 200.0));
-            let random =
-                vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 6, "moveV": 6, "random": true}), visible: true };
-            if on_fill {
-                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::from_hex("#ffe000").unwrap()));
-                fill.effects.push(random);
-                layer.appearance.items.push(AppearanceItem::Fill(fill));
-            } else {
-                layer.appearance.effects.push(random);
-            }
-            Ok(())
-        })
-        .unwrap();
+    for (on_fill, see_through) in RANDOMLY_MOVED_CLIPS {
+        let case = format!("on a fill {on_fill}, see-through {see_through}");
+        let (mut s, holder) = randomly_moved_clip(on_fill, see_through);
         let layer = node(&s, holder.0);
         let before = picture(&s);
         run(&mut s, "select.all", json!({}));
         let (_, vector, _) = flatten(&mut s, json!({}));
-        assert!(vector > 0, "on a fill {on_fill}: the see-through art was flattened");
-        assert_eq!(node(&s, holder.0), layer, "on a fill {on_fill}");
-        assert!(layer.clips(), "on a fill {on_fill}");
-        // The flat art starts at x 100 pt.
+        assert!(vector > 0, "{case}: the see-through art was flattened");
+        let flat = node(&s, holder.0);
+        assert!(!flat.clips(), "{case}: the clipping path was flattened");
+        assert_eq!(flat.name, layer.name, "{case}");
         let after = picture(&s);
-        for (x, y) in (0..95).flat_map(|x| (0..200).map(move |y| (x, y))) {
-            assert_eq!(after.pixel(x, y), before.pixel(x, y), "on a fill {on_fill}, at {x}, {y}");
+        assert_moved_clip_shows(&before, &after, &case);
+        assert!(changed(&before, &after) < 0.03, "{case}: the art moved");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(node(&s, holder.0), layer, "{case}: undone");
+        assert_eq!(changed(&before, &picture(&s)), 0.0, "{case}: undone");
+    }
+}
+
+/// Files without transparency show the art of a clipping layer where a random Transform effect draws
+/// it, and the stroke of its clipping path under see-through art of a layer above.
+#[test]
+fn files_keep_the_place_of_a_clipping_layers_random_transform() {
+    let _settings = settings_lock();
+    for (on_fill, see_through) in RANDOMLY_MOVED_CLIPS {
+        let (mut s, _) = randomly_moved_clip(on_fill, see_through);
+        let before = picture(&s);
+        for (format, file) in files_without_transparency(&mut s) {
+            let after = Renderer::new().render_region(&file, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            assert_moved_clip_shows(&before, &after, &format!("{format}, on a fill {on_fill}, see-through {see_through}"));
         }
+    }
+}
+
+/// The Flattener Preview highlights a clipping layer where its random Transform effect draws it.
+#[test]
+fn the_flattener_preview_keeps_the_place_of_a_clipping_layers_random_transform() {
+    use crate::cmd::flatten::Highlight;
+
+    let _settings = settings_lock();
+    for (on_fill, see_through) in RANDOMLY_MOVED_CLIPS {
+        let case = format!("on a fill {on_fill}, see-through {see_through}");
+        let (s, holder) = randomly_moved_clip(on_fill, see_through);
+        let before = picture(&s);
+        let (_, report) = s.flattener_report(&json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let shown = report.to_json(doc, Highlight::AllAffected)["regions"].clone();
+        let ids: Vec<u64> = shown.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect();
+        assert!(ids.contains(&holder.0), "{case}: {ids:?}");
+        let art = report.highlight_art(doc, Highlight::AllAffected).unwrap();
+        let highlight = Renderer::new().render_region(&art, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        for (x, y) in RANDOMLY_MOVED_POINTS {
+            let paints = |img: &Rendered| pixel(img, Point::new(x, y)) != [255; 3];
+            assert_eq!(paints(&highlight), paints(&before), "{case}, at {x}, {y}");
+        }
+    }
+}
+
+/// Hidden objects that stay when their layer is flattened are in copies of the layer and of the group
+/// around them. Random Transform effects of both move them as they did in the layer and the group,
+/// with the shares of the ids that these had.
+#[test]
+fn hidden_objects_of_a_flattened_layer_keep_the_place_of_random_transforms() {
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_doc::random_transform::{flag, num, share};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let _settings = settings_lock();
+    for clips in [false, true] {
+        let mut s = session();
+        let solid = |hex: &str| Paint::solid(Color::from_hex(hex).unwrap());
+        let (layer, group, hidden) = s
+            .edit("Fixture", |d, _| {
+                let random = || {
+                    let params = json!({"moveH": 60, "moveV": 60, "random": true});
+                    Effect { id: "distort.transform".into(), params, visible: true }
+                };
+                let look = |hex: &str| Appearance::basic(solid(hex), Paint::None, 0.0);
+                let shown = Node::path(d.alloc_id(), rectangle(Rect::new(60.0, 40.0, 90.0, 70.0)), look("#0000ff"));
+                let mut hidden = Node::path(d.alloc_id(), rectangle(Rect::new(40.0, 40.0, 70.0, 70.0)), look("#ff0000"));
+                hidden.visible = false;
+                let hidden_id = hidden.id;
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(shown), Arc::new(hidden)]);
+                group.appearance.effects.push(random());
+                let group_id = group.id;
+                let stroke = Appearance::basic(Paint::None, solid("#00c000"), 10.0);
+                let mut path = Node::path(d.alloc_id(), rectangle(Rect::new(20.0, 20.0, 140.0, 140.0)), stroke);
+                path.set_clipping_path(true);
+                path.opacity = 0.5;
+                let layer = Arc::make_mut(&mut d.layers[0]);
+                layer.appearance.effects.push(random());
+                if clips {
+                    *layer.children_mut().unwrap() = vec![Arc::new(path), Arc::new(group)];
+                    layer.set_clips(true);
+                } else {
+                    *layer.children_mut().unwrap() = vec![Arc::new(group)];
+                    layer.opacity = 0.5;
+                }
+                Ok((layer.id, group_id, hidden_id))
+            })
+            .unwrap();
+        let (_, vector, _) = flatten(&mut s, json!({"ids": [layer.0]}));
+        assert!(vector > 0 && !exists(&s, group.0), "clips {clips}: the shown art was flattened");
+        let d = &s.doc().unwrap().doc;
+        let around = d.ancestry(hidden).unwrap();
+        let effects = around.iter().filter_map(|id| d.node(*id)).flat_map(|n| n.appearance.effects.iter());
+        let moves: Vec<_> = effects.map(|e| (num(&e.params, "moveH", 0.0), num(&e.params, "moveV", 0.0), flag(&e.params, "random", false))).collect();
+        let taken = |id: NodeId| (60.0 * share(id.0, 2), 60.0 * share(id.0, 3), false);
+        assert_eq!(moves, [taken(layer), taken(group)], "clips {clips}");
     }
 }
 

@@ -4,6 +4,7 @@ use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
 use vectorcraft_doc::coverage;
 use vectorcraft_doc::open_fills::OpenFill;
 use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::random_transform::settle_appearance;
 use vectorcraft_doc::{LineJoin, StrokeLayer, TextWrap};
 use vectorcraft_render::draws_transparent_bitmap;
 
@@ -3813,13 +3814,6 @@ fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Nod
     sets.iter().map(|set| set.iter().map(|&i| art[i].clone()).collect()).collect()
 }
 
-/// Whether a random effect on `n`, or on one of its fills or strokes that draws with its effects, takes
-/// its seed from the id of `n`.
-fn seeds_effects(n: &Node) -> bool {
-    let drawn = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
-    n.appearance.effects.iter().chain(drawn.flat_map(|i| i.effects())).any(effects::is_id_seeded)
-}
-
 fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
@@ -3861,13 +3855,11 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
         } else {
             let sets = painted_apart(d, n, art);
             let mask = n.extras_mut().mask.take();
-            // Art with effects is one set, so one group takes the id.
-            let seeded = seeds_effects(n);
+            // The random effects of the layer take their shares from its id, which the groups do not have.
+            settle_appearance(&mut n.appearance, n.id.0);
             let mut new_children = Vec::with_capacity(sets.len() + beside.len());
             for art in sets {
-                let fresh = d.alloc_id();
-                let id = if seeded { std::mem::replace(&mut n.id, fresh) } else { fresh };
-                let mut g = Node::group(id, art);
+                let mut g = Node::group(d.alloc_id(), art);
                 if clips {
                     g.set_clips(true);
                 }
@@ -3991,6 +3983,7 @@ fn take_hidden(d: &mut Document, layer: &mut Node, painted: bool, guides: &mut V
         }
         // The layer holds nothing here.
         let mut copy = d.reid(layer);
+        settle_appearance(&mut copy.appearance, layer.id.0);
         if let Some(clip) = &clipping_path {
             // Nothing to clip by hides the clipped art, as in the compositor.
             let (path, fill_rule) =
@@ -4209,9 +4202,7 @@ fn is_above(object: &[usize], layer: &[usize]) -> bool {
 /// objects that overlap, so a layer counts when one of the objects that overlap it, or that overlap
 /// those, is above it. A layer whose clipping path paints fills alone does not count when all such
 /// objects overlap art in the layer too: the plan draws the fills behind that art
-/// ([`clipped_by_ancestors`]). Nor does a layer with a random effect on it or on one of its fills or
-/// strokes ([`seeds_effects`]), which would draw its art elsewhere in a clip group. Fails only when
-/// canceled.
+/// ([`clipped_by_ancestors`]). Fails only when canceled.
 fn covered_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], o: &FlattenOptions) -> Result<Vec<CoveredClips>> {
     let clip = |l: &Node| l.children().and_then(|children| children.first()).cloned();
     let top = roots.last().and_then(|id| d.index_path(*id));
@@ -4220,7 +4211,6 @@ fn covered_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], o: &Fl
         .filter(|id| top.as_deref().zip(d.index_path(**id)).is_some_and(|(top, l)| is_above(top, &l)))
         .filter_map(|id| d.node(*id))
         .filter(|l| l.visible && !l.is_template() && clip_paints(l) && clip(l).is_some_and(|c| c.visible))
-        .filter(|l| !seeds_effects(l))
         .collect();
     if painted_layers.is_empty() {
         return Ok(vec![]);
@@ -4275,16 +4265,18 @@ fn covered_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], o: &Fl
 
 /// Move the visible art of each of `layers`, clipping layers of `d`, into a clip group with the
 /// clipping path of the layer, so that what the path paints is flattened with that art. The fills,
-/// strokes and effects of the layer move to that group, which they paint as they did the layer.
-/// Hidden objects and paths made into guides, which are not flattened, go into a clip group of their
-/// own above it ([`take_unflattened`]), with the layer's effects. A clipping sublayer stands in for
-/// a clip group that would hold layers. Ruler guides stay in the layer. → `roots` with each clip
-/// group in place of the objects of its layer, in paint order, and each clip group with its layer.
-/// The ids of the new objects depend on `d` and `layers` alone.
+/// strokes and effects of the layer move to that group, which they paint as they did the layer: random
+/// effects have the shares that the layer takes by its id ([`settle_appearance`]). Hidden objects and
+/// paths made into guides, which are not flattened, go into a clip group of their own above it
+/// ([`take_unflattened`]), with the layer's effects. A clipping sublayer stands in for a clip group
+/// that would hold layers. Ruler guides stay in the layer. → `roots` with each clip group in place of
+/// the objects of its layer, in paint order, and each clip group with its layer. The ids of the new
+/// objects depend on `d` and `layers` alone.
 pub(super) fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[NodeId]) -> (Vec<NodeId>, Vec<(NodeId, NodeId)>) {
     let mut groups = vec![];
     for &id in layers {
         let Some(mut layer) = d.node(id).cloned() else { continue };
+        settle_appearance(&mut layer.appearance, id.0);
         let unflattened = take_unflattened(d, &mut layer, false);
         let (guides, art): (Vec<_>, Vec<_>) =
             layer.children_mut().map(std::mem::take).unwrap_or_default().into_iter().partition(|c| c.is_ruler_guide());
@@ -4378,8 +4370,10 @@ fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Ar
         }
         if c.visible && (c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !is_live_group(&c))) {
             let inner = Arc::make_mut(&mut c);
-            // Its gradients keep the place they have on all of its art.
-            let look = effects::pinned_container_appearance(d, inner).map_or_else(|| inner.appearance.clone(), Into::into);
+            // Its gradients keep the place they have on all of its art, and its random effects the shares
+            // they take from its id.
+            let mut look = effects::pinned_container_appearance(d, inner).map_or_else(|| inner.appearance.clone(), Into::into);
+            settle_appearance(&mut look, inner.id.0);
             let paints = painted || look.items.iter().any(effects::paints);
             let members = take_unflattened(d, inner, paints);
             if !members.is_empty() {
