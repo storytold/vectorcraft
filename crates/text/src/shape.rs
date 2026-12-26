@@ -297,7 +297,7 @@ pub(crate) fn find_hyphen(db: &FontDb, face: &Arc<FontFace>) -> Option<(Arc<Font
         return Some((Arc::clone(face), gid));
     }
     ['-', '\u{2010}'].into_iter().find_map(|c| {
-        let fallback = db.fallback_for_style(c, face.id(), face.weight, face.italic)?;
+        let fallback = db.drawable_fallback(c, face.id(), face.weight, face.italic, |f| draws(f, f.glyph_for(c)))?;
         let gid = fallback.glyph_for(c);
         draws(&fallback, gid).then_some((fallback, gid))
     })

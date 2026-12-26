@@ -715,3 +715,38 @@ fn review13_frame_pattern_preserves_tile_attributes() {
         assert!(svg.contains("tile-art") && svg.contains("data-source=\"tile\""), "{svg}");
     }
 }
+
+#[test]
+fn live_hyphens_write_the_character_in_their_own_face() {
+    let db = FontDb::global();
+    for (family, character) in [("Svg Unicode Dash", '\u{2010}'), ("Svg Ascii Dash", '-')] {
+        db.add_font(vectorcraft_text::test_fonts::limited_font(family, &family.replace(' ', ""), &character.to_string()).unwrap());
+        let face = db.face(family, "Regular").unwrap();
+        let t = point("a");
+        let mut lay = vectorcraft_text::layout(db, &t);
+        let g = &mut lay.glyphs[0];
+        g.len = 0;
+        g.font_id = face.id();
+        g.gid = face.glyph_for(character);
+        let lines = text_lines(&t, &lay, false);
+        assert_eq!(lines.iter().flat_map(|l| &l.segs).map(|s| s.text.as_str()).collect::<String>(), character.to_string());
+        assert_eq!(drawn_hyphen(&lay.glyphs[0]), Some(character.to_string().as_str()));
+    }
+}
+
+#[test]
+fn a_hyphen_without_a_printable_character_requires_outlines() {
+    let db = FontDb::global();
+    let family = "Svg Soft Dash";
+    db.add_font(vectorcraft_text::test_fonts::limited_font(family, "SvgSoftDash-Regular", "\u{ad}").unwrap());
+    let face = db.face(family, "Regular").unwrap();
+    let mut lay = vectorcraft_text::layout(db, &point("a"));
+    let g = &mut lay.glyphs[0];
+    g.len = 0;
+    g.font_id = face.id();
+    g.gid = face.glyph_for('\u{ad}');
+    assert_ne!(g.gid, 0);
+    assert_eq!(face.glyph_for('-'), 0);
+    assert_eq!(face.glyph_for('\u{2010}'), 0);
+    assert_eq!(drawn_hyphen(g), None);
+}

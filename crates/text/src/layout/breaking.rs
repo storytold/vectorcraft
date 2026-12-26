@@ -1265,6 +1265,20 @@ fn word_hyphen_breaks(text: &str, g: &[SGlyph], ws: usize, we: usize, opts: &Hyp
     points_for(word, opts, g[a].hyphen_language).into_iter().filter_map(|ci| starts.get(offs.get(ci)?).copied()).collect()
 }
 
+/// Whether the hyphen has an advance or visible content.
+fn hyphen_drawn(h: &SGlyph) -> bool {
+    if h.adv != 0.0 {
+        return true;
+    }
+    if h.gid == 0 {
+        return false;
+    }
+    let db = FontDb::global();
+    db.glyph_colour(&h.face, h.gid, vectorcraft_doc::color::Color::BLACK.into(), None).is_some()
+        || db.glyph_image(&h.face, h.gid).is_some()
+        || !db.outline(&h.face, h.gid).elements().is_empty()
+}
+
 /// Break candidates for the every-line composer: hyphenation points under `hyphenate` (the
 /// paragraph's Hyphenation options) when it is given. No break comes before a space: a line that
 /// may end after a dash, a Thai word or a space ends after the spaces that follow it, as in
@@ -1289,12 +1303,14 @@ pub(super) fn candidates<'k>(
                 for k in
                     hyphen_breaks(text, g, ws, j, opts).into_iter().filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !splits_no_break(g, k))
                 {
-                    v.push(Breakpoint { end: k, hyphen: hyphen_glyph(&g[k - 1]).adv });
+                    let h = hyphen_glyph(&g[k - 1]);
+                    v.push(Breakpoint { end: k, hyphen: h.adv, drawn: hyphen_drawn(&h) });
                 }
             }
-            let hy = if gl.is_soft_hyphen() { hyphen_glyph(gl).adv } else { 0.0 };
+            let h = gl.is_soft_hyphen().then(|| hyphen_glyph(gl));
+            let hy = h.as_ref().map_or(0.0, |h| h.adv);
             if j + 1 < g.len() && g[j + 1].byte != gl.byte && !g[j + 1].is_space() && kinsoku_allows(g, j, kinsoku) && !splits_no_break(g, j + 1) {
-                v.push(Breakpoint { end: j + 1, hyphen: hy });
+                v.push(Breakpoint { end: j + 1, hyphen: hy, drawn: h.as_ref().is_some_and(hyphen_drawn) });
             }
             ws = j + 1;
         }
@@ -1305,7 +1321,8 @@ pub(super) fn candidates<'k>(
         for k in
             hyphen_breaks(text, g, ws, g.len(), opts).into_iter().filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !splits_no_break(g, k))
         {
-            v.push(Breakpoint { end: k, hyphen: hyphen_glyph(&g[k - 1]).adv });
+            let h = hyphen_glyph(&g[k - 1]);
+            v.push(Breakpoint { end: k, hyphen: h.adv, drawn: hyphen_drawn(&h) });
         }
     }
     v.sort_by_key(|b| b.end);

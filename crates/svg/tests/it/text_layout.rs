@@ -3,6 +3,7 @@
 //! export where the canvas draws the text.
 
 use craft_svg::tree::usvg;
+use skrifa::raw::TableProvider;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
@@ -1656,4 +1657,30 @@ fn a_repeat_mark_starting_a_frame_on_a_path_is_outlined() {
             assert!(out.svg.contains(">々龘々<") && !warned, "{:?}: {}", out.warnings, out.svg);
         }
     }
+}
+
+#[test]
+fn live_unicode_hyphens_read_back_like_literal_dashes() {
+    let family = "Svg Word Dash";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(vectorcraft_text::test_fonts::limited_font(family, "SvgWordDash-Regular", "internatolz \u{2010}").unwrap());
+    let st = CharStyle { font_family: family.into(), size: 20.0, ..style(20.0) };
+    let mut t = TextObject::point(Point::new(20.0, 20.0), "internationalization", st);
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 105.0, 160.0)) };
+    t.para.hyphenate = true;
+    let mut d = Document::new(300.0, 200.0);
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+    d.insert(Some(d.layers[0].id), 0, node).unwrap();
+    let lay = vectorcraft_text::layout(db, &t);
+    assert!(lay.glyphs.iter().any(|g| g.len == 0));
+    let svg = export(&d, &ExportOptions { embed_fonts: true, ..ExportOptions::default() });
+    assert!(svg.contains('\u{2010}'), "{svg}");
+    let data = svg.split("base64,").nth(1).unwrap().split(')').next().unwrap();
+    let font = vectorcraft_testkit::format::base64_decode(data).unwrap();
+    let cmap = skrifa::FontRef::new(&font).unwrap().cmap().unwrap();
+    assert!(cmap.map_codepoint('\u{2010}').is_some(), "the embedded subset covers the drawn hyphen");
+    let dashed = svg.replace('\u{2010}', "-");
+    let expected = only_text(&vectorcraft_svg::import(&dashed).unwrap()).plain_text().replace('-', "\u{2010}");
+    assert!(expected.contains('\u{2010}') && expected.contains('\n'), "{expected}");
+    assert_eq!(only_text(&vectorcraft_svg::import(&svg).unwrap()).plain_text(), expected);
 }

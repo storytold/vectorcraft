@@ -162,6 +162,16 @@ impl Writer<'_> {
         if retained_boundaries {
             self.warn("type with retained PDF glyph boundaries is exported as outlines");
         }
+        // Justified Arabic type also adds glyphs of its own: the tatweels (U+0640) of a kashida.
+        let tatweel = |g: &vectorcraft_text::PositionedGlyph| db.face_by_id(g.font_id).is_some_and(|face| face.glyph_for('\u{640}') == g.gid);
+        let unwritable_hyphen = lay
+            .glyphs
+            .iter()
+            .enumerate()
+            .any(|(i, g)| g.len == 0 && g.gid != 0 && lay.marker_text(i).is_none() && drawn_hyphen(g).is_none() && !tatweel(g));
+        if unwritable_hyphen {
+            self.warn("type with a hyphen without a printable character is exported as outlines");
+        }
         let outlined = self.opts.outline_text
             || t.vertical
             || !t.ruby.is_empty()
@@ -169,7 +179,8 @@ impl Writer<'_> {
             || (inline && matches!(t.kind, TextKind::OnPath { .. }))
             || contour_text
             || unwritable
-            || retained_boundaries;
+            || retained_boundaries
+            || unwritable_hyphen;
         // Every writer below draws this one layout of the type.
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
@@ -866,7 +877,9 @@ impl Writer<'_> {
                 chars.insert(c);
                 continue;
             }
-            let src = lay.marker_text(i).unwrap_or_else(|| if g.len == 0 { "-" } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") });
+            let src = lay.marker_text(i).unwrap_or_else(|| {
+                if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") }
+            });
             for c in src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').map(|c| st.digits.map(c)) {
                 if st.all_caps {
                     chars.extend(c.to_uppercase());
@@ -1044,8 +1057,13 @@ fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft
     !layout.glyphs.iter().map(geometry).eq(svg.glyphs.iter().map(geometry))
 }
 
-/// The characters `text` is drawn as in style `st`: the style's Digits, capitals for All Caps, and no
-/// soft hyphens.
+/// The printable character mapped to the hyphen glyph in its face, or none when it needs outlines.
+fn drawn_hyphen(g: &vectorcraft_text::PositionedGlyph) -> Option<&'static str> {
+    let face = FontDb::global().face_by_id(g.font_id)?;
+    [("-", '-'), ("\u{2010}", '\u{2010}')].into_iter().find(|(_, c)| g.gid != 0 && face.glyph_for(*c) == g.gid).map(|(text, _)| text)
+}
+
+/// The characters `text` is drawn as: mapped digits, capitals for All Caps, and no soft hyphens.
 fn shown_text(text: &str, st: &CharStyle) -> String {
     let shown: String = text.chars().filter(|c| *c != '\u{ad}').map(|c| st.digits.map(c)).collect();
     if st.all_caps { shown.to_uppercase() } else { shown }
@@ -1269,7 +1287,7 @@ fn repeat_widen(g: &vectorcraft_text::PositionedGlyph, cluster: &str) -> f64 {
 
 /// The laid-out lines of `t` as segments: a new segment at every style change, after tabs and,
 /// on justified lines, after each word space (unless `fewer`). The text comes from the clusters
-/// the layout placed: soft hyphens draw nothing, a line broken by hyphenation ends in `-`, all
+/// the layout placed: soft hyphens draw nothing, a line broken by hyphenation ends in its drawn hyphen, all
 /// caps are upper case. Unless `fewer`, a line that is justified or composed with Mojikumi also
 /// starts a new segment at each character the layout draws elsewhere than a reader continuing
 /// the segment would ([`reader_advances`]): a Justify All line's letter gaps, the gaps between
@@ -1303,7 +1321,9 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         let mut cluster = None;
         // A list marker's glyphs write its characters and then a tab (glyph `i` of the layout).
         let source = |i: usize, g: &vectorcraft_text::PositionedGlyph| {
-            lay.marker_text(i).unwrap_or_else(|| if g.len == 0 { "-" } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") })
+            lay.marker_text(i).unwrap_or_else(|| {
+                if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") }
+            })
         };
         let mut glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
         // Spaces where the line wrapped (it doesn't end its paragraph) don't belong to the line.

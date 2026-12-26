@@ -532,6 +532,20 @@ mod no_hyphen_tests {
         assert!(!on.glyphs.iter().any(|g| g.len == 0), "automatic hyphenation draws no hyphen");
     }
 
+    #[test]
+    fn a_blank_fallback_hyphen_does_not_hide_a_later_visible_hyphen() {
+        let db = FontDb::with_font_dirs(vec![]);
+        db.set_system_fallback(false);
+        db.write_faces().clear();
+        assert_eq!(db.add_font(crate::test_fonts::limited_font("Source Only", "SourceOnly-Regular", "a").unwrap()), 1);
+        assert_eq!(db.add_font(crate::test_fonts::blank_hyphen_font("Blank Dash", "BlankDash-Regular").unwrap()), 1);
+        assert_eq!(db.add_font(crate::test_fonts::limited_font("Visible Dash", "VisibleDash-Regular", "-").unwrap()), 1);
+        let source = db.face("Source Only", "Regular").unwrap();
+        let (face, gid) = crate::shape::find_hyphen(&db, &source).expect("a visible fallback hyphen");
+        assert_eq!(face.family, "Visible Dash");
+        assert!(!db.outline(&face, gid).elements().is_empty());
+    }
+
     /// A fallback font that has U+2010 and no `-` gives the hyphen too.
     #[test]
     fn a_fallback_font_with_only_u2010_gives_the_hyphen() {

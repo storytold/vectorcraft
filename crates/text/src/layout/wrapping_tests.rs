@@ -1327,9 +1327,10 @@ fn composition_counts_the_narrower_line_end() {
     assert_eq!(lines(30.0, &|t| if t == 4 { 100.0 } else { 0.0 }, &cands).and_then(|l| l.first().copied()), Some((4, false)));
     assert!(lines(35.0, &|_| f64::NAN, &cands).is_some_and(|l| l.iter().all(|&(end, _)| end != 4)));
     // No credit for a line ending in a hyphen.
-    let hyphenated = [Breakpoint { end: 4, hyphen: 1.0 }];
+    let hyphenated = [Breakpoint { end: 4, hyphen: 1.0, drawn: true }];
     assert_eq!(lines(38.0, &half, &hyphenated), None);
-    assert_eq!(lines(38.0, &half, &[Breakpoint { end: 4, hyphen: 0.0 }]), Some(vec![(4, false), (7, false)]));
+    assert_eq!(lines(40.0, &half, &[Breakpoint { end: 4, hyphen: 0.0, drawn: true }]), Some(vec![(4, true), (7, false)]));
+    assert_eq!(lines(38.0, &half, &[Breakpoint { end: 4, hyphen: 0.0, drawn: false }]), Some(vec![(4, false), (7, false)]));
 }
 
 /// A line measure for `compose_with`: every line is `width` wide, its state is the glyph it starts
@@ -2490,4 +2491,28 @@ fn custom_mojikumi_composer_uses_controlled_word_space_capacity() {
     let lines = |custom: &[CustomSpacing]| compose(&glyphs, &|_| 24.5, &|_| 0.0, &|_| 0.0, &cands, (&flex, custom), &params);
     assert_eq!(lines(&[]), Some(vec![(3, false)]));
     assert_ne!(lines(&custom), Some(vec![(3, false)]));
+}
+
+#[test]
+fn an_empty_own_hyphen_is_not_drawn_by_the_every_line_composer() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_system_fallback(false);
+    db.add_font(crate::test_fonts::empty_hyphen_font("Empty Own Dash", "EmptyOwnDash-Regular").unwrap());
+    let face = db.face("Empty Own Dash", "Regular").unwrap();
+    assert_ne!(face.glyph_for('-'), 0);
+    assert_eq!(face.advance(face.glyph_for('-')), 0.0);
+    assert!(db.outline(&face, face.glyph_for('-')).elements().is_empty());
+    let opts = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    crate::hyphen::with_hyphenation_exceptions_for_test("ab-cd", || {
+        for text in ["abcd", "abcd z", "ab\u{ad}cd"] {
+            let specs: Vec<_> = text.char_indices().map(|(byte, ch)| (byte, ch.len_utf8(), 1.0, ch)).collect();
+            let mut glyphs = synthetic_glyphs(&specs);
+            for g in &mut glyphs {
+                g.face = Arc::clone(&face);
+            }
+            let breaks = candidates(text, &glyphs, Some(&opts), Kinsoku::None);
+            assert!(!breaks.is_empty(), "{text}");
+            assert!(breaks.iter().all(|b| !b.drawn && b.hyphen == 0.0), "{text}");
+        }
+    });
 }

@@ -782,6 +782,22 @@ impl FontDb {
         self.loaded_fallback(c, exclude, weight, italic)
     }
 
+    /// A style-matched fallback whose mapped glyph satisfies `draws`.
+    pub(crate) fn drawable_fallback(
+        &self,
+        c: char,
+        exclude: u32,
+        weight: f32,
+        italic: bool,
+        draws: impl Fn(&FontFace) -> bool,
+    ) -> Option<Arc<FontFace>> {
+        let first = self.fallback_for_style(c, exclude, weight, italic)?;
+        if draws(&first) {
+            return Some(first);
+        }
+        self.loaded_fallback_matching(c, exclude, weight, italic, &draws)
+    }
+
     /// A face that covers `c`, for text drawn outside the canvas (the app's own UI): the loaded
     /// fonts first, then (native) an installed one, loaded on demand. Characters no font covers
     /// are remembered, so they are looked for once.
@@ -829,6 +845,33 @@ impl FontDb {
             .filter(|f| f.id != exclude && f.family.eq_ignore_ascii_case(fam) && f.covers(c))
             .min_by(|a, b| style_distance(a, weight, italic).total_cmp(&style_distance(b, weight, italic)))
             .cloned()
+    }
+
+    fn loaded_fallback_matching(
+        &self,
+        c: char,
+        exclude: u32,
+        weight: f32,
+        italic: bool,
+        accepts: &dyn Fn(&FontFace) -> bool,
+    ) -> Option<Arc<FontFace>> {
+        let faces = self.read_faces().clone();
+        let mut families: Vec<&str> = Vec::new();
+        for f in faces.iter().filter(|f| f.id != exclude && f.covers(c)) {
+            if !families.iter().any(|fam| fam.eq_ignore_ascii_case(&f.family)) {
+                families.push(&f.family);
+            }
+        }
+        // Stable: the fallback family first, the others in load order.
+        families.sort_by_key(|fam| !fam.eq_ignore_ascii_case(FALLBACK_FAMILY));
+        families.into_iter().find_map(|fam| {
+            faces
+                .iter()
+                .filter(|f| f.id != exclude && f.family.eq_ignore_ascii_case(fam) && f.covers(c))
+                .filter(|f| accepts(f))
+                .min_by(|a, b| style_distance(a, weight, italic).total_cmp(&style_distance(b, weight, italic)))
+                .cloned()
+        })
     }
 
     /// Load a system font covering `c` (preferred fallback families first, then any cataloged

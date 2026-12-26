@@ -41,11 +41,12 @@ const MAX_ACTIVE: usize = 4096;
 const EPS: f64 = 1e-6;
 
 /// A place a line may end: glyph index `end` (exclusive), plus the width of the hyphen that is
-/// added when breaking there (0 = no hyphen).
+/// added when breaking there, and whether a hyphen is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Breakpoint {
     pub end: usize,
     pub hyphen: f64,
+    pub drawn: bool,
 }
 
 /// How a paragraph is composed.
@@ -285,14 +286,14 @@ pub(crate) fn compose_with<M: Measure>(
     };
     let max_end_shrink = custom.iter().map(|gap| gap.end.1).fold(0.0, f64::max);
     let mut all: Vec<Breakpoint> = cands.iter().copied().filter(|c| c.end > 0 && c.end < n).collect();
-    all.push(Breakpoint { end: n, hyphen: 0.0 });
+    all.push(Breakpoint { end: n, hyphen: 0.0, drawn: false });
     let (adj_demerits, hyphen_penalty) =
         if p.ragged { (ADJ_DEMERITS_RAGGED, HYPHEN_PENALTY_RAGGED) } else { (ADJ_DEMERITS_JUSTIFIED, HYPHEN_PENALTY) };
     let mut nodes = vec![Node { pos: 0, state: measure.first(), fitness: 1, demerits: 0.0, hyphens: 0, prev: None }];
     let mut active: Vec<usize> = vec![0];
     for bp in &all {
         let last = bp.end == n;
-        let hyphen = bp.hyphen > 0.0;
+        let hyphen = bp.drawn;
         // `automatic` is true for a hyphenation point and false for a soft hyphen typed in the text.
         let automatic = hyphen && !bp.end.checked_sub(1).and_then(|k| g.get(k)).is_some_and(SGlyph::is_soft_hyphen);
         let mut best: Vec<(M::State, u8, usize, f64, usize)> = vec![]; // (state, fitness, hyphens, demerits, from)

@@ -2349,6 +2349,22 @@ pub fn blank_soft_hyphen_font(family: &str, postscript: &str, characters: &str) 
     remapped_source_sans(family, postscript, &mappings)
 }
 
+/// A limited face whose hyphen maps to a blank space glyph.
+pub fn blank_hyphen_font(family: &str, postscript: &str) -> Option<Vec<u8>> {
+    remapped_source_sans(family, postscript, &[('-', ' ')])
+}
+
+/// A face whose hyphen maps to a blank glyph with zero advance.
+pub fn empty_hyphen_font(family: &str, postscript: &str) -> Option<Vec<u8>> {
+    let mut data = blank_hyphen_font(family, postscript)?;
+    let font = skrifa::FontRef::new(&data).ok()?;
+    let gid = font.charmap().map('-')?.to_u32() as usize;
+    let metric = gid.min(usize::from(font.hhea().ok()?.number_of_h_metrics()).checked_sub(1)?);
+    let table = font.table_directory.table_records().iter().find(|r| r.tag() == Tag::new(b"hmtx"))?.offset() as usize;
+    data.get_mut(table + metric * 4..table + metric * 4 + 2)?.copy_from_slice(&0u16.to_be_bytes());
+    Some(data)
+}
+
 /// The family of [`large_cmap_font`].
 pub const LARGE_CMAP_FAMILY: &str = "Largecmap Sans";
 
