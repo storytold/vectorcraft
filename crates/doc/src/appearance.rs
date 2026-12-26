@@ -113,9 +113,22 @@ pub(crate) fn effects_leave_pixels(effects: &[Effect], area: bool) -> bool {
     effects_paint_without_input(effects, area, may_create_pixels, |e| crate::random_transform::flag(&e.params, "objects", true))
 }
 
+/// The elements of an SVG filter that only work on what they read: clear input stays clear.
+pub const INPUT_PRIMITIVES: &[&str] = &[
+    "feBlend",
+    "feDisplacementMap",
+    "feDropShadow",
+    "feGaussianBlur",
+    "feMerge",
+    "feMergeNode",
+    "feMorphology",
+    "feOffset",
+    "feTile",
+];
+
 /// Whether `effect`, when it is an SVG filter, has a filter tag and a primitive that can create pixels
-/// without painted input: any but those that only move, blur, merge or repeat what they read. The
-/// tags are scanned, and the XML is not validated.
+/// without painted input: any but [`INPUT_PRIMITIVES`]. The tags are scanned, and the XML is not
+/// validated.
 fn may_create_pixels(effect: &Effect) -> bool {
     if effect.id != Appearance::SVG_FILTER {
         return true;
@@ -127,10 +140,7 @@ fn may_create_pixels(effect: &Effect) -> bool {
         let names = xml.split('<').skip(1).filter_map(|tag| tag.split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>')).next());
         names.filter(|name| !name.starts_with(['!', '?'])).map(|name| name.split_once(':').map_or(name, |(_, local)| local))
     };
-    let works_on_input = |tag: &str| {
-        matches!(tag, "feOffset" | "feGaussianBlur" | "feMerge" | "feMergeNode" | "feMorphology" | "feTile" | "feDropShadow")
-    };
-    tags().any(|tag| tag == "filter") && tags().any(|tag| tag.starts_with("fe") && !works_on_input(tag))
+    tags().any(|tag| tag == "filter") && tags().any(|tag| tag.starts_with("fe") && !INPUT_PRIMITIVES.contains(&tag))
 }
 
 /// Whether the visible ones of `effects`, applied in their order to art without pixels, leave pixels

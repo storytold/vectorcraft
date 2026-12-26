@@ -465,9 +465,7 @@ fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
 /// Whether every primitive preserves transparency. Inputs read the source or earlier results,
 /// with unknown names reading the previous result or the source on the first primitive.
 fn needs_input(f: roxmltree::Node) -> bool {
-    primitives_of(f).iter().all(|p| {
-        matches!(p.tag_name().name(), "feOffset" | "feGaussianBlur" | "feMerge" | "feMorphology" | "feTile" | "feDropShadow")
-    })
+    primitives_of(f).iter().all(|p| vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name()))
 }
 
 /// Which of `primitives` has the subregion that an `feTile` repeats: the one its `in` names, or

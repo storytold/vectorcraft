@@ -1037,6 +1037,8 @@ fn input_only_primitives_keep_clear_input_clear() {
         r#"<feMorphology operator="erode" radius="1"/>"#,
         r#"<feTile/>"#,
         r#"<feDropShadow flood-color="red"/>"#,
+        r#"<feBlend in="SourceGraphic" in2="SourceGraphic" mode="multiply"/>"#,
+        r#"<feDisplacementMap in="SourceGraphic" in2="SourceGraphic" scale="2"/>"#,
     ] {
         let f = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
         assert!(f.needs_input(), "{primitives}");
@@ -1046,6 +1048,8 @@ fn input_only_primitives_keep_clear_input_clear() {
     }
     let flood = filter(json!({"xml": r#"<filter id="f"><feFlood/></filter>"#}));
     assert!(!flood.needs_input());
+    let blended = filter(json!({"xml": r#"<filter id="f"><feFlood/><feBlend in2="SourceGraphic"/></filter>"#}));
+    assert!(!blended.needs_input());
 }
 
 #[test]

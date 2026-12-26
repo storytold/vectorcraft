@@ -145,6 +145,7 @@ fn a_weightless_strokes_svg_filter_needs_a_primitive_that_creates_pixels() {
         (serde_json::json!({}), false),
         (serde_json::json!({"xml": "<filtering/>"}), false),
         (serde_json::json!({"xml": r#"<filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"#}), false),
+        (serde_json::json!({"xml": r#"<filter id="f"><feBlend in2="SourceGraphic"/></filter>"#}), false),
         (serde_json::json!({"xml": r#"<s:filter id="f"><s:feFlood/></s:filter>"#}), true),
         (serde_json::json!({"xml": filter}), true),
         (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding))}), true),
