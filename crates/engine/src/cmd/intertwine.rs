@@ -491,7 +491,8 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
 /// clip group), keeping everything about the group itself but its visible Pathfinder effects, which
-/// do nothing on an Intertwine group and would combine its art; the generated art gets ids of its own.
+/// do nothing on an Intertwine group and would combine its art, and the fills and strokes of its own,
+/// which it does not draw ([`super::expand::drop_unused_paint`]); the generated art gets ids of its own.
 /// The objects of the blends that expand in the copies are taken from `left`.
 fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
     let Some(mut g) = d.node(id).cloned() else { return Ok(()) };
@@ -503,6 +504,7 @@ fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
     };
     let children = vectorcraft_doc::intertwine::expand_charging_blends(children, &charge).into_iter().map(Arc::new).collect();
     *left = room.get().ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
+    super::expand::drop_unused_paint(d, &mut g);
     g.appearance.effects = g.effects_as_group();
     g.kind = NodeKind::Group { children, clip: false };
     vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, id));
@@ -511,13 +513,19 @@ fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
     Ok(())
 }
 
-/// Object › Expand: every Intertwine group in the subtrees of `roots` becomes a group of the art
-/// it draws ([`expand_group`]), inner ones first so an outer one copies plain art. Returns how
+/// Object › Expand: every Intertwine group in the subtrees of `roots` but those in `kept` becomes a
+/// group of the art it draws ([`expand_group`]), inner ones first so an outer one copies plain art. Returns how
 /// many. Copies of groups in `expanded_blends` and the blends that expand in the copies take their
 /// object counts from `left`.
 /// A live Intertwine is expanded before it can be ungrouped:
 /// <https://community.adobe.com/questions-652/expand-ungroup-800281>.
-pub(crate) fn expand_intertwines(d: &mut Document, roots: &[NodeId], expanded_blends: &HashSet<NodeId>, left: &mut usize) -> Result<usize> {
+pub(crate) fn expand_intertwines(
+    d: &mut Document,
+    roots: &[NodeId],
+    kept: &HashSet<NodeId>,
+    expanded_blends: &HashSet<NodeId>,
+    left: &mut usize,
+) -> Result<usize> {
     let mut groups = vec![];
     for r in roots {
         if let Some(n) = d.node(*r) {
@@ -525,7 +533,7 @@ pub(crate) fn expand_intertwines(d: &mut Document, roots: &[NodeId], expanded_bl
                 charge_blend_copies(n, expanded_blends, 1, left)?;
             }
             n.walk(&mut |c| {
-                if is_intertwine(c) {
+                if is_intertwine(c) && !kept.contains(&c.id) {
                     groups.push(c.id);
                 }
             });
@@ -854,7 +862,7 @@ mod tests {
             if members == 1 {
                 settle_members(&mut d, &[], &[id]).unwrap();
             } else {
-                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &mut 100).unwrap(), 1);
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &HashSet::new(), &mut 100).unwrap(), 1);
             }
             let made = d.node(id).unwrap();
             assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{members}");

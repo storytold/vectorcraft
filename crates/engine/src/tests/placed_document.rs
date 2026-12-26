@@ -571,13 +571,90 @@ fn expand_limits_the_copies_of_placed_documents_in_blends() {
         let (mut d, mut left) = (Document::clone(&intertwined), limit);
         let mut blends = HashSet::new();
         expand_placed_under(&mut d, &[group], &mut left, &mut blends, &mut Passes::default())?;
-        expand_intertwines(&mut d, &[group], &blends, &mut left)?;
+        expand_intertwines(&mut d, &[group], &HashSet::new(), &blends, &mut left)?;
         assert_eq!(d.node(blend).unwrap().count_with_masks(), intertwined_whole);
         assert_eq!(d.node(group).unwrap().children().unwrap().len(), 4, "both raised members are copied");
         Ok::<_, crate::EngineError>(left)
     };
     assert_eq!(copies(intertwined_whole * 2).unwrap(), 0, "both copies of the blend include the expanded inner groups");
     assert!(copies(intertwined_whole * 2 - 1).unwrap_err().to_string().contains("the blends would make too many objects"));
+}
+
+/// The steps of a blend from a placed document to a path carry the path's fill, which the canvas does
+/// not draw on a placed document. The groups they become do not have it.
+#[test]
+fn expand_placed_blend_steps_drop_unused_paint() {
+    use std::collections::HashSet;
+
+    use crate::cmd::{expand::expand_placed_under, place::document::Passes};
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec, MAX_GENERATED};
+
+    let dir = Folder::new("placed-expand-blend-step-paint");
+    let src = dir.file("blue.vectorcraft");
+    source(&src, 40.0, 20.0, BLUE, 0);
+    let mut s = session();
+    let placed = place(&mut s, &src);
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let path = doc.alloc_id();
+    doc.insert(Some(layer), usize::MAX, Node::path(path, shapes::rectangle(Rect::new(280.0, 140.0, 320.0, 160.0)), look(RED))).unwrap();
+    let blend = doc.alloc_id();
+    // The first of two steps copies the placed key at one third of the distance.
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    doc.wrap(&[placed, path], |children| Node::new(blend, NodeKind::Blend { children, spec })).unwrap();
+
+    let groups = |mut doc: Document, mut passes: Passes| {
+        let mut left = MAX_GENERATED;
+        expand_placed_under(&mut doc, &[blend], &mut left, &mut HashSet::new(), &mut passes).unwrap();
+        let children = doc.node(blend).unwrap().children().unwrap();
+        let groups: Vec<_> = children.iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).collect();
+        assert_eq!(groups.len(), 2, "the placed key and its generated step become groups");
+        groups.iter().any(|n| !n.appearance.items.is_empty())
+    };
+    assert!(!groups(doc.clone(), Passes::default()));
+    assert!(!groups(doc, Passes::new(true)));
+}
+
+/// The largest difference between the drawings of `a` and `b` in one channel of one pixel.
+fn look_apart(a: &Document, b: &Document) -> u8 {
+    let page = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let draw = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, page, 1.0, true);
+    let (a, b) = (draw(a), draw(b));
+    assert_eq!(a.pixels.len(), b.pixels.len());
+    a.pixels.iter().zip(&b.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// The fill and stroke of a group around a placed document paint its other members, before and after
+/// Expand. A placed document's own fill is not drawn, and the group of its art does not have it.
+#[test]
+fn expand_draws_painted_groups_and_placed_documents_as_before() {
+    let dir = Folder::new("placed-expand-group-paint");
+    let src = dir.file("blue.vectorcraft");
+    source(&src, 60.0, 40.0, BLUE, 2);
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 6.0);
+    for command in ["object.expand", "links.embed"] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(id).unwrap().appearance = look(RED).into();
+        let mut selected = id;
+        if command == "object.expand" {
+            let layer = doc.layers[0].id;
+            let (path, group) = (doc.alloc_id(), doc.alloc_id());
+            doc.insert(Some(layer), usize::MAX, Node::path(path, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look(BLUE))).unwrap();
+            doc.wrap(&[id, path], |children| Node::group(group, children)).unwrap();
+            doc.node_mut(group).unwrap().appearance = stroke.clone().into();
+            selected = group;
+        }
+        s.select(|_, sel| sel.set([selected])).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        s.execute(command, &json!({"fill": false, "stroke": false})).unwrap();
+        let after = s.doc().unwrap().doc.clone();
+        let made = after.node(id).unwrap();
+        assert!(matches!(made.kind, NodeKind::Group { .. }) && made.appearance.items.is_empty(), "{command}: {:?}", made.appearance.items);
+        let apart = look_apart(&before, &after);
+        assert!(apart <= 8, "{command}: a pixel changed by {apart}");
+    }
 }
 
 #[test]

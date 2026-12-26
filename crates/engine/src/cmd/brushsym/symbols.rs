@@ -783,7 +783,7 @@ pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &m
 pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &std::collections::HashSet<NodeId>) -> Result<bool> {
     let mut ids = expandable_instances(d, roots);
     ids.retain(|id| !kept.contains(id));
-    if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
+    if !instances_fit(d, &ids) {
         return Ok(false);
     }
     let mut any = false;
@@ -791,6 +791,11 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &
         any |= expand_in_place(d, id)?;
     }
     Ok(any)
+}
+
+/// Whether the symbol instances `ids` of `d` together make at most [`MAX_EXPAND_NODES`] objects.
+pub(crate) fn instances_fit<'a>(d: &Document, ids: impl IntoIterator<Item = &'a NodeId>) -> bool {
+    expansion_fits(ids.into_iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n)))
 }
 
 /// Symbol instance `id` of `d` replaced by its art ([`expanded_instance`]), which keeps the
@@ -875,7 +880,7 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
 /// ([`Node::clip_shapes`]). The art that a clip group in a clipping path clips is not in the
 /// clipping path, except in an envelope, which bends everything in a clipping path as part of the
 /// region ([`vectorcraft_doc::live::Hooks::clipping`]).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 pub(crate) struct InstanceClip {
     pub(crate) adds_nothing: bool,
     in_envelope: bool,
@@ -901,10 +906,15 @@ impl InstanceClip {
         if matches!(n.kind, NodeKind::Envelope { .. }) {
             Self { in_envelope: true, ..self }
         } else if n.clips() {
-            Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
+            self.clipped_child(index)
         } else {
             self
         }
+    }
+
+    /// The place of a child of a clip group.
+    pub(crate) fn clipped_child(self, index: usize) -> Self {
+        Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
     }
 }
 

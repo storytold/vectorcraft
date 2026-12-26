@@ -400,7 +400,7 @@ pub(in super::super) fn envelope_art(
     let mut g = try_live_outlines(|| try_whole_effects(|| expand(doc, n)))
         .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
         .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))??;
-    keep_own_look(n, &mut g);
+    keep_own_look(d, n, &mut g);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
         g.extras_mut().envelope_edit_margin = None;
