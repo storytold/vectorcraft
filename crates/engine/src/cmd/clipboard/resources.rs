@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::pattern::pattern_paint;
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind,
@@ -33,10 +34,9 @@ use vectorcraft_doc::{
 use super::super::brushsym::{set_natural_size, stored_natural_size};
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
-use super::super::repeater::stored_art_has_wrap;
 use super::super::textstyles::same_def;
 use super::super::textwrap::AddedWrap;
-use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
+use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted, without_fit};
 
 use super::super::patterncmds::add_pattern;
 use super::super::{EngineError, Result, bad, unique_name};
@@ -1177,16 +1177,12 @@ pub(in crate::cmd) fn same_but_ids(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
     a == b || (a.len() == b.len() && (same(a, b) || same_once_fitted(a, b, same)))
 }
 
-/// The art of a definition with its type measured and wrapped in the fonts now, whatever shapes it is
-/// stored with and whether its type is measured already. An inline graphic without a size has the one
-/// `sizes` gives its symbol. Past the work limit the art keeps its shapes. `None` for art without a
-/// wrap object.
-fn wrapped_now(art: &[Arc<Node>], sizes: &HashMap<String, craft_geom::Rect>) -> Option<Vec<Arc<Node>>> {
+/// The art of a definition with its type measured and wrapped in the current fonts. An inline graphic
+/// without a size takes the one `sizes` gives its symbol. Type keeps its shapes if the work limit is
+/// exceeded or if the rebuilt shapes differ in count or wrap options.
+fn wrapped_now(art: &[Arc<Node>], sizes: &HashMap<String, craft_geom::Rect>) -> Vec<Arc<Node>> {
     let mut now = Document::new(1.0, 1.0);
     now.patterns = vec![PatternDef::new("", art.to_vec())];
-    if !stored_art_has_wrap(&now) {
-        return None;
-    }
     let mut lacks_size = |t: &TextObject| t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| i.bounds.is_none());
     let mut size = |t: &mut TextObject| {
         for i in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
@@ -1198,18 +1194,42 @@ fn wrapped_now(art: &[Arc<Node>], sizes: &HashMap<String, craft_geom::Rect>) -> 
         remeasure_tree(n);
     }
     AddedWrap::new().resolve(&mut now, |d, art| d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).for_each(art));
-    now.patterns.pop().map(|p| p.art)
+    std::mem::take(&mut now.patterns[0].art)
 }
 
 /// Are `a` and `b`, the art of two definitions with wrap objects, the same by `same` once both are
-/// wrapped in the fonts now ([`wrapped_now`])? An inline graphic without a size has the size that one
-/// of the same symbol in the other art has.
+/// wrapped in the current fonts ([`wrapped_now`])? Layout runs only if the art matches after
+/// removing the text fit and wrap outlines. An inline graphic without a size takes the size of
+/// one showing the same symbol in the other art.
 pub(in crate::cmd) fn same_wrapped_now(a: &[Arc<Node>], b: &[Arc<Node>], same: impl Fn(&[Arc<Node>], &[Arc<Node>]) -> bool) -> bool {
-    if a.len() != b.len() {
+    let has_wrap = |art: &[Arc<Node>]| {
+        art.iter().any(|root| {
+            let mut found = false;
+            walk_with_masks(root, &mut |n| found |= n.extras().wrap.is_some());
+            found
+        })
+    };
+    if a.len() != b.len() || !has_wrap(a) || !has_wrap(b) {
+        return false;
+    }
+    let unfitted = |art: &[Arc<Node>]| {
+        let mut art = art.to_vec();
+        for n in &mut art {
+            each_text_where(n, &mut |_| true, &mut |t| {
+                without_fit(t);
+                for shape in &mut t.wrap {
+                    shape.path = Default::default();
+                    shape.member_ends.clear();
+                }
+            });
+        }
+        art
+    };
+    if !same(&unfitted(a), &unfitted(b)) {
         return false;
     }
     let sizes = inline_sizes(a, b);
-    wrapped_now(a, &sizes).is_some_and(|a| wrapped_now(b, &sizes).is_some_and(|b| same(&a, &b)))
+    same(&wrapped_now(a, &sizes), &wrapped_now(b, &sizes))
 }
 
 /// [`same_but_ids`] for the art of definitions: art with wrap objects is also the same once both are
@@ -3005,6 +3025,15 @@ mod tests {
         };
         let sized = showing(1, 20.0, Some(craft_geom::Rect::new(0.0, 0.0, 60.0, 10.0)));
         assert!(same_definition(&sized, &showing(10, 30.0, None)));
+        // Art that differs in more than what a layout sets is compared once, before its type is laid out.
+        let laid_out = std::cell::RefCell::new(vec![]);
+        let same = |a: &[Arc<Node>], b: &[Arc<Node>]| {
+            let measured = |n: &Arc<Node>| crate::session::has_text_where(n, &mut |t| t.cached_bounds.is_some());
+            laid_out.borrow_mut().push(a.iter().chain(b).any(measured));
+            same_but_ids(a, b)
+        };
+        assert!(!same_wrapped_now(&art(1, 20.0, 6.0, true), &art(10, 30.0, 9.0, true), same));
+        assert_eq!(laid_out.take(), [false]);
     }
 
     /// Brushes whose art differs in its ids only are the same; another shape is not.

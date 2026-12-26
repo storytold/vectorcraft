@@ -705,7 +705,7 @@ pub(crate) fn inline_sizes(a: &[Arc<Node>], b: &[Arc<Node>]) -> std::collections
 /// what [`block::block_fit`] writes into the characters (the sizes, the leading and the shifts and
 /// gaps that follow the size) and the runs it splits at the lines. A glyph choice keeps a run
 /// apart from the one before it, so it is taken out as well.
-fn without_fit(t: &mut TextObject) {
+pub(crate) fn without_fit(t: &mut TextObject) {
     t.normalize_paras();
     if let Some(b) = auto_height_frame(t) {
         let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(b.x0, 0.0, b.x1, 1.0));
