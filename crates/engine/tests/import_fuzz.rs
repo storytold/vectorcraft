@@ -838,6 +838,19 @@ proptest! {
     }
 
     #[test]
+    fn freehand_mutated_perspective_renders_and_exports(edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16)) {
+        // Version 8 stores its records uncompressed, so an edit changes a record.
+        let mut bytes = vectorcraft_freehand::synth::perspective_envelope(8);
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        prop_assert_ne!(freehand_artboards("FreeHand mutated perspective", &bytes)?, Some(0));
+    }
+
+    #[test]
     fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 8u8..=11) {
         let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
         prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
@@ -880,6 +893,25 @@ proptest! {
         let bytes = vectorcraft_freehand::synth::placed_image(&file, version);
         prop_assert_eq!(freehand_artboards("FreeHand placed file", &bytes)?, Some(1));
     }
+
+    // Tiles of any size and place, from ones too small to draw to ones larger than the page.
+    #[test]
+    fn freehand_tile_fills_render_and_export(
+        matrix in [freehand_number(), freehand_number(), freehand_number(), freehand_number()],
+        scale in [freehand_number(), freehand_number()],
+        offset in [freehand_number(), freehand_number()],
+        turn in freehand_number(),
+        version in 8u8..=11,
+    ) {
+        let tiling = vectorcraft_freehand::synth::Tiling { matrix, scale, offset, turn, ..Default::default() };
+        let bytes = vectorcraft_freehand::synth::tile_fill(tiling, version);
+        prop_assert_eq!(freehand_artboards("FreeHand tile fill", &bytes)?, Some(1));
+    }
+}
+
+/// A number a FreeHand record can store: ordinary, the smallest steps, or the ends of the range.
+fn freehand_number() -> impl Strategy<Value = f64> {
+    prop_oneof![-3.0..3.0, -400.0..400.0, Just(0.0), Just(1.0 / 65_536.0), Just(-1.0 / 65_536.0), Just(32_767.0), Just(-32_768.0)]
 }
 
 /// Run the same import, render and export checks for every input. Damaged files
@@ -4214,10 +4246,16 @@ fn arb_dxf_entity() -> impl Strategy<Value = Vec<(i32, String)>> {
         "DIMENSION",
         "VIEWPORT",
         "REGION",
+        "POINT",
+        "LEADER",
+        "MULTILEADER",
+        "MLINE",
+        "HELIX",
+        "ATTDEF",
     ]);
     let code = prop::sample::select(vec![
         1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 20, 21, 22, 23, 40, 41, 42, 43, 44, 45, 48, 50, 51, 60, 62, 66, 67, 70, 71, 72, 73, 74, 75, 76, 90, 91, 92,
-        93, 94, 95, 96, 97, 210, 220, 230, 370, 420, 440, 450,
+        93, 94, 95, 96, 97, 170, 171, 172, 210, 211, 220, 221, 230, 300, 301, 302, 303, 304, 305, 330, 341, 342, 344, 345, 370, 420, 440, 450,
     ]);
     let value = prop_oneof![
         arb_num(),
@@ -4226,6 +4264,7 @@ fn arb_dxf_entity() -> impl Strategy<Value = Vec<(i32, String)>> {
         Just(r"{\fA;x}\P%%c^".to_string()),
         Just("700 0 1 0".to_string()),
         Just("body $-1 -1 $-1 $0 $-1 $-1 #".to_string()),
+        prop::sample::select(vec!["CONTEXT_DATA{", "LEADER{", "LEADER_LINE{", "}"]).prop_map(str::to_string),
     ];
     (kind, prop::collection::vec((code, value), 0..24)).prop_map(|(k, g)| std::iter::once((0, k.to_string())).chain(g).collect())
 }
@@ -9201,6 +9240,25 @@ deep_files! {
     eps_arrays_in_arrays: "arrays.eps", deep_eps(&format!("{}{} pop 0 0 5 5 rectfill", "[".repeat(100_000), "]".repeat(100_000)));
     eps_a_procedure_calling_itself: "runaway.eps", deep_eps("/f { 0 0 5 5 rectfill f } def f");
     eps_dictionaries_never_ended: "dicts.eps", deep_eps(&format!("{} 0 0 5 5 rectfill", "1 dict begin ".repeat(100_000)));
+}
+
+/// Procedures that run one another through operators that take much stack for each: the file gives
+/// an error that says why, opened or placed.
+#[test]
+fn eps_procedures_nested_through_operators_are_refused() {
+    on_a_small_stack(|| {
+        let mut s = vectorcraft_engine::Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        for body in ["/f { 1 1 8 [1 0 0 1 0 0] { f (a) } image } def f", "/f { 0 0 moveto { pop pop f } { } { } { } pathforall } def f"] {
+            let bytes = deep_eps(body);
+            let opened = vectorcraft_engine::cmd::fileio::load("nested.eps", &bytes).err().expect("refused").to_string();
+            let p = json!({"name": "nested.eps", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+            let placed = no_panic(s.execute("file.place", &p)).expect_err("refused").to_string();
+            for e in [opened, placed] {
+                assert!(e.contains("nest too deeply"), "{body}: {e}");
+            }
+        }
+    });
 }
 
 #[test]

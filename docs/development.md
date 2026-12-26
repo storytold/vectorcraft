@@ -368,6 +368,14 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).
+- `cargo xtask catalog-rows`, a step of `cargo xtask ci`, finds the missing rows of the tests above from the text of the
+  sources and the catalogs, without building the interface. It also reads the words and menu paths written in
+  `palette.rs` that the Command Palette's tests need in every catalog. It lists each string with the catalogs that have
+  no row for it, for example after the English text of a row is respelled or a language is added. A feature that adds
+  English text only does not fail it: the step reads the lists that `LISTS` in `xtask/src/test_lint/catalog_rows.rs`
+  names, and a new test that needs a row in every catalog gets an entry there. The strings of these lists have to be
+  written out as literals. The step does not see strings that a test collects while it runs, such as the menus of
+  palette results that share a name, or a banner message that is not the argument of a `bad` call.
 - Translations are clean-room: written from the meaning of the English text in ordinary vocabulary, never
   from another product's localisation resources. Product and technology names stay in Latin letters.
 - Status-bar messages and errors stay English where they are made (`app.ui.status`, `EngineError`: the
@@ -695,6 +703,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   the engine's own tests use too are in `crates/engine/src/tests/support`. After a change to the
   engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
+- `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
+  `vectorcraft-eps` depends on the reader and exports its functions, so other crates use
+  `vectorcraft-eps` alone. A test that writes a file and reads it back goes in `crates/eps`; one that
+  only reads goes in `crates/eps-read`.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.
@@ -704,7 +716,8 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
   `font_install.rs`, `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
   Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
-  directory (`open_relative_path.rs`) and every command run with junk parameters
+  directory (`open_relative_path.rs`), the allocator (`reader_growth`, which counts bytes) and every
+  command run with junk parameters
   (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
   fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so
   do `affinity_artboards`, `affinity_text` and `affinity_corpus`, which the Affinity corpus workflow
@@ -790,6 +803,24 @@ Untrusted input has property tests that must never panic:
 CI runs a few dozen cases each. Before touching an importer, run a deeper search, e.g.
 `PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz`. When it finds a
 panic, fix the code and add the input as a regular test.
+
+### Time and memory in proportion to the file
+
+`crates/engine/tests/reader_growth/cases.rs` lists files made of repeated parts for the file readers:
+long lists, many small records, one long value, nested groups, long names, one shape used many times.
+
+- The engine's `reader_growth` test reads each file at two sizes and fails when a file with four times
+  the parts asks for more than 8 times the memory, or holds more at once than its case allows.
+- `cargo xtask reader-growth [<words in a case's name>]` compares the memory the same way at larger
+  sizes, and the times too, in release mode with a process for each read. It fails when four times the
+  parts take more than 8 times as long. A case whose largest file is read in less than 100 ms is marked
+  as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
+  every week.
+
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` and a row to `cases.rs`,
+and run the command with the case's name. When the reader refuses larger files at a limit of its own,
+the row names words of that error with `.refused(…)`; the command fails on any other refusal. A file
+some of whose parts a command skips, by its own result, counts as refused.
 
 ## Bidirectional type
 

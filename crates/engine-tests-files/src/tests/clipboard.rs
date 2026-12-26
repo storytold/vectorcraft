@@ -688,6 +688,44 @@ fn a_scaled_graph_pasted_without_formatting_gets_unscaled_labels() {
     assert!(drawn_sizes(&s, q).iter().all(|z| (z - fresh).abs() < 1e-6), "{:?}", drawn_sizes(&s, q));
 }
 
+/// The labels of a rotated and sheared graph pasted without formatting are slanted as its art is, and lose their scale:
+/// a redraw of the pasted graph turns and slants them the same way.
+#[test]
+fn a_sheared_graph_pasted_without_formatting_keeps_its_labels_slanted() {
+    let mut s = session();
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4";
+    let g = id_of(&s.execute("graph.create", &json!({"type": "column", "x": 300, "y": 50, "width": 120, "height": 80, "csv": csv})).unwrap());
+    sel(&mut s, &[g]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("object.shear", &json!({"angle": 20})).unwrap();
+    copy(&mut s, &[g]);
+    new_doc(&mut s);
+    let p = ids_of(&s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap())[0];
+    /// Where each label's transform takes the x and y axes.
+    fn axes(s: &Session, id: NodeId) -> Vec<[f64; 4]> {
+        let mut out = vec![];
+        node(s, id).walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let [xx, xy, yx, yy, ..] = t.xf.as_coeffs();
+                out.push([xx, xy, yx, yy]);
+            }
+        });
+        out
+    }
+    let pasted = axes(&s, p);
+    assert!(!pasted.is_empty());
+    for [xx, xy, yx, yy] in &pasted {
+        assert!((xx * yx + xy * yy).abs() > 0.1, "a label's axes are perpendicular: {pasted:?}");
+    }
+    s.execute("graph.setData", &json!({"id": p.0, "csv": csv})).unwrap();
+    let drawn = axes(&s, p);
+    assert_eq!(pasted.len(), drawn.len());
+    for (a, b) in pasted.iter().flatten().zip(drawn.iter().flatten()) {
+        assert!((a - b).abs() < 1e-6, "pasted {pasted:?}, drawn again {drawn:?}");
+    }
+}
+
 /// A pie's legend labels in their wedges keep a redraw's contrast when pasted without formatting: white on a dark
 /// wedge, black on a light one.
 #[test]
@@ -2685,6 +2723,28 @@ fn artwork_drop_uses_source_ids_hotspot_and_one_target_undo_step() {
     assert_eq!(s.doc().unwrap().doc, target.doc);
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().selection.objects, ids);
+}
+
+/// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.
+#[test]
+fn artwork_drop_keeps_the_stacking_order_of_the_source() {
+    let mut s = session();
+    let back = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let middle = rect(&mut s, 20.0, 20.0, 50.0, 40.0);
+    s.execute("layer.new", &json!({"name": "Front"})).unwrap();
+    let front = rect(&mut s, 30.0, 30.0, 60.0, 40.0);
+    assert_eq!(doc(&s).paint_order([front, back, middle]), [back, middle, front]);
+    let uid = s.doc().unwrap().uid;
+    // A drag carries the selected objects in the order they were clicked.
+    sel(&mut s, &[front, middle, back]);
+    let clicked = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(clicked, [front, middle, back]);
+    for ids in [clicked, vec![back, middle, front], vec![middle, front, back, middle]] {
+        new_doc(&mut s);
+        s.execute("edit.dropSelection", &json!({"sourceDocument": uid, "ids": ids, "grab": [0, 0], "at": [5, 5]})).unwrap();
+        let widths: Vec<f64> = doc(&s).layers[0].children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().width()).collect();
+        assert_eq!(widths, [40.0, 50.0, 60.0], "ids {ids:?}");
+    }
 }
 
 /// Verify malformed, oversized, stale and overflowing drop requests leave document and clipboard state intact.
