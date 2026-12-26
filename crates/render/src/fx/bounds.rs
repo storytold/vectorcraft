@@ -1527,7 +1527,8 @@ pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect
 thread_local! {
     /// How many objects the measure under way can still make to find the brush art in live objects, or
     /// `None` outside one. It starts at [`PLACEMENTS`]. A copy in a repeat takes a group and the objects
-    /// in it, a step of a blend the objects in it, and each symbol instance and live object takes one.
+    /// in it, a step of a blend the objects in it, and each symbol instance and live object takes one. The
+    /// objects that effects make take one each too, and those of a live object two.
     static LIVE_BRUSHES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1545,6 +1546,38 @@ pub(crate) fn sharing_live_brushes<T>(measure: impl FnOnce() -> T) -> T {
     let around = Around(LIVE_BRUSHES_LEFT.get());
     LIVE_BRUSHES_LEFT.set(Some(around.0.unwrap_or(PLACEMENTS)));
     measure()
+}
+
+/// What a measure took from the count that [`sharing_live_brushes`] shares, to keep with its result: the
+/// count before it ([`LIVE_BRUSHES_LEFT`]) and after it.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveBrushes {
+    before: Option<usize>,
+    after: Option<usize>,
+}
+
+impl LiveBrushes {
+    /// The result of `measure`, and what it took.
+    pub(crate) fn taken<T>(measure: impl FnOnce() -> T) -> (T, Self) {
+        let before = LIVE_BRUSHES_LEFT.get();
+        let out = measure();
+        (out, Self { before, after: LIVE_BRUSHES_LEFT.get() })
+    }
+
+    /// Does the kept result stand for a measure made now? If so, this takes from the count what that
+    /// measure would. The room left for brush art depends on the count, so the count has to be what it
+    /// was before the kept measure. A measure that took nothing while some was left made no brush art,
+    /// and its result stands for any count.
+    pub(crate) fn take_again(self) -> bool {
+        if self.before == self.after && self.before.is_some_and(|left| left > 0) {
+            return true;
+        }
+        let same = LIVE_BRUSHES_LEFT.get() == self.before;
+        if same {
+            LIVE_BRUSHES_LEFT.set(self.after);
+        }
+        same
+    }
 }
 
 /// [`plain_cull_bounds`] of `n`, a clip group or clipping layer, with a clipping path that holds

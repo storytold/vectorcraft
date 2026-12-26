@@ -921,7 +921,7 @@ fn artboard_bounds_reuse_a_transformed_pathfinder_layers_pieces() {
     assert!(first.is_some_and(|b| b.x1 <= 100.0), "the first artboard measures only the nearby piece: {first:?}");
     let key = Arc::as_ptr(&d.layers[0]) as usize;
     assert_eq!(renderer.pass_pieces.len(), 1, "the first artboard keeps the layer's painted object bounds");
-    let (held, pieces) = renderer.pass_pieces.get(&key).unwrap();
+    let (held, pieces, _) = renderer.pass_pieces.get(&key).unwrap();
     assert!(Arc::ptr_eq(held, &d.layers[0]), "the cache keeps the layer held in the document");
     let pieces = pieces.clone();
     let second = renderer.art_bounds_on(&d, second_board);

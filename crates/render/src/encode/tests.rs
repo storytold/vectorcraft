@@ -919,6 +919,35 @@ fn drawn_bounds_of_live_objects_keep_the_room_of_brush_art_they_do_not_measure()
     assert!(b.x0 < 27.0 && b.x1 > 83.0, "a rasterized key: {b:?}");
 }
 
+/// Two grids of 40 × 40 copies, each below the limit of 4,096 objects and together past it, measure the
+/// same with a new renderer and with one that keeps the bounds of either grid: the first one measured
+/// ends with its brush art, at x 40, and the second one keeps the room, whichever comes first.
+#[test]
+fn drawn_bounds_of_live_objects_do_not_depend_on_the_kept_ones() {
+    let mut d = nib_doc();
+    let grids = [0, 1].map(|_| {
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        Arc::new(nib_grid(&mut d, vec![Arc::new(line)], 40))
+    });
+    let symbols = d.symbol_boxes();
+    let measure = |order: &[usize], r: &mut crate::Renderer| -> Vec<f64> {
+        let left = |i: &usize| drawn_bounds_with(&symbols, &grids[*i], Some(&grids[*i]), Some(&mut *r)).unwrap().x0;
+        fx::sharing_live_brushes(|| order.iter().map(left).collect())
+    };
+    for order in [[0, 1], [1, 0]] {
+        for kept in [None, Some(0), Some(1)] {
+            let mut r = crate::Renderer::new();
+            if let Some(i) = kept {
+                let alone = measure(&[i], &mut r);
+                assert!((alone[0] - 40.0).abs() < 0.5, "grid {i} alone: {alone:?}");
+            }
+            let left = measure(&order, &mut r);
+            assert!((left[0] - 40.0).abs() < 0.5, "the first of {order:?} with {kept:?} kept: {left:?}");
+            assert!((left[1] - 25.5).abs() < 1.0, "the second of {order:?} with {kept:?} kept: {left:?}");
+        }
+    }
+}
+
 fn wide_nib_doc() -> Document {
     let mut d = nib_doc();
     let mut lib = vectorcraft_brush::library(&d);

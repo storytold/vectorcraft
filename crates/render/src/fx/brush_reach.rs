@@ -169,9 +169,9 @@ impl Measure<'_, '_> {
         if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
             if self.take_placement() {
                 if has_object_fx(n)
-                    && let Some(art) = effects::reshape(Some(doc), n, None)
+                    && let Some(art) = self.made(|| effects::reshape(Some(doc), n, None))?
                 {
-                    return self.reshaped(&art);
+                    return self.art(&art);
                 }
                 let mut left = self.left.get();
                 let art = effects::expanded_live_group_charged(Some(doc), n, &mut left);
@@ -246,7 +246,7 @@ impl Measure<'_, '_> {
         }
         if has_object_fx(n)
             && !matches!(n.kind, NodeKind::SymbolInstance { .. })
-            && let Some(art) = effects::reshape(Some(doc), n, None)
+            && let Some(art) = self.made(|| effects::reshape(Some(doc), n, None))?
         {
             return self.art(&art);
         }
@@ -275,7 +275,11 @@ impl Measure<'_, '_> {
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } => {
                 // A Pathfinder effect draws its result, in a clipping layer without the clip.
-                let items = crate::bounds::container_result_members(doc, n)?;
+                let count = |items: &Vec<Arc<Node>>| {
+                    let retained: HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
+                    items.iter().filter(|c| !retained.contains(&Arc::as_ptr(c))).map(|c| c.count_with_masks()).sum::<usize>()
+                };
+                let items = self.made_counting(|| crate::bounds::container_result_members(doc, n), count)??;
                 items.iter().fold(None, |acc, c| union_opt(acc, self.object(c)))
             }
             NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| union_opt(acc, self.object(c))),
@@ -347,7 +351,10 @@ impl Measure<'_, '_> {
                 Arc::make_mut(&mut art).visible = true;
                 Some(art)
             } else {
-                effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n))).map(|mut art| {
+                let make = || effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n)));
+                // Effects of the instance evaluate the live objects in its art.
+                let art = if has_object_fx(n) { self.made(make)? } else { make() };
+                art.map(|mut art| {
                     if reads_templates(n) {
                         show_templates(&mut art);
                     }
@@ -599,33 +606,39 @@ impl Measure<'_, '_> {
         }
     }
 
-    /// The bounds of the brush art in `art`, made by the geometry effects of a live object.
-    fn reshaped(&self, art: &Node) -> Option<Rect> {
-        if self.makes(art) { self.art(art) } else { None }
-    }
-
     /// [`Self::object`] of `n`, a group or layer with fills, strokes or effects of its own.
     fn container(&self, n: &Node) -> Option<Rect> {
-        let art = effects::evaluate_container(Some(self.symbols.document()), n);
-        if art.as_ref().is_some_and(|art| !self.makes(art)) {
-            return None;
-        }
+        let art = self.made(|| effects::evaluate_container(Some(self.symbols.document()), n))?;
         self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b))
     }
 
-    /// Is the brush art of `art`, made by the effects of an object, to be measured? A measure of made
-    /// brush art only takes the objects in `art` from the budget, and leaves out art that holds more
-    /// than are left.
-    fn makes(&self, art: &Node) -> bool {
+    /// The art `make` gives when it applies the effects of an object, with [`Self::made_counting`]'s limit.
+    fn made(&self, make: impl FnOnce() -> Option<Node>) -> Option<Option<Node>> {
+        self.made_counting(make, Node::count_with_masks)
+    }
+
+    /// What `make` gives when it applies the effects of an object, which evaluate the live objects in it.
+    /// A measure of made brush art only takes the objects that `count` finds in it from the budget, and
+    /// live art twice: before it is made and when it is done. When they do not fit, this notes an estimate
+    /// and returns `None`. The copies of a repeat and the steps of a blend that do not fit are not made.
+    /// Refused work takes at least one object.
+    fn made_counting<T>(&self, make: impl FnOnce() -> Option<T>, count: impl FnOnce(&T) -> usize) -> Option<Option<T>> {
         if self.estimated.is_none() {
-            return true;
+            return Some(make());
         }
-        let Some(left) = self.left.get().checked_sub(art.count_with_masks()) else {
+        let before = self.left.get();
+        let mut left = before;
+        let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+            let art = make();
+            let count = art.as_ref().map_or(0, count);
+            (art, count)
+        });
+        if made.is_none() {
+            left = left.min(before.saturating_sub(1));
             self.estimate();
-            return false;
-        };
+        }
         self.left.set(left);
-        true
+        made.map(|(art, _)| art)
     }
 }
 
@@ -903,29 +916,74 @@ mod tests {
         assert!(image.x1 > plain.x1 + 1.0, "{image:?} of {plain:?}");
     }
 
-    /// The brush art of a repeat whose nine copies do not fit in the budget is not made, also when that
-    /// of the repeated line stays in the line's box: a 4 pt dot in the middle of each 20 pt tile. A
-    /// transparent stroke draws none, so none is missing.
-    #[test]
-    fn a_repeat_past_the_budget_is_not_made_brush_art() {
+    /// A document with the pattern brush Dots: a 4 pt dot in the middle of each 20 pt tile.
+    fn dots_doc() -> Document {
         let mut doc = Document::new(200.0, 100.0);
         let dot = shapes::rectangle(Rect::new(8.0, 3.0, 12.0, 7.0));
         let side = Node::path(NodeId(1), dot, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
         let tiles = vectorcraft_brush::PatternBrush { side, side_frame: Some(Rect::new(0.0, 0.0, 20.0, 10.0)), ..Default::default() };
         vectorcraft_brush::store(&mut doc, &[vectorcraft_brush::Brush { name: "Dots".into(), kind: BrushKind::Pattern(tiles) }]);
+        doc
+    }
+
+    /// A grid repeat with nine copies of a line drawn with the brush of [`dots_doc`].
+    fn dots_grid(opacity: f32) -> Node {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.opacity) = (Some("Dots".into()), opacity);
+        let line = Node::path(NodeId(2), shapes::line(Point::new(50.0, 40.0), Point::new(90.0, 80.0)), look);
+        Node::new(NodeId(3), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 10.0, 10.0)))
+    }
+
+    /// The brush art of a repeat whose nine copies do not fit in the budget is not made, also when that
+    /// of the repeated line stays in the line's box: a 4 pt dot in the middle of each 20 pt tile. A
+    /// transparent stroke draws none, so none is missing.
+    #[test]
+    fn a_repeat_past_the_budget_is_not_made_brush_art() {
+        let doc = dots_doc();
         let symbols = doc.symbol_boxes();
-        let grid = |opacity: f32| {
-            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-            let stroke = look.stroke_mut().unwrap();
-            (stroke.brush, stroke.opacity) = (Some("Dots".into()), opacity);
-            let line = Node::path(NodeId(2), shapes::line(Point::new(50.0, 40.0), Point::new(90.0, 80.0)), look);
-            Node::new(NodeId(3), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 10.0, 10.0)))
-        };
-        let (dots, clear) = (grid(1.0), grid(0.0));
+        let (dots, clear) = (dots_grid(1.0), dots_grid(0.0));
         let within = made_brush_art_bounds(&symbols, &dots, &Cell::new(PLACEMENTS));
         assert!(within.is_some_and(|b| b.is_some()), "within the budget: {within:?}");
         assert_eq!(made_brush_art_bounds(&symbols, &dots, &Cell::new(5)), None, "past the budget");
         assert_eq!(made_brush_art_bounds(&symbols, &clear, &Cell::new(5)), Some(None), "transparent");
+    }
+
+    /// The effects of a repeat, of a group around it and of an instance of it do not make its nine
+    /// copies, which count 18, in a budget of 17. The evaluation counts a refusal, and little comes out of
+    /// the budget: the copies would take most of it. The 19 objects of the repeat come out of a budget
+    /// that has room for them.
+    #[test]
+    fn effects_do_not_make_the_copies_of_a_repeat_past_the_budget() {
+        let mut doc = dots_doc();
+        let art = Arc::new(dots_grid(1.0));
+        doc.symbols.push(Symbol { dynamic: false, name: "Grid".into(), art: art.clone() });
+        let symbols = doc.symbol_boxes();
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Grid".into(), xf: Affine::IDENTITY });
+        for (what, mut n) in [("a repeat", (*art).clone()), ("a group", Node::group(NodeId(5), vec![art.clone()])), ("an instance", instance)] {
+            n.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30})));
+            let left = Cell::new(60);
+            let within = made_brush_art_bounds(&symbols, &n, &left);
+            assert!(within.is_some_and(|b| b.is_some()), "{what} within the budget: {within:?}");
+            assert!(left.get() <= 41, "{what} takes at least its 19 objects: {}", left.get());
+
+            let (left, refusals) = (Cell::new(17), vectorcraft_doc::live::generation_refusals());
+            assert_eq!(made_brush_art_bounds(&symbols, &n, &left), None, "{what} past the budget");
+            assert!(vectorcraft_doc::live::generation_refusals() > refusals, "{what}: the evaluation refuses its copies");
+            assert!((10..17).contains(&left.get()), "{what}: refused work takes a little of the budget: {}", left.get());
+        }
+    }
+
+    /// Trap keeps the brushed operand and adds no pieces when there is only one operand.
+    #[test]
+    fn trap_keeps_its_operand_without_charging_the_budget() {
+        let (doc, _) = inline_nib_file();
+        let mut group = Node::group(NodeId(3), vec![doc.symbols[0].art.clone()]);
+        group.appearance.effects.push(effect("pathfinder.trap", serde_json::json!({})));
+        let left = Cell::new(1);
+
+        assert!(made_brush_art_bounds(&doc.symbol_boxes(), &group, &left).is_some_and(|b| b.is_some()));
+        assert_eq!(left.get(), 1);
     }
 
     /// Past the placement budget, a placed file's cached measurement counts for one inline nesting

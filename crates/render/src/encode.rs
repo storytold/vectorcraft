@@ -611,8 +611,9 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 if crate::effects::has_pathfinder(n) && crate::effects::has_geometry(&n.appearance.effects) {
                     let key = Arc::as_ptr(n) as usize;
                     if let Some(r) = renderer.as_deref_mut()
-                        && let Some((node, pieces)) = r.pass_pieces.get(&key)
+                        && let Some((node, pieces, live)) = r.pass_pieces.get(&key)
                         && Arc::ptr_eq(node, n)
+                        && live.take_again()
                     {
                         return pieces.iter().fold(None, |acc, b| craft_geom::union_opt(acc, keep(*b)));
                     }
@@ -623,10 +624,10 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                             .iter()
                             .any(|e| e.visible && !crate::effects::is_pathfinder(&e.id) && !crate::effects::is_geometry(&e.id))
                     {
-                        let bounds = drawn_bounds_with(symbols, n, Some(n), renderer.as_deref_mut());
+                        let (bounds, live) = fx::LiveBrushes::taken(|| drawn_bounds_with(symbols, n, Some(n), renderer.as_deref_mut()));
                         if let Some(r) = renderer {
                             let pieces: Arc<[Rect]> = bounds.into_iter().collect();
-                            r.pass_pieces.insert(key, (n.clone(), pieces));
+                            r.pass_pieces.insert(key, (n.clone(), pieces, live));
                         }
                         return bounds.and_then(keep);
                     }
@@ -636,14 +637,16 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                         let mut cache = Members::new();
                         let members = evaluated_members(symbols, &art, n, true, &mut cache);
                         // Each painted object keeps its own bounds, inside placement groups and non-clipping layers too.
-                        let _ = on_members(symbols, &art, n, &members.members, &members, &mut cache, &mut |b| {
-                            pieces.push(b);
-                            None
+                        let ((), live) = fx::LiveBrushes::taken(|| {
+                            let _ = on_members(symbols, &art, n, &members.members, &members, &mut cache, &mut |b| {
+                                pieces.push(b);
+                                None
+                            });
                         });
                         let pieces: Arc<[Rect]> = pieces.into();
                         let bounds = pieces.iter().fold(None, |acc, b| craft_geom::union_opt(acc, keep(*b)));
                         if let Some(r) = renderer {
-                            r.pass_pieces.insert(key, (n.clone(), pieces));
+                            r.pass_pieces.insert(key, (n.clone(), pieces, live));
                         }
                         return bounds;
                     }
@@ -857,13 +860,14 @@ fn drawn_bounds_as(
                 && (letters || kept.is_some())
             {
                 let key = Arc::as_ptr(a) as usize;
-                if let Some((node, b)) = r.pass_bounds.get(&key)
+                if let Some((node, b, live)) = r.pass_bounds.get(&key)
                     && Arc::ptr_eq(node, a)
+                    && live.take_again()
                 {
                     return *b;
                 }
-                let b = measure(kept.as_ref(), held, Some(&mut *r));
-                r.pass_bounds.insert(key, (a.clone(), b));
+                let (b, live) = fx::LiveBrushes::taken(|| measure(kept.as_ref(), held, Some(&mut *r)));
+                r.pass_bounds.insert(key, (a.clone(), b, live));
                 return b;
             }
             measure(kept.as_ref(), held, renderer)
