@@ -1358,10 +1358,15 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> 
 /// The outline of the image that the raster effects around `n`'s art draw it as ([`image_outline`]);
 /// `None` when they clip to [`art_outline`]. Copies that each carry the raster effects before their
 /// Transform effect are the art, and only the raster effects after them count
-/// ([`effects::outer_effects`]). Vector Halftone's dots take the raster effects in their art.
+/// ([`effects::outer_effects`]). Vector Halftone's dots take the raster effects in their art. Without a
+/// Rasterize effect of its own, `n` can hold images of its fills and strokes that Transform effects
+/// place ([`effects::placed_image_group`]).
 fn drawn_image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
-    if !n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE) || effects::addons::halftone::has_halftone(n) {
+    if effects::addons::halftone::has_halftone(n) {
         return None;
+    }
+    if !n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE) {
+        return group_outline(symbols, &effects::placed_image_group(n)?);
     }
     let doc = symbols.document();
     // Copies of a 3D effect's solids that carry the object's raster effects are measured with them.

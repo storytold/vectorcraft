@@ -19390,8 +19390,10 @@ become opaque black and the rest become transparent. The description of Effect â
 its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
 whose params override them. That command makes process-color images, and its `clippingMask` puts the image in a
 clip group with the art's outline, or with the edges of the image that a Rasterize effect on white makes of the art
-when that effect does not clip to the art. With no params, `document.rasterEffectsSettings` reports the settings. Changes
-take one undo step.
+when that effect does not clip to the art. Where a Transform effect moves such an image of a fill or stroke, the clip
+group has the edges of that image and the outline of the rest of the art, and so do exports and Expand Appearance of
+an object whose own Rasterize effect has `clippingMask`. With no params, `document.rasterEffectsSettings` reports the
+settings. Changes take one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
 inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Blur or Effect â€º Rasterize turn into images

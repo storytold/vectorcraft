@@ -909,6 +909,54 @@ fn a_rasterize_image_of_two_fills_keeps_the_opacity_of_one_with_its_own_rasteriz
     }
 }
 
+/// Create Clipping Mask keeps the white around a fill whose own Rasterize image, on white with 2 pt around
+/// the art, a Transform effect moves by 60 pt, with and without a fill under it. PDF export, SVG export,
+/// Expand Appearance and Object › Rasterize clip to the box of that image, as the canvas does.
+#[test]
+fn a_clipping_mask_keeps_the_white_of_a_fill_image_that_moves() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
+    let white = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+    let row = [("rasterize", white), ("distort.transform", json!({"moveH": 60}))].map(|(id, params)| Effect { id: id.into(), params, visible: true });
+    for under in [false, true] {
+        let made = || {
+            let (mut s, n) = red_with_fill_effects("path", &row);
+            if under {
+                s.edit("Fill", |d, _| {
+                    let green = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))));
+                    d.node_mut(n).unwrap().appearance.items.insert(0, green);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            (s, n)
+        };
+        let check = |n: &vectorcraft_doc::Node, route: &str| {
+            let NodeKind::Group { children, clip: true } = &n.kind else { panic!("{under}, {route}: a clip group, {:?}", n.kind_label()) };
+            let b = children[0].geometric_bounds().unwrap();
+            // The moved art ends at 150.5, 80.25.
+            assert!((152.25..154.0).contains(&b.x1) && (82.0..84.0).contains(&b.y1), "{under}, {route}: {b:?}");
+            // The fill under it starts at 50.5, and the white of the image 2 pt before 110.5.
+            let left = if under { 50.0..51.0 } else { 107.0..109.0 };
+            assert!(left.contains(&b.x0), "{under}, {route}: {b:?}");
+        };
+        let (mut s, n) = made();
+        let mask = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent", "clippingMask": true});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": mask, "ids": [n.0], "item": null})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let flat = crate::flatten_raster_effects(d).unwrap();
+        check(&flat.layers[0].children().unwrap()[0], "PDF export");
+        let flat = crate::cmd::rasterfx::flatten_pixel_effects(d).unwrap();
+        check(&flat.layers[0].children().unwrap()[0], "SVG export");
+        s.execute("effect.expandAppearance", &json!({"ids": [n.0]})).unwrap();
+        check(s.doc().unwrap().doc.node(n).unwrap(), "Expand Appearance");
+
+        let (mut s, _) = made();
+        let made = id(&s.execute("object.rasterize", &json!({"ppi": 72, "background": "transparent", "clippingMask": true})).unwrap());
+        check(s.doc().unwrap().doc.node(made).unwrap(), "Object › Rasterize");
+    }
+}
+
 /// With an outer glow on its fill, an object's Rasterize effect makes the exported image in its own color
 /// model. A blur of the object after it makes one image with the document's raster effects settings.
 #[test]
