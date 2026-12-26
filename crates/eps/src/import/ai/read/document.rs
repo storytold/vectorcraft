@@ -958,7 +958,7 @@ pub struct Symbols {
 /// has none), as [`read`] makes them: in the symbol list's order, without those that hold an
 /// instance of a symbol the data doesn't define, and with links to graphic styles kept in `visible`.
 /// The symbols are those defined before reading stops and before the first layer; `None` when there
-/// are none, or when a scale given later makes a blend steps that a symbol can't have. Art they give no color is black in the color mode the header gives, or else in that of
+/// are none, or when a scale given later, which their art is drawn at, makes a blend steps that a symbol can't have. Art they give no color is black in the color mode the header gives, or else in that of
 /// `visible`. `names` reads their names and keeps the notes on those it brings in. `scale`: how many
 /// times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
 /// declares none); their blends that would then make another number of steps are their drawn steps.
@@ -968,11 +968,14 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     let mut r = read_definitions(data, visible.color_mode, names.encoding, false, SymbolPdfs::default);
     r.check_symbols();
     r.order_symbols();
-    // (As in [`Reader::finish`]: a large canvas scale given after the first layer.)
-    if r.doc.symbols.is_empty() || r.has_barred_symbol() {
+    if r.doc.symbols.is_empty() {
         return None;
     }
     let scale = if r.symbols_own_size { None } else { scale(r.canvas_scale) };
+    // (As in [`Reader::finish`]: a large canvas scale given after the first layer, when the art is drawn at it.)
+    if scale == Some(r.canvas_scale) && r.has_barred_symbol() {
+        return None;
+    }
     let mut left = crate::import::ai::MAX_RESCALED_OBJECTS;
     let steps_back = scale.is_some_and(|k| crate::import::put_back_in_symbols(&mut r.doc, &r.drawn_steps, k, &mut left));
     let guides_warning = crate::symbol_guides::settle(&mut r.doc, &r.symbol_guides);
