@@ -357,6 +357,87 @@ fn an_export_asks_about_a_later_file_created_while_the_first_is_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Creates another program's file at `p` when none is there, as `late` names it.
+fn arrives(p: &str, late: &str) {
+    if p == late && !Path::new(p).exists() {
+        std::fs::write(p, b"another program's file").unwrap();
+    }
+}
+
+/// An export asks about a file that only its writer finds, whether that is the picked file or a later
+/// one of several. Cancel keeps that file, and OK replaces it.
+#[test]
+fn an_export_asks_about_a_file_that_only_its_writer_finds() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for (picked, artboards, late) in [("Art.png", false, "Art.png"), ("Art.png", true, "Art-B.png")] {
+        let (mut app, _, dir) = on_disk("writer-export");
+        app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+        let (path, late) = (in_dir(&dir, picked), in_dir(&dir, late));
+        app.services.write_new = Some(crate::testing::new_file_writer());
+        let name = late.clone();
+        app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+            arrives(p, &name);
+            fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+        }));
+        for proceed in [false, true] {
+            fileio::expect_new(&path);
+            app.run("file.exportAs", json!({"format": "png", "useArtboards": artboards, "path": path})).unwrap();
+            let asked = crate::dialogs::confirm::open_replace_files(&app);
+            assert_eq!(asked, Some(vec![late.clone()]), "artboards: {artboards}");
+            assert_eq!(std::fs::read(&late).unwrap(), b"another program's file", "nothing replaces it while it asks");
+            answer_replace(&mut app, proceed);
+            assert!(!app.any_dialog_open(), "the answer asks nothing more");
+            let replaced = std::fs::read(&late).unwrap().starts_with(b"\x89PNG");
+            assert_eq!(replaced, proceed, "artboards: {artboards}");
+            fileio::settle_new(&path);
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A save that streams into the picked file asks when only its writer finds a file there, with either
+/// writer a streamed save can have. Cancel keeps that file, and OK replaces it.
+#[test]
+fn a_streamed_save_asks_about_a_file_that_only_its_writer_finds() {
+    use vectorcraft_engine::cmd::fileio;
+
+    for typed in [false, true] {
+        let (mut app, _, dir) = on_disk("writer-stream");
+        let path = in_dir(&dir, "card.vectorcraft");
+        let name = path.clone();
+        if typed {
+            app.services.save_stream = Some(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+                arrives(p, &name);
+                fileio::write_save_file_with(p, fill)
+            }));
+        } else {
+            app.services.stream_shared = Some(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+                arrives(p, &name);
+                fileio::write_file_with(p, fill).map_err(|e| e.to_string())
+            }));
+        }
+        for proceed in [false, true] {
+            let _ = std::fs::remove_file(&path);
+            fileio::expect_new(&path);
+            app.run("file.saveAs", json!({"path": path, "options": {}})).unwrap();
+            crate::background::wait_all(&mut app);
+            let asked = crate::dialogs::confirm::open_replace_files(&app);
+            assert_eq!(asked, Some(vec![path.clone()]), "typed: {typed}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "nothing replaces it while it asks");
+            answer_replace(&mut app, proceed);
+            crate::background::wait_all(&mut app);
+            assert!(!app.any_dialog_open(), "the answer asks nothing more");
+            let kept = std::fs::read(&path).unwrap() == b"another program's file";
+            assert_eq!(kept, !proceed, "typed: {typed}");
+            assert_eq!(app.session.active().unwrap().path.is_some(), proceed, "typed: {typed}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Save a Copy, Export Selection, Export for Office and Export As's OK ask the same way before
 /// replacing a file that a name given its extension names, and the question's OK writes it.
 #[test]

@@ -19,10 +19,15 @@ thiserror = { workspace = true }
 flate2 = { workspace = true }
 
 # A plain fsync where a volume refuses the full flush (`sync_file`, atomic.rs), and the replaced
-# file's access ACL on Linux (`keep_permissions`). Already in Cargo.lock (tempfile), so this adds
-# no new crate.
+# file's access ACL on Linux (`keep_permissions`), and the rename that replaces nothing on Linux and
+# macOS (`rename_no_replace_at`). Already in Cargo.lock (tempfile), so this adds no new crate.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "fs", "process"] }
+
+# A safe call of `MoveFileExW` that replaces nothing (`rename_no_replace`, atomic.rs). Already in
+# Cargo.lock.
+[target.'cfg(windows)'.dependencies]
+tempfile = "3"
 
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }

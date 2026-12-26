@@ -3,11 +3,18 @@
 //! A save panel answers with a name, and the write can come much later: after an options dialog, a
 //! queue or a long encode. A file another program puts at a free name meanwhile was never asked
 //! about, so the writers create such a name and don't replace what is there by then. A name stays
-//! here until it is written, asked about, or refused once, or the save it was picked for has ended.
+//! here until it is written, asked about, or refused once, or the save it was picked for has ended. A
+//! save that asks about a taken name runs its write in [`asking_if_taken`].
 
+use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// While [`asking_if_taken`] runs a write on this thread: whether the writer found its noted name taken.
+    static TAKEN: Cell<Option<bool>> = const { Cell::new(None) };
+}
 
 fn names() -> MutexGuard<'static, Vec<String>> {
     NAMES.lock().unwrap_or_else(PoisonError::into_inner)
@@ -33,6 +40,32 @@ pub fn expects_new(path: &str) -> bool {
 /// Writes to `path` may replace the file there again: it was written, or replacing it was asked about.
 pub fn settle_new(path: &str) {
     names().retain(|n| n != path);
+}
+
+/// What `write` returns, and whether a file writer it ran on this thread refused a name noted as free
+/// ([`expect_new`]) because a file is there by now. The caller asks whether to replace that file, so
+/// the name stays noted: nothing replaces the file before the answer.
+pub fn asking_if_taken<T>(write: impl FnOnce() -> T) -> (T, bool) {
+    struct Outer(Option<bool>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            TAKEN.set(self.0);
+        }
+    }
+    let _outer = Outer(TAKEN.replace(Some(false)));
+    let written = write();
+    (written, TAKEN.get() == Some(true))
+}
+
+/// Note that a writer kept the file at `path`, a name noted as free. Under [`asking_if_taken`] the
+/// caller learns it; otherwise the next write there may replace the file, as [`NAME_TAKEN`] says.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refuse_taken(path: &str) {
+    if TAKEN.get().is_some() {
+        TAKEN.set(Some(true));
+    } else {
+        settle_new(path);
+    }
 }
 
 /// What a write to a name that is no longer free fails with ([`expect_new`]).
@@ -70,6 +103,50 @@ mod tests {
             check(&format!("plain-{i}.svg"), write);
             confine(roots.as_ref(), || check(&format!("checked-{i}.svg"), write));
         }
+    }
+
+    /// A caller that asks learns that the writer found the name taken, and the name stays noted, so
+    /// writing again before the answer keeps the file too. Other failures and a finished write don't
+    /// count as taken.
+    #[test]
+    fn a_caller_that_asks_learns_that_the_name_is_taken() {
+        let dir = vectorcraft_testkit::TempDir::new("expect-new-asking");
+        let file = dir.join("taken.svg");
+        let path = file.to_str().unwrap();
+        expect_new(path);
+        let (failed, taken) = asking_if_taken(|| write_file_with(path, &mut |_| Err(std::io::Error::other("the disk went away"))));
+        assert!(failed.is_err() && !taken);
+        std::fs::write(&file, b"theirs").unwrap();
+        for attempt in 0..2 {
+            let (refused, taken) = asking_if_taken(|| write_file(path, b"ours"));
+            assert!(refused.is_err() && taken, "attempt {attempt}");
+            assert!(expects_new(path), "attempt {attempt}: the name stays noted");
+            assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "attempt {attempt}");
+        }
+        settle_new(path);
+        let (written, taken) = asking_if_taken(|| write_file(path, b"ours"));
+        assert!(written.is_ok() && !taken);
+        assert_eq!(std::fs::read(&file).unwrap(), b"ours");
+    }
+
+    /// A fill error is returned as-is even when the fill creates a file at the destination.
+    #[test]
+    fn an_already_exists_error_from_fill_keeps_the_free_name_noted() {
+        let dir = vectorcraft_testkit::TempDir::new("expect-new-fill-error");
+        let file = dir.join("free.svg");
+        let path = file.to_str().unwrap();
+        expect_new(path);
+        let (failed, taken) = asking_if_taken(|| {
+            write_file_with(path, &mut |_| {
+                std::fs::write(&file, b"theirs").unwrap();
+                Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "fill failed"))
+            })
+        });
+        assert!(failed.unwrap_err().to_string().contains("fill failed"));
+        assert!(!taken);
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        assert!(expects_new(path));
+        settle_new(path);
     }
 
     /// A name that is still free is written, and later writes replace the file as usual.

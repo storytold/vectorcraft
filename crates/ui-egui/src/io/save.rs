@@ -3023,9 +3023,9 @@ fn write_plan(
             }
             Some(json!({ "replaces": replaced }))
         };
-        // A file that was free is checked again right before it is written: when another program has
-        // created it by then, the save stops there and asks. So is a file that the save wrote when it
-        // ran before, which may have changed since the OK.
+        // A file that was free is checked again right before it is written, and its writer only creates
+        // it: when another program has created it by then, the save stops there and asks. A file that
+        // the save wrote when it ran before, which may have changed since the OK, is checked again too.
         let mut done_files = Vec::new();
         let mut late = None;
         let changed = |p: &str| {
@@ -3037,7 +3037,12 @@ fn write_plan(
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
             }
-            write()?;
+            let (written, taken) = fileio::asking_if_taken(write);
+            if taken && written.is_err() {
+                late = Some(p.to_string());
+                return Err(EngineError::Cancelled);
+            }
+            written?;
             done_files.push((p.to_string(), version_of(p)));
             Ok(())
         };
@@ -3050,10 +3055,12 @@ fn write_plan(
         };
         let r = match (save_stream, save_write, stream) {
             (Some(stream), _, _) => job.write_streamed(&mut |p, fill| {
-                let mut hash = None;
-                let r = stream(p, &mut digesting_fill(fill, &mut hash));
-                note(p, hash.map(|h| h.finalize().into()));
-                observed(p, r)
+                put(p, &mut || {
+                    let mut hash = None;
+                    let r = stream(p, &mut digesting_fill(&mut *fill, &mut hash));
+                    note(p, hash.map(|h| h.finalize().into()));
+                    observed(p, r)
+                })
             }),
             (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
@@ -3062,10 +3069,12 @@ fn write_plan(
                 })
             }),
             (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| {
-                let mut hash = None;
-                let r = stream(p, &mut digesting_fill(fill, &mut hash));
-                note(p, hash.map(|h| h.finalize().into()));
-                r.map_err(writer_error)
+                put(p, &mut || {
+                    let mut hash = None;
+                    let r = stream(p, &mut digesting_fill(&mut *fill, &mut hash));
+                    note(p, hash.map(|h| h.finalize().into()));
+                    r.map_err(writer_error)
+                })
             }),
             _ => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {

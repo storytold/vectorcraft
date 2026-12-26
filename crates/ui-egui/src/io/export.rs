@@ -286,7 +286,13 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                         late = Some((at, p));
                         break;
                     }
-                    write(p, bytes)?;
+                    // The writer only creates a name that was free, so it finds one created since that check.
+                    let (done, late_there) = fileio::asking_if_taken(|| write(p, bytes));
+                    if late_there && done.is_err() {
+                        late = Some((at, p));
+                        break;
+                    }
+                    done?;
                 }
                 Ok::<(), String>(())
             })?;
