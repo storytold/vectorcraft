@@ -4672,10 +4672,16 @@ mod tests {
         assert_eq!(panel.app().session.active().unwrap().doc.artboards[0].name, "U+0041");
         assert!(panel.shows("Family and characters"));
 
-        // The section opens and the dialog grows, which moves its controls, before the next click.
+        // With a drawing, the import is below the letter grid, where the settings scroll: each control takes the focus,
+        // which scrolls it into view, before the pointer uses it.
+        panel.focus_role("Import font outlines", Role::BUTTON);
+        settle_preview(&mut panel);
         open_section(&mut panel, "Import font outlines");
+        panel.focus_role("Characters to import", Role::TEXT_INPUT);
         settle_preview(&mut panel);
         panel.type_into("Characters to import", "A");
+        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
+        settle_preview(&mut panel);
         panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
         assert!(panel.app().session.close_document(0));
         panel.frame();
