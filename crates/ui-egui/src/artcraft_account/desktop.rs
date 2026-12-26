@@ -504,6 +504,11 @@ impl Runtime {
         }
     }
 
+    /// Whether the page and the panel show the account `id`.
+    pub(crate) fn shows(&self, id: &str) -> bool {
+        matches!(self.account, Some(Account::SignedIn(_) | Account::Locked(_))) && self.shown.as_deref() == Some(id) && !self.is_not(id)
+    }
+
     /// The running sign-in, when `job` is its number.
     fn sign_in_of(&mut self, job: u64) -> Option<&mut SignIn> {
         self.sign_in.as_mut().filter(|sign_in| sign_in.job == job)
@@ -543,6 +548,19 @@ fn remember(app: &mut VectorcraftApp, mark: String) {
     }
 }
 
+/// The sign-in `saved`, ready for use. `None` when it holds no session.
+fn login_of(host: &ArtCraftHost, saved: SavedSignIn) -> Result<Option<Login>, Error> {
+    let (person, secret) = (saved.account.clone(), saved.session.clone());
+    let session = Session::load(&FirstRead::giving(&*host.store, saved))?;
+    Ok(session.map(|session| Login { person, secret, session }))
+}
+
+/// The sign-in this computer holds, for a picture that is finished while the app does not use ArtCraft. Asks the service
+/// for nothing and shows nothing.
+pub(crate) fn saved_login(host: &ArtCraftHost) -> Result<Option<Login>, Error> {
+    host.store.get()?.map_or(Ok(None), |saved| login_of(host, saved))
+}
+
 /// Reads whose sign-in this computer holds and its balance. The service is asked only when somebody is signed in. Once
 /// `cancel` is set, nothing more is read or asked, and nobody takes the answer.
 fn read(host: &ArtCraftHost, failed_before: bool, cancel: &CancelToken, report: &Reporter) -> Found {
@@ -565,9 +583,9 @@ fn read(host: &ArtCraftHost, failed_before: bool, cancel: &CancelToken, report: 
     report.send(News::Held(saved.session.clone()));
     // Another Craft app can have signed someone else in since the list was read. The balance is this session's.
     let Some(who) = Who::new(saved.account.id.clone(), &saved.account.username) else { return Found::Nobody(SignedOut::NotAccepted) };
-    let (person, secret) = (saved.account.clone(), saved.session.clone());
-    let Ok(Some(session)) = Session::load(&FirstRead::giving(&*host.store, saved)) else { return Found::Nobody(SignedOut::NotAccepted) };
-    report.send(News::Ready(Login { person, secret, session: session.clone() }));
+    let Ok(Some(login)) = login_of(host, saved) else { return Found::Nobody(SignedOut::NotAccepted) };
+    let session = login.session.clone();
+    report.send(News::Ready(login));
     if cancel.is_cancelled() {
         return Found::Unread;
     }
@@ -939,7 +957,16 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
         }
         News::Ready(login) => {
             if reading.is_some() {
-                app.artcraft_account.login = Some(login);
+                let runtime = &mut app.artcraft_account;
+                // From now on the panel pays with this session, so its account is shown before its balance is read.
+                if matches!(runtime.account, Some(Account::SignedIn(_) | Account::Locked(_)))
+                    && runtime.shown.as_ref() != Some(&login.person.id)
+                    && let Some(who) = Who::new(login.person.id.clone(), &login.person.username)
+                {
+                    runtime.shown = Some(who.id);
+                    runtime.account = Some(Account::SignedIn(SignedIn::new(who.name, Balance::Loading)));
+                }
+                runtime.login = Some(login);
             }
         }
         News::Read(found) => {
@@ -1354,7 +1381,7 @@ fn earlier_first(app: &mut VectorcraftApp, id: DialogId, dialog: &mut SignInDial
 pub(super) fn page(app: &mut VectorcraftApp, nested: &mut DialogHost, ui: &mut Ui) -> Option<&'static str> {
     let asked = Checkbox::new(Bind::given(app.ui.artcraft.on)).label(tl!(USE_ARTCRAFT)).show(ui).value().copied();
     if let Some(on) = asked.filter(|on| *on != app.ui.artcraft.on && by_person(app)) {
-        turn(app, on);
+        turn(app, ui.ctx(), on);
     }
     let Some(host) = host(app) else {
         let off = tl!(
@@ -1463,8 +1490,9 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
 }
 
 /// Turns ArtCraft on or off in this app, at once. Off gives up what is under way and forgets what was read; the sign-in
-/// itself stays on the computer, and pictures that were started are still finished.
-fn turn(app: &mut VectorcraftApp, on: bool) {
+/// itself stays on the computer. A request for a picture that has not gone out is not sent, and pictures that were
+/// started are still finished.
+pub(crate) fn turn(app: &mut VectorcraftApp, ctx: &Context, on: bool) {
     app.ui.artcraft.on = on;
     app.prefs_changed = true;
     let runtime = &mut app.artcraft_account;
@@ -1481,7 +1509,7 @@ fn turn(app: &mut VectorcraftApp, on: bool) {
     runtime.from_other_app = None;
     runtime.notices = AccountNotices::default();
     if !on {
-        crate::artcraft_generate::close_panel(app);
+        crate::artcraft_generate::turn_off(app, ctx);
     }
 }
 

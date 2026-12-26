@@ -20,6 +20,16 @@ use super::*;
 use crate::Services;
 use crate::state::UiState;
 
+impl Runtime {
+    /// Shows the listed account before its sign-in is read.
+    pub(crate) fn show_listed(app: &mut VectorcraftApp, ctx: &Context, id: &str, name: &str) {
+        let job = app.artcraft_account.last_job;
+        app.artcraft_account.read = Some(Reading { job, cancel: CancelToken::new(), asked: false });
+        take(app, None, ctx, Update { job, news: News::Listed(Who::new(id.to_owned(), name).unwrap()) });
+        app.artcraft_account.read = None;
+    }
+}
+
 const SESSION: &str = "needle-session.signed_value";
 const DEVICE: &str = "needle-device-0123456789abcdefghijklmnopqrs";
 const LINK: &str = "https://app.getartcraft.com/login/desktop#approval_token=needle-approval-0123456789abcdefghijklmnopq";
@@ -1070,6 +1080,27 @@ fn the_account_before_is_not_signed_in_while_another_ones_sign_in_is_saved() {
         stopped: false,
     });
     assert!(runtime.is_not("user_1"));
+}
+
+#[test]
+fn the_previous_account_is_hidden_while_a_replacement_sign_in_is_saved() {
+    let account = |name| Some(Account::SignedIn(SignedIn::new(AccountName::new(name).unwrap(), Balance::Loading)));
+    let mut runtime = Runtime { shown: Some("user_1".to_owned()), account: account("mira"), ..Runtime::default() };
+    assert!(runtime.shows("user_1"));
+
+    runtime.sign_in = Some(SignIn {
+        job: 1,
+        cancel: CancelToken::new(),
+        answer: None,
+        link: None,
+        dialog: None,
+        name: None,
+        no_browser: false,
+        interrupted: false,
+        stopped: false,
+    });
+    runtime.account = account("noor");
+    assert!(!runtime.shows("user_1"));
 }
 
 #[test]

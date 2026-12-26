@@ -21,8 +21,8 @@ use egui::{Context, Ui};
 use serde_json::Value;
 
 use super::{
-    Again, Asked, Drawn, Front, LARGE, News, Open, PREVIEWS, Placing, Question, SMALL, ask, balance, change, close_question, look_for, person_may,
-    read_list, read_models, read_price, send, settle_front, start, try_again,
+    Again, Asked, Drawn, Front, LARGE, News, Open, PREVIEWS, Placing, Question, SMALL, ask, balance, change, close_question, look_for, may_ask,
+    person_may, read_list, read_models, read_price, send, settle_front, shown_open, start, try_again,
 };
 use crate::VectorcraftApp;
 use crate::artcraft_account::{self, Place, by_person, host};
@@ -44,17 +44,19 @@ fn show_account(app: &mut VectorcraftApp, ui: &mut Ui) {
     artcraft_account::read_when_due(app, &ctx, Place::Panel);
     let came_back = note_drawn(app, ui);
     if by_person(app) {
-        if came_back {
+        if came_back && shown_open(app).is_some() {
             read_list(app, &ctx);
         }
         read_due(app, &ctx);
     }
-    read_previews(app, &ctx);
+    if shown_open(app).is_some() {
+        read_previews(app, &ctx);
+        keep_what_is_left(app);
+    }
     let Some(account) = app.artcraft_account.account.clone() else {
         plain(ui, |ui| artcraft_account::not_read(app, ui));
         return;
     };
-    keep_what_is_left(app);
     let view = view(app);
     let (draft, notices) = (&mut app.artcraft_generate.draft, &mut app.artcraft_account.notices);
     if let Some(action) = GeneratePanel::new(crate::os_window::name(), &account, &view, draft, notices).show(ui) {
@@ -91,8 +93,14 @@ fn note_drawn(app: &mut VectorcraftApp, ui: &Ui) -> bool {
     last.is_none_or(|last| pass > last.pass + 1 || (focused && !last.focused))
 }
 
-/// Asks for the models and for the price when the panel does not have them.
+/// Asks for the models, for the price and about a picture without an answer when the panel does not have that.
 fn read_due(app: &mut VectorcraftApp, ctx: &Context) {
+    if !may_ask(app) {
+        return;
+    }
+    if app.artcraft_generate.open.as_ref().is_some_and(|open| open.question.is_none()) {
+        settle_front(app, ctx);
+    }
     let Some(open) = &app.artcraft_generate.open else { return };
     let priced = open.quote.is_some() || open.pricing.is_some() || matches!(open.price, Price::Unavailable);
     match open.models_read {
@@ -142,14 +150,18 @@ fn keep_what_is_left(app: &mut VectorcraftApp) {
 }
 
 /// What the panel shows beside the account and the draft.
-fn view(app: &VectorcraftApp) -> GenerateView {
+pub(super) fn view(app: &VectorcraftApp) -> GenerateView {
     let runtime = &app.artcraft_generate;
     let mut view = GenerateView::new(today());
+    view.document_open = place::active_drawing(app).is_some();
+    let open = shown_open(app);
+    if (runtime.open.is_some() && open.is_none()) || runtime.key.as_ref().is_some_and(|(id, _)| !app.artcraft_account.shows(id)) {
+        return view;
+    }
     view.reach = runtime.reach;
     view.trouble = runtime.trouble;
-    view.document_open = place::active_drawing(app).is_some();
     view.left_visible = runtime.left_visible;
-    let Some(open) = &runtime.open else {
+    let Some(open) = open else {
         if runtime.trouble.is_some() {
             view.models = Models::Failed;
         }
@@ -266,7 +278,10 @@ fn file_of(app: &VectorcraftApp, id: &PictureId) -> Option<PathBuf> {
 }
 
 /// Does what was asked for in the panel. What costs, sends, answers or gives up something is for the person alone.
-fn act(app: &mut VectorcraftApp, ctx: &Context, action: GenerateAction) {
+pub(super) fn act(app: &mut VectorcraftApp, ctx: &Context, action: GenerateAction) {
+    if app.artcraft_generate.open.is_some() && shown_open(app).is_none() && !matches!(action, GenerateAction::Account(_)) {
+        return;
+    }
     match action {
         GenerateAction::Changed => {
             if let Some(open) = &mut app.artcraft_generate.open {
@@ -441,7 +456,7 @@ fn choose_folder(app: &mut VectorcraftApp, ctx: &Context, id: &PictureId) {
         return;
     }
     let Some(account) = app.artcraft_generate.open.as_ref().map(|open| open.account.clone()) else { return };
-    let current = move |app: &VectorcraftApp| app.artcraft_generate.open.as_ref().is_some_and(|open| open.account == account);
+    let current = move |app: &VectorcraftApp| shown_open(app).is_some_and(|open| open.account == account);
     let ctx = ctx.clone();
     file_asks::ask_while(app, PickRequest::folder("generated pictures"), Owner::Free, current, move |app, picked| {
         if let Some(folder) = picked.first_path().filter(|_| person_may(app) && !app.automation_asked()) {
@@ -464,6 +479,9 @@ fn open_on_website(app: &mut VectorcraftApp, ctx: &Context, id: &PictureId) {
 
 /// The picture `candidate` of the account is the one the question about `id` looks for.
 fn adopt(app: &mut VectorcraftApp, ctx: &Context, id: &PictureId, candidate: &str) {
+    if !may_ask(app) {
+        return;
+    }
     let Some(open) = &app.artcraft_generate.open else { return };
     let Some(asking) = open.question.as_ref().filter(|asking| convert::picture_id(&asking.id) == *id && !asking.looking) else { return };
     let Some(candidate) = candidate.parse::<usize>().ok().and_then(|at| asking.found.get(at)).cloned() else { return };
@@ -486,6 +504,9 @@ fn answer<D: StackDialog>(app: &VectorcraftApp, id: DialogId) -> Option<Option<D
 
 /// Takes the answer to the open question.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
+    if shown_open(app).is_none() {
+        close_question(app, ctx);
+    }
     let Some((id, question)) = app.artcraft_generate.question.take() else { return };
     let person = person_may(app);
     match &question {

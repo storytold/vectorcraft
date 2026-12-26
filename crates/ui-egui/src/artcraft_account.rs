@@ -3,8 +3,8 @@
 //! to.
 //!
 //! The page starts with the one setting, Use ArtCraft in This App ([`UiState::artcraft`](crate::state::UiState)), which
-//! is on at first and applies at once. While it is off nothing is read or sent. While it is on, nothing is sent before
-//! the person presses Sign In with Browser.
+//! is on at first and applies at once. While it is off, the sign-in is read and ArtCraft is asked only to finish pictures
+//! that were started before. While it is on, nothing is sent before the person presses Sign In with Browser.
 //!
 //! Only the person at the keyboard acts here. No command, script, action, plug-in or control request signs anyone in or
 //! out, opens ArtCraft's website or changes the setting, and a press that automation injected does nothing.
@@ -22,11 +22,13 @@ use crate::VectorcraftApp;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use desktop::turn;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{
-    Login, Place, act_from_panel, answers, by_person, host, not_read, read_after_charge, read_anew, read_when_due, start_reading, tick,
+    Login, Place, act_from_panel, answers, by_person, host, not_read, read_after_charge, read_anew, read_when_due, saved_login, start_reading, tick,
 };
 
 /// The Preferences page's id (its English title), beside the categories of the engine's preference table.
