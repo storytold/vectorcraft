@@ -6714,8 +6714,8 @@ mod tests {
         let block = (Rect::new(20., 0., 320., 600.).to_path(0.1), 500);
         let mut letters = Letters::from([('A', block.clone()), ('V', block.clone()), ('Ω', block)]);
         let mut features = Features::default();
-        features.kerning_classes.set_class(true, "A", "A")?;
-        features.kerning_classes.set_class(false, "V", "VΩ")?;
+        features.kerning_classes.add_class(true, "A", "A")?;
+        features.kerning_classes.add_class(false, "V", "VΩ")?;
         features.kerning_classes.pairs.push(PairAdjustment { left: "A".into(), right: "V".into(), amount: -80 });
         features.apply(&mut letters)?;
         Ok(letters)

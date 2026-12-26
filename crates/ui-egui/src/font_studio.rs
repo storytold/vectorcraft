@@ -5707,8 +5707,8 @@ mod tests {
         studio.features.slant_axis = true;
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
         let classes = &mut studio.features.kerning_classes;
-        classes.set_class(true, "Round", "A").unwrap();
-        classes.set_class(false, "Flat", "A").unwrap();
+        classes.add_class(true, "Round", "A").unwrap();
+        classes.add_class(false, "Flat", "A").unwrap();
         classes.pairs.push(vectorcraft_engine::font_export::PairAdjustment { left: "Round".into(), right: "Flat".into(), amount: -10 });
         drop(app);
         panel.frame();

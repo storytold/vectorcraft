@@ -48,7 +48,7 @@ fn class_fields(ui: &mut egui::Ui, studio: &mut Studio, doc: &Document, lang: cr
     Text::new(caption).show(ui);
     let characters = TextField::new(caption, Bind::bound(&mut state.characters)).limit(None).escape_keeps().show(ui).response.id;
     let classes = &mut studio.features.kerning_classes;
-    // A class that was removed, or fields that were turned to the other side, set a new class.
+    // Adding a class after removal or a change of side requires a unique name.
     let edited = state.edited.as_ref().filter(|(right, name)| {
         let side = if *right { &classes.right } else { &classes.left };
         *right == state.right && side.iter().any(|class| class.name == *name)
@@ -63,7 +63,7 @@ fn class_fields(ui: &mut egui::Ui, studio: &mut Studio, doc: &Document, lang: cr
             let before = classes.clone();
             match edited {
                 Some((_, old)) => classes.edit_class(!state.right, old, &state.name, &state.characters),
-                None => classes.set_class(!state.right, &state.name, &state.characters),
+                None => classes.add_class(!state.right, &state.name, &state.characters),
             }?;
             Ok(before != *classes)
         });
@@ -189,9 +189,17 @@ mod tests {
         panel.app().ui.font_studio.clone().unwrap()
     }
 
-    fn set_class(panel: &mut Panel, right: bool, name: &str, characters: &str) {
-        panel.app().ui.font_studio.as_mut().unwrap().kerning_classes.right = right;
+    fn choose_side(panel: &mut Panel, right: bool) {
+        panel.click("Class side");
         panel.frame();
+        panel.click_menu_item(side_label(right));
+        panel.frame();
+    }
+
+    fn add_class(panel: &mut Panel, right: bool, name: &str, characters: &str) {
+        if studio(panel).kerning_classes.right != right {
+            choose_side(panel, right);
+        }
         panel.set_text("Class name", name);
         panel.set_text("Class characters", characters);
         panel.click("Set class");
@@ -203,16 +211,15 @@ mod tests {
         open_tab(&mut panel, "Kerning");
         open_section(&mut panel, "Kerning classes");
         assert!(!panel.shows("Set class kerning"), "kerning needs a class on each side");
-        set_class(&mut panel, false, "Round", "A");
-        set_class(&mut panel, true, "Flat", "A");
+        add_class(&mut panel, false, "Round", "A");
+        add_class(&mut panel, true, "Flat", "A");
         panel
     }
 
     #[test]
     fn the_section_sets_and_removes_classes_and_their_kerning() {
         let mut panel = with_classes();
-        panel.app().ui.font_studio.as_mut().unwrap().kerning_classes.amount = -40;
-        panel.frame();
+        panel.set_text("Class kerning in font units", "-40");
         panel.click("Set class kerning");
         panel.frame();
         let classes = studio(&panel).features.kerning_classes;
@@ -243,11 +250,11 @@ mod tests {
             assert_eq!(studio.features.kerning_classes, before);
             assert_eq!((studio.kerning_classes.name.as_str(), studio.kerning_classes.characters.as_str()), (name, characters));
         };
-        set_class(&mut panel, false, "Other", "A");
+        add_class(&mut panel, false, "Other", "A");
         assert!(studio(&panel).error.ends_with("\nA"));
         assert_unchanged(&panel, "Other", "A");
 
-        set_class(&mut panel, false, "Other", "A B");
+        add_class(&mut panel, false, "Other", "A B");
         let error = KerningClasses::unmapped_character_message('B');
         assert_eq!(studio(&panel).error, error);
         assert_unchanged(&panel, "Other", "A B");
@@ -261,6 +268,31 @@ mod tests {
         assert_eq!(studio(&panel).error, KerningClasses::unmapped_character_message('C'));
         assert_unchanged(&panel, "Renamed", "A C");
         assert!(panel.shows("Update class"));
+    }
+
+    #[test]
+    fn switching_sides_while_editing_refuses_an_existing_class_name() -> Result<(), String> {
+        let mut panel = studio_with_a_clean_glyph();
+        add_glyph_artboard(&mut panel.app(), 'B', false)?;
+        open_tab(&mut panel, "Kerning");
+        open_section(&mut panel, "Kerning classes");
+        add_class(&mut panel, false, "Round", "A");
+        add_class(&mut panel, true, "Round", "B");
+        let before = studio(&panel).features.kerning_classes;
+        assert_eq!(before.right[0].glyphs, ["B"]);
+
+        panel.click("Edit class First character: Round");
+        panel.frame();
+        choose_side(&mut panel, true);
+        panel.click("Set class");
+        panel.frame();
+
+        let after = studio(&panel);
+        assert_eq!(after.error, "Use a different name for each kerning class on a side.\nRound");
+        assert_eq!(after.features.kerning_classes, before);
+        let state = after.kerning_classes;
+        assert_eq!((state.right, state.name.as_str(), state.characters.as_str()), (true, "Round", "A"));
+        Ok(())
     }
 
     #[test]

@@ -146,9 +146,10 @@ The original artwork stays in place.
 In **Create Font**, open the **Features** tab and choose **Import Feature File**
 or **Export Feature File** to exchange `.fea` files of up to 2 MiB. The supported
 blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, and `ss01` through `ss20`.
-Each block in an import replaces that block's draft rules; omitted blocks and
-other font settings stay intact. Imported rules use glyphs mapped to artboards,
-and unsupported rules are refused. Export writes production glyph names.
+Each block in an import replaces that block's draft rules. A `kern` block also
+clears `features.kerningClasses`. Omitted blocks and other font settings stay
+intact. Imported rules use glyphs mapped to artboards, and unsupported rules
+are refused. Export writes production glyph names.
 
 Automation uses `document.importFontFeatures` with `source` text, `path`, or a
 file `name` and `dataBase64`. It returns the validated `features` and `pairs` for

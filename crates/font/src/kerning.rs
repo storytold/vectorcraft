@@ -4,7 +4,7 @@
 //! text takes the place of the class adjustment for its two glyphs, also when it is zero.
 
 use crate::design::Letters;
-use craft_font_metrics::kerning::{ClassKerning, Error, ResolvedKerning};
+use craft_font_metrics::kerning::{ClassKerning, Error, ResolvedKerning, Side};
 pub use craft_font_metrics::kerning::{KerningClass, PairAdjustment};
 use std::collections::{BTreeMap, BTreeSet};
 use write_fonts::{
@@ -35,6 +35,10 @@ pub struct KerningClasses {
 fn member(glyph: &str) -> Result<char, String> {
     let mut chars = glyph.chars();
     chars.next().filter(|_| chars.next().is_none()).ok_or_else(|| format!("Use one character for each glyph of a kerning class.\n{glyph}"))
+}
+
+fn class_glyphs(characters: &str) -> Vec<String> {
+    characters.chars().filter(|ch| !ch.is_whitespace()).map(String::from).collect()
 }
 
 fn message(error: &Error) -> String {
@@ -148,30 +152,31 @@ impl KerningClasses {
         Ok(())
     }
 
-    /// Adds the class `name` with the members `characters`, or gives the class of that name these members. Spaces
-    /// between the characters are left out. An error leaves the classes as they are.
-    pub fn set_class(&mut self, left: bool, name: &str, characters: &str) -> Result<(), String> {
-        let glyphs = characters.chars().filter(|ch| !ch.is_whitespace()).map(String::from).collect();
-        let class = KerningClass { name: name.trim().to_owned(), glyphs };
+    /// Adds a class with a unique name on its side. Trims the name and skips whitespace between members.
+    /// An error leaves the classes unchanged.
+    pub fn add_class(&mut self, left: bool, name: &str, characters: &str) -> Result<(), String> {
         let mut changed = self.clone();
-        let classes = if left { &mut changed.left } else { &mut changed.right };
-        match classes.iter_mut().find(|other| other.name == class.name) {
-            Some(other) => *other = class,
-            None => classes.push(class),
+        let name = name.trim();
+        let (side, classes) = if left { (Side::Left, &mut changed.left) } else { (Side::Right, &mut changed.right) };
+        if classes.iter().any(|class| class.name == name) {
+            return Err(message(&Error::DuplicateClass(side, name.to_owned())));
         }
+        classes.push(KerningClass { name: name.to_owned(), glyphs: class_glyphs(characters) });
         changed.check()?;
         *self = changed;
         Ok(())
     }
 
-    /// Gives the class `old` the name `name`, also in the pairs, and the members `characters` as
-    /// [`set_class`](Self::set_class) does.
+    /// Updates an existing class and renames its references in pairs. An error leaves the classes unchanged.
     pub fn edit_class(&mut self, left: bool, old: &str, name: &str, characters: &str) -> Result<(), String> {
         let mut changed = self.clone();
         let name = name.trim();
-        let classes = if left { &mut changed.left } else { &mut changed.right };
-        if let Some(class) = classes.iter_mut().find(|class| class.name == old) {
-            class.name = name.to_owned();
+        let (side, classes) = if left { (Side::Left, &mut changed.left) } else { (Side::Right, &mut changed.right) };
+        let index = classes.iter().position(|class| class.name == old).ok_or_else(|| message(&Error::UnknownClass(side, old.to_owned())))?;
+        if old != name {
+            if classes.iter().any(|class| class.name == name) {
+                return Err(message(&Error::DuplicateClass(side, name.to_owned())));
+            }
             for pair in &mut changed.pairs {
                 let used = if left { &mut pair.left } else { &mut pair.right };
                 if used == old {
@@ -179,7 +184,8 @@ impl KerningClasses {
                 }
             }
         }
-        changed.set_class(left, name, characters)?;
+        classes[index] = KerningClass { name: name.to_owned(), glyphs: class_glyphs(characters) };
+        changed.check()?;
         *self = changed;
         Ok(())
     }
@@ -214,20 +220,34 @@ impl KerningClasses {
     }
 
     /// The pairs as lists of left and right characters with their adjustment, without the pairs that `individual` has.
-    /// No two characters are in more than one of them.
+    /// Each glyph pair appears in at most one list.
     pub(crate) fn pairs_without(&self, individual: &BTreeSet<(char, char)>) -> Result<Vec<PairList>, String> {
         let mut lists = Vec::new();
         for pair in &self.pairs {
             let (left, right) = (Self::members(&self.left, &pair.left)?, Self::members(&self.right, &pair.right)?);
-            let (own, shared): (Vec<char>, Vec<char>) = left.into_iter().partition(|&a| right.iter().any(|&b| individual.contains(&(a, b))));
-            for a in own {
-                let rest: Vec<char> = right.iter().copied().filter(|&b| !individual.contains(&(a, b))).collect();
-                if !rest.is_empty() {
-                    lists.push((vec![a], rest, pair.amount));
-                }
+            if left.is_empty() || right.is_empty() {
+                continue;
             }
-            if !shared.is_empty() {
-                lists.push((shared, right, pair.amount));
+            if individual.is_empty() {
+                lists.push((left, right, pair.amount));
+                continue;
+            }
+            let right_members: BTreeSet<_> = right.iter().copied().collect();
+            let mut groups = BTreeMap::new();
+            for a in left {
+                let excluded: Vec<char> =
+                    individual.range((a, '\0')..=(a, char::MAX)).map(|&(_, b)| b).filter(|b| right_members.contains(b)).collect();
+                if excluded.len() == right_members.len() {
+                    continue;
+                }
+                // Equal exclusions share one list, created at the first left character that uses it.
+                let index = *groups.entry(excluded).or_insert_with_key(|excluded| {
+                    let rest = right.iter().copied().filter(|b| excluded.binary_search(b).is_err()).collect();
+                    let index = lists.len();
+                    lists.push((Vec::new(), rest, pair.amount));
+                    index
+                });
+                lists[index].0.push(a);
             }
         }
         Ok(lists)
@@ -310,19 +330,28 @@ mod tests {
         assert_eq!(classes().pairs_without(&individual)?, [(vec!['A'], vec!['W'], -80), (vec!['Á'], vec!['V', 'W'], -80)]);
         let every_right = BTreeSet::from([('A', 'V'), ('A', 'W')]);
         assert_eq!(classes().pairs_without(&every_right)?, [(vec!['Á'], vec!['V', 'W'], -80)]);
+        let same_right_for_all = BTreeSet::from([('A', 'V'), ('Á', 'V')]);
+        assert_eq!(classes().pairs_without(&same_right_for_all)?, [(vec!['A', 'Á'], vec!['W'], -80)]);
+
+        let mut kerning = classes();
+        kerning.left = vec![class("A", "ÁBÇA")];
+        kerning.right = vec![class("V", "WV")];
+        let individual = BTreeSet::from([('A', 'V'), ('B', 'V'), ('Á', 'X')]);
+        assert_eq!(kerning.pairs_without(&individual)?, [(vec!['Á', 'Ç'], vec!['W', 'V'], -80), (vec!['B', 'A'], vec!['W'], -80)]);
         Ok(())
     }
 
     #[test]
-    fn setting_a_class_replaces_its_members_and_removing_it_takes_its_pairs() -> Result<(), String> {
+    fn adding_a_class_refuses_an_existing_name_on_its_side() -> Result<(), String> {
         let mut edited = classes();
-        edited.set_class(true, " A ", "A À")?;
-        assert_eq!(edited.left, [class("A", "AÀ")]);
-        assert_eq!(edited.pairs, classes().pairs);
-        edited.set_class(true, "L", "L")?;
+        assert_eq!(edited.add_class(true, " A ", "À"), Err(message(&Error::DuplicateClass(Side::Left, "A".into()))));
+        assert_eq!(edited, classes());
+        edited.add_class(false, " A ", " A À ")?;
+        assert_eq!(edited.right, [class("V", "VW"), class("A", "AÀ")]);
+        edited.add_class(true, "L", "L")?;
         edited.pairs.push(pair("L", "V", -40));
         let before = edited.clone();
-        assert!(edited.set_class(true, "Other", "LA").is_err(), "L is in a left class already");
+        assert!(edited.add_class(true, "Other", "LA").is_err(), "L is in a left class already");
         assert_eq!(edited, before, "a refused class changes nothing");
         edited.remove_class(true, "A");
         assert_eq!((edited.left, edited.pairs), (vec![class("L", "L")], vec![pair("L", "V", -40)]));
@@ -330,16 +359,21 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_class_keeps_its_pairs() -> Result<(), String> {
+    fn editing_a_class_updates_members_and_keeps_its_pairs() -> Result<(), String> {
         let mut edited = classes();
+        edited.edit_class(false, "V", " V ", "V W Y")?;
+        assert_eq!(edited.right, [class("V", "VWY")]);
+        assert_eq!(edited.pairs, classes().pairs);
         edited.edit_class(false, "V", "Diagonal", "VWY")?;
         assert_eq!(
             (edited.right.as_slice(), edited.pairs.as_slice()),
             ([class("Diagonal", "VWY")].as_slice(), [pair("A", "Diagonal", -80)].as_slice())
         );
-        edited.set_class(false, "Round", "O")?;
+        edited.add_class(false, "Round", "O")?;
         let before = edited.clone();
-        assert!(edited.edit_class(false, "Round", "Diagonal", "O").is_err_and(|error| error.ends_with("\nDiagonal")));
+        assert_eq!(edited.edit_class(false, "Round", "Diagonal", "O"), Err(message(&Error::DuplicateClass(Side::Right, "Diagonal".into()))));
+        assert_eq!(edited, before);
+        assert_eq!(edited.edit_class(false, "A", "New", "A"), Err(message(&Error::UnknownClass(Side::Right, "A".into()))));
         assert_eq!(edited, before);
         Ok(())
     }

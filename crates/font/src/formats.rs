@@ -823,8 +823,8 @@ mod tests {
         let glyph = letters[&'A'].clone();
         letters.glyphs.extend("ÁVW".chars().map(|ch| (ch, glyph.clone())));
         let mut features = Features::default();
-        features.kerning_classes.set_class(true, "A & Á", "AÁ")?;
-        features.kerning_classes.set_class(false, "V", "VW")?;
+        features.kerning_classes.add_class(true, "A & Á", "AÁ")?;
+        features.kerning_classes.add_class(false, "V", "VW")?;
         features.kerning_classes.pairs.push(PairAdjustment { left: "A & Á".into(), right: "V".into(), amount: -80 });
         features.apply(&mut letters)?;
         Ok(letters)
@@ -843,12 +843,23 @@ mod tests {
 
     #[test]
     fn compiled_fonts_kern_classes_and_let_an_individual_pair_replace_them() -> Result<(), String> {
+        use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
+
         let letters = classed()?;
         for format in ["ttf", "otf"] {
             let bytes = export(&letters, "Proof", "", format)?;
             for (text, amount) in [("AV", -80), ("ÁW", -80), ("VA", 0), ("AA", 0)] {
                 assert_eq!(kerned(&bytes, text)?, amount, "{format} {text}");
             }
+            let bytes = export(&letters, "Proof", "AV 0", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let gpos = face.tables().gpos.ok_or("Missing GPOS table.")?;
+            assert_eq!(gpos.lookups.len(), 1, "{format}");
+            let subtables = gpos.lookups.get(0).ok_or("Missing GPOS lookup.")?.subtables;
+            assert_eq!(subtables.len(), 2, "{format}");
+            assert!(matches!(subtables.get(0), Some(PositioningSubtable::Pair(PairAdjustment::Format1 { .. }))), "{format}");
+            assert!(matches!(subtables.get(1), Some(PositioningSubtable::Pair(PairAdjustment::Format2 { .. }))), "{format}");
+
             // The pairs of A do not take the class adjustment from the other glyphs after A.
             let bytes = export(&letters, "Proof", "AV 0, ÁV -20, VA 15", format)?;
             for (text, amount) in [("AV", 0), ("ÁV", -20), ("AW", -80), ("ÁW", -80), ("VA", 15)] {
@@ -861,11 +872,11 @@ mod tests {
     #[test]
     fn source_fonts_keep_kerning_classes_and_their_exceptions() -> Result<(), String> {
         let letters = classed()?;
-        let svg = String::from_utf8(export(&letters, "Proof", "AV 0", "svg")?).map_err(|error| error.to_string())?;
+        let svg = String::from_utf8(export(&letters, "Proof", "AV 0, ÁV -20", "svg")?).map_err(|error| error.to_string())?;
         for kern in [
             r#"<hkern g1="uni0041" g2="uni0056" k="0"/>"#,
-            r#"<hkern g1="uni0041" g2="uni0057" k="80"/>"#,
-            r#"<hkern g1="uni00C1" g2="uni0056,uni0057" k="80"/>"#,
+            r#"<hkern g1="uni00C1" g2="uni0056" k="20"/>"#,
+            r#"<hkern g1="uni0041,uni00C1" g2="uni0057" k="80"/>"#,
         ] {
             assert!(svg.contains(kern), "{kern} in {svg}");
         }
@@ -899,7 +910,7 @@ mod tests {
             crate::opentype::Features { base_anchors: "A=top:300:700".into(), mark_anchors: "\u{301}=top:300:0".into(), ..Default::default() };
         features.apply(&mut letters)?;
         assert!(export(&letters, "Proof", "", "ttf").is_ok());
-        features.kerning_classes.set_class(true, "Mark", "\u{301}")?;
+        features.kerning_classes.add_class(true, "Mark", "\u{301}")?;
         features.apply(&mut letters)?;
         assert!(export(&letters, "Proof", "", "ttf").is_err_and(|error| error.contains("mark positioning")));
         Ok(())

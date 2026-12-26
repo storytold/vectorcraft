@@ -200,8 +200,8 @@ mod tests {
         let block = Rect::new(50., 0., 450., 700.).to_path(0.1);
         let glyphs = [('A', (block.clone(), 500)), ('V', (block, 500))].into();
         let mut classes = KerningClasses::default();
-        classes.set_class(true, "A", "A")?;
-        classes.set_class(false, "V", "V")?;
+        classes.add_class(true, "A", "A")?;
+        classes.add_class(false, "V", "V")?;
         assert_eq!(suggest_pairs(&glyphs, "AVA", "", &classes, 80)?, "AV -20, VA -20", "classes without a pair adjust nothing");
         classes.pairs.push(PairAdjustment { left: "A".into(), right: "V".into(), amount: 0 });
         assert_eq!(suggest_pairs(&glyphs, "AVA", "", &classes, 80)?, "VA -20");

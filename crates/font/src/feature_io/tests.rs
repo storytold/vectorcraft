@@ -6,7 +6,7 @@ fn mapped() -> BTreeSet<char> {
 
 fn classes() -> crate::kerning::KerningClasses {
     let mut classes = crate::kerning::KerningClasses::default();
-    classes.set_class(true, "A", "AÅ").unwrap();
+    classes.add_class(true, "A", "AÅ").unwrap();
     classes
 }
 
