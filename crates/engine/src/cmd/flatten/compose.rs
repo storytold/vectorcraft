@@ -526,6 +526,10 @@ impl Builder<'_> {
                                 let mut placed = (**g).clone();
                                 placed.pin(n.geometric_bounds().or_else(|| path.bounds()).unwrap_or_default());
                                 let cmyk = self.cmyk;
+                                // The canvas keeps a moved midpoint between two blacks in black ink.
+                                if let Some(black) = placed.gradient.with_black_midpoints().filter(|_| cmyk) {
+                                    placed.gradient = black;
+                                }
                                 let plane = |p: usize| Ramp::new(&placed.gradient, &|c| planes_of(c, cmyk)[p]);
                                 fills.push(fill([[0.0; 3]; 2], Some(Box::new([plane(0), plane(1)]))));
                                 ramp = Some(Arc::new(PlacedRamp::new(placed)));

@@ -12,19 +12,33 @@ use super::{
 };
 use crate::EngineError;
 
+/// Runs drawing command `cmd` with the new art going on the layer `onLayer` names, or on top of the
+/// contents of the layer or group `parent` names ([`art_parent`]), or in the compound path or group
+/// `memberOf` names ([`member_layer`], [`Placing`]), in the Normal drawing mode and whatever is
+/// isolated or being edited. Without any of these keys the command draws as it does by itself.
 pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    let named = match object_param(p, "memberOf", cmd)? {
+        Some(_) if p.get("parent").is_some() || p.get("onLayer").is_some() => {
+            return Err(bad(cmd, "give `memberOf` without `parent` and `onLayer`"));
+        }
+        Some(container) => Some(member_layer(&s.doc()?.doc, container, cmd)?),
+        None => art_parent(s, p, cmd)?,
+    };
     // A null `onLayer` draws normally on the active layer, as the params text says.
     let parent = match p.get("onLayer") {
-        None => return run(s),
+        Some(_) if named.is_some() => return Err(bad(cmd, "give `parent` or `onLayer`, not both")),
+        None if named.is_none() => return run(s),
+        None => named,
         Some(Value::Null) => None,
-        Some(_) => object_param(p, "onLayer", cmd)?,
+        Some(_) => {
+            let layer = object_param(p, "onLayer", cmd)?;
+            let d = &s.doc()?.doc;
+            if !layer.is_some_and(|id| d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))) {
+                return Err(bad(cmd, "onLayer must name an editable layer"));
+            }
+            layer
+        }
     };
-    let d = &s.doc()?.doc;
-    if let Some(id) = parent
-        && !d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))
-    {
-        return Err(bad(cmd, "onLayer must name an editable layer"));
-    }
     let mode = std::mem::replace(&mut s.draw_mode, crate::DrawMode::Normal);
     let isolation = std::mem::replace(&mut s.doc_mut()?.isolation, parent);
     let result = run(s);
@@ -96,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), radius?: pt, rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (instead of onLayer: a shown, unlocked layer or group, and the shape goes on top of its contents, whatever the drawing mode; refused: the groups text.create's parent refuses), memberOf?: id (instead of onLayer and parent: a shown, unlocked compound path, compound shape or group, and the shape becomes a path on top of its contents in the same step, with the paint and pixel alignment node.move gives one there; a group on a locked artboard is taken and a compound path on one refused, as node.move does; refused: the other groups parent refuses), radius?: pt, rotation?: deg clockwise about the centre (0: upright), reversed?: bool = false (true: a plain path that runs the other way, as path.reverse makes it), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rectangle
         ),
@@ -105,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ellipse",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; a count other than 4 follows `live`), live?: bool (default: true with 4 anchors, else prefs keepEllipseAnchorsLive, off by default; true draws a live ellipse, whose pie angles object.setLiveShape changes, false a plain path), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; a count other than 4 follows `live`), live?: bool (default: true with 4 anchors, else prefs keepEllipseAnchorsLive, off by default; true draws a live ellipse, whose pie angles object.setLiveShape changes, false a plain path), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             ellipse
         ),
@@ -114,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), sides=6, rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             polygon
         ),
@@ -123,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star whose points and ratio object.setLiveShape changes",
+            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), points=5, rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star (a plain path when reversed or in a compound path) whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -231,7 +245,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Path",
             [],
             None,
-            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), closed?: bool, d?: SVG path data} → {id}",
+            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (true: the path runs the other way), closed?: bool, d?: SVG path data, keepUnpainted?: bool = false (an open path drawn while new art has no fill and no stroke gets a black stroke, and with true stays unpainted)} → {id}",
             has_doc,
             path_create
         ),
@@ -249,7 +263,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it, the defaults unless the document redefined them), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it, the defaults unless the document redefined them), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -264,22 +278,44 @@ pub(crate) fn add_look(s: &mut Session, label: &str, kind: NodeKind, look: NewAr
 /// [`add_look`] that selects the new object only when `select` is set; otherwise the selection
 /// stays as it was.
 pub(crate) fn insert_look(s: &mut Session, label: &str, kind: NodeKind, look: NewArt, name: Option<String>, select: bool) -> Result<Value> {
-    insert_look_turned(s, label, kind, look, name, select, 0.0, true)
+    insert_look_turned(s, label, kind, look, name, select, 0.0, Placing::ALIGNED)
+}
+
+/// How a new object goes into the document.
+#[derive(Clone, Copy)]
+struct Placing {
+    /// Respect the document's Align New Objects to Pixel Grid setting.
+    align: bool,
+    /// Reverse the direction of the new path, as `path.reverse` does.
+    reversed: bool,
+    /// Put the new path on top of the contents of this compound path or group, with the paint and
+    /// pixel alignment `node.move` gives a path there ([`super::layer::NodeMove`]).
+    member_of: Option<NodeId>,
+}
+
+impl Placing {
+    const ALIGNED: Self = Self { align: true, reversed: false, member_of: None };
+    const UNALIGNED: Self = Self { align: false, ..Self::ALIGNED };
+
+    /// The placing the `reversed` and `memberOf` of command `cmd` ask for ([`on_layer`] checks the
+    /// container).
+    fn given(p: &Value, align: bool, cmd: &str) -> Result<Self> {
+        Ok(Self { align, reversed: switch_or(p, "reversed", false, cmd)?, member_of: object_param(p, "memberOf", cmd)? })
+    }
 }
 
 /// Insert a new object at the top of the insertion parent with the current paint and new-art
 /// template, made turned by a `rotation` param (degrees, clockwise on the page), selecting it when asked:
-/// its bounding box turns with it, as after the Rotate tool. With `align`, respect the document's
-/// Align New Objects to Pixel Grid setting.
-fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, align: bool, select: bool) -> Result<Value> {
+/// its bounding box turns with it, as after the Rotate tool.
+fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, placing: Placing, select: bool) -> Result<Value> {
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    insert_look_turned(s, label, kind, look, None, select, bbox_turn(rotation), align)
+    insert_look_turned(s, label, kind, look, None, select, bbox_turn(rotation), placing)
 }
 
 /// [`add_art`] for an object whose geometry must stay where it was computed: it is not
 /// pixel-aligned, even while the document's Align New Objects to Pixel Grid is on.
 fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Value> {
-    add_art_turned(s, label, kind, 0.0, false, true)
+    add_art_turned(s, label, kind, 0.0, Placing::UNALIGNED, true)
 }
 
 /// The bounding-box angle (counter-clockwise, as `Node::bbox_angle` and the Rotate tool keep it)
@@ -303,9 +339,9 @@ pub(super) fn constrained_turn(s: &Session, rotation: f64) -> f64 {
     }
 }
 
-/// [`insert_look`] with the new object's bounding box turned to `bbox_angle`. With `align`, a new
-/// path or compound path is pixel-aligned while the document's Align New Objects to Pixel Grid is
-/// on.
+/// [`insert_look`] with the new object's bounding box turned to `bbox_angle`, placed as `placing`
+/// says, all in one edit. With [`Placing::align`], a new path or compound path is pixel-aligned
+/// while the document's Align New Objects to Pixel Grid is on.
 #[allow(clippy::too_many_arguments)]
 fn insert_look_turned(
     s: &mut Session,
@@ -315,7 +351,7 @@ fn insert_look_turned(
     name: Option<String>,
     select: bool,
     bbox_angle: f64,
-    align: bool,
+    Placing { align, reversed, member_of }: Placing,
 ) -> Result<Value> {
     let parent = s.doc()?.target_parent()?;
     let mode = s.draw_mode;
@@ -327,6 +363,15 @@ fn insert_look_turned(
         look.apply(d, &mut n);
         if align {
             super::object::align_new_object(d, &mut n);
+        }
+        // A shape snaps to the pixel grid as the live shape it is drawn as: a reversed path and a
+        // compound path's member are plain paths, whose curves do not snap.
+        if reversed || member_of.is_some() {
+            super::object::snap_if_aligned(&mut n);
+        }
+        if reversed {
+            let flip = vec![true; n.path_data().map_or(0, |path| path.subpaths.len())];
+            super::path::reverse_subpaths(&mut n, &flip);
         }
         n.name = name;
         n.bbox_angle = bbox_angle;
@@ -351,6 +396,9 @@ fn insert_look_turned(
             }
         }
         place_after_wrap(d, pre, id, &look);
+        if member_of.is_some() {
+            super::layer::NodeMove::plan(d, id, member_of, usize::MAX, "node.move")?.apply(d, sel)?;
+        }
         if select {
             sel.set([id]);
         }
@@ -514,7 +562,8 @@ fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let label = if radius > 0.0 { "Rounded Rectangle" } else { "Rectangle" };
     let select = switch_or(p, "select", true, "shape.rectangle")?;
-    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), true, select)
+    let placing = Placing::given(p, true, "shape.rectangle")?;
+    add_art_turned(s, label, path_kind(live.to_path(), Some(live)), f64_or(p, "rotation", 0.0), placing, select)
 }
 
 /// The most anchors `shape.ellipse` draws, as many as a polygon's sides.
@@ -531,6 +580,7 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let x = n as u64;
     let select = switch_or(p, "select", true, "shape.ellipse")?;
+    let placing = Placing::given(p, true, "shape.ellipse")?;
     let xf = rect_transform(r, p, "shape.ellipse")?;
     let rotation = f64_or(p, "rotation", 0.0);
     // Another count than 4 is live by the preference. A saved step without `live` was recorded
@@ -540,7 +590,7 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
         s.note_journal("live", json!(keep));
     }
     let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf, anchors: x as u32 };
-    add_art_turned(s, "Ellipse", path_kind(live.to_path(), keep.then_some(live)), rotation, true, select)
+    add_art_turned(s, "Ellipse", path_kind(live.to_path(), keep.then_some(live)), rotation, placing, select)
 }
 
 /// A live ellipse whose edge passes through two or three points: `points`, or the two or three
@@ -790,7 +840,8 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
     let select = switch_or(p, "select", true, C)?;
-    add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none(), select)
+    let placing = Placing::given(p, edge.is_none(), C)?;
+    add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), placing, select)
 }
 
 fn star(s: &mut Session, p: &Value) -> Result<Value> {
@@ -821,7 +872,8 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     // The star stays live: its point count and ratio can change later (`object.setLiveShape`).
     let live = LiveShape::Star { r1, r2, points: n, xf, radii: vec![], kinds: vec![], radii_relative: false };
     let select = switch_or(p, "select", true, C)?;
-    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), edge.is_none(), select)
+    let placing = Placing::given(p, edge.is_none(), C)?;
+    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot), placing, select)
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
@@ -861,7 +913,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
         let c = c.to_vec2();
         path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
-    add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation), true, true)
+    add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation), Placing::ALIGNED, true)
 }
 
 fn arc(s: &mut Session, p: &Value) -> Result<Value> {
@@ -930,7 +982,7 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         if s.paint.stroke.is_none() { vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK) } else { s.paint.stroke.clone() },
         s.paint.stroke_width.max(0.1),
     );
-    insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, true)
+    insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, Placing::ALIGNED)
 }
 
 /// General › Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
@@ -1037,7 +1089,7 @@ fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     // Not pixel-aligned: the ends stay on the given points.
-    let mut out = insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, 0.0, false)?;
+    let mut out = insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, 0.0, Placing::UNALIGNED)?;
     out["cx"] = json!(arc.center.x);
     out["cy"] = json!(arc.center.y);
     out["radius"] = json!(arc.radius);
@@ -1158,6 +1210,8 @@ pub(crate) fn anchor_from_json(v: &Value, cmd: &str) -> Result<Anchor> {
 fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked with `d` too, where the path data alone decides whether the path is closed.
     let closed = switch_or(p, "closed", false, "path.create")?;
+    let keep_unpainted = switch_or(p, "keepUnpainted", false, "path.create")?;
+    let placing = Placing::given(p, true, "path.create")?;
     let path = if let Some(d) = str_param(p, "d") {
         let bp = vectorcraft_svg::parse_svg_path(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
         PathData::from_bezpath(&bp)
@@ -1177,16 +1231,44 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     let mut look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
     // Open paths drawn with a stroke of None would be invisible: mimic Illustrator and keep what the user set.
     let ap = &mut look.appearance;
-    if !path.is_closed() && ap.stroke_paint().is_none() && ap.fill_paint().is_none() {
+    if !keep_unpainted && !path.is_closed() && ap.stroke_paint().is_none() && ap.fill_paint().is_none() {
         ap.set_stroke(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
     }
-    add_look(s, "Pen", path_kind(path, None), look, None)
+    insert_look_turned(s, "Pen", path_kind(path, None), look, None, true, 0.0, placing)
 }
 
-/// The shown, unlocked layer or group that command `cmd`'s `parent` names, if it names one.
-fn parent_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+/// The layer that holds `container`, the compound path or group that command `cmd`'s `memberOf`
+/// names: the new path is drawn there and moved in within one edit. The error of a container that is
+/// not one, that is hidden or locked, or that takes no new path ([`refuses_art`]). As in
+/// `node.move`, a group on a locked artboard takes a path, and a compound path there takes none.
+fn member_layer(d: &Document, container: NodeId, cmd: &str) -> Result<NodeId> {
+    let Some(n) = d.node(container) else { return Err(bad(cmd, format!("no compound path or group {}", container.0))) };
+    let compound = matches!(n.kind, NodeKind::Compound { .. });
+    if !compound && !matches!(n.kind, NodeKind::Group { .. }) {
+        return Err(bad(cmd, format!("{} is not a compound path or group", container.0)));
+    }
+    let hidden_or_locked = |id: &NodeId| d.node(*id).is_none_or(|n| !n.visible || n.locked);
+    if d.ancestry(container).unwrap_or_default().iter().any(hidden_or_locked) || (compound && !d.is_editable(container)) {
+        return Err(bad(cmd, if compound { "the compound path is hidden or locked" } else { "the group is hidden or locked" }));
+    }
+    if let Some(why) = refuses_art(d, container, true).filter(|_| !compound) {
+        return Err(bad(cmd, why));
+    }
+    d.layer_containing(container).ok_or_else(|| bad(cmd, format!("{} is not in a layer", container.0)))
+}
+
+/// The layer or group that command `cmd`'s `parent` names for its new art, if it names one; it must
+/// take new art ([`check_art_parent`]).
+pub(super) fn art_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
     let Some(parent) = object_param(p, "parent", cmd)? else { return Ok(None) };
-    let d = &s.doc()?.doc;
+    check_art_parent(&s.doc()?.doc, parent, cmd)?;
+    Ok(Some(parent))
+}
+
+/// The parameter error of command `cmd` when `parent` does not take new art. It takes some when it is
+/// a layer or group that is editable ([`Document::is_editable`]) and that [`refuses_art`] doesn't
+/// name.
+pub(super) fn check_art_parent(d: &Document, parent: NodeId, cmd: &str) -> Result<()> {
     let Some(n) = d.node(parent) else { return Err(bad(cmd, format!("no layer or group {}", parent.0))) };
     if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
         return Err(bad(cmd, format!("{} is not a layer or group", parent.0)));
@@ -1194,25 +1276,24 @@ fn parent_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
     if !d.is_editable(parent) {
         return Err(bad(cmd, "the layer or group is hidden or locked"));
     }
-    Ok(Some(parent))
+    refuses_art(d, parent, false).map_or(Ok(()), |why| Err(bad(cmd, why)))
 }
 
-/// The layer or group that command `cmd`'s `parent` names for a placed file or symbol instance, as
-/// [`parent_param`] gives it. Refused are the objects that make what they show from a source of their
-/// own (a graph, a tracing, a Shaper group, a Live Paint group, a compound shape, a dimension, a
-/// flare and a plug-in's generated art), an Objects on Path group, which would move the object along
-/// its path, and every group inside one.
-pub(super) fn placed_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
-    let Some(parent) = parent_param(s, p, cmd)? else { return Ok(None) };
-    let d = &s.doc()?.doc;
+/// Why the layer or group `parent` takes no new art, whether or not it is editable; `None` when it
+/// takes some. Refused are the objects that make what they show from a source of their own (a graph,
+/// a tracing, a Shaper group, a Live Paint group, a compound shape, a dimension, a flare and a
+/// plug-in's generated art), an Objects on Path group, which would move the object along its path,
+/// and every group inside one. With `member_path`, the new art is a path that can become a member of
+/// a compound shape, so a compound shape and the groups inside one are not refused.
+pub(crate) fn refuses_art(d: &Document, parent: NodeId, member_path: bool) -> Option<String> {
     for n in d.ancestry(parent).unwrap_or_default().into_iter().filter_map(|id| d.node(id)) {
         let what = if n.extras().graph.is_some() {
             "a graph, which draws its art from its data"
         } else if n.extras().shaper.is_some() {
             "a Shaper group, whose contents are made from its source art"
         } else if vectorcraft_tools::builder::is_live_paint(n) {
-            "a Live Paint group, which takes paths only"
-        } else if n.is_compound_shape() {
+            "a Live Paint group, which takes paths with Live Paint › Merge"
+        } else if n.is_compound_shape() && !member_path {
             "a compound shape, which draws the shapes of its members only"
         } else if super::is_trace_group(n) {
             "an Image Trace object, which draws its art from its source image"
@@ -1228,9 +1309,9 @@ pub(super) fn placed_parent(s: &Session, p: &Value, cmd: &str) -> Result<Option<
             continue;
         };
         let inside = if n.id == parent { "is" } else { "is inside" };
-        return Err(bad(cmd, format!("{} {inside} {what}", parent.0)));
+        return Some(format!("{} {inside} {what}", parent.0));
     }
-    Ok(Some(parent))
+    None
 }
 
 /// New type `kind` on top of the contents of `parent`, whatever the drawing mode; selected.
@@ -1271,7 +1352,7 @@ fn place_after_wrap(d: &mut vectorcraft_doc::Document, pre: Option<vectorcraft_d
 }
 
 fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
-    let parent = parent_param(s, p, "text.create")?;
+    let parent = art_parent(s, p, "text.create")?;
     let x = f64_req(p, "x", "text.create")?;
     let y = f64_req(p, "y", "text.create")?;
     super::paint::check_keep_model(p, "text.create")?;
@@ -1317,7 +1398,7 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let made = match parent {
         Some(parent) => insert_text_into(s, parent, NodeKind::Text(Box::new(t)), look, bbox_turn(rotation))?,
-        None => insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), look, None, true, bbox_turn(rotation), true)?,
+        None => insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), look, None, true, bbox_turn(rotation), Placing::ALIGNED)?,
     };
     let id = made.get("id").and_then(Value::as_u64).map(NodeId);
     let made = super::typecmd::with_bounds(s, id, made);

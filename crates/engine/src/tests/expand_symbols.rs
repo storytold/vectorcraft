@@ -33,12 +33,20 @@ fn stroked_square(s: &mut Session) -> NodeId {
     r
 }
 
-/// The geometric boxes of the paths under `n`, in paint order. Each of them has to draw.
+/// The geometric boxes of the paths under `n`, in paint order. Each of them has to draw, except the
+/// clipping path of a clip group, which is left out when it only clips.
 fn path_boxes(n: &Node) -> Vec<Rect> {
+    let draws = |c: &Node| c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke();
+    let mut only_clip = std::collections::HashSet::new();
     let mut out = vec![];
     n.walk(&mut |c| {
-        if let NodeKind::Path { path, .. } = &c.kind {
-            assert!(c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke(), "a path draws nothing: {:?}", path.bounds());
+        if c.clips() {
+            only_clip.extend(c.children().and_then(|children| children.first()).filter(|clip| !draws(clip)).map(std::sync::Arc::as_ptr));
+        }
+        if let NodeKind::Path { path, .. } = &c.kind
+            && !only_clip.contains(&std::ptr::from_ref(c))
+        {
+            assert!(draws(c), "a path draws nothing: {:?}", path.bounds());
             out.extend(path.bounds());
         }
     });

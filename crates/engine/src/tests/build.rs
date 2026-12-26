@@ -7703,6 +7703,27 @@ fn layers_drag_out_of_a_live_paint_group_makes_its_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1);
 }
 
+/// A path of a Live Paint group that `text.createInPath` turns into type in a layer leaves the group,
+/// which makes its faces again from the path left.
+#[test]
+fn type_made_in_a_layer_from_a_live_paint_path_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
+    let n = node(&s, g);
+    let src: Vec<NodeId> = sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    // The group that holds the paths is hidden, and a hidden path is refused.
+    s.execute("layer.setProps", &json!({"id": sources(&n).unwrap().id.0, "visible": true})).unwrap();
+    let params = json!({"path": src[0].0, "mode": "onPath", "text": "a", "parent": layer.0});
+    let made = NodeId(s.execute("text.createInPath", &params).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(made), Some(layer));
+    let n = node(&s, g);
+    let left: Vec<NodeId> = sources(&n).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(left, src[1..]);
+    assert_eq!(faces(&n).len(), 1, "one rectangle left");
+}
+
 /// Collect in New Layer makes a Live Paint group's faces again when one of its paths leaves, and
 /// refuses the group that holds those paths, as a row drag does.
 #[test]
@@ -9885,6 +9906,79 @@ fn image_trace_release_and_expand() {
     assert!(n.name.is_none());
     assert!(n.children().unwrap().iter().all(|c| !matches!(c.kind, NodeKind::Image(_))));
     assert!(s.execute("imageTrace.release", &json!({})).is_err());
+}
+
+/// Image Trace moves the text wrap of an image to the tracing, whose hidden image has none, and
+/// Release moves it back. Expand leaves it on the group of paths.
+#[test]
+fn image_trace_keeps_the_text_wrap_of_the_image() {
+    let mut s = session();
+    let img = image_doc(&mut s);
+    s.execute("object.textWrap.make", &json!({"ids": [img.0], "offset": 9, "invert": true})).unwrap();
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    let wraps = |s: &Session| {
+        let mut found = vec![];
+        s.doc().unwrap().doc.walk(|n| found.extend(n.extras().wrap.map(|w| (n.id, w))));
+        found
+    };
+    let trace = |s: &mut Session| NodeId(s.execute("imageTrace.make", &json!({"id": img.0})).unwrap()["id"].as_u64().unwrap());
+    let g = trace(&mut s);
+    assert_eq!(wraps(&s), [(g, wrap)]);
+    s.execute("imageTrace.release", &json!({})).unwrap();
+    assert_eq!(wraps(&s), [(img, wrap)]);
+    let g = trace(&mut s);
+    s.execute("imageTrace.expand", &json!({})).unwrap();
+    assert_eq!(wraps(&s), [(g, wrap)]);
+}
+
+/// A tracing too large for a text wrap leaves the options on its hidden image. Tracing it again takes
+/// them from there, with and without expanding.
+#[test]
+fn tracing_again_takes_the_text_wrap_left_on_the_hidden_image() {
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    for command in ["imageTrace.make", "imageTrace.makeAndExpand"] {
+        let mut s = session();
+        let img = image_doc(&mut s);
+        let g = NodeId(s.execute("imageTrace.make", &json!({"id": img.0})).unwrap()["id"].as_u64().unwrap());
+        s.edit("t", |d, _| {
+            d.node_mut(img).unwrap().extras_mut().wrap = Some(wrap);
+            Ok(())
+        })
+        .unwrap();
+        let again = NodeId(s.execute(command, &json!({"id": g.0})).unwrap()["id"].as_u64().unwrap());
+        let mut found = vec![];
+        s.doc().unwrap().doc.walk(|n| found.extend(n.extras().wrap.map(|w| (n.id, w))));
+        assert_eq!(found, [(again, wrap)], "{command}");
+    }
+}
+
+/// Make, Options and Release on a tracing take the options off its hidden image, so tracing again
+/// does not bring them back. So do Make and Options with the options that the tracing has already.
+/// Options without an offset or invert reads them and leaves those of the hidden image.
+#[test]
+fn text_wrap_commands_on_a_tracing_clear_its_hidden_image() {
+    let made = vectorcraft_doc::TextWrap { offset: 3.0, invert: false };
+    let cases = [("make", None, Some(made)), ("make", Some(made), Some(made)), ("options", None, Some(made)), ("options", Some(made), Some(made))];
+    for (command, before, expected) in cases.into_iter().chain([("release", None, None), ("release", Some(made), None)]) {
+        let mut s = session();
+        let img = image_doc(&mut s);
+        let g = NodeId(s.execute("imageTrace.make", &json!({"id": img.0})).unwrap()["id"].as_u64().unwrap());
+        let left = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+        s.edit("t", |d, _| {
+            d.node_mut(img).unwrap().extras_mut().wrap = Some(left);
+            d.node_mut(g).unwrap().extras_mut().wrap = before;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("object.textWrap.options", &json!({"ids": [g.0]})).unwrap();
+        assert_eq!((node(&s, g).extras().wrap, node(&s, img).extras().wrap), (before, Some(left)), "{command}, {before:?} before: read");
+        // Release takes no options.
+        let p = if command == "release" { json!({"ids": [g.0]}) } else { json!({"ids": [g.0], "offset": 3}) };
+        s.execute(&format!("object.textWrap.{command}"), &p).unwrap();
+        assert_eq!((node(&s, g).extras().wrap, node(&s, img).extras().wrap), (expected, None), "{command}, {before:?} before");
+        let again = NodeId(s.execute("imageTrace.make", &json!({"id": g.0})).unwrap()["id"].as_u64().unwrap());
+        assert_eq!((node(&s, again).extras().wrap, node(&s, img).extras().wrap), (expected, None), "{command}, traced again");
+    }
 }
 
 /// Abutting with Fills: the strokes along the edges the paths share sit in a "Seam Fills" group

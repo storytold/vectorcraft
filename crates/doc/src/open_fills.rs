@@ -16,7 +16,8 @@
 //!   fills: what draws is the closed area the operation makes of them. A symbol instance among them
 //!   shows its symbol's art, which follows the rule. On a blend, an envelope, a repeat, an
 //!   Intertwine group or a clip group, a Pathfinder effect joins nothing and the members follow the
-//!   rule, but on a blend or clip group with a visible 3D effect it joins the faces.
+//!   rule, but on a blend, an envelope, a repeat or a clip group with a visible 3D effect it joins
+//!   the faces.
 //! - Type keeps its fills, its type path's included. A placed document follows its own setting.
 //!
 //! An open path left with no stroke to draw is marked [`OpenFill::Outline`], so that a vector file
@@ -543,6 +544,12 @@ fn leaf_appearance(n: &Node, at: Within) -> Option<Appearance> {
     Some(ap)
 }
 
+/// Whether the symbol or pattern named `name` follows this document's Don't Fill Open Paths. The art
+/// a placed document brings follows its own file's setting.
+fn follows_setting(name: &str) -> bool {
+    !name.starts_with(crate::placed_document::RESOURCE_PREFIX)
+}
+
 impl Document {
     /// This document as it is drawn, printed and exported: with Document Setup › Don't Fill Open
     /// Paths on, its open paths without their fills (see [`crate::open_fills`]). The document
@@ -561,12 +568,10 @@ impl Document {
                 }
             };
             let object = Within::default();
-            // The art a placed document brings follows its own file's setting.
-            let own = |name: &str| !name.starts_with(crate::placed_document::RESOURCE_PREFIX);
             d.layers.iter_mut().for_each(|n| settle(n, object));
-            d.symbols.iter_mut().filter(|s| own(&s.name)).for_each(|s| settle(&mut s.art, Within { symbol: true, ..object }));
+            d.symbols.iter_mut().filter(|s| follows_setting(&s.name)).for_each(|s| settle(&mut s.art, Within { symbol: true, ..object }));
             d.graph_designs.iter_mut().for_each(|g| settle(&mut g.art, object));
-            let tiles = d.patterns.iter_mut().filter(|p| own(&p.name)).flat_map(|p| p.art.iter_mut());
+            let tiles = d.patterns.iter_mut().filter(|p| follows_setting(&p.name)).flat_map(|p| p.art.iter_mut());
             tiles.for_each(|n| settle(n, Within { piece: true, ..object }));
         }
         d.open_fills_hidden = true;
@@ -583,6 +588,21 @@ impl Document {
     /// the open paths in it that nothing paints.
     pub fn piece_with_open_fills_hidden<'a>(&self, n: &'a Node) -> Cow<'a, Node> {
         self.drawn_in(n, Within { piece: true, ..Within::default() })
+    }
+
+    /// `art`, the art of the symbol named `name` in this document, as instances draw it, before their
+    /// overrides: the art of the symbol in [`Self::with_open_fills_hidden`].
+    pub(crate) fn symbol_art_with_open_fills_hidden<'a>(&self, name: &str, art: &'a Node) -> Cow<'a, Node> {
+        if self.open_fills_hidden || !follows_setting(name) {
+            return Cow::Borrowed(art);
+        }
+        self.drawn_in(art, Within { symbol: true, ..Within::default() })
+    }
+
+    /// `n`, an object in the tile of the pattern named `name` in this document, as the pattern draws
+    /// it: the object in [`Self::with_open_fills_hidden`].
+    pub(crate) fn tile_with_open_fills_hidden<'a>(&self, name: &str, n: &'a Node) -> Cow<'a, Node> {
+        if follows_setting(name) { self.piece_with_open_fills_hidden(n) } else { Cow::Borrowed(n) }
     }
 
     fn drawn_in<'a>(&self, n: &'a Node, at: Within) -> Cow<'a, Node> {
@@ -744,20 +764,24 @@ mod tests {
         vec![Arc::new(path(11, &[true], filled())), Arc::new(path(12, &[false], filled()))]
     }
 
-    #[test]
-    fn a_pathfinder_effect_on_a_live_object_or_clip_group_joins_no_members() {
+    /// An envelope of a closed path and an open one.
+    fn envelope() -> NodeKind {
         let warp = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
-        let envelope = NodeKind::Envelope {
+        NodeKind::Envelope {
             content: closed_and_open(),
             kind: Box::new(warp),
             fidelity: 100.0,
             editing: false,
             options: Default::default(),
             frame: Box::new(Affine::IDENTITY),
-        };
+        }
+    }
+
+    #[test]
+    fn a_pathfinder_effect_on_a_live_object_or_clip_group_joins_no_members() {
         let kinds = [
             ("blend", NodeKind::Blend { children: closed_and_open(), spec: Default::default() }),
-            ("envelope", envelope),
+            ("envelope", envelope()),
             ("repeat", NodeKind::Repeat(crate::RepeatSpec::grid(closed_and_open(), 2.0, 2.0))),
             ("Intertwine group", NodeKind::Intertwine { children: closed_and_open() }),
             ("clip group", NodeKind::Group { children: closed_and_open(), clip: true }),
@@ -769,8 +793,8 @@ mod tests {
             for id in ["pathfinder.add", "pathfinder.divide"] {
                 assert_eq!(drawn_members(&kind, &[effect(id, true)]), plain, "{what} with {id}");
             }
-            // An envelope, a repeat and an Intertwine group have no faces for a 3D effect to build.
-            if !matches!(kind, NodeKind::Blend { .. } | NodeKind::Group { .. }) {
+            // A 3D effect builds no faces from an Intertwine group.
+            if matches!(kind, NodeKind::Intertwine { .. }) {
                 let solid = [effect("threeD.extrude", true), effect("pathfinder.add", true)];
                 assert_eq!(drawn_members(&kind, &solid), plain, "{what} with a 3D effect too");
             }
@@ -791,7 +815,15 @@ mod tests {
         let group = |clip: bool| NodeKind::Group { children: closed_and_open(), clip };
         let blend = NodeKind::Blend { children: closed_and_open(), spec: Default::default() };
         // Whether the Pathfinder effect joins something only when a 3D effect gives the object faces.
-        let kinds = [("group", group(false), false), ("layer", layer.kind, false), ("blend", blend, true), ("clip group", group(true), true)];
+        let repeat = NodeKind::Repeat(crate::RepeatSpec::grid(closed_and_open(), 2.0, 2.0));
+        let kinds = [
+            ("group", group(false), false),
+            ("layer", layer.kind, false),
+            ("blend", blend, true),
+            ("envelope", envelope(), true),
+            ("repeat", repeat, true),
+            ("clip group", group(true), true),
+        ];
         for (what, kind, solid) in kinds {
             let open_keeps = |effects: &[Effect]| {
                 let members = drawn_members(&kind, effects);

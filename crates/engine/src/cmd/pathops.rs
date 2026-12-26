@@ -2818,8 +2818,8 @@ pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>
 /// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
 /// group when it has effects of its own) or a group of them, with `l`'s transparency, name, opacity
 /// mask, effects, and hidden, locked and knockout-shape states. A group leaves out `l`'s visible
-/// Pathfinder effects, which do nothing on `l` and would combine the parts
-/// ([`Node::effects_as_group`]). `None` without parts.
+/// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
+/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
 pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
     let root = match parts.len() {
         0 => return None,
@@ -2830,8 +2830,12 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
     (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
-    let group = matches!(root.kind, NodeKind::Group { .. });
-    root.appearance.effects = if group { l.effects_as_group() } else { l.appearance.effects.clone() };
+    if matches!(root.kind, NodeKind::Group { .. }) {
+        let clipping = || l.is_clipping_path() || super::flatten::in_clipping_path(d, l.id);
+        vectorcraft_render::effects::take_group_effects(d, &mut root, l, clipping);
+    } else {
+        root.appearance.effects = l.appearance.effects.clone();
+    }
     Some(root)
 }
 
@@ -2850,7 +2854,8 @@ pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_bru
     })
 }
 
-/// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it).
+/// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it),
+/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]).
 /// Returns the id now standing for `root` and how many leaves changed, or the first error.
 /// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
 pub(crate) fn replace_leaves(
@@ -2863,7 +2868,8 @@ pub(crate) fn replace_leaves(
     leaves(&n, &mut lv);
     let (mut replacement, mut changed) = (root, 0);
     for l in lv {
-        let Some(new) = f(d, &l)? else { continue };
+        let Some(mut new) = f(d, &l)? else { continue };
+        new.take_text_wrap(&l);
         let nid = new.id;
         let parent = d.parent_of(l.id);
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;

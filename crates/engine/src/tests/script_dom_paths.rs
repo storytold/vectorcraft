@@ -51,6 +51,25 @@ fn node(s: &Session, id: NodeId) -> crate::doc::Node {
     s.active().unwrap().doc.node(id).unwrap().clone()
 }
 
+/// A group on a locked artboard takes the paths a script makes in it, reversed ones and ones with no
+/// paint included, one after another in one undo step.
+#[test]
+fn a_group_on_a_locked_artboard_takes_new_paths() {
+    let (mut s, _, _) = doc();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.layers[0].groupItems.add(), out = [];\
+         var a = g.pathItems.polygon(60, 60, 20, 5, true); out.push(g.pageItems[0] === a);\
+         var b = g.pathItems.rectangle(90, 10, 20, 20); out.push(g.pageItems[0] === b);\
+         d.defaultFilled = false; d.defaultStroked = false;\
+         var c = g.pathItems.add(); out.push(g.pageItems[0] === c); vc.log(out); vc.log(g.pathItems.length); vc.log(c.stroked);",
+    );
+    assert_eq!(out, [json!([true, true, true]), json!(3), json!(false)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 #[test]
 fn path_creation_replays_on_top_of_the_active_layer() {
     for mode in ["behind", "inside", "isolation"] {
@@ -1241,6 +1260,26 @@ fn paths_in_a_group_in_a_compound_shape_read_and_set_the_compound_shapes_paint()
     };
     assert!((r - 200.0 / 255.0).abs() < 1e-3, "the compound shape takes the fill, got {r}");
     assert_eq!(node(&s, a).appearance, before, "the nested path's own paint is left as it was");
+}
+
+#[test]
+fn a_compound_shape_and_a_group_in_one_take_new_paths() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [group.0, b.0]})).unwrap();
+    let shape = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = node(&s, shape).appearance.clone();
+    log(
+        &mut s,
+        "var p = null, all = app.activeDocument.pathItems; for (var i = 0; i < all.length; i++) if (all[i].geometricBounds[0] < 50) p = all[i];\
+         var g = p.parent, c = g.parent; g.pathItems.rectangle(90, 10, 20, 20); c.pathItems.rectangle(60, 10, 20, 20); c.pathItems.add();",
+    );
+    assert_eq!(node(&s, group).children().map(|c| c.len()), Some(2), "the group in the compound shape takes the rectangle");
+    assert_eq!(node(&s, shape).children().map(|c| c.len()), Some(4), "the compound shape takes the rectangle and the path with no points");
+    assert_eq!(node(&s, shape).appearance, before, "the compound shape keeps its paint");
 }
 
 #[test]

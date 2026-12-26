@@ -699,6 +699,93 @@ fn closed_path_type_past_the_paths_start_round_trips() {
     }
 }
 
+/// The minimal payload with a fill of each of `fills`, front to back, and `swatches`, pasted.
+fn paste_fills(fills: Vec<CoPaint>, swatches: Vec<craft_objects::model::Swatch>) -> (Clipboard, Report) {
+    let mut payload = fixtures::minimal();
+    let CoKind::Path(p) = &mut payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+    p.fills = fills;
+    payload.swatches = swatches;
+    from_objects(Decoded { payload, report: Report::default() })
+}
+
+/// The gray of ink `i` at half strength, with no swatch named for it.
+fn spot_fill(i: usize) -> CoPaint {
+    let colour = Colour { space: ColourSpace::Gray, components: vec![0.5], profile: None, spot: Some(format!("Ink {i}")) };
+    CoPaint::Solid(Solid { colour, opacity: 1.0, swatch: None, tint: Some(0.5) })
+}
+
+/// Each spot ink is looked up once by its name to make its swatch.
+#[test]
+fn each_pasted_spot_ink_is_looked_up_once() {
+    const INKS: usize = 200;
+    let before = super::read::SWATCH_LOOKUPS.with(std::cell::Cell::get);
+    let (clip, report) = paste_fills((0..INKS).map(spot_fill).collect(), vec![]);
+    assert_eq!(super::read::SWATCH_LOOKUPS.with(std::cell::Cell::get) - before, INKS);
+    assert_eq!(clip.swatches.iter().filter(|s| s.spot).count(), INKS);
+    assert_eq!(report.dropped(), []);
+}
+
+/// Past the limit on linked swatches a paint keeps the color it shows, with no link or tint, and
+/// the paste reports it: a spot ink's as a spot color, and one linked to a swatch of the payload
+/// as a swatch.
+#[test]
+fn paints_past_the_swatch_limit_paste_without_their_links() {
+    use craft_objects::model::{Gradient as CoGradient, Stop, SwatchId};
+    let max = super::read::MAX_LINKED;
+    let grey = || Colour { space: ColourSpace::Gray, components: vec![0.5], profile: None, spot: None };
+    let plain = |swatch| CoPaint::Solid(Solid { colour: grey(), opacity: 1.0, swatch, tint: None });
+    let swatches = |n: usize| {
+        let one = |i| craft_objects::model::Swatch { name: format!("Swatch {i}"), paint: plain(None), global: true, spot: false };
+        (0..n).map(one).collect::<Vec<_>>()
+    };
+    let linked = |i: usize| plain(Some(SwatchId(i as u32)));
+    let stop = |offset| Stop { offset, colour: grey(), opacity: 1.0, midpoint: 0.5 };
+    let gradient = |i: usize| {
+        CoPaint::Gradient(CoGradient {
+            shape: Default::default(),
+            stops: vec![stop(0.0), stop(1.0)],
+            start: Point::new(0.0, 0.0),
+            end: Point::new(80.0, 0.0),
+            focal: None,
+            swatch: Some(SwatchId(i as u32)),
+            transform: None,
+        })
+    };
+    let links = |clip: &Clipboard| -> Vec<Option<String>> {
+        let items = &clip.nodes[0].appearance.items;
+        items
+            .iter()
+            .map(|item| match item.paint() {
+                Paint::Solid { swatch, tint, color } => {
+                    assert_eq!(*color, Color::gray(0.5));
+                    assert_eq!(*tint, if swatch.as_deref().is_some_and(|n| n.starts_with("Ink")) { 0.5 } else { 1.0 });
+                    swatch.clone()
+                }
+                Paint::Gradient(g) => g.swatch.clone(),
+                p => panic!("{p:?}"),
+            })
+            .collect()
+    };
+
+    // Swatches that no paint links to take no room.
+    let (clip, report) = paste_fills(vec![linked(max), spot_fill(0)], swatches(max + 1));
+    assert_eq!(links(&clip), [Some(format!("Swatch {max}")), Some("Ink 0".to_string())]);
+    assert_eq!(report.dropped(), []);
+
+    // The first `max` swatches linked fill it; paints of theirs still link after that.
+    let past = |last: CoPaint| {
+        let fills = (0..max).map(linked).chain([last, linked(0)]).collect();
+        let (clip, report) = paste_fills(fills, swatches(max + 1));
+        let links = links(&clip);
+        assert_eq!(links[..max].iter().flatten().count(), max);
+        assert_eq!(links[max + 1].as_deref(), Some("Swatch 0"));
+        (links[max].clone(), report.dropped().to_vec())
+    };
+    assert_eq!(past(linked(max)), (None, vec![Feature::Swatch]));
+    assert_eq!(past(gradient(max)), (None, vec![Feature::Swatch]));
+    assert_eq!(past(spot_fill(0)), (None, vec![Feature::SpotColour]));
+}
+
 /// The format's gray is lightness (0 black, 1 white) and VectorCraft's is ink (0 white, 1 black):
 /// a payload's dark gray pastes as much ink, and much ink copies as a dark gray.
 #[test]
@@ -1160,7 +1247,7 @@ fn type_in_perspective_that_clips_copies_flat() {
     assert!(text.projection().is_some());
     let mut flat = text.clone();
     flat.extras_mut().perspective = None;
-    let flat_box = crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap();
+    let flat_box = crate::cmd::flatten::outlined_text(doc, &flat, true).unwrap().geometric_bounds().unwrap();
 
     for grouped in [false, true] {
         let mask = if grouped {

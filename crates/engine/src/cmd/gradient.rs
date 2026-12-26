@@ -963,14 +963,14 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     Ok(gp)
 }
 
-/// The `aspect` param (a percentage) as a ratio of 0.005 to 327.67, its sign kept: a negative one
-/// mirrors a conic gradient's sweep ([`aspect_for`]).
+/// The `aspect` param (a percentage) as a ratio held to [`GradientGeom::ASPECT_RANGE`], its sign
+/// kept: a negative one mirrors a conic gradient's sweep ([`aspect_for`]).
 fn aspect_param(p: &Value) -> Parsed<Option<f64>> {
     p.get("aspect")
         .map(|v| {
             v.as_f64()
                 .filter(|a| a.is_finite())
-                .map(|a| (a.abs() / 100.0).clamp(0.005, 327.67).copysign(a))
+                .map(|a| GradientGeom::clamp_aspect(a / 100.0))
                 .ok_or_else(|| "`aspect` must be a number (%)".to_string())
         })
         .transpose()
@@ -1193,15 +1193,11 @@ pub(super) fn convert_color_mode(c: Color, mode: &str) -> Color {
     use vectorcraft_color::cms;
     match mode {
         "grayscale" if matches!(c, Color::Gray { .. }) => c,
-        "cmyk" if matches!(c, Color::Cmyk { .. }) => c,
+        "cmyk" => c.separated(),
         "rgb" if matches!(c, Color::Rgb { .. }) => c,
         "grayscale" => {
             let [r, g, b] = c.to_rgb();
             Color::gray((1.0 - (0.3 * r + 0.59 * g + 0.11 * b)).clamp(0.0, 1.0))
-        }
-        "cmyk" => {
-            let [c, m, y, k] = c.to_cmyk();
-            Color::cmyk(c, m, y, k)
         }
         _ => {
             let cms = cms::active();

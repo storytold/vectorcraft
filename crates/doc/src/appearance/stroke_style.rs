@@ -47,6 +47,12 @@ impl Dash {
     pub fn is_dashed(&self) -> bool {
         self.pattern.iter().all(|v| v.is_finite() && *v >= 0.0) && self.pattern.iter().any(|v| *v > 0.0)
     }
+    /// Whether the canvas draws the dashes ([`Self::is_dashed`]): it draws the line solid when all of
+    /// them are too short ([`crate::stroke_geometry::MIN_DASH_ENTRY`]), also where a placement
+    /// enlarges it.
+    pub fn is_drawn(&self) -> bool {
+        self.is_dashed() && self.pattern.iter().any(|v| *v > crate::stroke_geometry::MIN_DASH_ENTRY)
+    }
     /// The pattern with its dashes, gaps and offset within [`MAX_COORD`], the most a character's
     /// stroke takes (a path's stroke can be given to type, too). A longer dash or gap is cut to it,
     /// and the stroke starts as far from the end of the same dash or gap as before, at most the

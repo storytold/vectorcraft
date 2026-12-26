@@ -499,6 +499,13 @@ impl Background {
         self.hide(Kind::Save)
     }
 
+    /// Hides document `uid`'s saves in progress from the progress window (they go on).
+    pub(crate) fn hide_saves_of(&mut self, uid: u64) {
+        for j in self.jobs.iter_mut().filter(|j| j.kind == Kind::Save && j.doc == Some(uid)) {
+            j.hidden = true;
+        }
+    }
+
     /// Has a [`look_up`] not reported yet?
     pub(crate) fn looking_up(&self) -> bool {
         self.awaits() || !self.lookups.is_empty()

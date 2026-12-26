@@ -195,7 +195,7 @@ pub(super) fn symbols_hold_type(doc: &Document) -> bool {
 
 /// Does `n` or an object in it hold a text slot? Art deeper than any the reader keeps counts as
 /// holding one, so that the import fills or leaves out what it holds.
-fn holds_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn holds_slot(n: &Node, depth: usize) -> bool {
     if ai::slot_of(n.name.as_deref()).is_some() || depth > MAX_GROUP_DEPTH {
         return true;
     }
@@ -243,7 +243,6 @@ fn symbol_content(
     template: (f64, f64),
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
-    notes: &mut Vec<String>,
 ) -> Result<(Vec<Content>, Vec<SlotInfo>), &'static str> {
     let mut infos: Vec<SlotInfo> = vec![];
     collect_slots(std::slice::from_ref(art), true, &mut infos);
@@ -265,7 +264,7 @@ fn symbol_content(
         info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
     }
     let to = to_symbol(template);
-    let made = make_slots(&infos, &stories, Some(template), to, notes, bind);
+    let made = make_slots(&infos, &stories, Some(template), to, &mut read.notes, bind);
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
         let story = story.as_ref().ok_or(SYMBOL_TYPE_UNREAD)?;
@@ -299,7 +298,7 @@ fn type_regions(content: &[Content], infos: &[SlotInfo]) -> Vec<Region> {
 pub(super) fn symbol_type_made(doc: &Document, read: &mut StoryReads<'_>, frames: &Frames, template: Option<(f64, f64)>) -> Option<usize> {
     let mut budget = MAX_TEXT;
     for symbol in doc.symbols.iter().filter(|s| holds_slot(&s.art, 0)) {
-        symbol_content(&symbol.art, read, frames, template?, &mut budget, &mut |_| false, &mut vec![]).ok()?;
+        symbol_content(&symbol.art, read, frames, template?, &mut budget, &mut |_| false).ok()?;
     }
     Some(MAX_TEXT - budget)
 }
@@ -326,12 +325,12 @@ fn fill_symbol_type(
     for i in 0..doc.symbols.len() {
         let Some(art) = doc.symbols.get(i).map(|s| s.art.clone()).filter(|a| holds_slot(a, 0)) else { continue };
         let Some(template) = template else { return Err(SYMBOL_TYPE_UNREAD.into()) };
-        let (mut content, infos) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
+        let (mut content, infos) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
         let boxes = if place { type_regions(&content, &infos) } else { vec![] };
         // The art takes the layers' place while its text objects' frames are painted. A symbol
         // whose type clips its group is left out when it is read.
         let layers = std::mem::replace(&mut doc.layers, vec![art]);
-        let framed = place_frame_paint(doc, &infos, &mut content, &HashMap::new(), notes);
+        let framed = place_frame_paint(doc, 0, &infos, &mut content, &BTreeSet::new(), notes);
         let mut nodes = std::mem::replace(&mut doc.layers, layers);
         let mut empty = 0;
         fill_slots(doc, &mut nodes, &mut content.into_iter(), names, &mut empty, &mut made, &mut vec![], &mut filled)?;

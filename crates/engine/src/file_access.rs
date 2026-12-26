@@ -523,6 +523,14 @@ pub(crate) struct LinkedFiles {
 }
 
 impl LinkedFiles {
+    /// These files and the files at `paths` ([`ScriptGate::real_files`]).
+    pub(crate) fn with(&self, paths: impl IntoIterator<Item = String>) -> Self {
+        let mut files = [&*self.files, &*ScriptGate::real_files(paths).files].concat();
+        files.sort();
+        files.dedup();
+        Self { files: files.into() }
+    }
+
     /// Is `real`, a real path, one of the files?
     fn has(&self, real: &Path) -> bool {
         self.files.binary_search_by(|f| f.as_path().cmp(real)).is_ok()

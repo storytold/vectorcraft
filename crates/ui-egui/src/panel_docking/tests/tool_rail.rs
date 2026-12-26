@@ -162,6 +162,32 @@ fn idle_passes_and_canvas_moves_replay_the_tool_rail() {
     compare_with_a_fresh_run(&mut h);
 }
 
+/// A plug-in another test installs while the rail's runs are counted does not run it: the install waits until the window
+/// is dropped.
+#[test]
+fn a_plugin_another_test_installs_waits_for_the_counted_window() {
+    use vectorcraft_plugins::{registry, steady, wat as tpl};
+    let id = "test.ui.rail.steady";
+    let mut h = settled();
+    let revision = registry::revision();
+    let installing = std::thread::spawn(move || {
+        let module = tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#);
+        registry::install_bytes(&wat::parse_str(module).unwrap()).map(|_| ()).unwrap();
+    });
+    let asked = || steady::change_asked(installing.thread().id()) || installing.is_finished();
+    vectorcraft_testkit::wait_until("the install to ask for its change", asked);
+    // A thread's first guard waits for a change that can start, so an install the window did not hold back has ended
+    // here.
+    let guard = steady::steady_plugins();
+    let runs = rail_runs_in(&mut h, |h| h.frames(5));
+    let during = registry::revision();
+    drop(guard);
+    drop(h);
+    installing.join().unwrap();
+    assert!(registry::remove(id), "the plug-in is installed once the window is dropped");
+    assert_eq!((runs, during), (0, revision), "the rail replays, and the plug-ins hold still");
+}
+
 /// Each change of what the rail shows runs it in the next frame and changes its picture, and the rail then replays,
 /// showing what a fresh run shows. Every change that fails is reported.
 #[test]

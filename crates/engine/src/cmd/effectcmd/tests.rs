@@ -1815,6 +1815,43 @@ fn type_path_review_expansion_budget_preserves_seeded_frame() {
     assert_eq!((raster.images, raster.pixels), (0, u64::MAX));
 }
 
+/// Expand Appearance of area type with a 3D effect, a Pathfinder effect and a frame that has an
+/// effect of its own makes the faces the canvas draws: those of the frame and the characters
+/// together, combined.
+#[test]
+fn type_with_a_framed_solid_expands_to_its_combined_faces() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let n = d.node_mut(id).unwrap();
+    n.appearance.effects = vec![effect("threeD.extrude", json!({"depth": 20, "position": "isometricTop"})), effect("pathfinder.add", json!({}))];
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    let mut frame = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+    frame.effects.push(effect("path.offsetPath", json!({"offset": 10})));
+    t.type_path_paint = Some(Box::new(frame));
+
+    let shapes = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |c| count += usize::from(c.path_data().is_some()));
+        count
+    };
+    let faces = effects::solid_art_drawn_in(Some(&d), d.node(id).unwrap()).unwrap();
+    let drawn = effects::evaluate_container(Some(&d), &faces).unwrap();
+    assert!(shapes(&drawn) < shapes(&faces), "{} and {}", shapes(&drawn), shapes(&faces));
+
+    let mut raster = super::RasterBudget::new();
+    let mut out = vec![];
+    super::expand_node(&mut d, id, &[], &mut out, &mut raster);
+    let expanded = d.node(id).unwrap();
+    assert_eq!(shapes(expanded), shapes(&drawn));
+    let (got, want) = (expanded.geometric_bounds().unwrap(), drawn.geometric_bounds().unwrap());
+    assert!((got.width() - want.width()).abs() < 1e-6 && (got.height() - want.height()).abs() < 1e-6, "{got:?} and {want:?}");
+}
+
 /// Frame effects and nested frame effects both prevent unsafe renumbering after partial expansion.
 #[test]
 fn review6_seed_guard_reads_nested_frame_paint() {

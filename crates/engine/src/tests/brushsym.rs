@@ -3,7 +3,7 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{AngleProfile, Document, Node, NodeKind, PressureProfile};
-use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind};
+use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
 
@@ -795,6 +795,24 @@ fn brush_rename_reaches_the_tile_that_pattern_cancel_puts_back() {
         n.walk(&mut |m| brushes.extend(m.appearance.stroke().and_then(|st| st.brush.clone())));
     }
     assert_eq!(brushes, ["Chalk"]);
+}
+
+/// A number key with the Paintbrush and a Bristle brush edits the brush in one undo step, and the
+/// key of the opacity the brush has adds none.
+#[test]
+fn a_number_key_sets_the_bristle_brushs_paint_opacity_in_one_undo_step() {
+    let mut s = session();
+    let view = ViewInfo::default();
+    let opacity = |s: &mut Session| s.execute("brush.get", &json!({"name": "Bristle Round"})).unwrap()["opacity"].as_f64().unwrap();
+    s.execute("brush.setCurrent", &json!({"name": "Bristle Round"})).unwrap();
+    s.select_tool("paintbrush", view).unwrap();
+    let (before, steps) = (opacity(&mut s), undo_steps(&s));
+    for _ in 0..2 {
+        s.tool_key(ToolKey::Digit(4), Mods::default(), view).unwrap();
+        assert_eq!((opacity(&mut s), undo_steps(&s)), (40.0, steps + 1));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((opacity(&mut s), undo_steps(&s)), (before, steps));
 }
 
 /// `brush.selectionArt` gives the art `brush.new` takes: the selected object, a group of the selected

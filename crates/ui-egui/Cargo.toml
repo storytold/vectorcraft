@@ -151,6 +151,8 @@ egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
+# FreeHand data built in code, for the clipboard tests.
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).

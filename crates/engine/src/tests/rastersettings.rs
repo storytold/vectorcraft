@@ -335,6 +335,38 @@ fn the_rasterize_effect_keeps_the_path_and_expands_to_the_image_object_rasterize
     }
 }
 
+/// Art a rounding error wider and taller than whole pixels gets no pixel more for it, in the image
+/// that the canvas draws, in the one Expand Appearance makes, in that of Object › Rasterize and in the
+/// size counted for it.
+#[test]
+fn every_image_of_the_rasterize_effect_leaves_out_a_rounding_error() {
+    for (past, size) in [(1e-8, (40, 30)), (0.01, (41, 31))] {
+        let art = || {
+            let mut s = session();
+            let r = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 40.0 + past, "height": 30.0 + past})).unwrap());
+            s.execute("paint.setStroke", &json!({"none": true, "ids": [r.0]})).unwrap();
+            (s, r)
+        };
+        let (mut s, r) = art();
+        let made = id(&s.execute("object.rasterize", &json!({"ids": [r.0], "ppi": 72})).unwrap());
+        let d = &s.doc().unwrap().doc;
+        let (w, h, ..) = rasterized(d, d.node(made).unwrap());
+        assert_eq!((w, h), size, "{past} past: Object › Rasterize");
+        let (mut s, r) = art();
+        let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params, "ids": [r.0]})).unwrap();
+        let d = s.doc().unwrap().doc.clone();
+        let n = d.node(r).unwrap();
+        assert_eq!(crate::cmd::rasterfx::raster_pixels(&d, n, false, true), u64::from(size.0 * size.1), "{past} past: the size counted");
+        let shown = vectorcraft_render::drawn_bounds(&d, n).unwrap();
+        assert!((shown.width() - f64::from(size.0)).abs() < 1e-6 && (shown.height() - f64::from(size.1)).abs() < 1e-6, "{past} past: {shown:?}");
+        s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+        let expanded = &s.doc().unwrap().doc;
+        let (w, h, ..) = rasterized(expanded, expanded.node(r).unwrap());
+        assert_eq!((w, h), size, "{past} past: Expand Appearance");
+    }
+}
+
 #[test]
 fn the_rasterize_effect_follows_edits_to_the_path() {
     let mut s = session();
@@ -422,6 +454,214 @@ fn expand_rasterize_then_transform_matches_canvas() {
         let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
         let n = &flat.layers[0].children().unwrap()[0];
         assert!(matches!(&n.kind, vectorcraft_doc::NodeKind::Group { children, .. } if children.is_empty()), "{last:?}: {:?}", n.kind);
+    }
+}
+
+/// The image that a fill's or a stroke's own Rasterize effect makes moves with a Transform effect after
+/// it, in the same list or among the object's: PDF export, SVG export and Expand Appearance place the
+/// image that Object › Rasterize makes of the rectangle, with that fill or stroke alone, through the
+/// effect's map.
+#[test]
+fn a_fills_or_strokes_own_rasterize_then_transform_exports_the_moved_image() {
+    // The rectangle with its fill alone or its stroke alone, and the place of that one in its list.
+    let painted = |s: &mut Session, fill: bool| {
+        let r = red_rectangle(s);
+        let other = if fill { "paint.setStroke" } else { "paint.setFill" };
+        s.execute(other, &json!({"none": true, "ids": [r.0]})).unwrap();
+        let at = s.doc().unwrap().doc.node(r).unwrap().appearance.items.iter().position(|i| i.is_fill() == fill).unwrap();
+        (r, at)
+    };
+    let about = |m: craft_geom::Affine| craft_geom::Affine::translate((70.5, 65.25)) * m * craft_geom::Affine::translate((-70.5, -65.25));
+    let cases = [
+        (json!({"rotate": 90}), about(craft_geom::Affine::rotate(-90f64.to_radians()))),
+        (json!({"rotate": 30}), about(craft_geom::Affine::rotate(-30f64.to_radians()))),
+        (json!({"scaleH": 200, "scaleV": 100}), about(craft_geom::Affine::scale_non_uniform(2.0, 1.0))),
+    ];
+    for fill in [true, false] {
+        let mut o = session();
+        painted(&mut o, fill);
+        let made = id(&o.execute("object.rasterize", &json!({"ppi": 72, "background": "white", "addAround": 2})).unwrap());
+        let od = &o.doc().unwrap().doc;
+        let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
+        for (params, map) in &cases {
+            for own in [false, true] {
+                let mut s = session();
+                let (r, at) = painted(&mut s, fill);
+                let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+                s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0], "item": at})).unwrap();
+                let list = if own { Value::Null } else { json!(at) };
+                s.execute("effect.apply", &json!({"effect": "distort.transform", "params": params, "ids": [r.0], "item": list})).unwrap();
+                let check = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
+                    let what = format!("{what}, fill {fill}, the object's Transform {own}, {params}");
+                    // Exports keep the object as a group around the image.
+                    let n = match &n.kind {
+                        NodeKind::Group { children, clip: false } if children.len() == 1 => &*children[0],
+                        _ => n,
+                    };
+                    let (w2, h2, xf2, png2, _) = rasterized(d, n);
+                    assert_eq!((w2, h2), (w, h), "{what}");
+                    assert!(png2 == png, "{what}: the same pixels");
+                    let want = *map * xf;
+                    let off = xf2.as_coeffs().iter().zip(want.as_coeffs()).filter(|(a, b)| (**a - b).abs() > 1e-6).count();
+                    assert_eq!(off, 0, "{what}: {xf2:?} {want:?}");
+                };
+                let source = &s.doc().unwrap().doc;
+                for (what, flat) in [("PDF", crate::flatten_raster_effects(source)), ("SVG", crate::cmd::rasterfx::flatten_pixel_effects(source))] {
+                    let flat = flat.unwrap();
+                    check(&flat, &flat.layers[0].children().unwrap()[0], what);
+                }
+                s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+                let d = &s.doc().unwrap().doc;
+                check(d, d.node(r).unwrap(), "Expand Appearance");
+            }
+        }
+    }
+}
+
+/// Exports keep a fill whose Rasterize image moves apart from the fill under it: a path and a turned
+/// image, each with an id of its own, in a group with the object's id.
+#[test]
+fn an_export_places_the_moved_image_of_one_fill_over_the_other() {
+    let mut s = session();
+    let r = red_rectangle(&mut s);
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [r.0]})).unwrap();
+    s.edit("Add a fill over the first", |d, _| {
+        let n = d.node_mut(r).unwrap();
+        let mut upper = n.appearance.items.iter().find(|i| i.is_fill()).unwrap().clone();
+        let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+        upper.effects_mut().extend([effect("rasterize", raster), effect("distort.transform", json!({"rotate": 30}))]);
+        n.appearance.items.push(upper);
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    let flat = crate::flatten_raster_effects(d).unwrap();
+    let object = &flat.layers[0].children().unwrap()[0];
+    let NodeKind::Group { children, .. } = &object.kind else { panic!("a group: {:?}", object.kind_label()) };
+    let [below, above] = &children[..] else { panic!("two members: {}", children.len()) };
+    assert_eq!(below.path_data().and_then(|p| p.bounds()), Some(craft_geom::Rect::new(50.5, 50.25, 90.5, 80.25)));
+    let (.., xf, _, _) = rasterized(&flat, above);
+    let turn = xf.as_coeffs()[1].atan2(xf.as_coeffs()[0]).to_degrees();
+    assert!((turn + 30.0).abs() < 1e-6, "{turn}");
+    assert_eq!(object.id, r);
+    let ids = std::collections::HashSet::from([object.id, below.id, above.id]);
+    assert_eq!(ids.len(), 3);
+}
+
+/// PDF export, SVG export and Expand Appearance place the turned image of a fill's own Rasterize effect
+/// where they do without `imagesAround` and `movesArt`, params that no command sets, on its Transform
+/// effect and on a hidden one of the object.
+#[test]
+fn params_in_a_file_do_not_change_an_exported_image() {
+    let made = |extra: &[(&str, Value)]| {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        s.execute("paint.setStroke", &json!({"none": true, "ids": [r.0]})).unwrap();
+        s.edit("Turn the image of the fill", |d, _| {
+            let n = d.node_mut(r).unwrap();
+            let effect = |id: &str, params: Value, visible| vectorcraft_doc::Effect { id: id.into(), params, visible };
+            let mut turn = json!({"rotate": 30});
+            for (key, value) in extra {
+                turn[*key] = value.clone();
+            }
+            let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+            let fill = n.appearance.items.iter_mut().find(|i| i.is_fill()).unwrap();
+            fill.effects_mut().extend([effect("rasterize", raster, true), effect("distort.transform", turn.clone(), true)]);
+            n.appearance.effects.push(effect("distort.transform", turn, false));
+            Ok(())
+        })
+        .unwrap();
+        let image = |d: &Document, n: &vectorcraft_doc::Node| {
+            // Exports keep the object as a group around the image.
+            let n = match &n.kind {
+                NodeKind::Group { children, clip: false } if children.len() == 1 => &*children[0],
+                _ => n,
+            };
+            let (w, h, xf, png, _) = rasterized(d, n);
+            (w, h, xf.as_coeffs(), png)
+        };
+        let source = &s.doc().unwrap().doc;
+        let mut images = vec![];
+        for flat in [crate::flatten_raster_effects(source), crate::cmd::rasterfx::flatten_pixel_effects(source)] {
+            let flat = flat.unwrap();
+            images.push(image(&flat, &flat.layers[0].children().unwrap()[0]));
+        }
+        s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        images.push(image(d, d.node(r).unwrap()));
+        images
+    };
+    let plain = made(&[]);
+    let turn = plain[0].2[1].atan2(plain[0].2[0]).to_degrees();
+    assert!((turn + 30.0).abs() < 1e-6, "{turn}");
+    for around in [json!([0, 0]), json!([u64::MAX, u64::MAX])] {
+        let marked = made(&[("imagesAround", around.clone()), ("movesArt", json!(true))]);
+        assert!(marked == plain, "{around}: the same images in the same places");
+    }
+}
+
+/// PDF export and Expand Appearance keep the image that Rasterize makes of type or an image when a
+/// Transform effect follows it, and place it where the canvas draws it: turned about the center of
+/// the art.
+#[test]
+fn a_rasterized_letter_or_image_exports_and_expands_turned_by_the_transform_after_it() {
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+    // A letter, or an image of 5 × 5 pixels in colors of their own, 24 pt wide, with a Rasterize effect.
+    let made = |letter: bool| {
+        let mut s = session();
+        let n = if letter {
+            id(&s.execute("text.create", &json!({"x": 50, "y": 100, "text": "R", "size": 40})).unwrap())
+        } else {
+            let mut png = vec![];
+            image::RgbImage::from_fn(5, 5, |x, y| image::Rgb([x as u8 * 50, y as u8 * 50, 90]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let blob = vectorcraft_doc::ImageBlob::new("image/png", png);
+            let mut made = NodeId(0);
+            s.edit("Place", |d, _| {
+                let key = blob.content_key();
+                d.images.insert(key.clone(), blob);
+                let xf = craft_geom::Affine::translate((50.0, 60.0)) * craft_geom::Affine::scale(4.8);
+                let image = vectorcraft_doc::ImageObject { key, width: 5, height: 5, xf, link: None, placement: Default::default(), pixels: None };
+                made = d.alloc_id();
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, vectorcraft_doc::Node::new(made, NodeKind::Image(Box::new(image)))).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            made
+        };
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [n.0]})).unwrap();
+        (s, n)
+    };
+    for letter in [true, false] {
+        let (s, _) = made(letter);
+        let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+        let (w, h, xf, png, _) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert!(w > 20 && h > 20, "letter: {letter}, {w} × {h}");
+
+        let (mut s, n) = made(letter);
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 30}, "ids": [n.0]})).unwrap();
+        let d = s.doc().unwrap().doc.clone();
+        let (_, maps) = vectorcraft_render::rasterize_stage(&d, d.node(n).unwrap()).expect("the canvas moves the image");
+        let [map] = maps[..] else { panic!("one place: {maps:?}") };
+        let turn = craft_geom::Affine::rotate(-30f64.to_radians());
+        let off = map.as_coeffs()[..4].iter().zip(&turn.as_coeffs()[..4]).filter(|(a, b)| (*a - *b).abs() > 1e-9).count();
+        assert_eq!(off, 0, "letter: {letter}, a turn by 30 degrees: {map:?}");
+        let check = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
+            let (w2, h2, xf2, png2, _) = rasterized(d, n);
+            assert_eq!((w2, h2), (w, h), "letter: {letter}, {what}");
+            assert!(png2 == png, "letter: {letter}, {what}: the same pixels");
+            let want = map * xf;
+            let off = xf2.as_coeffs().iter().zip(&want.as_coeffs()).filter(|(a, b)| (*a - *b).abs() > 1e-6).count();
+            assert_eq!(off, 0, "letter: {letter}, {what}: {xf2:?} {want:?}");
+        };
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        check(&flat, &flat.layers[0].children().unwrap()[0], "PDF export");
+        s.execute("effect.expandAppearance", &json!({"ids": [n.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        check(d, d.node(n).unwrap(), "Expand Appearance");
     }
 }
 
@@ -586,6 +826,42 @@ fn a_long_list_of_placed_images_exports_one_image() {
         // The rectangle and its stroke, over 50..91 by 49.75..80.75 pt, moved by `n` pt.
         let x = 50.0 + n as f64;
         assert!((b.x0 - x).abs() < 1.5 && (b.y0 - 49.75).abs() < 1.5 && (b.x1 - x - 41.0).abs() < 1.5, "{n}: {b:?}");
+    }
+}
+
+/// A Rasterize effect after the Transform effect that places the image of an earlier one exports as
+/// the image Object › Rasterize makes of the object without it: at its own resolution, not at the
+/// finer one of the earlier effect. A Transform effect after it moves that image.
+#[test]
+fn a_rasterize_after_a_placed_image_exports_at_its_own_resolution() {
+    let raster = |ppi: u32| json!({"useDocumentResolution": false, "resolution": ppi, "background": "white"});
+    let object = |effects: &[(&str, Value)]| {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        for (effect, params) in effects {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [r.0]})).unwrap();
+        }
+        s
+    };
+    let placed = [("rasterize", raster(150)), ("distort.transform", json!({"rotate": 30}))];
+    let mut s = object(&placed);
+    s.execute("object.rasterize", &json!({"ppi": 36, "background": "white"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (w, h, xf, png, _) = rasterized(d, &d.layers[0].children().unwrap()[0]);
+
+    for moved in [0.0, 20.0] {
+        let mut list = placed.to_vec();
+        list.push(("rasterize", raster(36)));
+        if moved > 0.0 {
+            list.push(("distort.transform", json!({"moveH": moved})));
+        }
+        let flat = crate::flatten_raster_effects(&object(&list).doc().unwrap().doc).unwrap();
+        let (w2, h2, xf2, png2, _) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert_eq!((w2, h2), (w, h), "moved by {moved}");
+        assert!(png2 == png, "the same pixels, moved by {moved}");
+        let want = craft_geom::Affine::translate((moved, 0.0)) * xf;
+        let near = xf2.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6);
+        assert!(near, "{xf2:?} {want:?}");
     }
 }
 

@@ -2564,6 +2564,16 @@ arrowhead	Feather	पंख
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	फ़ॉन्ट भंडार के बाहर इंस्टॉल किए गए एक फ़ॉन्ट का यही नाम है। इस फ़ॉन्ट को इंस्टॉल करने के लिए उसे अपने सिस्टम के फ़ॉन्ट टूल से हटाएँ।
 	Sample Text	नमूना टेक्स्ट
 @id	fontsBrowse.script	लिपि
+	Browse	ब्राउज़ करें
+	Category	श्रेणी
+	Install	इंस्टॉल करें
+	Installed	इंस्टॉल है
+@id	fontsBrowse.tabInstalled	इंस्टॉल किए हुए
+	Source	स्रोत
+	Sample	नमूना
+@id	fontsPanel.display	शीर्षक के लिए
+@id	fontPicker.scriptFilter	लिपि
+@id	fontPicker.classScript	स्क्रिप्ट
 	Search fonts	फ़ॉन्ट खोजें
 	Search installed fonts	इंस्टॉल किए फ़ॉन्ट खोजें
 	Selected text	चुना गया टेक्स्ट

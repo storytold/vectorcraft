@@ -1720,6 +1720,18 @@
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	ફૉન્ટ ભંડારની બહાર ઇન્સ્ટૉલ થયેલા એક ફૉન્ટનું આ જ નામ છે. આ ફૉન્ટ ઇન્સ્ટૉલ કરવા માટે પેલા ફૉન્ટને તમારી સિસ્ટમનાં ફૉન્ટ સાધનો વડે દૂર કરો.
 	Sample Text	નમૂનાનું લખાણ
 @id	fontsBrowse.script	લિપિ
+	Browse	બ્રાઉઝ કરો
+	Category	વર્ગ
+	Install	ઇન્સ્ટૉલ કરો
+	Installed	ઇન્સ્ટૉલ થયેલું
+@id	fontsBrowse.tabInstalled	ઇન્સ્ટૉલ થયેલા
+	Source	સ્રોત
+	Sample	નમૂનો
+	Filters	ફિલ્ટર
+	System	સિસ્ટમ
+@id	fontsPanel.display	શીર્ષક માટે
+@id	fontPicker.scriptFilter	લિપિ
+@id	fontPicker.classScript	સ્ક્રિપ્ટ
 	Search fonts	ફૉન્ટ્સ શોધો
 	Search installed fonts	ઇન્સ્ટૉલ થયેલા ફૉન્ટ્સ શોધો
 	Selected text	પસંદ કરેલું લખાણ

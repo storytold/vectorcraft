@@ -293,6 +293,8 @@ pub(crate) struct Disk {
     /// While set, the gate of a command the script runs leaves out the files of the open documents
     /// ([`Disk::gate`]): the command reads and writes only where the script's `File` objects may.
     pub(crate) exact: bool,
+    /// The script has ended, and what still runs for it writes no file ([`Disk::end_all_writes`]).
+    ended: bool,
     /// The write bits setting `readonly` cleared from each file in this run, by its device and
     /// inode, which a rename keeps, at most [`MAX_ENTRIES`] files: clearing `readonly` gives them back.
     #[cfg(unix)]
@@ -347,6 +349,7 @@ impl Disk {
             kept: Vec::new(),
             recorded: 0,
             exact: false,
+            ended: false,
             #[cfg(unix)]
             cleared: HashMap::new(),
         };
@@ -512,10 +515,25 @@ impl Disk {
     /// person gave the open documents, `documents`, and the files it may only read because the documents open when
     /// the run began link to them, `linked`, but not the files its `File` objects hold open for writing.
     pub(crate) fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
-        // A save, export or open of a `File` the script names reads and writes as its `File` would.
-        let (documents, linked) = if self.exact { (Vec::new(), Default::default()) } else { (documents, linked) };
+        // A save, export or open of a `File` the script names reads and writes as its `File` would, and
+        // once the script has ended, a command only reads the documents' own files.
+        let (documents, linked) = match (self.exact, self.ended) {
+            (true, _) => (Vec::new(), Default::default()),
+            (false, true) => (Vec::new(), linked.with(documents)),
+            (false, false) => (documents, linked),
+        };
         let held = self.open.values().filter_map(|o| o.target.clone()).collect();
         crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, held, linked, also: None }
+    }
+
+    /// Takes away every place the script may write, once its files are flushed ([`Disk::flush_all`]):
+    /// the getters read to show its palettes after it ended change no file. They may still read.
+    pub(crate) fn end_all_writes(&mut self) {
+        self.ended = true;
+        self.writes = ScriptScope::default();
+        for file in self.open.values_mut() {
+            file.target = None;
+        }
     }
 
     /// The files written since this was last asked, to name in the report.
@@ -560,12 +578,13 @@ impl Disk {
     }
 
     /// The run's temporary folder, made the first time it is asked for; `None` when it cannot be
-    /// made, when the automation write roots do not take it, and on the web.
+    /// made, when the automation write roots do not take it, when the script ended before it was
+    /// asked for ([`Disk::end_all_writes`]), and on the web.
     fn temp_dir(&mut self) -> Option<std::path::PathBuf> {
         if cfg!(target_arch = "wasm32") {
             return None;
         }
-        if self.temp.is_none() {
+        if self.temp.is_none() && !self.ended {
             let base = std::env::temp_dir();
             let made = (0..64).find_map(|_| {
                 let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -582,7 +601,8 @@ impl Disk {
     /// The script's data folder, made the first time it is asked for: for a script run from a file,
     /// a folder named by the SHA-256 of its path in the data folder, and otherwise a folder in the
     /// run's temporary folder. `None` when that folder is a link, cannot be made, or is outside the
-    /// automation write roots.
+    /// automation write roots. Once the script has ended ([`Disk::end_all_writes`]) the folder is not
+    /// made: `None` when it is not there.
     fn user_data_dir(&mut self) -> Option<std::path::PathBuf> {
         if cfg!(target_arch = "wasm32") {
             return None;
@@ -607,13 +627,21 @@ impl Disk {
                 let real = std::fs::canonicalize(d).ok()?;
                 (real == parent.join(name) && std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())).then_some(real)
             };
-            std::fs::create_dir_all(dir.parent()?).ok()?;
+            // Once the script has ended, a folder that is there is only read.
+            let write = !self.ended;
+            if write {
+                std::fs::create_dir_all(dir.parent()?).ok()?;
+            }
             direct(dir.parent()?)?;
-            std::fs::create_dir_all(&dir).ok()?;
+            if write {
+                std::fs::create_dir_all(&dir).ok()?;
+            }
             let real = direct(&dir)?;
             self.scope.fence_open(real.clone());
-            self.writes.fence_open(real.clone());
-            self.grant(real.clone(), true, true);
+            if write {
+                self.writes.fence_open(real.clone());
+            }
+            self.grant(real.clone(), write, true);
             self.user_data = Some(real);
         }
         self.user_data.clone().map(crate::cmd::findfiles::plain)
