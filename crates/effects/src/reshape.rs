@@ -4506,13 +4506,12 @@ pub fn cuts_to_stroke(n: &Node) -> bool {
     n.extras().image_marks.as_ref().is_some_and(|marks| marks.cuts_to_stroke)
 }
 
-/// Does an effect in `effects`, those of a stroke, cut to the outline of what the stroke paints
-/// ([`clips_to_paint`]) after a Transform effect that moves the image of an earlier Rasterize effect?
-/// Such an effect cuts the images that Transform effect places, which are outlined by the path.
-fn cuts_placed_image(effects: &[Effect]) -> bool {
-    let image = effects.iter().position(|e| e.visible && e.id == crate::RASTERIZE).unwrap_or(effects.len());
-    let moved = effects.iter().skip(image).position(crate::raster::moves_image);
-    moved.is_some_and(|i| clips_to_paint(&effects[image + i..]))
+/// Does an effect in `effects`, those of a stroke of the object `seed` names, cut to the outline of what
+/// the stroke paints ([`clips_to_paint`]) after a Transform effect that moves the image of an earlier
+/// Rasterize effect? Such an effect cuts the images that Transform effect places, which are outlined by
+/// the path.
+fn cuts_placed_image(effects: &[Effect], seed: u64) -> bool {
+    crate::raster::first_image_move(effects, seed).is_some_and(|i| clips_to_paint(&effects[i..]))
 }
 
 /// See [`has_item_image`]. A stroke with an effect that cuts images already placed to the outline of what
@@ -4524,7 +4523,7 @@ fn images_item(n: &Node, item: &AppearanceItem) -> bool {
     if from.next().is_none() || !crate::paints(item) || n.extras().image_marks.as_ref().is_some_and(|marks| marks.items_stay) {
         return false;
     }
-    if !item.is_fill() && cuts_placed_image(item.effects()) {
+    if !item.is_fill() && cuts_placed_image(item.effects(), n.id.0) {
         return false;
     }
     let art = crate::raster::moves_art(n);
