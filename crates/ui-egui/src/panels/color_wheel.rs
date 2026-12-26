@@ -923,7 +923,8 @@ fn srgb([r, g, b]: [f32; 3]) -> Srgba {
 }
 
 /// The values a widget shows: those of the solid color, or the mixed value with no solid color
-/// (None, a pattern or a "?" proxy), which draws no marker and still takes a pick.
+/// (None, a pattern or a "?" proxy), which draws no marker and still takes a pick: a hue picked then on
+/// the ring or the hue strip is at full saturation and brightness.
 fn bind<'a>(values: Option<ModelValues>) -> Bind<'a, ModelValues> {
     match values {
         Some(v) => Bind::given(v),
@@ -2117,12 +2118,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The HSB the wheel shows for `tgt`'s `color`: the one picked last while it still applies, else
-/// the color's display HSB. With None, a pattern or a "?" proxy, that of the last solid color.
+/// the color's display HSB. With None, a pattern or a "?" proxy, the one the widgets start from ([`unset_hsb`]).
 fn shown_hsb(app: &VectorcraftApp, panel: &mut WheelUi, tgt: &Target, color: Option<Color>, cms: &Cms) -> [f32; 3] {
     match (color, recall(&mut panel.hsb, app, tgt, color, cms)) {
         (Some(c), Some((shown, hsb))) => remembered_hsb(cms, &c, shown, hsb),
-        (c, _) => display_hsb(cms, &c.unwrap_or(app.session.last_solid)),
+        (Some(c), None) => display_hsb(cms, &c),
+        (None, _) => unset_hsb(&app.ui.color_wheel),
     }
+}
+
+/// The HSB the shared wheel, field and strip are drawn around, and pick from, while they are given no
+/// values: black in the box of a red, green or blue channel, else pure red.
+fn unset_hsb(set: &Settings) -> [f32; 3] {
+    if set.view == View::Box && !set.channel.is_hsb() { [0.0; 3] } else { [0.0, 1.0, 1.0] }
 }
 
 fn show_with(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui) {

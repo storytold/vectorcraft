@@ -156,6 +156,20 @@ fn a_fill_of_none_keeps_its_lines() {
     assert!(lines.first().is_some_and(|aa| !aa.is_empty()), "an AA line: {lines:?}");
 }
 
+/// The lines of a fill of None are those of the colors a pick gives, whatever color was used last: after black, the
+/// brightness box still picks full colors, and its line parts the ones that meet AA from the ones that do not.
+#[test]
+fn the_lines_of_a_fill_of_none_do_not_follow_the_last_color() {
+    let mut app = app("box", "brightness");
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    let p = Panel::new(app);
+    let lines = lines(&p);
+    let at = |x: f32, y: f32| field_pick(Channel::Brightness, x, y, [0.0, 1.0, 1.0]);
+    let [above, below] = either_side(&lines);
+    assert_ne!(passes_aa(&p, &at, above), passes_aa(&p, &at, below), "{above:?} and {below:?} fall on either side of AA");
+}
+
 /// While Alt is held a pick goes to the other proxy, so the field's lines, which measure the active
 /// one, are not drawn; they come back once Alt is let go.
 #[test]
