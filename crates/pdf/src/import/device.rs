@@ -2,7 +2,7 @@ use crate::import_scan::{ImageScope, Walked};
 use craft_image_codecs::ChannelLayout;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 
-use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
+use super::entry::{ALPHA_KEY, INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, SOFT_MASK_KEY, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, opacity_in_range, resize_alpha, rgba_png,
     same_outline, samples_png, stroke_layer, stroke_outline,
@@ -191,6 +191,80 @@ impl Builder<'_> {
                 self.warn(warning);
             }
         }
+    }
+
+    /// Does the image `st`, drawn now, keep the soft mask it has as an opacity mask, whatever its color
+    /// space? In a knockout group it does: a soft mask is an opacity (ISO 32000-1, 11.6.4.3), which does not
+    /// lessen what the image knocks out, and an alpha in its pixels does.
+    fn keeps_soft_mask_apart(&self, st: &craft::pdf::syntax::object::Stream<'_>) -> bool {
+        self.open_groups.in_knockout() && crate::import_image::has_mask(st) && !crate::import_image::mask_is_shape(st)
+    }
+
+    /// Draws the image `r` from its decoded samples: RGB, or RGBA when the image has an alpha channel or is
+    /// drawn white. A DeviceGray image keeps one gray channel (with its alpha), so it stays a grayscale
+    /// image: the interpreter gives 8-bit samples with the default or inverted Decode array as gray, and
+    /// other depths and Decode arrays as RGB, kept as RGB when a transfer function tints the grays. With
+    /// `apart` the alpha is an opacity mask and not in the samples ([`Self::keeps_soft_mask_apart`]). `key`
+    /// is the image's cache key, and `varies` says that the samples differ between drawings with that key.
+    fn draw_decoded(&mut self, r: &craft::pdf::interpret::RasterImage<'_>, key: u128, varies: bool, apart: bool, transform: Affine) {
+        let white = self.white_images;
+        let gray_space = !white && crate::import_image::device_gray(r.stream());
+        let mut decoded: Option<(Decoded, ChannelLayout)> = None;
+        let mut soft_mask = None;
+        r.with_rgba(
+            |img, mut alpha| {
+                if apart {
+                    soft_mask = alpha.take();
+                }
+                let (w, h, sf) = (img.width(), img.height(), img.scale_factors());
+                let (data, gray) = match img {
+                    ImageData::Luma(d) => (d.data, true),
+                    ImageData::Rgb(d) => match gray_space.then(|| crate::import_image::neutral_levels(&d.data)).flatten() {
+                        Some(levels) => (levels, true),
+                        None => (d.data, false),
+                    },
+                };
+                let px = match alpha {
+                    _ if white => {
+                        let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
+                        (a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(), ChannelLayout::Rgba)
+                    }
+                    // An opaque image's samples are encoded as they are.
+                    None => (data, if gray { ChannelLayout::Gray } else { ChannelLayout::Rgb }),
+                    Some(a) => {
+                        let a = resize_alpha(&a, w, h);
+                        if gray {
+                            (data.iter().zip(a).flat_map(|(g, a)| [*g, a]).collect(), ChannelLayout::GrayA)
+                        } else {
+                            (data.as_chunks::<3>().0.iter().zip(a).flat_map(|(c, a)| [c[0], c[1], c[2], a]).collect(), ChannelLayout::Rgba)
+                        }
+                    }
+                };
+                decoded = Some(((px.0, w, h, sf), px.1));
+            },
+            None,
+        );
+        let Some(((px, w, h, sf), layout)) = decoded else {
+            self.warn("an image could not be decoded and was skipped");
+            return;
+        };
+        let key = if varies {
+            let soft_mask = soft_mask.as_ref().map(|a| (&a.data, a.width, a.height));
+            crate::import_scan::hash128(&(key, &px, soft_mask, w, h, sf.0.to_bits(), sf.1.to_bits(), layout))
+        } else {
+            key
+        };
+        let mut mask = None;
+        if apart {
+            if self.keep_alpha(key ^ ALPHA_KEY, soft_mask).is_err() {
+                return;
+            }
+            mask = self.placed_alpha_mask(key ^ ALPHA_KEY, r.width(), r.height(), transform);
+        }
+        self.raster_scales.insert(key, sf);
+        let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
+        let make = || samples_png(px, w, h, layout).map(|png| (ImageBlob::new("image/png", png), w, h));
+        self.add_image_masked(key, make, xf, mask, None, false);
     }
 }
 
@@ -550,13 +624,17 @@ impl<'a> Device<'a> for Builder<'_> {
                 if !white && self.objects_left > 0 && self.draw_mixed_raster(key, &r, transform, cs) {
                     return;
                 }
+                // Its decoded pixels, without a soft mask that is kept apart, have a key of their own.
+                let apart = self.keeps_soft_mask_apart(st);
+                let raster_key = key ^ if apart { SOFT_MASK_KEY } else { 0 };
                 // Drawn before: the image is there already, so its pixels aren't converted again.
                 if !transfer
                     && !ambiguous
-                    && let Some(sf) = self.raster_scales.get(&key).copied().filter(|_| self.image_keys.contains_key(&key))
+                    && let Some(sf) = self.raster_scales.get(&raster_key).copied().filter(|_| self.image_keys.contains_key(&raster_key))
                 {
+                    let mask = if apart { self.placed_alpha_mask(raster_key ^ ALPHA_KEY, w, h, transform) } else { None };
                     let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
-                    self.add_image(key, || None, xf);
+                    self.add_image_masked(raster_key, || None, xf, mask, None, false);
                     return;
                 }
                 // CMYK images keep their samples (read once per image).
@@ -614,52 +692,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.jpeg_keys.insert(key);
                     return self.add_image_masked(key, || jpeg.map(|blob| (blob, w, h)), transform, mask, None, false);
                 }
-                // RGB samples, or RGBA when the image has an alpha channel or is drawn white. A
-                // DeviceGray image keeps one gray channel (with its alpha), so it stays a grayscale
-                // image: the interpreter gives 8-bit samples with the default or inverted Decode
-                // array as gray, and other depths and Decode arrays as RGB, kept as RGB when a
-                // transfer function tints the grays.
-                let gray_space = !white && crate::import_image::device_gray(st);
-                let mut decoded: Option<(Decoded, ChannelLayout)> = None;
-                r.with_rgba(
-                    |img, alpha| {
-                        let (w, h, sf) = (img.width(), img.height(), img.scale_factors());
-                        let (data, gray) = match img {
-                            ImageData::Luma(d) => (d.data, true),
-                            ImageData::Rgb(d) => match gray_space.then(|| crate::import_image::neutral_levels(&d.data)).flatten() {
-                                Some(levels) => (levels, true),
-                                None => (d.data, false),
-                            },
-                        };
-                        let px = match alpha {
-                            _ if white => {
-                                let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
-                                (a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(), ChannelLayout::Rgba)
-                            }
-                            // An opaque image's samples are encoded as they are.
-                            None => (data, if gray { ChannelLayout::Gray } else { ChannelLayout::Rgb }),
-                            Some(a) => {
-                                let a = resize_alpha(&a, w, h);
-                                if gray {
-                                    (data.iter().zip(a).flat_map(|(g, a)| [*g, a]).collect(), ChannelLayout::GrayA)
-                                } else {
-                                    (data.as_chunks::<3>().0.iter().zip(a).flat_map(|(c, a)| [c[0], c[1], c[2], a]).collect(), ChannelLayout::Rgba)
-                                }
-                            }
-                        };
-                        decoded = Some(((px.0, w, h, sf), px.1));
-                    },
-                    None,
-                );
-                let Some(((px, w, h, sf), layout)) = decoded else {
-                    self.warn("an image could not be decoded and was skipped");
-                    return;
-                };
-                let key =
-                    if transfer || ambiguous { crate::import_scan::hash128(&(key, &px, w, h, sf.0.to_bits(), sf.1.to_bits(), layout)) } else { key };
-                self.raster_scales.insert(key, sf);
-                let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
-                self.add_image(key, || samples_png(px, w, h, layout).map(|png| (ImageBlob::new("image/png", png), w, h)), xf);
+                self.draw_decoded(&r, raster_key, transfer || ambiguous, apart, transform);
             }
             Image::Stencil(s) => {
                 let white = self.white_images;

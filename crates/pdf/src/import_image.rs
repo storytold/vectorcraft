@@ -714,6 +714,14 @@ pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
     d.contains_key(b"SMask") || d.contains_key(b"Mask") || d.get::<u8>(b"SMaskInData").is_some_and(|v| v != 0)
 }
 
+/// Is the transparency of the image ([`has_mask`]) an explicit mask or a color key, which bound its shape
+/// (ISO 32000-1, 11.6.4.2)? A soft mask, which the interpreter reads in their place when there is one, is
+/// an opacity unless the graphics state sets `/AIS` (11.6.4.3), which the reader does not report.
+pub(crate) fn mask_is_shape(st: &Stream<'_>) -> bool {
+    let d = st.dict();
+    d.contains_key(b"Mask") && d.get::<Stream<'_>>(b"SMask").is_none() && d.get::<u8>(b"SMaskInData") != Some(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{neutral_levels, samples_fit};
