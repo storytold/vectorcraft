@@ -36,10 +36,12 @@ use vectorcraft_render::{AntiAlias, RenderOptions};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
+mod lost;
 mod masks;
 mod report;
 mod shadow_cache;
 mod spots;
+pub(super) use lost::{LostImages, any_undecodable};
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
 
@@ -1507,10 +1509,8 @@ pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::P
 }
 
 /// [`flatten_raster_effects`], or [`flatten_raster_effects_for_print`] with the settings `print`,
-/// with the images that failed to decode in the effects of each object that lost any, and the
-/// images that staging makes for later effects. A piece the flattening makes is listed as the
-/// innermost object of `doc` around it.
-pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, RasterImageNotes) {
+/// with the images that failed to decode in the effects.
+pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
     let mut report = FlattenReport::new(Which::All, doc);
@@ -1518,19 +1518,20 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
         report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
     }
     let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
-    let flat = match masked {
+    match masked {
         Some((masked, names)) => {
             report.mask_definitions = names;
-            flatten(&masked, &mut report)
+            flatten_noting(&masked, &mut report)
         }
-        None => flatten(doc, &mut report),
-    };
-    (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
+        None => flatten_noting(doc, &mut report),
+    }
 }
 
-pub(super) struct RasterImageNotes {
-    pub lost: Vec<(NodeId, vectorcraft_render::DecodeFailures)>,
-    pub staged_images: Vec<ImageBlob>,
+/// [`flatten`], with the images that failed to decode in the effects it drew.
+fn flatten_noting(doc: &Document, report: &mut FlattenReport) -> (Option<Document>, LostImages) {
+    let before = vectorcraft_render::decode_failures();
+    let flat = flatten(doc, report);
+    (flat, LostImages::take(report, before))
 }
 
 #[cfg(test)]
@@ -1549,15 +1550,21 @@ pub fn flatten_pixel_effects(doc: &Document) -> Option<Document> {
 /// [`flatten_pixel_effects`] for SVG that has filters (`filters`) or not (SVG Tiny 1.2): without
 /// them an SVG filter (Effect › SVG Filters) also makes its object an image.
 pub fn flatten_pixel_effects_for(doc: &Document, filters: bool) -> Option<Document> {
-    flatten(doc, &mut FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc))
+    flatten_pixel_effects_noting(doc, filters).0
 }
 
-/// SVG Images: Link still uses saved pixels when effects turn artwork into generated images.
-pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> (Option<Document>, Option<report::SvgPreviews>) {
+/// [`flatten_pixel_effects_for`], with the images that failed to decode in the effects.
+pub(super) fn flatten_pixel_effects_noting(doc: &Document, filters: bool) -> (Option<Document>, LostImages) {
+    flatten_noting(doc, &mut FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc))
+}
+
+/// [`flatten_pixel_effects_noting`] for SVG Images: Link, which still uses saved pixels when effects
+/// turn artwork into generated images: with those previews.
+pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> (Option<Document>, Option<report::SvgPreviews>, LostImages) {
     let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
     report.track_svg_previews(doc);
-    let flat = flatten(doc, &mut report);
-    (flat, report.svg_previews)
+    let (flat, lost) = flatten_noting(doc, &mut report);
+    (flat, report.svg_previews, lost)
 }
 
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
@@ -1635,11 +1642,19 @@ pub fn export_pdf_with_report(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
+    export_pdf_noting(doc, opts).map(|(r, _)| r)
+}
+
+/// [`export_pdf_with_report`], with the images that failed to decode in the raster effects.
+pub(super) fn export_pdf_noting(
+    doc: &Document,
+    opts: &vectorcraft_pdf::PdfOptions,
+) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
     let mut report = FlattenReport::new(Which::All, doc);
     // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
     report.png_compression = PngCompression::Fast;
     report.shadow_cache = Some(ShadowCache::new());
-    let (flat, fallback) = effects::stroke::with_lobe_fallback(|| flatten(doc, &mut report));
+    let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(|| flatten_noting(doc, &mut report));
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let mut exported = vectorcraft_pdf::export_with_report(flat.as_ref().unwrap_or(doc), opts)?;
@@ -1648,7 +1663,7 @@ pub fn export_pdf_with_report(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    Ok(exported)
+    Ok((exported, lost))
 }
 
 #[cfg(test)]

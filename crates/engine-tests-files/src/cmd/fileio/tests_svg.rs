@@ -212,6 +212,65 @@ fn linked_images_are_written_next_to_the_svg() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Radial Blur is an image in an SVG, made for every artboard. One that lacks a damaged image gives
+/// the note raster exports give, once, only in a file that shows it. A blur that SVG draws itself
+/// keeps the damaged image as it is stored and gives no note.
+#[test]
+fn svg_notes_an_image_missing_from_an_effect_made_into_an_image() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let live = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 26, 13);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    super::tests_pdf::image_in_effect(&mut s, live, (boards[0].x0 + 100.0, boards[0].y0 + 20.0), &blur);
+    let made = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 30, 15);
+    let radial = json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    super::tests_pdf::image_in_effect(&mut s, made, (boards[1].x0 + 80.0, boards[1].y0 + 30.0), &radial);
+    let dir = tmp_dir("lost-in-effect");
+    let path = dir.join("pic.svg").to_string_lossy().to_string();
+    for (pick, count) in [
+        (json!({"artboard": 0}), 0),
+        (json!({"artboard": 1}), 1),
+        (json!({"artboard": 0, "images": "link"}), 0),
+        (json!({"artboard": 1, "images": "link"}), 1),
+        (json!({"useArtboards": false}), 1),
+    ] {
+        let mut p = pick;
+        p["path"] = json!(path);
+        let r = s.execute("document.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count(), count, "{p}: {}", r["warnings"]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The room around an effect's image holds only the background, whether the image in the effect
+/// decodes or not. A file that shows nothing but that room holds the effect's image and gives no
+/// note. Moved over the artboard, the same art gives one.
+#[test]
+fn an_effect_whose_padding_alone_reaches_the_artboard_gives_no_missing_image_note() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72, "background": "white", "clippingMask": false, "addAround": 20})).unwrap();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 30, 15);
+    let radial = json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    let group = super::tests_pdf::image_in_effect(&mut s, cut, (board.x1 + 12.0, board.y0 + 30.0), &radial);
+    let dir = tmp_dir("padding-only");
+    for (dx, count) in [(0.0, 0), (-30.0, 1)] {
+        s.execute("object.move", &json!({"ids": [group], "dx": dx, "dy": 0.0})).unwrap();
+        for format in ["svg", "emf"] {
+            let path = dir.join(format!("pic.{format}"));
+            let r = s.execute("document.export", &json!({"artboard": 0, "path": path.to_string_lossy()})).unwrap();
+            let notes = r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count();
+            assert_eq!(notes, count, "{format} moved by {dx}: {}", r["warnings"]);
+        }
+        assert!(std::fs::read_to_string(dir.join("pic.svg")).unwrap().contains("<image"), "the effect's image, moved by {dx}");
+        let emf = super::tests_metafile::emf_kinds(&std::fs::read(dir.join("pic.emf")).unwrap());
+        assert!(emf.iter().any(|k| matches!(k, 81 | 114)), "the effect's image in the EMF, moved by {dx}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn preserve_editing_reopens_the_native_document() {
     let mut s = session(2);
