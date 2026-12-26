@@ -2417,11 +2417,8 @@ impl TextDoc {
     pub(in crate::ai_editing) fn section(&self, doc: &Document) -> String {
         let mut bytes = vec![];
         let stories: Vec<V> = self.stories.iter().enumerate().map(|(i, story)| self.written_story(i, story)).collect();
-        let root: Vec<(u32, V)> = vec![
-            (98, dict(vec![(0, V::Int(i64::from(STREAM_VERSION)))])),
-            (0, self.resources(&stories)),
-            (1, self.objects(doc, stories)),
-        ];
+        let root: Vec<(u32, V)> =
+            vec![(98, dict(vec![(0, V::Int(i64::from(STREAM_VERSION)))])), (0, self.resources(&stories)), (1, self.objects(doc, stories))];
         for (i, (k, v)) in root.iter().enumerate() {
             if i > 0 {
                 bytes.push(b' ');
