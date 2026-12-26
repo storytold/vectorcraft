@@ -4131,8 +4131,9 @@ fn a_live_objects_copies_past_the_budget_each_keep_their_shadow() {
 
 /// A live object without a raster effect before its copies draws them as the plain group does, with a
 /// shadow listed after the Transform effect once around them. One whose Transform effect makes no
-/// copies, or that has a linked opacity mask or a Rasterize effect before the copies, keeps its shadow
-/// around all of its art.
+/// copies, or that has a linked opacity mask, visible Crop Marks or Vector Halftone, or a visible
+/// Rasterize effect or color adjustment before the copies, keeps its shadow around all of its art.
+/// Hidden ones do not count.
 #[test]
 fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_around_them() {
     let copied = || transform(json!({"moveH": 100, "copies": 1}));
@@ -4143,10 +4144,15 @@ fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_aroun
         let (got, want) = (art.geometric_bounds().unwrap(), crate::evaluate_container(None, &expanded(&n)).unwrap().geometric_bounds().unwrap());
         assert!(rects_close(&[got], &[want]), "{kind}: {got:?}, the group {want:?}");
     }
-    let image = fx("rasterize", json!({}));
-    for effects in [vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100}))], vec![shadow(10.0, 0.0, 0.0), image, copied()]] {
-        for (kind, n) in live_objects("without-raster-effects", &effects) {
-            assert!(!crate::copies_carry_raster(&n), "{kind} {effects:?}");
+    for (kind, n) in live_objects("without-raster-effects", &[shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100}))]) {
+        assert!(!crate::copies_carry_raster(&n), "{kind}, no copies");
+    }
+    for id in ["rasterize", "adjust.brightnessContrast", crate::CROP_MARKS, crate::addons::halftone::HALFTONE] {
+        for visible in [true, false] {
+            let other = Effect { visible, ..fx(id, json!({})) };
+            for (kind, n) in live_objects("without-raster-effects", &[shadow(10.0, 0.0, 0.0), other, copied()]) {
+                assert_eq!(crate::copies_carry_raster(&n), !visible, "{kind}, {id}, visible {visible}");
+            }
         }
     }
     for (kind, mut n) in live_objects("without-raster-effects", &[shadow(10.0, 0.0, 0.0), copied()]) {

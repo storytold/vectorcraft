@@ -1022,26 +1022,25 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
         // As [`cull_bounds_in`] measures them, without the object's own raster effects: the
         // reshaped art (type's outlines, and an image and the paths of its own fills and strokes,
         // measured one by one with the effects of those fills and strokes), grown by how far the
-        // effects in a symbol's art and a live object's content paint past it.
+        // effects in a symbol's art and a live object's content paint past it. The copies of a live
+        // object that carry its raster effects are measured one by one with all the effects in them,
+        // so they are not grown.
         _ if has_object_fx(n) => {
             let symbol = match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| dynamic_art(&s.art, n)),
                 _ => None,
             };
             let reshaped = effects::measuring_three_d_members(|| effects::reshape(Some(symbols.document()), n, symbol.as_ref()));
+            let copied = vectorcraft_doc::live::is_live(n) && effects::copies_carry_raster(n);
             let art = match &reshaped {
                 Some(r) if has_instance_row_effects(n) => instance_piece_bounds(symbols, r, true),
-                // Each copy of a live object that carries its raster effects is measured with them too.
-                Some(r)
-                    if matches!(n.kind, NodeKind::Text(_))
-                        || (matches!(n.kind, NodeKind::Image(_)) && !r.clips())
-                        || (vectorcraft_doc::live::is_live(n) && effects::copies_carry_raster(n)) =>
-                {
+                Some(r) if matches!(n.kind, NodeKind::Text(_)) || (matches!(n.kind, NodeKind::Image(_)) && !r.clips()) || copied => {
                     r.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c)))
                 }
                 Some(r) => r.visual_bounds_with(symbols),
                 None => None,
             };
+            let whole = copied && art.is_some();
             let type_art = piece.unwrap_or(TypeArt::Live);
             // Without reshaped art, a blend's steps and a repeat's copies are measured where they are
             // placed, each with its own effects.
@@ -1053,11 +1052,11 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
                 // The type in the art of the symbol instances in the reshaped art is not outlined.
                 Some(r) => {
                     let bent = if type_art == TypeArt::Bent { type_rows_reach(symbols, n, true, false) } else { 0.0 };
-                    (reshaped_art_effects_reach(symbols, n, r, false) + bent).max(letters_past(symbols, r, piece))
+                    if whole { bent } else { (reshaped_art_effects_reach(symbols, n, r, false) + bent).max(letters_past(symbols, r, piece)) }
                 }
                 None => outlined_art_effects_reach(symbols, n, false, type_art).max(letters_past(symbols, n, piece)),
             };
-            let a = a.max(live_content_reach(symbols, n, false, type_art));
+            let a = if whole { a } else { a.max(live_content_reach(symbols, n, false, type_art)) };
             let grown = grown_by_content(n, reshaped.as_ref(), b, a, |c| painted_reach(symbols, c));
             let letters = if piece.is_none() { letters_box(symbols, reshaped.as_ref().unwrap_or(n)) } else { None };
             craft_geom::union_opt(craft_geom::union_opt(Some(grown), placed), letters)
@@ -2089,12 +2088,12 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     // Copies that each carry the raster effects listed before their Transform effect reach
     // as far as each copy's raster effects paint, and the raster effects after it spread
     // them all: the art and each copy in it are groups with those raster effects, measured
-    // with their reach ([`effects::has_container_appearance`]).
+    // with their reach ([`effects::has_container_appearance`]). That holds the effects in what a
+    // live object shows too, and the objects in its copies leave the room for their brush art.
     if effects::copies_carry_raster(n)
         && let Some(r) = &reshaped
     {
-        let a = live_content_reach(symbols, n, culls, TypeArt::Live);
-        return cull_bounds_in(symbols, r, after_reshape, false, painted_results, work).map(|b| b.inflate(a, a));
+        return cull_bounds_in(symbols, r, after_reshape, vectorcraft_doc::live::is_live(n), painted_results, work);
     }
     // Its art as it is, the effects inside it included, under the object's own raster effects.
     if reshaped.is_none()

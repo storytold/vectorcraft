@@ -561,6 +561,41 @@ fn each_copy_of_a_live_object_is_measured_with_its_own_shadow() {
     }
 }
 
+/// An image on white around the copies of a live object holds the shadow of an object in it once, with
+/// the shadow that each copy carries, as around the plain group the live object expands to. The object
+/// in it is a square with a shadow, or a symbol instance with one. The room culling takes is that of
+/// the group too.
+#[test]
+fn an_image_on_white_around_a_live_objects_copies_holds_its_members_shadows_once() {
+    let copies = [shadow(40.0, 0.0), effect("distort.transform", json!({"moveV": 60, "copies": 1}))];
+    let image: Vec<Effect> = copies.iter().cloned().chain([rasterize(true, false, 0.0)]).collect();
+    let below = [shadow(0.0, 60.0)];
+    let of_instance = |d: &mut Document, dx: f64| {
+        let art = square(d, 150.0 + dx, 150.0, 20.0);
+        with(instance(d, art, Affine::IDENTITY), &below)
+    };
+    let on_square = member_square(&below);
+    let members: [(&str, &dyn Fn(&mut Document, f64) -> Node); 2] = [("a square", &on_square), ("an instance", &of_instance)];
+    for (held, member) in members {
+        for kind in ["blend", "grid", "envelope"] {
+            let what = format!("{held} in a {kind}");
+            let mut d = doc();
+            let live = live_object(&mut d, kind, member);
+            let group = effects::expanded_live_group(Some(&d), &live);
+            let symbols = d.symbol_boxes();
+            let area = |n: &Node| crate::fx::drawn_outline(&symbols, &with(n.clone(), &image)).unwrap().0.bounding_box();
+            let (got, want) = (area(&live), area(&group));
+            assert!(near(got, want, 1.5), "{what}: the image {got:?}, around the group {want:?}");
+            if (held, kind) == ("a square", "envelope") {
+                assert!(near(got, Rect::new(150.0, 150.0, 210.0, 290.0), 1.5), "{what}: the image {got:?}");
+            }
+            let room = |n: &Node| crate::fx::cull_bounds(&symbols, &with(n.clone(), &copies)).unwrap();
+            let (got, want) = (room(&live), room(&group));
+            assert!(near(got, want, 1.5), "{what}: culled by {got:?}, the group by {want:?}");
+        }
+    }
+}
+
 /// The outline of an image on white around copied solids holds the shadow of each copy once.
 #[test]
 fn an_image_on_white_around_copied_solids_holds_each_shadow_once() {

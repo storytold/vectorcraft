@@ -8602,9 +8602,11 @@ opacity masks and inline graphics in type do not change the areas.
 
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
 in the plain group Object › Expand makes. The group's raster effects draw around all of that art, but each copy that a
-Transform effect makes carries the ones listed before that effect, unless the group has a linked opacity mask, Crop
-Marks, Vector Halftone or a live-effect plug-in that paints, or a visible Rasterize effect also listed before that
-Transform effect. The overlap areas are found before the group's own effects, so `at` and `area`, and the
+Transform effect makes carries the ones listed before that effect, unless the group has a linked opacity mask, visible
+Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that paints, or a visible Rasterize effect or
+color adjustment, such as Brightness/Contrast, also listed before that Transform effect. Expand Appearance and vector
+exports apply color adjustments first, so an adjustment alone does not keep those effects around all the copies there. The
+overlap areas are found before the group's own effects, so `at` and `area`, and the
 Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
 and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
 values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
