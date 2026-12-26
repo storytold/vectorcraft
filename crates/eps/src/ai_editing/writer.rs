@@ -6,13 +6,16 @@ use std::fmt::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, PathData, Shape, SubPath, shapes};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Shape, SubPath, shapes};
 use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
-use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
-use vectorcraft_effects::stroke;
+use vectorcraft_doc::{
+    AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, PatternDef, StandIn, StrokeLayer, TextWrap,
+};
+use vectorcraft_effects::{TileWork, TileWriter, stroke};
+use vectorcraft_eps_read::ai_editing::PATTERN_SPACE_KEY;
 
 use crate::ai_ops::{self, unit};
 use crate::ps;
@@ -58,13 +61,14 @@ pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
 pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
-pub(super) use styles::{OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
+pub(super) use styles::{
+    OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
+};
 pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
 pub(super) use variables::marked_objects;
 
 #[cfg(test)]
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
-pub(crate) use images::OPAQUE_INK_KEY;
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
@@ -78,7 +82,6 @@ pub(super) use paints::{
 };
 #[cfg(test)]
 pub(super) use styles::EARLIER_WARPS;
-pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_GUIDES};
 pub(super) use symbols::{outlined_stroke, redrawn};
@@ -94,9 +97,11 @@ pub(super) const MAX_NEST: u32 = 8;
 
 pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
+pub(super) const PATTERN_DETAIL: &str =
+    "pattern fills whose tiles would take the editing data for other apps past 10,000,000 objects and points are written there as one color";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
 pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns that can't be written as patterns or placed, lie at more than one place or are moved by an effect, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic and Art brushes the Brushes panel is written without or that a stroke has other settings for, Art brushes that scale their art proportionately, whose art doesn't bend along a path, is too thin or too hidden to compare or is more than the reader draws, or that are on type with effects, gradients, patterns, dashes, arrowheads, width profiles the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps, gradients on strokes in version 14 and 15 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns that can't be written as patterns or placed, lie at more than one place or are moved by an effect, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic and Art brushes the Brushes panel is written without or that a stroke has other settings for, Art brushes that scale their art proportionately, whose art doesn't bend along a path, is too thin or too hidden to compare or is more than the reader draws, or that are on type with effects, gradients, patterns, dashes, arrowheads, width profiles the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps, gradients on strokes in version 14 and 15 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -105,8 +110,7 @@ pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
-pub(super) const SERIES_PAINT: &str =
-    "the fill and stroke kept for graph series that are drawn with a graph design are left out of the editing data for other apps";
+pub(super) const SERIES_PAINT: &str = "some fills or strokes kept for graph series are left out of the editing data for other apps";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const MASKED_SUBLAYERS: &str = "sublayers of layers with opacity masks are written as groups, without the color and the Template, Preview, Print and Dim Images settings that only layers have, in the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
@@ -212,6 +216,9 @@ struct Charges {
     symbol_nodes: u64,
     kept_objects: usize,
     kept_symbol_nodes: u64,
+    /// What [`Writer::tile_work`] had left, and what the definitions written had taken of it.
+    tile_work: usize,
+    kept_tile_work: usize,
     copied_anchors: usize,
     kept_copied_anchors: usize,
     left_out: usize,
@@ -411,6 +418,10 @@ pub(super) struct Writer<'a> {
     definition_objects: usize,
     /// The objects of symbol art in those definitions ([`Self::symbol_nodes`]).
     definition_symbol_nodes: u64,
+    /// What the pattern tiles written one by one may still hold.
+    pub(super) tile_work: TileWork,
+    /// What the tiles in those definitions took of it.
+    definition_tile_work: usize,
     /// The objects in those definitions written with the graphic style they are linked to.
     definition_links: usize,
     /// The reader's work comparing the colors of the brushed paths in those definitions.
@@ -507,10 +518,11 @@ pub(super) struct Writer<'a> {
     sublayers_grouped: Option<u32>,
     /// The layers and objects bound to variables so far, in the order they are written: each one's
     /// id ([`Self::bound_id`]), its XML id and the variables it is bound to
-    /// ([`Self::bound_variables`]).
+    /// ([`Self::bound_variables`]), or no variables for a copy of bound type that is written as its
+    /// outlines ([`Self::note_outlined_copy`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
-    /// The objects in the group that their Crop Marks make, each with the id the group took from it
-    /// ([`variables::marked_objects`]).
+    /// The objects in a group that their Crop Marks, a Transform or the effects of their frame make,
+    /// each with the id the group took from it ([`variables::marked_objects`]).
     pub(super) marked: HashMap<NodeId, NodeId>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
@@ -890,6 +902,8 @@ impl<'a> Writer<'a> {
             definition_symbol_nodes: 0,
             definition_freeform_patches: 0,
             definition_piece_stops: 0,
+            tile_work: TileWork::default(),
+            definition_tile_work: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
             last_colorized: None,
@@ -1004,6 +1018,8 @@ impl<'a> Writer<'a> {
             symbol_nodes: self.symbol_nodes,
             kept_objects: self.definition_objects,
             kept_symbol_nodes: self.definition_symbol_nodes,
+            tile_work: self.tile_work.left(),
+            kept_tile_work: self.definition_tile_work,
             copied_anchors: self.copied_anchors,
             kept_copied_anchors: self.definition_copied_anchors,
             left_out: self.left_out,
@@ -1091,6 +1107,7 @@ impl<'a> Writer<'a> {
     fn keep_since(&mut self, c: Charges) {
         self.definition_objects = c.kept_objects + (self.objects - c.objects);
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
+        self.definition_tile_work = c.kept_tile_work + (c.tile_work - self.tile_work.left());
         self.definition_copied_anchors = c.kept_copied_anchors + (self.copied_anchors - c.copied_anchors);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.styles.keep_uses(c.styled);
@@ -1108,19 +1125,21 @@ impl<'a> Writer<'a> {
         self.mesh_order.truncate(c.meshes);
     }
 
-    /// Art written since `c` as `lines` is not used: the objects, symbol art and anchors of copies
-    /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
-    /// written with a style, the reader's work comparing the colors of brushed paths
-    /// ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`]),
-    /// and the document's own meshes ([`Self::own_meshes`]) are given back, except those of the
-    /// definitions written since, and the images `lines` marks are emptied (the others keep their
-    /// indices) and no longer count in [`Self::payload_bytes`]. An image whose whole copies are all
-    /// among them is no longer written whole ([`Self::whole_images`]), nor one whose previews are as a
-    /// placed file ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
+    /// Art written since `c` as `lines` is not used: the objects, symbol art, pattern tiles and
+    /// anchors of copies charged since, the mesh patches and piece stops its gradients used, the
+    /// objects counted as written with a style, the reader's work comparing the
+    /// colors of brushed paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`],
+    /// [`Self::copies_left`]), and the document's own meshes ([`Self::own_meshes`]) are given back,
+    /// except those of the definitions written since, and the images `lines` marks are emptied (the
+    /// others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose whole
+    /// copies are all among them is no longer written whole ([`Self::whole_images`]), nor one whose
+    /// previews are as a placed file ([`Self::placed_images`]). The warnings of
+    /// [`Self::note_undistorted`] and
     /// [`Self::check_left`] go when no Repeater or image they are about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
+        self.tile_work.give_back(c.tile_work - (self.definition_tile_work - c.kept_tile_work));
         self.copied_anchors = c.copied_anchors + (self.definition_copied_anchors - c.kept_copied_anchors);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.styles.take_back_uses(c.styled);
@@ -1784,6 +1803,11 @@ impl<'a> Writer<'a> {
             self.color(&st.fill, false);
             (std::mem::replace(&mut self.body, body), crate::legacy_ai::font_line(st))
         });
+        records.paint_series(|p, stroke| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, stroke);
+            std::mem::replace(&mut self.body, body)
+        });
         let Some((definitions, objects)) = self.design_texts(&records.designs) else {
             self.designs.give_back(&records);
             return None;
@@ -1963,6 +1987,7 @@ impl<'a> Writer<'a> {
         let placed = std::mem::take(&mut self.placed);
         let typed = std::mem::take(&mut self.typed);
         let graphed = std::mem::take(&mut self.graphed);
+        self.note_outlined_copy(n, typed);
         let bound = match self.lent_bound.take_if(|(id, _)| *id == n.id) {
             Some((_, names)) => names,
             None => self.bound_variables(n, placed, typed, graphed),
@@ -2662,21 +2687,22 @@ impl<'a> Writer<'a> {
     }
 
     /// Fill `path` as `f` does with one paint for its pattern `def`, whose tiles aren't written, as
-    /// `warning` says ([`vectorcraft_doc::PatternDef::stand_in_paint`]).
-    fn one_paint_pattern(&mut self, path: &PathData, rule: FillRule, f: &FillLayer, def: &vectorcraft_doc::PatternDef, xy: Xy, warning: &str) {
+    /// `warning` says ([`PatternDef::stand_in_paint`]), gray for art without a color to take. For art
+    /// that paints nothing the path is written without paint, which keeps its name and other settings.
+    fn one_paint_pattern(&mut self, path: &PathData, rule: FillRule, f: &FillLayer, def: &PatternDef, xy: Xy, warning: &str) {
         let doc = self.doc;
         let brushes = vectorcraft_brush::BrushLookup::default();
         let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
-        let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
-            found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
-        if paint.is_none() {
-            return;
+        let found = found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))));
+        if found.paint.is_none() {
+            return self.path_object(path, rule, None, None, xy);
         }
         self.warn(warning);
-        // The tiles of an opaque Normal fill blend with what is below as their art does.
-        let blend = if xy.blend == BlendMode::Normal && xy.opacity >= 1.0 { blend } else { xy.blend };
-        let flat = FillLayer { paint, overprint: f.overprint || overprint, ..f.clone() };
-        self.path_object(path, rule, Some(&flat), None, Xy { blend, opacity: xy.opacity * opacity, ..xy });
+        // The tiles of an opaque Normal fill blend with what is below as their art does, unless the fill
+        // is a group of its own.
+        let blend = if xy.blend == BlendMode::Normal && xy.opacity >= 1.0 && !xy.isolate { found.blend } else { xy.blend };
+        let xy = Xy { blend, opacity: opacity(xy.opacity * found.opacity), ..xy };
+        self.path_object(path, rule, Some(&FillLayer { paint: found.paint, overprint: f.overprint || found.overprint, ..f.clone() }), None, xy);
     }
 
     /// A fill as an object of its own, of transparency `xy`: a color, a placed gradient or a
@@ -2713,6 +2739,9 @@ impl<'a> Writer<'a> {
                     return;
                 }
                 let Some(anchors) = self.copy_in_room(def.art.iter().map(|a| &**a), true) else { return };
+                if !self.tiles_fit(def, offsets.len()) {
+                    return self.one_paint_pattern(path, rule, f, def, xy, PATTERN_DETAIL);
+                }
                 let state = self.state;
                 if !self.open_group("u") {
                     return;
@@ -2799,6 +2828,31 @@ impl<'a> Writer<'a> {
             }
             Paint::None => {}
         }
+    }
+
+    /// Whether the data has room for `count` tiles of `def` written one by one ([`TileWork::reserve`]).
+    /// They are cut to the shape they fill, so their type and strokes are written as outlines. The
+    /// strokes in opacity masks, which may be written as lines, count as outlines too.
+    fn tiles_fit(&mut self, def: &PatternDef, count: usize) -> bool {
+        let writer = TileWriter {
+            hidden: true,
+            masks: true,
+            disabled_masks: true,
+            type_outlines: true,
+            inline_depth: MAX_NEST,
+            clear: true,
+            guides: true,
+            stroke_outlines: true,
+            ..TileWriter::default()
+        };
+        let doc = self.doc;
+        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (name, path) = (st.brush.as_deref()?, path?);
+            let brush = brushes.iter().find(|b| b.name == name)?;
+            Some(vectorcraft_brush::stroke_pieces_within(doc, brush, path, st, left))
+        };
+        self.tile_work.reserve(doc, def, count, writer, &mut art)
     }
 
     /// A path object of transparency `xy` painted with `fill` (a color) and `stroke` (a plain line

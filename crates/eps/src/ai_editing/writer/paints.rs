@@ -390,6 +390,18 @@ fn written_radial(kind: GradientKind) -> bool {
     matches!(kind, GradientKind::Radial | GradientKind::Diamond)
 }
 
+/// The size in points under which the 4 decimals a gradient's place is written with (`Xm`, or a
+/// radial one's `Bm`, which the reader takes over `Bg`'s numbers; [`Writer::instance`]) can lose it.
+const SMALLEST_PLACE: f64 = 1e-3;
+
+/// Is gradient `g`, placed on `bounds`, long enough, and one written as a radial gradient also wide
+/// enough across its vector, for the reader to place it as it is written?
+pub(super) fn keeps_its_place(g: &GradientPaint, bounds: Rect) -> bool {
+    let geom = g.resolve(bounds);
+    let length = geom.length();
+    length >= SMALLEST_PLACE && (!written_radial(g.gradient.kind) || length * geom.aspect >= SMALLEST_PLACE)
+}
+
 /// The first name of `Gradient`, `Gradient 2`, `Gradient 3`, … numbered `next` or higher for
 /// which `taken` returns false (`Gradient` is number 1); `next` is set past it.
 pub(in crate::ai_editing) fn free_gradient_name(next: &mut u64, mut taken: impl FnMut(&str) -> bool) -> String {
@@ -500,6 +512,7 @@ impl Writer<'_> {
         // No definition written since `mark` stays: nothing it was charged is kept.
         self.definition_objects = mark.charges.kept_objects;
         self.definition_symbol_nodes = mark.charges.kept_symbol_nodes;
+        self.definition_tile_work = mark.charges.kept_tile_work;
         self.definition_copied_anchors = mark.charges.kept_copied_anchors;
         self.definition_links = mark.charges.kept_links;
         self.styles.forget_uses(mark.charges.styled);
@@ -1920,6 +1933,28 @@ mod tests {
             assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 4 * all + 1), (true, all));
             assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 4 * all), (false, all));
             assert_eq!(checked_copying(&tile, MAX_TILE_COPIED, 20), (false, 5));
+        }
+    }
+
+    /// A definition taken back gives back the room that the tiles in its art took, so that writing it
+    /// again has as much.
+    #[test]
+    fn a_definition_taken_back_gives_back_the_room_for_its_tiles() {
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let dots = PatternDef { tile, ..PatternDef::new("Dots", vec![Arc::new(dot())]) };
+        let fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let panel = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(fill, Paint::None, 0.0));
+        let panels = PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Panels", vec![Arc::new(panel)]) };
+        doc.patterns.extend([dots, panels]);
+        let mut w = Writer::new(&doc, Affine::FLIP_Y, (0.0, 0.0));
+        let room = w.tile_work.left();
+        for _ in 0..2 {
+            let mark = w.definitions_mark();
+            assert!(w.define_pattern("Panels"));
+            assert!(w.tile_work.left() < room);
+            w.definitions_rollback(mark);
+            assert_eq!(w.tile_work.left(), room);
         }
     }
 
