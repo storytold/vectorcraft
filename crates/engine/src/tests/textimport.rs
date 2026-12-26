@@ -755,6 +755,43 @@ fn docx_numbers_and_bullets_place_as_lists() {
     assert_eq!(indents, [(36.0, -18.0), (72.0, -18.0), (108.0, -18.0), (0.0, 0.0), (144.0, -18.0)]);
 }
 
+/// An RTF file's lists, from its list tables, place with the markers and indents of a Word
+/// document's: the third level's numbers end where the first line starts.
+#[test]
+fn rtf_numbers_and_bullets_place_as_lists() {
+    let level = |format: usize, jc: usize, indents: &str, text: &str| {
+        format!(r"{{\listlevel\levelnfc{format}\leveljc{jc}\levelfollow0\levelstartat1{{\leveltext{text};}}{{\levelnumbers;}}{indents}}}")
+    };
+    let levels = [
+        level(0, 0, r"\fi-360\li720", r"\'02\'00."),
+        level(23, 0, r"\f1\fi-360\li1440", r"\'01\u-3913 ?"),
+        level(2, 2, r"\fi-180\li2160", r"\'02\'02."),
+        level(23, 0, r"\f2\fi-360\li2880", r"\'01\u-3880 ?"),
+    ]
+    .concat();
+    let rtf = [
+        r"{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}{\f1\fcharset2 Symbol;}{\f2\fcharset2 Wingdings;}}{\*\listtable{\list",
+        &levels,
+        r"\listid7}}{\*\listoverridetable{\listoverride\listid7\listoverridecount0\ls1}}",
+        r"\pard{\listtext 1.\tab}\ls1\ilvl0 one\par\pard{\listtext\f1\'b7\tab}\ls1\ilvl1 dot\par",
+        r"\pard\ls1\ilvl2 third\par\pard\ls1\ilvl3 arrow\par\pard\ls1\ilvl0 two\par}",
+    ]
+    .concat();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "lists.rtf", "dataBase64": vectorcraft_format::base64_encode(rtf.as_bytes())})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = n.kind else { panic!("not type") };
+    assert_eq!(t.plain_text(), "one\ndot\nthird\narrow\ntwo", "the markers are not text");
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(markers, ["1.", "\u{2022}", "i.", "\u{2022}", "2."]);
+    let paras = t.paragraph_styles();
+    let indents: Vec<_> = paras.iter().map(|p| (p.laid_out_left_indent(), p.first_line_indent)).collect();
+    // The right-aligned third level hangs 9 pt in the document and 18 pt in the list.
+    assert_eq!(indents, [(36.0, -18.0), (72.0, -18.0), (108.0, -18.0), (144.0, -18.0), (36.0, -18.0)]);
+    assert_eq!(r["warnings"], json!(["the RTF file's list bullets from a symbol font that no list bullet is like were placed as dots"]));
+}
+
 #[test]
 fn docx_list_markers_without_a_list_of_their_own_place_as_text() {
     let indent = |left: u32, hanging: u32| format!(r#"<w:pPr><w:ind w:left="{left}" w:hanging="{hanging}"/></w:pPr>"#);
@@ -819,6 +856,30 @@ fn docx_list_markers_the_lists_have_no_like_of_place_with_warnings() {
 }
 
 #[test]
+fn docx_list_markers_that_are_left_out_give_no_warnings() {
+    let space = r#"<w:suff w:val="space"/>"#;
+    let numbering = list_definition(1, &[lvl(0, "chineseCounting", "%1)", space), lvl(1, "chineseCounting", "%2.", "")].concat());
+    let hidden = format!("<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>{}</w:p>", word_run("plain "));
+    let after = format!("<w:p>{}</w:p>", word_run("after"));
+    let empty = |level: usize| list_para(1, level, "", "");
+    let joined = |level: usize| hidden.clone() + &list_para(1, level, "", &word_run("joined"));
+    let cell = format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", empty(0));
+    for (body, text, told) in [
+        (empty(0), "\nafter", false),
+        (empty(1), "\nafter", false),
+        (joined(0), "plain joined\nafter", false),
+        // A list draws its number before the line, and an empty cell has its number as text.
+        (joined(1), "plain joined\nafter", true),
+        (cell, "1)\nafter", true),
+        (empty(0) + &list_para(1, 0, "", &word_run("x")), "\n2) x\nafter", true),
+    ] {
+        let (t, warnings) = placed_lists(&(body + &after), "", &numbering);
+        assert_eq!(t.plain_text(), text);
+        assert_eq!(warnings.to_string().contains("Arabic digits"), told, "{text:?}: {warnings}");
+    }
+}
+
+#[test]
 fn docx_symbol_bullets_are_read_in_the_font_of_their_level_or_paragraph_mark() {
     let symbol = r#"<w:rPr><w:rFonts w:ascii="Symbol"/></w:rPr>"#;
     let numbering = list_definition(1, &[lvl(0, "bullet", "\u{F0A7}", ""), lvl(1, "bullet", "\u{F0A7}", symbol)].concat());
@@ -846,6 +907,15 @@ fn docx_symbol_bullets_are_read_in_the_font_of_their_level_or_paragraph_mark() {
     let marked: Vec<_> = t.runs.iter().filter(|r| r.text.contains('\u{2713}')).map(|r| r.style.font_family.as_str()).collect();
     assert!(!marked.is_empty() && !marked.contains(&"Wingdings") && !marked.contains(&"Symbol"), "{marked:?}");
     assert!(!warnings.to_string().contains("dots"), "{warnings}");
+}
+
+#[test]
+fn docx_legal_numbering_writes_every_number_in_arabic_digits() {
+    let levels = [lvl(0, "upperRoman", "%1.", ""), lvl(1, "lowerRoman", "%1.%2.", "<w:isLgl/>"), lvl(2, "lowerLetter", "%3.", "<w:isLgl/>")];
+    let body: String = (0..3).map(|level| list_para(1, level, "", &word_run("x"))).collect();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &levels.concat()));
+    assert_eq!(t.plain_text(), "x\n1.1.\tx\nx");
+    assert_eq!(list_markers(&t), [Some("I.".to_string()), None, Some("1.".into())]);
 }
 
 #[test]

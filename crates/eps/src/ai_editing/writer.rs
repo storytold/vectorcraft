@@ -38,12 +38,12 @@ pub(super) use blends::BLENDS;
 pub(super) use blends::unbaked_blends;
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
-pub(super) use copies::instance_ids;
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,
     TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
+pub(super) use copies::{copied_anchor_limit, instance_ids};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
@@ -120,7 +120,7 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
-pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art past 4,000,000 anchor points and bytes of text in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
+pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points and bytes of text in all, and the names of the objects in copies of symbol, brush and pattern art past 4,000,000 bytes in all are left out of the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -1815,7 +1815,10 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, Affine::IDENTITY);
+            let doc = self.doc;
+            let expand = || vectorcraft_effects::expand_with_undistorted_copies(doc, n, written, Affine::IDENTITY);
+            let ((g, copies), made) = self.expanded_in_room(expand, |(g, _)| g);
+            self.take_made_copies(made);
             // Without a warning, `n` itself is in the data too, with what it shows.
             if warning.is_some() && self.warped_art.bent_in(self.doc, n) {
                 self.warn(WARPED_PATHS);

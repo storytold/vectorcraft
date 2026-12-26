@@ -7873,13 +7873,26 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
     blend_expand_with(keys, spec, None, None).unwrap_or_default()
 }
 
-/// Evaluate with an optional placement budget, charging each key and step before copying it.
-/// `counted`: the steps of this blend, when they are already counted and its keys charged.
+/// [`blend_expand_measured`] with each step counted as it is, its live objects not evaluated.
 pub(crate) fn blend_expand_with(
     keys: &[Arc<Node>],
     spec: &BlendSpec,
     counted: Option<CountedBlend>,
     reserve: Option<fn(usize) -> bool>,
+) -> Option<Vec<Node>> {
+    blend_expand_measured(keys, spec, counted, reserve, &|step| crate::live::drawn_anchors(step, &std::collections::HashSet::new()))
+}
+
+/// Evaluate with an optional placement budget, charging each key and step before copying it.
+/// `counted`: the steps of this blend, when they are already counted and its keys charged. Once a
+/// step has no room for the anchors that `held` counts in it ([`crate::live::with_copy_room`]), only
+/// the keys follow.
+pub(crate) fn blend_expand_measured(
+    keys: &[Arc<Node>],
+    spec: &BlendSpec,
+    counted: Option<CountedBlend>,
+    reserve: Option<fn(usize) -> bool>,
+    held: &dyn Fn(&Node) -> usize,
 ) -> Option<Vec<Node>> {
     if let Some(reserve) = reserve.filter(|_| counted.is_none())
         && !reserve(keys.iter().fold(0usize, |n, k| n.saturating_add(crate::live::placement_size(k))))
@@ -7895,6 +7908,8 @@ pub(crate) fn blend_expand_with(
     let mut out = Vec::new();
     let pair_count = counts.iter().take(k - 1).filter(|&&n| n > 0).count().max(1);
     let share = RING_WORK / pair_count;
+    let limited = crate::live::copy_room_limited();
+    let mut room = true;
     for (i, a) in keys.iter().enumerate() {
         let mut key = (**a).clone();
         if let Some(r) = &rail {
@@ -7903,7 +7918,7 @@ pub(crate) fn blend_expand_with(
         out.push(key);
         let Some(b) = keys.get(i + 1) else { break };
         let n = counts.get(i).copied().unwrap_or(0);
-        if n == 0 {
+        if n == 0 || !room {
             continue;
         }
         let prepared = pairs.remove(&i);
@@ -7923,6 +7938,10 @@ pub(crate) fn blend_expand_with(
             #[cfg(test)]
             EXPANDED_STEPS.with(|steps| steps.set(steps.get() + 1));
             let mut s = lerp.at_eased(t, tc);
+            room = !limited || crate::live::take_copy(|| held(&s));
+            if !room {
+                break;
+            }
             if let Some(r) = &rail {
                 r.place(&mut s, i, t);
             }
