@@ -122,6 +122,14 @@ impl TypePaint {
         matches!(self.kind, Kind::Gradient(_) | Kind::Read(Paint::Gradient(_)))
     }
 
+    /// The name of its pattern, when it is one.
+    pub(crate) fn pattern(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Read(Paint::Pattern { pattern, .. }) => Some(pattern),
+            _ => None,
+        }
+    }
+
     /// The size of a run's copy ([`copy_size`]), `None` when the style gives type no paint.
     fn size(&self) -> Option<usize> {
         *self.size.get_or_init(|| self.in_art().and_then(|p| copy_size(&p)))

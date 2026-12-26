@@ -770,7 +770,7 @@ impl Writer<'_> {
     /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
     /// more room than there was for it, or another definition has been written since
     /// ([`Self::still_short`]).
-    fn define_pattern(&mut self, name: &str) -> bool {
+    pub(super) fn define_pattern(&mut self, name: &str) -> bool {
         if !self.pattern_writable(name) {
             return false;
         }
@@ -824,7 +824,11 @@ impl Writer<'_> {
             // The tile's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.pattern_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
             (in_symbol, self.root_entries.take(), self.instance_entries.take(), self.block_start),
+            // Type in the tile isn't that of an envelope whose contents first use the pattern, nor is it
+            // the object painted with it.
+            (self.tile_level.replace(self.hidden + 1), self.contents_level.take(), std::mem::take(&mut self.typed), self.outlined),
         );
+        let (texts, typed) = (self.texts.written(), self.typed_definitions);
         // `Bg` places a gradient in a pattern's tile as on the canvas, mirrored top to bottom: its
         // placement is worked out in the tile's space turned y up.
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (Affine::FLIP_Y, self.tile_grad_space, Affine::FLIP_Y, usize::MAX);
@@ -863,6 +867,7 @@ impl Writer<'_> {
             self.block_end,
             (self.styled, self.mask_level),
             (self.in_symbol, self.root_entries, self.instance_entries, self.block_start),
+            (self.tile_level, self.contents_level, self.typed, self.outlined),
         ) = saved;
         let art = std::mem::replace(&mut self.body, art);
         self.defining.pop();
@@ -870,11 +875,13 @@ impl Writer<'_> {
             self.give_back(before, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            self.texts_back(texts, typed);
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
             return false;
         }
         self.keep_since(before);
+        self.typed_definitions += usize::from(self.texts.added_since(texts));
         if folded.is_some() {
             self.warn(super::PATTERN_FOLDED);
         }

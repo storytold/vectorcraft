@@ -239,13 +239,13 @@
 //! the first artboard's top-left corner. On the canvas ([`CANVAS_SIZE`] points square, y down) the
 //! artboards together are centered; each artboard's `RulerOrigin` is its top-left corner there, and
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
-//! loss a warning: type the text document can't hold (threaded in opacity masks or there with
-//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in pattern tiles,
-//! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
-//! and type on a path, inline graphics, ruby, gradient paint in a symbol's definition or an envelope's
-//! contents, paint of a pattern that can't be written as a pattern or of a gradient that can't be
+//! loss a warning: type the text document can't hold (threaded in opacity masks or pattern tiles or there with
+//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in a large canvas's
+//! pattern tiles and symbols, in patterns that an envelope distorts and in art cut to a clipping object, mirrored, turned or unevenly scaled area type
+//! and type on a path, inline graphics, ruby, gradient paint in a symbol's definition, a pattern's tile or an envelope's
+//! contents, pattern paint in a pattern's tile, paint of a pattern that can't be written as a pattern or of a gradient that can't be
 //! written as a gradient, an appearance of its own that no art style holds or
-//! that is on type in perspective, a graph, an envelope, an opacity mask or a symbol or on a large canvas, a thread with
+//! that is on type in perspective, a graph, an envelope, an opacity mask, a symbol or a pattern's tile or on a large canvas, a thread with
 //! such a frame) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as
 //! gradient meshes clipped to the shape, gradients along or across a stroke as pieces of the stroke
@@ -633,6 +633,7 @@ fn export_held_inner(
         w.applied_groups = applied_groups;
         w.styled = styled.clone();
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
+        w.distorted_patterns = writer::distorted_patterns(doc);
         w.panel_styles();
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
@@ -648,6 +649,9 @@ fn export_held_inner(
     w.texts.set_char_styles(doc);
     if w.texts.loses_char_styles() {
         w.warnings.push(writer::CHARACTER_STYLES.to_string());
+    }
+    if scale == 1.0 {
+        w.typed_patterns();
     }
     w.mask_canvas_scale = scale;
     for layer in &doc.layers {

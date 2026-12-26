@@ -2,7 +2,10 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, non_printing_in, on_page, pixels_compared,
 };
-use super::mask_type::{MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, shown_mask_slots, take_mask_type};
+use super::mask_type::{
+    MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, shown_mask_slots, take_mask_type, take_tile_type,
+    tile_slots, tile_type_made, tile_type_size, tiles_show_type,
+};
 use super::plan::{
     FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
 };
@@ -286,7 +289,8 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
 /// that don't show included, with at least one that shows, and none of them type that a look draws? An
 /// empty frame or path in data VectorCraft wrote counts as made.
-/// Neither may the type of a symbol's art or of an opacity mask's art be left out. The type of the key
+/// Neither may the type of a symbol's or an opacity mask's art be left out, nor that of a pattern that
+/// paints an object. The type of the key
 /// objects of blends that wait for it isn't looked at: a blend whose keys don't get theirs keeps its
 /// drawn steps, the page there or not. A story that flows from such a key object into a text object
 /// outside the keys isn't made there ([`leave_later_frames`]). The frames and the text document are
@@ -311,10 +315,15 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     // The symbols' type is made too: the page isn't there to draw it.
     let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &structure.slot_frames, template) else { return false };
     let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
-    // Each slot needs its story, and the layers, symbols and masks share the text limit.
-    let Some(text_left) = MAX_TEXT.checked_sub(read.size_of_all(&infos).saturating_add(symbol_text)) else { return false };
+    let in_tiles = MaskPlaces { to_doc: Affine::FLIP_Y, ..places };
+    // Each slot needs its story, and the layers, symbols, masks and patterns share the text limit.
+    let tile_text = tile_type_size(&structure.doc.patterns, &mut read, in_tiles);
+    let used = read.size_of_all(&infos).saturating_add(symbol_text).saturating_add(tile_text);
+    let Some(text_left) = MAX_TEXT.checked_sub(used) else { return false };
     let own_art = own_art.iter().map(|n| n.id).collect();
-    if !mask_type_made(&structure.doc.layers, &own_art, &mut read, places, text_left) {
+    if !mask_type_made(&structure.doc.layers, &own_art, &mut read, places, text_left)
+        || !tile_type_made(&structure.doc, structure.text_paints.values().filter_map(|p| p.pattern()), &mut read, in_tiles)
+    {
         return false;
     }
     let mut stories = read.stories(&infos);
@@ -736,10 +745,15 @@ pub(super) fn build_weighing(
         &mut warnings,
     )?;
     warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
-    // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
-    // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).
+    // A tile is drawn in the units of the file's art, whatever scale the layers come in at.
+    let in_tiles = MaskPlaces { own: &slot_frames, scanned: &scanned, template: center, to_doc: Affine::FLIP_Y };
+    // The sizes of the stories of the layers, the opacity masks and the patterns' tiles are held to the
+    // limit before any of them is decoded. The type of blends' key objects gives way to the masks' and
+    // the tiles' ([`slots_within_limits`]).
+    let tile_text = tile_type_size(&doc.patterns, &mut read, in_tiles);
     let own_text = read.size_of_all(infos.iter().filter(|i| !i.key));
-    let text_left = MAX_TEXT.checked_sub(own_text.saturating_add(symbol_text)).ok_or("it has too much text")?;
+    let used = own_text.saturating_add(symbol_text).saturating_add(tile_text);
+    let text_left = MAX_TEXT.checked_sub(used).ok_or("it has too much text")?;
     // Before the layers' slots are filled: a text object's own opacity mask goes to its type with it.
     let mask_type = take_mask_type(
         &mut doc,
@@ -752,6 +766,7 @@ pub(super) fn build_weighing(
         &mut page_fonts,
         &mut warnings,
     )?;
+    let tile_type = take_tile_type(&mut doc, &mut read, in_tiles, &slot_names, &type_clips, &mut page_fonts, &mut warnings)?;
     // The page's type inside an unread object's box comes in with the page's art that replaces the
     // object (see [`replace_unread`]), not in a text object.
     let unread_type = take_unread_type(&doc, frame.as_ref(), &unread, &unread_elsewhere, &mut shown);
@@ -763,7 +778,7 @@ pub(super) fn build_weighing(
     let mut notes = warnings;
     // The stories' sizes are held to the limit before any is decoded.
     let pieces: usize = shown.iter().map(Vec::len).sum();
-    let text_elsewhere = symbol_text.saturating_add(mask_type.size);
+    let text_elsewhere = symbol_text.saturating_add(mask_type.size).saturating_add(tile_text);
     let typed_blends = slots_within_limits(typed_blends, &mut doc, &mut infos, &mut read, (text_elsewhere, pieces), &mut notes)?;
     let mut stories = read.stories(&infos);
     leave_later_frames(&infos, &broken, &mut stories);
@@ -799,7 +814,8 @@ pub(super) fn build_weighing(
     let mut filled = std::collections::HashMap::new();
     fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled)?;
     // Before the frames join: a key's frame without its type isn't a text object either.
-    empty = empty.saturating_sub(key_slots.iter().filter(|id| !filled.contains_key(id)).count()).saturating_add(mask_type.left_out);
+    empty = empty.saturating_sub(key_slots.iter().filter(|id| !filled.contains_key(id)).count());
+    empty = empty.saturating_add(mask_type.left_out).saturating_add(tile_type.left_out);
     frames_join_slots(framed, &mut filled);
     clip_by_type(&mut layers, &type_clips, &filled);
     doc.layers = layers;
@@ -978,15 +994,18 @@ pub(super) fn build_weighing(
         // The opacity masks' type is made at the art's scale, as the layers' is.
         let in_masks = mask_type.in_masks(&doc, &read);
         let kept = kept.chain(in_masks.iter().copied());
-        // The symbols' type is made without the art's scale, which the styles are defined at.
+        // The type of symbols and of patterns' tiles is made without the art's scale, which the styles are
+        // defined at.
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_objects(&doc);
         let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
-            Some((read.own_scale(*story, *frame)? / scale, &**t))
+            Some((read.own_scale(*story, *frame)?, &**t))
         });
-        let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
-        let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
+        let in_tiles = tile_type.in_tiles(&doc, &read);
+        let unscaled = in_symbols.chain(in_tiles.iter().copied()).map(|(own, t)| (own / scale, t));
+        let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(unscaled.clone()), true);
+        let own_scales = crate::import::ate::linked_own_scales(kept.chain(unscaled), false);
         let unlinked = unlinked_scale(visible, small.as_deref(), unit);
         doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked).into();
         // A style's swatch link takes the room that the type left.
@@ -2418,8 +2437,9 @@ fn only_empty_shown(infos: &[SlotInfo], read: &mut StoryReads<'_>) -> bool {
 }
 
 /// Has only the page the outlines of type of `doc`, whose layers' text slots are `infos`: is there a
-/// text object that shows, one in a symbol's art or one in the opacity masks of what shows? In
-/// editing data VectorCraft wrote (`own_data`, read from `data`), a blank story's has no outlines.
+/// text object that shows, one in a symbol's art, one in the opacity masks of what shows or one in a
+/// pattern that paints an object? In editing data VectorCraft wrote (`own_data`, read from `data`), a
+/// blank story's has no outlines.
 fn outlines_on_page(
     doc: &Document,
     infos: &[SlotInfo],
@@ -2428,7 +2448,8 @@ fn outlines_on_page(
     text: &mut ReadText,
     page_widths: &vectorcraft_pdf::PageWidths,
 ) -> bool {
-    let found = symbols_hold_type(doc) || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l));
+    let in_tiles = tiles_show_type(doc);
+    let found = in_tiles || symbols_hold_type(doc) || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l));
     if !found || !own_data {
         return found;
     }
@@ -2437,6 +2458,9 @@ fn outlines_on_page(
         collect_slots(std::slice::from_ref(&symbol.art), true, &mut elsewhere);
     }
     doc.layers.iter().for_each(|l| shown_mask_slots(l, &mut elsewhere));
+    if in_tiles {
+        tile_slots(doc, &mut elsewhere);
+    }
     let mut read = StoryReads::of(text.texts(data, page_widths));
     // The stories' sizes are held to the limit before any is decoded.
     if read.size_of_all(infos.iter().chain(&elsewhere)) > MAX_TEXT {
@@ -6836,6 +6860,25 @@ mod candidate_tests {
                 let note = plain_type_note(&doc, &left, filled, &Default::default(), &Default::default());
                 assert_eq!(note.is_some(), noted, "{what}, grouped: {grouped}, in a symbol: {in_symbol}");
             }
+        }
+    }
+
+    /// Layers open without the page only when the type is made in the tile of each pattern that paints an
+    /// object or that a style of the file's characters names. Type that isn't made in a pattern that
+    /// paints nothing leaves them as they are.
+    #[test]
+    fn layers_alone_need_the_type_of_the_patterns_they_paint_with() {
+        use crate::import::tests_native::{Story, layer, native_with_text, square, text_object, typed_tile, unsplit_text_document, words_square};
+        let stories: [Story<'_>; 2] = [("Layer\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Tile\r", 0, (8170.0, 8190.0), (0.0, 0.0), 0.0)];
+        let style = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n(Words) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n";
+        for (tile, painted, alone) in [(1, "object", true), (7, "object", false), (7, "style", false), (7, "nothing", true)] {
+            let paint = if painted == "object" { words_square(20, 20) } else { square(20, 20) };
+            let style = if painted == "style" { style } else { "" };
+            let art = layer("Art", true, &format!("{paint}\n{}", text_object(0)));
+            let data = native_with_text(&(typed_tile(&text_object(tile)) + style + &art), &unsplit_text_document(&stories)).into_bytes();
+            let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
+            let scale = alone_scale(&structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default());
+            assert_eq!(scale.is_some(), alone, "story {tile}, painting {painted}");
         }
     }
 

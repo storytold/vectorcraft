@@ -97,7 +97,7 @@ pub(crate) use read::{default_black, join_and, read_locks, read_over_page, read_
 pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
-pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
+pub(crate) use read::{clip_by_type, cut_to_tile, is_look_slot, settle_label_styles, with_parts};
 pub use style::{
     MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, warp_number,
 };
