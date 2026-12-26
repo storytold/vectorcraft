@@ -2555,14 +2555,25 @@ mod tests {
     }
 
     /// Type in a mask that shows takes the place of its look only within the share of the page that
-    /// differences may take, which the comparison with the page sees. A hidden object's mask isn't there.
+    /// differences may take, which the comparison with the page sees. Type that draws as its look takes
+    /// none of it. A hidden object's mask isn't there.
     #[test]
     fn type_with_aligned_dashes_in_a_mask_stays_within_the_share_of_the_page() {
-        for (visible, spent_up, live) in [(true, false, true), (true, true, false), (false, true, true)] {
+        for (visible, spent_up, differs, live) in
+            [(true, false, true, true), (true, true, true, false), (true, true, false, true), (false, true, true, true)]
+        {
             let (mut doc, mut warped) = dashed_type(false, true, Some(aligned(vec![6.0, 4.0])));
-            let both = look_and_text(&mut doc);
+            let mut both = look_and_text(&mut doc);
             let text = both[1].id;
-            let page = both[0].visual_bounds().unwrap().inflate(200.0, 200.0);
+            let bounds = both[0].visual_bounds().unwrap();
+            if differs {
+                // A short bar beside the letters, few enough pixels for the look to pass as the type.
+                let bar = craft_geom::shapes::rectangle(Rect::new(bounds.x1 + 2.0, bounds.y0, bounds.x1 + 3.0, bounds.y0 + 8.0));
+                let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+                let bar = Node::path(doc.alloc_id(), bar, red);
+                Arc::make_mut(&mut both[0]).children_mut().unwrap().push(Arc::new(bar));
+            }
+            let page = bounds.inflate(200.0, 200.0);
             warped.pages = vec![page];
             if spent_up {
                 warped.spent.set(page, MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE);
@@ -2572,10 +2583,10 @@ mod tests {
             object.visible = visible;
             doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
             let settled = warped.settle_dashed(&mut doc, &mut [], |_| Some(text), &HashMap::new(), &BTreeSet::new(), &mut vec![]);
-            assert_eq!(settled.live, if live { vec![text] } else { vec![] }, "{visible} {spent_up}");
+            assert_eq!(settled.live, if live { vec![text] } else { vec![] }, "{visible} {spent_up} {differs}");
             let left = mask_of(&doc.layers[0].children().unwrap()[0]).children().unwrap().len();
-            assert_eq!(left, if live { 1 } else { 2 }, "{visible} {spent_up}");
-            assert_eq!(warped.spent.compared, usize::from(visible), "{visible} {spent_up}");
+            assert_eq!(left, if live { 1 } else { 2 }, "{visible} {spent_up} {differs}");
+            assert_eq!(warped.spent.compared, usize::from(visible), "{visible} {spent_up} {differs}");
         }
     }
 

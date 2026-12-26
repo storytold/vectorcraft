@@ -705,8 +705,9 @@ fn type_directly_over_a_cmap_read_with_the_nearest_one_warns_once() {
         ("90ms-RKSJ-V", "93fa", "日", none),
         ("UniJIS2004-UTF16-H", "65e5", "日", none),
     ] {
-        let shown = format!("10 20 moveto <{hex}> show ");
-        let r = super::tests::read(&format!("/X /{cmap} [/Ryumin-Light] composefont 20 scalefont setfont {}", shown.repeat(2)));
+        // The square is there so that a file whose type is only control codes draws something.
+        let shown = format!("10 20 moveto <{hex}> show ").repeat(2);
+        let r = super::tests::read(&format!("/X /{cmap} [/Ryumin-Light] composefont 20 scalefont setfont {shown}0 0 5 5 rectfill"));
         assert_eq!(plain_texts(&r).concat(), want.repeat(2), "{cmap}: {:?}", r.warnings);
         assert_eq!(super::tests::program_warnings(&r.warnings).as_slice(), warnings, "{cmap}: {:?}", r.warnings);
     }
