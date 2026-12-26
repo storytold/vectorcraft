@@ -599,10 +599,15 @@ fn narrow_translucent_type_filled_and_stroked_is_not_doubled() {
 /// A page drawing `content` in Helvetica (fill cream, stroke black, 3 points wide) with the graphics
 /// states `states`, imported.
 fn with_states(states: &str, content: &str) -> Document {
+    report_with_states(states, content).document
+}
+
+/// [`with_states`] with the warnings.
+fn report_with_states(states: &str, content: &str) -> ImportReport {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
     let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << {states} >>");
     let content = format!("0 0 0 RG 1 1 0.8 rg 3 w {content}");
-    import(&pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], None)).unwrap()
+    import_with_report(&pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], None), &ImportOptions::default()).unwrap()
 }
 
 /// The stroke of type in a span with replacement text (`ActualText`) keeps its own opacity, as that
@@ -802,6 +807,39 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
             }
         });
         assert_eq!(stroked, want, "{content}");
+    }
+}
+
+/// Overlapping spans with opaque fills and see-through strokes stay type with their replacement text
+/// when text knockout is off, and a warning tells that their strokes are over all their fills. They come
+/// in as outlines when a fill is see-through too, when a letter outside a span overlaps one, and when a
+/// stroke stays on the line because the strokes have more than eight opacities.
+#[test]
+fn overlapping_spans_whose_strokes_alone_are_see_through_stay_type_with_a_warning() {
+    let span = |x: usize| format!("1 0 0 1 {x} 80 Tm /Span << /ActualText (A) >> BDC (A) Tj EMC ");
+    let ten: String = (1..=10).map(|i| format!("/G{i} gs {}", span(5 + 15 * i))).collect();
+    let states: String = (1..=10).map(|i| format!("/G{i} << /CA 0.{i:02} /TK false >> ")).collect();
+    let (touching, apart) = (span(20) + &span(35), span(20) + &span(90));
+    let beside = span(20) + "1 0 0 1 35 80 Tm (A) Tj";
+    let strokes = "/G << /ca 1 /CA 0.5 /TK false >>";
+    for (states, shown, stays, warning) in [
+        (strokes, format!("/G gs {touching}"), true, Some("replacement text")),
+        (strokes, format!("/G gs {apart}"), true, None),
+        ("/G << /ca 0.5 /CA 0.25 /TK false >>", format!("/G gs {touching}"), false, Some(OVERLAPPING_GLYPHS_NOTE)),
+        (strokes, format!("/G gs {beside}"), false, Some(OVERLAPPING_GLYPHS_NOTE)),
+        (states.as_str(), ten, false, Some(OVERLAPPING_GLYPHS_NOTE)),
+    ] {
+        let report = report_with_states(states, &format!("1 j BT 2 Tr /F1 48 Tf {shown} 0 Tr ET"));
+        let mut letters = 0;
+        report.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                letters += t.plain_text().matches('A').count();
+            }
+        });
+        assert_eq!(letters > 0, stays, "{shown}: {:?}", report.warnings);
+        let told: Vec<&String> = report.warnings.iter().filter(|w| w.contains("replacement text") || *w == OVERLAPPING_GLYPHS_NOTE).collect();
+        assert_eq!(told.len(), usize::from(warning.is_some()), "{shown}: {told:?}");
+        assert!(warning.is_none_or(|w| told[0].contains(w)), "{shown}: {told:?}");
     }
 }
 

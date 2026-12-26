@@ -4,6 +4,8 @@
 //! The boxes of neighboring letters often overlap when their ink does not, so glyphs whose boxes do are
 //! compared along rows across the area that both boxes cover.
 
+use std::collections::HashSet;
+
 use kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, QuadBez, Rect, Shape};
 
 use super::StrokeProps;
@@ -62,7 +64,27 @@ pub(super) fn paint_over_each_other(glyphs: &[GlyphRun], with_fills: bool, work:
     }
     let fills = glyphs.iter().filter(|_| with_fills).map(Ink::of_fill);
     let glyph_inks = glyphs.iter().filter(|g| with_fills || g.opacity != 0.0).map(Ink::of);
-    let mut inks: Vec<Ink<'_>> = glyph_inks.chain(fills).filter(|i| i.bounds.is_finite()).collect();
+    any_overlap(glyph_inks.chain(fills).filter(|i| i.bounds.is_finite()).collect(), work)
+}
+
+/// [`paint_over_each_other`] for the `glyphs` of a line whose strokes at `opacities` come off it, as type
+/// over it. An operator that is see-through only through such strokes is opaque here.
+pub(super) fn paint_over_without_strokes(glyphs: &[GlyphRun], opacities: &[f32], work: &mut usize) -> Option<bool> {
+    let comes_off = |g: &&GlyphRun| g.stroke.is_some() && g.text.stroke_alone && opacities.contains(&g.opacity);
+    let operators: HashSet<usize> = glyphs.iter().filter(comes_off).map(|g| g.text.operator).collect();
+    let see_through = |text: GlyphText| text.see_through && !(text.stroke_alone && operators.contains(&text.operator));
+    if !glyphs.iter().any(|g| see_through(g.text)) {
+        return Some(false);
+    }
+    let mut inks: Vec<Ink<'_>> = glyphs.iter().filter(|g| g.opacity != 0.0).map(Ink::of).filter(|i| i.bounds.is_finite()).collect();
+    for ink in &mut inks {
+        ink.text.see_through = see_through(ink.text);
+    }
+    any_overlap(inks, work)
+}
+
+/// Do two of `inks` that composite paint over each other ([`paint_over_each_other`])?
+fn any_overlap(mut inks: Vec<Ink<'_>>, work: &mut usize) -> Option<bool> {
     inks.sort_by(|a, b| a.bounds.x0.total_cmp(&b.bounds.x0));
     // Those that reach as far right as the next one starts.
     let mut open: Vec<Ink<'_>> = vec![];
@@ -369,7 +391,7 @@ mod tests {
     use smallvec::smallvec;
     use vectorcraft_color::Paint;
 
-    use super::{LEAST_CHORDS, MAX_OVERLAP_WORK, chords, paint_over_each_other};
+    use super::{LEAST_CHORDS, MAX_OVERLAP_WORK, chords, paint_over_each_other, paint_over_without_strokes};
     use crate::import::StrokeProps;
     use crate::import::state::{GlyphRun, GlyphText};
 
@@ -460,6 +482,29 @@ mod tests {
                 glyph.text.operator = operator;
             }
             assert_eq!(overlaps(&glyphs), over, "{operator}");
+        }
+    }
+
+    /// Two overlapping glyphs, each with an opaque fill and a see-through stroke of its operator, don't
+    /// count once both strokes come off the line. They do when a stroke at another opacity stays on it,
+    /// when one is not among the line's glyphs, and when a fill is see-through too.
+    #[test]
+    fn glyphs_whose_see_through_strokes_come_off_the_line_do_not_overlap() {
+        let line = StrokeProps { line_width: 2.0, ..StrokeProps::default() };
+        let run = |operator: usize, stroke: Option<StrokeProps>, stroke_alone: bool| {
+            let mut glyph = glyph(square(5.0 * operator as f64, 0.0, 10.0), stroke);
+            glyph.opacity = if glyph.stroke.is_none() && stroke_alone { 1.0 } else { 0.5 };
+            glyph.text = GlyphText { operator, stroke_alone, fill_stroke: true, ..glyph.text };
+            glyph
+        };
+        for (opacities, both_stroked, stroke_alone, over) in
+            [([0.5], true, true, false), ([0.25], true, true, true), ([0.5], false, true, true), ([0.5], true, false, true)]
+        {
+            let mut glyphs = vec![run(0, None, true), run(0, Some(line.clone()), true), run(1, None, stroke_alone)];
+            glyphs.extend(both_stroked.then(|| run(1, Some(line.clone()), stroke_alone)));
+            assert!(overlaps(&glyphs), "with their strokes");
+            let mut work = MAX_OVERLAP_WORK;
+            assert_eq!(paint_over_without_strokes(&glyphs, &opacities, &mut work), Some(over), "{opacities:?} {both_stroked} {stroke_alone}");
         }
     }
 

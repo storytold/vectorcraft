@@ -1060,6 +1060,11 @@ impl TextLine {
         self.stroke_filled_at(index, opacity, stroke, overprint)
     }
 
+    /// The opacity its type is drawn at.
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+
     /// The most lines [`split_strokes`](Self::split_strokes) makes of one, for bounded work on
     /// hostile input: each is laid out on its own.
     const MAX_SPLIT_STROKES: usize = 8;

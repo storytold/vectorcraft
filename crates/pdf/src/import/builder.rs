@@ -2,10 +2,10 @@ use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OUTLINED_TEXT_NOTE,
-    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES,
-    TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
+    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT,
+    TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
-use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other};
+use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes};
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, OfText, Painted, PatternReading, Saved, TextElement,
@@ -1351,13 +1351,15 @@ impl<'p> Builder<'p> {
     pub(super) fn glyph_text(&self) -> GlyphText {
         let Some(&(show, operator, object)) = self.shown.open.last() else { return GlyphText::default() };
         let least = [show.fill, show.stroke].into_iter().flatten().reduce(f32::min);
+        let blended = self.blend != BlendMode::Normal || self.mask_shows_below();
         let see_through = !matches!(self.mask.as_deref(), Some(MaskSpec::Opacity(a)) if *a <= 0.0)
-            && least.is_some_and(|opacity| opacity < 0.999 || self.blend != BlendMode::Normal || self.mask_shows_below());
+            && least.is_some_and(|opacity| opacity < 0.999 || blended);
         GlyphText {
             operator,
             object: show.knockout.then_some(object),
             apart: !show.knockout && least.is_some_and(|opacity| self.composites(opacity)),
             see_through,
+            stroke_alone: see_through && !blended && show.fill.is_none_or(|opacity| opacity >= 0.999),
             fill_stroke: show.fill.is_some() && show.stroke.is_some(),
         }
     }
@@ -1694,7 +1696,7 @@ impl<'p> Builder<'p> {
             } else {
                 None
             };
-            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill) } else { None });
+            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, &strokes) } else { None });
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -1728,7 +1730,9 @@ impl<'p> Builder<'p> {
     /// warn when they overlap or the overlap check is inconclusive. Outlining those strokes
     /// alone would show each glyph's own fill through its stroke. The overlap check for fills
     /// runs when their line ends.
-    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool) -> Option<&'static str> {
+    /// A line of ActualText spans keeps its replacement text and warns when its glyphs overlap only through
+    /// `strokes` (see [`TextLine::split_strokes`]) or the first overlap check is inconclusive.
+    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool, strokes: &[TextLine]) -> Option<&'static str> {
         if self.open_groups.draws_elements() || !glyphs.iter().any(|g| g.text.see_through) {
             return None;
         }
@@ -1750,6 +1754,11 @@ impl<'p> Builder<'p> {
         };
         if with_fills {
             self.warn(STROKES_KNOCK_OUT);
+            return None;
+        }
+        let opacities: Vec<f32> = strokes.iter().map(TextLine::opacity).collect();
+        if !opacities.is_empty() && paint_over_without_strokes(glyphs, &opacities, &mut self.overlap_work_left) == Some(false) {
+            self.warn(SPAN_STROKES_OVER_FILLS);
             return None;
         }
         Some(note)

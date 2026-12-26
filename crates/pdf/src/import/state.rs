@@ -296,6 +296,9 @@ pub(super) struct GlyphText {
     /// Its fill or stroke composites with what is below it through opacity, blend mode, or a
     /// partially transparent soft mask, regardless of text knockout. A constant zero mask draws nothing.
     pub(super) see_through: bool,
+    /// Only the opacity of its stroke is see-through: it has no fill or an opaque one, and no blend
+    /// mode or partially transparent soft mask.
+    pub(super) stroke_alone: bool,
     /// It both fills and strokes its glyphs.
     pub(super) fill_stroke: bool,
 }
