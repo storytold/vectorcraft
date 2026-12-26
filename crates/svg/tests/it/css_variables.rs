@@ -329,6 +329,21 @@ fn shorthands_with_a_variable_and_longhands_override_each_other_in_order() {
         ("rect{font-size:5px!important}rect{font:initial!important}", "font-size:9px!important;font-size:revert-layer!important"),
         // The one that wins is read where a part of the keyword goes back to the rules.
         ("", "font:inherit!important;font-weight:revert-layer!important;font-size:12px!important"),
+        // A value that isn't a size leaves the one it follows, in a rule too.
+        ("rect{font-size:12px}", "font-size:bogus"),
+        ("rect{font-size:12px}", "font-size:1bogus"),
+        ("rect{font-size:12px}rect{font-size:1bogus!important}", ""),
+        ("rect:first-child{font-size:5px!important}", "font:initial!important;font-size:1bogus!important"),
+        // An `inherit` in any case that is overridden leaves the size that overrides it.
+        ("", "font-size:INHERIT!important;font-size:12px!important"),
+        ("", "font-size:INHERIT!important;font-size:var(--s,12px)!important"),
+        ("rect{font-size:INHERIT!important;font-size:12px!important}", ""),
+        // A rule with a selector that only usvg reads takes no importance from the size of an element it
+        // doesn't match, and sets the size of one it does.
+        ("rect{font:initial!important}circle:first-child{font:inherit!important}", "font-size:1px"),
+        ("rect{font:initial!important}circle:first-child{font:inherit!important}#a{font-size:1px}", ""),
+        ("rect{font:inherit!important}rect:first-child{font:initial!important}#a{font-size:1px}", ""),
+        ("rect:first-child{font:inherit!important}#a{font:initial!important}", "font-size:1px"),
     ];
     for (sheet, style) in sheets {
         let group = format!(r#"<g style="font-size:1px"><rect id="a" width="2em" height="2em" fill="red" style="{style}"/></g>"#);

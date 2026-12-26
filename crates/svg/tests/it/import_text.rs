@@ -1586,6 +1586,7 @@ fn a_font_value_that_is_none_overrides_nothing() {
     for (style, size, name) in [
         ("font-size:bogus;font-weight:bogus;font-style:bogus", 20.0, "Bold Italic"),
         ("font-size:-1px;font-weight:0;font-style:12deg", 20.0, "Bold Italic"),
+        ("font-size:1bogus", 20.0, "Bold Italic"),
         ("font-size:9px;font-size:revert-layer;font-size:bogus", 20.0, "Bold Italic"),
         ("font-weight:normal;font-weight:revert-layer;font-weight:bogus", 20.0, "Bold Italic"),
         ("font-style:normal;font-style:revert-layer;font-style:bogus", 20.0, "Bold Italic"),

@@ -309,6 +309,15 @@ pub(super) fn rule_matches(rule: &simplecss::Rule, n: XNode) -> bool {
     rule.selector.matches(&Element { node: n, tests: &tests, subject: true })
 }
 
+/// Does usvg find that `selector` matches `n`? `steps` counts the tests; `None` once it passes `most`.
+pub(super) fn selector_matches(selector: &simplecss::Selector, n: XNode, steps: &mut u64, most: u64) -> Option<bool> {
+    let left = most.saturating_sub(*steps);
+    let tests = Tests { most_rules: left, most_steps: left, ..Tests::default() };
+    let found = selector.matches(&Element { node: n, tests: &tests, subject: true });
+    *steps = steps.saturating_add(1).saturating_add(tests.rules.get()).saturating_add(tests.steps.get());
+    (*steps <= most).then_some(found)
+}
+
 /// The bytes usvg copies for one declaration: three markers for `marker`, the resets and longhands
 /// for `font`, its value for any other. Counted for every declaration, the ones usvg then drops (a
 /// property it doesn't read, a value an earlier one overrides) too.

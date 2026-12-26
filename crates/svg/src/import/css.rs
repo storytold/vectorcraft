@@ -475,6 +475,19 @@ struct Rule {
     decls: Decls,
 }
 
+/// A rule whose selector [`Selector`] doesn't support.
+struct Unsupported {
+    /// The selector as it is written, without comments.
+    selector: String,
+    /// How many supported rules come before it.
+    after: usize,
+    decls: Decls,
+}
+
+/// The place of a rule in the cascade, past the importance of its declarations: its specificity, then its
+/// place in the source.
+pub(super) type Place = ((u32, u32, u32), (usize, usize));
+
 /// The rules filed under the id of their selector's rightmost compound, else under its first
 /// class, else under its type. Rules whose rightmost compound has none of these (`*`, `[x]`) are
 /// in `any`. Each list holds positions in the rule list, in source order.
@@ -571,9 +584,9 @@ pub(super) fn strip_comments(css: &str) -> String {
 /// `name: value` declarations, as [`parse_decls`] gives them.
 type Decls = Rc<Vec<(String, String, bool)>>;
 
-/// Rules from every `<style>` element, in source order; the declarations of those with a selector
-/// this cascade doesn't support go in `unsupported`.
-fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Decls>) {
+/// Rules from every `<style>` element, in source order; those with a selector this cascade doesn't
+/// support go in `unsupported`.
+fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Unsupported>) {
     let text = strip_comments(css);
     let mut s = text.as_str();
     loop {
@@ -615,7 +628,7 @@ fn parse_sheet(css: &str, out: &mut Vec<Rule>, unsupported: &mut Vec<Decls>) {
         for sel in top_level_commas(head) {
             match Selector::parse(sel) {
                 Some(selector) => out.push(Rule { selector, decls: decls.clone() }),
-                None => unsupported.push(decls.clone()),
+                None => unsupported.push(Unsupported { selector: sel.trim().to_string(), after: out.len(), decls: decls.clone() }),
             }
         }
         s = s.get(close + 1..).unwrap_or("");
@@ -678,8 +691,8 @@ pub(super) struct Styles {
     /// The [`Size`] of each of `rules`.
     sizes: Vec<Size>,
     index: Index,
-    /// The declarations of the rules whose selectors aren't supported.
-    unsupported: Vec<Decls>,
+    /// The rules whose selectors aren't supported.
+    unsupported: Vec<Unsupported>,
     /// Does [`Self::declared`] give the longhands of a `font` with a `var()` ([`UNSPLIT_FONT`])? When not,
     /// it leaves that declaration out, as one that can't be read.
     unsplit_fonts: bool,
@@ -765,7 +778,19 @@ impl Styles {
     /// What `of` makes of the declarations of each rule, in the order [`Styles::matches_any`] numbers the
     /// rules, and of those of each rule whose selector isn't supported, which may match any element.
     pub(super) fn of_rules<T: Clone>(&self, of: impl Fn(&[(String, String, bool)]) -> T) -> (Vec<T>, Vec<T>) {
-        (per_block(self.rules.iter().map(|r| &r.decls), &of), per_block(self.unsupported.iter(), &of))
+        (per_block(self.rules.iter().map(|r| &r.decls), &of), per_block(self.unsupported.iter().map(|r| &r.decls), &of))
+    }
+
+    /// The [`Place`] of rule number `i`.
+    pub(super) fn place(&self, i: usize) -> Option<Place> {
+        // After the unsupported rules between it and the one before.
+        self.rules.get(i).map(|r| (r.selector.specificity, (i, usize::MAX)))
+    }
+
+    /// The selectors of the rules that aren't supported, in the order of [`Styles::of_rules`], each with its
+    /// rule's place in the source as [`Place`] has it.
+    pub(super) fn unsupported(&self) -> impl Iterator<Item = (&str, (usize, usize))> {
+        self.unsupported.iter().enumerate().map(|(i, r)| (r.selector.as_str(), (r.after, i)))
     }
 
     /// Does one of the rules that `picked` picks by number match `n`, whether or not another wins?

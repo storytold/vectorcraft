@@ -289,13 +289,26 @@ fn is_keyword_or_function(v: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|k| v.eq_ignore_ascii_case(k)) || v.contains('(')
 }
 
+/// The units of a CSS length (<https://www.w3.org/TR/css-values-4/#lengths>, and
+/// <https://www.w3.org/TR/css-conditional-5/#container-lengths> for those of a container), import reads only
+/// some of which.
+const LENGTH_UNITS: [&str; 49] = [
+    "em", "rem", "ex", "rex", "cap", "rcap", "ch", "rch", "ic", "ric", "lh", "rlh", "vw", "svw", "lvw", "dvw", "vh", "svh", "lvh", "dvh", "vi",
+    "svi", "lvi", "dvi", "vb", "svb", "lvb", "dvb", "vmin", "svmin", "lvmin", "dvmin", "vmax", "svmax", "lvmax", "dvmax", "cqw", "cqh", "cqi", "cqb",
+    "cqmin", "cqmax", "cm", "mm", "q", "in", "pt", "pc", "px",
+];
+
 /// Whether `v` is a `font-size` (<https://www.w3.org/TR/css-fonts-4/#font-size-prop>): a number from 0
-/// counts with any unit, and without one, as in an attribute.
+/// counts with one of [`LENGTH_UNITS`] or a `%`, and without a unit, as in an attribute.
 fn is_font_size(v: &str) -> bool {
     const SIZES: [&str; 12] =
         ["initial", "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller", "larger", "math"];
     let number = v.strip_suffix('%').unwrap_or_else(|| v.trim_end_matches(|c: char| c.is_ascii_alphabetic()));
-    is_keyword_or_function(v, &SIZES) || number.parse::<f64>().is_ok_and(|n| n >= 0.0)
+    let unit = v.strip_prefix(number).unwrap_or_default();
+    let is_unit = ["", "%"].contains(&unit) || LENGTH_UNITS.iter().any(|u| unit.eq_ignore_ascii_case(u));
+    // `inf` is a number to `parse` alone.
+    let is_number = || number.ends_with(|c: char| c.is_ascii_digit()) && number.parse::<f64>().is_ok_and(|n| n >= 0.0);
+    is_keyword_or_function(v, &SIZES) || (is_unit && is_number())
 }
 
 /// Whether `v` is a `font-weight` (<https://www.w3.org/TR/css-fonts-4/#font-weight-prop>).

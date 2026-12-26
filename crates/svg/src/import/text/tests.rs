@@ -68,6 +68,17 @@ fn font_variation_settings_are_read_as_css_reads_them() {
     assert_eq!(read(&format!("'wght' 1{}", " ".repeat(MAX_SETTINGS_LEN))), None);
 }
 
+/// A size has a unit that CSS knows, one that import doesn't read among them.
+#[test]
+fn a_font_size_is_a_number_with_a_css_unit() {
+    for v in ["0", "12", ".5em", "1e1px", "+12PX", "150%", "2rem", "3cqmin", "4Q", "calc(1px + 1em)", "X-Large", "INHERIT"] {
+        assert!(is_value("font-size", v), "{v}");
+    }
+    for v in ["", "1bogus", "1e", "1 px", "px", "%", "-1px", "1px%", "inf", "+inf%", "nan%", "12deg", "1px 2px"] {
+        assert!(!is_value("font-size", v), "{v}");
+    }
+}
+
 /// The face a font name gives is looked up once for each weight, however many elements ask for it,
 /// those a `<use>` shows in another font size, which makes a text of its own, included.
 #[test]

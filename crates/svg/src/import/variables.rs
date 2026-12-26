@@ -669,7 +669,7 @@ impl<'a, 'i> Walk<'a, 'i> {
             let kept = split_decls(&kept).into_iter().filter(|d| !d.trim().is_empty()).flat_map(longhands);
             // One usvg can't read whole goes last, where it would win over those that override it.
             // An overridden `inherit` is left out: usvg gives it the importance of the value above.
-            let inherits = |d: &String| parse_decls(d).iter().any(|(_, value, _)| value == "inherit");
+            let inherits = |d: &String| parse_decls(d).iter().any(|(_, value, _)| value.eq_ignore_ascii_case("inherit"));
             let kept = kept.filter(|d| is_whole(d) && !inherits(d) || wins(d));
             let (whole, partly): (Vec<String>, Vec<String>) = kept.chain(style).partition(|d| is_whole(d));
             edits.set(svg, n, "style", &crate::xml_escape(&[whole, partly].concat().join(";")));
