@@ -272,6 +272,7 @@ fn cmd_layers() -> Result<(), String> {
         println!("{:<28} {:<14} {}", c.name, layers::describe(layers::classify(&c.name)), ws.join(", "));
     }
     let mut violations: Vec<String> = layers::check(&crates).iter().map(ToString::to_string).collect();
+    violations.extend(layers::harness_in_a_product(&meta)?);
     violations.extend(doc_tests::check(&meta)?);
     println!();
     if violations.is_empty() {
