@@ -125,9 +125,3 @@ fn ascii85(data: &[u8]) -> String {
     out.push_str("~>");
     out
 }
-
-/// The texts in the first layer.
-fn texts(s: &Session) -> Vec<String> {
-    let art = s.doc().unwrap().doc.layers[0].children().unwrap();
-    art.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.plain_text()) } else { None }).collect()
-}

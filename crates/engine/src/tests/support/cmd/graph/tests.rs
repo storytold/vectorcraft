@@ -328,8 +328,3 @@ fn redrawn_line_looks(s: &mut Session, id: NodeId) -> Vec<(String, f64, f32)> {
     assert!(looks.len() > 3, "the graph is drawn with its lines: {looks:?}");
     looks
 }
-
-/// The caps, joins, miter limit and dashes of the stroke of each of `marks`, `None` for the default ones.
-fn looks<'a>(marks: impl IntoIterator<Item = &'a vectorcraft_doc::Node>) -> Vec<Option<SeriesStrokeStyle>> {
-    marks.into_iter().map(|m| m.appearance.stroke().and_then(SeriesStrokeStyle::of)).collect()
-}

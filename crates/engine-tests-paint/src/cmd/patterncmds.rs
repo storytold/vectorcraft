@@ -8,7 +8,7 @@ use vectorcraft_engine::Session;
 mod expansion_tests {
     use super::*;
     use craft_geom::{Affine, PathData, SubPath, shapes};
-    use vectorcraft_color::Color;
+    use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::node::OpacityMask;
     use vectorcraft_doc::{Appearance, Symbol};
 

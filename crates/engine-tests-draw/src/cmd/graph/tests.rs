@@ -1,5 +1,5 @@
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
     CharStyle, ColumnDesign, ColumnType, Dash, Fractions, GraphKind, GraphSpec, LineCap, LineJoin, NodeKind, SeriesPaint, SeriesStrokeStyle,
 };
@@ -7,6 +7,11 @@ use vectorcraft_doc::{
 use crate::{NodeId, Session};
 
 include!("../../../../engine/src/tests/support/cmd/graph/tests.rs");
+
+/// The caps, joins, miter limit and dashes of the stroke of each of `marks`, `None` for the default ones.
+fn looks<'a>(marks: impl IntoIterator<Item = &'a vectorcraft_doc::Node>) -> Vec<Option<SeriesStrokeStyle>> {
+    marks.into_iter().map(|m| m.appearance.stroke().and_then(SeriesStrokeStyle::of)).collect()
+}
 
 #[test]
 fn every_graph_type_generates_series_groups() {

@@ -1,6 +1,6 @@
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{CharStyle, ColorMode, ColumnDesign, ColumnType, Fractions, GraphKind, GraphSpec, NodeKind, SeriesStrokeStyle};
+use vectorcraft_doc::{CharStyle, ColorMode, ColumnDesign, ColumnType, Fractions, GraphKind, GraphSpec, NodeKind};
 
 use crate::{NodeId, Session};
 

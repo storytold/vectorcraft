@@ -14,6 +14,12 @@ use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/fileio/tests_aiimport.rs");
 
+/// The texts in the first layer.
+fn texts(s: &Session) -> Vec<String> {
+    let art = s.doc().unwrap().doc.layers[0].children().unwrap();
+    art.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.plain_text()) } else { None }).collect()
+}
+
 /// The sample's structure, as [`ai::sample_data`] builds it.
 fn check_sample(s: &Session) {
     let doc = &s.doc().unwrap().doc;
