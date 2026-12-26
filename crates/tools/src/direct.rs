@@ -86,7 +86,7 @@ use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overr
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
 use crate::distort::perspective::PerspectiveGrid;
-use crate::guides::{HandleSnap, Leave, PointSnap, Targets};
+use crate::guides::{HandleHover, HandleSnap, HoverScope, Leave, PointSnap, Targets};
 use crate::meshedit::{EditPoints, MeshEdit, is_gradient_mesh, moved_grid_at};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
@@ -335,6 +335,8 @@ struct HoverPoint {
     mods: Mods,
     /// The view frame in which the tool picks the point.
     screen: Option<ScreenFrame>,
+    /// Outline view, the isolated object and stroke trimming when the point was picked.
+    scope: HoverScope,
 }
 
 /// What decides whether a press still takes a marked point ([`DirectSelectionTool::still_picked`]).
@@ -349,15 +351,6 @@ struct HoverCheck {
     point_tol: f64,
     /// Whether several selected anchors show their handles, whose ends take a press first.
     handles_multiple: bool,
-}
-
-#[derive(Clone, Copy)]
-struct HoverHandle {
-    point: Point,
-    screen: Option<ScreenFrame>,
-    revision: (u64, u64),
-    multiple: bool,
-    zoom: f64,
 }
 
 pub struct DirectSelectionTool {
@@ -411,7 +404,7 @@ pub struct DirectSelectionTool {
     /// What [`Self::still_picked`] found for `hover`.
     hover_checked: Cell<Option<(HoverCheck, bool)>>,
     /// A visible direction-handle tip that would take a press, with its view and revision.
-    handle_hover: Option<HoverHandle>,
+    handle_hover: Option<HandleHover>,
     segment_hover: Option<SegmentEdit>,
     /// What a drag from a modified segment press starts, found when the press was made on art shown before an edit it
     /// entered ([`Tool::press_shown`]).
@@ -1402,8 +1395,8 @@ struct SegmentEdit {
     segment: usize,
     operation: SegmentOperation,
     revision: (u64, u64),
-    /// The setting used by the hit test that found this segment.
-    trim: u64,
+    /// Outline view, the isolated object and stroke trimming in the hit test that found this segment.
+    scope: HoverScope,
 }
 
 impl SegmentEdit {
@@ -1423,7 +1416,12 @@ impl SegmentEdit {
         if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
             return None;
         }
-        Some(Self { id, subpath, segment, operation, revision: cx.revision, trim: vectorcraft_effects::stroke::trim_key() })
+        Some(Self { id, subpath, segment, operation, revision: cx.revision, scope: HoverScope::of(cx) })
+    }
+
+    /// Whether the document, the selection and the [`HoverScope`] are still those this segment was found in.
+    fn stands(self, cx: &ToolContext) -> bool {
+        self.revision == cx.revision && self.scope == HoverScope::of(cx)
     }
 
     fn action(self) -> Action {
@@ -1435,7 +1433,7 @@ impl SegmentEdit {
     }
 
     fn overlay(self, cx: &ToolContext) -> Option<Overlay> {
-        if self.revision != cx.revision || self.trim != vectorcraft_effects::stroke::trim_key() {
+        if !self.stands(cx) {
             return None;
         }
         // Where the segment is drawn, under the pointer.
@@ -2101,14 +2099,8 @@ impl Tool for DirectSelectionTool {
                 if let Some(target) = self.segment_hover.filter(|_| matches!(self.state, State::Idle)).and_then(|target| target.overlay(cx)) {
                     out.push(target);
                 }
-                if cx.smart_guides
-                    && cx.anchor_path_labels
-                    && matches!(self.state, State::Idle)
-                    && let Some(handle) = self.handle_hover
-                    && handle.screen == cx.screen
-                    && handle.revision == cx.revision
-                    && handle.multiple == cx.handles_multiple
-                    && handle.zoom == cx.zoom
+                if matches!(self.state, State::Idle)
+                    && let Some(label) = self.handle_hover.and_then(|hover| hover.label(cx))
                     && !self.bracket_hover.is_some_and(|pointer| {
                         if cx.plane_widget.is_none() {
                             return false;
@@ -2117,7 +2109,7 @@ impl Tool for DirectSelectionTool {
                         grid.visible && grid.widget_hit_cx(cx, pointer).is_some()
                     })
                 {
-                    out.push(Overlay::Label { p: handle.point, text: "handle".into(), color: cx.smart_guide_color });
+                    out.push(label);
                 }
                 out.extend(self.guide.overlays(cx));
                 out
@@ -2365,13 +2357,7 @@ fn frame_overlays(cx: &ToolContext, selected: &[(NodeId, Vec<AnchorRef>)]) -> Ve
 impl DirectSelectionTool {
     fn update_hover(&mut self, cx: &ToolContext, p: Point, mods: Mods) {
         if !self.group && cx.smart_guides && cx.anchor_path_labels {
-            self.handle_hover = self.hovered_handle(cx, p, mods).map(|point| HoverHandle {
-                point,
-                screen: cx.screen,
-                revision: cx.revision,
-                multiple: cx.handles_multiple,
-                zoom: cx.zoom,
-            });
+            self.handle_hover = self.hovered_handle(cx, p, mods).map(|point| HandleHover::new(cx, point));
         }
         self.hover_checked.take();
         self.hover = if self.group || !cx.highlight_anchors || self.handle_hover.is_some() {
@@ -2385,6 +2371,7 @@ impl DirectSelectionTool {
                 pointer: p,
                 mods,
                 screen: cx.screen,
+                scope: HoverScope::of(cx),
             })
         };
         self.segment_hover = self.segment_edit_at(cx, p, mods);
@@ -2430,12 +2417,16 @@ impl DirectSelectionTool {
         picked
     }
 
-    /// The mark to show now: none once the view or whether its owner is selected differs from when
-    /// the point was picked, or once a clipping mask that did not count then does ([`masks_return`])
-    /// and a press no longer takes the point ([`Self::still_picked`]). A visible Plane Switching Widget
-    /// takes priority at the cached pointer position, even if it appears after the pointer comes to rest.
+    /// The mark to show now: none once the view, the [`HoverScope`] or whether its owner is selected
+    /// differs from when the point was picked, or once a clipping mask that did not count then does
+    /// ([`masks_return`]) and a press no longer takes the point ([`Self::still_picked`]). A visible Plane
+    /// Switching Widget takes priority at the cached pointer position, even if it appears after the
+    /// pointer comes to rest.
     fn hover_mark(&self, cx: &ToolContext) -> Option<(NodeId, Point)> {
         let hover = self.hover.filter(|h| h.screen == cx.screen && cx.highlight_anchors && matches!(self.state, State::Idle))?;
+        if hover.scope != HoverScope::of(cx) {
+            return None;
+        }
         let picked = selected_with(cx, hover.owner);
         let itself = Some(hover.owner);
         if picked != hover.selected_with && (picked == itself || hover.selected_with == itself) {
@@ -2695,7 +2686,7 @@ impl DirectSelectionTool {
     /// Keep a modified press as a click until it moves beyond the normal drag threshold.
     fn continue_segment_edit(&mut self, cx: &ToolContext, ev: &PointerEvent, press: PointerEvent, target: SegmentEdit) -> Vec<Action> {
         // Segment indices and the fallback selection belong to the press snapshot.
-        if target.revision != cx.revision || target.trim != vectorcraft_effects::stroke::trim_key() {
+        if !target.stands(cx) {
             self.state = State::Idle;
             return vec![];
         }

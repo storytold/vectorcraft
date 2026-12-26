@@ -11413,6 +11413,39 @@ fn direct_selection_refreshes_the_anchor_highlight_after_a_pan_under_a_resting_p
     assert!(marked(&mut app), "the anchor under the resting pointer is marked once the view settles");
 }
 
+/// The ring on an anchor that a press takes in both views comes back under a resting pointer after Outline
+/// view or isolation changes.
+#[test]
+fn direct_selection_marks_the_anchor_again_when_outline_view_or_isolation_changes() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap()["id"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.highlight_anchors_on_hover = true;
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let anchor = Point::new(100.0, 100.0);
+    let at = app.canvas_view().unwrap().to_screen(anchor);
+    let marked = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Path { path, .. } if path.bounding_box().center().distance(anchor) < 1e-6))
+    };
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(marked(&mut app), "hovering the anchor shows its ring");
+    for (command, params) in [("view.outline", json!({})), ("view.outline", json!({})), ("object.isolate", json!({"id": id}))] {
+        app.run(command, params).unwrap();
+        assert!(!marked(&mut app), "the ring found before {command} goes");
+        // Empty frames advance the clock past HOVER_STILL_SECS while the pointer stays still.
+        for _ in 0..20 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        assert!(marked(&mut app), "after {command}");
+    }
+}
+
 /// With the Selection tool, Object Highlighting, the tool's hover and its cursor hit-test the document once for each
 /// point the pointer moves to, and once after an edit under a resting pointer, whether or not an object is selected.
 #[test]
