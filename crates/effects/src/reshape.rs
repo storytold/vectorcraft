@@ -3234,14 +3234,16 @@ pub(crate) fn container_members_as_art(doc: Option<&Document>, n: &Node, visible
             return false;
         }
         let _shapes = PathShapes::for_members_of(n);
-        n.children().is_some_and(|ch| ch.iter().skip(usize::from(n.clips())).any(|c| gives_art(c, visible_only) || holds_any(c, visible_only)))
+        let clip = n.clipping_path_index();
+        let mut members = n.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip);
+        members.any(|(_, c)| gives_art(c, visible_only) || holds_any(c, visible_only))
     }
     fn expand(doc: Option<&Document>, n: &mut Node, visible_only: bool, nodes: &SymbolNodes) {
         let _shapes = PathShapes::for_members_of(n);
         // Their raster effects also follow the Transform effects of the groups around them.
         let _later = later_effects_of(n);
-        let clip = usize::from(n.clips());
-        for c in n.children_mut().into_iter().flatten().skip(clip) {
+        let clip = n.clipping_path_index();
+        for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
             let _hidden = c.draws_nothing().then(crate::HiddenArt::enter);
             if gives_art(c, visible_only) {
                 let art = if bends(c) {
@@ -3970,8 +3972,8 @@ impl<'a> TypeCount<'a> {
     /// clipping path paints as copies of it, each with its opacity mask ([`Node::clip_paint`]). The
     /// background holds no type, and the region of a path has no mask.
     fn of_children(&mut self, n: &'a Node, children: &'a [Arc<Node>]) -> Typed {
-        if let Some((clip, clipped)) = children.split_first()
-            && n.clips()
+        if n.clips()
+            && let Some((clip, clipped)) = vectorcraft_doc::split_clipping_path(children)
             && self.masks.is_some_and(|masks| masks.bends)
             && crate::clip::clip_paints(clip)
         {
@@ -3988,8 +3990,8 @@ impl<'a> TypeCount<'a> {
         self.of_all(children)
     }
 
-    fn of_all(&mut self, nodes: &'a [Arc<Node>]) -> Typed {
-        nodes.iter().fold(Typed::default(), |count, n| count.plus(self.of(n)))
+    fn of_all(&mut self, nodes: impl IntoIterator<Item = &'a Arc<Node>>) -> Typed {
+        nodes.into_iter().fold(Typed::default(), |count, n| count.plus(self.of(n)))
     }
 
     fn of_symbol(&mut self, symbol: &'a str) -> Typed {

@@ -81,13 +81,17 @@ pub fn takes_shapes(n: &Node) -> bool {
 /// marked copy that is the clipping path of a clip group stays, as it still clips the group.
 pub fn without_raised_copies(n: &Node) -> Cow<'_, Node> {
     fn holds(n: &Node) -> bool {
-        let clips = n.clips();
-        n.children().into_iter().flatten().enumerate().any(|(i, c)| (c.extras().raised_copy && !(clips && i == 0)) || holds(c))
+        let clip = n.clipping_path_index();
+        n.children().into_iter().flatten().enumerate().any(|(i, c)| (c.extras().raised_copy && Some(i) != clip) || holds(c))
     }
     fn drop_copies(n: &mut Node) {
-        let mut clipping_path = n.clips();
+        let clip = n.clipping_path_index();
         let Some(children) = n.children_mut() else { return };
-        children.retain(|c| std::mem::take(&mut clipping_path) || !c.extras().raised_copy);
+        let mut index = 0;
+        children.retain(|c| {
+            index += 1;
+            Some(index - 1) == clip || !c.extras().raised_copy
+        });
         for c in children.iter_mut().filter(|c| holds(c)) {
             drop_copies(Arc::make_mut(c));
         }
@@ -297,6 +301,25 @@ mod tests {
 
     fn square(id: u64, x: f64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), crate::Appearance::default()))
+    }
+
+    /// A marked copy that is the clipping path stays also where it is not the first member, and the
+    /// first member goes when it is a copy.
+    #[test]
+    fn dropping_raised_copies_keeps_the_marked_clipping_path() {
+        let copy = |id, clips| {
+            let mut n = (*square(id, 0.0)).clone();
+            n.extras_mut().raised_copy = true;
+            n.set_clipping_path(clips);
+            Arc::new(n)
+        };
+        let mut group = Node::group(NodeId(9), vec![copy(1, false), square(2, 5.0), copy(3, true)]);
+        if let NodeKind::Group { clip, .. } = &mut group.kind {
+            *clip = true;
+        }
+        let left = without_raised_copies(&group);
+        let ids: Vec<_> = left.children().unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(ids, [NodeId(2), NodeId(3)]);
     }
 
     #[test]

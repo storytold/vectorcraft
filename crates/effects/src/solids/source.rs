@@ -1091,7 +1091,7 @@ fn unread_file(doc: Option<&Document>, n: &Node, seen: &mut HashSet<String>, dep
     let art = match &n.kind {
         NodeKind::PlacedDocument(p) if p.is_unread(doc) => return Some(p.link.name().to_string()),
         NodeKind::PlacedDocument(p) if !vectorcraft_doc::placed_document::crossed() && seen.insert(format!("file {}", p.key)) => {
-            p.art_read(doc).0.map(|read| read.art.clone())
+            p.art_read(doc).0.map(|read| read.shown_art().clone())
         }
         NodeKind::SymbolInstance { symbol, .. } if seen.insert(format!("symbol {symbol}")) => {
             doc.and_then(|d| d.symbols.iter().find(|s| s.name == *symbol)).map(|s| s.art.clone())

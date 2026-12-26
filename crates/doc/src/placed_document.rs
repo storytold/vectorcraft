@@ -581,10 +581,10 @@ impl Document {
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
                 update(&mut m.art, doc, (false, false), steps);
             }
-            let (clips, within) = (n.clips(), n.members_knock_out(enclosing));
+            let (clip, within) = (n.clipping_path_index(), n.members_knock_out(enclosing));
             for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
                 // A clip group gives its clipping path to the region around it, and keeps the art it clips.
-                update(c, doc, (if clips { i == 0 } else { clipping }, within), steps);
+                update(c, doc, (clip.map_or(clipping, |clip| clip == i), within), steps);
             }
         }
         if self.has_placed() {
@@ -1580,9 +1580,9 @@ pub(crate) fn held_objects(n: &Node, doc: Option<&Document>, clipping: bool, fil
             });
             count = count.saturating_add(in_file);
         }
-        let clips = n.clips();
+        let clip = n.clipping_path_index();
         for (index, c) in n.children().into_iter().flatten().enumerate() {
-            count = count.saturating_add(held(c, doc, names, clipping || (clips && index == 0), files));
+            count = count.saturating_add(held(c, doc, names, clipping || Some(index) == clip, files));
         }
         count
     }
@@ -3582,6 +3582,34 @@ mod tests {
 
         let (art, _, _) = p.mounted_art(&host).unwrap();
         assert_eq!(owner(&art).as_deref(), Some(p.key.as_str()));
+    }
+
+    /// Art given in place of a file's drops what baking made of it before, and baking after that is
+    /// shown over it.
+    #[test]
+    fn baked_and_replaced_placed_art_follow_the_later_change() {
+        let (key, frame) = ("baked-and-replaced", Rect::new(0.0, 0.0, 40.0, 40.0));
+        let art = |side: f64| {
+            let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            Node::group(NodeId(0), vec![Arc::new(Node::path(NodeId(1), square, Default::default()))])
+        };
+        let p = placed(key);
+        let blob = ImageBlob::new("application/json", b"both".to_vec());
+        prime(&p, blob.bytes.clone(), (Document::new(40.0, 40.0), art(10.0), frame));
+        let mut host = Document::new(200.0, 200.0);
+        host.images.insert(p.key.clone(), blob);
+        let node = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
+        host.insert(Some(host.layers[0].id), 0, node).unwrap();
+        let mut d = host.with_placed_art().into_owned();
+
+        d.bake_placed_art(key, art(20.0));
+        d.set_placed_art(key, Arc::new(art(30.0)));
+        assert!(d.baked_placed_art(key).is_none());
+        assert_eq!(p.mounted_art(&d).unwrap().0, art(30.0));
+        d.bake_placed_art(key, art(35.0));
+        assert_eq!(p.mounted_art(&d).unwrap().0, art(35.0));
+        let read = d.mounted_placement(&p).unwrap();
+        assert_eq!((&**read.shown_art(), &*read.art), (&art(30.0), &art(10.0)));
     }
 
     /// Baked art is what a placed document expands to in place of the art of its file, under the same

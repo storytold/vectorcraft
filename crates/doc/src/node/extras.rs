@@ -638,9 +638,13 @@ impl Node {
 
     /// The members of this group or compound path that take its text wrap options, and the others: type
     /// wraps around the clipping path of a clip group, so only that takes them.
-    fn members_by_text_wrap(&self) -> (&[Arc<Node>], &[Arc<Node>]) {
-        let members: &[Arc<Node>] = self.children().map_or(&[], Vec::as_slice);
-        members.split_at(if self.clips() { members.len().min(1) } else { members.len() })
+    fn members_by_text_wrap(&self) -> (Vec<&Arc<Node>>, Vec<&Arc<Node>>) {
+        let clip = self.clipping_path_index();
+        let (mut taking, mut others) = (vec![], vec![]);
+        for (i, c) in self.children().into_iter().flatten().enumerate() {
+            if clip.is_none_or(|clip| clip == i) { &mut taking } else { &mut others }.push(c);
+        }
+        (taking, others)
     }
 
     /// The text wrap options this group or compound path gives its shown members when they take its
@@ -648,7 +652,7 @@ impl Node {
     /// give when that is hidden.
     pub fn text_wrap_for_members(&self) -> Option<crate::TextWrap> {
         let (taking, _) = self.members_by_text_wrap();
-        self.text_wrap_to_give(taking.iter().map(Arc::as_ref)).filter(|_| taking.iter().any(|n| n.visible))
+        self.text_wrap_to_give(taking.iter().map(|n| &***n)).filter(|_| taking.iter().any(|n| n.visible))
     }
 
     /// The members of this group or compound path as they are when they take its place: the shown ones
@@ -657,10 +661,9 @@ impl Node {
     /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]).
     pub fn members_with_text_wrap(&self) -> Vec<Arc<Node>> {
         let (taking, clipped) = self.members_by_text_wrap();
-        let Some(wrap) = self.text_wrap_for_members() else { return [taking, clipped].concat() };
+        let Some(wrap) = self.text_wrap_for_members() else { return taking.into_iter().chain(clipped).cloned().collect() };
         let taking = taking.iter().map(|n| Self::with_text_wrap(n, Some(wrap)));
-        let clipped = clipped.iter().map(|n| {
-            let mut n = Arc::clone(n);
+        let clipped = clipped.into_iter().cloned().map(|mut n| {
             if n.shows_text_wrap() {
                 Arc::make_mut(&mut n).clear_shown_text_wrap();
             }
@@ -715,11 +718,13 @@ impl Node {
     }
 
     /// The text wrap options of this object, else those that the shown members of a group share. The
-    /// clipping path of a clip group, its first member, does not count.
+    /// clipping path of a clip group does not count.
     pub fn found_text_wrap(&self) -> Option<crate::TextWrap> {
         self.extras().wrap.or_else(|| match &self.kind {
-            NodeKind::Group { children, clip } => {
-                same_text_wrap(children.iter().skip(usize::from(*clip)).filter(|c| c.visible).map(|c| c.found_text_wrap()))
+            NodeKind::Group { children, .. } => {
+                let clip = self.clipping_path_index();
+                let shown = children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible);
+                same_text_wrap(shown.map(|(_, c)| c.found_text_wrap()))
             }
             _ => None,
         })
@@ -748,8 +753,9 @@ impl Node {
     fn found_wrap_objects<'a>(&'a self, found: &mut Vec<&'a Node>) {
         if self.extras().wrap.is_some() {
             found.push(self);
-        } else if let NodeKind::Group { children, clip } = &self.kind {
-            for c in children.iter().skip(usize::from(*clip)).filter(|c| c.visible) {
+        } else if let NodeKind::Group { children, .. } = &self.kind {
+            let clip = self.clipping_path_index();
+            for (_, c) in children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
                 c.found_wrap_objects(found);
             }
         }
@@ -757,10 +763,11 @@ impl Node {
 
     /// Set the options that [`Self::found_text_wrap`] finds to `wrap`.
     fn set_found_text_wrap(&mut self, wrap: crate::TextWrap) {
+        let clip = self.clipping_path_index();
         if self.extras().wrap.is_some() {
             self.extras_mut().wrap = Some(wrap);
-        } else if let NodeKind::Group { children, clip } = &mut self.kind {
-            for c in children.iter_mut().skip(usize::from(*clip)).filter(|c| c.visible) {
+        } else if let NodeKind::Group { children, .. } = &mut self.kind {
+            for (_, c) in children.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
                 Arc::make_mut(c).set_found_text_wrap(wrap);
             }
         }

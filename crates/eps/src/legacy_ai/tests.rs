@@ -956,6 +956,17 @@ fn a_clipping_path_above_its_art_is_written_the_same() {
     assert_eq!(written(&above), written(&below));
 }
 
+/// The art of a clip group is every member but the marked clipping path, wherever that lies.
+#[test]
+fn the_art_of_a_clip_group_leaves_out_its_marked_path() {
+    let below = images_below_a_square(true);
+    let mut above = below.clone();
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    let art = |doc: &Document| super::art_children(&children(&doc.layers[0])[0]).map(|c| c.id).collect::<Vec<_>>();
+    let clipped = children(&below.layers[0])[0].children().unwrap()[1].id;
+    assert_eq!((art(&below), art(&above)), (vec![clipped], vec![clipped]));
+}
+
 /// An image's samples are written as upper-case hex on `%` comment lines (§8.1, §8.4) of 60
 /// digits, the last line shorter, each line ending with a newline: no samples write no line, and
 /// samples that fill their last line exactly write no empty `%` line after it.

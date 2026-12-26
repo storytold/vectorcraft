@@ -905,11 +905,15 @@ impl Exporter<'_> {
                     let nested = placement.map(|outer| p.within(outer));
                     let p = nested.as_ref().unwrap_or(p);
                     ex.doc.mounted_placement(p).is_some_and(|read| {
+                        // Art that the document shows in place of the file's names the document's symbols.
+                        if let Some(made) = ex.doc.baked_placed_art(&p.key).or_else(|| read.replaced_art()) {
+                            return vectorcraft_brush::reach_within(made) > 0.0 || references(ex, made, &ex.symbols, None);
+                        }
                         vectorcraft_brush::reach_within(&read.art) > 0.0 || references(ex, &read.art, &read.doc.symbol_boxes().quick(), Some(p))
                     })
                 }
-                NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                    children.first().is_some_and(|clip| references(ex, clip, symbols, placement))
+                NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
+                    n.clipping_path().is_some_and(|clip| references(ex, clip, symbols, placement))
                 }
                 NodeKind::Compound { .. } => false,
                 _ => n.children().into_iter().flatten().any(|c| references(ex, c, symbols, placement)),

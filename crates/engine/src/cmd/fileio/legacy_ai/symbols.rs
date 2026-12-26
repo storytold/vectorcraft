@@ -507,7 +507,8 @@ fn standing_for(d: &mut Document, inst: &Node, art: Node, own: bool, wrap: bool)
     if inst.name.is_some() {
         art.name.clone_from(&inst.name);
     }
-    art.take_text_wrap(inst);
+    // The copy is written to a file and measured, so no command warns about its text wrap.
+    let _ = art.take_text_wrap(inst);
     art
 }
 

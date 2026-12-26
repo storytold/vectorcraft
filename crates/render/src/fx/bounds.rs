@@ -3494,7 +3494,7 @@ fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, f: &mut imp
     let plain = if outline && !keeps { without_own_effects(n) } else { None };
     f(plain.as_ref().unwrap_or(n), baking.keeps_effects());
     let kept = kept || !outline && (has_object_fx(n) || effects::has_pathfinder(n));
-    for c in art_members(n).iter().take(shown_members(n, culls)) {
+    for (_, c) in shown_members(n, culls) {
         if n.clips() && !outline {
             walk_shown_art(&effects::without_clipped_raster(c), culls, baking.member(c), kept, f);
         } else {
@@ -3509,11 +3509,12 @@ fn draws_in_outline() -> bool {
     crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
 }
 
-/// How many of the first members of `n` can paint past it: the clipping path when `n` clips, else
-/// all. Art drawn in outline shows the members under a clipping path without the clip, so all count
-/// there too ([`draws_in_outline`]), and when `culls`.
-fn shown_members(n: &Node, culls: bool) -> usize {
-    if n.clips() && !culls && !draws_in_outline() { 1 } else { usize::MAX }
+/// The members of `n` ([`art_members`]) that can paint past it, by index: the clipping path when `n`
+/// clips, else all. Art drawn in outline shows the members under a clipping path without the clip, so
+/// all count there too ([`draws_in_outline`]), and when `culls`.
+fn shown_members(n: &Node, culls: bool) -> impl Iterator<Item = (usize, &Arc<Node>)> {
+    let only = n.clipping_path_index().filter(|_| !culls && !draws_in_outline());
+    art_members(n).iter().enumerate().filter(move |(i, _)| only.is_none_or(|clip| clip == *i))
 }
 
 /// How the object around some art draws the type in that art.
@@ -3590,11 +3591,12 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: 
     let mode = crate::placed_document::LayerMode::now().and_then(|m| m.inside(n));
     let _mode = mode.filter(|m| !(baking.keeps_effects() && m.outline)).map(crate::placed_document::LayerMode::enter);
     let type_art = type_art.within(n);
-    let art_of = |i: usize| if n.clips() && i > 0 { TypeArt::Live } else { type_art };
-    let paints = |i: usize, c: &Node| !(n.clips() && i == 0 && holds_effected_intertwine(symbols, c));
-    let members = art_members(n).iter().take(shown_members(n, culls)).enumerate().filter(|(i, c)| c.visible && paints(*i, c));
+    let clip = n.clipping_path_index();
+    let art_of = |i: usize| if clip.is_some_and(|clip| clip != i) { TypeArt::Live } else { type_art };
+    let paints = |i: usize, c: &Node| !(Some(i) == clip && holds_effected_intertwine(symbols, c));
+    let members = shown_members(n, culls).filter(|(i, c)| c.visible && paints(*i, c));
     let reach = |(i, c): (usize, &Arc<Node>)| {
-        let shown = if n.clips() && i == 0 { effects::without_clipped_raster(c) } else { std::borrow::Cow::Borrowed(&**c) };
+        let shown = if Some(i) == clip { effects::without_clipped_raster(c) } else { std::borrow::Cow::Borrowed(&**c) };
         member_reach(symbols, &shown, culls, art_of(i), baking.member(c))
     };
     members.map(reach).fold(0.0, f64::max)

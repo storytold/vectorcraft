@@ -132,7 +132,7 @@ fn keeps_shape(n: &Node) -> bool {
         && !crate::has_pathfinder(n)
         && !reshapes_type_path(n)
         && !n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && crate::has_geometry(i.effects()))
-        && !n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).is_some_and(|c| crate::clip::clip_takes_geometry(c, true))
+        && !n.clipping_path().is_some_and(|c| crate::clip::clip_takes_geometry(c, true))
         && n.children().into_iter().flatten().all(|c| !c.visible || keeps_shape(c))
 }
 

@@ -547,7 +547,7 @@ fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             found.push(symbol);
         }
-        let first = if omit.is_some() { first_art_child(n) } else { 0 };
+        let source = omit.and_then(|_| source_child(n));
         // A Repeater takes its boundary only from a path or compound path, and draws no other object there.
         let unused = match &n.kind {
             NodeKind::Repeat(r) if omit.is_some() => {
@@ -555,8 +555,8 @@ fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<
             }
             _ => None,
         };
-        let drawn = n.children().into_iter().flatten().skip(first).filter(|c| unused != Some(c.id));
-        drawn.for_each(|c| instances(c, omit, false, found));
+        let drawn = n.children().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != source && unused != Some(c.id));
+        drawn.for_each(|(_, c)| instances(c, omit, false, found));
     }
     let mut shown = HashSet::new();
     if roots.is_empty() {
@@ -699,11 +699,13 @@ fn without_unwritten_bakes(n: &Node, scales: bool, boxes: &SymbolBoxes) -> Optio
         return None;
     }
     let mut changed: Option<Node> = None;
-    let clip = children.first().filter(|_| n.clips());
-    let members = children.iter().enumerate().skip(usize::from(clip.is_some()));
+    let clip_at = n.clipping_path_index();
+    let clip = n.clipping_path();
+    let members = children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_at);
     let hides = |clip: &Node| vectorcraft_effects::clip_outline(clip).is_none() && !can_gain_outline(clip, scales);
     if clip.is_some_and(|clip| members.clone().any(|(_, c)| bakes(c)) && hides(clip)) {
         if let Some(children) = changed.get_or_insert_with(|| n.clone()).children_mut() {
+            children.swap(0, clip_at.unwrap_or(0));
             children.truncate(1);
         }
         return changed;
@@ -962,7 +964,7 @@ fn layering(n: &Node, sketched: &Sketched, left_out: LeftOut) -> Option<bool> {
 fn clips_to_template(n: &Node, sketched: &Sketched) -> bool {
     let mut found = false;
     n.walk(&mut |c| {
-        found = found || c.clips() && c.children().and_then(|ch| ch.first()).is_some_and(|clip| holds_template(clip, sketched));
+        found = found || c.clipping_path().is_some_and(|clip| holds_template(clip, sketched));
     });
     found
 }
@@ -1019,8 +1021,8 @@ fn add_runs(n: &Node, sketched: &Sketched, left_out: LeftOut, runs: &mut Vec<boo
             let drawn = sketched.parts.get(symbol).map(|p| &p.runs).or_else(|| sketched.only.get(symbol));
             add(runs, drawn.map_or(whole.as_slice(), Vec::as_slice));
         }
-        NodeKind::Layer { children, template: false, .. } | NodeKind::Group { children, .. } => {
-            let clip = children.first().filter(|_| n.clips());
+        NodeKind::Layer { template: false, .. } | NodeKind::Group { .. } => {
+            let clip = n.clipping_path();
             if clip.is_some_and(|clip| without_paint(clip).is_none()) {
                 // The clipping path would paint with the template layers too.
                 return add(runs, &whole);
@@ -1032,7 +1034,7 @@ fn add_runs(n: &Node, sketched: &Sketched, left_out: LeftOut, runs: &mut Vec<boo
                 add(runs, &[false]);
             }
             let among_members = left_out.in_members(n);
-            for c in children.iter().skip(usize::from(clip.is_some())) {
+            for c in unclipping_children(n) {
                 add_runs(c, sketched, among_members, runs);
             }
             if paints(above) || clip_paint.is_some_and(|p| p.stroke.is_some()) {
@@ -1074,7 +1076,7 @@ fn part_of(n: &Arc<Node>, sketched: &Sketched, sketch: bool, new_id: &mut dyn Fn
         empty.visible = false;
         return Arc::new(empty);
     }
-    let clip = usize::from(n.clips());
+    let clip = n.clipping_path_index();
     let mut part = Node::clone(n);
     if sketch {
         part.id = new_id();
@@ -1093,11 +1095,11 @@ fn part_of(n: &Arc<Node>, sketched: &Sketched, sketch: bool, new_id: &mut dyn Fn
             }
         }
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-            for c in children.iter_mut().skip(clip) {
+            for (_, c) in children.iter_mut().enumerate().filter(|(i, _)| Some(*i) != clip) {
                 *c = part_of(c, sketched, sketch, new_id);
             }
             if sketch
-                && let Some(path) = children.first_mut().filter(|_| clip > 0)
+                && let Some(path) = clip.and_then(|clip| children.get_mut(clip))
                 && let Some(bare) = without_paint(path)
             {
                 *path = Arc::new(bare);
@@ -1202,9 +1204,9 @@ fn clear_templates(
     }
     // A live object finds some of its objects by their ids.
     let whole = whole || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
-    let clip = usize::from(n.clips());
+    let clip = n.clipping_path_index();
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-        clear_templates(c, sketched, whole, if i < clip { LeftOut::default() } else { left_out }, templates, new_id);
+        clear_templates(c, sketched, whole, if Some(i) == clip { LeftOut::default() } else { left_out }, templates, new_id);
     }
 }
 
@@ -1253,8 +1255,8 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
                 && has_template_child(n, sketched)
                 && vectorcraft_effects::clip_members(n).any(|(_, c)| !matches!(c.kind, NodeKind::SymbolInstance { .. }) && other_art(c))
         }
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-            let clip = children.first().filter(|_| n.clips());
+        NodeKind::Layer { .. } | NodeKind::Group { .. } => {
+            let clip = n.clipping_path();
             // The fills and strokes of a clipping group draw in the region it clips to, whatever it holds.
             let region_paints = clip.is_some() && paints();
             let clip_paints = || {
@@ -1263,7 +1265,7 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
             };
             (effects || paints() || n.is_compound_shape())
                 && has_template_child(n, sketched)
-                && (region_paints || clip_paints() || children.iter().skip(usize::from(clip.is_some())).any(other_art))
+                && (region_paints || clip_paints() || unclipping_children(n).any(other_art))
         }
         _ => false,
     };
@@ -1274,14 +1276,15 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
     if clipping {
         return vectorcraft_effects::clip_members(n).any(|(_, c)| loses_appearance(c, sketched, whole, omit, true));
     }
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| loses_appearance(c, sketched, whole, omit, i == 0 && n.clips()))
+    let clip = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| loses_appearance(c, sketched, whole, omit, Some(i) == clip))
 }
 
 /// Does a Pathfinder operation take hidden objects out of symbol art left intact for overrides or
 /// 9-slice guides? `whole` as in [`clear_templates`], `omit` as in [`is_written`].
 fn loses_hidden(n: &Node, sketched: &Sketched, whole: bool, omit: bool) -> bool {
-    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return false };
-    let mut members = children.iter().skip(first_art_child(n));
+    let (NodeKind::Layer { .. } | NodeKind::Group { .. }) = &n.kind else { return false };
+    let mut members = art_children(n);
     if !is_written(n, omit) {
         return false;
     }
@@ -1390,9 +1393,9 @@ fn expanding_instances<'a>(n: &'a Arc<Node>, omit: bool, replacing: bool, cut: &
     match &n.kind {
         NodeKind::SymbolInstance { .. } if replacing && n.visible => cut.push(n),
         NodeKind::SymbolInstance { .. } if instance_expands_as_art(n) => reshaped.push(n),
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+        NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let replacing = (replacing && n.visible) || vectorcraft_effects::cuts_members(n);
-            for child in children.iter().skip(first_art_child(n)) {
+            for child in art_children(n) {
                 expanding_instances(child, omit, replacing, cut, reshaped);
             }
         }
@@ -1402,8 +1405,8 @@ fn expanding_instances<'a>(n: &'a Arc<Node>, omit: bool, replacing: bool, cut: &
 
 /// Does a written layer or group replace members that include hidden art?
 fn replaces_hidden_members(n: &Node, omit: bool) -> bool {
-    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return false };
-    let mut members = children.iter().skip(first_art_child(n));
+    let (NodeKind::Layer { .. } | NodeKind::Group { .. }) = &n.kind else { return false };
+    let mut members = art_children(n);
     is_written(n, omit)
         && if vectorcraft_effects::cuts_members(n) { members.any(|c| has_hidden_art(c)) } else { members.any(|c| replaces_hidden_members(c, omit)) }
 }
@@ -1434,10 +1437,9 @@ fn keep_hidden(
     if n.opacity <= 0.0 || !hidden || !cuts {
         return false;
     }
-    let first = first_art_child(n);
     if !vectorcraft_effects::cuts_members(n) {
         let mut lost = false;
-        for c in Arc::make_mut(n).children_mut().into_iter().flatten().skip(first) {
+        for c in art_children_mut(Arc::make_mut(n)) {
             lost |= keep_hidden(doc, c, boxes, templates, new_id, protect_structure);
         }
         return lost;
@@ -1448,7 +1450,7 @@ fn keep_hidden(
             child.walk(&mut |c| protected |= c.is_template());
         }
         if protected {
-            let mut lost = children.iter().skip(first).any(|c| has_hidden_art(c));
+            let mut lost = art_children(n).any(|c| has_hidden_art(c));
             visit_outer_templates(n, &mut |c| lost |= keep_hidden(doc, c, boxes, templates, new_id, protect_structure));
             return lost;
         }
@@ -1480,7 +1482,7 @@ fn keep_hidden(
         let children = art.children_mut().map(std::mem::take).unwrap_or_default();
         art.kind = NodeKind::Group { children, clip: false };
     }
-    for c in art.children_mut().into_iter().flatten().skip(first) {
+    for c in art_children_mut(&mut art) {
         with_hidden_areas(c, was_layer, boxes, new_id);
     }
     if let Some(children) = holder.children_mut() {
@@ -1492,9 +1494,9 @@ fn keep_hidden(
 
 /// Visit the outermost template layers among a layer or group's members, skipping clipping paths.
 fn visit_outer_templates(n: &mut Arc<Node>, visit: &mut impl FnMut(&mut Arc<Node>)) {
-    let first = usize::from(n.clips());
+    let clip = n.clipping_path_index();
     if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
-        for c in Arc::make_mut(n).children_mut().into_iter().flatten().skip(first) {
+        for (_, c) in Arc::make_mut(n).children_mut().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
             if c.is_template() {
                 visit(c);
             } else {
@@ -1510,10 +1512,28 @@ fn is_hidden_art(n: &Node) -> bool {
     !n.visible && n.opacity > 0.0 && !n.is_ruler_guide() && n.children().is_none_or(|ch| !ch.is_empty())
 }
 
-/// The first child after a clipping path, Shaper source, or Image Trace source bitmap.
-fn first_art_child(n: &Node) -> usize {
-    let trace_source = n.extras().trace.is_some() && n.children().and_then(|c| c.first()).is_some_and(|c| matches!(c.kind, NodeKind::Image(_)));
-    usize::from(n.clips() || n.extras().shaper.is_some() || trace_source)
+/// The index of the clipping path, Shaper source, or Image Trace source bitmap among the children of `n`.
+fn source_child(n: &Node) -> Option<usize> {
+    let trace_source = || n.extras().trace.is_some() && n.children().and_then(|c| c.first()).is_some_and(|c| matches!(c.kind, NodeKind::Image(_)));
+    n.clipping_path_index().or_else(|| (n.extras().shaper.is_some() || trace_source()).then_some(0))
+}
+
+/// The children of `n` other than its [`source_child`].
+fn art_children(n: &Node) -> impl Iterator<Item = &Arc<Node>> + Clone {
+    let source = source_child(n);
+    n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != source).map(|(_, c)| c)
+}
+
+/// [`art_children`], to change.
+fn art_children_mut(n: &mut Node) -> impl Iterator<Item = &mut Arc<Node>> {
+    let source = source_child(n);
+    n.children_mut().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != source).map(|(_, c)| c)
+}
+
+/// The children of `n` other than its clipping path.
+fn unclipping_children(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let clip = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != clip).map(|(_, c)| c)
 }
 
 /// Is `n` hidden art ([`is_hidden_art`]), or a shown layer or group with some in it? A template layer
@@ -1523,7 +1543,7 @@ fn has_hidden_art(n: &Node) -> bool {
         && (is_hidden_art(n)
             || (is_written(n, true)
                 && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
-                && n.children().into_iter().flatten().skip(first_art_child(n)).any(|c| has_hidden_art(c))))
+                && art_children(n).any(|c| has_hidden_art(c))))
 }
 
 /// Collect the hidden objects in `n`, one with `children`, in `below` until the first object that the
@@ -1542,9 +1562,10 @@ fn split_hidden(
         return false;
     }
     let mut lost = false;
-    let clip = children.first().filter(|c| n.clips() && c.opacity > 0.0).map(|c| c.clip_paint());
+    let clip = n.clipping_path().filter(|c| c.opacity > 0.0).map(|c| c.clip_paint());
     *shown |= clip.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some());
-    for c in children.iter().skip(first_art_child(n)) {
+    let source = source_child(n);
+    for (_, c) in children.iter().enumerate().filter(|(i, _)| Some(*i) != source) {
         if is_hidden_art(c) {
             (if *shown { &mut *above } else { &mut *below }).push(c.clone());
         } else if is_written(c, true) {
@@ -1597,7 +1618,7 @@ fn hidden_group(n: &Node, members: Vec<Arc<Node>>, new_id: &mut dyn FnMut() -> N
     let clip = n.clips();
     let mut children = vec![];
     if clip {
-        let path = n.children()?.first()?;
+        let path = n.clipping_path()?;
         if !can_gain_outline(path, true) && vectorcraft_effects::clip_outline(path).is_none() {
             return None;
         }
@@ -1623,7 +1644,7 @@ fn hidden_group(n: &Node, members: Vec<Arc<Node>>, new_id: &mut dyn FnMut() -> N
 fn hidden_group_or_loss(n: &Node, members: Vec<Arc<Node>>, new_id: &mut dyn FnMut() -> NodeId, lost: &mut bool) -> Option<Arc<Node>> {
     let held = !members.is_empty();
     let group = hidden_group(n, members, new_id);
-    let clip = n.children().and_then(|ch| ch.first()).filter(|_| n.clips());
+    let clip = n.clipping_path();
     *lost |= held && group.is_none() && clip.is_some_and(|clip| can_gain_outline(clip, true));
     group
 }
@@ -1648,9 +1669,8 @@ fn with_hidden_areas(n: &mut Arc<Node>, in_layer: bool, boxes: &SymbolBoxes, new
         return;
     }
     if has_hidden_art(n) {
-        let first = first_art_child(n);
         let in_layer = n.is_layer();
-        for c in Arc::make_mut(n).children_mut().into_iter().flatten().skip(first) {
+        for c in art_children_mut(Arc::make_mut(n)) {
             with_hidden_areas(c, in_layer, boxes, new_id);
         }
     }
@@ -1670,9 +1690,9 @@ fn empty_hidden(n: &mut Arc<Node>, boxes: Option<&SymbolBoxes>) {
     if !found || !container || !plain {
         return;
     }
-    let clip = usize::from(n.clips());
+    let clip = n.clipping_path_index();
     let Some(children) = Arc::make_mut(n).children_mut() else { return };
-    for c in children.iter_mut().skip(clip) {
+    for (_, c) in children.iter_mut().enumerate().filter(|(i, _)| Some(*i) != clip) {
         if c.visible {
             empty_hidden(c, boxes);
         } else if !c.is_ruler_guide() && !matches!(c.kind, NodeKind::Image(_)) && c.children().is_none_or(|ch| !ch.is_empty()) {
@@ -1696,10 +1716,10 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool 
         return false;
     }
     match &n.kind {
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+        NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             // A clipping path is written as its outline. One without an outline hides the clipped art.
-            let clip = children.first().filter(|_| n.clips());
-            children.iter().skip(usize::from(clip.is_some())).any(|c| writes_live_object(c, hidden, in_hidden))
+            let clip = n.clipping_path();
+            unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden))
                 && clip.is_none_or(|clip| vectorcraft_effects::clip_outline(clip).is_some())
         }
         NodeKind::Image(_) => n.is_distorted_image(),

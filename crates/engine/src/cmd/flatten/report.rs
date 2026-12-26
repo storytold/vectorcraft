@@ -164,8 +164,8 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
             && layer.appearance.items.iter().any(|i| i.overprint() && effects::paints(i))
             && holds_painted_art(layer, &art.symbol_boxes(), &mut HashMap::new());
         if !layer.children().into_iter().flatten().any(|c| objects.contains(&c.id)) {
-            let clip = layer.children().and_then(|c| c.first());
-            let Some(clip) = clip.filter(|_| drops_overprint && targets.clip_layers.contains(&layer.id) && paints(art, layer)) else {
+            let Some(clip) = layer.clipping_path().filter(|_| drops_overprint && targets.clip_layers.contains(&layer.id) && paints(art, layer))
+            else {
                 continue;
             };
             // The clipping path stands for the group that carries the layer's paint.

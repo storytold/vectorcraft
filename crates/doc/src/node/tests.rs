@@ -1978,6 +1978,26 @@ fn the_members_of_a_group_take_its_text_wrap() {
     assert_eq!(found(&group), [(10, own), (11, own), (21, own)], "a hidden clipping path");
 }
 
+/// The clipping path of a clip group is the marked member, wherever it lies: it takes the group's text
+/// wrap options, and the options of the group are found in the other members.
+#[test]
+fn a_marked_clipping_path_takes_the_text_wrap() {
+    let wrap = crate::TextWrap { offset: 9.0, invert: true };
+    let own = crate::TextWrap { offset: 2.0, invert: false };
+    let mut members = wrap_squares(10, 2, Some(own));
+    let path = Arc::make_mut(&mut members[1]);
+    path.set_clipping_path(true);
+    path.extras_mut().wrap = None;
+    let mut group = Node::group(NodeId(1), members);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    assert_eq!(group.found_text_wrap(), Some(own));
+    group.extras_mut().wrap = Some(wrap);
+    let found: Vec<_> = group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect();
+    assert_eq!(found, [(11, wrap)]);
+}
+
 /// A clipping path that clips to where its members overlap has the text wrap options of the clip group
 /// taken apart, unless its members are past the outline limit together and larger than the overlap.
 /// The members of the clip group are then as they were.

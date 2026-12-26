@@ -1627,9 +1627,9 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
             let live = matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
             let inside = level + if live { 3 } else { 1 };
             let blend = shows_hidden_members(n, in_blend);
+            let clip_at = n.clipping_path_index();
             if self.masks
-                && n.clips()
-                && let Some(clip) = members.first()
+                && let Some(clip) = clip_at.and_then(|at| members.get(at))
             {
                 let paint = clip.clip_paint();
                 for painted in [paint.background, paint.fill, paint.stroke].iter().flatten() {
@@ -1638,8 +1638,8 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
             }
             // The original shapes that a Shaper group keeps at 0% opacity do not draw, and the steps of a
             // blend do not show them either.
-            let first = usize::from(n.clips() || !self.clear && n.extras().shaper.is_some());
-            for c in members.iter().skip(first) {
+            let undrawn = clip_at.or_else(|| (!self.clear && n.extras().shaper.is_some()).then_some(0));
+            for (_, c) in members.iter().enumerate().filter(|(i, _)| Some(*i) != undrawn) {
                 self.add(c, blend, part, inside);
             }
         }
@@ -1746,7 +1746,7 @@ impl PlacedFiles {
             };
             let (left, placed) = (REPEATER_LEFT.get(), PLACED_NODES.get());
             LEVEL.set(level);
-            let Some(art) = crate::drawing_three_d_members(false, || bake_node(d, &art)) else { continue };
+            let Some(art) = crate::drawing_three_d_members(false, || bake_whole(d, &art)) else { continue };
             if art.count_with_masks() < self.too_many {
                 d.bake_placed_art(&key, art);
                 changed = true;

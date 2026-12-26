@@ -558,9 +558,9 @@ fn operated_live_art(n: &Node) -> Node {
             n.clone()
         };
         let _marks = crate::has_pathfinder(&art).then(MarkRaised::enter);
-        let clips = art.clips();
+        let clip = art.clipping_path_index();
         for (i, c) in art.children_mut().into_iter().flatten().enumerate() {
-            let adds = if clips { i == 0 } else { c.visible };
+            let adds = clip.map_or(c.visible, |clip| clip == i);
             if adds && live::subtree_has_live(c) {
                 *c = std::sync::Arc::new(evaluated(c));
             }

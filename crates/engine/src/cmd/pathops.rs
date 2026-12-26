@@ -388,8 +388,9 @@ fn members(n: &Node) -> &[Arc<Node>] {
 }
 
 /// [`members`] without the clipping path of a clip group or layer, which only clips the others.
-fn unclipping_members(n: &Node) -> &[Arc<Node>] {
-    members(n).get(usize::from(n.clips())..).unwrap_or_default()
+fn unclipping_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> + Clone {
+    let clip = n.clipping_path().map(Arc::as_ptr);
+    members(n).iter().filter(move |c| Some(Arc::as_ptr(c)) != clip)
 }
 
 /// The [`members`] of `n` that take part in Pathfinder operations: all but the marked copies of
@@ -401,13 +402,13 @@ pub(crate) fn shape_members(n: &Node) -> impl DoubleEndedIterator<Item = &Arc<No
 
 /// [`shape_members`] without the clipping path of a clip group or layer ([`unclipping_members`]).
 fn unclipping_shapes(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
-    unclipping_members(n).iter().filter(|c| !c.extras().raised_copy)
+    unclipping_members(n).filter(|c| !c.extras().raised_copy)
 }
 
 /// Does `n` draw nothing because it is hidden, or because every member of its group or layer does so?
 fn all_hidden(n: &Node) -> bool {
-    let shown = unclipping_members(n);
-    !n.visible || !shown.is_empty() && shown.iter().all(|c| all_hidden(c))
+    let mut shown = unclipping_members(n);
+    !n.visible || shown.clone().next().is_some() && shown.all(|c| all_hidden(c))
 }
 
 /// Does `n` give a Pathfinder operation nothing because everything in it is hidden? The clipping path
@@ -669,7 +670,7 @@ fn emptied(id: NodeId) -> Node {
 fn shows_leaf(n: &Node) -> bool {
     n.visible
         && match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => !is_drawn_image(n) && unclipping_members(n).iter().any(|c| shows_leaf(c)),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => !is_drawn_image(n) && unclipping_members(n).any(|c| shows_leaf(c)),
             NodeKind::Path { guide, clipping, .. } => !guide && !clipping,
             _ => matches!(n.kind, NodeKind::Compound { .. } | NodeKind::Text(_)),
         }
@@ -962,9 +963,9 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
     if !*clips {
         return shape_members(n).try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
     }
-    let Some((first, clipped)) = children.split_first() else { return Ok(()) };
+    let Some((first, clipped)) = vectorcraft_doc::split_clipping_path(children) else { return Ok(()) };
     let region = Arc::new(clip_region(first, clip.map(|c| &**c), precision)?);
-    clipped.iter().filter(|c| !c.extras().raised_copy).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
+    clipped.filter(|c| !c.extras().raised_copy).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
 /// The region that clipping path `first` shows the members of its clip group through, inside
@@ -2330,7 +2331,8 @@ impl<'a> OffsetTargets<'a> {
 /// locked one only when `whole`: `n` is, or is in, a group whose members make the art together
 /// ([`offsets_stay_outside`]), and a locked member shapes that art too.
 fn takes_offsets(n: &Node, i: usize, c: &Node, whole: bool) -> bool {
-    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !c.extras().raised_copy && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
+    let undrawn = n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0));
+    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !c.extras().raised_copy && Some(i) != undrawn
 }
 
 /// Whether `n` is a path that Offset Path works on, or a group with one ([`takes_offsets`]). `whole`

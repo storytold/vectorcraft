@@ -901,7 +901,7 @@ impl<'a> Walk<'a> {
             return vec![];
         }
         let baked = self.doc.baked_placed_art(&placed.key);
-        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(baked.unwrap_or(&read.art))) {
+        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(baked.unwrap_or_else(|| read.shown_art()))) {
             return vec![];
         }
         placed.art_in(n, Some(self.doc))

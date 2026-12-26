@@ -1109,7 +1109,12 @@ fn distorted_images(n: &Node) -> usize {
     if is_distorted(n) {
         return 1;
     }
-    n.children().into_iter().flatten().skip(usize::from(n.clips())).map(|c| distorted_images(c)).sum()
+    painted_members(n).map(|c| distorted_images(c)).sum()
+}
+
+/// The members of `n` without its clipping path.
+fn painted_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    n.children_over_clipping_path().skip(usize::from(n.clips()))
 }
 
 /// Run `f` on each object in `n` that [`is_distorted`], until it returns `None`. Clipping paths and
@@ -1118,8 +1123,8 @@ fn each_distorted_image(n: &mut Node, f: &mut impl FnMut(&mut Node) -> Option<()
     if is_distorted(n) {
         return f(n);
     }
-    let clip = usize::from(n.clips());
-    for c in n.children_mut().into_iter().flatten().skip(clip).filter(|c| distorted_images(c) > 0) {
+    let clip = n.clipping_path_index();
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && distorted_images(c) > 0) {
         each_distorted_image(Arc::make_mut(c), f)?;
     }
     Some(())
@@ -1127,7 +1132,7 @@ fn each_distorted_image(n: &mut Node, f: &mut impl FnMut(&mut Node) -> Option<()
 
 /// Whether `n` is a symbol instance or holds one. Clipping paths and masks are left out.
 fn holds_instance(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| holds_instance(c))
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || painted_members(n).any(|c| holds_instance(c))
 }
 
 /// Whether `n` or any of its descendants, including mask art, is a placed document.
@@ -1162,8 +1167,8 @@ pub(super) fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<Str
         }
         return Ok(());
     }
-    let clip = usize::from(n.clips());
-    for c in n.children_mut().into_iter().flatten().skip(clip).filter(|c| holds_instance(c)) {
+    let clip = n.clipping_path_index();
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != clip && holds_instance(c)) {
         draw_instances(Arc::make_mut(c), doc, showing, symbols)?;
     }
     Ok(())
@@ -1205,8 +1210,8 @@ pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBud
         *n = art;
         painted = true;
     }
-    let clip = usize::from(n.clips());
-    for c in n.children_mut().into_iter().flatten().skip(clip) {
+    let clip = n.clipping_path_index();
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
         if matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
             painted |= paint_groups(Arc::make_mut(c), doc, symbols);
         }

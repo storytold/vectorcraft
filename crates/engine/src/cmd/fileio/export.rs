@@ -205,11 +205,11 @@ fn selected_part(n: &Arc<Node>, keep: &HashSet<NodeId>, holders: &HashSet<NodeId
     out.push(Arc::new(holder_part(n, kept, shown)));
 }
 
-/// A copy of layer, group or compound path `n` with only the members in `kept`, and the first
-/// member when `n` draws the others through it; made visible, printable and not a template with `shown`.
+/// A copy of layer, group or compound path `n` with only the members in `kept`, and its
+/// [`source_member`]; made visible, printable and not a template with `shown`.
 fn holder_part(n: &Node, mut kept: Vec<Arc<Node>>, shown: bool) -> Node {
-    if let Some(first) = n.children().and_then(|ch| ch.first()).filter(|f| keeps_first(n) && kept.first().is_none_or(|k| k.id != f.id)) {
-        kept.insert(0, first.clone());
+    if let Some(source) = source_member(n).filter(|source| !kept.iter().any(|k| k.id == source.id)) {
+        kept.insert(0, source.clone());
     }
     let mut part = Node::clone(n);
     if let Some(ch) = part.children_mut() {
@@ -221,10 +221,10 @@ fn holder_part(n: &Node, mut kept: Vec<Arc<Node>>, shown: bool) -> Node {
     part
 }
 
-/// Does a part of `n` keep the first member with any other? A clipping group or layer keeps its
-/// clipping path; a Shaper group its source art, which draws nothing.
-fn keeps_first(n: &Node) -> bool {
-    n.clips() || n.extras().shaper.is_some()
+/// The member that a part of `n` keeps with any other: the clipping path of a clipping group or
+/// layer, and the source art of a Shaper group, its first member, which draws nothing.
+fn source_member(n: &Node) -> Option<&Arc<Node>> {
+    n.clipping_path().or_else(|| n.children().filter(|_| n.extras().shaper.is_some())?.first())
 }
 
 /// Make `n` visible, printable and not a template.
@@ -1016,7 +1016,7 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
     }
     let mut picked = false;
     held.walk(&mut |h| {
-        if let Some(clip) = h.children().filter(|_| h.clips()).and_then(|c| c.first()) {
+        if let Some(clip) = h.clipping_path() {
             clip.walk(&mut |c| picked |= keep.contains(&c.id));
         }
     });
@@ -1039,7 +1039,7 @@ fn alone(doc: &Document, ids: &[NodeId]) -> Document {
 fn all_crops(doc: &Document, ids: &[NodeId]) -> Document {
     let mut keep: HashSet<NodeId> = ids.iter().copied().collect();
     let holders: HashSet<NodeId> = ids.iter().filter_map(|id| doc.ancestry(*id)).flat_map(|path| path.into_iter().rev().skip(1)).collect();
-    keep.extend(holders.iter().filter_map(|id| doc.node(*id)).filter(|n| keeps_first(n)).filter_map(|n| Some(n.children()?.first()?.id)));
+    keep.extend(holders.iter().filter_map(|id| source_member(doc.node(*id)?)).map(|source| source.id));
     let mut d = doc.clone();
     d.layers = enclosed(doc, &keep, true);
     d.edit_nodes_where(|n| holders.contains(&n.id), show_holder);

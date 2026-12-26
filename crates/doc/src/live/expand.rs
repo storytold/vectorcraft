@@ -741,7 +741,12 @@ impl OutlineMarks {
                 None => {
                     let (Some(read), _) = p.art_read(doc) else { continue };
                     files.insert(p.key.clone(), Rc::default());
-                    let marks = Rc::new(Self::of(&read.art, doc, Some((&p, &read.doc)), files));
+                    // Art that the document shows in place of the file's names the document's symbols.
+                    let made = doc.and_then(|d| d.baked_placed_art(&p.key)).or_else(|| read.replaced_art());
+                    let marks = Rc::new(match made {
+                        Some(art) => Self::of(art, doc, None, files),
+                        None => Self::of(&read.art, doc, Some((&p, &read.doc)), files),
+                    });
                     files.insert(p.key.clone(), Rc::clone(&marks));
                     marks
                 }

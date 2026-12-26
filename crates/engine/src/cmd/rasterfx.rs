@@ -1532,7 +1532,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
 
 /// Keep the glyph clip separate from the type paint that becomes an image.
 fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
-    let first = n.children().filter(|_| n.clips())?.first()?;
+    let first = n.clipping_path()?;
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return None;
     }

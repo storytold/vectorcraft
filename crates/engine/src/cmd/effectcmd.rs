@@ -2522,14 +2522,13 @@ fn expanded_parts(
                     found = Some(at);
                 }
                 if c.id == id
-                    && c.clips()
-                    && let Some(path) = c.children().and_then(|children| children.first()).filter(|path| path.id == clip)
+                    && let Some(path) = c.clipping_path().filter(|path| path.id == clip)
                 {
                     regions.push(path.as_ref());
                 }
                 at += 1;
             });
-            raster.wrap_dropped |= clip_lost_wrap(n.children()?.first()?, regions);
+            raster.wrap_dropped |= clip_lost_wrap(n.clipping_path()?, regions);
             // An image can have taken the place of the whole group.
             if let Some(at) = found
                 && !out[before..].iter().any(|(_, listed)| *listed == at)
