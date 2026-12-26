@@ -38,12 +38,12 @@ pub(super) use blends::BLENDS;
 pub(super) use blends::unbaked_blends;
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
-pub(super) use copies::instance_ids;
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,
     TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
+pub(super) use copies::{copied_anchor_limit, instance_ids};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
@@ -117,7 +117,7 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
-pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art past 4,000,000 anchor points and bytes of text in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
+pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points and bytes of text in all, and the names of the objects in copies of symbol, brush and pattern art past 4,000,000 bytes in all are left out of the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -363,6 +363,15 @@ pub(super) struct Writer<'a> {
     /// How many times a symbol wasn't defined because [`MAX_NEST`] others were being defined, or
     /// because it fell short for that ([`Self::still_short`]).
     depth_refusals: usize,
+    /// Images may keep their shadows, glows, feathers and blurs in an art style, which holds their
+    /// pixels twice ([`Self::check_left`]).
+    pub(super) image_effects: bool,
+    /// An image was written so.
+    image_effects_written: bool,
+    /// An image was left out for the limit on image data.
+    image_left_out: bool,
+    /// How many times a definition fell short of a limit ([`Self::shortfall`]).
+    shortfalls: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -776,7 +785,7 @@ impl<'a> Writer<'a> {
             symbol_styled: BTreeMap::new(),
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
-            styles: styles::Styles::default(),
+            styles: styles::Styles::new(doc),
             in_look: false,
             drawn: 0,
             wrap_moved: false,
@@ -818,6 +827,10 @@ impl<'a> Writer<'a> {
             replaced: 0,
             missing_anchors: 0,
             depth_refusals: 0,
+            image_effects: true,
+            image_effects_written: false,
+            image_left_out: false,
+            shortfalls: 0,
             definition_objects: 0,
             definition_links: 0,
             definition_brushed: 0,
@@ -972,6 +985,30 @@ impl<'a> Writer<'a> {
             copies_left: self.copies_left,
             kept_copies: self.definition_copies,
         }
+    }
+
+    /// Whether data that holds an image with effects twice left an image out for the limit on image
+    /// data, or went past it with the first copies of other images: without those effects the limit
+    /// may have room for every image.
+    pub(super) fn image_effects_cut(&self) -> bool {
+        self.image_effects_written && (self.image_left_out || self.payload_bytes > images::max_image_data())
+    }
+
+    /// Whether data that holds an image with effects, which take two more objects, left art out for the
+    /// object limit with nothing else written in its place ([`Self::replaced`]): there is room for more
+    /// of it without those effects. Art left out for the anchors of copies alone
+    /// ([`Self::missing_anchors`]) doesn't count.
+    pub(super) fn image_effects_crowd(&self) -> bool {
+        self.image_effects_written && self.left_out.saturating_sub(self.replaced) > self.missing_anchors
+    }
+
+    /// [`Self::image_effects_crowd`] for the definitions, once all of them are written: whether a
+    /// symbol, pattern or brush is missing from its panel for the object limit. Art that uses it is
+    /// written another way, but nothing stands in the panel for it.
+    pub(super) fn image_effects_crowd_panels(&self) -> bool {
+        let symbols = self.short_symbols.iter().any(|(name, short)| short.lacked_objects() && !self.defined_symbols.contains(name));
+        let patterns = self.short_patterns.iter().any(|(name, short)| short.lacked_objects() && self.patterns.written_name(name).is_none());
+        self.image_effects_written && (symbols || patterns || self.brush_set.lacked_objects)
     }
 
     /// Whether art was left out for a limit ([`Self::left_out`]) since `c`.
@@ -1635,14 +1672,15 @@ impl<'a> Writer<'a> {
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it but on type and on objects whose style only
-    /// holds their fills and strokes ([`styles::only_stacked`]): both are written without one there
+    /// graph, and without an art style anywhere in it but on type, on objects whose style only
+    /// holds their fills and strokes ([`styles::only_stacked`]) and on images with shadows, glows,
+    /// feathers and blurs ([`styles::raster_effects_image`]): these are written without one there
     /// ([`Self::with_style`]). `None` when it is written as its art.
     /// They come with the definitions of its graph designs ([`Self::design_texts`]).
     fn graph_records(&mut self, n: &Node) -> Option<LiveGraph> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_stacked(orig))
-                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+            let plain = |orig: &Node| matches!(orig.kind, NodeKind::Text(_)) || styles::only_stacked(orig) || styles::raster_effects_image(orig);
+            styled.get(&n.id).is_some_and(|orig| !plain(orig)) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
         if !placed || has_style(n, &self.styled) {
@@ -1791,7 +1829,10 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, Affine::IDENTITY);
+            let doc = self.doc;
+            let expand = || vectorcraft_effects::expand_with_undistorted_copies(doc, n, written, Affine::IDENTITY);
+            let ((g, copies), made) = self.expanded_in_room(expand, |(g, _)| g);
+            self.take_made_copies(made);
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;

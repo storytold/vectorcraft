@@ -3,11 +3,12 @@
 //! document is never changed. Escape during a drag cancels it: the result of the drag before
 //! comes back.
 
-use craft_geom::{Point, Vec2};
+use craft_geom::Point;
 use serde_json::{Value, json};
 
 use super::CYAN;
 use crate::guides::DrawSnap;
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
@@ -16,6 +17,8 @@ pub struct MeasureTool {
     dragging: bool,
     /// The line measured before the drag under way, which Escape puts back.
     before: Option<(Point, Point)>,
+    /// Where the pointer is during a drag, which snapping and Shift can move the end away from.
+    raw: Point,
     /// Snapping for both ends, its targets kept while nothing they depend on changes.
     snap: DrawSnap,
 }
@@ -74,6 +77,7 @@ impl Tool for MeasureTool {
                 self.dragging = true;
             }
             PointerKind::Drag | PointerKind::Up if self.dragging => {
+                self.raw = ev.pos;
                 if let Some((a, _)) = self.line {
                     self.line = Some((a, end_point(cx, &mut self.snap, a, ev.pos, ev.mods.shift)));
                 }
@@ -99,10 +103,9 @@ impl Tool for MeasureTool {
         // Measurement Labels decides the readout; the line the tool draws stays.
         if cx.measurement_labels {
             let (dist, ang, dx, dy) = measure(a, b);
-            out.push(Overlay::Measure {
-                p: b + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)),
-            });
+            // By the pointer during the drag, by the end of the line after it.
+            let at = if self.dragging { self.raw } else { b };
+            out.push(Overlay::Measure { p: past_mark(cx, at), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
         }
         out.extend(guides);
         out
@@ -129,7 +132,7 @@ mod tests {
     use crate::testutil::*;
     use crate::{GlyphSnap, ScreenFrame};
     use craft_geom::kurbo::{ParamCurve, Shape};
-    use craft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Rect, Vec2};
     use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, Selection, TextObject};
     use vectorcraft_text::{FontDb, layout as layout_text};
 
