@@ -144,6 +144,25 @@ pub fn path_separators(path: &str) -> &'static [char] {
     if path.contains(':') && !path.contains(SLASHES) { &[':'] } else { SLASHES }
 }
 
+/// Whether `path` is a full path on a Windows drive, such as `C:\art\logo.tif`.
+pub fn on_windows_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
+/// Stands before the hash of the stored path in the keys of [`dropped_path_key`].
+pub const DROPPED_PATH: &str = "-from-";
+
+/// The key of an imported link whose stored path names no place on this system, so that the link does
+/// not keep it, or loses it when its art is placed (`anchor_missing_relative` of vectorcraft-engine).
+/// `preview` is the hash of the preview's bytes. The link then has only the file's name, so the key
+/// keeps apart files of one name from different folders. The case of a classic Mac OS path or one on a
+/// Windows drive does not count. An image gets another key when its file is read.
+pub fn dropped_path_key(preview: &str, stored_path: &str) -> String {
+    let any_case = path_separators(stored_path) == [':'] || on_windows_drive(stored_path);
+    let path = if any_case { stored_path.to_lowercase() } else { stored_path.to_string() };
+    format!("{preview}{DROPPED_PATH}{}", hash_bytes(path.as_bytes()))
+}
+
 impl From<&str> for LinkInfo {
     fn from(path: &str) -> Self {
         Self::new(path)

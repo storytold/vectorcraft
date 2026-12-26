@@ -9459,10 +9459,13 @@ dependencies = [
  "vectorcraft-affinity",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-eps",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
+ "vectorcraft-import",
  "vectorcraft-overlay-gpu",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
@@ -9659,7 +9662,6 @@ dependencies = [
  "craft-cdr",
  "craft-cfb",
  "craft-codepage",
- "craft-doc",
  "craft-docpath",
  "craft-dwg",
  "craft-font-catalog",
@@ -9689,19 +9691,14 @@ dependencies = [
  "getrandom 0.4.3",
  "harfrust 0.13.3",
  "hayro-ccitt",
- "heic-rs",
  "hmac 0.12.1",
  "image",
  "js-sys",
- "jxl-color",
- "jxl-grid",
- "jxl-oxide",
  "keyring-core",
  "kurbo 0.13.1",
  "log",
  "md-5 0.10.6",
  "proptest",
- "rayon",
  "rustix 1.1.6",
  "ruzstd",
  "same-file",
@@ -9723,10 +9720,14 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-cut",
  "vectorcraft-doc",
+ "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
  "vectorcraft-eps",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
+ "vectorcraft-import",
  "vectorcraft-js",
  "vectorcraft-metafile",
  "vectorcraft-pdf",
@@ -9746,8 +9747,27 @@ dependencies = [
  "windows-native-keyring-store",
  "write-fonts 0.48.1",
  "zbus-secret-service-keyring-store",
- "zune-core",
- "zune-jpegxl",
+]
+
+[[package]]
+name = "vectorcraft-engine-art"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-effects",
+ "vectorcraft-engine-art",
+ "vectorcraft-text",
+]
+
+[[package]]
+name = "vectorcraft-engine-base"
+version = "0.25.3"
+dependencies = [
+ "log",
+ "thiserror 2.0.21",
+ "vectorcraft-doc",
 ]
 
 [[package]]
@@ -9785,11 +9805,13 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
@@ -9834,11 +9856,13 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-metafile",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
@@ -9874,11 +9898,13 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
@@ -9911,11 +9937,13 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-font",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-js",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
@@ -9938,6 +9966,32 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-pathops",
+ "craft-ps",
+ "flate2",
+ "image",
+ "kurbo 0.13.1",
+ "ruzstd",
+ "serde_json",
+ "vectorcraft-brush",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-effects",
+ "vectorcraft-eps",
+ "vectorcraft-eps-read",
+ "vectorcraft-pdf",
+ "vectorcraft-render",
+ "vectorcraft-testkit",
+ "vectorcraft-text",
+]
+
+[[package]]
+name = "vectorcraft-eps-read"
+version = "0.25.3"
+dependencies = [
+ "craft-eps",
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-pathops",
  "craft-pdf",
  "craft-ps",
  "craft-stream-codecs",
@@ -9954,7 +10008,6 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-eps",
  "vectorcraft-metafile",
  "vectorcraft-pdf",
  "vectorcraft-render",
@@ -10023,6 +10076,60 @@ dependencies = [
  "kurbo 0.13.1",
  "proptest",
  "vectorcraft-freehand",
+]
+
+[[package]]
+name = "vectorcraft-graph"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "craft-pathops",
+ "serde_json",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
+ "vectorcraft-graph",
+ "vectorcraft-render",
+ "vectorcraft-text",
+]
+
+[[package]]
+name = "vectorcraft-import"
+version = "0.25.3"
+dependencies = [
+ "craft-cdr",
+ "craft-codepage",
+ "craft-doc",
+ "craft-docpath",
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-pathops",
+ "craft-psd",
+ "crc32fast",
+ "flate2",
+ "heic-rs",
+ "image",
+ "jxl-color",
+ "jxl-grid",
+ "jxl-oxide",
+ "kurbo 0.13.1",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tiff",
+ "tiny-skia 0.12.0",
+ "vectorcraft-affinity",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine-base",
+ "vectorcraft-freehand",
+ "vectorcraft-import",
+ "vectorcraft-render",
+ "vectorcraft-text",
+ "vectorcraft-zip",
+ "zune-core",
+ "zune-jpegxl",
 ]
 
 [[package]]
@@ -10365,6 +10472,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vectorcraft-ui-dialogs"
+version = "0.25.3"
+dependencies = [
+ "craft",
+ "craft-geom",
+ "egui",
+ "serde",
+ "serde_json",
+ "vectorcraft-brush",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-effects",
+ "vectorcraft-engine",
+ "vectorcraft-plugins",
+ "vectorcraft-render",
+ "vectorcraft-tools",
+]
+
+[[package]]
 name = "vectorcraft-ui-egui"
 version = "0.25.3"
 dependencies = [
@@ -10411,6 +10537,7 @@ dependencies = [
  "vectorcraft-text",
  "vectorcraft-three-d",
  "vectorcraft-tools",
+ "vectorcraft-ui-dialogs",
  "wat",
  "web-time",
 ]

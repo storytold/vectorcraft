@@ -294,6 +294,26 @@ pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
     });
 }
 
+/// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
+/// of `d`, black or white?
+pub fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid { color, swatch, .. } => swatch.as_deref().and_then(|name| d.swatch(name)).is_some_and(|w| w.spot) || black_or_white(color),
+        _ => true,
+    }
+}
+
+/// Is `c` black or white (white, or black alone at 100%)?
+fn black_or_white(c: &Color) -> bool {
+    let (none, full) = (|v: f32| v <= 0.0, |v: f32| v >= 1.0);
+    match *c {
+        Color::Gray { k } => none(k) || full(k),
+        Color::Cmyk { c, m, y, k } => none(c) && none(m) && none(y) && (none(k) || full(k)),
+        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none) || [r, g, b].into_iter().all(full),
+        Color::Lab { .. } => false,
+    }
+}
+
 /// The default name of a solid swatch: its values in its own colour model ("C=10 M=20 Y=30 K=0",
 /// "R=255 G=128 B=0", "Gray K=40", "L=52 a=70 b=-30").
 pub fn color_name(c: Color) -> String {
