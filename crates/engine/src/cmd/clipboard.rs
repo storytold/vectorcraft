@@ -536,11 +536,21 @@ impl Clipboard {
             let gradient_box = compound_parent
                 .filter(|p| p.appearance.has_unplaced_gradient())
                 .and_then(|p| *compound_bounds.entry(p.id).or_insert_with(|| p.geometric_bounds()));
+            let pieces = if direct { extract_direct_selection(n, &st.selection) } else { None };
+            // An object copied out of a live object or compound path, or its pieces, have its text wrap
+            // options, unless what is copied is too large for them.
+            let wrap = d.parent_of(*id).and_then(|p| {
+                let holder = super::textwrap::wrap_holder_left(d, *id, p, None)?;
+                pieces.as_ref().map_or_else(|| super::textwrap::wrap_from_holder(holder, n), |pieces| holder.text_wrap_to_give(pieces))
+            });
             // A compound's member or piece copied on its own takes the compound's look (its paint,
             // transparency, opacity mask, pixel alignment and fill rule), so it pastes as it looked.
             // It is linked to the compound's graphic style while it still has that style's look
             // (a gradient pinned to the compound's bounds does not), else to none.
             let inherit_appearance = |mut piece: Node| {
+                if wrap.is_some() {
+                    piece.extras_mut().wrap = wrap;
+                }
                 if let Some(parent) = compound_parent
                     && let (NodeKind::Compound { rule: compound_rule, .. }, NodeKind::Path { rule, .. }) = (&parent.kind, &mut piece.kind)
                 {
@@ -561,7 +571,7 @@ impl Clipboard {
                 }
                 piece
             };
-            if direct && let Some(pieces) = extract_direct_selection(n, &st.selection) {
+            if let Some(pieces) = pieces {
                 for piece in pieces {
                     nodes.push(inherit_appearance(piece));
                     source_layers.push(source_layer.clone());

@@ -2,8 +2,8 @@ use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
 use super::{
     Affine, AppearanceItem, Arc, CURRENT_SYMBOL, Color, Document, EngineError, FillLayer, HALF, Node, NodeId, NodeKind, Paint, Point, Result,
-    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, art_of, art_roots, bad, brush,
-    color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
+    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, art_roots, as_one_art, bad,
+    brush, color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
     switch_or,
 };
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
@@ -385,16 +385,18 @@ pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::resul
     Ok(())
 }
 
-/// Replace the root nodes `ids` with one instance of `name` (art already stored). Returns the id.
+/// Replace the root nodes `ids` with one instance of `name` (art already stored), which has the text
+/// wrap options they share ([`crate::cmd::textwrap::share_wrap`]). Returns the id.
 fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affine) -> Result<NodeId> {
     let top = *ids.last().ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let id = d.alloc_id();
+    let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
+    crate::cmd::textwrap::share_wrap(d, &mut instance, ids);
     if separate(d, ids) {
-        let id = d.alloc_id();
-        return Ok(d.wrap(ids, |_| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }))?);
+        return Ok(d.wrap(ids, |_| instance)?);
     }
     let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
-    let id = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }))?;
+    d.insert(par, idx + 1, instance)?;
     for r in ids {
         d.remove(*r)?;
     }
@@ -410,6 +412,15 @@ fn refuse_clipping_path(d: &Document, ids: &[NodeId], cmd: &str, what: &str) -> 
     Ok(())
 }
 
+/// The objects `ids` as the art of a symbol, each with the text wrap options it takes along from a live
+/// object it leaves ([`crate::cmd::textwrap::taken_to`]). An instance goes where the last of them is, or,
+/// with `keep_art`, the art is a copy and the objects stay.
+fn symbol_art(d: &Document, ids: &[NodeId], keep_art: bool) -> Result<Node> {
+    let to = ids.last().filter(|_| !keep_art).and_then(|id| d.parent_of(*id));
+    let taken = ids.iter().filter_map(|id| crate::cmd::textwrap::taken_to(d, *id, to));
+    as_one_art(taken.map(std::borrow::Cow::into_owned).collect()).ok_or_else(|| EngineError::Other("nothing selected".into()))
+}
+
 pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.new";
     let ids = art_roots(s, p, C)?;
@@ -418,7 +429,7 @@ pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !keep_art {
         refuse_clipping_path(&s.doc()?.doc, &ids, C, "a symbol instance")?;
     }
-    let mut art = art_of(&s.doc()?.doc, &ids).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let mut art = symbol_art(&s.doc()?.doc, &ids, keep_art)?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
     let (art, size, c) = normalize(art)?;
     let name = s.doc()?.doc.unique_symbol_name(str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("New Symbol"));
@@ -497,7 +508,7 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
         Some((_, name)) => (name.clone(), None),
         None => {
             refuse_clipping_path(&st.doc, &ids, C, "a linked symbol")?;
-            let mut art = art_of(&st.doc, &ids).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+            let mut art = symbol_art(&st.doc, &ids, false)?;
             crate::cmd::threads::keep_shown_text(&st.doc, &mut art);
             (st.doc.unique_symbol_name("Linked Artwork"), Some(normalize(art)?))
         }
@@ -678,8 +689,13 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 }
 
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
-/// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has.
+/// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has. When the
+/// art is a group whose objects share text wrap options, these objects take the instance's instead,
+/// unless they are too large together ([`Node::replace_shared_text_wrap`]).
 fn take_instance_wrap(art: &mut Node, inst: &Node) {
+    if art.replace_shared_text_wrap(inst) {
+        return;
+    }
     let own = art.extras().wrap;
     art.take_text_wrap(inst);
     if own.is_some() && art.extras().wrap.is_none() {
@@ -974,7 +990,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
         }
     }
-    let mut art = art_of(&s.doc()?.doc, &ids).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let mut art = symbol_art(&s.doc()?.doc, &ids, keep_art)?;
     // Nor can art that holds an instance of it, directly or through the symbols it nests.
     if s.doc()?.doc.art_holds_symbol(&art, &name) {
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));

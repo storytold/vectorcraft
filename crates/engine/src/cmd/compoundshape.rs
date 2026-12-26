@@ -170,7 +170,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.edit("Make Compound Shape", |d, sel| {
         super::intertwine::check_joining(d, &roots, C)?;
         let gid = d.alloc_id();
-        let id = d.wrap(&roots, |children| {
+        let id = super::textwrap::wrap_objects(d, &roots, |children| {
             let children = children
                 .into_iter()
                 .map(|c| {
@@ -289,8 +289,9 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = s.edit("Release Compound Shape", |d, sel| {
         let (mut items, mut released) = (vec![], vec![]);
         for id in &shapes {
-            let members = d.node(*id).and_then(Node::children).ok_or(EngineError::NoNode(*id))?;
-            let out: Vec<Node> = members
+            let shape = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            let members = shape.children().ok_or(EngineError::NoNode(*id))?;
+            let mut out: Vec<Node> = members
                 .iter()
                 .map(|c| {
                     let mut c = (**c).clone();
@@ -299,6 +300,7 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     c
                 })
                 .collect();
+            shape.give_text_wrap(&mut out);
             items.push((*id, out));
         }
         d.insert_beside(items, true)?;
@@ -336,6 +338,7 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
             appearance.contents_index = None;
             n.appearance = appearance.into();
             (n.opacity, n.blend, n.name) = (shape.opacity, shape.blend, shape.name.clone());
+            n.take_shared_text_wrap(&[&shape]);
             made.push(n.id);
             items.push((*id, vec![n]));
         }

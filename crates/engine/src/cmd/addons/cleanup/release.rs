@@ -206,12 +206,14 @@ impl<'a> Release<'a> {
 
     /// Group or compound path `n` replaced by its members, released in turn. Members take on the
     /// container's opacity, are hidden when it was hidden and locked when it was locked; a
-    /// compound path's take its paint; a clipping group's clipping path becomes a plain path.
+    /// compound path's take its paint and text wrap; a clipping group's clipping path becomes a plain
+    /// path.
     fn take_apart(&mut self, d: &mut Document, n: Arc<Node>, clip: bool, compound: bool, out: &mut Vec<Arc<Node>>) -> Result<()> {
         let Some(children) = n.children() else { return Ok(()) };
+        let wrap = if compound { n.text_wrap_to_give(children.iter().map(Arc::as_ref)) } else { None };
         let mut parts = vec![];
         for c in children {
-            let mut c = (**c).clone();
+            let mut c = Arc::unwrap_or_clone(Node::with_text_wrap(c, wrap));
             if clip {
                 c.set_clipping_path(false);
             }

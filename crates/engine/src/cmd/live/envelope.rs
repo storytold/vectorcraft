@@ -52,8 +52,13 @@ fn envelope_defaults(s: &Session) -> (EnvelopeOptions, f64) {
     s.envelope_defaults.unwrap_or((EnvelopeOptions::NEW, live::default_fidelity()))
 }
 
+/// A new envelope around `content`, with the text wrap options its objects share
+/// ([`Node::gather_text_wrap`]).
 fn envelope(id: NodeId, content: Vec<Arc<Node>>, kind: EnvelopeKind, (options, fidelity): (EnvelopeOptions, f64)) -> Node {
-    Node::new(id, NodeKind::Envelope { content, kind: Box::new(kind), fidelity, editing: false, options, frame: Box::new(Affine::IDENTITY) })
+    let mut n =
+        Node::new(id, NodeKind::Envelope { content, kind: Box::new(kind), fidelity, editing: false, options, frame: Box::new(Affine::IDENTITY) });
+    n.gather_text_wrap();
+    n
 }
 
 /// `rows` and `cols` (or `columns`), whole numbers 1..50 each, defaulting to `default`.
@@ -259,8 +264,10 @@ fn envelope_shape(env: &Node, kind: &EnvelopeKind) -> Option<Node> {
 /// draw, so the effect is always left off there. `from` is still in the document. Without effects to
 /// carry, a single object without transparency of its own takes the rest, else a new group around the
 /// art does. With a visible 3D effect the group's Knockout Group is Off, as the solids of a live
-/// object never knock each other out ([`vectorcraft_render::effects::builds_solid`]).
+/// object never knock each other out ([`vectorcraft_render::effects::builds_solid`]). The objects
+/// themselves take the text wrap options of `from` ([`Node::give_text_wrap`]).
 pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
+    from.give_text_wrap(&mut nodes);
     let effects = from.effects_as_group();
     if effects.is_empty() && from.has_default_transparency() {
         return nodes;

@@ -40,7 +40,9 @@ mod trace;
 mod trace_enlarge;
 
 pub use live_paint::live_paint_gaps;
-pub(crate) use live_paint::{LivePaintMove, check_part_name, clear_part_name, isolated_live_paints, keep_live_paint, merge_drawn_in_isolation};
+pub(crate) use live_paint::{
+    LivePaintMove, check_part_name, clear_part_name, is_face_or_edge, isolated_live_paints, keep_live_paint, merge_drawn_in_isolation,
+};
 use live_paint::{lp_expand, lp_fill, lp_gap_options, lp_info, lp_make, lp_merge, lp_release, lp_stroke_edge};
 use shape_builder::{sb_copy_region, sb_merge, sb_regions};
 pub use tr::{ENLARGE_MAX_SIDE, NotEnlarged, Raster as TraceImage};
