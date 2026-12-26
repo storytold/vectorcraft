@@ -847,20 +847,13 @@ impl<'a> Reader<'a> {
     /// ([`Self::define_symbol`]), when the file gives that scale after their definitions. Their art's
     /// boxes are kept, as of the other symbols left out.
     pub(super) fn leave_out_scaled(&mut self) {
-        let barred = std::mem::take(&mut self.barred_steps);
         let typed = self.scales_symbol_type();
-        if !typed && barred.is_empty() {
+        if !typed && self.barred_steps.is_empty() {
             return;
         }
-        let declared = self.declared_symbol_scale();
-        // A blend in the steps of another one may be the one with such steps.
-        let becomes_barred = |art: &Node| {
-            let drawn = self.drawn_steps.at_scale(art, declared);
-            barred.at_scale(drawn.as_deref().unwrap_or(art), declared).is_some()
-        };
         let boxes = self.doc.symbol_boxes();
         let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter())
-            .filter(|s| (typed && holds_text_slot(&s.art, 0)) || becomes_barred(&s.art))
+            .filter(|s| (typed && holds_text_slot(&s.art, 0)) || self.becomes_barred(&s.art))
             .map(|s| (s.name.clone(), s.art.visual_bounds_with(&boxes).filter(|b| sane(*b) && b.area() > 0.0)))
             .collect();
         drop(boxes);
@@ -873,6 +866,22 @@ impl<'a> Reader<'a> {
         self.symbol_bounds.extend(gone.filter_map(|(file, named)| Some((file, (*left.get(&named)?)?))));
     }
 
+    /// Does a blend in `art`, a symbol's, become steps that a symbol's art can't have at the scale the file declares?
+    fn becomes_barred(&self, art: &Node) -> bool {
+        if self.barred_steps.is_empty() {
+            return false;
+        }
+        let declared = self.declared_symbol_scale();
+        // A blend in the steps of another one may be the one with such steps.
+        let drawn = self.drawn_steps.at_scale(art, declared);
+        self.barred_steps.at_scale(drawn.as_deref().unwrap_or(art), declared).is_some()
+    }
+
+    /// Does a symbol read hold a blend that becomes such steps ([`Self::becomes_barred`])?
+    pub(super) fn has_barred_symbol(&self) -> bool {
+        self.doc.symbols.iter().any(|s| self.becomes_barred(&s.art))
+    }
+
     /// Does a symbol read hold type while the symbols' art is to be scaled ([`Self::symbol_scale`])?
     pub(super) fn scales_symbol_type(&self) -> bool {
         self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
@@ -881,7 +890,7 @@ impl<'a> Reader<'a> {
     /// Keeps a symbol's text slot names and frames, the frames' paint, its type that lost its look, the
     /// drawn steps of its live blends and its graphic style links under their ids in the document. Drawn
     /// steps that a symbol's art couldn't have ([`Self::define_symbol`]: a text slot, or a pattern without
-    /// `pattern_space`) are kept apart, for [`Self::leave_out_scaled`] alone.
+    /// `pattern_space`) are kept apart, for [`Self::becomes_barred`] alone.
     fn remap_symbol_ids(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>, pattern_space: bool) {
         if sub.style_links.is_empty()
             && sub.slot_names.is_empty()

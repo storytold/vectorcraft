@@ -999,8 +999,8 @@ struct Reader<'a> {
     typed_blends: Vec<super::blend::TypedBlend>,
     /// [`Structure::drawn_steps`].
     drawn_steps: super::blend::DrawnSteps,
-    /// Those of the blends in symbols that a symbol's art can't have ([`Reader::define_symbol`]), until the
-    /// symbols are checked: the scale the file declares may still come.
+    /// Those of the blends in symbols that a symbol's art can't have ([`Reader::define_symbol`]): the scale
+    /// the file declares may still come, also after its layers.
     barred_steps: super::blend::DrawnSteps,
     /// The document's names of the symbols read that hold a blend that kept its drawn steps.
     symbol_blends_drawn: std::collections::HashSet<String>,

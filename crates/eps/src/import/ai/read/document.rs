@@ -958,7 +958,7 @@ pub struct Symbols {
 /// has none), as [`read`] makes them: in the symbol list's order, without those that hold an
 /// instance of a symbol the data doesn't define, and with links to graphic styles kept in `visible`.
 /// The symbols are those defined before reading stops and before the first layer; `None` when there
-/// are none. Art they give no color is black in the color mode the header gives, or else in that of
+/// are none, or when a scale given later makes a blend steps that a symbol can't have. Art they give no color is black in the color mode the header gives, or else in that of
 /// `visible`. `names` reads their names and keeps the notes on those it brings in. `scale`: how many
 /// times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
 /// declares none); their blends that would then make another number of steps are their drawn steps.
@@ -968,7 +968,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     let mut r = read_definitions(data, visible.color_mode, names.encoding, false, SymbolPdfs::default);
     r.check_symbols();
     r.order_symbols();
-    if r.doc.symbols.is_empty() {
+    // (As in [`Reader::finish`]: a large canvas scale given after the first layer.)
+    if r.doc.symbols.is_empty() || r.has_barred_symbol() {
         return None;
     }
     let scale = if r.symbols_own_size { None } else { scale(r.canvas_scale) };
@@ -2074,6 +2075,9 @@ impl<'a> Reader<'a> {
         // A large canvas scale given after the first layer: the symbols' instances are already made.
         if self.scales_symbol_type() {
             return Err("its large canvas scale comes after symbols that hold type".to_string().into());
+        }
+        if self.has_barred_symbol() {
+            return Err("its large canvas scale comes after symbols with blends that become type or patterns".to_string().into());
         }
         self.order_symbols();
         self.unclip_deep_linked_type()?;
