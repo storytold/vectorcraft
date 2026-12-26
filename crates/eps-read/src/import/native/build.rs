@@ -1959,9 +1959,107 @@ fn take_unread_type(
     taken
 }
 
+/// The group of `art` that takes the place of `editing`: it has the id, name, visibility, lock, text
+/// wrap options and perspective plane of that object.
+fn stand_in(editing: &Node, art: Vec<Arc<Node>>) -> Node {
+    let mut group = Node::group(editing.id, art);
+    group.name = editing.name.clone();
+    group.visible = editing.visible;
+    group.locked = editing.locked;
+    if let Some(wrap) = editing.extras().wrap {
+        group.extras_mut().wrap = Some(wrap);
+    }
+    ai::take_plane(&mut group, editing);
+    group
+}
+
+/// The unread objects whose replacements lack an object with text wrap options that they held.
+#[derive(Default)]
+struct LostWraps {
+    /// Those unread objects, without the type that their replacements lack too.
+    held_by: Vec<Node>,
+    /// The objects with the options.
+    wraps: BTreeSet<NodeId>,
+}
+
+impl LostWraps {
+    /// Add what `replacement` lacks of `editing`.
+    fn add(&mut self, editing: &Node, replacement: &Node) {
+        fn drop_type(node: &mut Node, kept: &BTreeSet<NodeId>) {
+            let Some(children) = node.children_mut() else { return };
+            let stays = |c: &Node| c.extras().wrap.is_some() || c.is_clipping_path() || kept.contains(&c.id);
+            children.retain(|c| !matches!(c.kind, NodeKind::Text(_)) || stays(c));
+            // What a wrap object holds is part of its outline.
+            for child in children.iter_mut().filter(|c| c.extras().wrap.is_none()) {
+                drop_type(Arc::make_mut(child), kept);
+            }
+        }
+        let mut wraps = BTreeSet::new();
+        editing.walk(&mut |n| {
+            if n.extras().wrap.is_some() {
+                wraps.insert(n.id);
+            }
+        });
+        if wraps.is_empty() {
+            return;
+        }
+        let mut kept = BTreeSet::new();
+        replacement.walk(&mut |n| {
+            kept.insert(n.id);
+        });
+        wraps.retain(|id| !kept.contains(id));
+        if !wraps.is_empty() {
+            let mut object = editing.clone();
+            if object.extras().wrap.is_none() {
+                drop_type(&mut object, &kept);
+            }
+            self.held_by.push(object);
+            self.wraps.append(&mut wraps);
+        }
+    }
+
+    /// Fails when area type of `doc`, which holds the replacements, would wrap around one of the lost
+    /// objects.
+    fn check(self, doc: &Document) -> Result<(), String> {
+        if self.wraps.is_empty() {
+            return Ok(());
+        }
+        let mut before = doc.clone();
+        for object in self.held_by {
+            if let Some(place) = before.node_mut(object.id) {
+                *place = object;
+            }
+        }
+        if vectorcraft_doc::text::wrap_work(&before) > MAX_WRAP_WORK {
+            return Err("it has too many text objects".into());
+        }
+        let mut wrapped = vec![];
+        vectorcraft_doc::text::wrap_sources(&before, |n, around, shapes| {
+            let NodeKind::Text(text) = &n.kind else { return };
+            let vectorcraft_doc::TextKind::Area { frame } = &text.kind else { return };
+            let frame_bounds = std::cell::LazyCell::new(|| frame.bounds());
+            let mut lost_shapes = around.iter().zip(&shapes).filter(|(o, _)| self.wraps.contains(&o.id));
+            // A wrap object can change lines within its offset and the frame's inset of its bounds, and
+            // with Invert Wrap any line.
+            let moves_type = lost_shapes.any(|(_, shape)| {
+                let reach = shape.wrap.offset.max(0.0) + text.area.inset.max(0.0);
+                shape.wrap.invert || shape.path.bounds().zip(*frame_bounds).is_some_and(|(b, frame)| b.inflate(reach, reach).overlaps(frame))
+            });
+            if moves_type {
+                wrapped.push(n.id);
+            }
+        });
+        if !wrapped.is_empty() && !doc.index_paths(wrapped).is_empty() {
+            return Err("an unread object holds an object that area type wraps around".into());
+        }
+        Ok(())
+    }
+}
+
 /// Replace each unread top-level object with painted page objects inside its readable bounds. The art
 /// in a group that the page leaves out ([`undrawn_in`]) stays in the group that replaces it.
-/// `copied` gets the ids of the page's nodes copied.
+/// Fails when area type wraps around an object that goes with an unread one, which the page's art
+/// doesn't tell apart. `copied` gets the ids of the page's nodes copied.
 fn replace_unread(
     doc: &mut Document,
     frame: &Frame<'_>,
@@ -2002,10 +2100,9 @@ fn replace_unread(
     by_x.sort_by(|a, b| art[*a].bounds.x0.total_cmp(&art[*b].bounds.x0));
     let mut claimed = std::collections::BTreeMap::<usize, usize>::new();
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut lost_wraps = LostWraps::default();
     for (id, kinds) in unread {
-        let Some((bounds, name, visible, locked, editing)) =
-            doc.node(*id).and_then(|n| n.visual_bounds().map(|b| (b, n.name.clone(), n.visible, n.locked, n.clone())))
-        else {
+        let Some((bounds, editing)) = doc.node(*id).and_then(|n| n.visual_bounds().map(|b| (b, n.clone()))) else {
             return Err("an unread object has no readable bounds".into());
         };
         if !bounds.area().is_finite() || bounds.area() <= 0.0 {
@@ -2087,17 +2184,15 @@ fn replace_unread(
             subtree(&art[i].node, copied);
         }
         found.extend(over);
-        let mut replacement = Node::group(*id, found);
-        replacement.name = name;
-        replacement.visible = visible;
-        replacement.locked = locked;
+        let replacement = stand_in(&editing, found);
+        lost_wraps.add(&editing, &replacement);
         let Some(target) = doc.node_mut(*id) else { return Err("an unread object is missing from its layer".into()) };
-        ai::take_plane(&mut replacement, target);
         *target = replacement;
         for kind in kinds {
             *counts.entry(kind.clone()).or_default() += 1;
         }
     }
+    lost_wraps.check(doc)?;
     Ok(counts.into_iter().map(|(kind, count)| format!("{kind} ({count})")).collect())
 }
 
@@ -2193,10 +2288,10 @@ fn keep_differing(
     if targets.is_empty() {
         return None;
     }
-    // A replaced wrap object keeps its wrap options, and the area type is wrapped around the page's
-    // art that replaces it. An object inside a replaced group can't keep them, so such a group isn't
-    // replaced.
-    let (mut wraps, mut type_held) = (vec![], BTreeSet::new());
+    // A replaced wrap object keeps its wrap options ([`stand_in`]), and the area type is wrapped
+    // around the page's art that replaces it. An object inside a replaced group can't keep them, so
+    // such a group isn't replaced.
+    let mut type_held = BTreeSet::new();
     for id in &targets {
         let node = doc.node(*id)?;
         if matches!(node.kind, NodeKind::Text(_)) {
@@ -2213,9 +2308,6 @@ fn keep_differing(
         }
         if wraps_inside {
             return None;
-        }
-        if let Some(wrap) = node.extras().wrap {
-            wraps.push((*id, wrap));
         }
     }
     let mut kept = doc.clone();
@@ -2236,9 +2328,6 @@ fn keep_differing(
     // Text objects and symbol instances that stay draw their page type, so copying it would draw it twice.
     if shown.iter().flatten().any(|n| copied.contains(&n.id)) {
         return None;
-    }
-    for (id, wrap) in wraps {
-        kept.node_mut(id)?.extras_mut().wrap = Some(wrap);
     }
     resolve_text_wrap(&mut kept).ok()?;
     let note = compare(frame, view, &kept, reflow).ok()?;
@@ -5453,6 +5542,58 @@ mod candidate_tests {
         let frame = Frame::alone(&page, rect);
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object's appearance is not identifiable in the page art");
+    }
+
+    /// A group that isn't read, with a wrap object above a square in it, isn't replaced where area type
+    /// wraps around that object. The wrap object goes with the group where no type does.
+    #[test]
+    fn a_wrap_object_in_an_unread_group_keeps_the_group_where_type_wraps_around_it() {
+        // `area`: where area type goes into the layer, 0 for below the group and 1 for above it, and
+        // its frame. `held`: is there area type at the bottom of the group? `change` gets the group's
+        // objects, bottom first. The result: is the wrap object still there?
+        let replaced = |area: Option<(usize, Rect)>, held: bool, change: fn(&mut [Node])| {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut objects = vec![];
+            if held {
+                let text = insert_area(&mut doc, 0, Rect::new(42.0, 42.0, 98.0, 58.0));
+                objects.push(Node::clone(&doc.remove(text).unwrap()));
+            }
+            let square = craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 60.0, 60.0));
+            objects.push(Node::path(doc.alloc_id(), square, Default::default()));
+            let wrap = insert_wrap(&mut doc, Rect::new(40.0, 40.0, 50.0, 50.0), 4);
+            objects.push(Node::clone(&doc.remove(wrap).unwrap()));
+            change(&mut objects);
+            let group = Node::group(doc.alloc_id(), objects.into_iter().map(Arc::new).collect());
+            let id = doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            if let Some((index, frame)) = area {
+                insert_area(&mut doc, index, frame);
+            }
+            let mut page = Document::new(100.0, 100.0);
+            let art = filled_rect(&mut page, Rect::new(51.0, 51.0, 59.0, 59.0), vectorcraft_color::Color::BLACK);
+            page.insert(Some(page.layers[0].id), 0, art).unwrap();
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new())
+                .map(|_| doc.node(wrap).is_some_and(|n| n.extras().wrap.is_some()))
+        };
+        let refused = Err("an unread object holds an object that area type wraps around".to_string());
+        let whole = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let below = Some((0, whole));
+        assert_eq!(replaced(below, false, |_| {}), refused, "type below the group");
+        assert_eq!(replaced(Some((1, whole)), false, |_| {}), Ok(false), "type above the group");
+        // The frame ends 10 points before the object, whose offset is 6.
+        let apart = Some((0, Rect::new(0.0, 0.0, 30.0, 100.0)));
+        assert_eq!(replaced(apart, false, |_| {}), Ok(false), "type the object doesn't reach");
+        let inverted = |held: &mut [Node]| held[1].extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: true });
+        assert_eq!(replaced(apart, false, inverted), refused, "type kept inside the object");
+        assert_eq!(replaced(None, true, |_| {}), Ok(false), "type that goes with the group");
+        assert_eq!(replaced(None, true, |held| held[0].opacity = 0.0), refused, "type at 0% opacity stays in the group");
+        let text_on_top = |held: &mut [Node]| {
+            held.swap(0, 2);
+            held[2].opacity = 0.0;
+        };
+        assert_eq!(replaced(None, true, text_on_top), Ok(false), "type at 0% opacity above the wrap object");
+        assert_eq!(replaced(below, false, |held| held[1].opacity = 0.0), Ok(true), "a wrap object at 0% opacity stays in the group");
+        assert_eq!(replaced(below, false, |held| held[1].visible = false), Ok(true), "a hidden object moves no type");
     }
 
     /// A claimed first box lets a second unread object use its own corner box.
