@@ -874,6 +874,42 @@ fn painted_clipping_gradients_give_raster_warnings() {
     }
 }
 
+/// A file without transparency says that transparency is flattened when see-through art became opaque,
+/// not when the only see-through art is a layer at 0% opacity, also when strokes are outlined.
+#[test]
+fn a_clear_layer_gives_no_flattening_warning_in_eps_and_pdf13() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (format, outlined) in [("eps", false), ("eps", true), ("pdf", false), ("pdf", true)] {
+        let mut s = session(200.0, 100.0, 1);
+        let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [r["id"]], "color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [r["id"]], "weight": 4})).unwrap();
+        for (x, object, layer, expected) in [(80.0, 1.0, 0.0, 0), (140.0, 0.5, 1.0, 1)] {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 10.0, x + 40.0, 50.0));
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            let look = vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+            let mut art = vectorcraft_doc::Node::path(doc.alloc_id(), path, look);
+            art.opacity = object;
+            let mut above = vectorcraft_doc::Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+            above.opacity = layer;
+            above.children_mut().unwrap().push(std::sync::Arc::new(art));
+            doc.layers.push(std::sync::Arc::new(above));
+            let mut options = json!({"thumbnails": false, "flattener": {"strokesToOutlines": outlined}});
+            if format == "eps" {
+                options["previewFormat"] = json!("none");
+            } else {
+                options["compatibility"] = json!("1.3");
+                options["preserveEditing"] = json!(false);
+            }
+            let result = s.execute(if format == "eps" { "document.exportEps" } else { "document.exportPdf" }, &options).unwrap();
+            let found = warnings(&result);
+            let flattened = found.iter().filter(|w| w.starts_with("transparency is flattened")).count();
+            assert_eq!(flattened, expected, "{format}, strokes outlined {outlined}, layer opacity {layer}: {found:?}");
+        }
+    }
+}
+
 /// A gradient stroke's empty interior does not contribute to an exported page.
 #[test]
 fn painted_clip_gradient_warnings_follow_the_stroke_footprint() {

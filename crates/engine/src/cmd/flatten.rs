@@ -65,12 +65,12 @@ pub(crate) use analysis::{
 #[cfg(feature = "craft-objects")]
 pub(crate) use analysis::{instance_group, outlined_text, outlined_text_with_graphics};
 pub(crate) use apply::{
-    OutputNotes, brush_art_shows_transparency, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded,
-    flatten_expanded_noting_in, has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale,
+    FlattenedArt, OutputNotes, brush_art_shows_transparency, expand_transparent_tile_images, flatten_document_noting_in,
+    flatten_document_noting_undecoded, flatten_expanded_noting_in, mask_drops_on, placed_art_shows_transparency, raster_scale,
     symbol_art_shows_transparency,
 };
 #[cfg(test)]
-pub(crate) use apply::{flatten_document, flatten_expanded};
+pub(crate) use apply::{flatten_document, flatten_expanded, has_transparent_tile_images};
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};
 #[cfg(test)]

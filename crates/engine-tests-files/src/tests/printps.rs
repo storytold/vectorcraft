@@ -163,6 +163,53 @@ fn the_transparency_of_a_top_layer_is_flattened_for_postscript() {
     }
 }
 
+/// How many warnings of `v` say that transparency is flattened.
+fn flattening_warnings(v: &Value) -> usize {
+    v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("transparency is flattened")).count()
+}
+
+/// Adds a black rectangle at `x`, `y` with `object` opacity, alone in a new layer at the top of the
+/// document with `layer` opacity.
+fn rectangle_in_layer(s: &mut Session, [x, y]: [f64; 2], object: f32, layer: f32) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node};
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 40.0, y + 30.0));
+    let mut art = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.opacity = object;
+    let mut above = Node::layer(doc.alloc_id(), "Above", LayerColor::Preset(1));
+    above.opacity = layer;
+    above.children_mut().unwrap().push(std::sync::Arc::new(art));
+    doc.layers.push(std::sync::Arc::new(above));
+}
+
+/// Art that draws nothing, a layer or an object at 0% opacity, gives no warning that transparency is
+/// flattened. A half see-through object in another layer gives one.
+#[test]
+fn clear_art_gives_no_flattening_warning_in_postscript() {
+    for (case, object, layer) in [("layer", 1.0, 0.0), ("object", 0.0, 1.0), ("half object in a clear layer", 0.5, 0.0)] {
+        let mut s = session(1);
+        rectangle_in_layer(&mut s, [150.0, 20.0], object, layer);
+        let (_, v) = print_ps(&mut s, json!({}));
+        assert_eq!(flattening_warnings(&v), 0, "{case}: {v}");
+        rectangle_in_layer(&mut s, [150.0, 100.0], 0.5, 1.0);
+        let (_, v) = print_ps(&mut s, json!({}));
+        assert_eq!(flattening_warnings(&v), 1, "{case}, with a half see-through object: {v}");
+    }
+}
+
+/// See-through art gives the flattening warning only in a job that prints its artboard.
+#[test]
+fn see_through_art_off_the_printed_artboards_gives_no_flattening_warning_in_postscript() {
+    let mut s = session(2);
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    rectangle_in_layer(&mut s, [second.x0 + 50.0, second.y0 + 50.0], 0.5, 1.0);
+    for (range, warnings) in [("1", 0), ("2", 1), ("1-2", 1)] {
+        let (_, v) = print_ps(&mut s, json!({"settings": {"artboards": "range", "range": range}}));
+        assert_eq!(flattening_warnings(&v), warnings, "artboards {range}: {v}");
+    }
+}
+
 /// A print job says that transparency is flattened when a blend draws a step between hidden keys at half
 /// opacity, and does not when the hidden keys are opaque.
 #[test]

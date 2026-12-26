@@ -2578,8 +2578,11 @@ pub(crate) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions)
     let keys = o.see_through_keys().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
     let mut d = doc.clone();
-    let layers: Vec<NodeId> =
-        d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })).map(|l| l.id).collect();
+    // A layer at 0% opacity draws nothing. Only a flattening for a file without transparency changes
+    // it (`normalize_layer_transparency`).
+    let draws = |l: &Node| l.visible && (l.opacity > 0.0 || o.no_transparency.is_some());
+    let shown = d.layers.iter().filter(|l| draws(l) && !matches!(l.kind, NodeKind::Layer { template: true, .. }));
+    let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
     let mut changed = 0;
     for id in layers {
         changed += crate::cmd::expand::expand_transparent_image_patterns(&mut d, id, keys, &colorize)?;
@@ -2592,16 +2595,31 @@ pub(crate) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions)
 /// clipping path stays). Pattern tile images with opacity, blending or a colorize paint that
 /// `o` counts ([`FlattenOptions::counts_colorize`]) are expanded; see-through tile pixels are
 /// expanded when `o.no_transparency` or `o.over_white` counts them. `None` when nothing changes.
-/// Also returns notes on rasterized gradients and decode failures across the whole document, and
-/// decode failures on `pages` (anywhere when `pages` is `None`).
+/// Returns notes on rasterized gradients and decode failures across the whole document, and
+/// decode failures on `pages` (anywhere when `pages` is `None`). When supplied, `art` records the
+/// geometry behind the flattening note for later sheet layouts.
 pub(crate) fn flatten_document_noting_undecoded(
     doc: &Document,
     o: &FlattenOptions,
     pages: Option<&[Rect]>,
+    mut art: Option<&mut FlattenedArt>,
 ) -> Result<(Option<Document>, OutputNotes)> {
     let expanded = expand_transparent_tile_images(doc, o)?;
-    let mut notes = OutputNotes { expanded: expanded.is_some(), ..OutputNotes::default() };
-    let flat = flatten_expanded_with(expanded.as_ref().unwrap_or(doc), o, &mut notes, None, pages)?;
+    let mut notes = OutputNotes::default();
+    let flat = flatten_expanded_with(expanded.as_ref().unwrap_or(doc), o, &mut notes, None, pages, art.as_deref_mut())?;
+    if let Some(expanded) = &expanded {
+        if let Some(art) = art {
+            expanded_on(doc, expanded, &mut |bounds| {
+                notes.flattened = true;
+                notes.flattened_on_pages |= bounds_show_on(bounds, pages);
+                art.0.push(OpaqueArt::Bounds(bounds));
+                false // Visit every changed object.
+            });
+        } else {
+            notes.flattened |= expanded_on(doc, expanded, &mut |_| true);
+            notes.flattened_on_pages |= expanded_on(doc, expanded, &mut |bounds| bounds_show_on(bounds, pages));
+        }
+    }
     Ok((flat.or(expanded), notes))
 }
 
@@ -2622,11 +2640,12 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
 /// Notes on the images flattening makes, including decode failures on and off the output pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputNotes {
-    /// Transparent art was flattened, not only type, strokes or overprints changed.
+    /// Transparent art was flattened into opaque art, on the output pages or off them. Type, strokes
+    /// and overprints that changed do not count, and neither does art that draws nothing. A pattern
+    /// fill that [`flatten_document_noting_undecoded`] expands for the images in its tile counts.
     pub(crate) flattened: bool,
-    /// Pattern fills were expanded for the images in their tiles, which
-    /// [`flatten_document_noting_undecoded`] does.
-    pub(crate) expanded: bool,
+    /// Some of the art that [`Self::flattened`] counts is on the output pages.
+    pub(crate) flattened_on_pages: bool,
     /// A gradient or mesh went into an image.
     pub(crate) gradients: bool,
     /// The outline of an opaque image can cover gaps in its art.
@@ -3608,7 +3627,7 @@ pub(crate) fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Opt
 #[cfg(test)]
 pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Result<(Option<Document>, bool)> {
     let mut notes = OutputNotes::default();
-    let flat = flatten_expanded_with(doc, o, &mut notes, None, None)?;
+    let flat = flatten_expanded_with(doc, o, &mut notes, None, None, None)?;
     Ok((flat, notes.gradients))
 }
 
@@ -3616,7 +3635,7 @@ pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Res
 /// limited to output pages.
 pub(crate) fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
     let mut notes = OutputNotes::default();
-    let flat = flatten_expanded_with(doc, o, &mut notes, Some(regions), Some(regions))?;
+    let flat = flatten_expanded_with(doc, o, &mut notes, Some(regions), Some(regions), None)?;
     Ok((flat, notes))
 }
 
@@ -3633,14 +3652,98 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
     })
 }
 
+fn bounds_show_on(bounds: Rect, pages: Option<&[Rect]>) -> bool {
+    pages.is_none_or(|pages| pages.iter().any(|page| bounds.intersect(*page).area() > 1e-6))
+}
+
+/// Whether changed, visible art in `expanded` meets the bounds test.
+fn expanded_on(doc: &Document, expanded: &Document, test: &mut impl FnMut(Rect) -> bool) -> bool {
+    fn differs(before: &Node, after: &Node, clip: Option<Rect>, test: &mut impl FnMut(Rect) -> bool) -> bool {
+        if !after.visible || after.opacity <= 0.0 || after.is_guide() || before == after {
+            return false;
+        }
+        let clipped = |bounds: Rect| clip.map_or(bounds, |clip| clip.intersect(bounds));
+        match (&before.kind, &after.kind) {
+            (NodeKind::Group { children: a, .. }, NodeKind::Group { children: b, .. })
+            | (NodeKind::Layer { children: a, .. }, NodeKind::Layer { children: b, .. })
+                if a.len() == b.len() =>
+            {
+                let clip = if after.clips() {
+                    let Some(bounds) = painted(after).map(clipped) else { return false };
+                    Some(bounds)
+                } else {
+                    clip
+                };
+                a.iter().zip(b).any(|(a, b)| !Arc::ptr_eq(a, b) && differs(a, b, clip, test))
+            }
+            _ => painted(after).map(clipped).is_some_and(|bounds| clip.is_none_or(|_| bounds.area() > 0.0) && test(bounds)),
+        }
+    }
+    doc.layers.iter().zip(&expanded.layers).any(|(a, b)| !Arc::ptr_eq(a, b) && differs(a, b, None, test))
+}
+
+/// The geometry used to check flattened art against sheets laid out after flattening.
+#[derive(Default)]
+pub(crate) struct FlattenedArt(Vec<OpaqueArt<'static>>);
+
+impl FlattenedArt {
+    pub(crate) fn shows_on(&self, pages: Option<&[Rect]>) -> bool {
+        self.0.iter().any(|art| art.shows_on(pages))
+    }
+}
+
+enum OpaqueArt<'a> {
+    Bounds(Rect),
+    Path(Cow<'a, PathData>),
+    Raster { pixels: Rect, clips: [Option<Cow<'a, PathData>>; 2] },
+}
+
+impl OpaqueArt<'_> {
+    fn shows_on(&self, pages: Option<&[Rect]>) -> bool {
+        match self {
+            Self::Bounds(bounds) => bounds_show_on(*bounds, pages),
+            Self::Path(path) => shows_on(path, pages),
+            Self::Raster { pixels, clips } => pages.is_none_or(|pages| {
+                pages.iter().any(|page| {
+                    let part = pixels.intersect(*page);
+                    part.area() > 1e-6 && clips.iter().flatten().all(|clip| shows_on(clip, Some(std::slice::from_ref(&part))))
+                })
+            }),
+        }
+    }
+
+    fn into_owned(self) -> OpaqueArt<'static> {
+        match self {
+            Self::Bounds(bounds) => OpaqueArt::Bounds(bounds),
+            Self::Path(path) => OpaqueArt::Path(Cow::Owned(path.into_owned())),
+            Self::Raster { pixels, clips } => OpaqueArt::Raster { pixels, clips: clips.map(|clip| clip.map(|c| Cow::Owned(c.into_owned()))) },
+        }
+    }
+}
+
+fn opaque_art<'a>(plan: &'a Plan, d: &'a Document) -> impl Iterator<Item = OpaqueArt<'a>> {
+    let replaced = plan.flat.iter().flat_map(|f| {
+        let paths = f.regions.iter().map(|(path, _)| OpaqueArt::Path(Cow::Borrowed(path)));
+        let raster = f.raster.iter().map(|r| OpaqueArt::Raster {
+            pixels: r.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(r.width), f64::from(r.height))),
+            clips: [&r.clip, &r.painted].map(|clip| clip.as_ref().map(Cow::Borrowed)),
+        });
+        paths.chain(raster)
+    });
+    let recolored = plan.work.iter().flat_map(|k| &k.opaque).filter_map(move |id| d.node(*id).and_then(painted)).map(OpaqueArt::Bounds);
+    replaced.chain(recolored)
+}
+
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
-/// and the page-specific undecoded-image note limited to `note_regions` (each anywhere when `None`).
+/// and the page-specific notes on flattened art and undecoded images limited to `note_regions` (each
+/// anywhere when `None`).
 fn flatten_expanded_with(
     doc: &Document,
     o: &FlattenOptions,
     notes: &mut OutputNotes,
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
+    art: Option<&mut FlattenedArt>,
 ) -> Result<Option<Document>> {
     // Template layers are not written, but regions made from one and the objects around it would be.
     // The symbol boxes that place other art stay, since the flattened document is written.
@@ -3666,7 +3769,11 @@ fn flatten_expanded_with(
     }
     let plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
     let areas = || plan.flat.iter().filter_map(|f| f.area.as_ref());
-    notes.flattened = !plan.flat.is_empty();
+    notes.flattened = opaque_art(&plan, &d).next().is_some();
+    notes.flattened_on_pages = notes.flattened && opaque_art(&plan, &d).any(|art| art.shows_on(note_regions));
+    if let Some(art) = art {
+        art.0.extend(opaque_art(&plan, &d).map(OpaqueArt::into_owned));
+    }
     notes.gradients = areas().flat_map(|a| &a.gradients).any(|path| shows_on(path, regions));
     notes.covers_gaps = areas().flat_map(|a| &a.loose).any(|path| shows_on(path, regions));
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));

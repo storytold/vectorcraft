@@ -203,7 +203,7 @@ fn postscript_printing_flattens_a_see_through_image_over_art() {
         let format = level.map_or(JobFormat::Pdf(Default::default()), JobFormat::PostScript);
         let prepared = prepare_noting("file.print", doc, &set, &[], false, format, &mut notes).unwrap().unwrap();
         let kept = prepared.any_node(|n| matches!(&n.kind, vectorcraft_doc::NodeKind::Image(im) if im.key == placed.key));
-        assert_eq!((kept, notes.images_flattened), (!flattened, flattened), "{name}, {level:?}");
+        assert_eq!((kept, notes.transparency_flattened), (!flattened, flattened), "{name}, {level:?}");
     }
 }
 
@@ -231,7 +231,8 @@ fn a_postscript_job_says_when_a_see_through_image_is_flattened() {
 }
 
 /// A PostScript job reports a flattened image for a pattern fill whose tile image is see-through
-/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not.
+/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not, and
+/// neither is a fill in a layer at 0% opacity or off the printed artboard.
 #[test]
 fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded() {
     use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
@@ -241,7 +242,9 @@ fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded()
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200" viewBox="0 0 400 200"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32"><image width="32" height="32" xlink:href="data:image/png;base64,{tile}"/></pattern></defs><rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##
     );
-    for (symbol, reported) in [(false, true), (true, false)] {
+    for (symbol, opacity, away, reported) in
+        [(false, 1.0, false, true), (true, 1.0, false, false), (false, 0.0, false, false), (false, 1.0, true, false)]
+    {
         let mut s = Session::new();
         s.execute("document.open", &json!({"name": "p.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -258,11 +261,90 @@ fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded()
             let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
             doc.patterns[0].art.push(std::sync::Arc::new(instance));
         }
+        for layer in &mut doc.layers {
+            std::sync::Arc::make_mut(layer).opacity = opacity;
+        }
+        if away {
+            let at = doc.artboards[0].rect;
+            doc.artboards[0].rect = craft_geom::Rect::new(at.x0 + 1000.0, at.y0, at.x1 + 1000.0, at.y1);
+            // An opaque square on the artboard shares the layer.
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(at.x0 + 1020.0, at.y0 + 20.0, at.x0 + 1040.0, at.y0 + 40.0));
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            let look = vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+            let square = Node::path(doc.alloc_id(), square, look);
+            std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(square));
+        }
         let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
         let mut notes = PreparedNotes::default();
         prepare_noting("file.print", doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
-        assert_eq!(notes.images_flattened, reported, "symbol {symbol}");
+        assert_eq!(notes.transparency_flattened, reported, "symbol {symbol}, layer opacity {opacity}, off the artboard {away}");
     }
+}
+
+fn repeat_with_a_see_through_pattern_tile() -> vectorcraft_doc::Document {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, NodeKind, RepeatKind, RepeatSpec};
+
+    let tile = vectorcraft_format::base64_encode(&red_png(32, 32, |_| 100));
+    let svg = format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200">"#,
+            r#"<defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32">"#,
+            r#"<image width="32" height="32" xlink:href="data:image/png;base64,{}"/></pattern></defs>"#,
+            r##"<rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##,
+        ),
+        tile
+    );
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "repeat.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let mut shape = None;
+    doc.walk(|n| {
+        if matches!(n.appearance.fill_paint(), vectorcraft_color::Paint::Pattern { .. }) {
+            shape = Some(n.id);
+        }
+    });
+    let id = shape.expect("the filled shape");
+    let mut source = doc.node(id).unwrap().clone();
+    source.id = doc.alloc_id();
+    let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 192.0, 0.0);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind {
+        (*rows, *cols) = (1, 2);
+    }
+    *doc.node_mut(id).unwrap() = Node::new(id, NodeKind::Repeat(repeat));
+    doc
+}
+
+#[test]
+fn a_postscript_job_reports_a_pattern_tile_on_a_repeat_copy() {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = repeat_with_a_see_through_pattern_tile();
+    doc.artboards[0].rect = craft_geom::Rect::new(320.0, 0.0, 520.0, 200.0);
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    let mut notes = PreparedNotes::default();
+    prepare_noting("file.print", &doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+    assert!(notes.transparency_flattened);
+}
+
+#[test]
+fn postscript_flattened_art_can_be_checked_on_new_sheets() {
+    use crate::cmd::flatten::{FlattenOptions, FlattenedArt, OverWhite, flatten_document_noting_undecoded};
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = repeat_with_a_see_through_pattern_tile();
+    let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+    let before = [Rect::new(600.0, 0.0, 800.0, 200.0)];
+    let after = [Rect::new(320.0, 0.0, 520.0, 200.0)];
+    let mut art = FlattenedArt::default();
+    let (_, notes) = flatten_document_noting_undecoded(&doc, &options, Some(&before), Some(&mut art)).unwrap();
+    assert!(notes.flattened);
+    assert!(!notes.flattened_on_pages);
+    assert!(!notes.undecoded_anywhere);
+    assert!(!art.shows_on(Some(&before)));
+    assert!(art.shows_on(Some(&after)));
 }
 
 /// Clipped art under a fading image counts only where its clipping path shows it, in a clip group

@@ -25,10 +25,7 @@ use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
-use super::flatten::{
-    FlattenOptions, FlattenerPreset, OverWhite, brush_art_shows_transparency, flatten_document_noting_undecoded, has_transparent_tile_images,
-    mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
-};
+use super::flatten::{FlattenOptions, FlattenedArt, FlattenerPreset, OverWhite, flatten_document_noting_undecoded, mask_drops_on};
 use super::menucmds::{MAX_PIXELS, unique_key};
 use super::{EngineError, Result, bad};
 
@@ -86,9 +83,9 @@ pub(crate) struct PreparedNotes {
     /// What the printed art loses, such as an image that couldn't be decoded or a Repeater's
     /// distortion, which the job that prints the art cannot find in it.
     pub(crate) losses: Vec<String>,
-    /// PostScript only: pattern fills were expanded for the images in their tiles, or images with
-    /// see-through pixels were flattened with the art under them.
-    pub(crate) images_flattened: bool,
+    /// PostScript only: transparent art was flattened into art on the printed sheets, or pattern fills
+    /// were expanded for the images in their tiles.
+    pub(crate) transparency_flattened: bool,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
@@ -142,41 +139,44 @@ pub(crate) fn prepare_noting(
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
-    // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
+    // bounds, which flattening can change: a damaged image, and the art a PostScript job flattens, are
+    // then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
-    let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
+    let postscript = format.level().is_some();
+    let follows_art = matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
+    let mut art = (postscript && follows_art).then(FlattenedArt::default);
+    let (flat, mut output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
+    if follows_art && (output_notes.undecoded_anywhere || art.is_some() && output_notes.flattened) {
+        let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
+        if sheets_changed(pages.as_deref(), after.as_deref()) {
+            if let Some(art) = art {
+                output_notes.flattened_on_pages = art.shows_on(after.as_deref());
+            }
+            if output_notes.undecoded_anywhere {
+                output_notes.undecoded = flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)?.1.undecoded;
+            }
+        }
+    }
     // See-through images over bare paper are not flattened, and neither is a pattern fill that is
     // not expanded when nothing else is flattened.
-    output.images_flattened = format.level().is_some()
-        && (output_notes.expanded
-            || (output_notes.flattened
-                && (has_transparent_tile_images(&printed, &o)
-                    || printed.layers.iter().any(|l| o.draws_see_through_image(l))
-                    || placed_art_shows_transparency(&printed, &o)
-                    || symbol_art_shows_transparency(&printed, &o)
-                    || brush_art_shows_transparency(&printed, &o))));
-    let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
-        let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
-        match (pages.as_deref(), after.as_deref()) {
-            (Some(before), Some(after))
-                if before.len() == after.len()
-                    && before.iter().zip(after).all(|(a, b)| {
-                        (a.x0 - b.x0).abs() <= 1e-6 && (a.y0 - b.y0).abs() <= 1e-6 && (a.x1 - b.x1).abs() <= 1e-6 && (a.y1 - b.y1).abs() <= 1e-6
-                    }) =>
-            {
-                output_notes.undecoded
-            }
-            (None, None) => output_notes.undecoded,
-            _ if !output_notes.undecoded_anywhere => false,
-            _ => flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1.undecoded,
-        }
-    } else {
-        output_notes.undecoded
-    };
-    if undecoded {
+    output.transparency_flattened = postscript && output_notes.flattened_on_pages;
+    if output_notes.undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
+}
+
+fn sheets_changed(before: Option<&[Rect]>, after: Option<&[Rect]>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            before.len() != after.len()
+                || !before.iter().zip(after).all(|(a, b)| {
+                    (a.x0 - b.x0).abs() <= 1e-6 && (a.y0 - b.y0).abs() <= 1e-6 && (a.x1 - b.x1).abs() <= 1e-6 && (a.y1 - b.y1).abs() <= 1e-6
+                })
+        }
+        (None, None) => false,
+        _ => true,
+    }
 }
 
 /// Shared limit on artwork copied or generated while outlining simulated character overprints.

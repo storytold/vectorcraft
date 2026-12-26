@@ -833,7 +833,7 @@ fn encode_carrying_at(
     vectorcraft_doc::cancel::check()?;
     // An image the flattener draws into a raster on the pages is not one the PDF writer checks.
     let undecoded = flat_notes.undecoded.then_some(super::super::rasterfx::UNDECODED);
-    if let Some(o) = flattened {
+    if let Some(o) = flattened.filter(|_| flat_notes.flattened) {
         let kind = if set.standard.flattens() { set.standard.label() } else { set.compatibility.label() };
         let line_ppi = o.line_art_ppi.round() as u32;
         let grad_ppi = o.gradient_ppi.round() as u32;
