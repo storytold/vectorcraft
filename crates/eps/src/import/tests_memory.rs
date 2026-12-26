@@ -348,7 +348,8 @@ fn dropped_names_stop_counting() {
 }
 
 /// The table of an Indexed color space, from a string or a procedure, and the names of a DeviceN
-/// space's inks count for as long as a graphics state holds the space, and no longer.
+/// space's inks count for as long as a graphics state holds the space, and not against the limit after
+/// that.
 #[test]
 fn the_color_spaces_a_program_holds_are_counted() {
     let table = ("/s 98304 string def", "[/Indexed /DeviceRGB 4095 s]", 60);
@@ -405,17 +406,18 @@ fn the_names_of_the_spot_inks_used_are_counted() {
     assert!(empty < 20 * 999, "{empty} bytes");
 }
 
-/// The text of an ink's name that the scanner made counts once, however many color spaces hold it.
+/// The text of an ink's name, one the scanner made or one made of a string, counts once, however many
+/// color spaces hold it.
 #[test]
-fn a_scanned_ink_name_counts_once() {
-    let program = format!(
-        "/n /{} def 200 {{ [/DeviceN [32 {{ n }} repeat] /DeviceGray {{ 31 {{ pop }} repeat }}] setcolorspace gstate }} repeat",
-        "A".repeat(1000)
-    );
-    // Counted for each ink of each space, the name would take 6.4 MB.
-    let (mut it, end) = with_live_limit(4 << 20, || ran(&program));
-    assert_eq!(end, Ok(()));
-    it.release();
+fn an_ink_name_counts_once() {
+    for name in [format!("/{}", "A".repeat(1000)), "1000 string cvn".into()] {
+        let program =
+            format!("/n {name} def 200 {{ [/DeviceN [32 {{ n }} repeat] /DeviceGray {{ 31 {{ pop }} repeat }}] setcolorspace gstate }} repeat");
+        // Counted for each ink of each space, the name would take 6.4 MB.
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&program));
+        assert_eq!(end, Ok(()), "{name}");
+        it.release();
+    }
 }
 
 /// Finding a font by a name longer than a font's name can be is charged for each time the name is

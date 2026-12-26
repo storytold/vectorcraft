@@ -110,7 +110,8 @@ pub(crate) struct Interp<'a> {
     /// The bytes of the strings, arrays and dictionaries alive on this thread when this started
     /// ([`super::obj::live_bytes`]).
     live_before: usize,
-    /// The names the scanner made that the program can keep ([`Interp::count_name`]).
+    /// The names the scanner made that the program can keep ([`Interp::count_name`]), and those of the
+    /// inks of its color spaces ([`Interp::hold_name`]).
     names_scanned: super::obj::Names,
     /// The program's own file, one object whatever number of times `currentfile` gives it.
     pub program_file: Rc<RefCell<Stream>>,
@@ -1039,8 +1040,13 @@ impl<'a> Interp<'a> {
     /// each run makes its names anew. They don't count by [`Self::alloc`], which refuses every byte
     /// once an image left out has used up the memory, while the program goes on.
     pub fn count_name(&mut self, name: &Rc<str>) -> Res {
-        self.names_scanned.add(name);
+        self.hold_name(name);
         self.spend_bytes(name.len())
+    }
+
+    /// Count the text of `name` in what the program holds, once, for as long as anything has it.
+    pub fn hold_name(&mut self, name: &Rc<str>) {
+        self.names_scanned.add(name);
     }
 
     /// [`Self::count_name`] for scanned object `o`, or for the names in the procedure it is.

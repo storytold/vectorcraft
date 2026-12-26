@@ -92,10 +92,10 @@ impl Interp<'_> {
                         None => names.push(name),
                     }
                 }
-                // The space can outlive the array the names came from. The text of a name the scanner
-                // made counts already, for as long as anything holds it.
-                let text = |n: &Rc<str>| if Rc::weak_count(n) > 0 { 0 } else { n.len() };
-                let live = Live::new(names.iter().map(|n| text(n) + std::mem::size_of::<Rc<str>>()).sum());
+                // The space can outlive the array the names came from. Each name counts once, whatever
+                // number of inks and spaces have it.
+                names.iter().for_each(|n| self.hold_name(n));
+                let live = Live::new(names.len() * std::mem::size_of::<Rc<str>>());
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
                 Space::Inks { names: Rc::new(Counted::new(names, live)), alt: Rc::new(alt), tint: arg(3)? }
             }
@@ -440,15 +440,18 @@ impl Interp<'_> {
         if art.is_empty() {
             return Ok(Paint::None);
         }
+        // A cell with a NaN corner equals no cell, so the lookup above could never find it.
+        let listed = !tile.is_nan();
+        if listed {
+            self.keep(under_bytes)?;
+        }
         // The document gets its patterns only here, so the n made so far are Pattern 1 to
         // Pattern n.
         let name = format!("Pattern {}", self.out.doc.patterns.len() + 1);
         let mut def = PatternDef::new(&name, art);
         def.tile = tile;
         self.out.add_pattern(def, mark, &warned);
-        // A cell with a NaN corner equals no cell, so the lookup above could never find it.
-        if !tile.is_nan() {
-            self.keep(under_bytes)?;
+        if listed {
             let made = Tiling { proc: key, tile, under, cell, images, size, cost: drawn, name: name.clone() };
             self.out.list_tiling(hash, made);
         }
