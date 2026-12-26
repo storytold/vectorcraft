@@ -366,11 +366,13 @@ fn images_of_discarded_symbol_art_count_toward_the_render_limit() {
             let l = layer(&mut d, "Art", placed);
             d.layers = vec![Arc::new(l)];
 
-            // Room for three objects in "S" before expansion and two more in "Outer" when nested.
-            let mut limits = symbols::Limits { placed: if nested { 5 } else { 3 }, ..symbols::Limits::FILE };
+            // Room for three objects in "S" before expansion and one more in "Outer" when nested. The
+            // instance in "Outer" gives its own object back once it expands.
+            let mut limits = symbols::Limits { placed: if nested { 4 } else { 3 }, ..symbols::Limits::FILE };
             limits.renders.images = limit;
             let (raster, symbols) = place_within(&mut d, limits);
-            assert_eq!((symbols.any, symbols.left), (false, true), "nested {nested}, limit {limit}");
+            // Past the limit "S" stays an instance, which fits in the art of "Outer".
+            assert_eq!((symbols.any, symbols.left), (nested && limit == 2, true), "nested {nested}, limit {limit}");
             assert_eq!(rendered(&raster, limit), images, "nested {nested}, limit {limit}");
             assert_eq!((count(&d, is_instance), d.images.len()), (3, 0), "nested {nested}, limit {limit}");
         }

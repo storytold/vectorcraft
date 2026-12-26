@@ -742,18 +742,23 @@ fn a_destination_converts_the_process_plates_of_a_spot_stop() {
     let l = d.layers[0].id;
     let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
     d.insert(Some(l), 0, n).unwrap();
-    // The process inks and the Gold at the start of the DeviceN shading.
-    let start = |conversion: &str| -> Vec<f32> {
+    // The inks of the DeviceN shading, those that print, and their tints at its start.
+    let start = |conversion: &str, inks: [f32; 4]| -> Vec<f32> {
+        let named: String = ["/Cyan", "/Magenta", "/Yellow", "/Black"].iter().zip(inks).filter(|(_, v)| *v > 0.0).map(|(name, _)| *name).collect();
+        let printed = inks.iter().filter(|v| **v > 0.0).count() + 1;
         let bytes = pdf(&d, json!({"output": {"conversion": conversion, "destination": DEVICE_CMYK}})).bytes;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let starts =
             text.split("/C0[").skip(1).map(|t| t.split(']').next().unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect::<Vec<f32>>());
-        starts.into_iter().find(|v| v.len() == 5).unwrap_or_else(|| panic!("no shading of five inks: {text}"))
+        assert!(text.contains(&format!("[/DeviceN[{named}/Gold]")), "{named}: {text}");
+        starts.into_iter().find(|v| v.len() == printed && v.ends_with(&[0.6])).unwrap_or_else(|| panic!("no shading of {named}/Gold: {text}"))
     };
-    assert!(close(&start("preserveNumbers"), &[0.1, 0.2, 0.3, 0.4, 0.6]));
-    let mut expected = to_cmyk(DEVICE_CMYK).lab_to_cmyk(cms::active().lab(&ink), cms::active_settings().intent).to_vec();
+    assert!(close(&start("preserveNumbers", [0.1, 0.2, 0.3, 0.4]), &[0.1, 0.2, 0.3, 0.4, 0.6]));
+    // The separation can leave a process ink out: the shading then does not name it.
+    let separated = to_cmyk(DEVICE_CMYK).lab_to_cmyk(cms::active().lab(&ink), cms::active_settings().intent);
+    let mut expected: Vec<f32> = separated.into_iter().filter(|v| *v > 0.0).collect();
     expected.push(0.6);
-    let converted = start("destination");
+    let converted = start("destination", separated);
     assert!(close(&converted, &expected), "{converted:?} vs {expected:?}");
 }
 

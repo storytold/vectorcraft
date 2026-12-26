@@ -14526,7 +14526,8 @@ is edited the panel lists only an `<Opacity Mask>` entry and the document tab sa
 ## Expand Appearance
 
 `effect.expandAppearance {ids?, target?}` (Object → Expand Appearance, enabled when a selected or targeted object's appearance isn't basic)
-turns appearances into plain objects in one undo step: each visible fill becomes a copy of the path painted by that
+turns appearances into plain objects in one undo step (without `ids`, a selected member of a compound shape that has something to
+expand is expanded inside the shape, not the shape itself): each visible fill becomes a copy of the path painted by that
 fill alone and each stroke a copy of the path stroked by that stroke alone, its weight, caps, joins, dashes, arrowheads,
 alignment and width profile kept as stroke attributes (a brushed stroke: its brush art), grouped in paint order
 under the object's id; each piece takes its fill's or stroke's opacity and blend mode, and the group keeps the
@@ -23253,7 +23254,7 @@ has no such setting: there they show on the inside only in an app that draws bot
 go once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and other contours,
 its caps and the other solids stay plain, or carry the graphics of their own caps. Under the graphics of a side, its
 gradient or pattern lies as it does on a side without graphics: every point of the side shows the point of the art it is
-made from. The texture of a side is as long as
+made from; a bevel that stands outside that art shows the art nearest to it. The texture of a side is as long as
 its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
 The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
 or Revolve's side with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its

@@ -1254,6 +1254,9 @@ pub(crate) struct PlacedReads {
     /// The document's own swatches by name before mounting, when mounted art links to the
     /// definitions of its file ([`Document::separate_placed_swatches`]).
     own_swatches: Option<Arc<BTreeMap<String, Swatch>>>,
+    /// Whether links to swatches that the document defines differently take private names too
+    /// ([`Document::separate_all_placed_swatches`]).
+    keeps_conflicts: bool,
     /// The files' definitions keyed by their private names, with their original names in the swatches.
     private_swatches: Arc<BTreeMap<String, Swatch>>,
     /// How the art of each mounted file links to swatches, by placement, when
@@ -2782,6 +2785,19 @@ impl Document {
         self.placed_reads.own_swatches = Some(Arc::new(own));
     }
 
+    /// [`Self::separate_placed_swatches`] with the files' own definitions also of the swatches that this
+    /// document defines differently, whose links are dropped otherwise: for art that is told of the
+    /// inks it loses.
+    pub fn separate_all_placed_swatches(&mut self) {
+        self.separate_placed_swatches();
+        self.placed_reads.keeps_conflicts = true;
+    }
+
+    /// Whether [`Self::separate_all_placed_swatches`] was asked for.
+    pub fn separates_all_placed_swatches(&self) -> bool {
+        self.placed_reads.keeps_conflicts
+    }
+
     /// Whether the name of a swatch of this document starts with `start`. Once
     /// [`Self::separate_placed_swatches`] tells them apart, the swatches of mounted files do not count.
     fn own_swatch_starts_with(&self, start: &str) -> bool {
@@ -2861,8 +2877,8 @@ impl Document {
             // The swatch links go in the art that is mounted.
             let read = if editable { read.map(ReadDocument::editable) } else { read };
             let links = self.placed_reads.own_swatches.as_ref().zip(read.as_ref()).map(|(own, e)| {
-                let own = own.clone();
-                PlacedSwatchLinks::new(&e.doc, &p.key, self, true, move |w| own.get(&w.name).map(|own| own == w))
+                let (own, conflicts) = (own.clone(), self.placed_reads.keeps_conflicts);
+                PlacedSwatchLinks::new(&e.doc, &p.key, self, true, move |w| own.get(&w.name).map(|own| own == w).filter(|same| *same || !conflicts))
             });
             let read = match (read, &links) {
                 (Some(e), Some(links)) => Some(relinked(e, links)),

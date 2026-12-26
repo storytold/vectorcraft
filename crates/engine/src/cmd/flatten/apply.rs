@@ -505,8 +505,9 @@ fn plan_keeping(
     let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
     // Effects and envelopes replace the placed documents in them with their files' art, whose
-    // colors name the files' swatches and whose strokes name the files' brushes.
-    tmp.separate_placed_swatches();
+    // colors name the files' swatches and whose strokes name the files' brushes. A spot ink that this
+    // document defines in another color is told apart too: it is in process inks in the end, with a warning.
+    tmp.separate_all_placed_swatches();
     vectorcraft_brush::scope_placed_brushes(&mut tmp);
     let reads = tmp.nest_placed_reads();
     // Geometry effects first: what is left on the art are raster effects. The planner reads the files of
@@ -641,10 +642,12 @@ fn plan_keeping(
         } else {
             o
         };
+        // A plate of PostScript separations holds the amounts of one ink, as an ink image does of four.
+        let inks = o.ink_images || o.plate;
         let tiles = o.over_white.is_some() && g.iter().any(|&i| shows_transparent_tiles(&sc.doc, &plain[i], o));
         let fading = tiles
             || (o.over_white.is_some() && g.iter().any(|&i| o.draws_see_through_image(&plain[i])))
-            || (o.ink_images && g.iter().any(|&i| fades_by_image(&plain[i])));
+            || (inks && g.iter().any(|&i| fades_by_image(&plain[i])));
         // Over bare paper the file writes the images as they look.
         let mut painted_under = vec![];
         if fading
@@ -666,7 +669,7 @@ fn plan_keeping(
         // An image that fades out past the art under it keeps its fade with Anti-alias off too, and
         // so does the raster effect that print makes such an image of.
         let fading_options;
-        let o = if !o.anti_alias && (fading || (o.ink_images && g.iter().any(|&i| fades_by_effect(&plain[i])))) {
+        let o = if !o.anti_alias && (fading || (inks && g.iter().any(|&i| fades_by_effect(&plain[i])))) {
             fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
             &fading_options
         } else {

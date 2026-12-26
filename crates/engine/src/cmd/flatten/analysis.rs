@@ -1360,7 +1360,11 @@ impl Scratch {
             }
         }
         let prepare = self.prepared_placements.insert(p.key.clone());
-        let links = PlacedSwatchLinks::new(&read.doc, &p.key, &self.doc, self.alias_swatches, |w| self.doc.swatch(&w.name).map(|ours| ours == w));
+        // A plan also keeps the links to swatches that `doc` defines differently
+        // ([`Document::separate_all_placed_swatches`]).
+        let conflicts = self.alias_swatches && self.doc.separates_all_placed_swatches();
+        let agrees = |w: &vectorcraft_color::Swatch| self.doc.swatch(&w.name).map(|ours| ours == w).filter(|same| *same || !conflicts);
+        let links = PlacedSwatchLinks::new(&read.doc, &p.key, &self.doc, self.alias_swatches, agrees);
         if links.changes() {
             let mut relink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| links.relink(link);
             // Dependencies use this file's aliases and conflict policy too, never the mounted
@@ -5450,7 +5454,9 @@ mod tests {
             }
 
             let faces = effects::has_paths_only_effects_around(&d, &root);
-            let baked = effects::bake_isolated_document(&isolated_doc(&d, vec![root]), &[faces]).unwrap();
+            // As the flattener does: nothing is baked for an instance without effects of its own.
+            let alone = isolated_doc(&d, vec![root]);
+            let baked = effects::bake_isolated_document(&alone, &[faces]).unwrap_or(alone);
             let root = baked.layers[0].children().unwrap()[0].clone();
 
             let plain = Scratch::new(baked, Default::default()).plain_root(&root, &d, id, None);

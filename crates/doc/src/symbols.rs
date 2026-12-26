@@ -254,8 +254,9 @@ impl SlicedOverlap {
 /// An object of symbol art that 9-slice guides place in one piece.
 #[derive(Debug)]
 struct SlicedPiece {
-    /// Whether it stays in one piece when it crosses a guide too: it draws symbol art. The guides cut
-    /// any other object there, and place one that rebuilds when scaled in one piece inside a cell.
+    /// Whether it stays in one piece when it crosses a guide too ([`SymbolBoxes::stays_whole`]). The
+    /// guides cut any other object there, and place one that rebuilds when scaled in one piece inside
+    /// a cell.
     whole: bool,
     /// How many objects `art` holds and copies its Repeats can lay out ([`placement_work`]), when it
     /// shows symbols with 9-slice guides of their own ([`SymbolBoxes::draws_sliced_symbols`]), which
@@ -3065,7 +3066,7 @@ impl<'a> SymbolBoxes<'a> {
                 }
                 let sort = |clip: &Arc<Node>, parts: &mut SlicedArt| {
                     let sources = clip.clip_sources().unwrap_or_else(|| if clip.has_clip_shapes() { vec![clip] } else { vec![] });
-                    sources.into_iter().for_each(|c| self.sort_sliced_object(c, true, depth + 1, parts));
+                    sources.into_iter().for_each(|c| self.sort_sliced_object(c, true, true, depth + 1, parts));
                 };
                 if !clip.clips_by_overlap() {
                     return sort(clip, parts);
@@ -3092,13 +3093,14 @@ impl<'a> SymbolBoxes<'a> {
             NodeKind::Compound { children, .. } if depth < MAX_SLICE_DEPTH && plain_paint(n) => {
                 children.iter().for_each(|c| self.sort_sliced(c, painted, depth + 1, parts));
             }
-            _ => self.sort_sliced_object(n, painted, depth, parts),
+            _ => self.sort_sliced_object(n, false, painted, depth, parts),
         }
     }
 
-    /// Add `n` to `parts` as one object ([`Self::sort_sliced`]).
-    fn sort_sliced_object(&self, n: &Node, painted: bool, depth: u32, parts: &mut SlicedArt) {
-        let whole = self.stays_whole(n, depth);
+    /// Add `n` to `parts` as one object ([`Self::sort_sliced`]): `clips` when it is, or lies in, a
+    /// clipping path.
+    fn sort_sliced_object(&self, n: &Node, clips: bool, painted: bool, depth: u32, parts: &mut SlicedArt) {
+        let whole = self.stays_whole(n, clips, depth);
         let shown = without_hidden_members(n, painted);
         let shown = shown.as_ref().unwrap_or(n);
         let Some(drawn) = shown.geometric(Some(self)) else { return };
@@ -3114,10 +3116,15 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Whether 9-slice guides place `n`, an object of symbol art at nesting depth `depth`, in one
-    /// piece: it draws symbol art ([`Self::draws_symbol_art`]) and is not a path that they cut.
-    fn stays_whole(&self, n: &Node, depth: u32) -> bool {
-        let cut = depth < MAX_SLICE_DEPTH && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && plain_paint(n);
-        !cut && self.draws_symbol_art(n)
+    /// piece: it draws symbol art ([`Self::draws_symbol_art`]) and is not a path that they cut. In a
+    /// clipping path (`clips`) they cut a path whatever its paint, and place any other object but an
+    /// image in one piece.
+    fn stays_whole(&self, n: &Node, clips: bool, depth: u32) -> bool {
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if depth < MAX_SLICE_DEPTH && path && (clips || plain_paint(n)) {
+            return false;
+        }
+        (clips && !matches!(n.kind, NodeKind::Image(_))) || self.draws_symbol_art(n)
     }
 
     /// Whether drawing `n` draws the art of a symbol ([`draws_symbol_art_with`]), also by a pattern of
@@ -6297,21 +6304,21 @@ mod tests {
             n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![1, 0], fill: Some(fill), ..Default::default() }];
             n
         };
-        // The guides at 27.5 and 82.5 cut the solid path, whose right end keeps its size. A path whose
-        // pattern draws a symbol is placed whole by the middle cell, which stretches it 3 times.
+        // The guides at 27.5 and 82.5 cut the solid path, whose right end keeps its size. A clipping
+        // path keeps its shape, so they cut it there with a pattern that draws a symbol too.
         let solid = painted(Paint::solid(Color::BLACK));
         let pattern = painted(Paint::Pattern { pattern: "Stamp".into(), xf: Default::default() });
-        let (cut, whole) = (Rect::new(0.0, 0.0, 220.0, 10.0), Rect::new(0.0, 0.0, 275.0, 10.0));
+        let cut = Rect::new(0.0, 0.0, 220.0, 10.0);
         let boxes = d.symbol_boxes();
-        for (n, expected) in [(&solid, cut), (&pattern, whole), (&solid, cut)] {
+        for (what, n) in [("solid", &solid), ("pattern", &pattern), ("solid again", &solid)] {
             let b = n.geometric_bounds_with(&boxes).unwrap();
-            assert!(near(b, expected), "{b:?}, expected {expected:?}");
+            assert!(near(b, cut), "{what}: {b:?}, expected {cut:?}");
         }
         // Without work left, the box holds the path wherever the guides place it.
         let spent = d.symbol_boxes();
         spent.geometric_work.set(None);
         let b = pattern.geometric_bounds_with(&spent).unwrap();
-        assert!(holds(b, whole), "{b:?} holds {whole:?}");
+        assert!(holds(b, cut), "{b:?} holds {cut:?}");
     }
 
     #[test]
@@ -6864,10 +6871,11 @@ mod tests {
         let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(wide)], clip: true });
         symbol(&mut d, "Masked", vec![clipped, frame]);
         d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
-        // The wide path is cut from x 0 to 120, and the patterned one is placed from -15 to 85.
+        // The wide path is cut from x 0 to 120, and the patterned one from 5 to 85, as a clipping path
+        // keeps its shape whatever its paint.
         let n = instance(&mut d, "Masked", Affine::scale_non_uniform(3.0, 1.0));
         for got in corner_boxes(&d, &n) {
-            assert!(near(got, Rect::new(0.0, 0.0, 85.0, 10.0)), "{got:?}");
+            assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "{got:?}");
         }
     }
 
@@ -6897,8 +6905,8 @@ mod tests {
     }
 
     /// With Don't Fill Open Paths on, the tile "Open" draws only the outline of its path, so the
-    /// guides clip the shape painted with it to their cells, in the measured corners as in the
-    /// estimated ones.
+    /// guides cut the shape painted with it, in the measured corners as in the estimated ones. In a
+    /// clipping path they cut a shape whose tile draws a symbol too.
     #[test]
     fn a_mask_painted_with_a_tile_whose_fill_is_held_back_is_cut_by_the_guides() {
         let mut d = Document::new(400.0, 200.0);
@@ -6924,12 +6932,12 @@ mod tests {
         symbol(&mut d, "Masked", vec![clipped, frame]);
         d.set_symbol_nine_slice("Masked", Some(crate::SymbolNineSlice::default()));
         let n = instance(&mut d, "Masked", Affine::scale_non_uniform(3.0, 1.0));
-        // The middle cell places a shape whole from x -15 to 85, and the guides place its sides at 5
-        // and 85.
-        for (withheld, left) in [(false, -15.0), (true, 5.0)] {
+        // The guides place the sides of both shapes at x 5 and 85, whatever their tiles draw, as a
+        // clipping path keeps its shape.
+        for withheld in [false, true] {
             d.setup.dont_fill_open_paths = withheld;
             for got in corner_boxes(&d, &n) {
-                assert!(near(got, Rect::new(left, 0.0, 85.0, 10.0)), "fill held back {withheld}: {got:?}");
+                assert!(near(got, Rect::new(5.0, 0.0, 85.0, 10.0)), "fill held back {withheld}: {got:?}");
             }
         }
     }

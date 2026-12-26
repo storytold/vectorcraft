@@ -2275,14 +2275,14 @@ mod tests {
         }
     }
 
-    /// An effect image counts as one of the images Expand Appearance makes in a CMYK document too, where
-    /// its opacity mask is an image of its own.
+    /// An effect image and its opacity mask count as two of the images Expand Appearance makes in a CMYK
+    /// document, where the mask is an image of its own.
     #[test]
-    fn an_effect_image_and_its_mask_count_as_one_image() {
+    fn an_effect_image_and_its_mask_each_count_as_an_image() {
         use vectorcraft_color::{Color, Paint};
         use vectorcraft_doc::{Appearance, NodeId};
 
-        for (mode, made_images) in [("cmyk", 2), ("rgb", 1)] {
+        for (mode, images) in [("cmyk", 2), ("rgb", 1)] {
             for (effect, below) in [("stylize.feather", false), ("stylize.dropShadow", true)] {
                 let mut s = Session::new();
                 s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
@@ -2295,7 +2295,7 @@ mod tests {
                 let n = d.node(NodeId(id)).unwrap().clone();
                 let counted = super::raster_images(&d, &n, below, true);
                 let made = super::raster_image(&mut d, &n, below, true).unwrap();
-                assert_eq!((counted, super::images_made(&made)), (1, made_images), "{mode}, {effect}");
+                assert_eq!((counted, super::images_made(&made)), (images, images), "{mode}, {effect}");
             }
         }
     }

@@ -1005,6 +1005,22 @@ fn charge_levels(n: &Node, frames: bool, reserve: &dyn Fn(usize) -> bool) -> boo
     art.as_ref().unwrap_or(n).children().into_iter().flatten().all(|c| charge_levels(c, frames, reserve)) && reserve(0)
 }
 
+/// Charge to `reserve` the art that [`operated_live_art`] generates for `n`, which leaves hidden members
+/// and the art behind a nested clipping path as they are. `false` after a refusal.
+fn charge_operated(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
+    if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+        return reserve(1);
+    }
+    if !reserve(0) {
+        return false;
+    }
+    let art = expand_level(n, false, reserve);
+    let art = art.as_ref().unwrap_or(n);
+    let clip = art.clipping_path_index();
+    let mut added = art.children().into_iter().flatten().enumerate().filter(|(i, c)| clip.map_or(c.visible, |clip| clip == *i));
+    added.all(|(_, c)| !vectorcraft_doc::live::subtree_has_live(c) || charge_operated(c, reserve)) && reserve(0)
+}
+
 /// Charge to `reserve` the art that the Pathfinder operation or compound shape of `n` generates from
 /// its members ([`members_cut`]). The operation leaves out hidden ones, except those of a group with
 /// effects, fills or strokes of its own, whose bounds take them in, and the shapes that a Shaper group
@@ -1082,7 +1098,7 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
             crate::reshape::note_inline_art_left(|| true);
             return None;
         }
-        if reserve.is_some_and(|charge| !charge_expansion(n, charge)) {
+        if reserve.is_some_and(|charge| !charge_operated(n, charge)) {
             return None;
         }
         let art = operated_live_art(n);

@@ -238,8 +238,12 @@ pub(crate) fn refresh_positional_masks(before: &Document, doc: &mut Document) {
             let old_members = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
             let first_art = |members: &[Arc<Node>]| members.iter().find(|n| !n.is_ruler_guide()).map(|n| (n.id, n.is_clipping_path()));
             let old_mask = old.filter(|n| n.clips()).and_then(|_| first_art(old_members));
-            let mask =
-                node.clips().then(|| first_art(children)).flatten().filter(|&(id, marked)| marked || old_mask != Some((id, false))).map(|(id, _)| id);
+            // A clip that the edit made with its mark on another member, or that had it there, keeps it.
+            let by_mark = |members: &[Arc<Node>]| members.iter().find(|n| n.is_clipping_path()).map(|n| n.id);
+            let kept = |id| old.is_none_or(|n| n.clips() && by_mark(old_members) == Some(id) && old_mask != Some((id, true)));
+            let placed = by_mark(children).filter(|&id| kept(id));
+            let first = first_art(children).filter(|&(id, marked)| marked || (placed.is_none() && old_mask != Some((id, false))));
+            let mask = node.clips().then(|| first.map(|(id, _)| id).or(placed)).flatten();
             for child in children {
                 let marked = child.is_clipping_path();
                 let should_mark = mask == Some(child.id);
