@@ -1748,18 +1748,20 @@ impl<'a> Reader<'a> {
     }
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
-    /// each color that took a numbered one.
+    /// each color that took a numbered one, with a warning if a mesh spot ink still clashes with a
+    /// local process swatch.
     ///
     /// Color operators and image inks come first, followed by mesh corner colors, gradient stop
     /// colors, type colors, header custom colors, and style colors. A type color of a name that a
     /// mesh corner has too comes before both the mesh's and a gradient stop's. The first definition
     /// makes its swatch and replaces a default of that name when the file has no palette of its own (`own_palette`). A reserved name in
     /// brackets, such as `[None]`, keeps its swatch. Then each pattern gets a swatch. A color whose
-    /// name a gradient or pattern swatch of the palette has, and a pattern whose name another
-    /// swatch has, take the first free "Name 2", "Name 3"…
+    /// name a gradient or pattern swatch of the palette has, a mesh spot ink whose name a local
+    /// process swatch has, and a pattern whose name another swatch has, take the first free
+    /// "Name 2", "Name 3"…
     /// ([`Document::free_swatch_name`]) once the other colors and the patterns have their swatches;
     /// a pattern a swatch already paints with gets no other.
-    fn file_swatches(&self, doc: &mut Document, own_palette: bool, type_colors: &[super::Named]) -> HashMap<String, String> {
+    fn file_swatches(&self, doc: &mut Document, own_palette: bool, type_colors: &[super::Named]) -> (HashMap<String, String>, Option<String>) {
         let mut defined = std::collections::HashSet::new();
         let mut clashes = vec![];
         // The swatch names there are, looked up rather than scanned for each name a file defines
@@ -1770,6 +1772,12 @@ impl<'a> Reader<'a> {
         let mut solid: std::collections::HashSet<String> =
             doc.swatches_iter().filter(|s| !matches!(s.paint, Paint::Gradient(_) | Paint::Pattern { .. })).map(|s| s.name.clone()).collect();
         let mesh_names: std::collections::HashSet<&str> = self.mesh_spots.iter().map(|n| n.name.as_str()).collect();
+        let mesh_inks: std::collections::HashSet<&str> = self.mesh_spots.iter().filter(|n| n.spot).map(|n| n.name.as_str()).collect();
+        let local_clashes: std::collections::HashSet<String> = doc
+            .swatches_iter()
+            .filter(|s| own_palette && !s.global && !s.spot && matches!(s.paint, Paint::Solid { .. }) && mesh_inks.contains(s.name.as_str()))
+            .map(|s| s.name.clone())
+            .collect();
         let colors = self
             .spots
             .iter()
@@ -1791,7 +1799,7 @@ impl<'a> Reader<'a> {
                 if !own_palette && let Some(default) = doc.swatch_mut(&n.name) {
                     *default = swatch;
                     solid.insert(n.name.clone());
-                } else if !solid.contains(&n.name) {
+                } else if !solid.contains(&n.name) || (spot && local_clashes.contains(&n.name)) {
                     clashes.push(swatch);
                 }
             }
@@ -1834,7 +1842,11 @@ impl<'a> Reader<'a> {
             let name = free_swatch_name(&mut taken, &mut next, &pattern);
             doc.swatches.push(Swatch { paint: Paint::Pattern { pattern, xf: Affine::IDENTITY }, name, global: false, spot: false });
         }
-        renamed
+        let warning = local_clashes
+            .iter()
+            .any(|name| !renamed.contains_key(name))
+            .then(|| "some gradient meshes lose their spot inks because local process swatches have the same names".to_string());
+        (renamed, warning)
     }
 
     /// The brushes read ([`brush::finish_brushes`]) and the notes for those that weren't and for the
@@ -2179,7 +2191,7 @@ impl<'a> Reader<'a> {
         };
         let type_colors = self.type_colors();
         let type_named: Vec<super::Named> = type_colors.iter().filter_map(|(_, (_, named))| named.clone()).collect();
-        let renamed = self.file_swatches(&mut doc, own_palette, &type_named);
+        let (renamed, swatch_warning) = self.file_swatches(&mut doc, own_palette, &type_named);
         let type_colors: Vec<(String, Paint)> = type_colors
             .into_iter()
             .map(|(style, (paint, _))| {
@@ -2193,6 +2205,7 @@ impl<'a> Reader<'a> {
                 (style.clone(), paint)
             })
             .collect();
+        self.warnings.extend(swatch_warning);
         if let Some(author) = self.author.take() {
             doc.metadata.author = author;
         }

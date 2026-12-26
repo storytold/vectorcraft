@@ -626,6 +626,7 @@ impl<'a> Reader<'a> {
         }
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
         self.doc.patterns.push(def);
+        self.mesh_link_bytes = sub.mesh_link_bytes;
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
         }
@@ -798,6 +799,7 @@ impl<'a> Reader<'a> {
             self.symbol_parts.insert(named.clone(), super::dynamic::part_paths(&read_art, head.parts));
         }
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
+        self.mesh_link_bytes = sub.mesh_link_bytes;
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
@@ -1041,6 +1043,7 @@ impl<'a> Reader<'a> {
         self.set_brush_art_aside(&name);
         self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
+        self.mesh_link_bytes = sub.mesh_link_bytes;
         if !sub.warnings.is_empty() {
             self.warn(MESH_LINKS_LIMIT);
         }
@@ -1085,8 +1088,8 @@ impl<'a> Reader<'a> {
     /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks and groups
     /// with drawn looks put back in them, listing the type beside type that lost its look, finding the
     /// areas that compound paths with type clip to, keeping placed PDFs in symbols, cutting type into
-    /// horizontal blocks, the styles of its runs and the swatch names of gradient mesh points
-    /// ([`Reader::take_back_budgets`] takes back what is left).
+    /// horizontal blocks, the styles of its runs and the swatch names of gradient mesh points.
+    /// Only a kept definition commits its mesh link bytes.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.mesh_link_bytes = self.mesh_link_bytes;
         sub.type_state.totals = self.type_state.totals;
@@ -1117,7 +1120,6 @@ impl<'a> Reader<'a> {
         self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
-        self.mesh_link_bytes = sub.mesh_link_bytes;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
@@ -1867,6 +1869,38 @@ mod tests {
         assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES, "the pattern's mesh");
         reader.define_symbol(symbol_section("Last", &mesh).as_bytes());
         assert_eq!(reader.doc.symbols.last().and_then(|s| links(&s.art)), Some(0));
+    }
+
+    #[test]
+    fn discarded_definitions_leave_mesh_swatch_bytes_for_later_art() {
+        use crate::import::ai::mesh::MAX_LINK_BYTES;
+        use crate::import::ai::tests::mesh_in;
+
+        let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Process]", "0.5");
+        let initial = MAX_LINK_BYTES - 4 * "Berry".len();
+        let mut reader = Reader::new(b"");
+        reader.template = Some([0.0, 0.0, 100.0, 100.0]);
+        reader.mesh_link_bytes = initial;
+        // An open group after the mesh leaves each definition incomplete.
+        reader.define_brush_art(format!("(A)\n0 A\n{mesh}u\n").as_bytes());
+        assert!(reader.brush_art.is_empty());
+        assert_eq!(reader.mesh_link_bytes, initial, "discarded brush art");
+        reader.define_pattern(format!("(P) 0 0 200 100\n0 A\n0 Xw\n0 Ae\n{mesh}u\n").as_bytes());
+        assert!(reader.doc.patterns.iter().all(|p| p.name != "P"));
+        assert_eq!(reader.mesh_link_bytes, initial, "discarded pattern");
+        reader.define_symbol(symbol_section("Discarded", &format!("{mesh}u\n")).as_bytes());
+        assert!(reader.doc.symbols.is_empty());
+        assert_eq!(reader.mesh_link_bytes, initial, "discarded symbol");
+
+        reader.define_symbol(symbol_section("Kept", &mesh).as_bytes());
+        let mut linked = 0;
+        reader.doc.symbols[0].art.walk(&mut |n| {
+            if let NodeKind::Mesh(mesh) = &n.kind {
+                linked += mesh.points.iter().filter(|p| p.swatch.as_deref() == Some("Berry")).count();
+            }
+        });
+        assert_eq!(linked, 4);
+        assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES);
     }
 
     /// Transform's copies in symbols' definitions are checked within what one import may draw.
