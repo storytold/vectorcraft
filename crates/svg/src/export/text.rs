@@ -496,6 +496,16 @@ impl Writer<'_> {
                 self.warn("type on a closed path that runs on past the path's start is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
+            // The `<textPath>` writes a paragraph break as a space, for which the layout leaves no
+            // room: the space moves the type after it and can take it past the path's end. A break
+            // that ends the text moves only a line that is centered or right-aligned.
+            let plain = t.plain_text();
+            let from_end = matches!(t.para_at(0).justify, Justify::Center | Justify::JustifyCenter | Justify::Right | Justify::JustifyRight);
+            let broken = if from_end { plain.as_str() } else { plain.trim_end_matches('\n') };
+            if once_round && broken.contains('\n') {
+                self.warn("type on a closed path with a paragraph break is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
             // A reader turns each `<textPath>` glyph with the path, as Rainbow does: Skew, 3D
             // Ribbon, Stair Step and Gravity keep their look as outlines.
             if t.path_effect != vectorcraft_doc::PathEffect::Rainbow {

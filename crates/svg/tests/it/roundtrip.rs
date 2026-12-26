@@ -618,6 +618,34 @@ fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
     assert!(!stopped.contains("<textPath"), "{stopped}");
 }
 
+/// A `<textPath>` writes a paragraph break as a space, for which type on a path leaves no room, so
+/// type of two paragraphs once round a closed path is outlined, with an end bracket or without one.
+/// A break that ends the text moves a centered or right-aligned line only.
+#[test]
+fn text_of_two_paragraphs_once_round_a_closed_path_is_outlined() {
+    use vectorcraft_doc::Justify;
+    for (text, justify, live) in [
+        ("To Go", Justify::Left, true),
+        ("To\n", Justify::Left, true),
+        ("To\nGo", Justify::Left, false),
+        ("To Go", Justify::Center, true),
+        ("To\n", Justify::Center, false),
+        ("To\n", Justify::Right, false),
+    ] {
+        for end in [None, Some(0.0), Some(1.0)] {
+            let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 14.0, ..CharStyle::default() });
+            t.para.justify = justify;
+            t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: 0.0, end };
+            let id = Document::new(200.0, 200.0).alloc_id();
+            let (svg, warnings) =
+                vectorcraft_svg::export_with_report(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+            assert_eq!(svg.contains("<textPath"), live, "{text:?} {end:?}: {svg}");
+            assert!(live || svg.contains("<path"), "the glyphs are drawn, {end:?}: {svg}");
+            assert_eq!(warnings.iter().any(|w| w.contains("paragraph break")), !live, "{text:?} {end:?}: {warnings:?}");
+        }
+    }
+}
+
 /// Type once round a closed path with Character Rotation, or a Horizontal Scale unlike its Vertical
 /// Scale, is outlined with an end bracket as without one; Baseline Shift is the `<textPath>`'s `dy`.
 #[test]
