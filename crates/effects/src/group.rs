@@ -503,10 +503,7 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     let painting = |items: &[AppearanceItem]| -> Vec<AppearanceItem> {
         let mut items: Vec<AppearanceItem> = items.iter().filter(|i| paints(i)).cloned().collect();
         if on_shapes_only {
-            items.retain(AppearanceItem::is_fill);
-            if reshapes(&items) {
-                items.clear();
-            }
+            items.retain(|i| i.is_fill() && item_geometry(i).is_empty());
         }
         items
     };
@@ -1823,9 +1820,9 @@ fn note_left_out_operations(n: &Node) {
 /// effects in its own list. False, with `path` as it was, when they leave nothing of it, as Crop does,
 /// and Divide with Remove Unpainted Artwork when the shape has no fill: the compound shape then draws
 /// nothing and takes part without an area. Outline leaves the open outlines of the area, and a fill that
-/// paints open paths fills each of them, so a hole in the area is filled too. Without such a fill the
-/// area takes part whole, as it does past the budget of the effects, where the evaluation is
-/// incomplete.
+/// paints open paths fills each of them, so a hole in the area is filled too. Without such a fill it is
+/// the area that Outline took. Past the budget of the effects it is the whole area, and the evaluation
+/// is incomplete.
 fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
     if own_operations(n).next().is_none() {
         return true;
@@ -1841,6 +1838,13 @@ fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
     let fills_open = n.appearance.items.iter().any(|i| i.is_fill() && paints(i) && !open_fills::fills_only_closed(i));
     let closed = |p: &PathData| p.subpaths.iter().all(|sp| sp.closed);
     let mut parts: Vec<(PathData, FillRule)> = left.iter().filter_map(|l| geometry(l)).filter(|(p, _)| fills_open || closed(p)).collect();
+    if parts.is_empty() {
+        // Only the outlines are left: the area is the one before the last Outline.
+        let effects = &mut shape.appearance.effects;
+        let Some(last) = effects.iter().rposition(|e| e.visible && op_of(&e.id) == Some(PathfinderOp::Outline)) else { return true };
+        effects.truncate(last);
+        return take_drawn_area(&shape, path);
+    }
     if let [(part, FillRule::NonZero)] = parts.as_mut_slice()
         && closed(part)
     {
@@ -2007,6 +2011,19 @@ fn front_strokes(leaves: &[Node]) -> Vec<Node> {
         behind = rest;
     }
     leaves.last().cloned().into_iter().collect()
+}
+
+/// Put the leaves of each member of `all` in the order of the objects, back to front, which `orders`
+/// has their places in ([`OwnPaint::order`]), unless they stay stacked `by_paint` ([`add_own_paint`]).
+fn put_in_object_order(all: &mut [Vec<Node>], orders: &mut [Vec<usize>], by_paint: bool) {
+    if by_paint {
+        return;
+    }
+    for (lv, order) in all.iter_mut().zip(orders) {
+        let mut stacked: Vec<(usize, Node)> = std::mem::take(order).into_iter().zip(std::mem::take(lv)).collect();
+        stacked.sort_by_key(|(at, _)| *at);
+        (*order, *lv) = stacked.into_iter().unzip();
+    }
 }
 
 /// Crop cuts to the frontmost object, whatever paints it, and to nothing when its effects leave nothing
@@ -2444,13 +2461,15 @@ fn pathfinder_pieces(
         let nodes = shared.unwrap_or(&own);
         let (mut segments, paint) = (0, OwnPaint::default());
         // The leaves of each member, and their places in the order of the objects.
-        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = (vec![], vec![]);
-        for c in &stack {
-            let mut lv = vec![];
-            operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
-            orders.push(paint.take_order(lv.len()));
-            all.push(shaped_leaves(doc, lv, &mut segments));
-        }
+        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = stack
+            .iter()
+            .map(|c| {
+                let mut lv = vec![];
+                operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
+                let order = paint.take_order(lv.len());
+                (shaped_leaves(doc, lv, &mut segments), order)
+            })
+            .unzip();
         if nodes.spent() || !within_budget(all.iter().flatten()) {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         }
@@ -2460,16 +2479,8 @@ fn pathfinder_pieces(
         }
         // In the region of a clipping path, only Remove Unpainted Artwork of Divide goes by the shapes'
         // paint. The other operations take them in the order of the objects, whose effects they keep.
-        if ON_SHAPES_ONLY.get() && !(op == PathfinderOp::Divide && options.remove_unpainted) {
-            for (lv, order) in all.iter_mut().zip(&mut orders) {
-                let mut stacked: Vec<(usize, Node)> = std::mem::take(order).into_iter().zip(std::mem::take(lv)).collect();
-                stacked.sort_by_key(|(at, _)| *at);
-                (*order, *lv) = stacked.into_iter().unzip();
-            }
-        }
-        if op == PathfinderOp::Crop {
-            put_crop_object_last(&mut all, &orders);
-        }
+        let by_paint = !ON_SHAPES_ONLY.get() || (op == PathfinderOp::Divide && options.remove_unpainted);
+        put_in_object_order(&mut all, &mut orders, by_paint);
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
         let mut shapes: Vec<po::Shape> = vec![];
@@ -2477,6 +2488,7 @@ fn pathfinder_pieces(
         // that their own effects left nothing of.
         let mut collapsed: Vec<u64> = vec![];
         if op == PathfinderOp::Crop {
+            put_crop_object_last(&mut all, &orders);
             // A path without points takes no part, so it is not the front object.
             for lv in &mut all {
                 lv.retain(|l| !has_no_points(l) || is_empty_operand(l));
@@ -2513,9 +2525,8 @@ fn pathfinder_pieces(
                 let key = sources.len() as u64;
                 let mark = lv.iter().flat_map(|l| l.appearance.items.iter()).find(|i| is_region_mark(i)).cloned();
                 if let Some(mut top) = lv.pop() {
-                    if let Some(mark) = mark.filter(|_| !has_visible_fill(&top)) {
-                        top.appearance.items.push(mark);
-                    }
+                    let mark = mark.filter(|_| !has_visible_fill(&top));
+                    top.appearance.items.extend(mark);
                     let united = po::unite_all_with(&refs, options.precision);
                     if united.is_empty() && !parts.is_empty() {
                         collapsed.push(key);

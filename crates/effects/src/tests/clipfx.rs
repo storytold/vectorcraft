@@ -2331,6 +2331,8 @@ fn a_divide_around_a_filled_group_keeps_the_pieces_its_fill_paints_in_a_clip_reg
             f.effects.push(fx("distort.transform", json!({"moveV": 100})));
         }
     }
+    let mut two_fills = moved_fill.clone();
+    two_fills.appearance.items.extend(filled(group(5, vec![])).appearance.items.clone());
     let member = |n: Node| filled(group(5, vec![n]));
     for (what, n, kept) in [
         ("a path", member(unfilled.clone()), true),
@@ -2347,6 +2349,7 @@ fn a_divide_around_a_filled_group_keeps_the_pieces_its_fill_paints_in_a_clip_reg
         ("a group that leaves unpainted outlines out", member(with(group(6, vec![unfilled.clone()]), outline())), false),
         ("the filled group leaves unpainted outlines out", with(member(unfilled.clone()), outline()), false),
         ("a fill with an effect", moved_fill, false),
+        ("a fill with an effect under a plain one", two_fills, true),
     ] {
         let clip = around(n);
         let right = if kept { 200.0 } else { 150.0 };
