@@ -1319,6 +1319,129 @@ fn release_to_layers_sequence_and_build() {
     assert!(s.execute("layer.releaseToLayers", &json!({"id": c.0})).is_err());
 }
 
+/// Put `ids` in a group, a clip group with `clip`, whose first member then clips.
+fn grouped(s: &mut Session, ids: &[NodeId], clip: bool) -> NodeId {
+    s.edit("t", |d, _| {
+        let id = d.alloc_id();
+        Ok(d.wrap(ids, |children| Node::new(id, NodeKind::Group { children, clip }))?)
+    })
+    .unwrap()
+}
+
+/// Release to Layers refuses a group that is a clipping path, or is inside one, with no undo step:
+/// without it, the next object up would clip. The other groups of a clipping layer are released.
+#[test]
+fn release_to_layers_refuses_a_group_in_a_clipping_path() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let (a, b, art) = (rect(&mut s, 0.0), rect(&mut s, 50.0), rect(&mut s, 100.0));
+    let inner = grouped(&mut s, &[b], false);
+    let mask = grouped(&mut s, &[a, inner], false);
+    let above = grouped(&mut s, &[art], false);
+    // The mask of a clip group.
+    let clip = grouped(&mut s, &[mask, above], true);
+    let steps = undos(&s);
+    for id in [mask, inner] {
+        for build in [false, true] {
+            assert!(s.execute("layer.releaseToLayers", &json!({"id": id.0, "build": build})).is_err(), "{id:?} {build}");
+        }
+    }
+    assert_eq!((children(&s, clip), children(&s, mask), undos(&s)), (vec![mask, above], vec![a, inner], steps));
+    run(&mut s, "edit.undo", json!({}));
+    // The mask of a clipping layer.
+    s.edit("t", |d, _| {
+        d.node_mut(layer).unwrap().set_clips(true);
+        Ok(())
+    })
+    .unwrap();
+    let steps = undos(&s);
+    assert!(s.execute("layer.releaseToLayersBuild", &json!({"id": mask.0})).is_err());
+    assert_eq!((children(&s, layer), undos(&s)), (vec![mask, above], steps));
+    let new = ids(&run(&mut s, "layer.releaseToLayers", json!({"id": above.0})));
+    assert_eq!((new.len(), undos(&s)), (1, steps + 1));
+    assert_eq!((children(&s, layer), children(&s, new[0])), (vec![mask, new[0]], vec![art]));
+}
+
+/// A clip group released to layers, by Sequence or Build, leaves its clipping path an ordinary path in
+/// each new layer, and undo makes it clip again.
+#[test]
+fn releasing_a_clip_group_to_layers_leaves_no_clipping_path() {
+    for build in [false, true] {
+        let mut s = session();
+        let (mask, art) = (rect(&mut s, 0.0), rect(&mut s, 50.0));
+        let clip = grouped(&mut s, &[mask, art], true);
+        assert!(node(&s, mask).is_clipping_path());
+        let new = ids(&run(&mut s, "layer.releaseToLayers", json!({"id": clip.0, "build": build})));
+        assert_eq!(new.len(), 2);
+        let marked: Vec<bool> = new.iter().flat_map(|l| node(&s, *l).children().unwrap().to_vec()).map(|c| c.is_clipping_path()).collect();
+        assert_eq!(marked, vec![false; if build { 3 } else { 2 }]);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(node(&s, mask).is_clipping_path());
+    }
+}
+
+/// Merge Selected refuses the clipping path of a clip group or of another layer, with no undo step.
+/// The clipping path of the layer merged into stays where it is.
+#[test]
+fn merge_selected_refuses_the_clipping_path_of_another_container() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let (mask, art) = (rect(&mut s, 0.0), rect(&mut s, 50.0));
+    let clip = grouped(&mut s, &[mask, art], true);
+    let top = id(&run(&mut s, "layer.new", json!({})));
+    let steps = undos(&s);
+    let merged = |s: &mut Session, rows: [NodeId; 2]| s.execute("layer.merge", &json!({"ids": rows.map(|r| r.0)}));
+    assert!(merged(&mut s, [mask, top]).is_err());
+    assert_eq!((children(&s, clip), children(&s, top), undos(&s)), (vec![mask, art], vec![], steps));
+    merged(&mut s, [art, top]).unwrap();
+    assert_eq!((children(&s, clip), children(&s, top)), (vec![mask], vec![art]));
+    // The clip group as the clipping path of its layer.
+    s.edit("t", |d, _| {
+        d.node_mut(layer).unwrap().set_clips(true);
+        Ok(())
+    })
+    .unwrap();
+    let steps = undos(&s);
+    assert!(merged(&mut s, [clip, top]).is_err());
+    assert_eq!(undos(&s), steps);
+    merged(&mut s, [clip, layer]).unwrap();
+    assert_eq!(children(&s, layer), [clip]);
+}
+
+/// Art merged or flattened into a clipping layer from a layer below it goes above the clipping path,
+/// which goes on clipping the layer.
+#[test]
+fn merge_and_flatten_keep_the_destination_clipping_path_at_the_bottom() {
+    let mut s = session();
+    let bottom = s.doc().unwrap().doc.layers[0].id;
+    let bottom_art = rect(&mut s, 0.0);
+    let into = id(&run(&mut s, "layer.new", json!({})));
+    let (mask, art) = (rect(&mut s, 10.0), rect(&mut s, 20.0));
+    s.edit("t", |d, _| {
+        d.node_mut(into).unwrap().set_clips(true);
+        Ok(())
+    })
+    .unwrap();
+
+    let layers = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>();
+    for (command, params) in [
+        ("layer.merge", json!({"ids": [bottom.0, into.0]})),
+        ("layer.merge", json!({"ids": [bottom.0, mask.0, into.0]})),
+        ("layer.flatten", json!({"id": into.0})),
+    ] {
+        run(&mut s, command, params);
+        assert_eq!(layers(&s), [into]);
+        assert_eq!(children(&s, into), [mask, bottom_art, art]);
+        assert!(node(&s, mask).is_clipping_path());
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(layers(&s), [bottom, into]);
+        assert_eq!(children(&s, bottom), [bottom_art]);
+        assert_eq!(children(&s, into), [mask, art]);
+        assert!(node(&s, mask).is_clipping_path());
+    }
+}
+
 #[test]
 fn hide_lock_and_outline_others_and_their_all_counterparts() {
     let mut s = session();

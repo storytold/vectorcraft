@@ -11,6 +11,8 @@ mod text;
 
 pub use release::selection_has_releasable_container;
 
+use std::collections::{HashMap, HashSet};
+
 use craft_geom::{PathData, SubPath};
 use craft_pathops::addons as po;
 use serde_json::{Map, Value, json};
@@ -78,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Deep Ungroup…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{includeClipGroups?: bool (false: clipping groups, and the art inside them, stay as they are; true: they are ungrouped too and their clipping paths become plain paths), ids?: [id…] (default: the selection)} ungroup every level of the groups among the objects, as one undo step when a group goes; each object keeps the opacity of the groups it was in; from the selection, locked and hidden groups stay whole; named by `ids`, the groups it names and the groups in the groups and layers it names are ungrouped even when locked or hidden (a named layer stays), but not those on a locked artboard, and their objects become hidden or locked when a group was; locked and hidden objects stay locked or hidden and are not selected → {ids (the objects selected: those left, or with no group to take apart the selection as it was), ungrouped (groups)}",
+            "{includeClipGroups?: bool (false: clipping groups, and the art inside them, stay as they are; true: they are ungrouped too and their clipping paths become plain paths), ids?: [id…] (default: the selection)} ungroup every level of the groups among the objects, as one undo step when a group goes; each object keeps the opacity of the groups it was in; a group that is the clipping path of a clipping group or layer that stays, or is inside that path, stays whole; from the selection, locked and hidden groups stay whole; named by `ids`, the groups it names and the groups in the groups and layers it names are ungrouped even when locked or hidden (a named layer stays), but not those on a locked artboard, and their objects become hidden or locked when a group was; locked and hidden objects stay locked or hidden and are not selected → {ids (the objects selected: those left, or with no group to take apart the selection as it was), ungrouped (groups)}",
             has_selection,
             deep_ungroup
         ),
@@ -319,14 +321,24 @@ fn ungroupable(n: &Node, clips: bool) -> bool {
 /// `n` with every level of grouping Deep Ungroup takes apart removed, into `out`; `count` counts
 /// the groups. Members take on the opacity of the groups they were in, are hidden when one of them
 /// was hidden and locked when one of them was locked, and a clipping path becomes a plain path. A
-/// locked or hidden group stays whole unless `named`.
-fn flatten(n: Node, clips: bool, named: bool, out: &mut Vec<Node>, count: &mut usize) {
+/// locked or hidden group stays whole unless `named`. `left` gets the objects left of each group in
+/// `listed` that is taken apart.
+fn flatten(
+    n: Node,
+    clips: bool,
+    named: bool,
+    out: &mut Vec<Node>,
+    count: &mut usize,
+    listed: &HashSet<NodeId>,
+    left: &mut HashMap<NodeId, Vec<NodeId>>,
+) {
     if !ungroupable(&n, clips) || (!named && (n.locked || !n.visible)) {
         out.push(n);
         return;
     }
     let NodeKind::Group { children, clip } = &n.kind else { return };
     *count += 1;
+    let at = out.len();
     for c in children {
         let mut c = (**c).clone();
         if *clip {
@@ -335,24 +347,27 @@ fn flatten(n: Node, clips: bool, named: bool, out: &mut Vec<Node>, count: &mut u
         c.opacity *= n.opacity;
         c.visible &= n.visible;
         c.locked |= n.locked;
-        flatten(c, clips, named, out, count);
+        flatten(c, clips, named, out, count, listed, left);
+    }
+    if listed.contains(&n.id) {
+        left.insert(n.id, out.iter().skip(at).map(|c| c.id).collect());
     }
 }
 
 /// The outermost groups Deep Ungroup takes apart in layer `n`, its sublayers included, in paint
-/// order, leaving out those on a locked artboard.
+/// order, leaving out those on a locked artboard and those in a clipping path.
 fn groups_in_layer(d: &Document, n: &Node, clips: bool, out: &mut Vec<NodeId>) {
     let locks = d.locked_artboards();
-    fn visit(n: &Node, clips: bool, locks: &LockedArtboards, out: &mut Vec<NodeId>) {
+    fn visit(d: &Document, n: &Node, clips: bool, locks: &LockedArtboards, out: &mut Vec<NodeId>) {
         for c in n.children().into_iter().flatten() {
             if c.is_layer() {
-                visit(c, clips, locks, out);
-            } else if ungroupable(c, clips) && !locks.holds_id(c.id) {
+                visit(d, c, clips, locks, out);
+            } else if ungroupable(c, clips) && !locks.holds_id(c.id) && !release::in_clipping_mask(d, c.id) {
                 out.push(c.id);
             }
         }
     }
-    visit(n, clips, &locks, out);
+    visit(d, n, clips, &locks, out);
 }
 
 fn deep_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
@@ -378,12 +393,23 @@ fn deep_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
             _ => groups.push(id),
         }
     }
+    // The separated clipping paint that the groups and layers around these keep out of their effect
+    // bounds, and the objects left of each group in it.
+    let holders = release::clip_paint_holders(d, groups.iter().copied());
+    let listed: HashSet<NodeId> = holders
+        .iter()
+        .filter_map(|id| d.node(*id)?.clip_paint_bounds())
+        .flat_map(|bounds| bounds.paint.iter().copied())
+        .collect();
+    let mut left = HashMap::new();
     let (mut items, mut selected, mut count) = (vec![], vec![], 0);
     for id in &groups {
-        match d.node(*id).filter(|n| ungroupable(n, clips)) {
+        // The clipping path of a clipping group or layer that stays keeps its groups: without them,
+        // its first object alone would clip.
+        match d.node(*id).filter(|n| ungroupable(n, clips) && !release::in_clipping_mask(d, n.id)) {
             Some(n) => {
                 let mut out = vec![];
-                flatten(n.clone(), clips, named, &mut out, &mut count);
+                flatten(n.clone(), clips, named, &mut out, &mut count, &listed, &mut left);
                 selected.extend(out.iter().map(|n| n.id));
                 items.push((*id, out));
             }
@@ -397,6 +423,11 @@ fn deep_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         selected = s.edit("Deep Ungroup", move |d, sel| {
             d.insert_beside(items, true)?;
+            for id in holders {
+                if let Some(n) = d.node_mut(id) {
+                    release::remap_clip_paint(n, &left);
+                }
+            }
             // Members that are locked or hidden themselves keep that, and are not selected.
             let editable = d.editable();
             selected.retain(|id| editable(*id));

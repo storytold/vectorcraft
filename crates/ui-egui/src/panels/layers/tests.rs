@@ -1633,6 +1633,57 @@ fn panel_menu_collects(app: &VectorcraftApp) -> bool {
     panel_menu_collect(app).1
 }
 
+/// Whether each entry of the panel menu whose command starts with `prefix` is on, in menu order.
+fn panel_menu_on(app: &VectorcraftApp, prefix: &str) -> Vec<bool> {
+    use craft::ui::menu::PanelRow;
+    use craft::ui::runtime::commands::{CommandState, CommandStates};
+
+    let mut states = CommandStates::default();
+    controls::menu_states(app, &mut states);
+    let commands = controls::menu_rows(app).into_iter().filter_map(|r| match r {
+        PanelRow::Command(c) if c.id.starts_with(prefix) => Some(c),
+        _ => None,
+    });
+    commands.map(|c| states.get(&c).is_some_and(CommandState::is_enabled)).collect()
+}
+
+/// The Release to Layers entries of the panel menu are on for a layer and a group, and off for an object
+/// and for a group that is the clipping path of its layer. Merge Selected is on for a row and another
+/// layer, and off when the row is that clipping path or no layer is highlighted.
+#[test]
+fn release_and_merge_are_off_for_a_group_that_clips() {
+    let (mut app, [layer, sub, g, b, a, _]) = nested();
+    let highlight = |app: &mut VectorcraftApp, rows: &[NodeId]| {
+        let ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
+        app.session.execute("layer.highlight", &json!({ "ids": ids })).unwrap();
+    };
+    for (row, on) in [(layer, true), (sub, true), (g, true), (a, false)] {
+        highlight(&mut app, &[row]);
+        assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [on, on], "{row:?}");
+    }
+    let top = NodeId(app.session.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    for (rows, on) in [([g, top], true), ([a, top], true), ([a, g], false)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
+    }
+    // With the group below the other object, the sublayer clips by it.
+    app.session
+        .edit("t", |d, _| {
+            d.move_node(g, Some(sub), 0)?;
+            d.node_mut(sub).unwrap().set_clips(true);
+            Ok(())
+        })
+        .unwrap();
+    for (row, on) in [(g, false), (sub, true), (b, false)] {
+        highlight(&mut app, &[row]);
+        assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [on, on], "{row:?}");
+    }
+    for (rows, on) in [([g, top], false), ([a, top], true)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
+    }
+}
+
 /// Collect in New Layer is on for layers, sublayers, groups and objects, locked and hidden ones included. In isolation
 /// mode it is off, in the row menu and the panel menu, when the new layer would go outside the isolated art, where the
 /// panel does not list it. A ruler guide's row does not have it, and a guide highlighted with a row is left out.

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::layer::{NewLayers, row_roots, rows_param};
+use super::layer::{MAX_ROWS, NewLayers, row_roots, rows_param};
 use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, object_param, ok, switch_or};
 use crate::EngineError;
 
@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Selected",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
+            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer. A clipping path stays the bottom object of the clipping layer merged into. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
             has_doc,
             merge
         ),
@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten Artwork",
             ["Window", "Layers"],
             None,
-            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
+            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. A clipping path stays the bottom object of the clipping layer merged into. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
             has_doc,
             flatten
         ),
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. One undo step → {ids}",
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. Refused for a group that is a clipping path or is inside one, until its clipping mask is released. One undo step → {ids}",
             has_doc,
             release
         ),
@@ -230,10 +230,32 @@ fn template(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "on": on }))
 }
 
+/// Whether `id` is the clipping path of the clip group or clipping layer that holds it.
+fn is_clipping_path(d: &Document, id: NodeId) -> bool {
+    d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
+}
+
+/// Whether group `id` is a clipping path, or is inside one, in the layer holding it. Its objects going
+/// into sublayers of that layer would leave the clipping mask without them.
+fn in_clipping_path(d: &Document, id: NodeId) -> bool {
+    let layer = d.layer_containing(id);
+    d.ancestry(id).is_some_and(|chain| chain.into_iter().rev().take_while(|a| Some(*a) != layer).any(|a| is_clipping_path(d, a)))
+}
+
+/// Whether `id` is a layer or group that `layer.releaseToLayers` takes: not a group in a clipping path.
+pub fn can_release_to_layers(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(|n| match n.kind {
+        NodeKind::Layer { .. } => true,
+        NodeKind::Group { .. } => !in_clipping_path(d, id),
+        _ => false,
+    })
+}
+
 /// Move the contents of `others` (layers give their children, anything else itself; none inside
 /// another) into layer `into`, keeping the document's stacking order, then delete the emptied
 /// layers.
 fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
+    let clipping_path = d.node(into).filter(|n| n.clips()).and_then(|n| n.children()?.iter().find(|c| !c.is_ruler_guide())).map(|c| c.id);
     let listed: HashSet<NodeId> = others.iter().copied().collect();
     let own: Vec<NodeId> =
         d.node(into).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).filter(|c| !listed.contains(c)).collect()).unwrap_or_default();
@@ -255,17 +277,16 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     let mut all = std::mem::take(ch);
     all.extend(taken);
     all.sort_by(|a, b| keys.get(&a.id).cmp(&keys.get(&b.id)));
-    // Ruler guides (the merged layers' among them) stay above the art, each kind in that order.
-    all.sort_by_key(|c| c.is_ruler_guide());
+    // The clipping path stays at the bottom and ruler guides stay above the art.
+    all.sort_by_key(|c| (Some(c.id) != clipping_path, c.is_ruler_guide()));
     *ch = all;
     Ok(())
 }
 
-fn merge(s: &mut Session, p: &Value) -> Result<Value> {
+/// The layer the rows `ids` merge into and the other rows, none inside another, or why `layer.merge`
+/// does not take them.
+fn merge_plan(d: &Document, ids: Vec<NodeId>) -> Result<(NodeId, Vec<NodeId>)> {
     const C: &str = "layer.merge";
-    let ids = rows_param(s, p, C)?;
-    let st = s.doc()?;
-    let d = &st.doc;
     let mut seen = HashSet::new();
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some() && seen.insert(*id)).collect();
     if ids.len() < 2 {
@@ -291,6 +312,39 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     if others.iter().any(|o| around.contains(o)) {
         return Err(bad(C, "a layer can't be merged into its own sublayer"));
     }
+    // Without its clipping path, a clip group or clipping layer would clip by the next object up. In the
+    // target layer, the path keeps its place.
+    if others.iter().any(|o| is_clipping_path(d, *o) && d.parent_of(*o) != Some(into)) {
+        return Err(bad(C, "a clipping path stays in its layer or clip group; release the clipping mask first"));
+    }
+    Ok((into, others))
+}
+
+/// Checks whether `layer.merge` accepts the first [`MAX_ROWS`] highlighted rows in order.
+pub fn can_merge_rows(d: &Arc<Document>, ids: &[NodeId]) -> bool {
+    MERGES.with_borrow_mut(|kept| {
+        if let Some((doc, rows, merges)) = kept.as_ref()
+            && std::ptr::eq(doc.as_ptr(), Arc::as_ptr(d))
+            && rows == ids
+        {
+            return *merges;
+        }
+        let merges = merge_plan(d, ids.iter().copied().take(MAX_ROWS).collect()).is_ok();
+        *kept = Some((Arc::downgrade(d), ids.to_vec(), merges));
+        merges
+    })
+}
+
+/// Holds the last document version weakly, along with its ordered rows and merge eligibility.
+type KeptMerges = Option<(std::sync::Weak<Document>, Vec<NodeId>, bool)>;
+
+thread_local! {
+    static MERGES: std::cell::RefCell<KeptMerges> = const { std::cell::RefCell::new(None) };
+}
+
+fn merge(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = rows_param(s, p, "layer.merge")?;
+    let (into, others) = merge_plan(&s.doc()?.doc, ids)?;
     s.edit("Merge Selected", |d, sel| {
         d.keep_template_sources(&others, |d| merge_into(d, into, &others))?;
         sel.prune(d);
@@ -345,6 +399,9 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     let n = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
     let group = match n.kind {
         NodeKind::Layer { .. } => false,
+        NodeKind::Group { .. } if in_clipping_path(&st.doc, id) => {
+            return Err(bad(C, "a group in a clipping path stays whole; release the clipping mask first"));
+        }
         NodeKind::Group { .. } => true,
         _ => return Err(bad(C, "release a layer or a group")),
     };
