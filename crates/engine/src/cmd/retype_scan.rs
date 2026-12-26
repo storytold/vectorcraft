@@ -8,7 +8,7 @@
 //! the shapes in it are compared as one group instead. How far apart the letters of a word and the
 //! words of an area may be, and how a word's font is chosen, are VectorCraft's own.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::PI;
 
 use kurbo::{Affine, BezPath, Rect, Shape as _};
@@ -18,7 +18,7 @@ use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::is_plain;
 
 use super::super::{CommandSpec, Result, Session, bad, cmd};
-use super::fonts::{DEFAULT_COUNT, Hit, MAX_COUNT, Ranked, listed_faces, rank_fonts, rank_paths, ranking, script_param};
+use super::fonts::{DEFAULT_COUNT, Hit, MAX_COUNT, Ranked, RankedPieces, rank_pieces, ranking, script_param};
 use super::{Piece, selected_pieces};
 
 const C: &str = "type.retypeScan";
@@ -29,7 +29,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Scan for Words and Matching Fonts",
         [],
         None,
-        "{count?: 1..96 (default 10), installed?: bool, area?: [x0,y0,x1,y1] (document points), script?: all|roman|japanese (default all, as type.retypeFonts takes it)} where the words of the selected outlined text or of the lettering in selected readable placed images lie, and the fonts that match each: the shapes are compared as type.retypeFonts compares them, those close together on one line make a word, whose font is the one matching most of its shapes, words side by side in one font share an area, and the areas in one font make a group; words are found level or turned; a word is found when one of its shapes that is not a plain one (a rectangle, a triangle) or a filled circle matches a letter's or a digit's glyph, other matching shapes join the word beside them, and when no such word is found, any shapes that match a glyph count; with area, only the shapes whose middle lies in it are compared, as one group whose area it is, and the part of an image in it is traced at its own resolution (scaled down past 67,108,864 pixels) and at a threshold of its own, light lettering on a dark ground included; on an opaque ground, the part of one tone that holds the most of the area's edge is the ground, so an area inside a light label reads the dark letters on it, and one around the label takes the label for ink; a letter the area cuts is read whole when it ends within 16 times the area's shorter side of the area, both in the image's pixels, and the part of the image that holds it is within the pixel and tracing limits, and is left out or read in part otherwise; a letter that goes on past the area on all four sides is left out; the document does not change → {groups: [{areas: [[x0,y0,x1,y1]] (the largest first), shapes (in the group), members (those shapes by their number, from 0 in paint order, among the shapes compared), fonts: [{family, style, matched}] (the first count, ranked by the group's shapes as type.retypeFonts ranks them), more (more fonts match than count)}] (the one with the largest area first; empty when no word is found; one group, whose fonts can be empty, with area), shapes (shapes compared), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, a script that is not all, roman, japanese or null, or an area that is not four numbers with x0 < x1 and y0 < y1, is an error",
+        "{count?: 1..96 (default 10), installed?: bool, area?: [x0,y0,x1,y1] (document points), script?: all|roman|japanese (default all, as type.retypeFonts takes it)} where the words of the selected outlined text or of the lettering in selected readable placed images lie, and the fonts that match each: the shapes are compared as type.retypeFonts compares them, those close together on one line make a word, whose font is the one matching most of its shapes, words side by side in one font share an area, and the areas in one font make a group; words are found level or turned; a word is found when one of its shapes that is not a plain one (a rectangle, a triangle) or a filled circle matches a letter's or a digit's glyph, other matching shapes join the word beside them, and when no such word is found, any shapes that match a glyph count; with area, only the shapes whose middle lies in it are compared, as one group whose area it is, and the part of an image in it is traced at its own resolution (scaled down past 67,108,864 pixels) and at a threshold of its own, light lettering on a dark ground included; on an opaque ground, the part of one tone that holds the most of the area's edge is the ground, so an area inside a light label reads the dark letters on it, and one around the label takes the label for ink; a letter the area cuts is read whole when it ends within 16 times the area's shorter side of the area, both in the image's pixels, and the part of the image that holds it is within the pixel and tracing limits, and is left out or read in part otherwise; a letter that goes on past the area on all four sides is left out; the document does not change → {groups: [{areas: [[x0,y0,x1,y1]] (the largest first), shapes (in the group), members (those shapes by their number, from 0 in paint order, the letters in an image's other ink (light ones where dark ones are read first, or dark ones where light ones are) after all the others; letters of an image that touch count one each in shapes, and the part they make has one number), fonts: [{family, style, matched}] (the first count, ranked by the group's shapes as type.retypeFonts ranks them), more (more fonts match than count)}] (the one with the largest area first; empty when no word is found; one group, whose fonts can be empty, with area), shapes (shapes compared), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, a script that is not all, roman, japanese or null, or an area that is not four numbers with x0 < x1 and y0 < y1, is an error",
         super::fonts::has_searchable_text,
         retype_scan
     )]
@@ -420,8 +420,7 @@ fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         }
         None => selected_pieces(s)?,
     };
-    let (shapes, letters) = rank_paths(&pieces);
-    let (mut ranked, found) = rank_fonts(db, listed_faces(db, d, script), &shapes, &letters, script, search_installed, handed)?;
+    let RankedPieces { pieces, from, mut ranked, installed: found, limited } = rank_pieces(db, d, pieces, script, search_installed, handed, area)?;
     ranked.retain(Ranked::listed);
     ranked.sort_by(|a, b| {
         let of = |r: &Ranked| (r.hits().len(), r.hits().iter().map(|h| h.residual).sum::<f64>() / r.hits().len().max(1) as f64);
@@ -434,16 +433,18 @@ fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     };
     let fonts = group_fonts(&groups, &pieces, &ranked, count);
     let corners = |r: &Rect| json!([r.x0, r.y0, r.x1, r.y1]);
+    // A shape read as letters that touch is one member, as the search for similar fonts takes it.
+    let members = |g: &Group| g.shapes.iter().filter_map(|i| from.get(*i).copied()).collect::<BTreeSet<usize>>();
     Ok(json!({
         "groups": groups.iter().zip(fonts).map(|(g, (fonts, more))| json!({
             "areas": g.areas.iter().map(corners).collect::<Vec<_>>(),
             "shapes": g.shapes.len(),
-            "members": g.shapes,
+            "members": members(g),
             "fonts": fonts,
             "more": more,
         })).collect::<Vec<_>>(),
         "shapes": pieces.len(),
-        "truncated": truncated,
+        "truncated": truncated || limited,
         "installed": found.json(),
     }))
 }
