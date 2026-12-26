@@ -348,6 +348,29 @@ pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>
     }
 }
 
+/// The points of [`collect_points_with`] apart for each object in `n` that is mapped on its own, in the
+/// same order: an entry for the spine a blend draws along, and one for each object that is not a layer,
+/// a group, a compound path or a blend.
+pub fn points_by_member(n: &Node, symbols: &SymbolBoxes) -> Vec<Vec<Point>> {
+    let mut points = vec![];
+    match &n.kind {
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Blend { children, .. } => {
+            let spine = blend_spine(n).map(|(spine, _)| {
+                collect_path(&spine, &mut points);
+                points
+            });
+            spine.into_iter().chain(children.iter().flat_map(|c| points_by_member(c, symbols))).collect()
+        }
+        _ => {
+            collect_points_with(n, symbols, &mut points);
+            vec![points]
+        }
+    }
+}
+
 /// Every anchor and handle position of `path`.
 fn collect_path(path: &craft_geom::PathData, out: &mut Vec<Point>) {
     out.extend(path.subpaths.iter().flat_map(|sp| &sp.anchors).flat_map(|a| [a.p, a.h_in, a.h_out]));

@@ -2,8 +2,8 @@ use crate::history::Holds;
 
 use super::{
     Affine, Arc, Document, DrawnRun, EngineError, Homography, Node, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session,
-    SymbolBoxes, Value, bad, bounds_in_perspective, check_numbers, check_switches, collect_points_with, duplicate_in, finite_numbers, json,
-    matrix_param, named_id, named_ids, number_or, ok, outermost, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
+    SymbolBoxes, Value, bad, bounds_in_perspective, check_numbers, check_switches, duplicate_in, finite_numbers, json, matrix_param, named_id,
+    named_ids, number_or, ok, outermost, persp, point_param, points_by_member, project_node_with, selected_roots, str_param, switch_or,
 };
 
 // ---------- perspective grid ----------
@@ -186,19 +186,9 @@ fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, id: NodeId, h: &Homogra
     Err(EngineError::Other("the object would cross the horizon of the perspective plane".into()))
 }
 
-/// Whether `h` maps every point ([`collect_points_with`]) of each object in `n` in front of the
-/// viewer: one entry for each object that is not a layer, a group or a compound path, in order.
+/// Whether `h` maps every point of each member of `n` ([`points_by_member`]) in front of the viewer.
 fn members_in_front(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Vec<bool> {
-    match &n.kind {
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
-            children.iter().flat_map(|c| members_in_front(c, symbols, h)).collect()
-        }
-        _ => {
-            let mut points = vec![];
-            collect_points_with(n, symbols, &mut points);
-            vec![points.iter().all(|q| h.apply(*q).is_some())]
-        }
-    }
+    points_by_member(n, symbols).iter().map(|points| points.iter().all(|q| h.apply(*q).is_some())).collect()
 }
 
 /// The geometric bounds of `id`, with symbol instances measured by their art from `symbols`
