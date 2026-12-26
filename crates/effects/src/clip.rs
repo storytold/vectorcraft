@@ -1201,7 +1201,8 @@ fn warp_piece_reads<'a>(doc: &'a Document, pieces: &'a [&'a Node], under: Option
 /// writer also uses opaque overlaps to select a knockout group for pieces that mix.
 pub struct WarpSeams {
     pieces: Vec<Option<SeamPiece>>,
-    alphas: Vec<(u32, u32, Vec<u8>)>,
+    /// The width, height and alpha of each distinct image: `None` for the alpha of an opaque one.
+    alphas: Vec<(u32, u32, Option<Vec<u8>>)>,
 }
 
 /// A piece of a mesh-warped image whose pixels decide whether its overlaps show through.
@@ -1282,7 +1283,11 @@ impl WarpSeams {
                 Some(SeamPiece { triangle, to_pixels: scale * im.xf.inverse(), alpha, whole: image_reaches_outline(n) })
             })
             .collect();
-        WarpSeams { pieces, alphas }
+        let translucent = |(w, h, alpha): (u32, u32, Vec<u8>)| {
+            let opaque = alpha.len() >= w as usize * h as usize && alpha.iter().all(|a| *a == 255);
+            (w, h, (!opaque).then_some(alpha))
+        };
+        WarpSeams { pieces, alphas: alphas.into_iter().map(translucent).collect() }
     }
 
     /// Whether piece `above` (an index into the pieces) drawn over piece `below` can show the
@@ -1332,6 +1337,7 @@ impl WarpSeams {
     /// (document space) is less than opaque.
     fn translucent_near(&self, p: &SeamPiece, overlap: &[craft_geom::Point]) -> bool {
         let Some((w, h, alpha)) = self.alphas.get(p.alpha) else { return true };
+        let Some(alpha) = alpha else { return false };
         let poly: Vec<craft_geom::Point> = overlap.iter().map(|q| p.to_pixels * *q).collect();
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for q in &poly {
