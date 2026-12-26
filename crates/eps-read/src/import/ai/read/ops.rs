@@ -2363,6 +2363,16 @@ fn look_placements(
     (placed, moved)
 }
 
+/// Does `object` keep its drawn look whatever its style is: a symbol instance, which draws its symbol's art, or a compound
+/// path with effects that reshape its paths, which came from those and which the style's would replace?
+fn keeps_look(object: &Node) -> bool {
+    match object.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Compound { .. } => vectorcraft_effects::has_geometry(&object.appearance.effects),
+        _ => false,
+    }
+}
+
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
 /// with no fills or strokes, moves the outline of an object it isn't read on ([`moves_with`],
@@ -2376,9 +2386,8 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let stacked = !slot && !st.simple && st.stacked && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     // A Warp or Transforms on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_shape = image_shapes(object, st);
-    // A symbol instance draws its symbol's art: it keeps its drawn look.
     if !st.plain
-        || matches!(object.kind, NodeKind::SymbolInstance { .. })
+        || keeps_look(object)
         // The caller checks a stroke with one centered width array against a look that draws.
         || (!slot && !st.simple && !stacked && !image_shape && !st.uneven)
         || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty())
@@ -3593,6 +3602,23 @@ mod tests {
         let ends = [[Point::new(0.0, 0.24), Point::new(0.01, 0.24)], [Point::new(0.24, 0.24), Point::new(0.25, 0.24)]];
         assert!(!draws_look_outline(&object, &appearance, &look(&ends), &|_| true, true));
         assert!(draws_look_outline(&object, &appearance, &look(&[[Point::new(0.0, 0.1), Point::new(0.25, 0.1)]]), &|_| true, true));
+    }
+
+    /// A compound path that has an effect from its paths keeps its drawn look: its art style would replace the effect. One
+    /// with a shadow alone takes the style, and so does a path with either.
+    #[test]
+    fn a_compound_path_with_an_effect_of_its_paths_keeps_its_drawn_look() {
+        let compound = Node::new(NodeId(1), NodeKind::Compound { children: vec![square(2, Paint::None)], rule: Default::default() });
+        for (id, keeps) in [("distort.transform", true), ("stylize.dropShadow", false)] {
+            let params = vectorcraft_effects::default_params(id).unwrap();
+            let effect = vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            let found = [compound.clone(), Node::clone(&square(3, Paint::None))].map(|mut n| {
+                n.appearance.effects.push(effect.clone());
+                keeps_look(&n)
+            });
+            assert_eq!(found, [keeps, false], "{id}");
+        }
+        assert!(!keeps_look(&compound));
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.

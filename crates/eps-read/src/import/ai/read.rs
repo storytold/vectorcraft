@@ -1029,6 +1029,9 @@ struct Reader<'a> {
     /// How much more work this import may do on finding the areas that compound paths with type clip to
     /// ([`containers::MAX_TYPE_CUT_WORK`]).
     type_cut_work: usize,
+    /// How many more points the effects on single paths of compound paths may take or make in this import
+    /// ([`containers::MAX_RESHAPED_POINTS`]).
+    reshaped_points: usize,
     /// The drawn looks of the objects read live in the object on `%_` lines being read
     /// ([`member_looks`]).
     member_looks: member_looks::MemberLooks,
@@ -1515,6 +1518,7 @@ impl<'a> Reader<'a> {
             dash_checks: super::MAX_DASH_CHECKS,
             look_comparisons: super::brush::max_look_comparisons(),
             type_cut_work: containers::MAX_TYPE_CUT_WORK,
+            reshaped_points: containers::MAX_RESHAPED_POINTS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
             copy_checks: super::CopyChecks::ALL,

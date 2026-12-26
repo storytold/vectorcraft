@@ -34,9 +34,24 @@ struct NestedPathEffect {
 /// The note for a group with clipping paths in a compound path that an effect keeps whole ([`Reader::holds_grouped_clip`]).
 const GROUP_NOT_CLIPPED: &str = "some groups with clipping paths in a compound path don't clip, because an effect applies to the whole group";
 
-/// The note for a compound path in another whose effect goes to each of its paths ([`finish_nested_path_effects`]).
+/// The note for one whose effects would have too many copies ([`Reader::take_grouped_clips`]).
+const GROUP_EFFECTS_NOT_COPIED: &str =
+    "some groups with clipping paths in a compound path don't clip, because their effects on each object are more than can be read";
+
+/// The note for a compound path in another whose effect goes to each of its paths ([`Reader::finish_nested_path_effects`]).
 const NESTED_PATHS_RESHAPED_APART: &str =
     "some effects on compound paths in other compound paths reshape each path on its own instead of all of them together";
+
+/// The note for effects on some paths of a compound path that aren't applied ([`Reader::reshape_path`]).
+const PATH_EFFECTS_LEFT_OUT: &str =
+    "some effects on single paths of compound paths were left out, because they make too many points or can't be applied in full";
+
+/// The note for a pattern or stroke that an effect on one path of a compound path changes too.
+const PATH_PAINT_LEFT: &str =
+    "some effects on single paths of compound paths reshape the path, but don't move its patterns or scale its strokes along";
+
+/// Most points that effects on single paths of compound paths take or make in one import ([`Reader::reshaped_points`]).
+pub(super) const MAX_RESHAPED_POINTS: usize = 1 << 22;
 
 /// The note for a text frame whose transparency can't be kept apart from its text's.
 const FRAME_TRANSPARENCY: &str =
@@ -397,7 +412,7 @@ impl<'a> Reader<'a> {
         if copied > 0 {
             let read = self.nodes.saturating_add(copied.saturating_mul(ungrouped_count(&k)));
             if read > MAX_NODES {
-                self.warn(GROUP_NOT_CLIPPED);
+                self.warn(GROUP_EFFECTS_NOT_COPIED);
                 out.push(k);
                 return;
             }
@@ -982,10 +997,91 @@ impl<'a> Reader<'a> {
         (out, slots)
     }
 
+    /// Move the effects of the paths of `compound` to where they show. A compound path of the document draws its paths' own
+    /// geometry and applies only its own effects. It takes the ones that reshape all its paths alike ([`common_geometry`]).
+    /// The others that reshape a path are applied to that path's geometry, and the paint that `compound` has from the path
+    /// goes with it. A warning when an effect that reshaped several paths together now reshapes each on its own.
     fn finish_nested_path_effects(&mut self, compound: &mut Node, nested_paths: &NestedPathEffects) {
-        if finish_nested_path_effects(compound, nested_paths) {
-            self.warn(NESTED_PATHS_RESHAPED_APART);
+        if nested_paths.is_empty() {
+            return;
         }
+        let look = compound.appearance.clone();
+        let NodeKind::Compound { children, .. } = &mut compound.kind else { return };
+        let common = common_geometry(children, nested_paths);
+        // As [`Self::compound`] takes the paint: a path on `%_` lines comes last.
+        let gives_paint = |c: &Node| is_path(c) && c.appearance == look;
+        let drawn = children.iter().rposition(|c| gives_paint(c) && !self.hidden_ids.contains(&c.id));
+        let painted_by = drawn.or_else(|| children.iter().rposition(|c| gives_paint(c)));
+        let mut paint_moves = vec![];
+        for (i, child) in children.iter_mut().enumerate().filter(|(_, c)| is_path(c)) {
+            let Some(NestedPathEffect { own, reshapes_together, .. }) = nested_paths.get(&child.id) else { continue };
+            // The paint is the one of the compound path that the path was in, which the path's own effects don't move.
+            self.reshape_path(child, own);
+            let shared = child.appearance.clone();
+            let apart = shared.effects.iter().filter(|e| is_geometry(e)).count().saturating_sub(common.len());
+            if apart == 0 {
+                continue;
+            }
+            if *reshapes_together {
+                self.warn(NESTED_PATHS_RESHAPED_APART);
+            }
+            let end = shared.effects.iter().enumerate().filter(|(_, e)| is_geometry(e)).nth(apart).map(|(end, _)| end);
+            let effects = shared.effects.get(..end.unwrap_or(shared.effects.len())).unwrap_or_default();
+            let moves = self.reshape_path(child, effects);
+            if painted_by == Some(i) {
+                if reshapes_paint(effects, &look) {
+                    self.warn(PATH_PAINT_LEFT);
+                }
+                paint_moves = moves;
+            }
+        }
+        take_path_effects(children, &look.effects, nested_paths);
+        set_geometry(&mut compound.appearance, &common);
+        for carry in paint_moves {
+            if carry.moves(&compound.appearance) {
+                carry.apply(&mut compound.appearance);
+            }
+        }
+    }
+
+    /// Apply the visible ones of `effects` that reshape paths to the geometry of path `n` → how its gradients follow each. The
+    /// points that each takes or makes count toward [`Reader::reshaped_points`]. The first one past their limit, or that can't
+    /// be applied in full, is left out with those after it, with a warning, and so are all later ones of the import.
+    fn reshape_path(&mut self, n: &mut Arc<Node>, effects: &[Effect]) -> Vec<vectorcraft_effects::Carry> {
+        let NodeKind::Path { path, .. } = &n.kind else { return vec![] };
+        if !vectorcraft_effects::has_geometry(effects) {
+            return vec![];
+        }
+        let context = vectorcraft_effects::GeomContext::of(n);
+        let (mut shape, mut moves) = (path.clone(), vec![]);
+        // The effects that don't reshape the path, such as a shadow, can count in the place an effect after them works from.
+        let mut step = vec![];
+        for e in effects.iter().filter(|e| e.visible) {
+            step.push(e.clone());
+            if !is_geometry(e) {
+                continue;
+            }
+            let Some(bounds) = shape.bounds() else { break };
+            let before = shape.anchor_count();
+            let apply = || vectorcraft_effects::apply_geometry_carrying(&step, &shape, bounds, &context);
+            let made = (before <= self.reshaped_points).then(|| vectorcraft_effects::try_whole_effects(apply).ok()).flatten();
+            let left = made.as_ref().and_then(|(made, _)| self.reshaped_points.checked_sub(made.anchor_count().max(before)));
+            self.reshaped_points = left.unwrap_or(0);
+            let Some((made, carry)) = made.filter(|_| left.is_some()) else {
+                self.warn(PATH_EFFECTS_LEFT_OUT);
+                break;
+            };
+            shape = made;
+            moves.push(carry);
+            step.pop();
+        }
+        if let NodeKind::Path { path, live, .. } = &mut Arc::make_mut(n).kind
+            && *path != shape
+        {
+            *path = shape;
+            *live = None;
+        }
+        moves
     }
 
     /// The state after the end (`Q`) of a clipping group that `gs` was in force before, with whether that
@@ -3875,41 +3971,63 @@ fn reshapes_around_bounds(effect: &Effect) -> bool {
     let default = |key, value| effect.params.get(key).and_then(serde_json::Value::as_f64).unwrap_or(value) == value;
     effect.id != "distort.transform"
         || ![("scaleH", 100.0), ("scaleV", 100.0), ("rotate", 0.0), ("copies", 0.0)].into_iter().all(|(key, value)| default(key, value))
-        || ["reflectX", "reflectY"].into_iter().any(|key| effect.params.get(key).and_then(serde_json::Value::as_bool) == Some(true))
+        || ["reflectX", "reflectY", "random"].into_iter().any(|key| effect.params.get(key).and_then(serde_json::Value::as_bool) == Some(true))
 }
 
-/// Restore each path's own effects before the ones it inherited. The compound path can reshape a single path or paths
-/// from the same enclosing compound. Effects applied by the compound path are removed from each path's matching suffix.
-/// Returns whether a nested compound path's effect reshapes its paths separately.
-fn finish_nested_path_effects(compound: &mut Node, nested_paths: &NestedPathEffects) -> bool {
-    if nested_paths.is_empty() {
-        return false;
-    }
-    let NodeKind::Compound { children, .. } = &mut compound.kind else { return false };
-    let geometry = |e: &Effect| vectorcraft_effects::is_geometry(&e.id);
-    let appearance = compound.appearance.clone();
-    let outer = &appearance.effects;
+/// Does `e` reshape paths, when it is visible?
+fn is_geometry(e: &Effect) -> bool {
+    vectorcraft_effects::is_geometry(&e.id)
+}
+
+/// The last effects in the appearances of the paths in `children`, the members of a compound path, that reshape every path in
+/// the same way, whether they apply to each path or to all of them together: those of a single path, those of the one
+/// compound path that all the paths were in, and others that don't depend on the bounds of what they reshape.
+fn common_geometry(children: &[Arc<Node>], nested_paths: &NestedPathEffects) -> Vec<Effect> {
     let mut paths = children.iter().filter(|c| is_path(c));
-    let source = |id| nested_paths.get(&id).and_then(|path| path.source);
-    let first = paths.next().and_then(|c| source(c.id));
-    let keep_geometry = paths.all(|c| first.is_some() && source(c.id) == first);
-    if !keep_geometry && outer.iter().any(geometry) {
-        compound.appearance.effects.retain(|e| !geometry(e));
+    let Some(first) = paths.next() else { return vec![] };
+    let others: Vec<_> = paths.collect();
+    let mut common: Vec<&Effect> = first.appearance.effects.iter().filter(|e| is_geometry(e)).rev().collect();
+    let source = |n: &Node| nested_paths.get(&n.id).and_then(|path| path.source);
+    if !others.is_empty() && (source(first).is_none() || others.iter().any(|c| source(c) != source(first))) {
+        let anywhere = common.iter().take_while(|e| !reshapes_around_bounds(e)).count();
+        common.truncate(anywhere);
+        for c in others {
+            let effects = c.appearance.effects.iter().filter(|e| is_geometry(e)).rev();
+            let same = common.iter().zip(effects).take_while(|(a, b)| **a == *b).count();
+            common.truncate(same);
+        }
     }
+    common.into_iter().rev().cloned().collect()
+}
+
+/// Give `appearance`, a compound path's, the effects `geometry` in place of its own that reshape paths. It has the last ones
+/// of them already, or more before those, or none.
+fn set_geometry(appearance: &mut Shared<Appearance>, geometry: &[Effect]) {
+    let own = appearance.effects.iter().filter(|e| is_geometry(e)).count();
+    if own > geometry.len() {
+        let mut extra = own - geometry.len();
+        appearance.effects.retain(|e| {
+            let drop = extra > 0 && is_geometry(e);
+            extra -= usize::from(drop);
+            !drop
+        });
+    } else if let Some(missing) = geometry.get(..geometry.len() - own).filter(|missing| !missing.is_empty()) {
+        appearance.effects.splice(0..0, missing.iter().cloned());
+    }
+}
+
+/// Take the effects that the compound path has (`outer`) or that reshape paths off the paths in `children`, its members,
+/// after putting back those that a path had before it took its compound path's. Neighbors with equal appearances share the
+/// new one.
+fn take_path_effects(children: &mut [Arc<Node>], outer: &[Effect], nested_paths: &NestedPathEffects) {
     let mut last: Option<(Shared<Appearance>, Shared<Appearance>)> = None;
-    let mut reshaped_apart = false;
     for child in children {
-        let Some(NestedPathEffect { own, reshapes_together, .. }) = nested_paths.get(&child.id) else { continue };
-        reshaped_apart |= !keep_geometry && *reshapes_together;
+        let Some(NestedPathEffect { own, .. }) = nested_paths.get(&child.id) else { continue };
         let appearance = &child.appearance;
         let inherited = &appearance.effects;
         let count = own.len() + inherited.len();
         let before_outer = count.checked_sub(outer.len()).filter(|kept| own.iter().chain(inherited).skip(*kept).eq(outer));
-        let effects = own
-            .iter()
-            .chain(inherited)
-            .enumerate()
-            .filter_map(|(i, e)| (i < before_outer.unwrap_or(count) || (!keep_geometry && geometry(e))).then_some(e));
+        let effects = own.iter().chain(inherited).take(before_outer.unwrap_or(count)).filter(|e| !is_geometry(e));
         if effects.clone().eq(inherited) {
             continue;
         }
@@ -3925,7 +4043,15 @@ fn finish_nested_path_effects(compound: &mut Node, nested_paths: &NestedPathEffe
         last = Some((appearance.clone(), updated.clone()));
         Arc::make_mut(child).appearance = updated;
     }
-    reshaped_apart
+}
+
+/// Do `effects` change more of `look` than the shape of what it paints: patterns that move along, or strokes that scale?
+fn reshapes_paint(effects: &[Effect], look: &Appearance) -> bool {
+    let on = |e: &Effect, key: &str| e.params.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+    let has_pattern = look.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }));
+    let has_stroke = look.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(_)));
+    let changes = |e: &Effect| (has_pattern && on(e, "patterns")) || (has_stroke && on(e, "strokes") && reshapes_around_bounds(e));
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && changes(e))
 }
 
 /// Is `n` opaque, with no transparency or opacity mask of its own?
@@ -4731,11 +4857,116 @@ mod tests {
 
         let (outer, _) = reader.end_compound(vec![inner, painted_path], &gs, false, false).unwrap();
         let outer = outer.unwrap();
-        assert!(outer.appearance.effects.is_empty());
-        let children = outer.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(&children[0].appearance.effects, effects);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(&outer), (0, vec![(0, 50.0), (0, 0.0)]));
+        assert_eq!(drawn_at(&outer, [20.0, 60.0, 100.0]), [true, true, false]);
+    }
+
+    /// How many effects compound path `n` has, and for each of its paths how many it has and its left edge.
+    fn effects_and_places(n: &Node) -> (usize, Vec<(usize, f64)>) {
+        let paths = n.children().unwrap().iter().map(|c| (c.appearance.effects.len(), c.path_data().unwrap().bounds().unwrap().x0));
+        (n.appearance.effects.len(), paths.collect())
+    }
+
+    /// Whether `n` is drawn at each of `xs`, 20 pt down, on the canvas. An export draws it there too.
+    #[track_caller]
+    fn drawn_at<const N: usize>(n: &Node, xs: [f64; N]) -> [bool; N] {
+        let mut doc = vectorcraft_doc::Document::new(200.0, 50.0);
+        let mut n = n.clone();
+        n.id = doc.alloc_id();
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(n));
+        let at = |doc: &vectorcraft_doc::Document| {
+            let drawn = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(0.0, 0.0, 200.0, 50.0), 1.0, false);
+            let pixels = drawn.pixels.as_chunks::<4>().0;
+            xs.map(|x| pixels[20 * drawn.width as usize + x as usize][3] > 128)
+        };
+        let canvas = at(&doc);
+        if let Some(baked) = vectorcraft_effects::bake_document(&doc) {
+            let exported = at(&baked);
+            assert_eq!(canvas, exported, "the canvas and an export");
+        }
+        canvas
+    }
+
+    /// The fill of a compound path shows the effects of its paths: those that all of them have on the compound path, the
+    /// others in the geometry of the path that has them, also where each path has the same one around its own center.
+    #[test]
+    fn a_compound_path_draws_the_effects_that_some_of_its_paths_have() {
+        let (inner, plain) = nested_compound_with_effect();
+        let moved = inner.appearance.effects[0].clone();
+        let narrowed = Effect { params: serde_json::json!({"scaleH": 50}), ..moved.clone() };
+        let path = |id, x: f64, effects: &[&Effect]| {
+            let mut n = plain.clone();
+            n.id = NodeId(id);
+            let rect = craft_geom::Rect::new(x, 0.0, x + 40.0, 40.0);
+            n.kind = Node::path(n.id, craft_geom::shapes::rectangle(rect), Default::default()).kind;
+            n.appearance.effects = effects.iter().copied().cloned().collect();
+            n
+        };
+        type Case = (Vec<Node>, [bool; 4]);
+        let cases: [Case; 6] = [
+            (vec![path(911, 0.0, &[&moved]), path(912, 100.0, &[])], [false, true, true, false]),
+            (vec![path(911, 0.0, &[]), path(912, 100.0, &[&moved])], [true, false, false, true]),
+            (vec![path(911, 0.0, &[&moved]), path(912, 100.0, &[&moved])], [false, true, false, true]),
+            (vec![inner.clone(), path(912, 100.0, &[])], [false, true, true, false]),
+            (vec![path(911, 100.0, &[]), inner.clone()], [false, true, true, false]),
+            // Together they would be narrowed toward the middle, and drawn at none of these points.
+            (vec![path(911, 0.0, &[&narrowed]), path(912, 100.0, &[&narrowed])], [true, false, true, false]),
+        ];
+        for (i, (kids, expected)) in cases.into_iter().enumerate() {
+            let mut reader = Reader::new(&[]);
+            let (outer, _) = reader.end_compound(kids, &GState::default(), false, false).unwrap();
+            assert_eq!(drawn_at(&outer.unwrap(), [20.0, 70.0, 120.0, 170.0]), expected, "case {i}");
+            assert_eq!(reader.warnings, Vec::<String>::new(), "case {i}");
+        }
+    }
+
+    /// The gradient that a compound path has from a path moves with the path. A pattern stays, with a warning.
+    #[test]
+    fn the_paint_of_a_compound_path_follows_the_path_that_it_is_from() {
+        use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientPaint};
+        let (inner, plain) = nested_compound_with_effect();
+        let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(40.0, 0.0), aspect: 1.0, focal: None };
+        let mut last = plain.clone();
+        last.id = NodeId(904);
+        last.appearance.effects.clone_from(&inner.appearance.effects);
+        last.appearance.effects[0].params = serde_json::json!({"moveH": 50, "patterns": true});
+        last.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::default()) })));
+        let mut reader = Reader::new(&[]);
+        let (outer, _) = reader.end_compound(vec![plain.clone(), last.clone()], &GState::default(), false, false).unwrap();
+        let outer = outer.unwrap();
+        let Paint::Gradient(gradient) = outer.appearance.fill_paint() else { panic!("{:?}", outer.appearance) };
+        assert_eq!(gradient.geom.map(|g| (g.start.x, g.end.x)), Some((50.0, 90.0)));
+        assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
+
+        last.appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY });
+        let _ = reader.end_compound(vec![plain, last], &GState::default(), false, false).unwrap();
+        assert_eq!(reader.warnings, [PATH_PAINT_LEFT]);
+    }
+
+    /// Effects on single paths stop where they would take or make more points than an import may. The paths then keep their
+    /// geometry, with a warning.
+    #[test]
+    fn effects_on_single_paths_of_compound_paths_stay_within_the_points_of_an_import() {
+        let (inner, direct) = nested_compound_with_effect();
+        for (points, places, warnings) in [(4, [50.0, 0.0], &[][..]), (3, [0.0, 0.0], &[PATH_EFFECTS_LEFT_OUT][..])] {
+            let mut reader = Reader::new(&[]);
+            reader.reshaped_points = points;
+            let (outer, _) = reader.end_compound(vec![inner.clone(), direct.clone()], &GState::default(), false, false).unwrap();
+            assert_eq!(effects_and_places(&outer.unwrap()), (0, places.map(|x| (0, x)).to_vec()));
+            assert_eq!(reader.reshaped_points, 0);
+            assert_eq!(reader.warnings.as_slice(), warnings);
+        }
+        // Each effect of a path counts.
+        let mut twice = inner;
+        let effect = twice.appearance.effects[0].clone();
+        twice.appearance.effects.push(effect);
+        for (points, place, warned) in [(8, 100.0, false), (7, 50.0, true)] {
+            let mut reader = Reader::new(&[]);
+            reader.reshaped_points = points;
+            let (outer, _) = reader.end_compound(vec![twice.clone(), direct.clone()], &GState::default(), false, false).unwrap();
+            assert_eq!(effects_and_places(&outer.unwrap()), (0, vec![(0, place), (0, 0.0)]));
+            assert_eq!(reader.warnings.len(), usize::from(warned), "{:?}", reader.warnings);
+        }
     }
 
     #[test]
@@ -4788,15 +5019,14 @@ mod tests {
 
         let (_, fill) = reader.end_compound(vec![inner, direct], &gs, true, false).unwrap();
         let fill = fill.unwrap();
-        assert!(fill.appearance.effects.is_empty());
-        let children = fill.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(&children[0].appearance.effects, effects);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(&fill), (0, vec![(0, 50.0), (0, 0.0)]));
+        assert_eq!(drawn_at(&fill, [20.0, 60.0, 100.0]), [true, true, false]);
     }
 
+    /// Several clipping paths joined into one keep an effect that all of them have on it, and one that some of them have in
+    /// those paths' geometry.
     #[test]
-    fn a_clip_union_keeps_geometry_effects_on_paths_from_different_sources() {
+    fn a_clip_union_applies_the_effects_of_paths_from_different_sources() {
         let (mut inner, mut direct) = nested_compound_with_effect();
         inner.appearance.items.clear();
         direct.appearance.items.clear();
@@ -4809,43 +5039,43 @@ mod tests {
         let (nodes, clipping) = reader.clip_union(vec![inner.clone(), shifted], &[0, 1]).unwrap();
         assert!(clipping);
         assert_eq!(nodes.len(), 1);
-        assert!(nodes[0].appearance.effects.is_empty());
-        let children = nodes[0].children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(&children[0].appearance.effects, effects);
-        assert_eq!(&children[1].appearance.effects, effects);
+        assert_eq!(&nodes[0].appearance.effects, effects);
+        assert_eq!(effects_and_places(&nodes[0]), (1, vec![(0, 0.0), (0, 0.0)]));
 
         let (nodes, clipping) = reader.clip_union(vec![inner, direct], &[0, 1]).unwrap();
         assert!(clipping);
         assert_eq!(nodes.len(), 1);
-        assert!(nodes[0].appearance.effects.is_empty());
-        let children = nodes[0].children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(&children[0].appearance.effects, effects);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(&nodes[0]), (0, vec![(0, 50.0), (0, 0.0)]));
+    }
+
+    /// Several clipping paths joined into one are isolated when all of them are.
+    #[test]
+    fn a_clip_union_is_isolated_when_all_its_paths_are() {
+        let (_, path) = nested_compound_with_effect();
+        for (isolated, expected) in [([true, true], true), ([true, false], false), ([false, false], false)] {
+            let kids = isolated.map(|isolate| {
+                let mut n = path.clone();
+                n.isolate = isolate;
+                n
+            });
+            let (nodes, clipping) = Reader::new(&[]).clip_union(kids.to_vec(), &[0, 1]).unwrap();
+            assert_eq!((nodes[0].isolate, clipping), (expected, true), "{isolated:?}");
+        }
     }
 
     #[test]
     fn a_path_keeps_its_effect_through_three_compound_levels() {
         let (inner, direct) = nested_compound_with_effect();
-        let effects = inner.appearance.effects.clone();
         let mut reader = Reader::new(&[]);
         let gs = GState::default();
 
         let (middle, _) = reader.end_compound(vec![inner, direct], &gs, false, false).unwrap();
         let middle = middle.unwrap();
-        assert!(middle.appearance.effects.is_empty());
-        let children = middle.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].appearance.effects, effects);
+        let moved_once = (0, vec![(0, 50.0), (0, 0.0)]);
+        assert_eq!(effects_and_places(&middle), moved_once);
 
         let (outer, _) = reader.end_compound(vec![middle], &gs, false, false).unwrap();
-        let outer = outer.unwrap();
-        assert!(outer.appearance.effects.is_empty());
-        let children = outer.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].appearance.effects, effects);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(&outer.unwrap()), moved_once);
     }
 
     #[test]
@@ -4853,27 +5083,22 @@ mod tests {
         let (mut inner, mut direct) = nested_compound_with_effect();
         let inherited = inner.appearance.effects[0].clone();
         let own = Effect { params: serde_json::json!({"moveH": 25}), ..inherited.clone() };
-        Arc::make_mut(&mut inner.children_mut().unwrap()[0]).appearance.effects.push(own.clone());
+        Arc::make_mut(&mut inner.children_mut().unwrap()[0]).appearance.effects.push(own);
         let mut reader = Reader::new(&[]);
         let gs = GState::default();
 
         let (outer, _) = reader.end_compound(vec![inner.clone()], &gs, false, false).unwrap();
         let outer = outer.unwrap();
-        assert_eq!(outer.appearance.effects.as_slice(), std::slice::from_ref(&inherited));
-        let children = outer.children().unwrap();
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].appearance.effects.as_slice(), std::slice::from_ref(&own));
+        assert_eq!(outer.appearance.effects, [inherited]);
+        assert_eq!(effects_and_places(&outer), (1, vec![(0, 25.0)]));
+        assert_eq!(drawn_at(&outer, [20.0, 60.0, 100.0]), [false, false, true]);
 
         inner.appearance.items.clear();
         direct.appearance.items.clear();
         let (nodes, clipping) = reader.clip_union(vec![inner, direct], &[0, 1]).unwrap();
         assert!(clipping);
         let [outer] = nodes.as_slice() else { panic!("expected one compound clip") };
-        assert!(outer.appearance.effects.is_empty());
-        let children = outer.children().unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].appearance.effects, [own, inherited]);
-        assert!(children[1].appearance.effects.is_empty());
+        assert_eq!(effects_and_places(outer), (0, vec![(0, 75.0), (0, 0.0)]));
     }
 
     #[test]
@@ -4895,11 +5120,11 @@ mod tests {
     }
 
     /// A path right in a compound path has none of the effects that the compound path takes from it, so each is applied
-    /// once. One that the compound path doesn't have stays on the path, and so does one before those it has.
+    /// once. One that the compound path doesn't have is in the path's geometry, and so is one before those it has.
     #[test]
     fn a_path_and_its_compound_path_do_not_both_have_an_effect() {
-        // The members, the compound path's own effects, and those each path keeps.
-        type Case<'a> = (Vec<Node>, &'a [Effect], &'a [&'a [Effect]]);
+        // The members, the compound path's own effects, the left edge of each path, and where the fill is drawn.
+        type Case<'a> = (Vec<Node>, &'a [Effect], &'a [f64], [bool; 3]);
         let (inner, plain) = nested_compound_with_effect();
         let shared = inner.appearance.effects[0].clone();
         let own = Effect { params: serde_json::json!({"moveH": 25}), ..shared.clone() };
@@ -4915,19 +5140,19 @@ mod tests {
         let both = [own.clone(), shared.clone()];
         let shared = std::slice::from_ref(&shared);
         let cases: [Case<'_>; 5] = [
-            (vec![with(shared)], shared, &[&[]]),
-            (vec![with(shared), other.clone()], &[], &[shared, &[]]),
+            (vec![with(shared)], shared, &[0.0], [false, true, false]),
+            (vec![with(shared), other.clone()], &[], &[50.0, 0.0], [true, true, false]),
             // The effect of the last path doesn't reshape the first one.
-            (vec![other, with(shared)], &[], &[&[], shared]),
-            (vec![with(&both), last.clone()], &[], &[&both, shared]),
-            (vec![with(shared), last], &[], &[shared, shared]),
+            (vec![other, with(shared)], &[], &[0.0, 50.0], [true, true, false]),
+            (vec![with(&both), last.clone()], shared, &[25.0, 0.0], [false, true, true]),
+            (vec![with(shared), last], shared, &[0.0, 0.0], [false, true, false]),
         ];
-        for (kids, outer_effects, kept) in cases {
+        for (kids, outer_effects, places, drawn) in cases {
             let (outer, _) = Reader::new(&[]).end_compound(kids, &GState::default(), false, false).unwrap();
             let outer = outer.unwrap();
             assert_eq!(outer.appearance.effects.as_slice(), outer_effects);
-            let effects: Vec<_> = outer.children().unwrap().iter().map(|n| n.appearance.effects.as_slice()).collect();
-            assert_eq!(effects.as_slice(), kept);
+            assert_eq!(effects_and_places(&outer), (outer_effects.len(), places.iter().map(|x| (0, *x)).collect()));
+            assert_eq!(drawn_at(&outer, [20.0, 60.0, 100.0]), drawn);
         }
     }
 
@@ -5035,7 +5260,7 @@ mod tests {
         full.clip_fills.insert(NodeId(921));
         full.nodes = MAX_NODES - 1;
         assert_eq!(full.with_grouped_clips(vec![moved], vec![]).0.len(), 1);
-        assert_eq!((full.nodes, full.warnings.as_slice()), (MAX_NODES - 1, [GROUP_NOT_CLIPPED.to_string()].as_slice()));
+        assert_eq!((full.nodes, full.warnings.as_slice()), (MAX_NODES - 1, [GROUP_EFFECTS_NOT_COPIED.to_string()].as_slice()));
         let (kids, _) = reader.with_grouped_clips(vec![scaled], vec![]);
         assert!(matches!(kids.as_slice(), [n] if matches!(n.kind, NodeKind::Group { clip: true, .. })), "{kids:?}");
         assert_eq!(reader.warnings, [GROUP_NOT_CLIPPED]);
