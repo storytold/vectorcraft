@@ -1493,6 +1493,19 @@ fn a_members_weightless_stroke_that_draws_takes_its_own_scale_before_its_groups_
     }
 }
 
+/// A stroke of no weight that draws through a Rasterize on white is art below the fill over it.
+/// With a transparent Rasterize it draws nothing, and no row has art below it.
+#[test]
+fn a_weightless_stroke_that_draws_is_art_below_the_fill_over_it() {
+    for (background, first_over_art) in [("white", 1), ("transparent", 2)] {
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        stroke.stroke_mut().unwrap().effects = vec![effect("rasterize", serde_json::json!({"background": background}))];
+        let mut n = square_at_100();
+        n.appearance.items = vec![stroke.items.pop().unwrap(), AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+        assert_eq!(crate::over_art_without_frame(&n), first_over_art, "{background}");
+    }
+}
+
 /// A member inside a plain group inside the group takes its own effects first too.
 #[test]
 fn a_member_of_a_plain_nested_group_takes_its_own_effects_first() {
