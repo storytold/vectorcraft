@@ -441,10 +441,11 @@ impl Renderer {
         brush_fx::path_cull_bounds(symbols, a, || {
             let b = k.geometric()?;
             let bp = k.path.clone();
-            Some(a.appearance.stroked_bounds_by(b, |s| {
+            let shaped = |s: &vectorcraft_doc::StrokeLayer| {
                 let tips = k.tips(s);
                 s.bounds_with_tips(&bp, b, tips)
-            }))
+            };
+            Some(a.appearance.stroked_bounds_by(b, || BezPath::clone(&bp), shaped))
         })
     }
 

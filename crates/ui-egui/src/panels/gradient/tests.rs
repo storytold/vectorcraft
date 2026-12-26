@@ -25,6 +25,24 @@ fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     assert!(rig.number("Distance").is_some());
 }
 
+/// An outward contour offers round and sharp corners, and an inward one, which has the same corners
+/// either way, neither. The choice is kept while the ramp runs inward.
+#[test]
+fn only_an_outward_contour_offers_its_corners() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "contour"}})));
+    assert!(rig.fixture.by_label("Sharp Corners").is_none());
+    rig.click("Outward");
+    let on = |rig: &Rig, label: &str| rig.fixture.tree().toggled_of(rig.target(label).node);
+    assert_eq!((on(&rig, "Round Corners"), on(&rig, "Sharp Corners")), (Some(Mixed::Same(true)), Some(Mixed::Same(false))));
+    rig.click("Sharp Corners");
+    let corners = |rig: &Rig| current(&rig.app()).unwrap().contour().unwrap().corners;
+    assert_eq!(corners(&rig), ContourCorners::Sharp);
+    assert_eq!(on(&rig, "Sharp Corners"), Some(Mixed::Same(true)));
+    rig.click("Inward");
+    assert!(rig.fixture.by_label("Sharp Corners").is_none());
+    assert_eq!(corners(&rig), ContourCorners::Sharp);
+}
+
 /// With Show Contour Gradient Type off, art that already has a contour gradient still shows its
 /// type and settings, and the type leaves the row once the art has another one.
 #[test]

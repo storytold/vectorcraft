@@ -6,6 +6,7 @@ use super::{
     base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
+use vectorcraft_doc::contour_corners::region_box;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
@@ -890,7 +891,7 @@ impl Writer<'_> {
                     && let Ok(region) = craft_pathops::try_normalize(&outline, rule)
                 {
                     if let Some(shape) = region.bounds().filter(|s| s.width() > 0.0 && s.height() > 0.0) {
-                        self.clear_contour_bounds(contour.bounds(shape));
+                        self.clear_contour_bounds(region_box(contour, shape, &region));
                     }
                 } else {
                     self.clear_contour_path(&outline, rule);
@@ -974,6 +975,9 @@ impl Writer<'_> {
         .ok()
         .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
         self.warn("contour gradients are exported as raster images");
+        if raster.is_reduced {
+            self.warn(vectorcraft_effects::contour::ContourRaster::REDUCED_WARNING);
+        }
         self.note_gradient_paint(g);
         let href = self.blob_href(&ImageBlob::new("image/png", png));
         let [x, y, w, h, tr] = self.contour_rect(raster.bounds);

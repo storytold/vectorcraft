@@ -4618,7 +4618,7 @@ fn a_marquee_follows_the_letters_of_turned_type() {
 fn outward_contour(distance: f64) -> Paint {
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
     let ramp = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-    let contour = Some(ContourGradient { distance, direction: ContourDirection::Outward });
+    let contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
     Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(ramp) }))
 }
 

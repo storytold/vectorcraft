@@ -343,8 +343,11 @@ pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f6
 pub(crate) enum PaintExtent {
     None,
     Solid,
-    /// The bits of how far it grows past an edge ([`Paint::contour_outset`]).
-    Gradient(u64),
+    /// The contour's outset bits and whether it paints sharp corners.
+    Gradient {
+        outset_bits: u64,
+        sharp: bool,
+    },
     /// The pattern's name: 9-slice guides place an object whose pattern draws symbol art in one piece.
     Pattern(String),
 }
@@ -354,7 +357,10 @@ impl PaintExtent {
         match paint {
             Paint::None => PaintExtent::None,
             Paint::Solid { .. } => PaintExtent::Solid,
-            Paint::Gradient(_) => PaintExtent::Gradient(paint.contour_outset().to_bits()),
+            Paint::Gradient(_) => {
+                let (outset, sharp) = paint.contour().map_or((0.0, false), |contour| (contour.outset(), contour.is_sharp()));
+                PaintExtent::Gradient { outset_bits: outset.to_bits(), sharp }
+            }
             Paint::Pattern { pattern, .. } => PaintExtent::Pattern(pattern.clone()),
         }
     }

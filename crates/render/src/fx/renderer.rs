@@ -253,7 +253,7 @@ impl Renderer {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
-                self.stats.contour_fallbacks += e.contour_fallbacks;
+                self.stats.add_contours(e.contours);
                 e.failed.count_again();
                 if e.lobe_fallback {
                     note_lobe_fallback();
@@ -353,7 +353,7 @@ impl Renderer {
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
                 let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
                 let before = self.stats.moved;
-                let fallbacks = self.stats.contour_fallbacks;
+                let contours = self.stats.contours();
                 let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
                 let band_fallbacks = rasterize_band_fallbacks();
                 let outer_image_left_out = self.image_left_out.replace(false);
@@ -420,7 +420,7 @@ impl Renderer {
                 let node = Drawn::of(n, owner);
                 let rel = (x0 - p.x, y0 - p.y);
                 let view = cropped.map(|room| ViewCrop::of(f.view, room));
-                let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
+                let contours = self.stats.contours_since(contours);
                 let entry = ShadowEntry {
                     node,
                     linear,
@@ -441,7 +441,7 @@ impl Renderer {
                     charge,
                     short,
                     image_left_out,
-                    contour_fallbacks,
+                    contours,
                     stamp,
                 };
                 let band_work_fallback = band_work_fallbacks() != work_fallbacks;
@@ -575,7 +575,7 @@ impl Renderer {
             _ => f.ink,
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
-        let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
+        let (before, decoded, raster_room) = (self.stats.contours(), crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
         // The frame charges the silhouette, and counts the images that failed to decode in it,
@@ -583,8 +583,8 @@ impl Renderer {
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
         let failed = decoded.take();
-        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
-        self.stats.contour_fallbacks = fallbacks;
+        let contours = self.stats.contours_since(before);
+        self.stats.restore_contours(before);
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
@@ -595,7 +595,7 @@ impl Renderer {
         }
         if let Some(mut e) = self.shadows.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(n, owner), anchor, true);
-            (e.contour_fallbacks, e.charge, e.short, e.failed) = (contour_fallbacks, charge, short.to_vec(), failed);
+            (e.contours, e.charge, e.short, e.failed) = (contours, charge, short.to_vec(), failed);
             self.shadows.insert(key, e);
         }
     }

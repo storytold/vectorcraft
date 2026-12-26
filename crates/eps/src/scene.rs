@@ -18,6 +18,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
     SymbolBoxes, TextObject, TextRun,
 };
+use vectorcraft_effects::contour::ContourRaster;
 use vectorcraft_effects::stroke::{self, WrittenShape};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeStrokes, type_beside_text};
 use vectorcraft_pdf::CmykImages;
@@ -896,7 +897,10 @@ impl<'a> Scene<'a> {
         }
         self.note_losses(n);
         let (was, placed, codes, glyphs) = (self.body.len(), self.placements.len(), self.codes.len(), self.used_order.len());
-        let (size, painted, warned) = (self.size(), self.painted, self.warned_undistorted());
+        let (size, painted) = (self.size(), self.painted);
+        // The reports on art that the page holds, which this object takes back with its art.
+        let of_art = [vectorcraft_effects::REPEATER_UNDISTORTED, ContourRaster::REDUCED_WARNING];
+        let warned = of_art.map(|w| self.warnings.iter().any(|x| x == w));
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 children.iter().for_each(|c| self.node(c, false));
@@ -996,8 +1000,8 @@ impl<'a> Scene<'a> {
             self.unplace(placed);
             self.forget_codes(codes);
             self.forget_glyphs(glyphs);
-            if !warned {
-                self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
+            for (report, _) in of_art.into_iter().zip(warned).filter(|(_, warned)| !warned) {
+                self.warnings.retain(|w| w != report);
             }
             self.warn(TOO_LARGE);
         }
@@ -1010,11 +1014,6 @@ impl<'a> Scene<'a> {
         if self.painted > painted {
             self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
         }
-    }
-
-    /// Whether a Repeater written without its distortion was reported already.
-    fn warned_undistorted(&self) -> bool {
-        self.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
     }
 
     /// Take the glyphs `used` gained after its first `n` back out of it.
@@ -1125,13 +1124,22 @@ impl<'a> Scene<'a> {
         {
             let (body, warnings) = (self.body.len(), self.warnings.len());
             let (placed, codes) = (self.placements.len(), self.codes.len());
-            let image = self.contour_image(g, bp, rule, overprint);
-            if image.is_none() || self.size() > self.max_body {
+            // A cell takes at most five bytes of the page (four inks in ASCII85), and one image takes at
+            // most a quarter of the page. The limit is the same for every image, so equal gradients
+            // encode the same and share one image.
+            let mut max_side = ((self.max_body / (4 * 5)) as f64).sqrt().clamp(ContourRaster::MIN_SIDE_LIMIT, ContourRaster::MAX_SIDE);
+            let mut finest = None;
+            while let Err(coarser) = self.contour_image(g, bp, rule, overprint, max_side, &mut finest) {
                 self.body.truncate(body);
                 self.warnings.truncate(warnings);
                 self.unplace(placed);
                 self.forget_codes(codes);
-                self.contour_fallback(g, bp, rule, overprint);
+                // A page that is nearly full takes a coarser image, as long as it shows each part.
+                let Some(side) = coarser else {
+                    self.contour_fallback(g, bp, rule, overprint);
+                    return;
+                };
+                max_side = side;
             }
             return;
         }
@@ -2426,14 +2434,27 @@ impl<'a> Scene<'a> {
 
     // ---------- images ----------
 
-    fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, rule: FillRule, overprint: bool) -> Option<()> {
+    /// Draw contour gradient `g` on `path` as an image of at most `max_side` cells a side. When it is
+    /// not drawn, the caller takes back what was written. The error then holds the most cells a side
+    /// that a coarser image may have, or `None` when no image can be drawn. The first attempt draws an
+    /// image without the limit of `max_side` when that limit loses a part of the paint, and leaves its
+    /// finest image in `finest`: a later attempt that loses a part of it is not drawn.
+    fn contour_image(
+        &mut self,
+        g: &GradientPaint,
+        path: &BezPath,
+        rule: FillRule,
+        overprint: bool,
+        max_side: f64,
+        finest: &mut Option<ContourRaster>,
+    ) -> Result<(), Option<f64>> {
         if g.has_only_transparent_stops() {
-            return Some(());
+            return Ok(());
         }
         let scale = self.doc.raster_effects_ppi / 72.0 * max_stretch(self.placed);
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-        let sampled = |channels: &dyn Fn(&Color) -> [f32; 3]| {
-            vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, channels).ok()
+        let sampled = |side: f64, channels: &dyn Fn(&Color) -> [f32; 3]| {
+            ContourRaster::within(&shown, path, rule == FillRule::EvenOdd, scale, true, side, channels).map_err(|_| None::<f64>)
         };
         // On a page that the output device separates, the samples are inks: cyan, magenta and
         // yellow here, black in a raster of its own.
@@ -2443,45 +2464,81 @@ impl<'a> Scene<'a> {
             let [c, m, y, _] = inks(c);
             [c, m, y]
         };
-        let Some(mut raster) = sampled(if self.in_rip { &cmy } else { &Color::to_rgb })? else {
-            return Some(());
-        };
-        if self.plate && overprint {
-            for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
-                let alpha = u16::from(*a);
-                let clear = |v| (255 - u16::from(v)) * alpha < 128;
-                if clear(*r) && clear(*g) && clear(*b) {
-                    *a = 0;
+        let (in_rip, inked_only) = (self.in_rip, self.plate && overprint);
+        // The cells without ink are clear before images are compared, so ink that falls between
+        // larger cells counts as lost.
+        let picture = |side: f64| {
+            let mut raster = sampled(side, if in_rip { &cmy } else { &Color::to_rgb })?;
+            if let Some(raster) = raster.as_mut().filter(|_| inked_only) {
+                for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
+                    let alpha = u16::from(*a);
+                    let clear = |v| (255 - u16::from(v)) * alpha < 128;
+                    if clear(*r) && clear(*g) && clear(*b) {
+                        *a = 0;
+                    }
                 }
             }
+            Ok::<_, Option<f64>>(raster)
+        };
+        let is_clear = |raster: &ContourRaster| raster.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        let mut side = max_side;
+        let Some(mut raster) = picture(side)? else {
+            return Ok(());
+        };
+        if let Some(finest) = finest.as_ref() {
+            if !raster.keeps_parts_of(finest, 1) {
+                return Err(None);
+            }
+        } else if raster.is_reduced && side < ContourRaster::MAX_SIDE {
+            // The page's limit can make the cells of the first image larger. When they step over a
+            // part of the paint, or over all of it, the image without that limit is drawn.
+            let cells = |raster: &ContourRaster| u32::from(raster.width) * u32::from(raster.height);
+            match picture(ContourRaster::MAX_SIDE) {
+                Ok(Some(full)) if cells(&full) > cells(&raster) => {
+                    if is_clear(&raster) || !raster.keeps_parts_of(&full, 1) {
+                        (raster, side) = (full, ContourRaster::MAX_SIDE);
+                    } else {
+                        *finest = Some(full);
+                    }
+                }
+                // Nothing tells whether the clear image missed the paint.
+                Err(error) if is_clear(&raster) => return Err(error),
+                _ => {}
+            }
         }
+        if raster.is_reduced {
+            self.warn(ContourRaster::REDUCED_WARNING);
+        }
+        let coarser = raster.coarser_side();
         // A fully clear image is a successful render with no placement.
-        if !raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
-            return Some(());
+        if is_clear(&raster) {
+            return Ok(());
         }
         let b = raster.bounds;
         let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
         if !self.draws_through(place) {
-            return None;
+            return Err(None);
         }
         let (width, height) = (raster.width.into(), raster.height.into());
         let image = if self.in_rip {
-            let black = sampled(&|c| [inks(c)[3]; 3])??;
+            let black = sampled(side, &|c| [inks(c)[3]; 3])?.ok_or(None::<f64>)?;
             let cells = raster.rgba.as_chunks::<4>().0.iter().zip(black.rgba.as_chunks::<4>().0);
             let samples: Vec<u8> = cells.flat_map(|([c, m, y, a], [k, ..])| [*c, *m, *y, *k, *a]).collect();
-            self.encode_inks(&samples, width, height)?
+            self.encode_inks(&samples, width, height)
         } else {
-            self.encode_image(&raster.rgba, width, height)?
+            self.encode_image(&raster.rgba, width, height)
         };
+        let image = image.ok_or(None::<f64>)?;
         // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
         // rectangular image never puts down paper in the corners or through a hole.
         let mask = if self.o.level == Level::Two {
             let max_edges = self.max_body.saturating_sub(self.size()).saturating_sub(self.field_cost(&image)) / 12;
-            let Some(mask) = raster.coverage_path(1, max_edges) else {
-                self.warn(TOO_LARGE);
-                return None;
-            };
-            Some(mask)
+            let mask = raster.coverage_path(1, max_edges);
+            if mask.is_none() {
+                finest.get_or_insert(raster);
+                return Err(coarser);
+            }
+            mask
         } else {
             None
         };
@@ -2498,14 +2555,15 @@ impl<'a> Scene<'a> {
             self.line("Q");
         }
         self.overprint_off(on);
-        if !placed {
-            return None;
+        if !placed || self.size() > self.max_body {
+            finest.get_or_insert(raster);
+            return Err(coarser);
         }
         self.warn("contour gradients are exported as raster images");
         if g.gradient.stops.iter().any(|s| s.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|w| w.spot)) {
             self.warn("contour gradients are exported without their spot inks");
         }
-        Some(())
+        Ok(())
     }
 
     /// Paint all of `area` with an image of freeform gradient `g` placed on `bounds`, sampled at

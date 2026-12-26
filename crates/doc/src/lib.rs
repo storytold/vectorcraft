@@ -23,6 +23,7 @@ pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
+pub mod contour_corners;
 pub mod corners;
 pub mod coverage;
 pub mod decode;

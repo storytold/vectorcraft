@@ -502,7 +502,7 @@ impl Renderer {
                 let mut fallback = st.clone();
                 fallback.paint = vectorcraft_color::Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
                 fallback.opacity *= stop.opacity;
-                self.stats.contour_fallbacks += 1;
+                self.stats.add_contours(crate::contour::ContourCounts::FALLBACK);
                 self.draw_stroke(ctx, f, xf, bp, rule, &fallback, chars, bounds);
             }
             return true;
@@ -856,10 +856,15 @@ const CUT_TOLERANCE: f64 = 0.05;
 
 /// The clipping tolerance in document units, based on the view's largest stretch.
 fn cut_tolerance(f: &Frame) -> f64 {
-    let [a, b, c, d, _, _] = f.view.as_coeffs();
+    view_cut_tolerance(f.view).unwrap_or(f.px * CUT_TOLERANCE)
+}
+
+/// The clipping tolerance in the units that `view` draws, `None` for a view without a finite stretch.
+pub(crate) fn view_cut_tolerance(view: Affine) -> Option<f64> {
+    let [a, b, c, d, _, _] = view.as_coeffs();
     // The largest singular value of the linear part.
     let stretch = ((a + d).hypot(b - c) + (a - d).hypot(b + c)) * 0.5;
-    if stretch.is_finite() && stretch > 0.0 { CUT_TOLERANCE / stretch } else { f.px * CUT_TOLERANCE }
+    (stretch.is_finite() && stretch > 0.0).then_some(CUT_TOLERANCE / stretch)
 }
 
 /// The fill and stroke guard bands and their shared flattening tolerance in document units.

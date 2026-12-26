@@ -285,7 +285,7 @@ fn encode_flattening(
     // Inspect original visible text before effects are flattened. Some SVG export paths turn
     // type into pixels, bypassing the lower-level text writer's omission warning.
     let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref());
-    use crate::cmd::rasterfx::rasterize_band_warning;
+    use crate::cmd::rasterfx::{contour_counts, contour_warnings, rasterize_band_warning};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 
@@ -303,7 +303,9 @@ fn encode_flattening(
             (prepared, outline, rasterize_band_warning(before))
         })
     };
+    let contours = contour_counts();
     let ((flat, previews), outline, band) = without_lobe_fallback(|| prepare(doc));
+    let drew_contours = contour_warnings(contours).next().is_some();
     let mut enc = Encoded { warnings, ..Encoded::default() };
     if outline {
         let regions = regions.as_deref().unwrap_or_default();
@@ -333,6 +335,10 @@ fn encode_flattening(
         // uses: the warning covers the images made for them.
         let written_band = super::export::band_fallback_over(doc, regions, regions, hidden, Some(doc), |artwork| flatten(artwork).0);
         enc.warnings.extend(band.filter(|_| written_band).map(str::to_owned));
+    }
+    if drew_contours {
+        let regions = regions.as_deref().unwrap_or_default();
+        enc.add_warnings(super::export::contour_warnings_over(doc, regions, hidden, |artwork| flatten(artwork).0));
     }
     // Outlines and embedded fonts use the fallback font. Check the source while it still
     // contains type that the raster preparation turns into images. A chosen artboard's file shows

@@ -7,6 +7,7 @@ use super::{
 };
 use crate::view_items::ViewItems;
 use vectorcraft_doc::ArtChange;
+use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::symbol_overrides::{
     SymbolOverride, art_to_measure, changed_parts, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
 };
@@ -352,13 +353,18 @@ fn path_shape_bounds(symbols: &SymbolBoxes, n: &Node, g: &BezPath, carry: &effec
     let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) }.after(carry);
     for item in n.appearance.items.iter().filter(|i| paints(i) && effects::has_geometry(item_effects(i))) {
         let ig = apply(item_effects(item), g, &ctx.item(item));
-        let o = match item {
-            AppearanceItem::Stroke(s) => s.reach(),
-            AppearanceItem::Fill(f) => f.paint.contour_outset(),
-        };
-        r = craft_geom::union_opt(r, drawn_box(&ig, item_dots(item)).map(|b| b.inflate(o, o)));
+        r = craft_geom::union_opt(r, reshaped_box(&ig, item));
     }
     r
+}
+
+/// The box of what `item`, a fill or stroke whose geometry effects made `path`, paints.
+fn reshaped_box(path: &BezPath, item: &AppearanceItem) -> Option<Rect> {
+    let drawn = drawn_box(path, item_dots(item))?;
+    Some(match item {
+        AppearanceItem::Stroke(s) => drawn.inflate(s.reach(), s.reach()),
+        AppearanceItem::Fill(f) => f.paint.contour().map_or(drawn, |contour| painted_box(contour, drawn, || path.clone())),
+    })
 }
 
 /// The path's ordinary visual bounds, optionally keeping the geometry already evaluated for its
@@ -781,11 +787,7 @@ fn item_bounds(doc: &Document, n: &Node, item: &AppearanceItem) -> Option<Rect> 
     let fx = item_effects(item);
     if effects::has_geometry(fx) {
         let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.after(&carry).item(item));
-        let o = match item {
-            AppearanceItem::Stroke(s) => s.reach(),
-            AppearanceItem::Fill(f) => f.paint.contour_outset(),
-        };
-        return drawn_box(&ig, item_dots(item)).map(|b| b.inflate(o, o));
+        return reshaped_box(&ig, item);
     }
     let one = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
     drawn_box(&g, item_dots(item)).map(|b| one.stroked_bounds(b, || g.clone()))
@@ -5806,7 +5808,7 @@ mod tests {
         use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
-        gradient.contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward });
+        gradient.contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward, ..Default::default() });
         let square = Rect::new(60.0, 60.0, 100.0, 100.0);
         let look = Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 0.0);
         let mut n = Node::path(NodeId(1), shapes::rectangle(square), look);

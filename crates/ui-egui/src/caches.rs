@@ -82,6 +82,10 @@ impl HoverOutlineCache {
 pub struct CanvasCache {
     /// A contour drawn with its first stop in the most recent full canvas frame.
     pub(crate) contour_fallback: bool,
+    /// A contour gradient drawn at a lower resolution than the view's
+    /// ([`vectorcraft_render::FrameStats::contour_reduced`]) in the most recent full canvas frame that
+    /// was not a frame of an interaction, or in one since.
+    pub(crate) contour_reduced: bool,
     pub renderer: vectorcraft_render::Renderer,
     pub texture: Option<egui::TextureHandle>,
     pub key: Option<CacheKey>,

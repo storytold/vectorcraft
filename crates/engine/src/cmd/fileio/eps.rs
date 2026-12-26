@@ -448,9 +448,9 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     } else {
         regions.clone()
     };
-    // The flattener prepares the raster effects of all the art; the band warning covers the art
-    // over the pages.
-    let (flat, band) = super::export::with_band_warning_over(
+    // The flattener prepares the raster effects of all the art; the warnings cover the art over the
+    // pages.
+    let (flat, prepared) = super::export::with_band_warning_over(
         source,
         source,
         &shown,
@@ -535,7 +535,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
             enc.warnings.push(warning);
         }
     }
-    enc.warnings.extend(band.map(str::to_owned));
+    enc.add_warnings(prepared);
     // The dots are made for the whole document. The editing copy holds all of it; the pages only
     // the art over them.
     if !set.editable {

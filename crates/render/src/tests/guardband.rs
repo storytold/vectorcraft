@@ -85,6 +85,46 @@ fn the_rim_of_a_huge_circle_lands_on_its_pixel_row() {
     }
 }
 
+/// The edge of a contour gradient on a shape of millions of points lands on its pixels at the
+/// closest zoom, at slopes where a rounded far point would move it by tens of pixels: the rim of a
+/// circle for an inward one, and the outer edge past a turned rectangle for an outward one.
+#[test]
+fn the_edge_of_a_huge_contour_gradient_lands_on_its_pixels() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let r = 3.0e6;
+    let shapes = [0.3, 0.8, 1.2].into_iter().flat_map(|angle| {
+        let turn = Affine::rotate(angle);
+        let circle = kurbo::Circle::new((0.0, 0.0), r).to_path(1e-4);
+        let block = turn * kurbo::Rect::new(-r, 0.0, r, 2.0 * r).to_path(0.1);
+        [
+            (angle, circle, ContourDirection::Inward, 1000.0, turn * Point::new(0.0, -r)),
+            (angle, block, ContourDirection::Outward, 10.0, turn * Point::new(1234.5, -10.0)),
+        ]
+    });
+    for (angle, path, direction, distance, edge) in shapes {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(40, 40, 40))];
+        let paint = GradientPaint {
+            contour: Some(ContourGradient { direction, distance, ..Default::default() }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+        };
+        let d = doc_with(&path, vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(paint))))]);
+        let mut renderer = Renderer::new();
+        let img = render(&mut renderer, &d, edge, false);
+        assert_eq!(renderer.stats.contour_fallbacks, 0, "{direction:?}: the gradient is drawn");
+        for along in [-40.0, 0.0, 40.0] {
+            // The pixel `out` pixels past the edge.
+            let at = |out: f64| {
+                let p = Affine::rotate(angle) * Point::new(along, -out) + kurbo::Vec2::splat(f64::from(SIZE) / 2.0);
+                (p.x as u32, p.y as u32)
+            };
+            let (outside, inside) = (at(4.0), at(-4.0));
+            assert!(!inked(&img, outside.0, outside.1), "{direction:?} at {angle}: {outside:?} is outside the edge");
+            assert!(inked(&img, inside.0, inside.1), "{direction:?} at {angle}: {inside:?} is inside the edge");
+        }
+    }
+}
+
 /// How many shapes a render of `d` at `at` cut to the guard band.
 fn cuts(d: &Document, at: Point, zoom: f64) -> usize {
     SHAPES_CUT.with(|c| c.set(0));

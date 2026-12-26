@@ -204,6 +204,23 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
+/// The note for a contour gradient drawn with its first stop.
+pub const CONTOUR_FALLBACK: &str = "a contour gradient could not be rasterized and uses its first color stop";
+
+/// The contour gradients drawn with their first stop, and at a lower resolution, on this thread so far.
+pub(crate) fn contour_counts() -> (usize, usize) {
+    (vectorcraft_render::contour_fallbacks(), vectorcraft_render::contour_reductions())
+}
+
+/// The notes for the contour gradients drawn since [`contour_counts`] stood at `before`:
+/// [`CONTOUR_FALLBACK`], and the one for a gradient drawn at a lower resolution to fit the cell or
+/// work limit.
+pub(crate) fn contour_warnings(before: (usize, usize)) -> impl Iterator<Item = &'static str> {
+    let (fallbacks, reduced) = contour_counts();
+    let coarser = effects::contour::ContourRaster::REDUCED_WARNING;
+    (fallbacks != before.0).then_some(CONTOUR_FALLBACK).into_iter().chain((reduced != before.1).then_some(coarser))
+}
+
 /// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since
 /// [`effects::group_effects_left_out`] stood at `before`, unless one of the warnings `given` says that
 /// they can be missing.
@@ -221,13 +238,19 @@ pub(crate) fn note_group_effects(before: u64, warnings: &mut Vec<String>) {
 
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
-/// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.
+/// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
+/// their first stop or at a lower resolution, then white strokes left in halftone dots.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = contour_counts();
     let uncut_before = uncut_strokes();
     let drawn = draw();
-    let warnings = undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).chain(uncut_strokes_warning(uncut_before));
+    let warnings = undecoded_warning(failed)
+        .into_iter()
+        .chain(rasterize_band_warning(band_fallbacks))
+        .chain(contour_warnings(contours))
+        .chain(uncut_strokes_warning(uncut_before));
     (drawn, warnings.collect())
 }
 
@@ -650,20 +673,20 @@ pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) 
     if below { 1 } else { spots::Spots::of(d, &effect_art(n, below, members)).map_or(1, |s| s.images()) }
 }
 
-/// The images [`raster_image`] made in `n`: those it shows, an opacity mask's included, each once.
-pub(crate) fn images_made(n: &Node) -> u32 {
-    fn keys(n: &Node, found: &mut std::collections::BTreeSet<String>) {
+/// The keys of the images `n` shows, an opacity mask's included.
+pub(crate) fn image_keys(n: &Node) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
         if let NodeKind::Image(im) = &n.kind {
             found.insert(im.key.clone());
         }
-        if let Some(m) = &n.extras().mask {
-            keys(&m.art, found);
-        }
-        n.children().into_iter().flatten().for_each(|c| keys(c, found));
-    }
-    let mut found = Default::default();
-    keys(n, &mut found);
-    u32::try_from(found.len()).unwrap_or(u32::MAX)
+    });
+    found
+}
+
+/// The images [`raster_image`] made in `n`: those it shows ([`image_keys`]), each once.
+pub(crate) fn images_made(n: &Node) -> u32 {
+    u32::try_from(image_keys(n).len()).unwrap_or(u32::MAX)
 }
 
 /// The pixels of each image [`raster_image`] makes of the raster effects of `n` in `d` with `below`

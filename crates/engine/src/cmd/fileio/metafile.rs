@@ -51,12 +51,12 @@ pub(super) fn encode_flattening(
 
     // Keep the writer's own region and clipping rules, and carry any raster fallback with
     // the pixels it produced.
-    let mut band = None;
+    let mut prepared = vec![];
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let write = || {
-        // Raster effects are prepared for the whole document; the band warning covers the art
-        // over the chosen artboards.
-        let (flat, warning) = super::export::with_band_warning_over(
+        // Raster effects are prepared for the whole document; the warnings cover the art over the
+        // chosen artboards.
+        let (flat, warnings) = super::export::with_band_warning_over(
             doc,
             doc,
             &rects,
@@ -65,7 +65,7 @@ pub(super) fn encode_flattening(
             |_| None,
             crate::flatten_raster_effects,
         );
-        band = warning;
+        prepared = warnings;
         vectorcraft_metafile::export_regions(flat.as_ref().unwrap_or(doc), &rects, kind)
     };
     let outs = if trims_inner_lobes() { with_raster_lobe_fallbacks(write) } else { write() }.map_err(|e| bad(C, e))?;
@@ -87,7 +87,7 @@ pub(super) fn encode_flattening(
     }
     let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
-    enc.warnings.extend(band.map(str::to_owned));
+    enc.add_warnings(prepared);
     enc.areas = Some(regions);
     Ok(enc)
 }

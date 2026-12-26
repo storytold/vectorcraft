@@ -242,12 +242,12 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
 #[test]
 fn a_gradient_the_effect_was_given_is_taken_back_unchanged() {
     use craft_geom::Point;
-    use vectorcraft_color::{ContourDirection, Gradient, GradientGeom, GradientPaint};
+    use vectorcraft_color::{ContourCorners, ContourDirection, Gradient, GradientGeom, GradientPaint};
     let of = |kind, spread, repeats| GradientPaint::new(Gradient { kind, spread, repeats, ..Gradient::default() });
     let mut mirrored = of(GradientKind::Conic, GradientSpread::Reflect, MAX_REPEATS);
     mirrored.geom = Some(GradientGeom { start: Point::new(5.0, 5.0), end: Point::new(10.0, 5.0), aspect: -0.5, focal: None });
     let mut contour = of(GradientKind::Contour, GradientSpread::Pad, 1);
-    contour.contour = Some(ContourGradient { distance: 18.0, direction: ContourDirection::Outward });
+    contour.contour = Some(ContourGradient { distance: 18.0, direction: ContourDirection::Outward, corners: ContourCorners::Sharp });
     let fills = [mirrored, contour].map(|g| Paint::Gradient(Box::new(g))).to_vec();
     let banded = Paint::Gradient(Box::new(of(GradientKind::Linear, GradientSpread::Repeat, 3)));
     let mut items: Vec<_> = fills.iter().map(|f| AppearanceItem::Fill(FillLayer::new(f.clone()))).collect();
@@ -286,6 +286,7 @@ fn gradient_spread_aspect_and_contour_faults_are_refused_by_field() {
         (contour(json!({"distance": 5, "direction": "inward", "width": 2})), "contour.width"),
         (contour(json!({"distance": "5", "direction": "inward"})), "contour.distance"),
         (contour(json!({"distance": 5, "direction": "up"})), "contour.direction"),
+        (contour(json!({"distance": 5, "direction": "outward", "corners": "beveled"})), "contour.corners"),
         (fill("Radial", json!({}), json!({"geom": {"start": {"x": 0, "y": 0}, "end": {"x": 1, "y": 0}, "aspect": "1"}})), "geom.aspect"),
     ] {
         let e = read(&fill).unwrap_err().to_string();
@@ -316,7 +317,7 @@ fn gradient_settings_out_of_range_are_taken_as_given() {
     };
     let contour = |distance: f64| {
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
-        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward });
+        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
         Paint::Gradient(Box::new(g))
     };
     // The last two are the same `f32`, and each comes back as itself.

@@ -1987,7 +1987,7 @@ fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
     let mut points = gradient(GradientKind::Freeform);
     points.freeform = Some(Freeform { points: vec![FreeformPoint::new(at, Color::BLACK)], ..Default::default() });
     let mut contour = gradient(GradientKind::Contour);
-    contour.contour = Some(ContourGradient { distance: 5.0, direction: ContourDirection::Outward });
+    contour.contour = Some(ContourGradient { distance: 5.0, direction: ContourDirection::Outward, ..Default::default() });
     let fitted = Paint::Gradient(Box::new(gradient(GradientKind::Radial)));
     let [placed, points, contour, unset_contour] = [placed, points, contour, gradient(GradientKind::Contour)].map(|g| Paint::Gradient(Box::new(g)));
     let pattern = Paint::Pattern { pattern: "Dots".into(), xf: tile };
@@ -2692,7 +2692,7 @@ fn live_art_outset_includes_character_fill_contours() {
     assert_eq!(plain.visual_bounds(), plain.geometric_bounds());
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
     style.fill = Paint::Gradient(Box::new(GradientPaint {
-        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward }),
+        contour: Some(ContourGradient { distance: 8.0, direction: ContourDirection::Outward, ..Default::default() }),
         ..GradientPaint::new(gradient)
     }));
     let contour = repeat(TextObject::point(Point::ZERO, "Type", style));
