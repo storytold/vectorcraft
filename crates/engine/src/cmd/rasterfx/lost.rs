@@ -64,8 +64,10 @@ impl LostImages {
     /// Add the undecoded image note to `warnings`, once, when an export of `doc` over `regions`
     /// (document space; `None`: all of it) misses an image that the raster effects of the art it
     /// writes draw. `hidden` names the hidden objects the file holds. Raster effects are prepared
-    /// for the whole document, and the writer finds only the finished pixels. A canceled check adds
-    /// no note, so the caller has to check for cancellation afterwards.
+    /// for the whole document, and the writer finds only the finished pixels. An effect counts where
+    /// it paints: the padding around its image holds only the background, with the lost image or
+    /// without it. A canceled check adds no note, so the caller has to check for cancellation
+    /// afterwards.
     pub fn note_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, warnings: &mut Vec<String>) {
         if !self.by_object.is_empty() && !warnings.iter().any(|w| w == UNDECODED) && self.missing_over(doc, regions, hidden).unwrap_or(false) {
             warnings.push(UNDECODED.into());
