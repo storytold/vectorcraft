@@ -3547,11 +3547,7 @@ fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend:
 
 /// [`drop_waiting_blends`] for the last object of `frame`. Where that is itself the drawn steps of a
 /// blend that waits, the blend's own art goes from beside it.
-pub(super) fn drop_waiting_blends_in_last(
-    frame: &mut Frame,
-    waiting: &mut Vec<crate::import::ai::blend::TypedBlend>,
-    art: &mut BlendArt,
-) -> usize {
+pub(super) fn drop_waiting_blends_in_last(frame: &mut Frame, waiting: &mut Vec<crate::import::ai::blend::TypedBlend>, art: &mut BlendArt) -> usize {
     let Some(last) = frame.children.last_mut() else { return 0 };
     let own = waiting.iter().find(|b| b.drawn == last.id).map(|b| b.edit);
     let count = drop_waiting_blends(last, waiting, art);
